@@ -1967,6 +1967,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         try:
             await self._session.send_realtime_input(text=text)
+            # Was scoped to audio-first; would otherwise race with
+            # realtime_input.audio on the next user-stop.
+            self._needs_initial_turn_complete_message = False
         except Exception as e:
             await self._handle_send_error(e)
 
