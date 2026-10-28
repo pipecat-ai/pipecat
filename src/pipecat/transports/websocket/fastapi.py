@@ -582,7 +582,10 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             Whether the transport took the frame. A serializer that emits no
             payload has still taken it; see :meth:`FrameSerializer.serialize`.
         """
-        if self._client.is_closing or not self._client.is_connected:
+        # Serializers may hang up a phone call when they receive a terminal frame.
+        if (self._client.is_closing or not self._client.is_connected) and not isinstance(
+            frame, (EndFrame, CancelFrame)
+        ):
             return False
 
         if not self._params.serializer:
@@ -590,7 +593,10 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            for payload in await self._params.serializer.serialize(frame):
+            payloads = await self._params.serializer.serialize(frame)
+            if self._client.is_closing or not self._client.is_connected:
+                return False
+            for payload in payloads:
                 await self._send_payload(payload)
         except Exception as e:
             logger.error(f"{self} exception sending data: {e.__class__.__name__} ({e})")
