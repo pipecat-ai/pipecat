@@ -31,6 +31,14 @@ from pipecat.utils.asyncio.task_manager import BaseTaskManager
 from pipecat.utils.deprecation import deprecated
 
 
+def _handles_processing(observer: BaseObserver) -> bool:
+    """Whether the observer overrides ``on_process_frame``, on its class or on the instance."""
+    return (
+        "on_process_frame" in getattr(observer, "__dict__", ())
+        or getattr(type(observer), "on_process_frame", None) is not BaseObserver.on_process_frame
+    )
+
+
 @dataclass
 class Proxy:
     """Proxy data for managing observer tasks and queues.
@@ -42,11 +50,16 @@ class Proxy:
         queue: Queue for frame data awaiting observer processing.
         task: Asyncio task running the observer's frame processing loop.
         observer: The actual observer instance being proxied.
+        setting_up: Whether the observer's own setup is still to finish on
+            this proxy's task. Until it has, the observer is queued every
+            frame being processed, since its setup may override
+            ``on_process_frame``.
     """
 
     queue: asyncio.Queue
     task: asyncio.Task
     observer: BaseObserver
+    setting_up: bool = False
 
 
 class _PipelineSetupSignal:
@@ -76,6 +89,11 @@ class WorkerObserver(BaseObserver):
 
     It also tells a frame's first push from the ones that follow, and only
     passes the first one to observers that want a frame once.
+
+    A frame being processed is only passed to the observers that override
+    :meth:`~pipecat.observers.base_observer.BaseObserver.on_process_frame`,
+    on their class or on the instance, and to an observer added after setup()
+    until its own setup has finished.
     """
 
     def __init__(
@@ -118,6 +136,7 @@ class WorkerObserver(BaseObserver):
         # After setup(), create the proxy immediately; setup() handles earlier additions.
         if self._proxies is not None:
             proxy = self._create_proxy(observer)
+            proxy.setting_up = True
             proxy.queue.put_nowait(_PipelineSetupSignal())
             self._proxies[observer] = proxy
 
@@ -185,12 +204,17 @@ class WorkerObserver(BaseObserver):
         await self._send_to_proxy(_PipelineStartedSignal())
 
     async def on_process_frame(self, data: FrameProcessed):
-        """Queue frame data for all managed observers.
+        """Queue frame data for the managed observers that handle it.
 
         Args:
-            data: The frame push event data to distribute to observers.
+            data: The frame processing event data to distribute to observers.
         """
-        await self._send_to_proxy(data)
+        if not self._proxies:
+            return
+
+        for proxy in self._proxies.values():
+            if proxy.setting_up or _handles_processing(proxy.observer):
+                await proxy.queue.put(data)
 
     async def on_push_frame(self, data: FramePushed):
         """Queue frame data for the managed observers.
@@ -283,6 +307,9 @@ class WorkerObserver(BaseObserver):
             proxy = self._proxies.get(observer) if self._proxies else None
             if not proxy or proxy.queue is not queue:
                 break
+
+            if isinstance(data, _PipelineSetupSignal):
+                proxy.setting_up = False
 
     async def _notify_observer(self, observer: BaseObserver, data: Any):
         """Call the observer callback that matches the queued data."""
