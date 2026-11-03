@@ -62,6 +62,18 @@ class BotSpeechObserver(BaseObserver):
         Args:
             **kwargs: Additional arguments passed to the parent class.
         """
+        # A subclass may read other frames: it observes every class unless given frame_types.
+        if type(self) is BotSpeechObserver:
+            kwargs.setdefault(
+                "frame_types",
+                (
+                    InterruptionFrame,
+                    TTSStartedFrame,
+                    TTSTextFrame,
+                    BotStartedSpeakingFrame,
+                    BotStoppedSpeakingFrame,
+                ),
+            )
         # Every push: text the transport releases tells whether it played any audio.
         super().__init__(**kwargs)
         # Whether text was reported since speech last ended.
