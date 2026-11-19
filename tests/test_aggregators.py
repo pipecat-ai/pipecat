@@ -76,7 +76,7 @@ class TestGatedAggregator(unittest.IsolatedAsyncioTestCase):
             expected_down_frames=expected_down_frames,
         )
 
-    async def test_closed_gate_releases_frames_on_end(self):
+    async def test_closed_gate_drops_held_frames_on_end(self):
         gated_aggregator = GatedAggregator(
             gate_open_fn=lambda frame: isinstance(frame, ImageRawFrame),
             gate_close_fn=lambda frame: isinstance(frame, LLMFullResponseStartFrame),
@@ -84,27 +84,25 @@ class TestGatedAggregator(unittest.IsolatedAsyncioTestCase):
         )
 
         # run_test ends with an EndFrame, which has to get through the closed gate.
-        (received_down, _) = await run_test(
+        await run_test(
             gated_aggregator,
             frames_to_send=[TextFrame("Hello, "), TextFrame("world.")],
-            expected_down_frames=[TextFrame, TextFrame],
+            expected_down_frames=[],
         )
-        assert [f.text for f in received_down] == ["Hello, ", "world."]
 
-    async def test_closed_gate_releases_frames_on_stop(self):
+    async def test_closed_gate_passes_stop_frame(self):
         gated_aggregator = GatedAggregator(
             gate_open_fn=lambda frame: isinstance(frame, ImageRawFrame),
             gate_close_fn=lambda frame: isinstance(frame, LLMFullResponseStartFrame),
             start_open=False,
         )
 
-        (received_down, _) = await run_test(
+        await run_test(
             gated_aggregator,
             frames_to_send=[TextFrame("Hello, "), TextFrame("world."), StopFrame()],
-            expected_down_frames=[TextFrame, TextFrame, StopFrame],
+            expected_down_frames=[StopFrame],
             send_end_frame=False,
         )
-        assert [f.text for f in received_down[:2]] == ["Hello, ", "world."]
 
 
 if __name__ == "__main__":

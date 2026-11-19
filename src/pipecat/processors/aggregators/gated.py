@@ -23,8 +23,8 @@ class GatedAggregator(FrameProcessor):
     Yields gate-opening frame before any accumulated frames, then ensuing frames
     until and not including the gate-closed frame. The aggregator maintains an
     internal gate state that controls whether frames are passed through immediately
-    or accumulated for later release. ``EndFrame`` and ``StopFrame`` are never
-    accumulated: they release any accumulated frames and then pass through.
+    or accumulated for later release. ``EndFrame`` and ``StopFrame`` always pass
+    through, and frames still held when the pipeline ends are dropped.
     """
 
     def __init__(
@@ -58,22 +58,14 @@ class GatedAggregator(FrameProcessor):
         """
         await super().process_frame(frame, direction)
 
-        # We must not block system frames.
-        if isinstance(frame, SystemFrame):
+        # Frames that must never be held: system frames, and the frames that end or
+        # stop the pipeline.
+        if isinstance(frame, (SystemFrame, EndFrame, StopFrame)):
             await self.push_frame(frame, direction)
             return
 
         # Ignore frames that are not following the direction of this gate.
         if direction != self._direction:
-            await self.push_frame(frame, direction)
-            return
-
-        # The pipeline doesn't finish until EndFrame or StopFrame reaches its end,
-        # so they are never held. Whatever the closed gate held goes out first.
-        if isinstance(frame, (EndFrame, StopFrame)):
-            for f, d in self._accumulator:
-                await self.push_frame(f, d)
-            self._accumulator = []
             await self.push_frame(frame, direction)
             return
 
