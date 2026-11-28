@@ -170,6 +170,18 @@ class VADAnalyzer(ABC):
         self._vad_stopping_count = 0
         self._vad_state: VADState = VADState.QUIET
 
+    def reset(self):
+        """Return to the quiet state, discarding audio not yet analyzed.
+
+        Use it where the audio stream has a gap, so the audio after the gap is
+        analyzed on its own, from quiet, rather than continuing a run of speech
+        from before it.
+        """
+        self._vad_buffer = b""
+        self._vad_starting_count = 0
+        self._vad_stopping_count = 0
+        self._vad_state = VADState.QUIET
+
     def _get_smoothed_volume(self, audio: bytes) -> float:
         """Calculate smoothed audio volume using exponential smoothing."""
         self._volume_tracker.update(audio, self.sample_rate)
