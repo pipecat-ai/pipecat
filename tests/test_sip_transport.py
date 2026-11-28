@@ -637,6 +637,27 @@ async def test_write_audio_frame_resamples_to_call_rate():
 
 
 @pytest.mark.asyncio
+async def test_write_audio_frame_follows_a_change_of_the_call_rate():
+    # A renegotiation moves the call from an 8 kHz codec to a 48 kHz one.
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=8000))
+    connection.write_audio = Mock(side_effect=len)
+    frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=16000, num_channels=1)
+
+    for _ in range(5):
+        assert await output.write_audio_frame(frame) is True
+    connection.write_audio.reset_mock()
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=48000))
+    for _ in range(5):
+        assert await output.write_audio_frame(frame) is True
+
+    written = b"".join(c.args[0] for c in connection.write_audio.call_args_list)
+    # 100 ms in at 16 kHz -> ~100 ms (9600 bytes) out at 48 kHz.
+    assert 8400 <= len(written) <= 10200
+
+
+@pytest.mark.asyncio
 async def test_write_audio_frame_upmixes_mono_to_call_channels():
     transport, connection = make_transport()
     output = SIPOutputTransport(transport, connection, transport._params)
@@ -973,6 +994,34 @@ async def test_receive_audio_resamples_to_pipeline_rate():
     frame = input_transport.push_audio_frame.await_args.args[0]
     assert frame.sample_rate == 16000
     assert len(frame.audio) > 0
+
+
+@pytest.mark.asyncio
+async def test_receive_audio_follows_a_change_of_the_call_rate():
+    # A renegotiation moves the call from an 8 kHz mono codec to a 48 kHz
+    # stereo one; the reader keeps delivering audio.
+    from pipecat.transports.sip.transport import SIPInputTransport
+
+    transport, connection = make_transport()
+    input_transport = SIPInputTransport(transport, connection, transport._params)
+    input_transport._streaming = True
+    input_transport._sample_rate = 16000
+    input_transport.push_audio_frame = AsyncMock()
+    input_transport.push_error = AsyncMock()
+    narrow = SimpleNamespace(rx_sample_rate=8000, rx_channels=1)
+    wide = SimpleNamespace(rx_sample_rate=48000, rx_channels=2)
+    connection.audio_info = Mock(side_effect=[narrow, wide, wide])
+    connection.read_audio = Mock(
+        side_effect=[b"\x01\x00" * 160, b"\x01\x00" * 1920, asyncio.CancelledError()]
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+
+    input_transport.push_error.assert_not_awaited()
+    frames = [call.args[0] for call in input_transport.push_audio_frame.await_args_list]
+    assert len(frames) == 2
+    assert all(frame.sample_rate == 16000 and len(frame.audio) > 0 for frame in frames)
 
 
 @pytest.mark.asyncio

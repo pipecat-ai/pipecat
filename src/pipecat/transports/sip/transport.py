@@ -267,6 +267,7 @@ class SIPInputTransport(BaseInputTransport):
         self._receive_audio_task: asyncio.Task | None = None
         self._receive_video_task: asyncio.Task | None = None
         self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._resampler_rates: tuple[int, int] | None = None
         self._streaming = False
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
@@ -364,6 +365,11 @@ class SIPInputTransport(BaseInputTransport):
                 if not pcm:
                     continue
                 in_channels = self._params.audio_in_channels
+                # A renegotiation can change the call's rate in place,
+                # and a stream resampler serves one pair of rates.
+                if self._resampler_rates != (rx_rate, self.sample_rate):
+                    self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+                    self._resampler_rates = (rx_rate, self.sample_rate)
                 pcm = await _convert_audio(
                     self._resampler, pcm, rx_rate, rx_channels, self.sample_rate, in_channels
                 )
@@ -395,6 +401,7 @@ class SIPOutputTransport(BaseOutputTransport):
         self._transport = transport
         self._connection = connection
         self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._resampler_rates: tuple[int, int] | None = None
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -463,6 +470,11 @@ class SIPOutputTransport(BaseOutputTransport):
         if info is None or not info.tx_sample_rate:
             return False
         tx_rate = info.tx_sample_rate
+        # A renegotiation can change the call's rate in place, and a
+        # stream resampler serves one pair of rates.
+        if self._resampler_rates != (frame.sample_rate, tx_rate):
+            self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+            self._resampler_rates = (frame.sample_rate, tx_rate)
         tx_channels = info.tx_channels or 1
         audio = await _convert_audio(
             self._resampler,
