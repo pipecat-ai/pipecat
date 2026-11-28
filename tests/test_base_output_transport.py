@@ -764,6 +764,85 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             await transport.cancel(CancelFrame())
             logger.remove(handler_id)
 
+    async def test_audio_at_a_second_rate_still_plays(self):
+        """A rate change switches the resampler; both sounds play, none error.
+
+        A 16 kHz sound file followed by 24 kHz TTS on an 8 kHz transport used
+        to raise a `ValueError` per frame once the resampler, made for the
+        first pair of rates, saw the second rate. The audio from the second
+        source never reached the transport.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            chime = OutputAudioRawFrame(
+                audio=(4000).to_bytes(2, "little", signed=True) * 3200,
+                sample_rate=16000,
+                num_channels=1,
+            )
+            await transport.process_frame(chime, FrameDirection.DOWNSTREAM)
+
+            speech = [
+                TTSAudioRawFrame(
+                    audio=(4000).to_bytes(2, "little", signed=True) * 2400,
+                    sample_rate=24000,
+                    num_channels=1,
+                    context_id="ctx1",
+                )
+                for _ in range(10)
+            ]
+            await transport.process_frame(
+                TTSStartedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            for frame in speech:
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+
+            # 0.2 s at 16 kHz plus 1.0 s at 24 kHz, both converted to 8 kHz.
+            # The tail the old resampler flushes and the padding on the last
+            # partial chunk allow a chunk's worth of slack.
+            sender = transport._media_senders[None]
+            written = len(self._written(transport)) // 2
+            expected = 1600 + 8000
+            self.assertGreaterEqual(written, expected)
+            self.assertLessEqual(written, expected + sender.audio_chunk_size // 2)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_alternating_rates_each_reach_the_transport(self):
+        """Alternating 16 kHz and 24 kHz bursts all play, with no error frames.
+
+        A call can bounce between pre-recorded 16 kHz prompts and 24 kHz TTS.
+        Each switch flushes the audio the old resampler was still holding and
+        starts a new one, so no audio is stranded and no `ErrorFrame` comes
+        back upstream.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            for _ in range(3):
+                for rate, count in ((16000, 1600), (24000, 2400)):
+                    frame = OutputAudioRawFrame(
+                        audio=(4000).to_bytes(2, "little", signed=True) * count,
+                        sample_rate=rate,
+                        num_channels=1,
+                    )
+                    await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+                    await asyncio.sleep(0.05)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+
+            sender = transport._media_senders[None]
+            written = len(self._written(transport)) // 2
+            expected = 3 * (800 + 800)
+            self.assertGreaterEqual(written, expected)
+            self.assertLessEqual(written, expected + 2 * sender.audio_chunk_size)
+        finally:
+            await transport.cancel(CancelFrame())
+
 
 class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
     """The output filter runs on the audio the pipeline sends, before it is written."""
