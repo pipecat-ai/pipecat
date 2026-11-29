@@ -699,6 +699,49 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_interruption_keeps_resampler_tail_of_queued_uninterruptible_audio(self):
+        """Uninterruptible audio already queued as whole chunks keeps its tail.
+
+        The resampler holds the last few milliseconds of whatever it was fed.
+        When uninterrupted audio lines up with the chunk size it all leaves for
+        the queue as whole chunks, leaving `_audio_runs` empty, but the filter
+        still holds the tail of that audio: an interruption must not reset it,
+        or the protected speech loses its end (the `TTSStoppedFrame` flush
+        would have nothing to emit).
+        """
+        transport = await _make_transport(audio_out_sample_rate=8000)
+
+        async def paced_write(frame):
+            # 20 ms per chunk, so the queued chunks can't drain during the test.
+            await asyncio.sleep(0.02)
+            return True
+
+        transport.write_audio_frame.side_effect = paced_write
+        try:
+            # Exactly three output chunks of uninterruptible 24 kHz audio at
+            # an 8 kHz output rate.
+            in_samples = 960 * 3
+            tone = (np.ones(in_samples) * 20000).astype(np.int16).tobytes()
+            frame = TTSAudioRawFrame(tone, 24000, 1)
+            frame.interruptible = False
+            await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            await transport.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.4)
+
+            written = self._written(transport)
+            samples = np.frombuffer(written, dtype=np.int16)
+            # Every input sample is accounted for: the resampler's output for
+            # the whole clip, plus the tail its filter still held, flushed by
+            # the TTSStoppedFrame and padded to a whole chunk with silence.
+            # (The filter's attack ramp means the tone value itself only shows
+            # up in part of the output, so assert on the length, not values.)
+            expected = in_samples * 8000 // 24000
+            self.assertGreaterEqual(len(samples), expected)
+            self.assertLessEqual(len(samples), expected + 2 * 320)
+        finally:
+            await transport.cancel(CancelFrame())
+
     async def test_interruption_does_not_replay_aborted_audio(self):
         """Audio cut short is dropped, not carried into what the bot says next."""
         transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
