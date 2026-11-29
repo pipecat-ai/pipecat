@@ -408,8 +408,18 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("-1°C", "*"), "-1 degree Celsius")
         self.assertEqual(await expand_units("-5°C", "*"), "-5 degrees Celsius")
         self.assertEqual(await expand_units("72 ° F", "*"), "72 degrees Fahrenheit")
+        # Lowercase scale letters are the same units; informal text often uses them.
+        self.assertEqual(
+            await expand_units("It is 25°c today", "*"), "It is 25 degrees Celsius today"
+        )
+        self.assertEqual(await expand_units("at 72°f", "*"), "at 72 degrees Fahrenheit")
+        self.assertEqual(await expand_units("72 °f", "*"), "72 degrees Fahrenheit")
+        self.assertEqual(await expand_units("1°c warmer", "*"), "1 degree Celsius warmer")
+        self.assertEqual(await expand_units("72 ° f", "*"), "72 degrees Fahrenheit")
         # A degree sign directly followed by another word is left alone.
         self.assertEqual(await expand_units("40°N", "*"), "40°N")
+        # A lowercase "c" that starts a longer word is not a Celsius scale letter.
+        self.assertEqual(await expand_units("25°celsius", "*"), "25°celsius")
         # Degrees-minutes coordinates are left alone.
         self.assertEqual(await expand_units("40°30′N", "*"), "40°30′N")
 

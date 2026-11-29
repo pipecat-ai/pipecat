@@ -87,9 +87,9 @@ _AMBIGUOUS_UNIT_RE = re.compile(
     r"(\d+(?:\.\d+)?)(" + "|".join(re.escape(u) for u in _sorted_ambiguous) + r")\b"
 )
 
-# Degrees: "25°C", "72 °F", "a 90° turn". The degree sign is not a word, so a TTS
+# Degrees: "25°C", "25°c", "72 °F", "a 90° turn". The degree sign is not a word, so a TTS
 # engine may skip it or read the scale letter on its own ("twenty-five C").
-_DEGREE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°(?:\s*([CF])(?![a-zA-Z])|(?![a-zA-Z\d]))")
+_DEGREE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°(?:\s*([CFcf])(?![a-zA-Z])|(?![a-zA-Z\d]))")
 _DEGREE_SCALES = {"C": " Celsius", "F": " Fahrenheit"}
 
 
@@ -124,7 +124,7 @@ async def expand_units(text: str, text_type: str | TextType) -> str:
     def _replace_degrees(match: re.Match) -> str:
         number = match.group(1)
         degrees = "degree" if number == "1" else "degrees"
-        return f"{number} {degrees}{_DEGREE_SCALES.get(match.group(2) or '', '')}"
+        return f"{number} {degrees}{_DEGREE_SCALES.get((match.group(2) or '').upper(), '')}"
 
     def _replace_rate(match: re.Match) -> str:
         return f"{_replace(match)} per {_PER_UNIT_MAP[match.group(3).lower()]}"
