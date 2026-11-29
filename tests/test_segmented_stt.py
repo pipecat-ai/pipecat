@@ -385,3 +385,24 @@ async def test_fully_muted_segment_skips_transcription_and_usage():
         if isinstance(d, STTUsageMetricsData)
     ]
     assert usage_data == []
+
+
+@pytest.mark.asyncio
+async def test_pre_mute_audio_is_cleared_before_fully_muted_segment():
+    service = _make_capturing_service(wants_wav=False, trailing_silence_secs=0)
+    pre_mute = bytes([1]) * 640
+    muted_speech = bytes([3]) * 640
+
+    await run_test(
+        service,
+        frames_to_send=[
+            InputAudioRawFrame(audio=pre_mute, sample_rate=SAMPLE_RATE, num_channels=1),
+            STTMuteFrame(mute=True),
+            VADUserStartedSpeakingFrame(),
+            InputAudioRawFrame(audio=muted_speech, sample_rate=SAMPLE_RATE, num_channels=1),
+            VADUserStoppedSpeakingFrame(),
+            STTMuteFrame(mute=False),
+        ],
+    )
+
+    assert service.captured == []

@@ -42,6 +42,15 @@ class SpeechSegmentBuffer:
         self._buffer = bytearray()
         self._speaking = False
 
+    @property
+    def is_speaking(self) -> bool:
+        """Whether a speech segment is currently open."""
+        return self._speaking
+
+    def clear(self):
+        """Discard any buffered audio without changing the speaking state."""
+        self._buffer.clear()
+
     def set_sample_rate(self, sample_rate: int):
         """Set the sample rate of the audio to come.
 

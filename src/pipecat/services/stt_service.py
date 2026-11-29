@@ -1274,6 +1274,11 @@ class SegmentedSTTService(STTService):
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             await self._handle_user_stopped_speaking(frame)
 
+    async def _handle_stt_mute(self, frame: STTMuteFrame):
+        await super()._handle_stt_mute(frame)
+        if frame.mute and not self._speech_buffer.is_speaking:
+            self._speech_buffer.clear()
+
     async def _handle_user_started_speaking(self, frame: VADUserStartedSpeakingFrame):
         self._speech_buffer.start()
         self._segment_count += 1
