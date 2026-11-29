@@ -406,3 +406,14 @@ async def test_a_muted_turn_is_not_sent_as_trailing_silence():
     await run_test(service, frames_to_send=_muted_turn())
 
     assert service.captured == []
+
+
+@pytest.mark.asyncio
+async def test_a_muted_turn_leaves_the_transcript_before_it_finalized():
+    # The earlier segment is still being transcribed when the muted turn ends.
+    service = _make_capturing_service(transcribe_secs=0.2, trailing_silence_secs=0)
+
+    received_down, _ = await run_test(service, frames_to_send=_segment_frames() + _muted_turn())
+
+    finalized = [f.finalized for f in received_down if isinstance(f, TranscriptionFrame)]
+    assert finalized == [True]

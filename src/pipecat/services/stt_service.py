@@ -1288,8 +1288,10 @@ class SegmentedSTTService(STTService):
         segment = self._speech_buffer.stop()
 
         # No audio was kept, e.g. the whole turn was spoken while muted. The
-        # trailing silence alone is nothing to transcribe.
+        # trailing silence alone is nothing to transcribe, and with no segment
+        # queued for this turn, the one before it is still the latest.
         if not segment:
+            self._segment_count -= 1
             return
 
         # A service that can no longer work can't transcribe this segment.
