@@ -246,6 +246,11 @@ class BaseWhisperSTTService(SegmentedSTTService):
         self._include_prob_metrics = include_prob_metrics
         self._push_empty_transcripts = push_empty_transcripts
 
+    async def cleanup(self):
+        """Release STT resources and close the OpenAI-compatible client."""
+        await super().cleanup()
+        await self._client.close()
+
     def can_generate_metrics(self) -> bool:
         """Whether this service can generate processing metrics.
 
