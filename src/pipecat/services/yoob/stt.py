@@ -77,7 +77,8 @@ class YoobSTTService(WebsocketSTTService):
             base_url: Defaults to ``YOOB_BASE_URL`` or https://tts-api.yoob.com/v1.
             sample_rate: Input rate. Defaults to the pipeline's; audio is resampled to 16 kHz.
             settings: Runtime settings: model (``yoob-asr-turbo-v1``, the default and fastest, or
-                ``yoob-asr-pro-v1``, the most accurate) and language. Changing either reconnects.
+                ``yoob-asr-pro-v1``, the Pro streaming add-on, less accurate than a Pro file) and language.
+                Changing either reconnects.
             ttfs_p99_latency: P99 time from speech end to final transcript, in seconds.
             **kwargs: Passed to ``WebsocketSTTService``.
         """
