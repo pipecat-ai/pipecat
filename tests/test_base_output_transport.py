@@ -731,14 +731,17 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             written = self._written(transport)
             samples = np.frombuffer(written, dtype=np.int16)
-            # Every input sample is accounted for: the resampler's output for
-            # the whole clip, plus the tail its filter still held, flushed by
-            # the TTSStoppedFrame and padded to a whole chunk with silence.
+            # The flushed tail is what the fix protects: without it only the
+            # pre-queued chunks are written — exactly `expected` samples —
+            # while with it the tail lands after them, so strictly more than
+            # the clip itself is written. The whole clip (960) plus the tail
+            # (58 with the real sinc filter; a few ms with any streaming
+            # filter) padded to a whole chunk bounds the top end.
             # (The filter's attack ramp means the tone value itself only shows
             # up in part of the output, so assert on the length, not values.)
             expected = in_samples * 8000 // 24000
-            self.assertGreaterEqual(len(samples), expected)
-            self.assertLessEqual(len(samples), expected + 2 * 320)
+            self.assertGreater(len(samples), expected)
+            self.assertLessEqual(len(samples), expected + 320)
         finally:
             await transport.cancel(CancelFrame())
 
