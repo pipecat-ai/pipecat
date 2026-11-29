@@ -452,21 +452,6 @@ async def test_sip_refer_refuses_headers_in_both_places():
     connection.transfer.assert_awaited_once_with("sip:9197@x.com?X-A=1")
 
 
-@pytest.mark.asyncio
-async def test_attended_transfer_refuses_sip_headers():
-    transport, connection = make_transport()
-    set_active_call(connection, handle=7)
-    transport._dial_in_session_id = "7"
-    connection.consult_connection = Mock()
-
-    error = await transport.sip_attended_transfer(
-        {"toEndPoint": "sip:9197@x.com", "sipHeaders": {"X-Case": "1"}}
-    )
-
-    assert "not supported on an attended transfer" in error
-    connection.consult_connection.assert_not_called()
-
-
 def _fake_consult():
     consult = Mock()
     consult.connect = AsyncMock()
@@ -506,6 +491,45 @@ async def test_sip_attended_transfer_dials_consult_then_splices():
     consult.wait_established.assert_awaited_once()
     connection.attended_transfer.assert_awaited_once_with(consult)
     consult.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sip_attended_transfer_sends_sip_headers_on_the_consult_call():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.attended_transfer = AsyncMock()
+    consult = _fake_consult()
+    connection.consult_connection = Mock(return_value=consult)
+
+    headers = {"User-to-User": "56a390f3;encoding=hex", "X-Case": "1234"}
+    settings = {"toEndPoint": "sip:9196@example.com", "sipHeaders": headers}
+    assert await transport.sip_attended_transfer(settings) is None
+
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=headers)
+    connection.attended_transfer.assert_awaited_once_with(consult)
+
+    # An empty dict is the same as no headers.
+    consult.dial.reset_mock()
+    settings = {"toEndPoint": "sip:9196@example.com", "sipHeaders": {}}
+    assert await transport.sip_attended_transfer(settings) is None
+    consult.dial.assert_awaited_once_with("sip:9196@example.com")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sip_headers", ["X-Case: 1", {"X-Case": 1}])
+async def test_sip_attended_transfer_refuses_malformed_sip_headers(sip_headers):
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.consult_connection = Mock()
+
+    error = await transport.sip_attended_transfer(
+        {"toEndPoint": "sip:9196@example.com", "sipHeaders": sip_headers}
+    )
+
+    assert error == "sipHeaders must be a dict of header names to string values"
+    connection.consult_connection.assert_not_called()
 
 
 @pytest.mark.asyncio

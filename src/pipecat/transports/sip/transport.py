@@ -836,16 +836,15 @@ class SIPTransport(BaseTransport):
 
         Args:
             settings: ``toEndPoint`` (the target URI); optional ``sessionId``
-                (the leg to transfer; defaults to the active call).
-                ``sipHeaders`` is refused: an attended transfer carries no
-                context to the target.
+                (the leg to transfer; defaults to the active call) and
+                ``sipHeaders`` (header names to string values), sent on the
+                consultation call so the target has the call's context when
+                it rings.
 
         Returns:
             An error description, or None on success.
         """
         settings = settings or {}
-        if settings.get("sipHeaders"):
-            return "sipHeaders is not supported on an attended transfer; use sip_refer"
         session_id = (
             settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
         )
@@ -856,13 +855,22 @@ class SIPTransport(BaseTransport):
         to_end_point = settings.get("toEndPoint")
         if not to_end_point:
             return "Can't transfer SIP call if 'toEndPoint' is not set"
+        sip_headers = settings.get("sipHeaders")
+        if sip_headers is not None and (
+            not isinstance(sip_headers, dict)
+            or not all(isinstance(value, str) for value in sip_headers.values())
+        ):
+            return "sipHeaders must be a dict of header names to string values"
         # The consult leg is a sibling connection on the same account (a shared,
         # already-registered UA); it is dialed, spliced, and torn down entirely
         # within this call, so the bot never addresses it directly.
         consult = self._connection.consult_connection()
         try:
             await consult.connect()
-            await consult.dial(to_end_point)
+            if sip_headers:
+                await consult.dial(to_end_point, headers=sip_headers)
+            else:
+                await consult.dial(to_end_point)
             await consult.wait_established()
         except Exception as e:
             # The splice never started, so the active call is untouched.
