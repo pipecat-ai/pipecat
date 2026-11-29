@@ -517,6 +517,74 @@ class TestDroppedOutputTrack(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.write.done())
 
 
+class TestRestartPeerConnection(unittest.IsolatedAsyncioTestCase):
+    """A `restart_pc` reconnect moves the media to a new peer connection for the same client."""
+
+    async def test_restart_pc_keeps_the_client_connected(self):
+        from aiortc import RTCSessionDescription
+        from aiortc.mediastreams import AudioStreamTrack
+
+        connected = AsyncMock()
+        disconnected = AsyncMock()
+        connection = SmallWebRTCConnection()
+        client = SmallWebRTCClient(
+            connection,
+            SmallWebRTCCallbacks(
+                on_app_message=_noop,
+                on_client_connected=connected,
+                on_client_disconnected=disconnected,
+                on_track_status=_noop,
+            ),
+        )
+        peers = []
+
+        async def offer(restart_pc=False):
+            peer, _screen = _browser_like_client()
+            peer.getTransceivers()[0].sender.replaceTrack(AudioStreamTrack())
+            peers.append(peer)
+            await peer.setLocalDescription(await peer.createOffer())
+            sdp, sdp_type = peer.localDescription.sdp, peer.localDescription.type
+            if restart_pc:
+                await connection.renegotiate(sdp=sdp, type=sdp_type, restart_pc=True)
+            else:
+                await connection.initialize(sdp=sdp, type=sdp_type)
+            answer = connection.get_answer()
+            await peer.setRemoteDescription(
+                RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
+            )
+
+        async def read_audio_frame():
+            async for frame in client.read_audio_frame():
+                return frame
+
+        try:
+            await offer()
+            params = TransportParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                audio_in_sample_rate=16000,
+                audio_out_sample_rate=16000,
+            )
+            await client.setup(params, MagicMock())
+            await client.connect()
+            self.assertIsNotNone(await asyncio.wait_for(read_audio_frame(), 10))
+
+            await offer(restart_pc=True)
+            await peers[0].close()
+
+            self.assertIsNotNone(await asyncio.wait_for(read_audio_frame(), 10))
+            self.assertIsNotNone(client._audio_output_track)
+            self.assertIs(
+                connection.pc.getTransceivers()[0].sender.track, client._audio_output_track
+            )
+            self.assertEqual(connected.await_count, 1)
+            disconnected.assert_not_awaited()
+        finally:
+            await connection.disconnect()
+            for peer in peers:
+                await peer.close()
+
+
 class TestSmallWebRTCTransportNames(unittest.TestCase):
     def test_input_and_output_processors_take_their_own_names(self):
         transport = SmallWebRTCTransport(
