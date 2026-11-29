@@ -120,6 +120,7 @@ class LLMWorker(PipelineWorker):
         self._defer_tool_frames = defer_tool_frames
         self._tool_call_inflight: int = 0
         self._active_tool_calls: set[object] = set()
+        self._flushing: bool = False
         self._deferred_frames: deque[tuple[Frame, FrameDirection]] = deque()
         # A handover or ending a tool asked for, held until its call is done.
         self._pending_handover: Callable[[], Awaitable[None]] | None = None
@@ -190,7 +191,11 @@ class LLMWorker(PipelineWorker):
             self._defer_tool_frames
             and in_tool is not None
             and in_tool[0] is self
-            and in_tool[1] in self._active_tool_calls
+            and (
+                in_tool[1] in self._active_tool_calls
+                or self._tool_call_inflight > 0
+                or self._flushing
+            )
             and not self._closing
         ):
             self._deferred_frames.append((frame, direction))
@@ -366,17 +371,20 @@ class LLMWorker(PipelineWorker):
         return wrapper
 
     async def _flush_deferred_frames(self) -> None:
-        frames = list(self._deferred_frames)
-        self._deferred_frames.clear()
+        self._flushing = True
+        try:
+            while self._deferred_frames:
+                frames = list(self._deferred_frames)
+                self._deferred_frames.clear()
 
-        # Held frames go back in behind the function call result, so wait for
-        # that to be processed first. With nothing held there is nothing to
-        # order, and the round-trip would buy nothing.
-        if frames:
-            await self.flush_pipeline()
+                # Held frames go back in behind the function call result, so wait for
+                # that to be processed first.
+                await self.flush_pipeline()
 
-        for frame, direction in await self.process_deferred_tool_frames(frames):
-            await self.queue_frame(frame, direction)
+                for frame, direction in await self.process_deferred_tool_frames(frames):
+                    await super().queue_frame(frame, direction)
+        finally:
+            self._flushing = False
 
     async def _finish_function_call(
         self,

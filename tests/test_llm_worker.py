@@ -380,6 +380,95 @@ class TestToolCallTracking(unittest.IsolatedAsyncioTestCase):
         self.assertIs(delivered[0][0], bg_frame)
         self.assertEqual(len(worker._deferred_frames), 0)
 
+    async def test_task_frame_while_other_call_runs_keeps_order(self):
+        """A background task's frame stays ordered behind held frames while another tool is still running."""
+        worker = self._track(_create_worker())
+        stock_done = asyncio.Event()
+        send_second = asyncio.Event()
+        bg_task: asyncio.Task | None = None
+        first_frame = _make_frame("1: order found")
+        second_frame = _make_frame("2: order shipped")
+
+        @tool
+        async def track_order(self, params):
+            """Queues an initial frame and starts a background task that queues a follow-up."""
+            nonlocal bg_task
+
+            async def _background():
+                await self.queue_frame(first_frame)
+                await send_second.wait()
+                await self.queue_frame(second_frame)
+
+            bg_task = asyncio.create_task(_background())
+            await asyncio.sleep(0)
+
+        @tool
+        async def check_stock(self, params):
+            """Remains in flight until released."""
+            await stock_done.wait()
+
+        stock_task = asyncio.create_task(
+            worker._track_tool_call(check_stock.__get__(worker))(MagicMock())
+        )
+        await asyncio.sleep(0)
+        await worker._track_tool_call(track_order.__get__(worker))(MagicMock())
+
+        # track_order returned, check_stock is still in flight
+        send_second.set()
+        assert bg_task is not None
+        await bg_task
+
+        # Neither frame should be delivered out of order before check_stock finishes
+        self.assertEqual(_get_delivered_frames(worker), [])
+
+        stock_done.set()
+        await stock_task
+
+        delivered = _get_delivered_frames(worker)
+        self.assertEqual([f for f, _ in delivered], [first_frame, second_frame])
+        self.assertEqual(len(worker._deferred_frames), 0)
+
+    async def test_task_frame_during_flush_keeps_order(self):
+        """A background task's frame queued while _flush_deferred_frames awaits flush_pipeline stays ordered."""
+        worker = self._track(_create_worker())
+        flush_entered = asyncio.Event()
+        release_flush = asyncio.Event()
+        bg_task: asyncio.Task | None = None
+        first_frame = _make_frame("1: first")
+        second_frame = _make_frame("2: during flush")
+        flush_calls = 0
+
+        async def controlled_flush(timeout=None):
+            nonlocal flush_calls
+            flush_calls += 1
+            if flush_calls == 1:
+                flush_entered.set()
+                await release_flush.wait()
+            return True
+
+        worker.flush_pipeline = controlled_flush
+
+        @tool
+        async def start_job(self, params):
+            """Queues a frame and spawns a task that queues another during the flush."""
+            nonlocal bg_task
+            await self.queue_frame(first_frame)
+
+            async def _background():
+                await flush_entered.wait()
+                await self.queue_frame(second_frame)
+                release_flush.set()
+
+            bg_task = asyncio.create_task(_background())
+
+        await worker._track_tool_call(start_job.__get__(worker))(MagicMock())
+        assert bg_task is not None
+        await bg_task
+
+        delivered = _get_delivered_frames(worker)
+        self.assertEqual([f for f, _ in delivered], [first_frame, second_frame])
+        self.assertEqual(len(worker._deferred_frames), 0)
+
 
 class TestPipelineWorkerArguments(unittest.TestCase):
     def _llm(self):
