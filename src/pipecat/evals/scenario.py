@@ -23,7 +23,7 @@ and a scenario's keys say which kind it is:
     a *rubric*: what a simulation is judged on, without the caller, to judge a
     conversation the harness didn't drive, such as a production call
     (:class:`~pipecat.evals.simulation.EvalRubric`). It has nothing to run, so
-    ``pipecat eval run`` and ``pipecat eval suite`` skip it.
+    ``pipecat eval run`` skips it.
 
 They carry the same ``user:`` and ``judge:`` blocks
 (:mod:`pipecat.evals.scenario_config`), a rubric only the judge's. A file is

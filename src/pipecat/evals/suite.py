@@ -9,7 +9,7 @@
 An :class:`EvalManifest` lists bots to spawn and the scenarios to run
 against each, scripted and simulated alike. An :class:`EvalSuite` runs
 each bot on its own port with the dev runner and drives it with the harness
-in a subprocess, several at a time. ``pipecat eval suite`` is the
+in a subprocess, several at a time. ``pipecat eval run <manifest>`` is the
 CLI in front of it; the release evals are a manifest plus that command.
 
 Manifest format (YAML)::
