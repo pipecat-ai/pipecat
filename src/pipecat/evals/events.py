@@ -88,7 +88,10 @@ rest depends on the type:
                                 arguments as reported, or ``{}``
 ``function_call_stopped``       ``name``, as above; ``args``, holding
                                 ``tool_call_id`` and ``cancelled``
-``llm_marker``                  ``text``, ``kind``, ``raw``, ``markers``
+``llm_marker``                  ``text``, the marker's text, which may be empty;
+                                ``kind``, as the bot reports it, or ``None``;
+                                ``raw``, the response's raw text; and
+                                ``markers``, a list
 ``image``                       ``width``, ``height``, ``format``
 ``metrics``                     ``data``, the measurements grouped by kind
 ``server_message``              ``data``, ``text``
@@ -98,8 +101,12 @@ rest depends on the type:
 ``expression``                  ``text``
 ==============================  ==============================================
 
-``bot_started_speaking``, ``bot_stopped_speaking``, the VAD events,
-``llm_started`` and ``bot_interrupted`` have no further keys. The harness adds events of its own to the stream: ``bot_ended``
+``bot_started_speaking``, ``bot_stopped_speaking``, ``user_started_speaking``,
+``user_stopped_speaking``, ``vad_user_started_speaking``,
+``vad_user_stopped_speaking``, ``llm_started`` and ``bot_interrupted`` have no
+further keys.
+
+The harness adds events of its own to the stream: ``bot_ended``
 when the bot closes the connection; ``harness_error``, with ``text``, the
 error, when the harness's pipeline reports one; and in a simulation
 ``persona_turn``, with ``text``, the words sent to the bot, and ``end_call``,
