@@ -147,6 +147,8 @@ class AudioBufferProcessor(FrameProcessor):
 
         self._input_resampler = create_stream_resampler()
         self._output_resampler = create_stream_resampler()
+        self._input_resampler_rates: tuple[int, int] | None = None
+        self._output_resampler_rates: tuple[int, int] | None = None
         self._last_user_buffer_update_time: float | None = None
         self._last_bot_buffer_update_time: float | None = None
 
@@ -600,12 +602,16 @@ class AudioBufferProcessor(FrameProcessor):
 
     async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
         """Resample audio frame to the target sample rate."""
-        return await self._input_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        rates = (frame.sample_rate, self._sample_rate)
+        if self._input_resampler_rates is not None and self._input_resampler_rates != rates:
+            self._input_resampler = create_stream_resampler()
+        self._input_resampler_rates = rates
+        return await self._input_resampler.resample(frame.audio, *rates)
 
     async def _resample_output_audio(self, frame: OutputAudioRawFrame) -> bytes:
         """Resample audio frame to the target sample rate."""
-        return await self._output_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        rates = (frame.sample_rate, self._sample_rate)
+        if self._output_resampler_rates is not None and self._output_resampler_rates != rates:
+            self._output_resampler = create_stream_resampler()
+        self._output_resampler_rates = rates
+        return await self._output_resampler.resample(frame.audio, *rates)
