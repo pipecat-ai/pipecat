@@ -454,6 +454,17 @@
       "location": "pipecat/classifiers/jev/client.py"
     },
     {
+      "subject": "suite",
+      "module": "pipecat.cli.commands.eval",
+      "kind": "function",
+      "deprecated_in": "1.17.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "pipecat eval run <manifest>",
+      "message": "Use ``pipecat eval run <manifest>`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/cli/commands/eval.py"
+    },
+    {
       "subject": "pipecat.evals.harness",
       "module": "pipecat.evals.harness",
       "kind": "module",
