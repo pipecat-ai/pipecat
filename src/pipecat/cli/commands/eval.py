@@ -33,6 +33,14 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from pipecat.evals.authoring import (
+    KINDS,
+    DraftError,
+    conversation_turns,
+    draft_scenario_file,
+    drafting_llm,
+    load_conversation,
+)
 from pipecat.evals.discovery import discover, discovery_roots, resolve
 from pipecat.evals.results import (
     EvalProgress,
@@ -1163,6 +1171,75 @@ def list_scenarios(
         elif entry.error:
             line += f"  ({entry.error})"
         print(line)
+
+
+#
+# `pipecat eval import` — draft a scenario file from a saved conversation.
+#
+
+
+@eval_app.command("import")
+def import_cmd(
+    conversation: Path = typer.Argument(
+        ...,
+        help="Conversation file to draft from: a run's <stem>.conversation.json, or the "
+        "same format saved from a real call.",
+    ),
+    output: Path = typer.Option(..., "-o", "--output", help="Scenario YAML file to write."),
+    kind: str = typer.Option(
+        "scripted",
+        "--kind",
+        help="What to draft: scripted (replay the user's turns), simulation (persona, goal, "
+        "success), or both (two scenarios in one file).",
+    ),
+    focus: str = typer.Option(
+        None, "--focus", help="What went wrong in the conversation; steers the drafted assertions."
+    ),
+    judge_config: Path = typer.Option(
+        None,
+        "--judge-config",
+        help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
+        "assertions (default: the default judge's local Ollama model).",
+    ),
+) -> None:
+    """Draft a scenario file from a saved conversation.
+
+    A scripted draft replays the user's turns verbatim, expects each call the
+    bot made, and carries an LLM-drafted ``eval:`` criterion per bot reply. A
+    simulation draft gets an LLM-drafted persona, goal, success and metrics.
+    Review every drafted assertion before first run. Exits 1 when drafting fails,
+    writing no file.
+    """
+    logger.remove()
+    if kind not in KINDS:
+        raise typer.BadParameter(f"must be one of {', '.join(KINDS)}", param_hint="--kind")
+    try:
+        conversation_turns(load_conversation(conversation))
+    except (ValueError, OSError) as e:
+        raise typer.BadParameter(str(e), param_hint="CONVERSATION")
+    try:
+        llm = drafting_llm(judge_config)
+    except (ValueError, OSError, ImportError, AttributeError) as e:
+        raise typer.BadParameter(str(e), param_hint="--judge-config")
+
+    try:
+        written = asyncio.run(
+            draft_scenario_file(conversation, output, kind=kind, focus=focus, llm=llm)
+        )
+    except DraftError as e:
+        print(f"Drafting failed, no file written: {e}")
+        raise typer.Exit(code=1)
+
+    try:
+        loaded = EvalScenarioFile.load(written)
+    except ValueError as e:
+        print(f"Wrote {written}, but it does not load: {e}")
+        raise typer.Exit(code=1)
+    print(f"Wrote {written}: {', '.join(scenario.name for scenario in loaded)}")
+    print()
+    print("Review every drafted assertion, then run it:")
+    print(f"  $EDITOR {written}")
+    print(f"  pipecat eval run {written} --bot bot.py")
 
 
 #
