@@ -112,6 +112,32 @@ async def test_a_reply_that_finished_is_not_reported_as_filtered():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["content_filter", "tool_calls"])
+async def test_only_an_unfiltered_reply_dispatches_tool_calls(finish_reason):
+    tool_call = SimpleNamespace(
+        index=0,
+        id="call_1",
+        function=SimpleNamespace(name="lookup", arguments='{"query": "test"}'),
+    )
+    chunk = _text_chunk("")
+    chunk.choices[0].delta.tool_calls = [tool_call]
+    service = _service([chunk, _finish_chunk(finish_reason)])
+    service.stop_ttfat_metrics = AsyncMock()
+    service.run_function_calls = AsyncMock()
+
+    with patch.object(FrameProcessor, "push_error", AsyncMock()):
+        await service._process_context(_context())
+
+    if finish_reason == "content_filter":
+        service.run_function_calls.assert_not_awaited()
+    else:
+        service.run_function_calls.assert_awaited_once()
+        (call,) = service.run_function_calls.await_args.args[0]
+        assert call.function_name == "lookup"
+        assert call.arguments == {"query": "test"}
+
+
+@pytest.mark.asyncio
 async def test_run_inference_raises_on_a_filtered_reply():
     """The one-shot path has no frame pipeline to report through, so it raises."""
     service = _service([])

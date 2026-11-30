@@ -679,6 +679,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                 exception=ContentFilterFinishReasonError(),
                 category=ErrorCategory.CONTENT_FILTERED,
             )
+            return
 
         # if we got a function name and arguments, check to see if it's a function with
         # a registered handler. If so, run the registered callback, save the result to
