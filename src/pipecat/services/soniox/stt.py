@@ -138,28 +138,35 @@ class SonioxInputParams(BaseModel):
     client_reference_id: str | None = None
 
 
-def _split_agent_text(text: str, max_bytes: int = _AGENT_TEXT_MAX_BYTES) -> list[str]:
-    """Split agent text into pieces of at most ``max_bytes`` bytes of UTF-8.
+def _split_agent_text(text: str) -> list[str]:
+    """Split agent text into pieces Soniox accepts as messages of one segment.
 
-    Each piece but the last ends after a space where it has one, so words stay
+    Each piece holds at most ``_AGENT_TEXT_MAX_BYTES`` bytes of UTF-8. Each
+    piece but the last ends after whitespace where it has some, so words stay
     whole, and a word longer than the limit is cut between characters. Joined,
-    the pieces are the text.
+    the pieces are the text, which is how Soniox reads the messages of a
+    segment.
 
     Args:
         text: The text to split.
-        max_bytes: The most bytes of UTF-8 in a piece.
 
     Returns:
         The pieces, in order: one for text within the limit, including empty text.
     """
     pieces = []
-    while len(text.encode("utf-8")) > max_bytes:
-        piece = text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
-        space = piece.rfind(" ")
-        if space > 0:
-            piece = piece[: space + 1]
+    encoded = text.encode("utf-8")
+    while len(encoded) > _AGENT_TEXT_MAX_BYTES:
+        # The longest run of whole characters within the limit: decoding drops
+        # the character the byte limit cuts through.
+        piece = encoded[:_AGENT_TEXT_MAX_BYTES].decode("utf-8", errors="ignore")
+        end = len(piece)
+        while end > 1 and not piece[end - 1].isspace():
+            end -= 1
+        if end > 1:
+            piece = piece[:end]
         pieces.append(piece)
         text = text[len(piece) :]
+        encoded = text.encode("utf-8")
     pieces.append(text)
     return pieces
 

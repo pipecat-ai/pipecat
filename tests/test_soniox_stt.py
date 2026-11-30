@@ -1018,9 +1018,53 @@ async def test_long_assistant_turn_goes_out_as_messages_within_the_limit(reply):
 def test_split_agent_text_keeps_short_text_and_cuts_a_long_word_between_characters():
     assert _split_agent_text("Lekadol is in stock.") == ["Lekadol is in stock."]
     assert _split_agent_text("") == [""]
+    # The limit is inclusive.
+    assert _split_agent_text("a" * 1000) == ["a" * 1000]
+    assert _split_agent_text("a" * 1001) == ["a" * 1000, "a"]
     assert _split_agent_text("a" * 2500) == ["a" * 1000, "a" * 1000, "a" * 500]
-    # A cut never splits a character: 334 three-byte letters are 1,002 bytes.
+    # A cut never splits a character: 334 three-byte letters are 1,002 bytes,
+    # and 251 four-byte emoji are 1,004.
     assert _split_agent_text("न" * 334) == ["न" * 333, "न"]
+    assert _split_agent_text("😀" * 251) == ["😀" * 250, "😀"]
+
+
+@pytest.mark.parametrize("whitespace", [" ", "\n", "\t", "　"])
+def test_split_agent_text_ends_a_piece_after_any_whitespace(whitespace):
+    text = "a" * 600 + whitespace + "b" * 600
+
+    assert _split_agent_text(text) == ["a" * 600 + whitespace, "b" * 600]
+
+
+def test_split_agent_text_ignores_whitespace_that_would_leave_an_empty_piece():
+    # Ending the first piece after its leading space would send one character.
+    text = " " + "a" * 1200
+
+    assert _split_agent_text(text) == [" " + "a" * 999, "a" * 201]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_agent_text_send_stops_the_rest_of_the_text():
+    service, _ = _connected_service()
+    websocket = _FakeWebsocket([], send_side_effect=ConnectionResetError("send failed"))
+    service._websocket = websocket
+
+    await service._process_assistant_turn("word " * 500)
+
+    websocket.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_agent_text_stops_when_the_socket_closes_between_messages():
+    service, websocket = _connected_service()
+
+    async def close_after_send(_):
+        websocket.state = State.CLOSED
+
+    websocket.send.side_effect = close_after_send
+
+    await service._process_assistant_turn("word " * 500)
+
+    websocket.send.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -1261,6 +1305,24 @@ async def test_agent_text_still_sends_text_from_a_tts_without_word_timestamps():
         " And another.",
     ]
     assert service._warned_untimed_text
+
+
+@pytest.mark.asyncio
+async def test_agent_text_sends_a_long_untimed_sentence_as_messages_within_the_limit():
+    service, observer, websocket = _agent_text_service()
+    # A TTS without word timestamps reports whole sentences, which can be long.
+    sentence = "नमस्ते आपका ऑर्डर कल पहुंच जाएगा " * 12
+
+    await observer.on_push_frame(_pushed(_word(sentence, pts=None)))
+    await observer.on_push_frame(_pushed(BotStoppedSpeakingFrame()))
+
+    sent = [json.loads(p) for p in _sent_payloads(websocket)]
+    assert len(sent) > 2
+    assert all(len(m["text"].encode("utf-8")) <= 1000 for m in sent)
+    # The sentence stays in the open segment; stopping closes it.
+    assert "".join(m["text"] for m in sent) == sentence
+    assert [m["end_of_segment"] for m in sent] == [False] * (len(sent) - 1) + [True]
+    assert sent[-1]["text"] == ""
 
 
 @pytest.mark.asyncio
