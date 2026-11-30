@@ -97,6 +97,7 @@ IMPORTS = {
     "baseten_llm": ["from pipecat.services.baseten.llm import BasetenLLMService"],
     "cerebras_llm": ["from pipecat.services.cerebras.llm import CerebrasLLMService"],
     "crusoe_llm": ["from pipecat.services.crusoe.llm import CrusoeLLMService"],
+    "deepgram_llm": ["from pipecat.services.deepgram.llm import DeepgramLLMService"],
     "deepseek_llm": ["from pipecat.services.deepseek.llm import DeepSeekLLMService"],
     "fireworks_llm": ["from pipecat.services.fireworks.llm import FireworksLLMService"],
     "google_gemini_llm": ["from pipecat.services.google.llm import GoogleLLMService"],
