@@ -51,12 +51,16 @@ from pipecat.evals.scenario import (
 from pipecat.evals.session import DEFAULT_BOT_READY_TIMEOUT_S, EvalSession, EvalSessionParams
 from pipecat.evals.simulation_judge import EvalSimulationJudge
 from pipecat.evals.suite import (
+    DEFAULT_BASE_PORT,
+    DEFAULT_SPAWN,
     SCENARIO_SUFFIXES,
     EvalManifest,
     EvalRun,
     EvalSuite,
     capture_pipeline_logs,
     is_manifest_file,
+    spawn_bot,
+    stop_bot,
 )
 from pipecat.utils.deprecation import warn_deprecated
 
@@ -254,8 +258,10 @@ def _expand_scenario_paths(paths: list[Path]) -> list[Path]:
     return expanded
 
 
-def _build_scenario_runs(paths: list[Path], bot_url: str) -> list[EvalRun]:
+def _build_scenario_runs(paths: list[Path], bot_url: str, name: str | None = None) -> list[EvalRun]:
     """Build an EvalRun per scenario in each file, scripted or a simulation, run against ``bot_url``.
+
+    ``name`` labels every run in place of ``bot_url``.
 
     A file that fails to load becomes an EvalRun already marked done with an
     error, so it shows in the dashboard and the final tally like any other failure.
@@ -265,7 +271,9 @@ def _build_scenario_runs(paths: list[Path], bot_url: str) -> list[EvalRun]:
         try:
             file = EvalScenarioFile.load(path)
         except (ValueError, FileNotFoundError) as e:
-            run = EvalRun(bot=bot_url, scenario=path.stem, scenario_path=path, bot_url=bot_url)
+            run = EvalRun(
+                bot=bot_url, name=name, scenario=path.stem, scenario_path=path, bot_url=bot_url
+            )
             run.status = "done"
             run.error = f"failed to load: {e}"
             runs.append(run)
@@ -282,6 +290,7 @@ def _build_scenario_runs(paths: list[Path], bot_url: str) -> list[EvalRun]:
             runs.append(
                 EvalRun(
                     bot=bot_url,
+                    name=name,
                     scenario=loaded.name,
                     loaded=loaded,
                     scenario_path=path,
@@ -427,6 +436,35 @@ async def _run_scenarios_all(
             _print_eval_line(run, show_attempt=grouped)
 
 
+async def _run_scenarios_with_bot(
+    runs: list[EvalRun],
+    *,
+    bot: Path,
+    port: int,
+    runner_body: Path | None,
+    logs_dir: str,
+    **kwargs,
+) -> None:
+    """Spawn ``bot`` on ``port``, run scenarios against it, then stop it.
+
+    Bot output goes to ``<logs-dir>/<bot stem>.log``. Harness's connect retry and
+    ``--bot-ready-timeout`` cover bot startup.
+    """
+    Path(logs_dir).mkdir(parents=True, exist_ok=True)
+    proc = await spawn_bot(
+        spawn_template=DEFAULT_SPAWN,
+        python=sys.executable,
+        bot_path=bot,
+        port=port,
+        log_path=Path(logs_dir) / f"{bot.stem}.log",
+        runner_body_path=runner_body,
+    )
+    try:
+        await _run_scenarios_all(runs, logs_dir=logs_dir, **kwargs)
+    finally:
+        await stop_bot(proc)
+
+
 # Options that apply only to a manifest, by parameter name.
 _MANIFEST_OPTIONS = {
     "pattern": "--pattern",
@@ -445,6 +483,9 @@ _MANIFEST_OPTIONS = {
 # Options that apply only to scenarios run against a fixed bot, by parameter name.
 _SCENARIO_OPTIONS = {
     "bot_url": "--bot-url",
+    "bot": "--bot",
+    "port": "--port",
+    "runner_body": "--runner-body",
     "record_dir": "--record-dir",
     "logs_dir": "--logs-dir",
     "stop_bot": "--stop-bot",
@@ -475,6 +516,21 @@ def run(
         "ws://localhost:7860/ws",
         "--bot-url",
         help="WebSocket URL of the bot: the dev runner's /ws route, or a Pipecat Cloud session's.",
+    ),
+    bot: Path = typer.Option(
+        None,
+        "--bot",
+        help="Bot file to spawn for the scenarios (`python <bot> --port <port>`), "
+        "in place of connecting to --bot-url; its output goes to <logs-dir>/<bot>.log.",
+    ),
+    port: int = typer.Option(
+        DEFAULT_BASE_PORT, "--port", help="With --bot: port the spawned bot listens on."
+    ),
+    runner_body: Path = typer.Option(
+        None,
+        "--runner-body",
+        help="With --bot: body file passed to the bot as --runner-body; its directory "
+        "is the bot's working directory.",
     ),
     verbose: bool = typer.Option(
         False,
@@ -592,10 +648,10 @@ def run(
         None, "--python", help="Manifest only: override manifest python interpreter."
     ),
 ) -> None:
-    """Run scenarios against an already-running bot, or a manifest's bots.
+    """Run scenarios against one bot, or a manifest's bots.
 
     Scenario files (scripted or simulations) run as a one-bot suite against
-    ``--bot-url``: configs are printed up front, then a live dashboard (or
+    ``--bot-url``, or against ``--bot``, a bot file spawned for the run: configs are printed up front, then a live dashboard (or
     streamed lines when piped / ``--verbose``) shows each scenario's status and
     timing, the running tally, and the total time. A simulation runs once unless
     ``-r`` repeats it.
@@ -647,11 +703,33 @@ def run(
             f"{', '.join(given)} applies only to a manifest.", param_hint=given[0]
         )
 
+    given = _given_options(ctx, {"port": "--port", "runner_body": "--runner-body"})
+    if bot is None and given:
+        raise typer.BadParameter(f"{given[0]} applies only with --bot.", param_hint=given[0])
+    if bot is not None:
+        if _given_options(ctx, {"bot_url": "--bot-url"}):
+            raise typer.BadParameter("pass --bot or --bot-url, not both.", param_hint="--bot-url")
+        if not bot.is_file():
+            raise typer.BadParameter(f"bot not found: {bot}", param_hint="--bot")
+        bot = bot.resolve()
+        if runner_body is not None:
+            if not runner_body.is_file():
+                raise typer.BadParameter(
+                    f"body not found: {runner_body}", param_hint="--runner-body"
+                )
+            runner_body = runner_body.resolve()
+        bot_url = f"ws://localhost:{port}/ws"
+
     # pipecat's own logs are captured to <scenario>.debug.log under --debug; either
     # way, silence the console sink so it can't corrupt the live display.
     logger.remove()
 
-    runs = _repeat_runs(_build_scenario_runs(_expand_scenario_paths(scenarios), bot_url), repeat)
+    runs = _repeat_runs(
+        _build_scenario_runs(
+            _expand_scenario_paths(scenarios), bot_url, name=bot.stem if bot else None
+        ),
+        repeat,
+    )
     if not runs:
         print(
             "Nothing to run: the given paths hold no scripted scenario or simulation "
@@ -682,18 +760,21 @@ def run(
         bot_ready_timeout_s=bot_ready_timeout,
     )
     started = time.monotonic()
-    asyncio.run(
-        _run_scenarios_all(
-            runs,
-            audio=audio,
-            record_dir=record_dir,
-            params=params,
-            logs_dir=logs_dir,
-            verbose=verbose,
-            debug=debug,
-            started=started,
-        )
+    run_kwargs = dict(
+        audio=audio,
+        record_dir=record_dir,
+        params=params,
+        logs_dir=logs_dir,
+        verbose=verbose,
+        debug=debug,
+        started=started,
     )
+    if bot is not None:
+        asyncio.run(
+            _run_scenarios_with_bot(runs, bot=bot, port=port, runner_body=runner_body, **run_kwargs)
+        )
+    else:
+        asyncio.run(_run_scenarios_all(runs, **run_kwargs))
     dashboard_shown = _console.is_terminal and not verbose
     exit_code = _finalize_evals(
         runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown, results=False
