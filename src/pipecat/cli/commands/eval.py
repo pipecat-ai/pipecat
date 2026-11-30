@@ -43,7 +43,7 @@ from pipecat.evals.authoring import (
     load_conversation,
     repro_path,
 )
-from pipecat.evals.discovery import discover, discovery_roots, resolve
+from pipecat.evals.discovery import DiscoveredScenario, discover, discovery_roots, resolve
 from pipecat.evals.results import (
     EvalProgress,
     EvalScriptResult,
@@ -1163,11 +1163,11 @@ def list_scenarios(
         help="Directory to search (default ./evals and ./scenarios, when they exist).",
     ),
 ) -> None:
-    """List scenarios by the names ``pipecat eval run`` accepts.
+    """List the scenario files ``pipecat eval run`` accepts.
 
-    Prints one line per scenario: its qualified name, its kind (``scripted``,
-    ``simulation``, or ``rubric``, which only ``pipecat eval judge`` uses), and
-    its file. A file that fails to load is listed with its error.
+    Prints one line per file: the kinds it holds (``scripted``, ``simulation``,
+    or ``rubric``, which only ``pipecat eval judge`` uses) and its path. A file
+    that fails to load is listed with its error.
     """
     if directory is not None and not directory.is_dir():
         raise typer.BadParameter(f"not a directory: {directory}", param_hint="DIRECTORY")
@@ -1183,14 +1183,20 @@ def list_scenarios(
         print(f"No scenarios found under {', '.join(str(root) for root in roots)}.")
         raise typer.Exit(code=1)
 
-    name_width = max(len(entry.qualified_name) for entry in found)
-    kind_width = max(len(entry.kind) for entry in found)
+    files: dict[Path, list[DiscoveredScenario]] = {}
     for entry in found:
-        line = f"{entry.qualified_name:<{name_width}}  {entry.kind:<{kind_width}}  {entry.path}"
-        if entry.kind == "rubric":
+        files.setdefault(entry.path, []).append(entry)
+    kinds = {
+        path: ",".join(dict.fromkeys(entry.kind for entry in entries))
+        for path, entries in files.items()
+    }
+    kind_width = max(len(kind) for kind in kinds.values())
+    for path, entries in files.items():
+        line = f"{kinds[path]:<{kind_width}}  {path}"
+        if all(entry.kind == "rubric" for entry in entries):
             line += "  (judge only)"
-        elif entry.error:
-            line += f"  ({entry.error})"
+        elif entries[0].error:
+            line += f"  ({entries[0].error})"
         print(line)
 
 

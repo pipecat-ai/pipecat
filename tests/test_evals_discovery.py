@@ -17,6 +17,7 @@ from pipecat.evals.discovery import (
     discovery_roots,
     resolve,
 )
+from pipecat.evals.scenario import is_scenario_file
 
 SCRIPTED = (
     "name: greeting\nscenarios:\n  - name: hello\n    turns: []\n  - name: bye\n    turns: []\n"
@@ -27,6 +28,8 @@ SIMULATION = (
 )
 RUBRIC = "name: polite\nscenarios:\n  - name: tone\n    success: the bot is polite\n"
 FRAGMENT = "rubric: be nice\n"
+LIST_FRAGMENT = "- user: hi\n  expect:\n    - event: response\n"
+UNPARSEABLE = "name: [unclosed\n"
 MANIFEST = "suite:\n  - bot: bot.py\n    scenarios: [greeting]\n"
 
 
@@ -102,6 +105,36 @@ class TestDiscover(_TmpDir):
         self.write("evals/greeting.yaml", SCRIPTED)
         found = discover([self.base / "evals", self.base / "evals"])
         self.assertEqual(len(found), 2)
+
+    def test_list_fragment_is_skipped(self):
+        self.write("evals/greeting.yaml", SCRIPTED)
+        self.write("evals/turns/accepted.yaml", LIST_FRAGMENT)
+        found = discover([self.base / "evals"])
+        self.assertEqual([d.kind for d in found], ["scripted", "scripted"])
+
+    def test_unparseable_yaml_is_listed_as_error(self):
+        self.write("evals/bad.yaml", UNPARSEABLE)
+        (found,) = discover([self.base / "evals"])
+        self.assertEqual(found.kind, "error")
+        self.assertEqual(found.qualified_name, "bad")
+
+
+class TestIsScenarioFile(_TmpDir):
+    def test_list_fragment_is_not_a_scenario(self):
+        path = self.write("evals/turns/accepted.yaml", LIST_FRAGMENT)
+        self.assertFalse(is_scenario_file(path))
+
+    def test_mapping_fragment_is_not_a_scenario(self):
+        path = self.write("evals/judge.yaml", FRAGMENT)
+        self.assertFalse(is_scenario_file(path))
+
+    def test_unparseable_counts_as_scenario(self):
+        path = self.write("evals/bad.yaml", UNPARSEABLE)
+        self.assertTrue(is_scenario_file(path))
+
+    def test_named_mapping_is_a_scenario(self):
+        path = self.write("evals/greeting.yaml", SCRIPTED)
+        self.assertTrue(is_scenario_file(path))
 
 
 class TestResolve(_TmpDir):

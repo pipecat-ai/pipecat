@@ -332,14 +332,19 @@ def load_scenario_file(path: str | Path) -> EvalLoadedScenario:
     return scenarios[0]
 
 
+def _load_yaml(path: Path):
+    """Load a scenario file's YAML, resolving ``!include`` tags relative to the file."""
+    with path.open(encoding="utf-8") as f:
+        return yaml.load(f, include_loader(path.parent, base=_ScenarioLoader))
+
+
 def _load_mapping(path: Path) -> dict:
     """Load a scenario file's top-level mapping, resolving ``!include`` tags relative to the file.
 
     Raises:
         ValueError: If the top level is not a mapping.
     """
-    with path.open(encoding="utf-8") as f:
-        data = yaml.load(f, include_loader(path.parent, base=_ScenarioLoader))
+    data = _load_yaml(path)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top level must be a mapping")
     return data
@@ -377,7 +382,8 @@ def _scenario_from_mapping(data: dict, path: Path, own: dict | None = None) -> E
 def is_scenario_file(path: str | Path) -> bool:
     """Whether a YAML file is a scenario of either kind, rather than a fragment one includes.
 
-    Every scenario has a ``name:``; an included fragment has none. A file that
+    Every scenario file is a mapping with a ``name:``; an included fragment is
+    a mapping without one, or not a mapping at all (a turns list). A file that
     does not parse counts as a scenario, so loading it reports the error
     instead of a directory run skipping it silently.
 
@@ -385,9 +391,10 @@ def is_scenario_file(path: str | Path) -> bool:
         path: Path to a YAML file.
 
     Returns:
-        True unless the file parses to a mapping without a ``name``.
+        True unless the file parses to something other than a mapping with a ``name``.
     """
     try:
-        return "name" in _load_mapping(Path(path))
-    except (ValueError, OSError, yaml.YAMLError):
+        data = _load_yaml(Path(path))
+    except (OSError, yaml.YAMLError):
         return True
+    return isinstance(data, dict) and "name" in data
