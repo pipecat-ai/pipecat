@@ -4,9 +4,12 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""``pipecat eval`` loads the nearest ``.env`` for the harness's own services."""
+"""``pipecat eval`` callback behavior: loads the nearest ``.env``, puts cwd on
+``sys.path`` so ``factory:`` modules beside the scenarios import."""
 
+import importlib
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,3 +46,39 @@ class TestEvalLoadsDotenv(unittest.TestCase):
         path, kwargs = calls[0]
         self.assertEqual(Path(path).resolve(), self.base / ".env")
         self.assertFalse(kwargs.get("override", False))
+
+
+class TestEvalPutsCwdOnSysPath(unittest.TestCase):
+    """The console script, unlike ``python -m``, starts without cwd on
+    ``sys.path``; the callback adds it so a scenario's ``factory:`` dotted
+    path (a module in the working directory) imports under both."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._cwd = os.getcwd()
+        self._sys_path = list(sys.path)
+        os.chdir(self._tmp.name)
+        self.cwd = os.getcwd()
+        sys.path[:] = [p for p in sys.path if p not in ("", self.cwd)]
+
+    def tearDown(self):
+        sys.modules.pop("eval_env_factory_mod", None)
+        sys.path[:] = self._sys_path
+        os.chdir(self._cwd)
+        self._tmp.cleanup()
+
+    def test_cwd_is_prepended_and_a_factory_module_there_imports(self):
+        Path("eval_env_factory_mod.py").write_text("MARK = 'here'\n")
+        _eval_callback()
+        self.assertEqual(sys.path[0], self.cwd)
+        self.assertEqual(importlib.import_module("eval_env_factory_mod").MARK, "here")
+
+    def test_cwd_already_present_is_not_duplicated(self):
+        sys.path.insert(0, self.cwd)
+        _eval_callback()
+        self.assertEqual(sys.path.count(self.cwd), 1)
+
+    def test_empty_string_entry_counts_as_cwd(self):
+        sys.path.insert(0, "")
+        _eval_callback()
+        self.assertNotIn(self.cwd, sys.path)
