@@ -3,8 +3,8 @@
 Behavioral evals for the bots in [`examples/multi-worker/llm-with-backend/`](../../examples/multi-worker/llm-with-backend/): a fast frontend that holds the conversation (three cascade frontends on OpenAI, Gemini and Claude, and two speech-to-speech), and a backend it hands work to over messages. Each scenario is one behavior the pair has to show, driven against a real bot by [`pipecat eval`](../release/README.md). The prerequisites are the release suite's: a local Ollama judge (`gemma4:12b`), Kokoro and Moonshine for audio mode, and the bots' API keys in `.env`.
 
 ```bash
-uv run python -m pipecat.evals suite -d evals/llm-with-backend/manifest.yaml            # everything
-uv run python -m pipecat.evals suite -d evals/llm-with-backend/manifest.yaml -k script -p openai-responses -s delegate_ack/text
+uv run python -m pipecat.evals run -d evals/llm-with-backend/manifest.yaml              # everything
+uv run python -m pipecat.evals run -d evals/llm-with-backend/manifest.yaml -k script -p openai-responses -s delegate_ack/text
 ```
 
 ## Layout

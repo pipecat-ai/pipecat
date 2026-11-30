@@ -27,13 +27,13 @@ They use the bots in [`examples/multi-worker/llm-with-backend/`](../../../exampl
 3. **Text evals** (about an hour): the [suite](../../../evals/llm-with-backend/README.md)'s scenarios on the three text frontends, five runs each.
 
    ```bash
-   uv run python -m pipecat.evals suite evals/llm-with-backend/manifest.yaml -s text --repeat 5
+   uv run python -m pipecat.evals run evals/llm-with-backend/manifest.yaml -s text --repeat 5
    ```
 
 4. **Audio evals**: every bot, speech-to-speech included.
 
    ```bash
-   uv run python -m pipecat.evals suite evals/llm-with-backend/manifest.yaml -s audio
+   uv run python -m pipecat.evals run evals/llm-with-backend/manifest.yaml -s audio
    ```
 
 The replays check only whether a turn is delegated; the evals judge everything the bot says. A backend prompt doesn't reach either replay, so for one, run the evals only. In both replays, each turn's earlier conversation was recorded under the prompts of the time; a change moves only the decision on the last turn.

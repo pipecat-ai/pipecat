@@ -131,11 +131,11 @@ export TYPESAFE_API_KEY=...
 ./run.sh -n nightly           # write to test-runs/nightly/ instead of a timestamp
 ```
 
-`run.sh` is `pipecat eval suite` with `-d`, so the full debug logs are always
-saved. Any other flag goes through:
+`run.sh` runs the manifest with `-d`, so the full debug logs are always
+saved. `pipecat eval run` takes the same flags with a manifest as its argument:
 
 ```sh
-uv run python -m pipecat.evals suite -d manifest.yaml [-p PATTERN] [-s SCENARIO] [-c N] [-n NAME] [-t SECS] [-a] [--no-cache] [--repeat N]
+uv run python -m pipecat.evals run -d manifest.yaml [-p PATTERN] [-s SCENARIO] [-c N] [-n NAME] [-t SECS] [-a] [--no-cache] [--repeat N]
 ```
 
 Each run writes to `test-runs/<name>/`, a timestamp unless you pass `-n`:
@@ -222,6 +222,11 @@ directly. This is handy while working on a scenario or a bot:
 pipecat eval run scenarios/scripted/capital_question.yaml --bot-url ws://localhost:7860/ws
 pipecat eval run scenarios/simulated/capital_curious.yaml --bot-url ws://localhost:7860/ws -v
 ```
+
+`--bot <bot.py>` in place of `--bot-url` spawns the bot for the run. `pipecat
+eval list scenarios` prints each scenario's name and kind, `pipecat eval
+compare` runs the same scenarios against two or more bot variant files, and
+`pipecat eval import` drafts a scenario from a saved `conversation.json`.
 
 ## Scripted scenarios
 

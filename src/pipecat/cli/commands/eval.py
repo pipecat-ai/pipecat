@@ -698,9 +698,10 @@ def run(
     """Run scenarios against one bot, or a manifest's bots.
 
     Scenario files (scripted or simulations) run as a one-bot suite against
-    ``--bot-url``, or against ``--bot``, a bot file spawned for the run: configs are printed up front, then a live dashboard (or
-    streamed lines when piped / ``--verbose``) shows each scenario's status and
-    timing, the running tally, and the total time. A simulation runs once unless
+    ``--bot-url``, or against ``--bot``, a bot file spawned for the run: configs
+    are printed up front, then a live dashboard (or streamed lines when piped /
+    ``--verbose``) shows each scenario's status and timing, the running tally,
+    and the total time. A simulation runs once unless
     ``-r`` repeats it. An argument that is not a path names a scenario file, or
     one of its scenarios as ``<file>/<scenario>``, found under ``./evals`` or
     ``./scenarios`` (``pipecat eval list`` shows the names).
