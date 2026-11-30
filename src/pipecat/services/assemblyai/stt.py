@@ -136,6 +136,30 @@ def is_manual_mode_model(model: str | None | NotGiven) -> bool:
     return isinstance(model, str) and model.startswith(MANUAL_MODE_MODEL_PREFIXES)
 
 
+def _uses_manual_mode(settings: "AssemblyAISTTSettings", vad_force_turn_endpoint: bool) -> bool:
+    """Return whether a session with these settings runs in manual mode.
+
+    An explicit ``mode="manual"`` always does. With ``mode`` unset, Pipecat mode
+    uses manual mode on a model that supports it, except with speaker labels,
+    where the server keeps its own turn detection.
+
+    Args:
+        settings: The service settings.
+        vad_force_turn_endpoint: Whether Pipecat's VAD ends turns.
+
+    Returns:
+        True if the session should be opened with ``mode="manual"``.
+    """
+    if settings.mode == "manual":
+        return True
+    return bool(
+        vad_force_turn_endpoint
+        and settings.mode is None
+        and is_manual_mode_model(settings.model)
+        and not settings.speaker_labels
+    )
+
+
 def map_language_from_assemblyai(language_code: str) -> Language:
     """Map AssemblyAI language codes to Pipecat Language enum.
 
@@ -334,7 +358,7 @@ class AssemblyAISTTSettings(STTSettings):
             turn-finalization latency. One of "min_latency", "balanced", or
             "max_accuracy". Only applicable to U3 Pro models; the server defaults
             to "balanced" and rejects this parameter for other models. Defaults
-            to None (not sent).
+            to None (not sent, unless Pipecat mode picks "manual" as below).
 
             "manual" turns AssemblyAI's turn detection off so Pipecat decides
             where each turn ends: at every VAD stop the service sends its buffered
@@ -345,11 +369,17 @@ class AssemblyAISTTSettings(STTSettings):
             ``ForceEndpoint``, the server ends a turn only after
             ``max_turn_silence`` of silence (10000 ms by default in this mode) or
             60 seconds of speech; ``min_turn_silence`` ends no turns, so leave it
-            unset. Requires ``vad_force_turn_endpoint=True`` and the
-            assemblyai-stt-3-7-realtime-agent model, and doesn't support
-            ``speaker_labels`` yet. Set at construction: an update that switches
-            into or out of "manual" is ignored. See
+            unset. See
             https://www.assemblyai.com/docs/streaming/turn-detection#manual-mode.
+
+            With ``vad_force_turn_endpoint=True`` and ``mode`` unset, the service
+            uses "manual" on its own with the assemblyai-stt-3-7-realtime-agent
+            model, unless ``speaker_labels`` is on. Set a preset to keep
+            AssemblyAI's turn detection running under the VAD's ``ForceEndpoint``.
+            Setting "manual" explicitly requires ``vad_force_turn_endpoint=True``
+            and that model, and doesn't support ``speaker_labels`` yet. Manual
+            mode is decided at construction: an update can leave it (a preset, a
+            model without it, or ``speaker_labels``), but not enter it.
     """
 
     formatted_finals: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -444,15 +474,16 @@ class AssemblyAISTTService(WebsocketSTTService):
                     Will be removed in 2.0.0.
 
             vad_force_turn_endpoint: Controls turn detection mode.
-                When True (Pipecat mode, default): Forces AssemblyAI to return finals ASAP
-                so Pipecat's turn detection (e.g., Smart Turn) decides when the user is done.
-                - min_turn_silence defaults to 100ms (user can override)
-                - max_turn_silence is ALWAYS set equal to min_turn_silence
-                - VAD stop sends ForceEndpoint as ceiling
-                - No UserStarted/StoppedSpeakingFrame emitted from STT
-                With ``mode="manual"``, AssemblyAI ends no turns on its own: each VAD
-                stop's ForceEndpoint ends the turn, and the turn silence values are
-                left to the server.
+                When True (Pipecat mode, default): Pipecat's turn detection (e.g., Smart
+                Turn) decides when the user is done, and each VAD stop sends a
+                ForceEndpoint. No UserStarted/StoppedSpeakingFrame is emitted from STT.
+                - On assemblyai-stt-3-7-realtime-agent with ``mode`` unset, the session
+                  uses ``mode="manual"``: AssemblyAI ends no turns on its own, each VAD
+                  stop's ForceEndpoint ends the turn, and the turn silence values are
+                  left to the server.
+                - Otherwise AssemblyAI returns finals ASAP and the ForceEndpoint is the
+                  ceiling: min_turn_silence defaults to 100ms (user can override) and
+                  max_turn_silence is ALWAYS set equal to it.
                 When False (AssemblyAI turn detection mode, U3 Pro models only): AssemblyAI's model
                 controls turn endings using built-in turn detection.
                 - Uses AssemblyAI API defaults for all parameters (unless user explicitly sets them)
@@ -675,8 +706,11 @@ class AssemblyAISTTService(WebsocketSTTService):
                 "such as [Language.ES] declares one language)."
             )
 
-        # 6. Configure pipecat turn mode (mutates default_settings)
-        if vad_force_turn_endpoint:
+        # 6. Configure pipecat turn mode (mutates default_settings). Manual mode
+        # leaves the turn silences to the server: max_turn_silence is its only
+        # turn end, a fallback for when no ForceEndpoint arrives.
+        manual_mode = _uses_manual_mode(default_settings, vad_force_turn_endpoint)
+        if vad_force_turn_endpoint and not manual_mode:
             self._configure_pipecat_turn_mode(default_settings, is_u3_pro)
 
         super().__init__(
@@ -689,6 +723,7 @@ class AssemblyAISTTService(WebsocketSTTService):
         self._api_key = api_key
         self._api_endpoint_base_url = api_endpoint_base_url
         self._vad_force_turn_endpoint = vad_force_turn_endpoint
+        self._manual_mode = manual_mode
         self._should_interrupt = should_interrupt
 
         # Init-only audio config (not runtime-updatable)
@@ -729,23 +764,16 @@ class AssemblyAISTTService(WebsocketSTTService):
         - end_of_turn_confidence_threshold: not set (API default)
 
         universal-streaming-*:
-        - end_of_turn_confidence_threshold=0.0 (disable semantic turn detection)
+        - end_of_turn_confidence_threshold=1.0 (a turn ends on silence alone)
         - min_turn_silence=160
         - max_turn_silence: not set (API default)
 
-        mode="manual":
-        - Settings are left as given. The VAD stop's ForceEndpoint ends every
-          turn, and max_turn_silence is the server's only turn end, a fallback
-          for when no ForceEndpoint arrives, so the server default (10 s) applies
-          unless it is set.
+        Not called in manual mode, which leaves the settings as given.
 
         Args:
             settings: The settings to configure in place.
             is_u3_pro: Whether using a U3 Pro model.
         """
-        if settings.mode == "manual":
-            return
-
         if is_u3_pro:
             # U3 Pro: Synchronize max_turn_silence with min_turn_silence
             min_silence = settings.min_turn_silence
@@ -819,25 +847,40 @@ class AssemblyAISTTService(WebsocketSTTService):
                 logger.warning(f"{self} ignoring language_codes update: {e}")
                 delta = replace(delta, language_codes=NOT_GIVEN)
 
-        # Manual mode decides how turn silence is configured at construction, and
-        # its constructor checks would be skipped here.
-        manual = self._settings.mode == "manual"
-        if is_given(delta.mode) and (delta.mode == "manual") != manual:
+        # Outside manual mode, the turn silences Pipecat mode configured would
+        # end turns on every short pause, so a session can't enter it here.
+        if delta.mode == "manual" and not self._manual_mode:
             logger.warning(
-                f"{self} ignoring mode update: switching into or out of 'manual' is only "
-                "supported at construction."
+                f"{self} ignoring mode update: switching into 'manual' is only supported "
+                "at construction."
             )
             delta = replace(delta, mode=NOT_GIVEN)
-        if manual and delta.speaker_labels:
-            logger.warning(
-                f"{self} ignoring speaker_labels update: mode='manual' doesn't support it yet."
-            )
-            delta = replace(delta, speaker_labels=NOT_GIVEN)
+        # An explicit mode="manual" stays, so drop what it can't run with.
+        if self._settings.mode == "manual" and delta.mode in (NOT_GIVEN, "manual"):
+            if delta.speaker_labels:
+                logger.warning(
+                    f"{self} ignoring speaker_labels update: mode='manual' doesn't support it yet."
+                )
+                delta = replace(delta, speaker_labels=NOT_GIVEN)
+            if is_given(delta.model) and not is_manual_mode_model(delta.model):
+                logger.warning(
+                    f"{self} ignoring model update: mode='manual' isn't supported with "
+                    f"'{delta.model}'."
+                )
+                delta = replace(delta, model=NOT_GIVEN)
 
         changed = await super()._update_settings(delta)
 
         if not changed:
             return changed
+
+        if self._manual_mode and not _uses_manual_mode(
+            self._settings, self._vad_force_turn_endpoint
+        ):
+            # A preset, a model without manual mode, or speaker labels left it.
+            # Each is a connect-time field, so the reconnect below applies this.
+            self._manual_mode = False
+            self._configure_pipecat_turn_mode(self._settings, is_u3_pro_model(self._settings.model))
 
         if set(changed) - HOT_UPDATABLE_SETTINGS - LOCAL_SETTINGS:
             # A connect-time-only field changed (they become WS query params,
@@ -1012,7 +1055,7 @@ class AssemblyAISTTService(WebsocketSTTService):
             optional_fields["previous_context_n_turns"] = s.previous_context_n_turns
             optional_fields["voice_focus"] = s.voice_focus
             optional_fields["voice_focus_threshold"] = s.voice_focus_threshold
-            optional_fields["mode"] = s.mode
+            optional_fields["mode"] = "manual" if self._manual_mode else s.mode
             # isinstance narrows away None/NOT_GIVEN for the typed clip call.
             if isinstance(s.agent_context, str):
                 optional_fields["agent_context"] = self._clip_agent_context(s.agent_context)

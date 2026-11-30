@@ -553,8 +553,8 @@ def test_voice_focus_threshold_out_of_range_raises(value):
 # --- mode (latency/accuracy preset) ---
 
 
-def test_mode_omitted_by_default():
-    service = AssemblyAISTTService(api_key="test-key")
+def test_mode_omitted_by_default_in_assemblyai_turn_detection_mode():
+    service = AssemblyAISTTService(api_key="test-key", vad_force_turn_endpoint=False)
     assert "mode" not in _query(service)
 
 
@@ -1588,38 +1588,158 @@ def test_speaker_labels_still_allowed_outside_manual_mode():
     assert _query(service)["speaker_labels"] == ["true"]
 
 
-@pytest.mark.parametrize("mode", [None, "min_latency", "balanced", "max_accuracy"])
+@pytest.mark.parametrize("mode", ["min_latency", "balanced", "max_accuracy"])
 def test_other_modes_keep_pipecat_turn_silence(mode):
     service = AssemblyAISTTService(
         api_key="test-key", settings=AssemblyAISTTService.Settings(mode=mode)
     )
 
     query = _query(service)
+    assert query["mode"] == [mode]
     assert query["min_turn_silence"] == ["100"]
     assert query["max_turn_silence"] == ["100"]
+
+
+# With mode unset, Pipecat mode picks manual mode on a model that supports it.
+
+
+def test_pipecat_mode_uses_manual_mode_by_default():
+    query = _query(AssemblyAISTTService(api_key="test-key"))
+
+    assert query["speech_model"] == [_MANUAL_MODEL]
+    assert query["mode"] == ["manual"]
+    assert "min_turn_silence" not in query
+    assert "max_turn_silence" not in query
+
+
+def test_pipecat_mode_default_manual_mode_keeps_explicit_turn_silence():
+    service = AssemblyAISTTService(
+        api_key="test-key",
+        settings=AssemblyAISTTService.Settings(max_turn_silence=5000),
+    )
+
+    query = _query(service)
+    assert query["mode"] == ["manual"]
+    assert query["max_turn_silence"] == ["5000"]
+
+
+@pytest.mark.parametrize("model", ["u3-rt-pro", "universal-3-5-pro", "universal-3-6-pro"])
+def test_pipecat_mode_keeps_turn_silence_on_models_without_manual_mode(model):
+    service = AssemblyAISTTService(
+        api_key="test-key", settings=AssemblyAISTTService.Settings(model=model)
+    )
+
+    query = _query(service)
+    assert "mode" not in query
+    assert query["min_turn_silence"] == ["100"]
+    assert query["max_turn_silence"] == ["100"]
+
+
+def test_pipecat_mode_skips_manual_mode_with_speaker_labels():
+    """The server keeps its own turn detection with speaker labels on."""
+    service = AssemblyAISTTService(
+        api_key="test-key", settings=AssemblyAISTTService.Settings(speaker_labels=True)
+    )
+
+    query = _query(service)
+    assert "mode" not in query
+    assert query["min_turn_silence"] == ["100"]
+    assert query["max_turn_silence"] == ["100"]
+
+
+def test_assemblyai_turn_detection_mode_does_not_use_manual_mode():
+    query = _query(AssemblyAISTTService(api_key="test-key", vad_force_turn_endpoint=False))
+
+    assert "mode" not in query
+    assert "min_turn_silence" not in query
+    assert "max_turn_silence" not in query
 
 
 def test_update_settings_ignores_switching_into_manual_mode():
     """Pipecat mode sent 100 ms turn silences at construction; manual mode with
     those would end turns on every short pause."""
-    service = AssemblyAISTTService(api_key="test-key")
+    service = AssemblyAISTTService(
+        api_key="test-key", settings=AssemblyAISTTService.Settings(mode="balanced")
+    )
     _, reconnects = _stub_connection(service)
 
     changed = asyncio.run(service._update_settings(AssemblyAISTTService.Settings(mode="manual")))
 
     assert changed == {}
-    assert service._settings.mode is None
+    assert service._settings.mode == "balanced"
     assert reconnects == []
 
 
-def test_update_settings_ignores_switching_out_of_manual_mode():
+def test_update_settings_does_not_enter_manual_mode_on_a_model_change():
+    service = AssemblyAISTTService(
+        api_key="test-key", settings=AssemblyAISTTService.Settings(model="universal-3-6-pro")
+    )
+    _, reconnects = _stub_connection(service)
+
+    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(model=_MANUAL_MODEL)))
+
+    query = _query(service)
+    assert query["speech_model"] == [_MANUAL_MODEL]
+    assert "mode" not in query
+    assert query["max_turn_silence"] == ["100"]
+    assert reconnects == ["disconnect", "connect"]
+
+
+@pytest.mark.parametrize(
+    "service_factory", [lambda: AssemblyAISTTService(api_key="test-key"), _manual_service]
+)
+def test_update_settings_leaves_manual_mode_for_a_preset(service_factory):
+    service = service_factory()
+    _, reconnects = _stub_connection(service)
+
+    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(mode="balanced")))
+
+    query = _query(service)
+    assert query["mode"] == ["balanced"]
+    assert query["min_turn_silence"] == ["100"]
+    assert query["max_turn_silence"] == ["100"]
+    assert reconnects == ["disconnect", "connect"]
+
+
+def test_update_settings_default_manual_mode_left_for_a_model_without_it():
+    service = AssemblyAISTTService(api_key="test-key")
+    _, reconnects = _stub_connection(service)
+
+    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(model="universal-3-6-pro")))
+
+    query = _query(service)
+    assert query["speech_model"] == ["universal-3-6-pro"]
+    assert "mode" not in query
+    assert query["min_turn_silence"] == ["100"]
+    assert query["max_turn_silence"] == ["100"]
+    assert reconnects == ["disconnect", "connect"]
+
+
+def test_update_settings_default_manual_mode_left_for_speaker_labels():
+    service = AssemblyAISTTService(api_key="test-key")
+    _, reconnects = _stub_connection(service)
+
+    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(speaker_labels=True)))
+
+    query = _query(service)
+    assert query["speaker_labels"] == ["true"]
+    assert "mode" not in query
+    assert query["max_turn_silence"] == ["100"]
+    assert reconnects == ["disconnect", "connect"]
+
+
+def test_update_settings_ignores_a_model_without_explicit_manual_mode():
+    """The server would reject the reconnect with mode=manual on that model."""
     service = _manual_service()
     _, reconnects = _stub_connection(service)
 
-    changed = asyncio.run(service._update_settings(AssemblyAISTTService.Settings(mode="balanced")))
+    changed = asyncio.run(
+        service._update_settings(AssemblyAISTTService.Settings(model="universal-3-6-pro"))
+    )
 
     assert changed == {}
-    assert service._settings.mode == "manual"
+    assert service._settings.model == _MANUAL_MODEL
+    assert _query(service)["mode"] == ["manual"]
     assert reconnects == []
 
 
