@@ -62,6 +62,7 @@ class EvalAssertionFailure:
             arrived, a function call was missing, ...), not what it means about
             the bot. ``reason`` is free text and differs on every run — often
             judge prose — so grouping failures across many runs keys on this.
+        said: The bot's reply the judge rejected; empty for other failures.
     """
 
     turn_index: int
@@ -69,6 +70,7 @@ class EvalAssertionFailure:
     event_name: str
     reason: str
     kind: str
+    said: str = ""
 
     def __str__(self) -> str:
         return (
@@ -368,6 +370,7 @@ class EvalScriptTurnProgress:
         event_name: The expectation's event (or the user text for a turn header).
         status: ``turn`` (header), ``matched``, ``failed``, or ``timeout``.
         detail: Optional extra text (failure reason, user utterance, ...).
+        said: The bot's reply the judge rejected; empty for other records.
     """
 
     turn_index: int
@@ -375,6 +378,7 @@ class EvalScriptTurnProgress:
     event_name: str
     status: str
     detail: str = ""
+    said: str = ""
 
 
 @dataclass

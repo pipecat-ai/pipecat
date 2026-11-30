@@ -108,11 +108,16 @@ def _format_detail(p: EvalScriptTurnProgress) -> str:
 
     Matched prose (the bot's output) is quoted to set it apart from failure
     reasons; a matched ``function_call`` signature and failure reasons are left
-    as-is.
+    as-is. A failure the judge decided leads with the rejected reply, quoted.
     """
-    if p.status == "matched" and p.event_name != "function_call":
-        return f'"{p.detail}"'
-    return p.detail
+    if p.status == "matched":
+        return p.detail if p.event_name == "function_call" else f'"{p.detail}"'
+    return _with_said(p.detail, p.said)
+
+
+def _with_said(reason: str, said: str) -> str:
+    """``reason``, led by the quoted reply the judge rejected when there is one."""
+    return f'"{said}" — {reason}' if said else reason
 
 
 eval_app = typer.Typer(
@@ -351,7 +356,7 @@ def _log_stem(run: EvalRun, *, label_files: bool = False) -> str:
 async def _execute_scenario(
     run: EvalRun,
     *,
-    audio: bool,
+    record: bool,
     record_dir: str,
     params: EvalSessionParams,
     logs_dir: str,
@@ -376,7 +381,7 @@ async def _execute_scenario(
     try:
         loaded = run.load()
         stem = _log_stem(run, label_files=label_files)
-        record_path = _record_path(record_dir, stem) if audio else None
+        record_path = _record_path(record_dir, stem) if record else None
         with capture_pipeline_logs(Path(logs_dir), stem, name=run.scenario, enabled=debug):
             session = EvalSession.from_scenario(
                 loaded, url, params=params.model_copy(update={"record_path": record_path})
@@ -417,7 +422,7 @@ async def _execute_scenario(
 async def _run_scenarios_all(
     runs: list[EvalRun],
     *,
-    audio: bool,
+    record: bool,
     record_dir: str,
     params: EvalSessionParams,
     logs_dir: str,
@@ -436,7 +441,7 @@ async def _run_scenarios_all(
     async def go(run: EvalRun, verbose: bool) -> None:
         await _execute_scenario(
             run,
-            audio=audio,
+            record=record,
             record_dir=record_dir,
             params=params,
             logs_dir=logs_dir,
@@ -598,16 +603,21 @@ def run(
         help="Print a line for each turn and expectation as it resolves; for a "
         "simulation, the conversation as it happens and the judge's reasons at the end.",
     ),
+    record: bool = typer.Option(
+        False,
+        "--record",
+        help="Record each scenario's conversation audio (audio-mode scenarios).",
+    ),
     audio: bool = typer.Option(
         False,
         "-a",
         "--audio",
-        help="Record each scenario's conversation audio (audio-mode scenarios).",
+        help="Deprecated: use --record.",
     ),
     record_dir: str = typer.Option(
         "recordings",
         "--record-dir",
-        help="Directory for --audio recordings: <record-dir>/<scenario>.wav.",
+        help="Directory for --record recordings: <record-dir>/<scenario>.wav.",
     ),
     cache_dir: str = typer.Option(
         None,
@@ -726,7 +736,21 @@ def run(
     to a scripted draft, ``<stem>.repro.yaml`` beside it, and nothing runs:
     review the draft, then run it. ``pipecat eval convert`` controls the kind,
     focus, judge and output path.
-    """
+    \f
+
+    Deprecated options:
+
+        audio: Record each scenario's conversation audio.
+
+            .. deprecated:: 1.17.0
+                Use ``record`` (``--record``) instead. Will be removed in 2.0.0.
+    """  # noqa: D301
+    if audio:
+        warn_deprecated(
+            "`--audio` is deprecated since 1.17.0 and will be removed in 2.0.0. "
+            "Use `--record` instead."
+        )
+        record = True
     recordings = [path for path in scenarios if path.is_file() and is_conversation_file(path)]
     if recordings:
         if len(scenarios) > 1:
@@ -770,7 +794,7 @@ def run(
             timeout=timeout,
             spawn=spawn,
             python=python,
-            audio=audio,
+            record=record,
             debug=debug,
             verbose=verbose,
         )
@@ -814,9 +838,9 @@ def run(
         )
         raise typer.Exit(code=1)
     _print_scenario_configs(runs)
-    # Printed only under -a, to say which of the runs will actually record.
-    if audio:
-        _print_run_settings(runs, None, audio)
+    # Printed only under --record, to say which of the runs will actually record.
+    if record:
+        _print_run_settings(runs, None, record)
 
     if stop_bot:
         _console.print(
@@ -838,7 +862,7 @@ def run(
     )
     started = time.monotonic()
     run_kwargs = dict(
-        audio=audio,
+        record=record,
         record_dir=record_dir,
         params=params,
         logs_dir=logs_dir,
@@ -980,7 +1004,7 @@ async def _run_compare_sequential(
 async def _run_compare_parallel(
     variant_runs: list[tuple[_CompareVariant, list[EvalRun]]],
     *,
-    audio: bool,
+    record: bool,
     record_dir: str,
     params: EvalSessionParams,
     logs_dir: str,
@@ -1002,7 +1026,7 @@ async def _run_compare_parallel(
             if run.status != "done":
                 await _execute_scenario(
                     run,
-                    audio=audio,
+                    record=record,
                     record_dir=record_dir,
                     params=params,
                     logs_dir=logs_dir,
@@ -1048,16 +1072,15 @@ def compare(
         "--base-port",
         help="Port of the first variant; each next variant takes the next port.",
     ),
-    audio: bool = typer.Option(
+    record: bool = typer.Option(
         False,
-        "-a",
-        "--audio",
+        "--record",
         help="Record each scenario's conversation audio (audio-mode scenarios).",
     ),
     record_dir: str = typer.Option(
         "recordings",
         "--record-dir",
-        help="Directory for --audio recordings: <record-dir>/<scenario>.<label>.wav.",
+        help="Directory for --record recordings: <record-dir>/<scenario>.<label>.wav.",
     ),
     cache_dir: str = typer.Option(
         None,
@@ -1120,8 +1143,8 @@ def compare(
         )
         raise typer.Exit(code=1)
     _print_scenario_configs(variant_runs[0][1])
-    if audio:
-        _print_run_settings([run for _, runs in variant_runs for run in runs], None, audio)
+    if record:
+        _print_run_settings([run for _, runs in variant_runs for run in runs], None, record)
 
     params = EvalSessionParams(
         default_timeout_ms=timeout * 1000,
@@ -1131,7 +1154,7 @@ def compare(
     )
     started = time.monotonic()
     run_kwargs = dict(
-        audio=audio,
+        record=record,
         record_dir=record_dir,
         params=params,
         logs_dir=logs_dir,
@@ -2006,7 +2029,8 @@ def _print_failures(failed: list[EvalRun], total: int, *, show_attempt: bool) ->
             for f in r.result.failures:
                 turn = f"turn {f.turn_index}" if f.turn_index >= 0 else "run"
                 print(
-                    f"      {_red('•')} {turn} {f.event_name} {_color(f.kind, '31')} — {f.reason}"
+                    f"      {_red('•')} {turn} {f.event_name} {_color(f.kind, '31')} — "
+                    f"{_with_said(f.reason, f.said)}"
                 )
 
 
@@ -2164,7 +2188,7 @@ def _run_manifest(
     timeout: int = 60,
     spawn: str | None = None,
     python: str | None = None,
-    audio: bool = False,
+    record: bool = False,
     debug: bool = False,
     verbose: bool = False,
 ) -> int:
@@ -2184,7 +2208,7 @@ def _run_manifest(
         concurrency=concurrency,
         repeat=repeat,
         base_port=base_port,
-        record=audio or None,
+        record=record or None,
         cache_dir=cache_dir,
     )
 
@@ -2275,7 +2299,8 @@ def suite(
     ),
     spawn: str = typer.Option(None, "--spawn", help="Override manifest spawn template."),
     python: str = typer.Option(None, "--python", help="Override manifest python interpreter."),
-    audio: bool = typer.Option(False, "-a", "--audio", help="Record conversation audio."),
+    record: bool = typer.Option(False, "--record", help="Record conversation audio."),
+    audio: bool = typer.Option(False, "-a", "--audio", help="Deprecated: use --record."),
     debug: bool = typer.Option(
         False,
         "-d",
@@ -2287,7 +2312,21 @@ def suite(
 
     .. deprecated:: 1.17.0
         Use ``pipecat eval run <manifest>`` instead. Will be removed in 2.0.0.
-    """
+    \f
+
+    Deprecated options:
+
+        audio: Record conversation audio.
+
+            .. deprecated:: 1.17.0
+                Use ``record`` (``--record``) instead. Will be removed in 2.0.0.
+    """  # noqa: D301
+    if audio:
+        warn_deprecated(
+            "`--audio` is deprecated since 1.17.0 and will be removed in 2.0.0. "
+            "Use `--record` instead."
+        )
+        record = True
     warn_deprecated(
         "`pipecat eval suite` is deprecated since 1.17.0 and will be removed in 2.0.0. "
         "Use `pipecat eval run` instead."
@@ -2309,7 +2348,7 @@ def suite(
         timeout=timeout,
         spawn=spawn,
         python=python,
-        audio=audio,
+        record=record,
         debug=debug,
     )
     raise typer.Exit(code=exit_code)

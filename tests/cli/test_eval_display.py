@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from rich.console import Console
 from typer.testing import CliRunner
@@ -24,13 +25,16 @@ from pipecat.cli.commands.eval import (
     _finalize_evals,
     _fmt_duration,
     _group_outcome,
+    _print_failures,
     _print_progress,
     _rate_level,
     _turn_tally,
     eval_app,
 )
 from pipecat.evals.results import (
+    EvalAssertionFailure,
     EvalScriptResult,
+    EvalScriptTurnProgress,
     EvalScriptTurnResult,
     EvalSimulationProgress,
     EvalSimulationResult,
@@ -222,6 +226,64 @@ class TestSimulationProgress(unittest.TestCase):
                 "",
                 "      ended by end_call after 1 persona turn(s)",
             ],
+        )
+
+
+class TestJudgedReplyDisplay(unittest.TestCase):
+    """A failed judged expectation quotes the reply the judge rejected."""
+
+    def _line(self, progress: EvalScriptTurnProgress) -> str:
+        out = io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            mock.patch("pipecat.cli.commands.eval._terminal_width", return_value=200),
+        ):
+            _print_progress(None, progress)  # type: ignore[arg-type]
+        return out.getvalue().rstrip("\n")
+
+    def test_failed_line_quotes_the_reply_before_the_verdict(self):
+        line = self._line(
+            EvalScriptTurnProgress(
+                0,
+                0,
+                "response",
+                "failed",
+                "judge said no: P(yes)=0.01",
+                said="The capital of Germany is Erlen.",
+            )
+        )
+        self.assertEqual(
+            line,
+            '        ✗ response — "The capital of Germany is Erlen." — judge said no: P(yes)=0.01',
+        )
+
+    def test_failed_line_without_reply_is_unchanged(self):
+        line = self._line(EvalScriptTurnProgress(0, 0, "response", "timeout", "no event"))
+        self.assertEqual(line, "        ✗ response — no event")
+
+    def test_pass_line_is_unchanged(self):
+        line = self._line(
+            EvalScriptTurnProgress(0, 0, "response", "matched", "Berlin.", said="ignored")
+        )
+        self.assertEqual(line, '        ✓ response — "Berlin."')
+
+    def test_summary_bullet_quotes_the_reply(self):
+        failure = EvalAssertionFailure(
+            0, 0, "response", "judge said no: wrong city", "judge_no", said="It's Erlen."
+        )
+        result = EvalScriptResult(
+            scenario_name="s",
+            passed=False,
+            failures=[failure],
+            turns=[EvalScriptTurnResult(turn_index=0, status="failed", failures=[failure])],
+        )
+        run = EvalRun(bot="bot", scenario="s", scenario_path=Path("s.yaml"), result=result)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _print_failures([run], 1, show_attempt=False)
+        self.assertIn(
+            '• turn 0 response judge_no — "It\'s Erlen." — judge said no: wrong city',
+            out.getvalue(),
         )
 
 
