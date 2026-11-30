@@ -21,6 +21,11 @@ SCRIPTED = (
     "name: greeting\nscenarios:\n  - name: hello\n    turns: []\n  - name: bye\n    turns: []\n"
 )
 RUBRIC = "name: polite\nscenarios:\n  - name: tone\n    success: the bot is polite\n"
+MIXED = (
+    "name: mixed\nscenarios:\n  - name: s\n    turns: []\n"
+    "  - name: t\n    persona: a diner\n    goal: book\n    success: booked\n"
+)
+LIST_FRAGMENT = "- user: hi\n  expect:\n    - event: response\n"
 
 
 class _InTmpCwd(unittest.TestCase):
@@ -47,27 +52,43 @@ class TestList(_InTmpCwd):
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn("evals/", result.output)
 
-    def test_lists_default_roots(self):
+    def test_lists_default_roots_one_line_per_file(self):
         self.write("evals/hi.yaml", SCRIPTED)
         self.write("scenarios/polite.yaml", RUBRIC)
         result = CliRunner().invoke(eval_app, ["list"])
         self.assertEqual(result.exit_code, 0, result.output)
         lines = result.output.strip().splitlines()
-        self.assertEqual(len(lines), 3, result.output)
-        self.assertEqual(lines[0].split(), ["greeting/hello", "scripted", "evals/hi.yaml"])
-        self.assertEqual(lines[1].split()[:2], ["greeting/bye", "scripted"])
-        self.assertIn("rubric", lines[2])
-        self.assertIn("judge only", lines[2])
+        self.assertEqual(len(lines), 2, result.output)
+        self.assertEqual(lines[0].split(), ["scripted", "evals/hi.yaml"])
+        self.assertEqual(lines[1].split()[:2], ["rubric", "scenarios/polite.yaml"])
+        self.assertIn("judge only", lines[1])
+        self.assertNotIn("greeting", result.output)
         # Columns align.
-        self.assertEqual(lines[0].index("scripted"), lines[2].index("rubric"))
+        self.assertEqual(lines[0].index("evals/"), lines[1].index("scenarios/"))
+
+    def test_mixed_kind_file_shows_both_kinds(self):
+        self.write("evals/mixed.yaml", MIXED)
+        result = CliRunner().invoke(eval_app, ["list"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        lines = result.output.strip().splitlines()
+        self.assertEqual(len(lines), 1, result.output)
+        self.assertEqual(lines[0].split(), ["scripted,simulation", "evals/mixed.yaml"])
+
+    def test_list_fragment_is_not_listed(self):
+        self.write("evals/hi.yaml", SCRIPTED)
+        self.write("evals/turns/accepted.yaml", LIST_FRAGMENT)
+        result = CliRunner().invoke(eval_app, ["list"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertNotIn("accepted", result.output)
+        self.assertNotIn("error", result.output)
 
     def test_explicit_dir(self):
         self.write("evals/hi.yaml", SCRIPTED)
         self.write("other/polite.yaml", RUBRIC)
         result = CliRunner().invoke(eval_app, ["list", "other"])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("polite/tone", result.output)
-        self.assertNotIn("greeting", result.output)
+        self.assertIn("polite.yaml", result.output)
+        self.assertNotIn("hi.yaml", result.output)
 
     def test_missing_explicit_dir(self):
         result = CliRunner().invoke(eval_app, ["list", "nope"])

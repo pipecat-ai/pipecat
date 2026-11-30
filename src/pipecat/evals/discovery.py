@@ -13,13 +13,16 @@ its scenarios) with :func:`resolve`.
 Roots come from :func:`discovery_roots`: an explicit directory, else
 ``./evals`` and ``./scenarios`` when they exist, plus a manifest's
 ``scenarios_dir``. Each root is searched recursively for ``.yaml``/``.yml``
-scenario files; fragments (no ``name:``) and manifests are skipped.
+scenario files; fragments (no ``name:``, or a non-mapping top level such as a
+turns list) and manifests are skipped.
 """
 
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import yaml
 
 from pipecat.evals.scenario import (
     EvalRubric,
@@ -125,7 +128,7 @@ def discover(roots: list[Path]) -> list[DiscoveredScenario]:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 file = EvalScenarioFile.load(path)
-        except (ValueError, FileNotFoundError) as e:
+        except (ValueError, FileNotFoundError, yaml.YAMLError) as e:
             found.append(DiscoveredScenario(path.stem, "error", path, None, str(e)))
             continue
         for scenario in file:
