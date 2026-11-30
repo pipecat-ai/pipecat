@@ -654,6 +654,74 @@ class TestRealSession(MCPClientTestBase):
         self.assertEqual(len(connections), 2)
         await client.close()
 
+    def _make_elicitation_transport(self):
+        from mcp.server.mcpserver import Context, MCPServer
+        from pydantic import BaseModel
+
+        server = MCPServer("shop")
+
+        class WhichOrder(BaseModel):
+            order_id: str
+
+        @server.tool()
+        async def cancel_order(ctx: Context) -> str:
+            answer = await ctx.elicit("Which order?", WhichOrder)
+            if answer.action != "accept":
+                return f"Not cancelled ({answer.action})."
+            return f"Order {answer.data.order_id} cancelled."
+
+        @asynccontextmanager
+        async def transport(params):
+            async with create_client_server_memory_streams() as (client_streams, server_streams):
+                low = server._lowlevel_server
+                serving = asyncio.create_task(
+                    low.run(
+                        *server_streams,
+                        low.create_initialization_options(),
+                        raise_exceptions=False,
+                    )
+                )
+                try:
+                    yield client_streams
+                finally:
+                    serving.cancel()
+
+        return transport
+
+    async def test_elicitation_handler_receives_server_request_and_returns_response(self):
+        from mcp import types
+
+        transport = self._make_elicitation_transport()
+        received_prompts = []
+
+        async def handle_elicitation(context, params):
+            received_prompts.append(params.message)
+            return types.ElicitResult(action="accept", content={"order_id": "1002"})
+
+        with patch.object(mcp_service, "_streamable_http_transport", transport):
+            client = MCPClient(
+                server_params=StreamableHttpParameters(url="http://test/mcp"),
+                elicitation_handler=handle_elicitation,
+            )
+            self.addAsyncCleanup(client.close)
+            tools_schema = await client.tools()
+            result_callback = await self._call_via_handler(tools_schema, "cancel_order", {})
+            result_callback.assert_awaited_once_with("Order 1002 cancelled.")
+            self.assertEqual(received_prompts, ["Which order?"])
+            await client.close()
+
+    async def test_without_elicitation_handler_server_elicitation_is_rejected(self):
+        transport = self._make_elicitation_transport()
+
+        with patch.object(mcp_service, "_streamable_http_transport", transport):
+            client = MCPClient(server_params=StreamableHttpParameters(url="http://test/mcp"))
+            self.addAsyncCleanup(client.close)
+            tools_schema = await client.tools()
+            result_callback = await self._call_via_handler(tools_schema, "cancel_order", {})
+            delivered = result_callback.await_args.args[0]
+            self.assertIn("Elicitation not supported", delivered)
+            await client.close()
+
 
 class TestLifecycle(MCPClientTestBase):
     """start/close: task safety, retry, idempotency."""

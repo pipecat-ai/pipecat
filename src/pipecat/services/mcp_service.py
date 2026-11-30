@@ -26,7 +26,7 @@ from pipecat.utils.deprecation import deprecated
 try:
     import anyio
     from mcp import StdioServerParameters
-    from mcp.client.session import ClientSession
+    from mcp.client.session import ClientSession, ElicitationFnT
     from mcp.client.session_group import SseServerParameters, StreamableHttpParameters
     from mcp.client.sse import sse_client
     from mcp.client.stdio import stdio_client
@@ -215,6 +215,7 @@ class MCPClient(BaseObject):
         tools_filter: list[str] | None = None,
         tools_output_filters: dict[str, Callable[[Any], Any]] | None = None,
         tools_arguments: dict[str, dict[str, Any]] | None = None,
+        elicitation_handler: ElicitationFnT | None = None,
         **kwargs,
     ):
         """Initialize the MCP client with server parameters.
@@ -228,6 +229,10 @@ class MCPClient(BaseObject):
                              merged into every call of that tool (overriding any
                              model-supplied values). The fixed parameter names are removed
                              from the advertised tool schema so the LLM never sees them.
+            elicitation_handler: Optional async callback passed to ``ClientSession`` as
+                                 ``elicitation_callback`` to handle elicitation requests
+                                 from the MCP server. When None, elicitation capability
+                                 is not advertised.
             **kwargs: Additional arguments passed to the parent BaseObject.
         """
         super().__init__(**kwargs)
@@ -235,6 +240,7 @@ class MCPClient(BaseObject):
         self._tools_filter = tools_filter
         self._tools_output_filters = tools_output_filters or {}
         self._tools_arguments = tools_arguments or {}
+        self._elicitation_handler = elicitation_handler
         self._exit_stack: AsyncExitStack | None = None
         self._active_session: ClientSession | None = None
         # One wrapper shared by every tool this client advertises, carrying the
@@ -344,7 +350,12 @@ class MCPClient(BaseObject):
                     _streamable_http_transport(self._server_params)
                 )
 
-            session = await exit_stack.enter_async_context(ClientSession(read_stream, write_stream))
+            session_kwargs: dict[str, Any] = {}
+            if self._elicitation_handler is not None:
+                session_kwargs["elicitation_callback"] = self._elicitation_handler
+            session = await exit_stack.enter_async_context(
+                ClientSession(read_stream, write_stream, **session_kwargs)
+            )
             await session.initialize()
         except BaseException as raised:
             # A failing transport cancels this task from inside its own task
