@@ -4,17 +4,23 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import unittest
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
     EndFrame,
+    Frame,
     InputDTMFFrame,
     InterruptionFrame,
+    StartFrame,
     TranscriptionFrame,
 )
 from pipecat.processors.aggregators.dtmf_aggregator import DTMFAggregator
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 class TestDTMFAggregator(unittest.IsolatedAsyncioTestCase):
@@ -85,6 +91,47 @@ class TestDTMFAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transcription_frames[1].text, "DTMF: 3")
         self.assertTrue(all(f.finalized for f in transcription_frames))
 
+    async def test_new_digits_during_timeout_flush_start_a_new_sequence(self):
+        """Digits received while delivering a timeout flush belong to the next entry."""
+        aggregator = DTMFAggregator(timeout=0.01)
+        first_transcription = asyncio.Event()
+        release_first_push = asyncio.Event()
+        next_terminator = asyncio.Event()
+        transcripts: list[str] = []
+        direction = FrameDirection.DOWNSTREAM
+
+        @aggregator.event_handler("on_before_push_frame")
+        async def on_before_push_frame(_processor: DTMFAggregator, frame: Frame):
+            if isinstance(frame, TranscriptionFrame) and frame.text == "DTMF: 1":
+                first_transcription.set()
+                await release_first_push.wait()
+
+        @aggregator.event_handler("on_after_push_frame")
+        async def on_after_push_frame(_processor: DTMFAggregator, frame: Frame):
+            if isinstance(frame, TranscriptionFrame):
+                transcripts.append(frame.text)
+            elif isinstance(frame, InputDTMFFrame) and frame.button == KeypadEntry.POUND:
+                next_terminator.set()
+
+        await aggregator.setup(frame_processor_setup(TaskManager()))
+        try:
+            await aggregator.process_frame(StartFrame(), direction)
+            await aggregator.process_frame(InputDTMFFrame(button=KeypadEntry.ONE), direction)
+            await asyncio.wait_for(first_transcription.wait(), timeout=1)
+
+            await aggregator.process_frame(InputDTMFFrame(button=KeypadEntry.TWO), direction)
+            async with asyncio.TaskGroup() as group:
+                group.create_task(
+                    aggregator.process_frame(InputDTMFFrame(button=KeypadEntry.POUND), direction)
+                )
+                await asyncio.wait_for(next_terminator.wait(), timeout=1)
+                release_first_push.set()
+
+            self.assertEqual(transcripts, ["DTMF: 1", "DTMF: 2#"])
+        finally:
+            release_first_push.set()
+            await aggregator.cleanup()
+
     async def test_multiple_aggregations(self):
         """Test multiple DTMF sequences with pound termination."""
         aggregator = DTMFAggregator(timeout=0.2)
@@ -151,6 +198,43 @@ class TestDTMFAggregator(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(transcription_frames), 1)
         self.assertEqual(transcription_frames[0].text, "DTMF: 12")
+
+    async def test_end_frame_waits_for_in_flight_timeout_transcription(self):
+        """Graceful shutdown forwards the timeout transcription once before EndFrame."""
+        aggregator = DTMFAggregator(timeout=0.01)
+        transcription_started = asyncio.Event()
+        release_push = asyncio.Event()
+        received: list[str] = []
+        direction = FrameDirection.DOWNSTREAM
+
+        @aggregator.event_handler("on_before_push_frame")
+        async def on_before_push_frame(_processor: DTMFAggregator, frame: Frame):
+            if isinstance(frame, TranscriptionFrame):
+                transcription_started.set()
+                await release_push.wait()
+
+        @aggregator.event_handler("on_after_push_frame")
+        async def on_after_push_frame(_processor: DTMFAggregator, frame: Frame):
+            if isinstance(frame, TranscriptionFrame):
+                received.append(frame.text)
+            elif isinstance(frame, EndFrame):
+                received.append("end")
+
+        await aggregator.setup(frame_processor_setup(TaskManager()))
+        try:
+            await aggregator.process_frame(StartFrame(), direction)
+            await aggregator.process_frame(InputDTMFFrame(button=KeypadEntry.ONE), direction)
+            await asyncio.wait_for(transcription_started.wait(), timeout=1)
+
+            async with asyncio.TaskGroup() as group:
+                group.create_task(aggregator.process_frame(EndFrame(), direction))
+                await asyncio.sleep(0)
+                release_push.set()
+
+            self.assertEqual(received, ["DTMF: 1", "end"])
+        finally:
+            release_push.set()
+            await aggregator.cleanup()
 
     async def test_custom_prefix(self):
         """Test custom prefix configuration."""
