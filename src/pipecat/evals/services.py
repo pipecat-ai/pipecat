@@ -117,9 +117,11 @@ def stt_service_from_config(config: dict | None) -> STTService:
         return whisper_service(config)
     if name == "moonshine":
         return moonshine_service(config)
+    if name == "deepgram":
+        return deepgram_service(config)
 
     raise ValueError(
-        f"Unknown STT service: {name!r}. Known: moonshine, whisper. "
+        f"Unknown STT service: {name!r}. Known: moonshine, whisper, deepgram. "
         "For any other, set transcription.factory to a 'module.func' returning a "
         "SegmentedSTTService, such as DeepgramSegmentedSTTService."
     )
@@ -345,6 +347,49 @@ def moonshine_service(config: dict) -> STTService:
     return MoonshineSTTService(
         settings=MoonshineSTTService.Settings(
             model=config.get("model") or Model.SMALL_STREAMING,
+            language=_cfg_language(config),
+        ),
+    )
+
+
+def deepgram_service(config: dict) -> STTService:
+    """Build a Deepgram pre-recorded-API STT service from the ``judge.transcription`` config.
+
+    One request per segment, over an HTTP session the service owns and closes
+    on cleanup.
+
+    Args:
+        config: The ``judge.transcription`` config mapping:
+
+            - ``model``: Optional Deepgram model (default ``nova-3-general``).
+            - ``language``: Optional language code (e.g. ``es``) or ``Language``.
+            - ``api_key``: Optional; ``DEEPGRAM_API_KEY`` from the environment
+              when omitted.
+
+    Raises:
+        ValueError: If no API key is configured.
+    """
+    import aiohttp
+
+    from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
+
+    api_key = config.get("api_key") or os.environ.get("DEEPGRAM_API_KEY")
+    if not api_key:
+        raise ValueError(
+            "transcription service 'deepgram' needs DEEPGRAM_API_KEY in the environment "
+            "or an 'api_key:' in its block"
+        )
+
+    class _DeepgramEar(DeepgramSegmentedSTTService):
+        async def cleanup(self):
+            await super().cleanup()
+            await self._session.close()
+
+    return _DeepgramEar(
+        api_key=api_key,
+        aiohttp_session=aiohttp.ClientSession(),
+        settings=DeepgramSegmentedSTTService.Settings(
+            model=config.get("model", NOT_GIVEN),
             language=_cfg_language(config),
         ),
     )

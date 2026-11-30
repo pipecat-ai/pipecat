@@ -61,12 +61,59 @@ def _parse_judge_block(judge: Any, path: Path) -> tuple[bool, dict | None, dict]
     if modality == "text":
         return False, None, eval_cfg
     transcription = judge.get("transcription")
-    if not isinstance(transcription, dict):
+    if isinstance(transcription, list):
+        if not transcription or not all(isinstance(ear, dict) for ear in transcription):
+            raise ValueError(
+                f"{path}: a 'judge.transcription:' list must hold one or more STT service "
+                "blocks (a jury)"
+            )
+    elif not isinstance(transcription, dict):
         raise ValueError(
             f"{path}: 'judge.modality: audio' requires a 'judge.transcription:' block "
-            "(STT service to transcribe the bot's audio)"
+            "(STT service to transcribe the bot's audio), or a list of them (a jury)"
         )
     return True, transcription, eval_cfg
+
+
+def transcription_ears(transcriber: dict | list[dict] | None) -> list[dict]:
+    """The STT service blocks ("ears") a ``judge.transcription:`` value holds.
+
+    Args:
+        transcriber: One service block, a list of them (a jury), or ``None``.
+
+    Returns:
+        The blocks in order; the first is the ear that times the bot's turns.
+    """
+    if transcriber is None:
+        return []
+    return list(transcriber) if isinstance(transcriber, list) else [transcriber]
+
+
+def ear_labels(ears: list[dict]) -> list[str]:
+    """Each ear's label: its service, or ``service/model`` when two share a service.
+
+    A factory ear is labeled by its factory path; a label still shared gets ``#n``.
+
+    Args:
+        ears: The STT service blocks, as :func:`transcription_ears` returns them.
+
+    Returns:
+        One unique label per ear, in order.
+    """
+
+    def service(ear: dict) -> str:
+        return str(ear.get("factory") or ear.get("service", "whisper"))
+
+    services = [service(ear) for ear in ears]
+    labels: list[str] = []
+    for ear, name in zip(ears, services):
+        label = name
+        if services.count(name) > 1 and ear.get("model") and not ear.get("factory"):
+            label = f"{name}/{ear['model']}"
+        if label in labels:
+            label = f"{name}#{len(labels) + 1}"
+        labels.append(label)
+    return labels
 
 
 def _parse_trigger_disconnect(data: dict, path: Path) -> bool:
@@ -105,7 +152,7 @@ class EvalConfigured(Protocol):
     user_audio: bool
     user_speech: dict | None
     bot_audio: bool
-    transcriber: dict | None
+    transcriber: dict | list[dict] | None
     judge: dict
 
 
@@ -148,7 +195,8 @@ def _judge_segments(scenario: EvalConfigured) -> list[_ConfigSegment]:
     """The ``judge`` line's segments: modality, the bot-speech STT, and the judge LLM."""
     segs = [("modality", "audio" if scenario.bot_audio else "text", _CFG_MODALITY)]
     if scenario.bot_audio:
-        transcription = _svc_model(scenario.transcriber or {}, "whisper", "model")
+        ears = transcription_ears(scenario.transcriber) or [{}]
+        transcription = " + ".join(_svc_model(ear, "whisper", "model") for ear in ears)
         segs.append(("transcription", transcription, _CFG_SERVICE))
     segs.append(("eval", _llm_identity(scenario.judge), _CFG_EVAL))
     return segs

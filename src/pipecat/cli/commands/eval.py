@@ -26,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 
 import typer
+import yaml
 from dotenv import find_dotenv, load_dotenv
 from loguru import logger
 from rich.console import Console, ConsoleOptions, Group, RenderResult
@@ -56,10 +57,14 @@ from pipecat.evals.scenario import (
     EvalKind,
     EvalRubric,
     EvalScenarioFile,
+    EvalScriptScenario,
     EvalSimulationScenario,
     describe_config,
     describe_simulation,
     is_scenario_file,
+    jury_search_paths,
+    load_jury,
+    with_jury,
 )
 from pipecat.evals.session import DEFAULT_BOT_READY_TIMEOUT_S, EvalSession, EvalSessionParams
 from pipecat.evals.simulation_judge import EvalSimulationJudge
@@ -208,6 +213,11 @@ def _print_progress(session: EvalSession, p: EvalProgress) -> None:
             used = 8 + 2 + len(p.event_name) + 3  # indent + badge + name + " — "
             line += f" {_dim(f'— {_fit_detail(detail, used)}')}"
         print(line)
+        for ear in p.ears:
+            ear_badge = _green("✓") if ear.passed else _red("✗")
+            detail = _with_said(ear.reason, ear.said or "(nothing)")
+            used = 10 + 2 + len(ear.ear) + 2  # indent + badge + ear + ": "
+            print(f"          {ear_badge} {ear.ear}: {_dim(_fit_detail(detail, used))}")
 
 
 def _print_simulation_detail(result: EvalSimulationResult) -> None:
@@ -514,6 +524,7 @@ _MANIFEST_OPTIONS = {
 
 # Options that apply only to scenarios run against a fixed bot, by parameter name.
 _SCENARIO_OPTIONS = {
+    "jury": "--jury",
     "bot_url": "--bot-url",
     "bot": "--bot",
     "port": "--port",
@@ -553,6 +564,47 @@ def _select_scenarios(args: list[Path]) -> list[tuple[Path, str | None]]:
         except ValueError as e:
             raise typer.BadParameter(str(e), param_hint="SCENARIOS")
     return selected
+
+
+def _apply_jury(runs: list[EvalRun], *, report: bool = True) -> list[EvalRun]:
+    """Judge each audio scripted run with the nearest jury file's ``judge:`` block (``--jury``).
+
+    A run with no jury file found, or one that judges text or is a
+    simulation, keeps its own judge, and ``report`` prints one line saying why
+    for each such scenario.
+
+    Raises:
+        typer.BadParameter: If a jury file found is not an audio judge block.
+    """
+    reported: set[str] = set()
+
+    def skip(run: EvalRun, why: str) -> None:
+        if report and run.scenario not in reported:
+            reported.add(run.scenario)
+            print(f"--jury: {why}; running {run.scenario} with its own judge.")
+
+    for run in runs:
+        loaded = run.loaded
+        if loaded is None:
+            continue
+        if not isinstance(loaded, EvalScriptScenario):
+            skip(run, f"{run.scenario} is a simulation, which listens with one ear")
+            continue
+        if not loaded.bot_audio:
+            skip(run, f"{run.scenario} judges the bot's text, not its audio")
+            continue
+        searched = jury_search_paths(run.scenario_path)
+        found = next((path for path in searched if path.is_file()), None)
+        if found is None:
+            names = ", ".join(str(path) for path in searched)
+            skip(run, f"no jury file found (searched {names})")
+            continue
+        try:
+            transcriber, judge = load_jury(found)
+        except (ValueError, OSError, yaml.YAMLError) as e:
+            raise typer.BadParameter(str(e), param_hint="--jury")
+        run.loaded = with_jury(loaded, transcriber, judge)
+    return runs
 
 
 def _build_selected_runs(
@@ -613,6 +665,13 @@ def run(
         "-a",
         "--audio",
         help="Deprecated: use --record.",
+    ),
+    jury: bool = typer.Option(
+        False,
+        "--jury",
+        help="Judge each audio scenario with the nearest jury_audio.yaml (the scenario's "
+        "directory up to the working directory): several STTs transcribe the bot, and an "
+        "expectation passes when any one's transcript passes.",
     ),
     record_dir: str = typer.Option(
         "recordings",
@@ -827,10 +886,10 @@ def run(
     # way, silence the console sink so it can't corrupt the live display.
     logger.remove()
 
-    runs = _repeat_runs(
-        _build_selected_runs(_select_scenarios(scenarios), bot_url, name=bot.stem if bot else None),
-        repeat,
+    built = _build_selected_runs(
+        _select_scenarios(scenarios), bot_url, name=bot.stem if bot else None
     )
+    runs = _repeat_runs(_apply_jury(built) if jury else built, repeat)
     if not runs:
         print(
             "Nothing to run: the given paths hold no scripted scenario or simulation "
@@ -1082,6 +1141,13 @@ def compare(
         "--record-dir",
         help="Directory for --record recordings: <record-dir>/<scenario>.<label>.wav.",
     ),
+    jury: bool = typer.Option(
+        False,
+        "--jury",
+        help="Judge each audio scenario with the nearest jury_audio.yaml (the scenario's "
+        "directory up to the working directory): several STTs transcribe the bot, and an "
+        "expectation passes when any one's transcript passes.",
+    ),
     cache_dir: str = typer.Option(
         None,
         "--cache-dir",
@@ -1136,6 +1202,9 @@ def compare(
         (variant, _build_selected_runs(selected, variant.url, name=variant.label))
         for variant in variants
     ]
+    if jury:
+        for i, (_, runs) in enumerate(variant_runs):
+            _apply_jury(runs, report=i == 0)
     if not variant_runs[0][1]:
         print(
             "Nothing to run: the given paths hold no scripted scenario or simulation "

@@ -31,7 +31,7 @@ from pipecat.evals.events import EvalEventStream
 from pipecat.evals.judge import EvalJudge
 from pipecat.evals.results import EvalScriptResult, EvalScriptTurnProgress
 from pipecat.evals.scenario import EvalKind
-from pipecat.evals.scenario_config import describe_config
+from pipecat.evals.scenario_config import describe_config, ear_labels, transcription_ears
 from pipecat.evals.script import EvalScriptScenario
 from pipecat.evals.script_driver import EvalScriptDriver
 from pipecat.evals.services import stt_service_from_config, tts_service_from_config
@@ -71,6 +71,7 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
         judge: EvalJudge | None = None,
         user_tts: CachingTTSService | None = None,
         bot_stt: STTService | None = None,
+        bot_jury: dict[str, STTService] | None = None,
     ):
         """Initialize the eval session.
 
@@ -93,6 +94,8 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
             user_tts: The user-audio TTS, or ``None`` for text mode.
             bot_stt: The bot-audio STT for the ``response`` transcription, or
                 ``None`` when the scenario has none.
+            bot_jury: A transcription jury, every ear's STT by label in order,
+                used in place of ``bot_stt``; ``None`` for a single ear.
         """
         super().__init__(kind=EvalKind.SCRIPT, name=scenario.name, bot_url=bot_url, params=params)
         self._scenario = scenario
@@ -121,6 +124,7 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
             trace=self._trace,
             user_tts=user_tts,
             bot_stt=bot_stt,
+            bot_jury=bot_jury,
         )
         # What the user says next and how the outcome is scored: a scenario is
         # played by the eval driver.
@@ -178,7 +182,8 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
             user_tts: Override the user-audio TTS (default: built from
                 ``scenario.user_speech`` in audio mode).
             bot_stt: Override the bot-audio STT (default: built from
-                ``scenario.transcriber`` when the scenario asserts ``response``).
+                ``scenario.transcriber`` when the scenario asserts ``response``;
+                a list there builds a jury, one STT per ear).
             connect_timeout_s: The ``params`` field of the same name.
 
                 .. deprecated:: 1.9.0
@@ -239,9 +244,17 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
                     scenario.user_speech, cache_dir=params.cache_dir, use_cache=params.use_cache
                 )
 
+        bot_jury: dict[str, STTService] | None = None
         if bot_stt is None and scenario.wants_response() and scenario.bot_audio:
+            ears = transcription_ears(scenario.transcriber)
             with logger.contextualize(eval_pipeline="transcription"):
-                bot_stt = stt_service_from_config(scenario.transcriber)
+                if len(ears) > 1:
+                    bot_jury = {
+                        label: stt_service_from_config(ear)
+                        for label, ear in zip(ear_labels(ears), ears)
+                    }
+                else:
+                    bot_stt = stt_service_from_config(ears[0] if ears else None)
 
         return cls(
             scenario,
@@ -251,6 +264,7 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
             judge=judge,
             user_tts=user_tts,
             bot_stt=bot_stt,
+            bot_jury=bot_jury,
         )
 
     def _describe(self) -> str:
