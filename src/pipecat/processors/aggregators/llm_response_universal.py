@@ -2512,22 +2512,32 @@ class LLMAssistantAggregator(LLMContextAggregator):
         logger.debug(
             f"{self} FunctionCallCancelFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
-        function_call = self._function_calls_in_progress.get(frame.tool_call_id)
-        if not function_call:
+        # A call can be cancelled before its in-progress frame arrives (e.g. it
+        # timed out before it ran), so function_call can be None. We don't
+        # return early for it: its siblings may have already finished and be
+        # waiting on it, so this cancel may be the one that has to run the LLM.
+        if frame.tool_call_id not in self._function_calls_in_progress:
             return
+        function_call = self._function_calls_in_progress[frame.tool_call_id]
 
         # Update context with the function call cancellation. An async call is
         # settled with a developer message, the same channel its results use,
         # whether or not the conversation moved on, since the notice says the
         # call did not complete and asks for the user to be told.
-        if function_call.cancel_on_interruption:
+        if function_call and function_call.cancel_on_interruption:
             self._update_function_call_result(frame.function_name, frame.tool_call_id, "CANCELLED")
-        else:
+        elif function_call:
             self._context.add_message(
                 async_tool_messages.build_cancelled_message(frame.tool_call_id)
             )
 
-        group_id = function_call.group_id
+        # A call that never got its in-progress frame only has its group in the
+        # announced map.
+        group_id = (
+            function_call.group_id
+            if function_call
+            else self._announced_group_ids.pop(frame.tool_call_id, None)
+        )
         del self._function_calls_in_progress[frame.tool_call_id]
 
         if not frame.run_llm or self._user_speaking:
