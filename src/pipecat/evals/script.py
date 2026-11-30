@@ -384,6 +384,11 @@ Top-level optional fields:
     audio (``tts_response``); ``text`` (the default) skips TTS and judges the
     LLM text (``llm_response``), which is faster and silent.
 
+``transcription:`` may also be a list of STT blocks, a jury: every ear
+transcribes the bot's audio, the judge evaluates each ear's transcript, and
+the expectation passes when any ear's does. The first ear times the bot's
+turns, and ``text_contains``/``text_excludes`` read its transcript.
+
 Any value can be pulled from a separate file with ``!include``, resolved
 relative to the file that names it. This is handy for sharing the
 ``judge:`` and ``user:`` blocks across scenarios::
@@ -679,7 +684,9 @@ class EvalScriptScenario:
             optional ``language`` code) used to transcribe the bot's audio for the
             ``response`` event (``None`` in text modality). Set ``language`` when
             the bot speaks a non-English language so the STT doesn't default to
-            English.
+            English. A list of such configs is a jury: each transcribes the
+            bot's audio, and a judged expectation passes when any ear's
+            transcript passes.
         user_audio: Whether the user's turns reach the bot as speech, derived
             from ``user.modality``. False (text, the default): each turn is sent
             as an RTVI ``send-text``. True (audio): the harness streams RTVI
@@ -716,7 +723,7 @@ class EvalScriptScenario:
     context: list[dict] = field(default_factory=list)
     judge: dict = field(default_factory=lambda: dict(_DEFAULT_JUDGE))
     bot_audio: bool = False
-    transcriber: dict | None = None
+    transcriber: dict | list[dict] | None = None
     user_audio: bool = False
     user_speech: dict | None = None
     trigger_disconnect: bool = False

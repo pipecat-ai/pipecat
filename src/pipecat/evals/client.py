@@ -23,6 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlsplit
 
 from loguru import logger
@@ -52,6 +53,7 @@ from pipecat.evals.tts import CachingTTSService, tts_sample_rate
 from pipecat.frames.frames import (
     DataFrame,
     EndFrame,
+    ErrorFrame,
     Frame,
     InputTransportMessageFrame,
     InterruptionFrame,
@@ -90,6 +92,8 @@ from pipecat.workers.runner import WorkerRunner
 
 # The default, at the name the deprecated ``pipecat.evals.harness`` re-exports.
 BOT_READY_TIMEOUT_S = DEFAULT_BOT_READY_TIMEOUT_S
+# How long a segment's transcription waits for each other jury ear's transcript of it.
+JURY_EAR_TIMEOUT_S = 15.0
 
 
 def _close_description(websocket: ClientConnection) -> str:
@@ -106,9 +110,12 @@ class _BotSegmentTranscriptionFrame(TranscriptionFrame):
 
     Parameters:
         segment_started_at: Monotonic time the segment's speech was first heard.
+        jury: The other jury ears' transcripts of the segment, by label;
+            ``None`` without a jury or on the segment's later frames.
     """
 
     segment_started_at: float = 0.0
+    jury: dict[str, str] | None = None
 
 
 @dataclass
@@ -120,12 +127,89 @@ class _BotSegmentTranscribedFrame(DataFrame):
     then: a transcript that opens a turn of its own has opened it by the time
     this frame passes. Uninterruptible because a transcript that opens a turn
     also raises an interruption, which flushes the queued frames behind it.
+
+    Parameters:
+        segment_started_at: Monotonic time the segment's speech was first heard.
+        jury: The other jury ears' transcripts of a segment the first ear
+            heard nothing in, by label; else ``None``.
     """
 
     interruptible: bool = field(default=False, init=False)
+    segment_started_at: float = 0.0
+    jury: dict[str, str] | None = None
 
 
-def _tag_bot_segments(stt: SegmentedSTTService, starts: "deque[float]") -> None:
+class _JuryEar:
+    """An extra ear of a transcription jury: an STT that transcribes each segment out of band.
+
+    It sits in the pipeline beside the first ear and segments the bot's speech
+    on the same VAD reports, but its transcripts go no further than
+    :meth:`heard`: the first ear's transcripts alone make the bot's turns, and
+    carry this ear's text for the same segment along (see
+    :func:`_tag_bot_segments`).
+    """
+
+    def __init__(self, label: str, stt: SegmentedSTTService):
+        """Initialize the ear, taking over the STT's transcription runs.
+
+        Args:
+            label: The ear's label, its service.
+            stt: The ear's segmented STT.
+        """
+        self.label = label
+        self.stt = stt
+        self._heard: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
+        self._ahead: tuple[int, str] | None = None
+        self._segments = 0
+        run_stt = stt.run_stt
+
+        async def heard_run_stt(audio: bytes):
+            self._segments += 1
+            segment = self._segments
+            texts: list[str] = []
+            try:
+                async for frame in run_stt(audio):
+                    if isinstance(frame, TranscriptionFrame):
+                        if frame.text.strip():
+                            texts.append(frame.text.strip())
+                    elif isinstance(frame, ErrorFrame):
+                        yield frame
+            finally:
+                self._heard.put_nowait((segment, " ".join(texts)))
+
+        stt.run_stt = heard_run_stt  # type: ignore[method-assign]
+
+    async def heard(self, segment: int, timeout: float = JURY_EAR_TIMEOUT_S) -> str:
+        """The ear's transcript of the ``segment``-th segment, or ``""`` if it gives none in time.
+
+        Args:
+            segment: The segment's number, from 1, in the order the VAD ended them.
+            timeout: Seconds to wait for the ear's transcript.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            if self._ahead is not None:
+                result, self._ahead = self._ahead, None
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                try:
+                    result = await asyncio.wait_for(self._heard.get(), remaining)
+                except TimeoutError:
+                    logger.warning(f"jury: {self.label} gave no transcript of segment {segment}")
+                    return ""
+            number, text = result
+            if number == segment:
+                return text
+            if number > segment:
+                self._ahead = result
+                return ""
+
+
+def _tag_bot_segments(
+    stt: SegmentedSTTService, starts: "deque[float]", jury: list[_JuryEar] | None = None
+) -> None:
     """Have the STT's transcriptions carry when their segment's audio began.
 
     A segmented STT transcribes each speech segment on its own, in order, once
@@ -138,30 +222,51 @@ def _tag_bot_segments(stt: SegmentedSTTService, starts: "deque[float]") -> None:
     :class:`_BotSegmentTranscribedFrame`, so the sink can tell when nothing
     is left to transcribe.
 
+    With a ``jury``, a run waits for each other ear's transcript of the same
+    segment and carries them on its first transcription, or on its closing
+    frame when it yields none.
+
     Args:
         stt: The bot-speech STT in the harness pipeline.
         starts: The gate's record of segment starts, oldest first.
+        jury: The other ears of a transcription jury, or ``None``.
     """
     run_stt = stt.run_stt
+    segments = 0
+
+    def tagged(frame: Frame, started_at: float) -> Frame:
+        if not isinstance(frame, TranscriptionFrame):
+            return frame
+        # Every field the frame was built with, so none is dropped.
+        return _BotSegmentTranscriptionFrame(
+            **{f.name: getattr(frame, f.name) for f in fields(TranscriptionFrame) if f.init},
+            segment_started_at=started_at,
+        )
 
     async def tagged_run_stt(audio: bytes):
+        nonlocal segments
+        segments += 1
         started_at = starts.popleft() if starts else time.monotonic()
         logger.debug(f"bot speech: transcribing a segment ({len(starts)} start(s) left recorded)")
-        try:
-            async for frame in run_stt(audio):
-                if isinstance(frame, TranscriptionFrame):
-                    # Every field the frame was built with, so none is dropped.
-                    frame = _BotSegmentTranscriptionFrame(
-                        **{
-                            f.name: getattr(frame, f.name)
-                            for f in fields(TranscriptionFrame)
-                            if f.init
-                        },
-                        segment_started_at=started_at,
-                    )
-                yield frame
-        finally:
-            yield _BotSegmentTranscribedFrame()
+        if not jury:
+            try:
+                async for frame in run_stt(audio):
+                    yield tagged(frame, started_at)
+            finally:
+                yield _BotSegmentTranscribedFrame(segment_started_at=started_at)
+            return
+
+        frames = [tagged(frame, started_at) async for frame in run_stt(audio)]
+        heard = {ear.label: await ear.heard(segments) for ear in jury}
+        closing = _BotSegmentTranscribedFrame(segment_started_at=started_at)
+        first = next((f for f in frames if isinstance(f, _BotSegmentTranscriptionFrame)), None)
+        if first is not None:
+            first.jury = heard
+        else:
+            closing.jury = heard
+        for frame in frames:
+            yield frame
+        yield closing
 
     stt.run_stt = tagged_run_stt  # type: ignore[method-assign]
 
@@ -212,11 +317,20 @@ class _BotSpeechGate(FrameProcessor):
             self._segment_started_at = None
             self._stream.bot_segment_ended()
         elif isinstance(frame, _BotSegmentTranscriptionFrame):
-            talked_over_until = self._stream.talked_over_until
-            if talked_over_until is not None and frame.segment_started_at < talked_over_until:
+            if self._before_reply(frame.segment_started_at):
                 self._trace.log(f"discard: bot speech from before the turn's reply {frame.text!r}")
                 return
+            if frame.jury:
+                self._stream.jury_heard(frame.jury)
+        elif isinstance(frame, _BotSegmentTranscribedFrame) and frame.jury:
+            if not self._before_reply(frame.segment_started_at):
+                self._stream.jury_heard(frame.jury)
         await self.push_frame(frame, direction)
+
+    def _before_reply(self, segment_started_at: float) -> bool:
+        """Whether a segment began before the bot's reply to an interrupting send."""
+        talked_over_until = self._stream.talked_over_until
+        return talked_over_until is not None and segment_started_at < talked_over_until
 
 
 class _BotFrameSink(FrameProcessor):
@@ -508,6 +622,7 @@ class EvalClient:
         trace: EvalTrace,
         user_tts: CachingTTSService | None = None,
         bot_stt: STTService | None = None,
+        bot_jury: dict[str, STTService] | None = None,
         persona: EvalPersona | None = None,
     ):
         """Initialize the client.
@@ -525,6 +640,10 @@ class EvalClient:
                 synthesizes spoken user turns, or ``None`` for text mode.
             bot_stt: The :class:`SegmentedSTTService` that transcribes the bot's
                 audio into the ``response`` event, or ``None`` when unused.
+            bot_jury: A transcription jury, every ear by label in order; the
+                first is ``bot_stt``, whose transcripts make the bot's turns,
+                and each ``response`` carries every ear's transcript under
+                ``ears``. ``None`` for a single ear.
             persona: A simulation's :class:`~pipecat.evals.persona.EvalPersona`,
                 whose LLM rides in the pipeline and whose context the
                 aggregators keep up to date with both sides of the conversation;
@@ -536,13 +655,17 @@ class EvalClient:
         # Only a segmented STT's transcripts can be traced to when their audio
         # began, which is how _BotSpeechGate tells the speech the user talked
         # over from the bot's reply.
-        if bot_stt is not None and not isinstance(bot_stt, SegmentedSTTService):
-            raise ValueError(
-                f"The bot's speech must be transcribed by a SegmentedSTTService, and "
-                f"{type(bot_stt).__name__} is not one. Use the built-in moonshine or whisper, "
-                "or have judge.transcription's factory return a SegmentedSTTService, such as "
-                "DeepgramSegmentedSTTService, or pass one as bot_stt."
-            )
+        for stt in [bot_stt, *(bot_jury or {}).values()]:
+            if stt is not None and not isinstance(stt, SegmentedSTTService):
+                raise ValueError(
+                    f"The bot's speech must be transcribed by a SegmentedSTTService, and "
+                    f"{type(stt).__name__} is not one. Use the built-in moonshine or whisper, "
+                    "or have judge.transcription's factory return a SegmentedSTTService, such "
+                    "as DeepgramSegmentedSTTService, or pass one as bot_stt."
+                )
+        if bot_jury:
+            bot_stt = next(iter(bot_jury.values()))
+            stream.configure_jury(list(bot_jury))
         self._bot_url = bot_url
         self._stream = stream
         self._trace = trace
@@ -550,6 +673,7 @@ class EvalClient:
         self._session_params = session_params or EvalSessionParams()
         self._user_tts = user_tts
         self._bot_stt = bot_stt
+        self._bot_jury = bot_jury if bot_jury and len(bot_jury) > 1 else None
         self._persona = persona
         # The aggregator that turns the bot's transcribed speech into turns
         # (audio mode), kept so a send that talks over the bot can drop what
@@ -994,8 +1118,14 @@ class EvalClient:
         inbound: list = [transport.input()]
         if bot_stt is not None:
             starts: deque[float] = deque()
-            _tag_bot_segments(bot_stt, starts)
+            # A jury's other ears hear the same audio and VAD reports, upstream of the first.
+            jury = [
+                _JuryEar(label, cast(SegmentedSTTService, stt))
+                for label, stt in list((self._bot_jury or {}).items())[1:]
+            ]
+            _tag_bot_segments(cast(SegmentedSTTService, bot_stt), starts, jury=jury)
             self._bot_turns = self._bot_turn_aggregator(context, persona=persona is not None)
+            inbound += [ear.stt for ear in jury]
             inbound += [bot_stt, _BotSpeechGate(self._stream, self._trace, starts), self._bot_turns]
 
         speech = [user_tts] if user_tts is not None else []

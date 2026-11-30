@@ -120,6 +120,7 @@ loads a file as the scenarios it holds, and :func:`is_scenario_file` tells a
 scenario from a fragment it includes.
 """
 
+import dataclasses
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -127,7 +128,7 @@ from pathlib import Path
 
 import yaml
 
-from pipecat.evals.scenario_config import EvalConfigured, describe_config
+from pipecat.evals.scenario_config import EvalConfigured, _parse_judge_block, describe_config
 from pipecat.evals.script import (
     FUNCTION_CALL_EVENTS,
     JUDGEABLE_EVENTS,
@@ -166,10 +167,14 @@ __all__ = [
     "EvalSimulationMetric",
     "EvalSimulationScenario",
     "EvalTurn",
+    "JURY_FILE",
     "describe_config",
     "describe_simulation",
     "is_scenario_file",
+    "jury_search_paths",
+    "load_jury",
     "load_scenario_file",
+    "with_jury",
 ]
 
 
@@ -398,3 +403,66 @@ def is_scenario_file(path: str | Path) -> bool:
     except (OSError, yaml.YAMLError):
         return True
     return isinstance(data, dict) and "name" in data
+
+
+# The judge block ``--jury`` swaps in: a ``judge:`` whose ``transcription:`` lists the ears.
+JURY_FILE = "jury_audio.yaml"
+
+
+def jury_search_paths(scenario_path: Path, cwd: Path | None = None) -> list[Path]:
+    """Where ``--jury`` looks for :data:`JURY_FILE`, nearest first.
+
+    The scenario file's directory, then each parent up to and including the
+    working directory; a scenario outside the working directory has its own
+    directory searched alone.
+
+    Args:
+        scenario_path: The scenario file.
+        cwd: The working directory; the process's when ``None``.
+
+    Returns:
+        The candidate jury file paths, in search order.
+    """
+    cwd = (cwd or Path.cwd()).resolve()
+    directory = scenario_path.resolve().parent
+    if not directory.is_relative_to(cwd):
+        return [directory / JURY_FILE]
+    paths = [directory / JURY_FILE]
+    while directory != cwd:
+        directory = directory.parent
+        paths.append(directory / JURY_FILE)
+    return paths
+
+
+def load_jury(path: Path) -> tuple[dict | list[dict], dict]:
+    """Read a jury file into ``(transcriber, judge eval config)``.
+
+    Args:
+        path: The jury file, a ``judge:`` block with ``modality: audio``.
+
+    Returns:
+        The ``transcription:`` value and the ``eval:`` config.
+
+    Raises:
+        ValueError: If the file is not an audio-modality judge block.
+    """
+    bot_audio, transcriber, judge = _parse_judge_block(_load_mapping(path), path)
+    if not bot_audio or transcriber is None:
+        raise ValueError(f"{path}: a jury file needs 'modality: audio' and 'transcription:'")
+    return transcriber, judge
+
+
+def with_jury(
+    scenario: EvalScriptScenario, transcriber: dict | list[dict], judge: dict
+) -> EvalScriptScenario:
+    """The audio-modality ``scenario`` with its ``judge:`` block replaced by a jury file's.
+
+    Args:
+        scenario: A scripted scenario that judges the bot's audio.
+        transcriber: The jury file's ``transcription:`` value.
+        judge: The jury file's ``eval:`` config.
+
+    Returns:
+        A copy of the scenario judged by the jury.
+    """
+    return dataclasses.replace(scenario, transcriber=transcriber, judge=judge)

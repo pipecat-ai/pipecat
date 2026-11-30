@@ -347,6 +347,7 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
                         "failed",
                         failure.reason,
                         said=failure.said,
+                        ears=self._matcher.last_ear_verdicts,
                     )
                 )
             else:
@@ -355,7 +356,14 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
                     EvalExpectationResult(exp_idx, expectation.event, passed=True, matched=matched)
                 )
                 await self._progress(
-                    EvalScriptTurnProgress(turn_idx, exp_idx, expectation.event, "matched", matched)
+                    EvalScriptTurnProgress(
+                        turn_idx,
+                        exp_idx,
+                        expectation.event,
+                        "matched",
+                        matched,
+                        ears=self._matcher.last_ear_verdicts,
+                    )
                 )
         return failures
 

@@ -234,6 +234,10 @@ class EvalEventStream:
         # The harness's first pipeline error, kept apart from its queued
         # harness_error event for the same reason.
         self._harness_error: str | None = None
+        # A transcription jury's ear labels, the first timing the bot's turns,
+        # and what each other ear heard of the open spoken turn.
+        self._jury: list[str] = []
+        self._jury_heard: dict[str, list[str]] = {}
 
     @property
     def bot_speaking(self) -> bool:
@@ -544,6 +548,26 @@ class EvalEventStream:
         """Monotonic time of the user's latest send; bot speech from before it is not the reply."""
         return self._input_sent_at
 
+    def configure_jury(self, labels: list[str]) -> None:
+        """Have each spoken ``response`` carry every jury ear's transcript, under ``ears``.
+
+        Args:
+            labels: The ears' labels; the first is the ear whose transcript is
+                the response's ``text``.
+        """
+        self._jury = list(labels)
+        self._jury_heard = {label: [] for label in self._jury[1:]}
+
+    def jury_heard(self, texts: dict[str, str]) -> None:
+        """Add the other ears' transcripts of one segment of the bot's open spoken turn.
+
+        Args:
+            texts: Each ear's transcript of the segment, by label.
+        """
+        for label, text in texts.items():
+            if text and label in self._jury_heard:
+                self._jury_heard[label].append(text)
+
     async def bot_turn_stopped(self, text: str) -> None:
         """Append the bot's finished spoken turn as a ``response``.
 
@@ -559,12 +583,18 @@ class EvalEventStream:
         """
         self._bot_turn_open = False
         self._update_bot_transcribed()
+        heard = {label: " ".join(texts) for label, texts in self._jury_heard.items()}
+        for texts in self._jury_heard.values():
+            texts.clear()
         if not text:
             return
         event: dict[str, Any] = {"type": "response", "text": text}
         if self._awaiting_reply:
             self._trace.log(f"stale: bot turn from before the reply {text!r}")
             event["stale"] = True
+        if self._jury:
+            event["ears"] = {self._jury[0]: text, **heard}
+            self._trace.log(f"jury: {event['ears']!r}")
         await self.append(event)
 
     def input_sent(self) -> None:

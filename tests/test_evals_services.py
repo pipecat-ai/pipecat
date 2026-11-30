@@ -351,5 +351,25 @@ class TestPaidServicesAreDeprecated(unittest.TestCase):
             llm_service_from_config({"service": "anthropic"}, where="judge.eval")
         self.assertIn("Known: ollama.", str(cm.exception))
         with self.assertRaises(ValueError) as cm:
-            stt_service_from_config({"service": "deepgram"})
-        self.assertIn("Known: moonshine, whisper.", str(cm.exception))
+            stt_service_from_config({"service": "assemblyai"})
+        self.assertIn("Known: moonshine, whisper, deepgram.", str(cm.exception))
+
+
+class TestDeepgramEar(unittest.IsolatedAsyncioTestCase):
+    """``service: deepgram`` builds a segmented Deepgram STT for the bot's audio."""
+
+    async def test_builds_a_segmented_stt_with_the_model(self):
+        from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
+
+        with patch.dict(os.environ, {"DEEPGRAM_API_KEY": "test-key"}):
+            stt = stt_service_from_config({"service": "deepgram", "model": "nova-3"})
+        self.assertIsInstance(stt, DeepgramSegmentedSTTService)
+        self.assertEqual(stt._settings.model, "nova-3")
+        await stt.cleanup()
+        self.assertTrue(stt._session.closed)
+
+    def test_no_api_key_is_an_error(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError) as cm:
+                stt_service_from_config({"service": "deepgram"})
+        self.assertIn("DEEPGRAM_API_KEY", str(cm.exception))

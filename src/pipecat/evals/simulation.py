@@ -255,7 +255,8 @@ class EvalSimulationScenario:
         metrics: The judged quality criteria.
         judge: Judge LLM config, as for a scenario.
         bot_audio: Whether the bot speaks (``judge.modality: audio``).
-        transcriber: STT config for the bot's audio in audio modality, else None.
+        transcriber: STT config for the bot's audio in audio modality, else None;
+            of a jury list, only the first ear transcribes a simulation.
         user_audio: Whether the persona's turns reach the bot as speech
             (``user.modality: audio``).
         user_speech: TTS config the persona's turns are synthesized with in
@@ -282,7 +283,7 @@ class EvalSimulationScenario:
     metrics: list[EvalSimulationMetric] = field(default_factory=list)
     judge: dict = field(default_factory=lambda: dict(_DEFAULT_JUDGE))
     bot_audio: bool = False
-    transcriber: dict | None = None
+    transcriber: dict | list[dict] | None = None
     user_audio: bool = False
     user_speech: dict | None = None
     max_turns: int = DEFAULT_MAX_TURNS

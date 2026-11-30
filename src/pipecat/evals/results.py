@@ -360,6 +360,23 @@ class EvalSimulationResult:
 
 
 @dataclass
+class EvalEarVerdict:
+    """One jury ear's transcript of a judged reply, and the judge's verdict on it.
+
+    Parameters:
+        ear: The ear's label, its STT service.
+        said: The ear's transcript of the reply.
+        passed: Whether the judge passed this transcript.
+        reason: The judge's verdict and reason, e.g. ``judge said no: ...``.
+    """
+
+    ear: str
+    said: str
+    passed: bool
+    reason: str
+
+
+@dataclass
 class EvalScriptTurnProgress:
     """A real-time progress record emitted while a turn runs (for verbose output).
 
@@ -371,6 +388,7 @@ class EvalScriptTurnProgress:
         status: ``turn`` (header), ``matched``, ``failed``, or ``timeout``.
         detail: Optional extra text (failure reason, user utterance, ...).
         said: The bot's reply the judge rejected; empty for other records.
+        ears: Each jury ear's verdict on a judged reply; empty without a jury.
     """
 
     turn_index: int
@@ -379,6 +397,7 @@ class EvalScriptTurnProgress:
     status: str
     detail: str = ""
     said: str = ""
+    ears: list[EvalEarVerdict] = field(default_factory=list)
 
 
 @dataclass
