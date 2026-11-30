@@ -90,6 +90,7 @@ try:
     from google.genai.live import AsyncSession
     from google.genai.types import (
         ActivityEnd,
+        ActivityHandling,
         ActivityStart,
         AudioTranscriptionConfig,
         AutomaticActivityDetection,
@@ -395,6 +396,10 @@ class GeminiLiveLLMSettings(LLMSettings):
         vad: Voice activity detection parameters.
         turn_coverage: Which realtime input a user turn covers. Unset uses the
             model's own default.
+        activity_handling: How user activity affects ongoing model output
+            (e.g. ``ActivityHandling.START_OF_ACTIVITY_INTERRUPTS`` or
+            ``ActivityHandling.NO_INTERRUPTION``). Unset uses the model's own
+            default.
         context_window_compression: Context window compression configuration.
         thinking: Thinking configuration. Live thinking models require a
             ``thinking_level``; when none is set, the service applies the
@@ -413,6 +418,7 @@ class GeminiLiveLLMSettings(LLMSettings):
     media_resolution: GeminiMediaResolution | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad: GeminiVADParams | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     turn_coverage: TurnCoverage | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    activity_handling: ActivityHandling | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     context_window_compression: ContextWindowCompressionParams | dict | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
@@ -706,6 +712,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             media_resolution=GeminiMediaResolution.UNSPECIFIED,
             vad=None,
             turn_coverage=None,
+            activity_handling=None,
             context_window_compression={},
             thinking={},
             enable_affective_dialog=False,
@@ -1542,6 +1549,16 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                     config.realtime_input_config.turn_coverage = turn_coverage
                 else:
                     config.realtime_input_config = RealtimeInputConfig(turn_coverage=turn_coverage)
+
+            # Add activity handling to configuration, if provided
+            activity_handling = assert_given(self._settings.activity_handling)
+            if activity_handling:
+                if config.realtime_input_config:
+                    config.realtime_input_config.activity_handling = activity_handling
+                else:
+                    config.realtime_input_config = RealtimeInputConfig(
+                        activity_handling=activity_handling
+                    )
 
             # Add system instruction and tools to configuration, if provided.
             # These settings from the context take precedence over the ones
