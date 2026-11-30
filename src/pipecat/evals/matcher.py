@@ -221,7 +221,14 @@ class ExpectationMatcher:
             status, reason = await self._evaluate_aggregate(aggregate, expectation)
             self._trace.log(f"eval: {status} (aggregate={aggregate.strip()!r}) {reason}")
             if status == "no_verdict":
-                return self._failure(expectation, turn_idx, exp_idx, reason, "judge_no_verdict")
+                return self._failure(
+                    expectation,
+                    turn_idx,
+                    exp_idx,
+                    reason,
+                    "judge_no_verdict",
+                    said=aggregate.strip(),
+                )
             if status == "pass":
                 unmatched = self._text_unmatched(aggregate, expectation, turn_idx, exp_idx)
                 if unmatched is not None:
@@ -236,7 +243,9 @@ class ExpectationMatcher:
                 # a "continue" that the next segment may turn into a "yes".
                 pending = await self._rest_of_reply(expectation.event, deadline, since)
                 if pending is None:
-                    return self._failure(expectation, turn_idx, exp_idx, reason, "judge_no")
+                    return self._failure(
+                        expectation, turn_idx, exp_idx, reason, "judge_no", said=aggregate.strip()
+                    )
                 self._trace.log("eval: no, but the reply goes on: judging the rest")
             # "continue": wait for the next segment, separated by a space so
             # sentences don't run together (e.g. "...that. The weather...").
@@ -592,15 +601,23 @@ class ExpectationMatcher:
                 f"eval {expectation.eval!r}: judge said "
                 f"{'none' if verdict.verdict == 'none' else 'no'} — {verdict.reason}",
                 _judge_failure_kind(verdict),
+                said=content,
             )
 
         return None
 
     def _failure(
-        self, expectation: EvalExpectation, turn_idx: int, exp_idx: int, reason: str, kind: str
+        self,
+        expectation: EvalExpectation,
+        turn_idx: int,
+        exp_idx: int,
+        reason: str,
+        kind: str,
+        *,
+        said: str = "",
     ) -> EvalAssertionFailure:
-        """Build the failure record for ``expectation``."""
-        return EvalAssertionFailure(turn_idx, exp_idx, expectation.event, reason, kind)
+        """Build the failure record for ``expectation``; ``said`` is the reply the judge rejected."""
+        return EvalAssertionFailure(turn_idx, exp_idx, expectation.event, reason, kind, said)
 
     def _match_summary(self, event: dict) -> str:
         """A short label for a matched event: the call signature, or the event's text."""

@@ -688,6 +688,7 @@ class TestJudgeNoIsProvisional(unittest.IsolatedAsyncioTestCase):
             failure = await self._match(s)
         assert failure is not None
         self.assertEqual(failure.kind, "judge_no")
+        self.assertEqual(failure.said, "I like turtles.")
 
     async def test_a_failed_judge_call_is_no_verdict_at_once(self):
         # A provider out of credits, say: nothing was decided about the reply.
@@ -698,6 +699,7 @@ class TestJudgeNoIsProvisional(unittest.IsolatedAsyncioTestCase):
         assert failure is not None
         self.assertEqual(failure.kind, "judge_no_verdict")
         self.assertIn("judge said none: (none)", failure.reason)
+        self.assertEqual(failure.said, "I like turtles.")
 
     async def test_a_failed_judge_call_on_a_single_event_is_no_verdict(self):
         judge = _FakeJudge(["none"])
