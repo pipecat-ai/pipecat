@@ -454,6 +454,17 @@
       "location": "pipecat/classifiers/jev/client.py"
     },
     {
+      "subject": "run.audio",
+      "module": "pipecat.cli.commands.eval",
+      "kind": "parameter",
+      "deprecated_in": "1.17.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "record",
+      "message": "Use ``record`` (``--record``) instead. Will be removed in 2.0.0.",
+      "location": "pipecat/cli/commands/eval.py"
+    },
+    {
       "subject": "suite",
       "module": "pipecat.cli.commands.eval",
       "kind": "function",
@@ -462,6 +473,17 @@
       "relation": "use_existing",
       "replacement": "pipecat eval run <manifest>",
       "message": "Use ``pipecat eval run <manifest>`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/cli/commands/eval.py"
+    },
+    {
+      "subject": "suite.audio",
+      "module": "pipecat.cli.commands.eval",
+      "kind": "parameter",
+      "deprecated_in": "1.17.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "record",
+      "message": "Use ``record`` (``--record``) instead. Will be removed in 2.0.0.",
       "location": "pipecat/cli/commands/eval.py"
     },
     {

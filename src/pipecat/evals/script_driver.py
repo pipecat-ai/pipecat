@@ -341,7 +341,12 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
                 self._trace.log(f"FAIL: {expectation.event}: {failure.reason}")
                 await self._progress(
                     EvalScriptTurnProgress(
-                        turn_idx, exp_idx, expectation.event, "failed", failure.reason
+                        turn_idx,
+                        exp_idx,
+                        expectation.event,
+                        "failed",
+                        failure.reason,
+                        said=failure.said,
                     )
                 )
             else:

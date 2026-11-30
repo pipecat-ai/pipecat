@@ -157,7 +157,7 @@ class TestCompare(unittest.TestCase):
             f"{self.bot_a}:old",
             "--bot",
             f"{self.bot_b}:new",
-            "-a",
+            "--record",
             "--record-dir",
             str(record_dir),
         )
@@ -238,7 +238,7 @@ class TestCompare(unittest.TestCase):
             asyncio.run(
                 eval_cmd._run_compare_parallel(
                     [(variant, runs)],
-                    audio=False,
+                    record=False,
                     record_dir="rec",
                     params=eval_cmd.EvalSessionParams(),
                     logs_dir=str(self.logs),
