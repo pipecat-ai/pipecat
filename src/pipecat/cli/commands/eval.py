@@ -32,6 +32,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from pipecat.evals.discovery import discover, discovery_roots, resolve
 from pipecat.evals.results import (
     EvalProgress,
     EvalScriptResult,
@@ -504,13 +505,44 @@ def _given_options(ctx: typer.Context, options: dict[str, str]) -> list[str]:
     ]
 
 
+def _select_scenarios(args: list[Path]) -> list[tuple[Path, str | None]]:
+    """Scenario files to run, each with the one scenario selected from it or ``None`` for all.
+
+    An existing path, or one ending in ``.yaml``/``.yml``, is taken as a path;
+    any other argument is a scenario name, resolved under ``./evals`` and
+    ``./scenarios``.
+    """
+    selected: list[tuple[Path, str | None]] = []
+    for arg in args:
+        if arg.exists() or arg.suffix in SCENARIO_SUFFIXES:
+            selected.extend((path, None) for path in _expand_scenario_paths([arg]))
+            continue
+        try:
+            selected.append(resolve(str(arg), discovery_roots(None, None)))
+        except ValueError as e:
+            raise typer.BadParameter(str(e), param_hint="SCENARIOS")
+    return selected
+
+
+def _build_selected_runs(
+    selected: list[tuple[Path, str | None]], bot_url: str, name: str | None = None
+) -> list[EvalRun]:
+    """Build runs for each selected file, keeping only the selected scenario when one is named."""
+    runs: list[EvalRun] = []
+    for path, scenario in selected:
+        built = _build_scenario_runs([path], bot_url, name=name)
+        runs.extend(run for run in built if scenario is None or run.scenario == scenario)
+    return runs
+
+
 @eval_app.command("run")
 def run(
     ctx: typer.Context,
     scenarios: list[Path] = typer.Argument(
         ...,
-        help="One or more scenario YAML files (scripted, or simulations), or directories of "
-        "them; or a single manifest YAML listing bots and their scenarios.",
+        help="One or more scenario YAML files (scripted, or simulations), directories of "
+        "them, or scenario names (`<file>` or `<file>/<scenario>`, see `pipecat eval list`); "
+        "or a single manifest YAML listing bots and their scenarios.",
     ),
     bot_url: str = typer.Option(
         "ws://localhost:7860/ws",
@@ -654,7 +686,9 @@ def run(
     ``--bot-url``, or against ``--bot``, a bot file spawned for the run: configs are printed up front, then a live dashboard (or
     streamed lines when piped / ``--verbose``) shows each scenario's status and
     timing, the running tally, and the total time. A simulation runs once unless
-    ``-r`` repeats it.
+    ``-r`` repeats it. An argument that is not a path names a scenario file, or
+    one of its scenarios as ``<file>/<scenario>``, found under ``./evals`` or
+    ``./scenarios`` (``pipecat eval list`` shows the names).
 
     A single manifest argument (a YAML file with a top-level ``suite:`` list)
     spawns its bots and runs their scenarios concurrently; everything except the
@@ -725,9 +759,7 @@ def run(
     logger.remove()
 
     runs = _repeat_runs(
-        _build_scenario_runs(
-            _expand_scenario_paths(scenarios), bot_url, name=bot.stem if bot else None
-        ),
+        _build_selected_runs(_select_scenarios(scenarios), bot_url, name=bot.stem if bot else None),
         repeat,
     )
     if not runs:
@@ -780,6 +812,49 @@ def run(
         runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown, results=False
     )
     raise typer.Exit(code=exit_code)
+
+
+#
+# `pipecat eval list` — show the scenarios under the discovery roots.
+#
+
+
+@eval_app.command("list")
+def list_scenarios(
+    directory: Path = typer.Argument(
+        None,
+        help="Directory to search (default ./evals and ./scenarios, when they exist).",
+    ),
+) -> None:
+    """List scenarios by the names ``pipecat eval run`` accepts.
+
+    Prints one line per scenario: its qualified name, its kind (``scripted``,
+    ``simulation``, or ``rubric``, which only ``pipecat eval judge`` uses), and
+    its file. A file that fails to load is listed with its error.
+    """
+    if directory is not None and not directory.is_dir():
+        raise typer.BadParameter(f"not a directory: {directory}", param_hint="DIRECTORY")
+    roots = discovery_roots(directory, None)
+    if not roots:
+        print(
+            "No scenario directories: create evals/ or scenarios/, or pass a directory "
+            "(`pipecat eval list <dir>`)."
+        )
+        raise typer.Exit(code=1)
+    found = discover(roots)
+    if not found:
+        print(f"No scenarios found under {', '.join(str(root) for root in roots)}.")
+        raise typer.Exit(code=1)
+
+    name_width = max(len(entry.qualified_name) for entry in found)
+    kind_width = max(len(entry.kind) for entry in found)
+    for entry in found:
+        line = f"{entry.qualified_name:<{name_width}}  {entry.kind:<{kind_width}}  {entry.path}"
+        if entry.kind == "rubric":
+            line += "  (judge only)"
+        elif entry.error:
+            line += f"  ({entry.error})"
+        print(line)
 
 
 #
