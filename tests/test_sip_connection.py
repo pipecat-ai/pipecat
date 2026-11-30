@@ -661,6 +661,57 @@ async def test_renegotiated_fires_only_once_established(env):
 
 
 @pytest.mark.asyncio
+async def test_shared_account_registers_once(env):
+    release = asyncio.Event()
+
+    async def register():
+        await release.wait()
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+    registered = [capture(connection, "registered") for connection in connections]
+
+    connecting = asyncio.gather(*(connection.connect() for connection in connections))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(connecting, EVENT_TIMEOUT)
+
+    late = make_connection()
+    await late.connect()
+
+    env.ua.register.assert_awaited_once()
+    for payloads, arrived in registered:
+        await asyncio.wait_for(arrived.wait(), EVENT_TIMEOUT)
+        assert payloads == ["sip:1001@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_failed_shared_registration_is_retried(env):
+    env.ua.register = AsyncMock(side_effect=[RuntimeError("408"), None])
+    first = make_connection()
+    second = make_connection()
+
+    with pytest.raises(RuntimeError):
+        await first.connect()
+    await second.connect()
+
+    assert env.ua.register.await_count == 2
+    assert second.is_connected
+
+
+@pytest.mark.asyncio
+async def test_account_registers_again_after_its_last_connection(env):
+    first = make_connection()
+    await first.connect()
+    await first.disconnect()
+
+    second = make_connection()
+    await second.connect()
+
+    assert env.ua.register.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_disconnect_unregisters_the_account(env):
     connection = make_connection()
     await connection.connect()

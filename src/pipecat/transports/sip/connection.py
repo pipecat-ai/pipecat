@@ -256,6 +256,17 @@ class _RuntimeSettings:
         return _STDLIB_LOG_LEVELS.get(self.native_log_level, logging.WARNING)
 
 
+def _failed(future: asyncio.Future) -> bool:
+    """Whether a finished future ended in an error or a cancellation."""
+    return future.done() and (future.cancelled() or future.exception() is not None)
+
+
+def _consume_exception(future: asyncio.Future):
+    """Mark a background future's error as seen; its awaiters report it."""
+    if not future.cancelled():
+        future.exception()
+
+
 class _SharedRuntime:
     """The process-wide SIP stack, shared by every connection.
 
@@ -275,6 +286,7 @@ class _SharedRuntime:
         self._ua_accounts: dict = {}
         self._ua_users: dict = {}
         self._bindings: dict = {}
+        self._registrations: dict = {}
         self._pending_tasks: set = set()
 
     async def acquire(self, settings: _RuntimeSettings) -> Runtime:
@@ -327,6 +339,7 @@ class _SharedRuntime:
             self._ua_accounts.clear()
             self._ua_users.clear()
             self._bindings.clear()
+            self._registrations.clear()
         if runtime is not None:
             await runtime.close()
 
@@ -372,6 +385,34 @@ class _SharedRuntime:
                 connections.append(connection)
             return self._uas[aor]
 
+    async def register_ua(self, aor: str, ua: UserAgent):
+        """Register an account's user agent once for all its connections.
+
+        Every register request makes the stack replace the account's
+        registration, and the replaced one is withdrawn with an
+        ``expires=0`` REGISTER for the same contact, which a registrar can
+        apply after the new binding and so remove it. The first connection
+        to need the registration sends it; the others await its outcome.
+        A failed registration is not kept, so a later connection tries
+        again.
+
+        Args:
+            aor: The account's address-of-record.
+            ua: The account's shared user agent, from :meth:`bind_ua`.
+
+        Raises:
+            RegistrationError: The registration failed.
+        """
+        async with self._lock:
+            entry = self._registrations.get(aor)
+            if entry is None or entry[0] is not ua or _failed(entry[1]):
+                registration = asyncio.ensure_future(ua.register())
+                registration.add_done_callback(_consume_exception)
+                self._registrations[aor] = (ua, registration)
+            else:
+                registration = entry[1]
+        await asyncio.shield(registration)
+
     async def unbind(self, aor: str, connection: "SIPConnection"):
         """Stop routing inbound calls to a connection.
 
@@ -391,6 +432,7 @@ class _SharedRuntime:
             self._ua_users.pop(aor, None)
             ua = self._uas.pop(aor, None)
             self._ua_accounts.pop(aor, None)
+            self._registrations.pop(aor, None)
         if ua is None:
             return
         try:
@@ -818,7 +860,7 @@ class SIPConnection(BaseObject):
         self._ua = ua
         try:
             if self._account.reg_interval != 0:
-                await ua.register()
+                await _SHARED.register_ua(self.aor, ua)
                 await self._call_event_handler("registered", self.aor)
         except BaseException:
             await _SHARED.unbind(self.aor, self)
