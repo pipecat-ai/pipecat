@@ -14,10 +14,14 @@ configurations and event-driven processing.
 import time
 from dataclasses import dataclass
 
-import numpy as np
 from loguru import logger
 
-from pipecat.audio.utils import create_stream_resampler, interleave_stereo_audio, mix_audio
+from pipecat.audio.utils import (
+    create_stream_resampler,
+    interleave_stereo_audio,
+    mix_audio,
+    mix_channels,
+)
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
     AudioBufferStopRecordingFrame,
@@ -591,12 +595,8 @@ class AudioBufferProcessor(FrameProcessor):
             self._sync_buffer_to_position(self._bot_audio_buffer, target_len)
 
     async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        audio = frame.audio
-        if frame.num_channels == 2:
-            # Recording tracks are mono: average each interleaved stereo frame.
-            samples = np.frombuffer(audio, dtype=np.int16).reshape(-1, 2)
-            audio = samples.mean(axis=1).astype(np.int16).tobytes()
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
         return await self._input_resampler.resample(audio, frame.sample_rate, self._sample_rate)
 
     async def _resample_output_audio(self, frame: OutputAudioRawFrame) -> bytes:
