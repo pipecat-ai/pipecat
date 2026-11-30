@@ -368,6 +368,9 @@ class FlowManager(BaseObject):
     async def initialize(self, initial_node: NodeConfig | None = None) -> None:
         """Initialize the flow manager.
 
+        If cancelled before the first node's state is set, a later call can
+        retry initialization. Any effects of actions already executed persist.
+
         Args:
             initial_node: Optional initial node configuration. If provided,
                 the flow will start at this node immediately.
@@ -405,6 +408,10 @@ class FlowManager(BaseObject):
                 logger.debug(f"Setting initial node: {node_name}")
                 await self._set_node(node_name, initial_node)
 
+        except asyncio.CancelledError:
+            if self._current_node is None:
+                self._initialized = False
+            raise
         except Exception as e:
             self._initialized = False
             raise FlowInitializationError(f"Failed to initialize flow: {str(e)}") from e
