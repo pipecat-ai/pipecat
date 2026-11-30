@@ -622,6 +622,16 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="deepgram_llm",
+            label="Deepgram",
+            package="pipecat-ai[deepgram]",
+            class_name=["DeepgramLLMService"],
+            env_prefix="DEEPGRAM",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+            param_defaults={"model": "think-fast"},
+        ),
+        ServiceDefinition(
             value="deepseek_llm",
             label="DeepSeek",
             package="pipecat-ai[deepseek]",
