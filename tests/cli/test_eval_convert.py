@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for ``pipecat eval import``."""
+"""Tests for ``pipecat eval convert`` and ``run`` handed a conversation recording."""
 
 import json
 import tempfile
@@ -54,7 +54,7 @@ class FakeLLM:
         return answer
 
 
-class TestEvalImport(unittest.TestCase):
+class TestEvalConvert(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
@@ -68,7 +68,7 @@ class TestEvalImport(unittest.TestCase):
     def invoke(self, llm, *args):
         with mock.patch("pipecat.cli.commands.eval.drafting_llm", return_value=llm) as drafting:
             result = CliRunner().invoke(
-                eval_app, ["import", str(self.conversation), "-o", str(self.output), *args]
+                eval_app, ["convert", str(self.conversation), "-o", str(self.output), *args]
             )
         return result, drafting
 
@@ -114,7 +114,7 @@ class TestEvalImport(unittest.TestCase):
             "pipecat.cli.commands.eval.drafting_llm", side_effect=ValueError("no judge.eval block")
         ):
             result = CliRunner().invoke(
-                eval_app, ["import", str(self.conversation), "-o", str(self.output)]
+                eval_app, ["convert", str(self.conversation), "-o", str(self.output)]
             )
         self.assertEqual(result.exit_code, 2)
         self.assertFalse(self.output.exists())
@@ -126,8 +126,83 @@ class TestEvalImport(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_output_required(self):
-        result = CliRunner().invoke(eval_app, ["import", str(self.conversation)])
+        result = CliRunner().invoke(eval_app, ["convert", str(self.conversation)])
         self.assertEqual(result.exit_code, 2)
+
+    def test_import_command_gone(self):
+        result = CliRunner().invoke(
+            eval_app, ["import", str(self.conversation), "-o", str(self.output)]
+        )
+        self.assertEqual(result.exit_code, 2)
+        self.assertFalse(self.output.exists())
+
+
+class TestRunRecording(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.conversation = self.base / "call.conversation.json"
+        self.conversation.write_text(json.dumps(CONVERSATION))
+        self.draft = self.base / "call.repro.yaml"
+        self.bot = self.base / "bot.py"
+        self.bot.write_text("")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def invoke(self, *args, llm=None):
+        llm = llm or FakeLLM(json.dumps({"criteria": ["greets", "offers Friday at seven"]}))
+        with (
+            mock.patch("pipecat.cli.commands.eval.drafting_llm", return_value=llm) as drafting,
+            mock.patch("pipecat.cli.commands.eval.spawn_bot") as spawn,
+            mock.patch("pipecat.cli.commands.eval._run_scenarios_all") as run_all,
+        ):
+            result = CliRunner().invoke(eval_app, ["run", *args])
+        return result, drafting, spawn, run_all
+
+    def test_drafts_and_stops(self):
+        result, drafting, spawn, run_all = self.invoke(str(self.conversation))
+        self.assertEqual(result.exit_code, 0, result.output)
+        drafting.assert_called_once_with(None)
+        spawn.assert_not_called()
+        run_all.assert_not_called()
+        data = yaml.safe_load(self.draft.read_text())
+        self.assertEqual([s["name"] for s in data["scenarios"]], ["replay"])
+        self.assertIn(str(self.draft), result.output)
+        self.assertIn("Review every drafted assertion", result.output)
+        self.assertIn(f"pipecat eval run {self.draft}\n", result.output)
+
+    def test_follow_up_names_bot(self):
+        result, _, spawn, run_all = self.invoke(str(self.conversation), "--bot", str(self.bot))
+        self.assertEqual(result.exit_code, 0, result.output)
+        spawn.assert_not_called()
+        run_all.assert_not_called()
+        self.assertIn(f"pipecat eval run {self.draft} --bot {self.bot}", result.output)
+
+    def test_existing_draft_not_overwritten(self):
+        self.draft.write_text("keep me\n")
+        result, drafting, _, _ = self.invoke(str(self.conversation))
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("pipecat eval convert", result.output)
+        self.assertIn("-o", result.output)
+        self.assertEqual(self.draft.read_text(), "keep me\n")
+        drafting.assert_not_called()
+
+    def test_recording_mixed_with_scenarios(self):
+        scenario = self.base / "s.yaml"
+        scenario.write_text("name: s\nturns:\n  - user: hi\n")
+        result, drafting, _, _ = self.invoke(str(self.conversation), str(scenario))
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertFalse(self.draft.exists())
+        drafting.assert_not_called()
+
+    def test_llm_failure_exits_1_without_file(self):
+        result, _, _, _ = self.invoke(
+            str(self.conversation), llm=FakeLLM(ConnectionError("refused"))
+        )
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("refused", result.output)
+        self.assertFalse(self.draft.exists())
 
 
 if __name__ == "__main__":

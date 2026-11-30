@@ -21,8 +21,10 @@ from pipecat.evals.authoring import (
     draft_scenario_file,
     draft_simulation,
     drafting_llm,
+    is_conversation_file,
     load_conversation,
     render_scenario_file,
+    repro_path,
     scripted_scenario,
     simulation_schema,
 )
@@ -111,6 +113,49 @@ class TestLoadConversation(_TmpDir):
         path.write_text(json.dumps({"role": "user"}))
         with self.assertRaises(ValueError):
             load_conversation(path)
+
+
+class TestIsConversationFile(_TmpDir):
+    def write(self, name, text):
+        path = self.base / name
+        path.write_text(text)
+        return path
+
+    def test_conversation(self):
+        path = self.write("c.conversation.json", json.dumps(USER_FIRST))
+        self.assertTrue(is_conversation_file(path))
+
+    def test_any_suffix_by_content(self):
+        self.assertTrue(is_conversation_file(self.write("c.txt", json.dumps(USER_FIRST))))
+
+    def test_not_conversations(self):
+        cases = {
+            "scenario.yaml": "name: s\nturns:\n  - user: hi\n",
+            "empty.json": "[]",
+            "object.json": "{}",
+            "no_role.json": json.dumps([{"content": "hi"}]),
+            "mixed.json": json.dumps([{"role": "user", "content": "hi"}, "x"]),
+            "broken.json": "[{",
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                self.assertFalse(is_conversation_file(self.write(name, text)))
+
+    def test_missing_or_directory(self):
+        self.assertFalse(is_conversation_file(self.base / "nope.json"))
+        self.assertFalse(is_conversation_file(self.base))
+
+
+class TestReproPath(unittest.TestCase):
+    def test_paths(self):
+        cases = {
+            "logs/call.conversation.json": "logs/call.repro.yaml",
+            "logs/call.json": "logs/call.repro.yaml",
+            "logs/call": "logs/call.repro.yaml",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(repro_path(Path(source)), Path(expected))
 
 
 class TestScriptedScenario(unittest.TestCase):

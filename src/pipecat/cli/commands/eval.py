@@ -39,7 +39,9 @@ from pipecat.evals.authoring import (
     conversation_turns,
     draft_scenario_file,
     drafting_llm,
+    is_conversation_file,
     load_conversation,
+    repro_path,
 )
 from pipecat.evals.discovery import discover, discovery_roots, resolve
 from pipecat.evals.results import (
@@ -557,7 +559,8 @@ def run(
         ...,
         help="One or more scenario YAML files (scripted, or simulations), directories of "
         "them, or scenario names (`<file>` or `<file>/<scenario>`, see `pipecat eval list`); "
-        "or a single manifest YAML listing bots and their scenarios.",
+        "or a single manifest YAML listing bots and their scenarios; or a single conversation "
+        "recording to draft a scenario from.",
     ),
     bot_url: str = typer.Option(
         "ws://localhost:7860/ws",
@@ -709,7 +712,24 @@ def run(
     A single manifest argument (a YAML file with a top-level ``suite:`` list)
     spawns its bots and runs their scenarios concurrently; everything except the
     ``suite:`` list can be set in the manifest or overridden here.
+
+    A single conversation recording (``<stem>.conversation.json``) is converted
+    to a scripted draft, ``<stem>.repro.yaml`` beside it, and nothing runs:
+    review the draft, then run it. ``pipecat eval convert`` controls the kind,
+    focus, judge and output path.
     """
+    recordings = [path for path in scenarios if path.is_file() and is_conversation_file(path)]
+    if recordings:
+        if len(scenarios) > 1:
+            raise typer.BadParameter(
+                f"{recordings[0]} is a conversation recording, which `run` converts on its "
+                "own; pass it without other paths.",
+                param_hint="SCENARIOS",
+            )
+        logger.remove()
+        _draft_from_recording(recordings[0], bot)
+        return
+
     manifests = [path for path in scenarios if is_manifest_file(path)]
     if manifests:
         if len(scenarios) > 1:
@@ -1175,49 +1195,31 @@ def list_scenarios(
 
 
 #
-# `pipecat eval import` — draft a scenario file from a saved conversation.
+# `pipecat eval convert` — draft a scenario file from a conversation recording.
 #
 
 
-@eval_app.command("import")
-def import_cmd(
-    conversation: Path = typer.Argument(
-        ...,
-        help="Conversation file to draft from: a run's <stem>.conversation.json, or the "
-        "same format saved from a real call.",
-    ),
-    output: Path = typer.Option(..., "-o", "--output", help="Scenario YAML file to write."),
-    kind: str = typer.Option(
-        "scripted",
-        "--kind",
-        help="What to draft: scripted (replay the user's turns), simulation (persona, goal, "
-        "success), or both (two scenarios in one file).",
-    ),
-    focus: str = typer.Option(
-        None, "--focus", help="What went wrong in the conversation; steers the drafted assertions."
-    ),
-    judge_config: Path = typer.Option(
-        None,
-        "--judge-config",
-        help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
-        "assertions (default: the default judge's local Ollama model).",
-    ),
+def _convert_recording(
+    conversation: Path,
+    output: Path,
+    *,
+    kind: str = "scripted",
+    focus: str | None = None,
+    judge_config: Path | None = None,
+    bot: str | None = "bot.py",
+    conversation_hint: str = "CONVERSATION",
 ) -> None:
-    """Draft a scenario file from a saved conversation.
+    """Draft ``output`` from a conversation recording, validate it, and print follow-up commands.
 
-    A scripted draft replays the user's turns verbatim, expects each call the
-    bot made, and carries an LLM-drafted ``eval:`` criterion per bot reply. A
-    simulation draft gets an LLM-drafted persona, goal, success and metrics.
-    Review every drafted assertion before first run. Exits 1 when drafting fails,
-    writing no file.
+    The follow-up run command carries ``--bot <bot>`` unless ``bot`` is ``None``.
+    Exits 1 when drafting fails or the draft does not load; drafting failure writes no file.
     """
-    logger.remove()
     if kind not in KINDS:
         raise typer.BadParameter(f"must be one of {', '.join(KINDS)}", param_hint="--kind")
     try:
         conversation_turns(load_conversation(conversation))
     except (ValueError, OSError) as e:
-        raise typer.BadParameter(str(e), param_hint="CONVERSATION")
+        raise typer.BadParameter(str(e), param_hint=conversation_hint)
     try:
         llm = drafting_llm(judge_config)
     except (ValueError, OSError, ImportError, AttributeError) as e:
@@ -1240,7 +1242,60 @@ def import_cmd(
     print()
     print("Review every drafted assertion, then run it:")
     print(f"  $EDITOR {written}")
-    print(f"  pipecat eval run {written} --bot bot.py")
+    print(f"  pipecat eval run {written}" + (f" --bot {bot}" if bot else ""))
+
+
+def _draft_from_recording(conversation: Path, bot: Path | None) -> None:
+    """Draft a scripted replay beside ``conversation`` for review; never runs it.
+
+    An existing draft is kept; ``pipecat eval convert -o`` writes elsewhere.
+    """
+    output = repro_path(conversation)
+    if output.exists():
+        raise typer.BadParameter(
+            f"{output} already exists; draft to another path with "
+            f"`pipecat eval convert {conversation} -o <path>`.",
+            param_hint="SCENARIOS",
+        )
+    _convert_recording(
+        conversation, output, bot=str(bot) if bot else None, conversation_hint="SCENARIOS"
+    )
+
+
+@eval_app.command("convert")
+def convert_cmd(
+    conversation: Path = typer.Argument(
+        ...,
+        help="Conversation recording to draft from: a run's <stem>.conversation.json, or the "
+        "same format saved from a real call.",
+    ),
+    output: Path = typer.Option(..., "-o", "--output", help="Scenario YAML file to write."),
+    kind: str = typer.Option(
+        "scripted",
+        "--kind",
+        help="What to draft: scripted (replay the user's turns), simulation (persona, goal, "
+        "success), or both (two scenarios in one file).",
+    ),
+    focus: str = typer.Option(
+        None, "--focus", help="What went wrong in the conversation; steers the drafted assertions."
+    ),
+    judge_config: Path = typer.Option(
+        None,
+        "--judge-config",
+        help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
+        "assertions (default: the default judge's local Ollama model).",
+    ),
+) -> None:
+    """Convert a conversation recording into a scenario file.
+
+    A scripted draft replays the user's turns verbatim, expects each call the
+    bot made, and carries an LLM-drafted ``eval:`` criterion per bot reply. A
+    simulation draft gets an LLM-drafted persona, goal, success and metrics.
+    Review every drafted assertion before first run. Exits 1 when drafting fails,
+    writing no file.
+    """
+    logger.remove()
+    _convert_recording(conversation, output, kind=kind, focus=focus, judge_config=judge_config)
 
 
 #

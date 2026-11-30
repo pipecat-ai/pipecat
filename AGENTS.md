@@ -39,9 +39,10 @@ pipecat eval run evals/release/manifest.yaml -p <bot-pattern> -s <scenario>
 # Spawn one bot for a scenario (a path, or a name that `pipecat eval list` prints)
 pipecat eval run <scenario> --bot bot.py
 
-# A/B-test bot variants, or draft a scenario from a saved conversation
+# A/B-test bot variants, or draft a scenario from a conversation recording
 pipecat eval compare <scenario> --bot old.py --bot new.py:candidate
-pipecat eval import <stem>.conversation.json -o scenarios/<name>.yaml
+pipecat eval run <stem>.conversation.json
+pipecat eval convert <stem>.conversation.json -o scenarios/<name>.yaml
 
 # Judge saved simulation conversations (<stem>.conversation.json) again, without the bot
 pipecat eval judge scenarios/<name>.yaml -s <scenario> logs/*.conversation.json -o judged.jsonl
@@ -257,7 +258,7 @@ To confirm a behavior while developing:
 1. Run the bot with the dev runner: `python bot.py --port 7860`
 2. Run a scenario of either kind against it: `pipecat eval run scenarios/<name>.yaml --bot-url ws://localhost:7860/ws -v`
 
-`pipecat eval run <scenario> --bot bot.py` does both steps, spawning the bot and stopping it afterwards. `pipecat eval list` prints the scenarios under `./evals` and `./scenarios` by the names `run` accepts. `pipecat eval compare <scenario> --bot a.py --bot b.py` runs the same scenarios against bot variant files, labeling all output by variant. `pipecat eval import <stem>.conversation.json -o <name>.yaml` drafts a scenario from a saved conversation; review its assertions before the first run.
+`pipecat eval run <scenario> --bot bot.py` does both steps, spawning the bot and stopping it afterwards. `pipecat eval list` prints the scenarios under `./evals` and `./scenarios` by the names `run` accepts. `pipecat eval compare <scenario> --bot a.py --bot b.py` runs the same scenarios against bot variant files, labeling all output by variant. `pipecat eval run <stem>.conversation.json` drafts a scripted replay of a conversation recording to `<stem>.repro.yaml` and stops; `pipecat eval convert <stem>.conversation.json -o <name>.yaml` does the same with control over the kind (`--kind simulation|both`), `--focus` and output path. Review a draft's assertions before the first run.
 
 Every simulation run saves its conversation (what each side said and the bot's function calls) to `<stem>.conversation.json`, in the format the `pipecat.evals.conversation` module docstring describes. `pipecat eval judge <scenario.yaml> -s <name> <files...>` judges saved conversations again against a simulation's `success` and judged metrics, or a rubric's (an entry with `success:` and no `persona:` or `turns:`, `EvalRubric`), with a reason for every verdict and without the bot; from Python, `EvalSimulationJudge(simulation).judge(messages)` (`src/pipecat/evals/simulation_judge.py`) does the same. Use it to tune a criterion's wording on runs you already have. `EvalConversationObserver` (`pipecat.evals.conversation_observer`) records the same file from a bot's own pipeline, so a real call is judged the same way.
 
