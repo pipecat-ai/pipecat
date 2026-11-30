@@ -16,6 +16,7 @@ import contextlib
 import dataclasses
 import json
 import math
+import re
 import shutil
 import sys
 import time
@@ -319,11 +320,13 @@ def _repeat_runs(runs: list[EvalRun], repeat: int | None) -> list[EvalRun]:
     ]
 
 
-def _log_stem(run: EvalRun) -> str:
-    """Run's log and recording stem: scenario stem, plus ``__NNN`` when it repeats."""
-    if run.attempts > 1:
-        return f"{run.stem}__{run.attempt:03d}"
-    return run.stem
+def _log_stem(run: EvalRun, *, label_files: bool = False) -> str:
+    """Run's log and recording stem: scenario stem, plus ``__NNN`` when it repeats.
+
+    ``label_files`` appends ``.<label>``, keeping variants' files apart.
+    """
+    stem = f"{run.stem}__{run.attempt:03d}" if run.attempts > 1 else run.stem
+    return f"{stem}.{run.label}" if label_files else stem
 
 
 async def _execute_scenario(
@@ -335,10 +338,12 @@ async def _execute_scenario(
     logs_dir: str,
     debug: bool,
     verbose: bool,
+    label_files: bool = False,
 ) -> None:
     """Run one scenario, scripted or a simulation, against its ``bot_url``.
 
-    Updates ``run`` in place.
+    Updates ``run`` in place. ``label_files`` adds the run's label to its file
+    names (see :func:`_log_stem`).
 
     The ``eval run`` counterpart to the suite's _run_one: it connects to a fixed
     URL instead of spawning, always writes the decision trace (``<scenario>.eval.log``),
@@ -351,7 +356,7 @@ async def _execute_scenario(
     assert url is not None  # always set by _build_scenario_runs
     try:
         loaded = run.load()
-        stem = _log_stem(run)
+        stem = _log_stem(run, label_files=label_files)
         record_path = _record_path(record_dir, stem) if audio else None
         with capture_pipeline_logs(Path(logs_dir), stem, name=run.scenario, enabled=debug):
             session = EvalSession.from_scenario(
@@ -381,7 +386,7 @@ async def _execute_scenario(
         run.error = f"error: {type(e).__name__}: {e}"
         with contextlib.suppress(OSError):
             Path(logs_dir).mkdir(parents=True, exist_ok=True)
-            (Path(logs_dir) / f"{_log_stem(run)}.eval.log").write_text(
+            (Path(logs_dir) / f"{_log_stem(run, label_files=label_files)}.eval.log").write_text(
                 traceback.format_exc(), encoding="utf-8"
             )
     finally:
@@ -400,6 +405,7 @@ async def _run_scenarios_all(
     verbose: bool,
     debug: bool,
     started: float,
+    label_files: bool = False,
 ) -> None:
     """Run scenarios sequentially against a fixed bot, with the suite's display.
 
@@ -417,6 +423,7 @@ async def _run_scenarios_all(
             logs_dir=logs_dir,
             debug=debug,
             verbose=verbose,
+            label_files=label_files,
         )
 
     grouped = any(r.attempts > 1 for r in runs)
@@ -810,6 +817,307 @@ def run(
     dashboard_shown = _console.is_terminal and not verbose
     exit_code = _finalize_evals(
         runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown, results=False
+    )
+    raise typer.Exit(code=exit_code)
+
+
+#
+# `pipecat eval compare` — run the same scenarios against several bot variants.
+#
+
+# Environment variable carrying a spawned variant's label.
+_VARIANT_ENV = "PIPECAT_EVAL_VARIANT"
+
+# Characters a variant label may hold; it lands in file names.
+_VARIANT_LABEL = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+@dataclasses.dataclass
+class _CompareVariant:
+    """One bot variant under comparison.
+
+    Parameters:
+        bot: Bot file to spawn.
+        label: Name shown in output and added to file names.
+        port: Port the spawned bot listens on.
+    """
+
+    bot: Path
+    label: str
+    port: int
+
+    @property
+    def url(self) -> str:
+        """WebSocket URL of the spawned bot."""
+        return f"ws://localhost:{self.port}/ws"
+
+
+def _parse_variants(bots: list[str], base_port: int) -> list[_CompareVariant]:
+    """Variants from ``--bot`` values (``path`` or ``path:label``), on ``base_port + i``.
+
+    Label defaults to the file's stem.
+    """
+    if len(bots) < 2:
+        raise typer.BadParameter("compare needs at least two --bot variants.", param_hint="--bot")
+    variants: list[_CompareVariant] = []
+    for i, value in enumerate(bots):
+        path, label = Path(value), None
+        if not path.is_file() and ":" in value:
+            raw, label = value.rsplit(":", 1)
+            path = Path(raw)
+        if not path.is_file():
+            raise typer.BadParameter(f"bot not found: {path}", param_hint="--bot")
+        label = label or path.stem
+        if not _VARIANT_LABEL.fullmatch(label):
+            raise typer.BadParameter(
+                f"invalid variant label {label!r}: use letters, digits, '_', '-' or '.'.",
+                param_hint="--bot",
+            )
+        if any(v.label == label for v in variants):
+            raise typer.BadParameter(
+                f"variant label {label!r} is used twice; label each bot with path:label.",
+                param_hint="--bot",
+            )
+        variants.append(_CompareVariant(bot=path.resolve(), label=label, port=base_port + i))
+    return variants
+
+
+def _by_scenario(variant_runs: list[tuple[_CompareVariant, list[EvalRun]]]) -> list[EvalRun]:
+    """Every variant's runs, ordered by scenario so variants of one scenario sit together."""
+    return [run for group in zip(*(runs for _, runs in variant_runs), strict=True) for run in group]
+
+
+async def _spawn_variant(
+    variant: _CompareVariant, runs: list[EvalRun], *, logs_dir: str
+) -> asyncio.subprocess.Process | None:
+    """Spawn ``variant`` with its label in ``PIPECAT_EVAL_VARIANT``.
+
+    Bot output goes to ``<logs-dir>/<label>.log``. A bot that fails to start
+    marks its pending runs done with the error and returns None.
+    """
+    Path(logs_dir).mkdir(parents=True, exist_ok=True)
+    try:
+        return await spawn_bot(
+            spawn_template=DEFAULT_SPAWN,
+            python=sys.executable,
+            bot_path=variant.bot,
+            port=variant.port,
+            log_path=Path(logs_dir) / f"{variant.label}.log",
+            env={_VARIANT_ENV: variant.label},
+        )
+    except Exception as e:  # noqa: BLE001
+        for run in runs:
+            if run.status != "done":
+                run.error = f"bot failed to start: {type(e).__name__}: {e}"
+                run.status = "done"
+        return None
+
+
+def _print_variant_banner(label: str) -> None:
+    """Print ``══ variant: <label> ══…`` rule opening a variant's output."""
+    head = f"══ variant: {label} "
+    print()
+    print(_bold(head + "═" * max(3, min(_terminal_width(), 80) - len(head))), flush=True)
+
+
+async def _run_compare_sequential(
+    variant_runs: list[tuple[_CompareVariant, list[EvalRun]]], *, logs_dir: str, **kwargs
+) -> None:
+    """Run each variant in turn: spawn it, stream its scenarios, stop it."""
+    for variant, runs in variant_runs:
+        _print_variant_banner(variant.label)
+        proc = await _spawn_variant(variant, runs, logs_dir=logs_dir)
+        if proc is None:
+            for run in runs:
+                _print_eval_line(run)
+            continue
+        try:
+            await _run_scenarios_all(
+                runs, logs_dir=logs_dir, verbose=True, label_files=True, **kwargs
+            )
+        finally:
+            await stop_bot(proc)
+
+
+async def _run_compare_parallel(
+    variant_runs: list[tuple[_CompareVariant, list[EvalRun]]],
+    *,
+    audio: bool,
+    record_dir: str,
+    params: EvalSessionParams,
+    logs_dir: str,
+    debug: bool,
+    started: float,
+) -> None:
+    """Spawn every variant at once and run their scenarios concurrently.
+
+    Each variant runs its scenarios in order. Live dashboard in an interactive
+    terminal; streamed result lines otherwise.
+    """
+    procs = await asyncio.gather(
+        *(_spawn_variant(variant, runs, logs_dir=logs_dir) for variant, runs in variant_runs)
+    )
+    dashboard = _console.is_terminal
+
+    async def go(runs: list[EvalRun]) -> None:
+        for run in runs:
+            if run.status != "done":
+                await _execute_scenario(
+                    run,
+                    audio=audio,
+                    record_dir=record_dir,
+                    params=params,
+                    logs_dir=logs_dir,
+                    debug=debug,
+                    verbose=False,
+                    label_files=True,
+                )
+            if not dashboard:
+                _print_eval_line(run)
+
+    try:
+        if dashboard:
+            view = _EvalDashboard(_by_scenario(variant_runs), started)
+            with Live(view, console=_console, refresh_per_second=12.5):
+                await asyncio.gather(*(go(runs) for _, runs in variant_runs))
+        else:
+            await asyncio.gather(*(go(runs) for _, runs in variant_runs))
+    finally:
+        await asyncio.gather(*(stop_bot(proc) for proc in procs if proc is not None))
+
+
+@eval_app.command("compare")
+def compare(
+    scenarios: list[Path] = typer.Argument(
+        ...,
+        help="Scenario YAML files, directories of them, or scenario names "
+        "(see `pipecat eval list`) to run against every variant.",
+    ),
+    bots: list[str] = typer.Option(
+        None,
+        "--bot",
+        help="Bot variant file to spawn, as `path` or `path:label` (label defaults to "
+        "the file's stem); give two or more. Each runs with PIPECAT_EVAL_VARIANT=<label>.",
+    ),
+    parallel: bool = typer.Option(
+        False,
+        "--parallel",
+        help="Spawn every variant at once and run them concurrently, with a live "
+        "dashboard; variants otherwise run one after another, conversations streamed.",
+    ),
+    base_port: int = typer.Option(
+        DEFAULT_BASE_PORT,
+        "--base-port",
+        help="Port of the first variant; each next variant takes the next port.",
+    ),
+    audio: bool = typer.Option(
+        False,
+        "-a",
+        "--audio",
+        help="Record each scenario's conversation audio (audio-mode scenarios).",
+    ),
+    record_dir: str = typer.Option(
+        "recordings",
+        "--record-dir",
+        help="Directory for --audio recordings: <record-dir>/<scenario>.<label>.wav.",
+    ),
+    cache_dir: str = typer.Option(
+        None,
+        "--cache-dir",
+        help="Directory for cached synthesized user audio (default <user-cache-dir>/pipecat/tts).",
+    ),
+    no_cache: bool = typer.Option(
+        False,
+        "--no-cache",
+        help="Disable the user-audio cache: re-synthesize every turn (no reads or writes).",
+    ),
+    timeout: int = typer.Option(
+        60,
+        "-t",
+        "--timeout",
+        help="Default per-expectation timeout in seconds (for expectations without their own "
+        "within_ms).",
+    ),
+    logs_dir: str = typer.Option(
+        ".",
+        "--logs-dir",
+        help="Directory for logs: <logs-dir>/<scenario>.<label>.eval.log (+ .debug.log, and "
+        "a simulation's .conversation.json), and each bot's <logs-dir>/<label>.log.",
+    ),
+    debug: bool = typer.Option(
+        False,
+        "-d",
+        "--debug",
+        help="Also save <scenario>.<label>.debug.log with the harness's full per-pipeline logs.",
+    ),
+    bot_ready_timeout: float = typer.Option(
+        DEFAULT_BOT_READY_TIMEOUT_S,
+        "--bot-ready-timeout",
+        help="Seconds to wait, once connected, for the bot's RTVI bot-ready, which "
+        "covers the bot's startup.",
+    ),
+) -> None:
+    """Run the same scenarios against two or more bot variant files.
+
+    Each ``--bot`` is spawned with ``PIPECAT_EVAL_VARIANT`` set to its label, and
+    every output line, log and recording carries that label. Variants run one
+    after another by default; ``--parallel`` runs them at once. The summary puts
+    each scenario's variants side by side. Exits 1 when any variant fails.
+    """
+    variants = _parse_variants(bots or [], base_port)
+    selected = _select_scenarios(scenarios)
+
+    # pipecat's own logs are captured to <scenario>.<label>.debug.log under --debug;
+    # either way, silence the console sink so it can't corrupt the output.
+    logger.remove()
+
+    variant_runs = [
+        (variant, _build_selected_runs(selected, variant.url, name=variant.label))
+        for variant in variants
+    ]
+    if not variant_runs[0][1]:
+        print(
+            "Nothing to run: the given paths hold no scripted scenario or simulation "
+            "(a rubric is judged with `pipecat eval judge`)."
+        )
+        raise typer.Exit(code=1)
+    _print_scenario_configs(variant_runs[0][1])
+    if audio:
+        _print_run_settings([run for _, runs in variant_runs for run in runs], None, audio)
+
+    params = EvalSessionParams(
+        default_timeout_ms=timeout * 1000,
+        cache_dir=cache_dir,
+        use_cache=not no_cache,
+        bot_ready_timeout_s=bot_ready_timeout,
+    )
+    started = time.monotonic()
+    run_kwargs = dict(
+        audio=audio,
+        record_dir=record_dir,
+        params=params,
+        logs_dir=logs_dir,
+        debug=debug,
+        started=started,
+    )
+    if parallel:
+        asyncio.run(_run_compare_parallel(variant_runs, **run_kwargs))
+    else:
+        asyncio.run(_run_compare_sequential(variant_runs, **run_kwargs))
+
+    ordered = _by_scenario(variant_runs)
+    dashboard_shown = parallel and _console.is_terminal
+    if not dashboard_shown:
+        print()
+        print(f"  {_bold('Summary')}")
+        for run in ordered:
+            _print_eval_line(run)
+    exit_code = _finalize_evals(
+        ordered,
+        Path(logs_dir).resolve(),
+        time.monotonic() - started,
+        dashboard_shown,
+        results=False,
     )
     raise typer.Exit(code=exit_code)
 
