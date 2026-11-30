@@ -932,6 +932,105 @@ class _RunFiles:
         )
 
 
+def spawn_argv(
+    spawn_template: str,
+    python: str,
+    bot_path: Path,
+    port: int,
+    runner_body_path: Path | None = None,
+) -> list[str]:
+    """Build the spawn argv, substituting ``{python}``, ``{bot}``, ``{port}`` per token.
+
+    Per-token substitution keeps a path with spaces as one entry.
+
+    Args:
+        spawn_template: Command template, e.g. :data:`DEFAULT_SPAWN`.
+        python: Interpreter substituted for ``{python}``.
+        bot_path: Bot script substituted for ``{bot}``.
+        port: Port substituted for ``{port}``.
+        runner_body_path: Body file appended as ``--runner-body`` when given.
+
+    Returns:
+        The argv list.
+    """
+    subs = {"python": python, "bot": str(bot_path), "port": str(port)}
+    argv = [tok.format(**subs) for tok in shlex.split(spawn_template)]
+    if runner_body_path is not None:
+        argv += ["--runner-body", str(runner_body_path)]
+    return argv
+
+
+async def spawn_bot(
+    *,
+    spawn_template: str,
+    python: str,
+    bot_path: Path,
+    port: int,
+    log_path: Path,
+    runner_body_path: Path | None = None,
+    runner_body: dict | None = None,
+    body_path: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> asyncio.subprocess.Process:
+    """Start a bot with its eval transport on ``port``, its output going to ``log_path``.
+
+    A body file's directory is the bot's working directory, so relative paths
+    inside the body (an image) resolve next to the file. An inline body is
+    written to ``body_path`` first.
+
+    Args:
+        spawn_template: Command template, e.g. :data:`DEFAULT_SPAWN`.
+        python: Interpreter substituted for ``{python}``.
+        bot_path: Bot script to run.
+        port: Port the bot listens on.
+        log_path: File receiving the bot's stdout and stderr.
+        runner_body_path: Body file passed as ``--runner-body``.
+        runner_body: Inline body, written to ``body_path`` and passed as ``--runner-body``.
+        body_path: Where an inline body is written; required with ``runner_body``.
+        env: Variables overlaid on the parent environment for the bot.
+
+    Returns:
+        The bot process.
+    """
+    cwd = str(runner_body_path.parent) if runner_body_path else None
+    if runner_body is not None:
+        if body_path is None:
+            raise ValueError("body_path is required with runner_body")
+        body_path.write_text(json.dumps(runner_body), encoding="utf-8")
+        runner_body_path = body_path
+    child_env = {**os.environ, **env} if env else None
+    with log_path.open("wb") as logf:
+        return await asyncio.create_subprocess_exec(
+            *spawn_argv(spawn_template, python, bot_path, port, runner_body_path),
+            stdout=logf,
+            stderr=asyncio.subprocess.STDOUT,
+            cwd=cwd,
+            env=child_env,
+        )
+
+
+async def stop_bot(proc: asyncio.subprocess.Process, timeout_s: float = BOT_STOP_TIMEOUT_S) -> None:
+    """Terminate a bot, and kill it if it outlives ``timeout_s``.
+
+    The bot's session ends with the harness's connection, but the dev runner
+    serving it keeps running until told to stop.
+
+    Args:
+        proc: Bot process from :func:`spawn_bot`.
+        timeout_s: Seconds to wait after terminating before killing.
+    """
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+
+
 class EvalSuite(BaseObject):
     """Runs the (bot, scenario) runs of an :class:`EvalManifest`, spawning each bot.
 
@@ -1155,25 +1254,18 @@ class EvalSuite(BaseObject):
     async def _spawn_bot(
         self, run: EvalRun, port: int, files: "_RunFiles"
     ) -> asyncio.subprocess.Process:
-        """Start the bot with its eval transport on ``port``, its output going to the bot log.
-
-        A body file's directory is the bot's working directory, so relative
-        paths inside the body (an image) resolve next to the file. A body given
-        inline is written to the run's body file first.
-        """
+        """Start the bot with its eval transport on ``port``, its output going to the bot log."""
         assert run.bot_path is not None
-        cwd = str(run.runner_body_path.parent) if run.runner_body_path else None
-        body_path = run.runner_body_path
-        if run.runner_body is not None:
-            body_path = files.body
-            body_path.write_text(json.dumps(run.runner_body), encoding="utf-8")
-        with files.log.open("wb") as logf:
-            return await asyncio.create_subprocess_exec(
-                *self._spawn_argv(run.bot_path, port, body_path),
-                stdout=logf,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=cwd,
-            )
+        return await spawn_bot(
+            spawn_template=self.manifest.spawn,
+            python=self.manifest.python,
+            bot_path=run.bot_path,
+            port=port,
+            log_path=files.log,
+            runner_body_path=run.runner_body_path,
+            runner_body=run.runner_body,
+            body_path=files.body,
+        )
 
     async def _run_harness(
         self,
@@ -1312,27 +1404,12 @@ class EvalSuite(BaseObject):
     def _spawn_argv(
         self, bot_path: Path, port: int, runner_body_path: Path | None = None
     ) -> list[str]:
-        """The spawn argv, with ``{python}``, ``{bot}``, and ``{port}`` substituted per token so a path with spaces stays one entry."""
-        subs = {"python": self.manifest.python, "bot": str(bot_path), "port": str(port)}
-        argv = [tok.format(**subs) for tok in shlex.split(self.manifest.spawn)]
-        if runner_body_path is not None:
-            argv += ["--runner-body", str(runner_body_path)]
-        return argv
+        """The spawn argv for ``bot_path`` on ``port``; see :func:`spawn_argv`."""
+        return spawn_argv(
+            self.manifest.spawn, self.manifest.python, bot_path, port, runner_body_path
+        )
 
     @staticmethod
     async def _stop_bot(proc: asyncio.subprocess.Process) -> None:
-        """Terminate the bot, and kill it if it lingers.
-
-        The bot's session ended with the harness's connection, but the dev
-        runner serving it keeps running until it is told to stop.
-        """
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=BOT_STOP_TIMEOUT_S)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
+        """Terminate the bot, and kill it if it lingers; see :func:`stop_bot`."""
+        await stop_bot(proc)

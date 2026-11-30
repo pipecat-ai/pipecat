@@ -620,6 +620,103 @@ class TestStopBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0)
 
 
+class TestSpawnBotHelper(unittest.IsolatedAsyncioTestCase):
+    """Module-level ``spawn_bot`` / ``stop_bot`` start and stop one bot outside a suite."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name).resolve()
+        (self.base / "bodies").mkdir()
+        # The "bot" records its argv, working directory, and variant env var, then exits.
+        self.bot = self.base / "my bot.py"
+        self.bot.write_text(
+            "import json, os, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(),"
+            " 'variant': os.environ.get('PIPECAT_EVAL_VARIANT'),"
+            " 'path': os.environ.get('PATH')}))\n"
+        )
+        self.log = self.base / "bot.log"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    async def _spawn(self, **kwargs) -> dict:
+        from pipecat.evals.suite import spawn_bot
+
+        proc = await spawn_bot(
+            spawn_template=kwargs.pop("spawn_template", DEFAULT_SPAWN),
+            python=sys.executable,
+            bot_path=self.bot,
+            port=kwargs.pop("port", 7911),
+            log_path=self.log,
+            **kwargs,
+        )
+        await proc.wait()
+        return json.loads(self.log.read_text())
+
+    async def test_argv_from_template_keeps_spaced_path_whole(self):
+        seen = await self._spawn()
+        self.assertEqual(seen["argv"], ["--port", "7911"])
+        self.assertEqual(seen["cwd"], os.getcwd())
+
+    async def test_custom_template_tokens_substituted(self):
+        seen = await self._spawn(spawn_template="{python} {bot} --port {port} --extra x{port}")
+        self.assertEqual(seen["argv"], ["--port", "7911", "--extra", "x7911"])
+
+    async def test_inline_body_written_to_body_path(self):
+        body_path = self.base / "run.body.json"
+        seen = await self._spawn(runner_body={"model": "m"}, body_path=body_path)
+        self.assertEqual(seen["argv"][2:], ["--runner-body", str(body_path)])
+        self.assertEqual(json.loads(body_path.read_text()), {"model": "m"})
+        self.assertEqual(seen["cwd"], os.getcwd())
+
+    async def test_body_file_sets_cwd(self):
+        body = self.base / "bodies" / "cat.yaml"
+        body.write_text("image_path: cat.jpg\n")
+        seen = await self._spawn(runner_body_path=body)
+        self.assertEqual(seen["argv"][2:], ["--runner-body", str(body)])
+        self.assertEqual(Path(seen["cwd"]).resolve(), body.parent)
+
+    async def test_env_overlays_parent_environment(self):
+        seen = await self._spawn(env={"PIPECAT_EVAL_VARIANT": "b"})
+        self.assertEqual(seen["variant"], "b")
+        self.assertEqual(seen["path"], os.environ.get("PATH"))
+
+    async def test_stop_bot_terminates_running_bot(self):
+        from pipecat.evals.suite import stop_bot
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        await stop_bot(proc)
+        self.assertIsNotNone(proc.returncode)
+
+    async def test_stop_bot_kills_after_timeout(self):
+        from pipecat.evals.suite import stop_bot
+
+        # Ignores SIGTERM, so only the kill after the timeout ends it.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+            " print('ready', flush=True); time.sleep(60)",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        await proc.stdout.readline()
+        started = asyncio.get_running_loop().time()
+        await stop_bot(proc, timeout_s=0.5)
+        self.assertEqual(proc.returncode, -9)
+        self.assertLess(asyncio.get_running_loop().time() - started, 5)
+
+    async def test_stop_bot_leaves_exited_bot_alone(self):
+        from pipecat.evals.suite import stop_bot
+
+        proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
+        await proc.wait()
+        await stop_bot(proc)
+        self.assertEqual(proc.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
