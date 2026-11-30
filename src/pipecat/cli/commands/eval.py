@@ -16,6 +16,7 @@ import contextlib
 import dataclasses
 import json
 import math
+import os
 import re
 import shutil
 import sys
@@ -123,18 +124,26 @@ eval_app = typer.Typer(
 
 @eval_app.callback()
 def _eval_callback() -> None:
-    """Load the nearest ``.env`` before any eval subcommand runs.
+    """Prepare the process before any eval subcommand runs.
 
-    The harness's own services (a simulation's persona LLM, a hosted judge)
-    read their credentials from the environment, so the ``.env`` the bots load
-    for themselves is loaded here too: the first one found walking up from the
-    working directory. Variables already set in the shell win.
+    Loads the nearest ``.env``: the harness's own services (a simulation's
+    persona LLM, a hosted judge) read their credentials from the environment,
+    so the ``.env`` the bots load for themselves is loaded here too — the
+    first one found walking up from the working directory. Variables already
+    set in the shell win.
+
+    Puts the working directory on ``sys.path``, so a scenario's ``factory:``
+    dotted path (a module kept beside the scenarios) imports under the
+    ``pipecat`` console script exactly as under ``python -m pipecat.evals``.
 
     Also anchors the subcommand structure: typer treats ``run`` and ``suite``
     as explicit subcommands rather than collapsing a single command into a
     flat app.
     """
     load_dotenv(find_dotenv(usecwd=True))
+    cwd = os.getcwd()
+    if cwd not in sys.path and "" not in sys.path:
+        sys.path.insert(0, cwd)
 
 
 def _supports_color() -> bool:

@@ -12,7 +12,9 @@ the local, keyless services: Ollama for the judge and the persona, Kokoro for
 the user's voice, Moonshine and Whisper for the bot's audio. Any other
 provider is a ``factory``: a dotted path to a callable that takes the config
 mapping and returns the service, so a scenario stays a description of the
-test while the provider, its settings, and its key live in code::
+test while the provider, its settings, and its key live in code. The path
+resolves on ``sys.path``; ``pipecat eval`` adds the working directory, so the
+module can sit beside the scenarios::
 
     # my_evals.py
     def judge(config):
