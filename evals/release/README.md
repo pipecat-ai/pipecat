@@ -226,7 +226,8 @@ pipecat eval run scenarios/simulated/capital_curious.yaml --bot-url ws://localho
 `--bot <bot.py>` in place of `--bot-url` spawns the bot for the run. `pipecat
 eval list scenarios` prints each scenario's name and kind, `pipecat eval
 compare` runs the same scenarios against two or more bot variant files, and
-`pipecat eval import` drafts a scenario from a saved `conversation.json`.
+`pipecat eval convert` drafts a scenario from a saved `conversation.json`
+(`pipecat eval run` handed one drafts a scripted replay beside it and stops).
 
 ## Scripted scenarios
 

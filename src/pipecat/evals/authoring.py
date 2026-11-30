@@ -6,7 +6,7 @@
 
 """Draft scenario files from saved conversations.
 
-``pipecat eval import`` reads a conversation file
+``pipecat eval convert`` reads a conversation recording
 (:mod:`pipecat.evals.conversation`) and drafts a scenario file from it:
 
 - a scripted replay: the user's turns verbatim, each call the bot made as a
@@ -14,6 +14,9 @@
   criterion on the bot's replies;
 - a simulation: an LLM-drafted ``persona:``, ``goal:``, ``success:`` and
   judged ``metrics:`` that send a simulated caller down the same path.
+
+``pipecat eval run`` handed a recording drafts the scripted replay beside it
+(:func:`repro_path`) and stops.
 
 Drafted assertions are a starting point; review every one before the first run.
 """
@@ -81,6 +84,40 @@ def load_conversation(path: str | Path) -> list[dict]:
     if not isinstance(data, list) or not all(isinstance(m, dict) for m in data):
         raise ValueError(f"{path}: a conversation file is a JSON list of messages")
     return data
+
+
+def is_conversation_file(path: str | Path) -> bool:
+    """Whether a file is a conversation recording: a JSON list of messages with ``role`` keys.
+
+    A file that is unreadable, not JSON, or any other shape counts as not a
+    recording.
+
+    Args:
+        path: Path to any file.
+
+    Returns:
+        True when the file holds a non-empty JSON list of mappings, each with a ``role``.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(data, list)
+        and bool(data)
+        and all(isinstance(m, dict) and "role" in m for m in data)
+    )
+
+
+def repro_path(conversation: str | Path) -> Path:
+    """Draft path beside a recording: ``<stem>.conversation.json`` → ``<stem>.repro.yaml``."""
+    conversation = Path(conversation)
+    stem = conversation.name
+    for suffix in (".conversation.json", ".json"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    return conversation.with_name(f"{stem}.repro.yaml")
 
 
 def conversation_turns(messages: list[dict]) -> list[ConversationTurn]:
@@ -182,7 +219,7 @@ def simulation_scenario(draft: dict, *, name: str) -> dict:
 def render_scenario_file(file_name: str, scenarios: list[dict], *, source: str) -> str:
     """Render a scenario file's YAML, headed by a draft notice naming its source."""
     header = (
-        f"# Drafted by `pipecat eval import` from {source}.\n"
+        f"# Drafted by `pipecat eval convert` from {source}.\n"
         "# Generated draft: review every drafted assertion before first run.\n"
     )
     body = yaml.safe_dump(
@@ -206,7 +243,7 @@ def drafting_llm(judge_config: str | Path | None = None) -> LLMService[Any]:
             factory returns something other than an LLM service.
     """
     if judge_config is None:
-        return llm_service_from_config(_DEFAULT_JUDGE, where="import")
+        return llm_service_from_config(_DEFAULT_JUDGE, where="convert")
     path = Path(judge_config)
     data = _load_mapping(path)
     candidates = [data] + [e for e in data.get("scenarios") or [] if isinstance(e, dict)]
@@ -381,7 +418,7 @@ def file_name_for(output: Path) -> str:
     for suffix in (".yaml", ".yml"):
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
-    return stem or "imported"
+    return stem or "converted"
 
 
 async def draft_scenario_file(
