@@ -458,10 +458,8 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(muted)
 
-    async def test_intermediate_results_allow_user_mute_cleanup(self):
-        """An async tool reporting intermediate updates emits a result frame per
-        update, so the mute strategy sees the same tool call id finish twice.
-        """
+    async def test_user_stays_muted_until_the_final_async_tool_result(self):
+        """A progress update does not end the active call or unmute the user."""
         service = MockLLMService()
         service._call_event_handler = AsyncMock()
         await self._run_function_calls_inline(service)
@@ -495,16 +493,14 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
-        self.assertEqual(
-            len([f for f in recorded_frames if isinstance(f, FunctionCallResultFrame)]), 2
-        )
-
         strategy = FunctionCallUserMuteStrategy()
-        muted = False
+        mute_after_results = []
         for frame in recorded_frames:
             muted = await strategy.process_frame(frame)
+            if isinstance(frame, FunctionCallResultFrame):
+                mute_after_results.append(muted)
 
-        self.assertFalse(muted)
+        self.assertEqual(mute_after_results, [True, False])
 
 
 class TestBackgroundWorkFrames(unittest.IsolatedAsyncioTestCase):
