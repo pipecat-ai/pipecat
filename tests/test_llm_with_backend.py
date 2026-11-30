@@ -53,7 +53,9 @@ from pipecat.pipeline.llm_with_backend import (
     TranscriptBackendRequestStrategy,
 )
 from pipecat.pipeline.llm_with_backend.connector import ConnectorContext
-from pipecat.pipeline.llm_with_backend.llm_extension import PredictiveDelegationRaceLLMExtension
+from pipecat.pipeline.llm_with_backend.predictive_delegation.llm_extension import (
+    PredictiveDelegationRaceLLMExtension,
+)
 from pipecat.pipeline.llm_with_backend.prompts import (
     BACKEND_MESSAGE_RELAY_INSTRUCTION,
     TRANSCRIPT_FRONTEND_INSTRUCTION,
