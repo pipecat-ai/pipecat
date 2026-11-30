@@ -1018,14 +1018,21 @@ class BaseOutputTransport(FrameProcessor):
                 return without_mixer(BOT_VAD_STOP_FALLBACK_SECS)
 
         async def _send_silence(self, secs: int):
-            if secs <= 0:
+            if secs <= 0 or not self._params.audio_out_enabled:
+                return
+            if (
+                self._destination is not None
+                and self._destination not in self._params.audio_out_destinations
+            ):
                 return
 
             sample_width = 2
-            silence = b"\x00" * self.sample_rate * sample_width * secs
+            num_channels = self._params.audio_out_channels
+            silence = b"\x00" * (self.sample_rate * num_channels * sample_width * secs)
             silence_frame = OutputAudioRawFrame(
-                audio=silence, sample_rate=self.sample_rate, num_channels=1
+                audio=silence, sample_rate=self.sample_rate, num_channels=num_channels
             )
+            silence_frame.transport_destination = self._destination
             await self._internal_write_audio_frame(silence_frame)
 
         async def _audio_task_handler(self):
