@@ -13,6 +13,7 @@ that module. Mounted as the ``eval`` subcommand of the ``pipecat`` CLI (see
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import math
 import shutil
@@ -55,7 +56,9 @@ from pipecat.evals.suite import (
     EvalRun,
     EvalSuite,
     capture_pipeline_logs,
+    is_manifest_file,
 )
+from pipecat.utils.deprecation import warn_deprecated
 
 _console = Console()
 
@@ -289,6 +292,30 @@ def _build_scenario_runs(paths: list[Path], bot_url: str) -> list[EvalRun]:
     return runs
 
 
+def _repeat_runs(runs: list[EvalRun], repeat: int | None) -> list[EvalRun]:
+    """Expand runs into ``repeat`` attempts each, attempt-major, as a suite sweep does.
+
+    A simulation runs ``repeat`` times in place of its own ``runs``. A file that
+    failed to load stays one failing run. ``None`` returns ``runs`` unchanged.
+    """
+    if repeat is None:
+        return runs
+    loaded = [
+        dataclasses.replace(r, attempts=repeat, sweep=True) for r in runs if r.status != "done"
+    ]
+    failed = [r for r in runs if r.status == "done"]
+    return failed + [
+        dataclasses.replace(r, attempt=n) for n in range(1, repeat + 1) for r in loaded
+    ]
+
+
+def _log_stem(run: EvalRun) -> str:
+    """Run's log and recording stem: scenario stem, plus ``__NNN`` when it repeats."""
+    if run.attempts > 1:
+        return f"{run.stem}__{run.attempt:03d}"
+    return run.stem
+
+
 async def _execute_scenario(
     run: EvalRun,
     *,
@@ -314,8 +341,9 @@ async def _execute_scenario(
     assert url is not None  # always set by _build_scenario_runs
     try:
         loaded = run.load()
-        record_path = _record_path(record_dir, run.stem) if audio else None
-        with capture_pipeline_logs(Path(logs_dir), run.stem, name=run.scenario, enabled=debug):
+        stem = _log_stem(run)
+        record_path = _record_path(record_dir, stem) if audio else None
+        with capture_pipeline_logs(Path(logs_dir), stem, name=run.scenario, enabled=debug):
             session = EvalSession.from_scenario(
                 loaded, url, params=params.model_copy(update={"record_path": record_path})
             )
@@ -326,12 +354,12 @@ async def _execute_scenario(
             run.result = await session.run()
         Path(logs_dir).mkdir(parents=True, exist_ok=True)
         if run.result.debug_log:
-            (Path(logs_dir) / f"{run.stem}.eval.log").write_text(
+            (Path(logs_dir) / f"{stem}.eval.log").write_text(
                 "\n".join(run.result.debug_log) + "\n",
                 encoding="utf-8",
             )
         if isinstance(run.result, EvalSimulationResult):
-            (Path(logs_dir) / f"{run.stem}.conversation.json").write_text(
+            (Path(logs_dir) / f"{stem}.conversation.json").write_text(
                 json.dumps(run.result.conversation, indent=2) + "\n",
                 encoding="utf-8",
             )
@@ -343,7 +371,7 @@ async def _execute_scenario(
         run.error = f"error: {type(e).__name__}: {e}"
         with contextlib.suppress(OSError):
             Path(logs_dir).mkdir(parents=True, exist_ok=True)
-            (Path(logs_dir) / f"{run.stem}.eval.log").write_text(
+            (Path(logs_dir) / f"{_log_stem(run)}.eval.log").write_text(
                 traceback.format_exc(), encoding="utf-8"
             )
     finally:
@@ -381,8 +409,10 @@ async def _run_scenarios_all(
             verbose=verbose,
         )
 
+    grouped = any(r.attempts > 1 for r in runs)
     if _console.is_terminal and not verbose:
-        with Live(_EvalDashboard(runs, started), console=_console, refresh_per_second=12.5):
+        dashboard = _EvalDashboard(runs, started, grouped=grouped)
+        with Live(dashboard, console=_console, refresh_per_second=12.5):
             for run in runs:
                 if run.status != "done":  # skip a build-time load error
                     await go(run, False)
@@ -394,14 +424,52 @@ async def _run_scenarios_all(
             # line comes last, as a scripted scenario's does after its turns.
             if verbose and isinstance(run.result, EvalSimulationResult):
                 _print_simulation_detail(run.result)
-            _print_eval_line(run)
+            _print_eval_line(run, show_attempt=grouped)
+
+
+# Options that apply only to a manifest, by parameter name.
+_MANIFEST_OPTIONS = {
+    "pattern": "--pattern",
+    "scenario": "--scenario",
+    "kind": "--kind",
+    "name": "--name",
+    "runs_dir": "--runs-dir",
+    "bots_dir": "--bots-dir",
+    "scenarios_dir": "--scenarios-dir",
+    "concurrency": "--concurrency",
+    "base_port": "--base-port",
+    "spawn": "--spawn",
+    "python": "--python",
+}
+
+# Options that apply only to scenarios run against a fixed bot, by parameter name.
+_SCENARIO_OPTIONS = {
+    "bot_url": "--bot-url",
+    "record_dir": "--record-dir",
+    "logs_dir": "--logs-dir",
+    "stop_bot": "--stop-bot",
+    "trigger_disconnect": "--trigger-disconnect",
+    "bot_ready_timeout": "--bot-ready-timeout",
+}
+
+
+def _given_options(ctx: typer.Context, options: dict[str, str]) -> list[str]:
+    """Flags in ``options`` set on the command line."""
+    sources = {param: ctx.get_parameter_source(param) for param in options}
+    return [
+        flag
+        for param, flag in options.items()
+        if getattr(sources[param], "name", None) == "COMMANDLINE"
+    ]
 
 
 @eval_app.command("run")
 def run(
+    ctx: typer.Context,
     scenarios: list[Path] = typer.Argument(
         ...,
-        help="One or more scenario YAML files (scripted, or simulations), or directories of them.",
+        help="One or more scenario YAML files (scripted, or simulations), or directories of "
+        "them; or a single manifest YAML listing bots and their scenarios.",
     ),
     bot_url: str = typer.Option(
         "ws://localhost:7860/ws",
@@ -472,21 +540,118 @@ def run(
         help="Seconds to wait, once connected, for the bot's RTVI bot-ready, which "
         "covers the bot's startup.",
     ),
+    repeat: int = typer.Option(
+        None,
+        "-r",
+        "--repeat",
+        help="Run each scenario this many times, to measure flakiness, and each "
+        "simulation this many times instead of its own runs (1 included); a repeated "
+        "sweep reports rates and exits 0. Attempts run attempt-major and each writes "
+        "its own logs.",
+    ),
+    pattern: str = typer.Option(
+        None,
+        "-p",
+        "--pattern",
+        help="Manifest only: entries whose name or bot path contains this.",
+    ),
+    scenario: str = typer.Option(
+        None, "-s", "--scenario", help="Manifest only: only this scenario name."
+    ),
+    kind: EvalKind = typer.Option(
+        None, "-k", "--kind", help="Manifest only: only scenarios of this kind."
+    ),
+    name: str = typer.Option(
+        None,
+        "-n",
+        "--name",
+        help="Manifest only: run subdir name under runs_dir (default a timestamp).",
+    ),
+    runs_dir: Path = typer.Option(
+        None,
+        "--runs-dir",
+        help="Manifest only: output base, overriding the manifest's runs_dir (a <name>/ "
+        "subdir with logs/ and recordings/ is created under it; default eval-runs).",
+    ),
+    bots_dir: Path = typer.Option(
+        None, "--bots-dir", help="Manifest only: override manifest bots_dir."
+    ),
+    scenarios_dir: Path = typer.Option(
+        None, "--scenarios-dir", help="Manifest only: override manifest scenarios_dir."
+    ),
+    concurrency: int = typer.Option(
+        None, "-c", "--concurrency", help="Manifest only: override manifest concurrency."
+    ),
+    base_port: int = typer.Option(
+        None, "--base-port", help="Manifest only: override manifest base_port."
+    ),
+    spawn: str = typer.Option(
+        None, "--spawn", help="Manifest only: override manifest spawn template."
+    ),
+    python: str = typer.Option(
+        None, "--python", help="Manifest only: override manifest python interpreter."
+    ),
 ) -> None:
-    """Run one or more scenarios, scripted or simulations, against an already-running bot.
+    """Run scenarios against an already-running bot, or a manifest's bots.
 
-    A list of scenarios is treated as a one-bot suite: configs are printed up
-    front, then a live dashboard (or streamed lines when piped / ``--verbose``)
-    shows each scenario's status and timing, the running tally, and the total
-    time, sharing the display with ``pipecat eval suite``. A simulation runs once
-    here: a success rate over several runs is the suite's job, since each run
-    needs a fresh bot.
+    Scenario files (scripted or simulations) run as a one-bot suite against
+    ``--bot-url``: configs are printed up front, then a live dashboard (or
+    streamed lines when piped / ``--verbose``) shows each scenario's status and
+    timing, the running tally, and the total time. A simulation runs once unless
+    ``-r`` repeats it.
+
+    A single manifest argument (a YAML file with a top-level ``suite:`` list)
+    spawns its bots and runs their scenarios concurrently; everything except the
+    ``suite:`` list can be set in the manifest or overridden here.
     """
+    manifests = [path for path in scenarios if is_manifest_file(path)]
+    if manifests:
+        if len(scenarios) > 1:
+            raise typer.BadParameter(
+                f"{manifests[0]} is a manifest, which runs on its own; pass it without "
+                "other scenario or manifest paths.",
+                param_hint="SCENARIOS",
+            )
+        given = _given_options(ctx, _SCENARIO_OPTIONS)
+        if given:
+            raise typer.BadParameter(
+                f"{', '.join(given)} applies to scenario files, not a manifest.",
+                param_hint=given[0],
+            )
+        exit_code = _run_manifest(
+            manifests[0],
+            pattern=pattern,
+            scenario=scenario,
+            kind=kind,
+            name=name,
+            runs_dir=runs_dir,
+            bots_dir=bots_dir,
+            scenarios_dir=scenarios_dir,
+            concurrency=concurrency,
+            repeat=repeat,
+            base_port=base_port,
+            cache_dir=cache_dir,
+            no_cache=no_cache,
+            timeout=timeout,
+            spawn=spawn,
+            python=python,
+            audio=audio,
+            debug=debug,
+            verbose=verbose,
+        )
+        raise typer.Exit(code=exit_code)
+
+    given = _given_options(ctx, _MANIFEST_OPTIONS)
+    if given:
+        raise typer.BadParameter(
+            f"{', '.join(given)} applies only to a manifest.", param_hint=given[0]
+        )
+
     # pipecat's own logs are captured to <scenario>.debug.log under --debug; either
     # way, silence the console sink so it can't corrupt the live display.
     logger.remove()
 
-    runs = _build_scenario_runs(_expand_scenario_paths(scenarios), bot_url)
+    runs = _repeat_runs(_build_scenario_runs(_expand_scenario_paths(scenarios), bot_url), repeat)
     if not runs:
         print(
             "Nothing to run: the given paths hold no scripted scenario or simulation "
@@ -531,7 +696,7 @@ def run(
     )
     dashboard_shown = _console.is_terminal and not verbose
     exit_code = _finalize_evals(
-        runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown
+        runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown, results=False
     )
     raise typer.Exit(code=exit_code)
 
@@ -1290,8 +1455,14 @@ def _finalize_evals(
     runs_dir: Path,
     elapsed_s: float,
     dashboard_shown: bool,
+    *,
+    results: bool = True,
 ) -> int:
-    """Print the failed set + final tally; return the process exit code."""
+    """Print the failed set + final tally; return the process exit code.
+
+    ``results`` prints the ``results.jsonl`` path after a repeated run; a run
+    against a fixed bot writes none.
+    """
     failed = [r for r in runs if _eval_verdict(r) in ("failed", "error")]
     passed = sum(1 for r in runs if _eval_verdict(r) == "passed")
     skipped = sum(1 for r in runs if _eval_verdict(r) == "skipped")
@@ -1302,7 +1473,8 @@ def _finalize_evals(
             summary = f"{passed}/{len(runs)} passed  ·  {_fmt_duration(elapsed_s)}"
             print(f"  {_color(summary, '31' if failed else '32')}")
         print(f"  logs: {runs_dir}")
-        print(f"  results: {runs_dir / 'results.jsonl'}")
+        if results:
+            print(f"  results: {runs_dir / 'results.jsonl'}")
         print()
         # A repeated sweep measures a pass rate; what counts as acceptable is the
         # caller's policy, so failures there are data rather than a build break.
@@ -1335,10 +1507,11 @@ async def _run_suite_all(
     started: float,
     debug: bool,
     params: EvalSessionParams,
+    verbose: bool = False,
 ) -> None:
-    """Run the suite with a live dashboard (TTY) or streamed lines (piped)."""
+    """Run the suite with a live dashboard (TTY) or streamed lines (piped or ``verbose``)."""
     grouped = any(r.attempts > 1 for r in suite.runs)
-    if _console.is_terminal:
+    if _console.is_terminal and not verbose:
         dashboard = _EvalDashboard(suite.runs, started, grouped=grouped)
         with Live(dashboard, console=_console, refresh_per_second=12.5):
             await suite.run(
@@ -1361,7 +1534,85 @@ async def _run_suite_all(
         )
 
 
-@eval_app.command("suite")
+def _run_manifest(
+    manifest_path: Path,
+    *,
+    pattern: str | None = None,
+    scenario: str | None = None,
+    kind: EvalKind | None = None,
+    name: str | None = None,
+    runs_dir: Path | None = None,
+    bots_dir: Path | None = None,
+    scenarios_dir: Path | None = None,
+    concurrency: int | None = None,
+    repeat: int | None = None,
+    base_port: int | None = None,
+    cache_dir: str | None = None,
+    no_cache: bool = False,
+    timeout: int = 60,
+    spawn: str | None = None,
+    python: str | None = None,
+    audio: bool = False,
+    debug: bool = False,
+    verbose: bool = False,
+) -> int:
+    """Spawn the bots in a manifest, run their scenarios, and return the exit code.
+
+    Everything except the ``suite:`` list can be set in the manifest or
+    overridden here (arguments win). ``verbose`` streams result lines in place
+    of the live dashboard.
+    """
+    manifest = EvalManifest.load(
+        manifest_path,
+        bots_dir=bots_dir,
+        scenarios_dir=scenarios_dir,
+        runs_dir=runs_dir,
+        spawn=spawn,
+        python=python,
+        concurrency=concurrency,
+        repeat=repeat,
+        base_port=base_port,
+        record=audio or None,
+        cache_dir=cache_dir,
+    )
+
+    suite = EvalSuite(manifest)
+    runs = suite.filter(pattern=pattern, scenario=scenario, kind=kind)
+    if not runs:
+        print("No runs match.")
+        return 1
+
+    # Per-run subdir named by --name (default timestamp) holds logs and recordings.
+    base = manifest.runs_dir or Path("eval-runs")
+    run_dir = base / (name or datetime.now().strftime("%Y%m%d_%H%M%S"))
+    logs_dir = run_dir / "logs"
+    record_dir = (run_dir / "recordings") if manifest.record else None
+
+    _print_scenario_configs(runs)
+    _print_run_settings(runs, manifest.concurrency, manifest.record)
+
+    started = time.monotonic()
+    asyncio.run(
+        _run_suite_all(
+            suite,
+            logs_dir,
+            record_dir,
+            run_dir / "results.jsonl",
+            started,
+            debug,
+            EvalSessionParams(default_timeout_ms=timeout * 1000, use_cache=not no_cache),
+            verbose=verbose,
+        )
+    )
+    return _finalize_evals(
+        runs,
+        run_dir,
+        time.monotonic() - started,
+        dashboard_shown=_console.is_terminal and not verbose,
+    )
+
+
+@eval_app.command("suite", deprecated=True)
 def suite(
     manifest_path: Path = typer.Argument(
         ..., help="Manifest YAML listing bots + their scenarios (scripted, or simulations)."
@@ -1422,55 +1673,31 @@ def suite(
 ) -> None:
     """Spawn the bots in a manifest and run their scenarios concurrently.
 
-    Everything except the ``suite:`` list can be set in the manifest or overridden
-    here (the command line wins), so a manifest can be just a ``suite:`` list. A
-    scenario file is scripted or a simulation, and the file says which; a
-    simulation runs as many times as its file says and passes if its success
-    rate meets its threshold.
+    .. deprecated:: 1.17.0
+        Use ``pipecat eval run <manifest>`` instead. Will be removed in 2.0.0.
     """
-    manifest = EvalManifest.load(
+    warn_deprecated(
+        "`pipecat eval suite` is deprecated since 1.17.0 and will be removed in 2.0.0. "
+        "Use `pipecat eval run` instead."
+    )
+    exit_code = _run_manifest(
         manifest_path,
+        pattern=pattern,
+        scenario=scenario,
+        kind=kind,
+        name=name,
+        runs_dir=runs_dir,
         bots_dir=bots_dir,
         scenarios_dir=scenarios_dir,
-        runs_dir=runs_dir,
-        spawn=spawn,
-        python=python,
         concurrency=concurrency,
         repeat=repeat,
         base_port=base_port,
-        record=audio or None,
         cache_dir=cache_dir,
-    )
-
-    suite = EvalSuite(manifest)
-    runs = suite.filter(pattern=pattern, scenario=scenario, kind=kind)
-    if not runs:
-        print("No runs match.")
-        raise typer.Exit(code=1)
-
-    # A per-run subdir named by --name (default a timestamp) holds this run's logs
-    # and recordings, under the (resolved) runs_dir.
-    base = manifest.runs_dir or Path("eval-runs")
-    run_dir = base / (name or datetime.now().strftime("%Y%m%d_%H%M%S"))
-    logs_dir = run_dir / "logs"
-    record_dir = (run_dir / "recordings") if manifest.record else None
-
-    _print_scenario_configs(runs)
-    _print_run_settings(runs, manifest.concurrency, manifest.record)
-
-    started = time.monotonic()
-    asyncio.run(
-        _run_suite_all(
-            suite,
-            logs_dir,
-            record_dir,
-            run_dir / "results.jsonl",
-            started,
-            debug,
-            EvalSessionParams(default_timeout_ms=timeout * 1000, use_cache=not no_cache),
-        )
-    )
-    exit_code = _finalize_evals(
-        runs, run_dir, time.monotonic() - started, dashboard_shown=_console.is_terminal
+        no_cache=no_cache,
+        timeout=timeout,
+        spawn=spawn,
+        python=python,
+        audio=audio,
+        debug=debug,
     )
     raise typer.Exit(code=exit_code)

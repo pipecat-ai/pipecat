@@ -394,6 +394,25 @@ def _result_from_dict(data: dict) -> EvalScriptResult:
     )
 
 
+def is_manifest_file(path: str | Path) -> bool:
+    """Whether a YAML file is a suite manifest rather than a scenario file.
+
+    A manifest is a mapping with a top-level ``suite:`` key. A file that can't
+    be read or parsed is not a manifest, so the scenario loader reports it.
+
+    Args:
+        path: Path to a YAML file.
+
+    Returns:
+        True when the file parses to a mapping with a ``suite`` key.
+    """
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    return isinstance(data, dict) and "suite" in data
+
+
 def _resolve_scenario(name: str, base: Path, default_dir: Path) -> tuple[str, Path]:
     """A manifest entry's display name and file.
 
@@ -599,6 +618,11 @@ class EvalManifest:
         path = Path(path).resolve()
         base = path.parent
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("suite"), list):
+            raise ValueError(
+                f"{path}: a manifest needs a top-level 'suite:' list of bots and their "
+                "scenarios; a scenario file (with 'name:') runs with `pipecat eval run` directly"
+            )
         settings = cls._settings(
             data,
             base,

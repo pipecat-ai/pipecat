@@ -24,6 +24,7 @@ from pipecat.evals.suite import (
     EvalRun,
     EvalSuite,
     capture_pipeline_logs,
+    is_manifest_file,
 )
 
 MANIFEST = """
@@ -149,6 +150,48 @@ class TestEvalManifestLoad(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad) as ctx:
                 EvalManifest.load(self.manifest_path)
             self.assertIn("'concurrency:'", str(ctx.exception))
+
+
+class TestManifestDetection(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write(self, name: str, text: str) -> Path:
+        path = self.base / name
+        path.write_text(text)
+        return path
+
+    def test_a_suite_list_is_a_manifest(self):
+        self.assertTrue(is_manifest_file(self._write("m.yaml", MANIFEST)))
+        self.assertTrue(is_manifest_file(self._write("empty.yaml", "suite: []\n")))
+
+    def test_a_scenario_file_is_not_a_manifest(self):
+        for text in (
+            "name: g\nscenarios:\n  - name: a\n    turns: []\n",
+            "name: s\nturns: []\n",
+            "name: sim\npersona: a caller\ngoal: book\nsuccess: booked\n",
+        ):
+            self.assertFalse(is_manifest_file(self._write("s.yaml", text)), text)
+
+    def test_an_include_fragment_is_not_a_manifest(self):
+        self.assertFalse(is_manifest_file(self._write("judge.yaml", "model: gemma4:12b\n")))
+
+    def test_an_unreadable_file_is_not_a_manifest(self):
+        self.assertFalse(is_manifest_file(self.base / "missing.yaml"))
+        self.assertFalse(is_manifest_file(self._write("bad.yaml", "suite: [\n")))
+        self.assertFalse(is_manifest_file(self._write("list.yaml", "- a\n- b\n")))
+
+    def test_loading_a_file_without_a_suite_list_is_an_error(self):
+        for text in ("name: s\nturns: []\n", "bots_dir: bots\n", "", "suite: x\n"):
+            path = self._write("not-a-manifest.yaml", text)
+            with self.assertRaises(ValueError, msg=text) as ctx:
+                EvalManifest.load(path)
+            self.assertIn("'suite:'", str(ctx.exception))
+            self.assertIn("scenario", str(ctx.exception))
 
 
 class TestCapturePipelineLogs(unittest.TestCase):
