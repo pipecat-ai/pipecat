@@ -269,6 +269,56 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
             _expected_missing_tool_message("doomed_tool"),
         )
 
+    async def _record_started_and_in_progress(self, service: MockLLMService):
+        recorded_frames = []
+
+        async def mock_broadcast_frame(frame_cls, **kwargs):
+            recorded_frames.append(frame_cls(**kwargs))
+
+        service.broadcast_frame = mock_broadcast_frame
+
+        async def handler(params):
+            await params.result_callback({})
+
+        service.register_function("tool_a", handler)
+        service.register_function("tool_b", handler)
+        await service.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name=name,
+                    tool_call_id=f"call_{name}",
+                    arguments={},
+                    context=LLMContext(),
+                )
+                for name in ("tool_a", "tool_b")
+            ]
+        )
+        started = [f for f in recorded_frames if isinstance(f, FunctionCallsStartedFrame)]
+        in_progress = [f for f in recorded_frames if isinstance(f, FunctionCallInProgressFrame)]
+        return started, in_progress
+
+    async def test_function_calls_started_frame_carries_the_group_id(self):
+        """The aggregator learns each call's group before its in-progress frame (#4908)."""
+        service = MockLLMService()
+        service._call_event_handler = AsyncMock()
+        await self._run_function_calls_inline(service)
+
+        started, in_progress = await self._record_started_and_in_progress(service)
+
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].group_id)
+        self.assertEqual([f.group_id for f in in_progress], [started[0].group_id] * 2)
+
+    async def test_function_calls_started_frame_has_no_group_when_not_grouping(self):
+        service = MockLLMService(group_parallel_tools=False)
+        service._call_event_handler = AsyncMock()
+        await self._run_function_calls_inline(service)
+
+        started, in_progress = await self._record_started_and_in_progress(service)
+
+        self.assertIsNone(started[0].group_id)
+        self.assertEqual([f.group_id for f in in_progress], [None, None])
+
     async def test_missing_function_call_dev_error_logged_as_error(self):
         """Tool advertised to the LLM but missing a handler → logger.error."""
         service = MockLLMService()
