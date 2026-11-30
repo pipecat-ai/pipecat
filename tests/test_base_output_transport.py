@@ -103,6 +103,9 @@ async def _make_transport(
     audio_out_sample_rate: int | None = None,
     audio_filter: BaseAudioFilter | None = None,
     audio_out_volume: float = 1.0,
+    audio_out_channels: int = 1,
+    audio_out_destinations: list[str] | None = None,
+    video_out_destinations: list[str] | None = None,
 ) -> BaseOutputTransport:
     params = TransportParams(
         audio_out_enabled=True,
@@ -110,6 +113,9 @@ async def _make_transport(
         audio_out_filter=audio_filter,
         audio_out_sample_rate=audio_out_sample_rate,
         audio_out_volume=audio_out_volume,
+        audio_out_channels=audio_out_channels,
+        audio_out_destinations=audio_out_destinations or [],
+        video_out_destinations=video_out_destinations or [],
     )
     transport = BaseOutputTransport(params)
     transport.push_frame = AsyncMock()
@@ -127,6 +133,33 @@ async def _make_transport(
     await transport.process_frame(start_frame, FrameDirection.DOWNSTREAM)
     await transport.set_transport_ready(start_frame)
     return transport
+
+
+class TestBaseOutputTransportEndSilence(unittest.IsolatedAsyncioTestCase):
+    async def test_stereo_end_silence_fills_each_channel_for_the_configured_duration(self):
+        transport = await _make_transport(audio_out_channels=2)
+        try:
+            await transport.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+            transport.write_audio_frame.assert_awaited_once()
+            frame = transport.write_audio_frame.await_args.args[0]
+            self.assertEqual(frame.num_channels, 2)
+            self.assertEqual(frame.num_frames, transport.sample_rate * 2)
+            self.assertFalse(any(frame.audio))
+        finally:
+            await transport.cleanup()
+
+    async def test_end_silence_reaches_each_audio_destination(self):
+        transport = await _make_transport(
+            audio_out_destinations=["secondary"], video_out_destinations=["camera"]
+        )
+        try:
+            await transport.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+            frames = [call.args[0] for call in transport.write_audio_frame.await_args_list]
+            self.assertCountEqual(
+                [frame.transport_destination for frame in frames], [None, "secondary"]
+            )
+        finally:
+            await transport.cleanup()
 
 
 class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
