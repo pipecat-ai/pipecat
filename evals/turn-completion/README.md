@@ -8,7 +8,7 @@ as well as the model follows the instructions. This suite measures that across
 every text LLM service in Pipecat, so a prompt change can be checked against
 the whole matrix and a new model can be scored as soon as it appears.
 
-It is a `pipecat eval suite` like the release evals in `../release/`, with one
+It is a manifest suite like the release evals in `../release/`, with one
 bot and one manifest entry per model. It differs in scale and in what it asks:
 hundreds of short scripted conversations per model, each with one narrow
 question of the LLM's marker and reply.
@@ -73,7 +73,7 @@ evals/turn-completion/run.sh -s cutoff/cutoff_preposition -p openai/gpt-4.1
 TURN_COMPLETION_PROMPT=v3 evals/turn-completion/run.sh -n v3  # a prompt variant from prompts/
 ```
 
-`run.sh` is `pipecat eval suite` over the manifest, which spawns a bot per
+`run.sh` runs the manifest, which spawns a bot per
 scenario run. Up to 32 runs go at once, taken in manifest order, so no slot
 sits idle while a model still has scenarios; a full sweep is about 8,500 runs. An expectation without its own `within_ms` times out
 after 30 s (`run.sh` passes `-t 30`, and a `-t` of your own overrides it),
