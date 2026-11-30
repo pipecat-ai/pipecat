@@ -2083,6 +2083,10 @@ class LLMService(AIService, Generic[TAdapter]):
         # When False, group_id is None and each result triggers inference independently.
         group_id = str(uuid.uuid4()) if self._group_parallel_tools else None
 
+        # The frame tells the aggregator each call's group ahead of its
+        # in-progress frame. Internal calls are left out of it, so the aggregator
+        # doesn't hold a group's inference for an internal call that hasn't
+        # started yet; one LLM response rarely mixes an internal call with others.
         if user_visible_calls:
             await self._call_event_handler("on_function_calls_started", user_visible_calls)
             await self.broadcast_frame(
