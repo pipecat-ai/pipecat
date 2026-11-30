@@ -24,3 +24,19 @@ async def test_cleanup_closes_anthropic_client():
         assert client.is_closed()
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_leaves_caller_supplied_client_open():
+    """A client passed in by the caller may be shared and must stay open."""
+    from anthropic import AsyncAnthropic
+
+    client = AsyncAnthropic(api_key="test-key")
+    service = AnthropicLLMService(api_key="test-key", client=client)
+    try:
+        assert service._client is client
+        await service.cleanup()
+        # The caller still owns this client; cleanup must not close it.
+        assert not client.is_closed()
+    finally:
+        await client.close()
