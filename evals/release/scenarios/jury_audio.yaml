@@ -1,0 +1,16 @@
+# Judge block `pipecat eval run --jury` swaps in for audio scenarios under this
+# directory: each ear transcribes the bot's speech, and an expectation passes
+# when any ear's transcript passes. The first ear times the bot's turns.
+modality: audio
+eval:
+  factory: evals.judges.typesafe_classifier
+  explainer:
+    service: ollama
+    model: gemma4:12b
+    extra:
+      reasoning_effort: none
+transcription:
+  - service: moonshine
+    model: small-streaming
+  - service: deepgram
+    model: nova-3

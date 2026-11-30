@@ -544,6 +544,37 @@ class EvalJudge:
             self._cache[key] = verdict
         return self._cache[key]
 
+    async def evaluate_reply(
+        self,
+        criterion: str,
+        reply: str,
+        *,
+        replaces: int,
+        allow_continue: bool | None = None,
+    ) -> JudgeVerdict:
+        """Judge another transcript of the latest reply, as :meth:`evaluate` judges the recorded one.
+
+        A transcription jury's ears each hear the reply their own way; each is
+        judged in the same conversation, which is left as it was.
+
+        Args:
+            criterion: Natural-language description of what the reply should express.
+            reply: The transcript to judge in place of the latest reply.
+            replaces: How many trailing segments of the conversation the reply
+                stands in for.
+            allow_continue: As for :meth:`evaluate`.
+
+        Returns:
+            The verdict, cached as :meth:`evaluate` caches it.
+        """
+        transcript = self._transcript
+        kept = transcript[: len(transcript) - replaces] if replaces else list(transcript)
+        self._transcript = kept + ([{"role": "assistant", "content": reply}] if reply else [])
+        try:
+            return await self.evaluate(criterion, allow_continue=allow_continue)
+        finally:
+            self._transcript = transcript
+
     async def evaluate_call(self, name: str, args: dict | None, criterion: str) -> JudgeVerdict:
         """Judge whether a function call the bot made satisfies ``criterion``, in the conversation so far.
 

@@ -21,7 +21,7 @@ from loguru import logger
 
 from pipecat.evals.events import EvalBotEndedError, EvalEventStream
 from pipecat.evals.judge import EvalJudge, JudgeVerdict
-from pipecat.evals.results import EvalAssertionFailure, EvalTrace
+from pipecat.evals.results import EvalAssertionFailure, EvalEarVerdict, EvalTrace
 from pipecat.evals.script import FUNCTION_CALL_EVENTS, EvalExpectation
 
 # How long a judge's "no" waits for more of the reply once the bot has stopped
@@ -65,6 +65,9 @@ class ExpectationMatcher:
         # a user transcript), surfaced to verbose progress. Empty for events with
         # no text (llm_started, function_call, speaking events).
         self.last_match_text: str = ""
+        # Each jury ear's verdict on the most recently judged reply; empty
+        # without a jury.
+        self.last_ear_verdicts: list[EvalEarVerdict] = []
         # When the most recent expectation matched, so an absence check can tell
         # a reply that began after it from the rest of the one it matched.
         self._last_match_at: float = 0.0
@@ -106,6 +109,7 @@ class ExpectationMatcher:
         """
         deadline = anchor + (budget_ms / 1000.0)
         self.last_match_text = ""
+        self.last_ear_verdicts = []
 
         if expectation.absent:
             return await self._match_absent(expectation, deadline, budget_ms, turn_idx, exp_idx)
@@ -193,6 +197,10 @@ class ExpectationMatcher:
         )
         self._trace.log(f"match: waiting for {expectation.event!r} ({check})")
         aggregate = ""
+        # A jury's transcripts of the reply so far, by ear, and how many of the
+        # reply's segments the judge's conversation holds.
+        ears: dict[str, str] = {}
+        segments = 0
         last_reason = ""
         seen_any = False
         pending: dict | None = None
@@ -218,7 +226,12 @@ class ExpectationMatcher:
             # `aggregate` is kept only for text_contains and the match summary).
             if expectation.eval is not None and self._judge is not None:
                 self._judge.add_assistant_message(delta)
-            status, reason = await self._evaluate_aggregate(aggregate, expectation)
+                segments += 1 if delta.strip() else 0
+            for ear, text in (event.get("ears") or {}).items():
+                ears[ear] = f"{ears[ear]} {text}".strip() if ears.get(ear) else text
+            status, reason = await self._evaluate_aggregate(
+                aggregate, expectation, ears=ears, segments=segments
+            )
             self._trace.log(f"eval: {status} (aggregate={aggregate.strip()!r}) {reason}")
             if status == "no_verdict":
                 return self._failure(
@@ -233,7 +246,8 @@ class ExpectationMatcher:
                 unmatched = self._text_unmatched(aggregate, expectation, turn_idx, exp_idx)
                 if unmatched is not None:
                     return unmatched
-                self.last_match_text = aggregate
+                passing = next((v for v in self.last_ear_verdicts if v.passed), None)
+                self.last_match_text = passing.said if passing else aggregate
                 self._last_match_at = time.monotonic()
                 return None
             if status == "fail":
@@ -444,17 +458,26 @@ class ExpectationMatcher:
         )
 
     async def _evaluate_aggregate(
-        self, aggregate: str, expectation: EvalExpectation
+        self,
+        aggregate: str,
+        expectation: EvalExpectation,
+        *,
+        ears: dict[str, str] | None = None,
+        segments: int = 0,
     ) -> tuple[str, str]:
         """Check the accumulated reply text: ``pass``, ``fail``, or ``continue`` for more text.
 
         A missing substring is ``continue``; only the judge can ``fail``, and a
-        failed judge call is ``no_verdict``.
+        failed judge call is ``no_verdict``. With a jury's ``ears``, the judge
+        evaluates each ear's transcript in place of the reply's ``segments``.
         """
         if expectation.text_contains is not None and not self._text_contains(
             aggregate, expectation.text_contains
         ):
             return ("continue", f"does not contain {expectation.text_contains!r}")
+
+        if expectation.eval is not None and ears:
+            return await self._evaluate_jury(ears, expectation, segments)
 
         if expectation.eval is not None:
             if not aggregate.strip():
@@ -467,15 +490,43 @@ class ExpectationMatcher:
                 verdict = await self._judge.evaluate(
                     expectation.eval, allow_continue=expectation.allow_continue
                 )
-            if verdict.verdict == "none":
-                return ("no_verdict", f"judge said none: {verdict.reason}")
-            if verdict.verdict == "no":
-                return ("fail", f"judge said no: {verdict.reason}")
-            if verdict.verdict == "continue":
-                return ("continue", f"judge said continue: {verdict.reason}")
-            return ("pass", f"judge said yes: {verdict.reason}")
+            return _aggregate_status(verdict)
 
         return ("pass", "")
+
+    async def _evaluate_jury(
+        self, ears: dict[str, str], expectation: EvalExpectation, segments: int
+    ) -> tuple[str, str]:
+        """Judge each jury ear's transcript: any ``pass`` passes, else any ``continue`` waits.
+
+        Every ear failing fails; failed judge calls among the rest are ``no_verdict``.
+        :attr:`last_ear_verdicts` holds each ear's verdict.
+        """
+        assert self._judge is not None
+        results: list[tuple[str, str]] = []
+        for said in ears.values():
+            if not said.strip():
+                results.append(("fail", "heard nothing"))
+                continue
+            with logger.contextualize(eval_pipeline="judge"):
+                verdict = await self._judge.evaluate_reply(
+                    expectation.eval or "",
+                    said,
+                    replaces=segments,
+                    allow_continue=expectation.allow_continue,
+                )
+            results.append(_aggregate_status(verdict))
+        self.last_ear_verdicts = [
+            EvalEarVerdict(ear, said, status == "pass", reason)
+            for (ear, said), (status, reason) in zip(ears.items(), results)
+        ]
+        for wanted in ("pass", "continue"):
+            found = next((r for r in results if r[0] == wanted), None)
+            if found is not None:
+                return found
+        if all(status == "fail" for status, _ in results):
+            return results[0]
+        return next(r for r in results if r[0] == "no_verdict")
 
     def _check_payload(
         self,
@@ -703,3 +754,14 @@ def matching_metrics(
 def _judge_failure_kind(verdict: JudgeVerdict) -> str:
     """The kind of a check the judge didn't pass: a ``no``, or no verdict when its call failed."""
     return "judge_no_verdict" if verdict.verdict == "none" else "judge_no"
+
+
+def _aggregate_status(verdict: JudgeVerdict) -> tuple[str, str]:
+    """A judged reply's status (``pass``, ``fail``, ``continue``, ``no_verdict``) and reason."""
+    if verdict.verdict == "none":
+        return ("no_verdict", f"judge said none: {verdict.reason}")
+    if verdict.verdict == "no":
+        return ("fail", f"judge said no: {verdict.reason}")
+    if verdict.verdict == "continue":
+        return ("continue", f"judge said continue: {verdict.reason}")
+    return ("pass", f"judge said yes: {verdict.reason}")
