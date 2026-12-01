@@ -218,7 +218,10 @@ class ExpectationMatcher:
             seen_any = True
             delta = self._event_text(event)
             aggregate += delta
-            excluded = self._text_excluded(aggregate, expectation, turn_idx, exp_idx)
+            for ear, text in (event.get("ears") or {}).items():
+                ears[ear] = f"{ears[ear]} {text}".strip() if ears.get(ear) else text
+            versions = list(ears.values()) if ears else [aggregate]
+            excluded = self._text_excluded(versions, expectation, turn_idx, exp_idx)
             if excluded is not None:
                 return excluded
             # Feed each segment to the judge as its own assistant message, so it
@@ -227,12 +230,13 @@ class ExpectationMatcher:
             if expectation.eval is not None and self._judge is not None:
                 self._judge.add_assistant_message(delta)
                 segments += 1 if delta.strip() else 0
-            for ear, text in (event.get("ears") or {}).items():
-                ears[ear] = f"{ears[ear]} {text}".strip() if ears.get(ear) else text
             status, reason = await self._evaluate_aggregate(
                 aggregate, expectation, ears=ears, segments=segments
             )
             self._trace.log(f"eval: {status} (aggregate={aggregate.strip()!r}) {reason}")
+            for v in self.last_ear_verdicts:
+                mark = "✓" if v.passed else "✗"
+                self._trace.log(f"ear: {mark} {v.ear} (said={v.said!r}) {v.reason}")
             if status == "no_verdict":
                 return self._failure(
                     expectation,
@@ -243,11 +247,10 @@ class ExpectationMatcher:
                     said=aggregate.strip(),
                 )
             if status == "pass":
-                unmatched = self._text_unmatched(aggregate, expectation, turn_idx, exp_idx)
+                unmatched = self._text_unmatched(versions, expectation, turn_idx, exp_idx)
                 if unmatched is not None:
                     return unmatched
-                passing = next((v for v in self.last_ear_verdicts if v.passed), None)
-                self.last_match_text = passing.said if passing else aggregate
+                self.last_match_text = self._satisfying_text(aggregate, ears, expectation)
                 self._last_match_at = time.monotonic()
                 return None
             if status == "fail":
@@ -468,11 +471,13 @@ class ExpectationMatcher:
         """Check the accumulated reply text: ``pass``, ``fail``, or ``continue`` for more text.
 
         A missing substring is ``continue``; only the judge can ``fail``, and a
-        failed judge call is ``no_verdict``. With a jury's ``ears``, the judge
-        evaluates each ear's transcript in place of the reply's ``segments``.
+        failed judge call is ``no_verdict``. With a jury's ``ears``, any ear's
+        transcript may satisfy ``text_contains``, and the judge evaluates each
+        ear's transcript in place of the reply's ``segments``.
         """
-        if expectation.text_contains is not None and not self._text_contains(
-            aggregate, expectation.text_contains
+        versions = list(ears.values()) if ears else [aggregate]
+        if expectation.text_contains is not None and not any(
+            self._text_contains(text, expectation.text_contains) for text in versions
         ):
             return ("continue", f"does not contain {expectation.text_contains!r}")
 
@@ -535,21 +540,25 @@ class ExpectationMatcher:
         turn_idx: int,
         exp_idx: int,
     ) -> EvalAssertionFailure | None:
-        """Apply payload-level checks to a matched event. Returns the first failure or None."""
+        """Apply payload-level checks to a matched event. Returns the first failure or None.
+
+        A text check reads each jury ear's transcript when the event carries
+        them: one satisfying ear satisfies the check.
+        """
+        texts = self._event_texts(event)
         if expectation.text_contains is not None:
-            content = self._event_text(event)
-            if not self._text_contains(content, expectation.text_contains):
+            if not any(self._text_contains(text, expectation.text_contains) for text in texts):
                 return self._failure(
                     expectation,
                     turn_idx,
                     exp_idx,
-                    f"text {content!r} does not contain {expectation.text_contains!r}",
+                    f"text {texts[0]!r} does not contain {expectation.text_contains!r}",
                     "text_mismatch",
                 )
-        excluded = self._text_excluded(self._event_text(event), expectation, turn_idx, exp_idx)
+        excluded = self._text_excluded(texts, expectation, turn_idx, exp_idx)
         if excluded is not None:
             return excluded
-        unmatched = self._text_unmatched(self._event_text(event), expectation, turn_idx, exp_idx)
+        unmatched = self._text_unmatched(texts, expectation, turn_idx, exp_idx)
         if unmatched is not None:
             return unmatched
         if expectation.marker is not None:
@@ -682,36 +691,72 @@ class ExpectationMatcher:
         """The text an event carries: reply events use ``text``, ``user_transcription`` ``transcript``."""
         return event.get("text") or event.get("transcript") or ""
 
+    def _event_texts(self, event: dict) -> list[str]:
+        """Each jury ear's transcript of the event, or the event's own text alone without one."""
+        ears = event.get("ears")
+        return list(ears.values()) if ears else [self._event_text(event)]
+
+    def _satisfying_text(
+        self, aggregate: str, ears: dict[str, str], expectation: EvalExpectation
+    ) -> str:
+        """The reply text to record for a passed expectation.
+
+        The first passing jury ear's transcript; without a judge verdict, the
+        first ear transcript holding ``text_contains``; else the aggregate.
+        """
+        passing = next((v for v in self.last_ear_verdicts if v.passed), None)
+        if passing is not None:
+            return passing.said
+        if expectation.text_contains is not None and ears:
+            return next(
+                (t for t in ears.values() if self._text_contains(t, expectation.text_contains)),
+                aggregate,
+            )
+        return aggregate
+
     def _text_excluded(
-        self, content: str, expectation: EvalExpectation, turn_idx: int, exp_idx: int
+        self, texts: list[str], expectation: EvalExpectation, turn_idx: int, exp_idx: int
     ) -> EvalAssertionFailure | None:
-        """The failure for ``text_excludes`` when ``content`` holds it, else ``None``."""
-        if expectation.text_excludes is None or not self._text_contains(
-            content, expectation.text_excludes
+        """The failure for ``text_excludes`` when every text holds it, else ``None``.
+
+        ``texts`` is each jury ear's transcript of the reply, or the reply
+        alone: one ear free of the string satisfies the check.
+        """
+        if expectation.text_excludes is None or not all(
+            self._text_contains(text, expectation.text_excludes) for text in texts
         ):
             return None
         return self._failure(
             expectation,
             turn_idx,
             exp_idx,
-            f"text {content.strip()!r} contains {expectation.text_excludes!r}",
+            f"text {texts[0].strip()!r} contains {expectation.text_excludes!r}",
             "text_present",
         )
 
     def _text_unmatched(
-        self, content: str, expectation: EvalExpectation, turn_idx: int, exp_idx: int
+        self, texts: list[str], expectation: EvalExpectation, turn_idx: int, exp_idx: int
     ) -> EvalAssertionFailure | None:
-        """The failure for the first ``text_matches`` pattern ``content`` misses, else ``None``."""
-        for pattern in expectation.text_matches or []:
-            if not re.search(pattern, content):
-                return self._failure(
-                    expectation,
-                    turn_idx,
-                    exp_idx,
-                    f"text {content.strip()[:200]!r} does not match {pattern!r}",
-                    "text_unmatched",
-                )
-        return None
+        """The failure for ``text_matches`` when no text matches every pattern, else ``None``.
+
+        ``texts`` is each jury ear's transcript of the reply, or the reply
+        alone: one ear matching all patterns satisfies the check. The failure
+        names the first pattern the first text misses.
+        """
+        if not expectation.text_matches:
+            return None
+        if any(
+            all(re.search(pattern, text) for pattern in expectation.text_matches) for text in texts
+        ):
+            return None
+        missed = next(p for p in expectation.text_matches if not re.search(p, texts[0]))
+        return self._failure(
+            expectation,
+            turn_idx,
+            exp_idx,
+            f"text {texts[0].strip()[:200]!r} does not match {missed!r}",
+            "text_unmatched",
+        )
 
     def _text_contains(self, content: str, needle: str) -> bool:
         """Whether ``needle`` occurs in ``content``, ignoring spacing."""
