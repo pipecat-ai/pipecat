@@ -270,6 +270,16 @@ class TestDraftCriteria(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DraftError):
             await draft_criteria(FakeLLM("sorry"), conversation_turns(USER_FIRST))
 
+    async def test_schema_rejection_falls_back_to_prompted_json(self):
+        llm = FakeLLM(
+            Exception("Error code: 501 - structured output is unavailable"),
+            json.dumps({"criteria": ["offers a time", "confirms booking"]}),
+        )
+        criteria = await draft_criteria(llm, conversation_turns(USER_FIRST))
+        self.assertEqual(criteria, ["offers a time", "confirms booking"])
+        self.assertEqual(llm.calls[0]["response_schema"], criteria_schema())
+        self.assertIsNone(llm.calls[1]["response_schema"])
+
     async def test_simulation_schema(self):
         llm = FakeLLM(SIM_DRAFT)
         draft = await draft_simulation(llm, conversation_turns(USER_FIRST))

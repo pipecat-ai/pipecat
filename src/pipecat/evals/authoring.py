@@ -21,7 +21,6 @@
 Drafted assertions are a starting point; review every one before the first run.
 """
 
-import asyncio
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,7 +31,7 @@ from loguru import logger
 
 from pipecat.evals.scenario import _load_mapping
 from pipecat.evals.scenario_config import _DEFAULT_JUDGE
-from pipecat.evals.services import llm_service_from_config
+from pipecat.evals.services import llm_service_from_config, run_schema_inference
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import LLMService
 
@@ -355,14 +354,13 @@ async def _ask(llm: LLMService[Any], prompt: str, schema: dict[str, Any]) -> dic
     """One-off drafting call; parsed JSON answer."""
     context = LLMContext(messages=[{"role": "user", "content": prompt}])
     try:
-        response = await asyncio.wait_for(
-            llm.run_inference(
-                context=context,
-                max_tokens=_DRAFT_MAX_TOKENS,
-                system_instruction=DRAFT_SYSTEM_INSTRUCTION,
-                response_schema=schema,
-            ),
-            _DRAFT_TIMEOUT_S,
+        response = await run_schema_inference(
+            llm,
+            context,
+            max_tokens=_DRAFT_MAX_TOKENS,
+            system_instruction=DRAFT_SYSTEM_INSTRUCTION,
+            response_schema=schema,
+            timeout_s=_DRAFT_TIMEOUT_S,
         )
     except Exception as e:
         raise DraftError(f"drafting LLM call failed: {e.__class__.__name__} ({e})") from e
