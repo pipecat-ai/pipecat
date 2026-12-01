@@ -824,6 +824,34 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "charged minus five dollars last month",
         )
 
+    async def test_indian_digit_grouping(self):
+        # Rupee amounts are usually written with lakh/crore grouping (two-digit
+        # groups before the last three digits); the whole amount must be read.
+        self.assertEqual(
+            await expand_currency("The premium is ₹1,00,000 per year", "*"),
+            "The premium is one hundred thousand rupees per year",
+        )
+        self.assertEqual(
+            await expand_currency("₹2,50,000.50", "*"),
+            "two hundred and fifty thousand rupees and fifty paise",
+        )
+        self.assertEqual(
+            await expand_currency("₹1,23,45,678", "*"),
+            "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight rupees",
+        )
+
+    async def test_thousands_grouping_unchanged(self):
+        self.assertEqual(
+            await expand_currency("$1,234,567", "*"),
+            "one million, two hundred and thirty-four thousand, five hundred and sixty-seven dollars",
+        )
+
+    async def test_indian_digit_grouping_with_scale_word(self):
+        self.assertEqual(
+            await expand_currency("₹12,34,567m", "*"),
+            "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees",
+        )
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):
