@@ -17,6 +17,7 @@ import pytest
 # isn't installed, matching CI environments that don't pull it.
 pytest.importorskip("baresip")
 
+from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
     ClientConnectedFrame,
     ErrorFrame,
@@ -743,7 +744,6 @@ async def test_complete_attended_transfer_refused_returns_to_the_caller():
 async def test_cancel_attended_transfer_drops_the_target_and_returns_to_the_caller():
     transport, connection, consult, events = await _started_transfer()
     await transport.sip_brief_attended_transfer()
-    consult.flush_tx = Mock()
 
     assert await transport.sip_cancel_attended_transfer() is None
     # The target's call closes because this side hung up: not a failure.
@@ -751,7 +751,6 @@ async def test_cancel_attended_transfer_drops_the_target_and_returns_to_the_call
     await settle()
 
     consult.disconnect.assert_awaited_once()
-    consult.flush_tx.assert_called_once()
     assert transport._agent is None
     assert transport._media_connection() is connection
     assert events == []
@@ -816,6 +815,126 @@ async def test_leaving_ends_an_attended_transfer_in_progress():
 
     consult.disconnect.assert_awaited_once()
     assert transport._agent is None
+
+
+@pytest.mark.asyncio
+async def test_hold_music_plays_only_while_the_pipeline_is_with_the_target():
+    transport, connection, consult, events = await _started_transfer()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    hold = transport._output.set_hold_music
+
+    hold.assert_not_awaited()  # the bot is still talking to the caller
+    await transport.sip_brief_attended_transfer()
+    hold.assert_awaited_once_with(True)
+
+    await transport.sip_cancel_attended_transfer()
+    assert [call.args for call in hold.await_args_list] == [(True,), (False,)]
+
+    # A transfer that ends before the pipeline moved never touched the music.
+    hold.reset_mock()
+    await transport.sip_start_attended_transfer({"toEndPoint": "sip:9196@example.com"})
+    await transport._on_agent_failed(consult, {"sessionId": "8", "message": "486 Busy Here"})
+    hold.assert_not_awaited()
+
+
+class _ToneMixer(BaseAudioMixer):
+    """A mixer whose sound is a constant sample, so its audio is recognisable."""
+
+    async def start(self, sample_rate: int):
+        self.sample_rate = sample_rate
+
+    async def stop(self):
+        self.sample_rate = None
+
+    async def process_frame(self, frame):
+        pass
+
+    async def mix(self, audio: bytes) -> bytes:
+        return b"\x07\x00" * (len(audio) // 2)
+
+
+def _hold_output(**info):
+    transport, connection = make_transport(hold_mixer=_ToneMixer())
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output._sample_rate = 8000
+    connection.write_audio = Mock(side_effect=lambda audio: len(audio))
+    # One pass of the sender, then the cancellation that ends it.
+    connection.audio_info = Mock(side_effect=[tx_info(**info), asyncio.CancelledError()])
+    return output, connection
+
+
+@pytest.mark.asyncio
+async def test_hold_music_tops_up_the_callers_transmit_buffer():
+    output, connection = _hold_output(tx_sample_rate=8000)
+
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+
+    # An empty buffer takes 80 ms: four 20 ms chunks of the mixer's sound.
+    assert [call.args[0] for call in connection.write_audio.call_args_list] == [
+        b"\x07\x00" * 160
+    ] * 4
+
+    # A buffer that is already full takes nothing.
+    output, connection = _hold_output(tx_sample_rate=8000, tx_buffered=1280)
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+    connection.write_audio.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_hold_music_is_converted_to_the_callers_rate_and_channels():
+    output, connection = _hold_output(tx_sample_rate=48000, tx_channels=2)
+
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+
+    written = b"".join(call.args[0] for call in connection.write_audio.call_args_list)
+    assert len(written) > 0 and len(written) % 4 == 0
+    samples = [written[i : i + 2] for i in range(0, len(written), 2)]
+    assert samples[0::2] == samples[1::2]  # mono upmixed to both channels
+
+
+@pytest.mark.asyncio
+async def test_hold_music_waits_for_a_call_that_can_take_audio():
+    output, connection = _hold_output(tx_ready=False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+
+    connection.write_audio.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_hold_music_starts_and_stops_the_sender():
+    transport, connection = make_transport(hold_mixer=_ToneMixer())
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.flush_tx = Mock()
+    sender = Mock()
+    output.create_task = Mock(return_value=sender)
+    output.cancel_task = AsyncMock()
+
+    # Not before the transport has started the mixer.
+    await output.set_hold_music(True)
+    output.create_task.assert_not_called()
+
+    output._hold_mixer_started = True
+    await output.set_hold_music(True)
+    await output.set_hold_music(True)
+    output.create_task.assert_called_once()
+    output.create_task.call_args.args[0].close()  # the coroutine the mock never ran
+
+    await output.set_hold_music(False)
+    await output.set_hold_music(False)
+    output.cancel_task.assert_awaited_once_with(sender)
+    connection.flush_tx.assert_called_once()  # music still queued is dropped
+
+    # No mixer: nothing to play.
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output.create_task = Mock()
+    await output.set_hold_music(True)
+    output.create_task.assert_not_called()
 
 
 @pytest.mark.asyncio
