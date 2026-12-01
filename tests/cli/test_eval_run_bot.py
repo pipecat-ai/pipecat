@@ -105,6 +105,61 @@ class TestRunBot(unittest.TestCase):
         self.assertNotEqual(result.exit_code, 0)
         self.stop.assert_awaited_once_with(self.proc)
 
+    def test_bot_token_and_bot_key_need_bot_url(self):
+        for flag, value in (("--bot-token", "tok"), ("--bot-key", "pk_123")):
+            with self.subTest(flag=flag):
+                result = self.invoke(str(self.scenario), "--bot", str(self.bot), flag, value)
+                self.assertEqual(result.exit_code, 2, result.output)
+                self.assertIn(flag, result.output)
+        self.spawn.assert_not_called()
+
+    def test_bot_key_reaches_the_session_params(self):
+        captured = {}
+
+        async def capture(run, **kwargs):
+            self.seen.append(run)
+            captured.update(kwargs)
+            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
+            run.status = "done"
+
+        result = self.invoke(
+            str(self.scenario),
+            "--bot-url",
+            "https://host/v1/public/my-agent/start",
+            "--bot-key",
+            "pk_123",
+            execute=capture,
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(captured["params"].bot_start_key, "pk_123")
+        self.assertEqual([r.bot_url for r in self.seen], ["https://host/v1/public/my-agent/start"])
+
+    def test_bot_token_is_sent_as_an_authorization_header(self):
+        captured = {}
+
+        async def capture(run, **kwargs):
+            captured.update(kwargs)
+            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
+            run.status = "done"
+
+        result = self.invoke(
+            str(self.scenario), "--bot-url", "ws://x/ws", "--bot-token", "tok", execute=capture
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(captured["params"].bot_headers, {"Authorization": "Bearer tok"})
+
+    def test_no_headers_without_bot_token(self):
+        captured = {}
+
+        async def capture(run, **kwargs):
+            captured.update(kwargs)
+            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
+            run.status = "done"
+
+        result = self.invoke(str(self.scenario), "--bot-url", "ws://x/ws", execute=capture)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIsNone(captured["params"].bot_headers)
+
     def test_bot_url_mode_spawns_nothing(self):
         result = self.invoke(str(self.scenario), "--bot-url", "ws://x/ws")
         self.assertEqual(result.exit_code, 0, result.output)

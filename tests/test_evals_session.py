@@ -1138,6 +1138,53 @@ class TestBotSTTMustBeSegmented(unittest.TestCase):
             EvalSession.from_scenario(scenario, "ws://localhost:0", bot_stt=_StreamingSTT())
 
 
+class TestBotHeadersReachTheTransport(unittest.TestCase):
+    """``bot_headers`` ride the WebSocket handshake to the bot."""
+
+    def test_headers_are_passed_to_the_websocket_params(self):
+        client = EvalClient(
+            "ws://localhost:0",
+            stream=_stream(),
+            trace=EvalTrace(),
+            session_params=EvalSessionParams(bot_headers={"Authorization": "Bearer t"}),
+        )
+        transport = client._transport()
+        self.assertEqual(transport._params.additional_headers, {"Authorization": "Bearer t"})
+
+    def test_no_headers_by_default(self):
+        client = EvalClient("ws://localhost:0", stream=_stream(), trace=EvalTrace())
+        self.assertIsNone(client._transport()._params.additional_headers)
+
+
+class TestStartUrlResolvesBeforeConnecting(unittest.IsolatedAsyncioTestCase):
+    """A session-start bot URL becomes the session's wsUrl and token header."""
+
+    async def test_the_session_is_started_and_its_token_sent(self):
+        client = EvalClient(
+            "https://host/v1/public/my-agent/start",
+            stream=_stream(),
+            trace=EvalTrace(),
+            session_params=EvalSessionParams(bot_start_key="pk_123"),
+        )
+
+        async def fake_start(url, api_key=None):
+            self.assertEqual(url, "https://host/v1/public/my-agent/start")
+            self.assertEqual(api_key, "pk_123")
+            return "wss://host/ws/generic/a.b", {"Authorization": "Bearer tok"}
+
+        with patch("pipecat.evals.client.start_session", fake_start):
+            await client._resolve_start_url()
+        self.assertTrue(client._connect_url().startswith("wss://host/ws/generic/a.b"))
+        transport = client._transport()
+        self.assertEqual(transport._params.additional_headers, {"Authorization": "Bearer tok"})
+
+    async def test_a_websocket_url_is_not_resolved(self):
+        client = EvalClient("ws://localhost:0", stream=_stream(), trace=EvalTrace())
+        with patch("pipecat.evals.client.start_session") as start:
+            await client._resolve_start_url()
+        start.assert_not_called()
+
+
 class TestTagBotSegmentsKeepsSpeakers(unittest.IsolatedAsyncioTestCase):
     """A tagged segment's speaker runs keep their speakers, so only the last is finalized."""
 

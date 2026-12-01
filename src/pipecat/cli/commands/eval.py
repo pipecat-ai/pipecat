@@ -533,6 +533,8 @@ _MANIFEST_OPTIONS = {
 _SCENARIO_OPTIONS = {
     "jury": "--jury",
     "bot_url": "--bot-url",
+    "bot_key": "--bot-key",
+    "bot_token": "--bot-token",
     "bot": "--bot",
     "port": "--port",
     "runner_body": "--runner-body",
@@ -701,7 +703,23 @@ def run(
     bot_url: str = typer.Option(
         "ws://localhost:7860/ws",
         "--bot-url",
-        help="WebSocket URL of the bot: the dev runner's /ws route, or a Pipecat Cloud session's.",
+        help="WebSocket URL of the bot (the dev runner's /ws route, or a Pipecat Cloud "
+        "session's), or an https:// session-start URL such as a Pipecat Cloud agent's "
+        "/start route: the harness then starts a fresh session per scenario with --bot-key "
+        "and connects to the wsUrl it returns, sending its token.",
+    ),
+    bot_key: str = typer.Option(
+        None,
+        "--bot-key",
+        help="API key a session-start --bot-url is called with "
+        "(default $PIPECAT_PUBLIC_KEY). One key covers the whole run.",
+    ),
+    bot_token: str = typer.Option(
+        None,
+        "--bot-token",
+        help="Bearer token sent as the Authorization header on each scenario's connection "
+        "to a WebSocket --bot-url. A one-time-use token covers a single scenario; a "
+        "session-start --bot-url mints its own token instead.",
     ),
     bot: Path = typer.Option(
         None,
@@ -941,6 +959,11 @@ def run(
     if bot is not None:
         if _given_options(ctx, {"bot_url": "--bot-url"}):
             raise typer.BadParameter("pass --bot or --bot-url, not both.", param_hint="--bot-url")
+        given = _given_options(ctx, {"bot_token": "--bot-token", "bot_key": "--bot-key"})
+        if given:
+            raise typer.BadParameter(
+                f"{given[0]} applies only with --bot-url.", param_hint=given[0]
+            )
         if not bot.is_file():
             raise typer.BadParameter(f"bot not found: {bot}", param_hint="--bot")
         bot = bot.resolve()
@@ -990,6 +1013,8 @@ def run(
         use_cache=not no_cache,
         trigger_disconnect=trigger_disconnect,
         bot_ready_timeout_s=bot_ready_timeout,
+        bot_headers={"Authorization": f"Bearer {bot_token}"} if bot_token else None,
+        bot_start_key=bot_key,
     )
     started = time.monotonic()
     run_kwargs = dict(
@@ -1033,19 +1058,34 @@ class _CompareVariant:
         label: Name shown in output and added to file names.
         bot: Bot file to spawn, or ``None`` for a deployed bot.
         port: Port the spawned bot listens on; unused for a deployed bot.
-        bot_url: WebSocket URL of a deployed bot (``--bot-url``), or ``None``
-            for a spawned one.
+        bot_url: WebSocket or session-start URL of a deployed bot
+            (``--bot-url``), or ``None`` for a spawned one.
+        token: Bearer token sent as the Authorization header on a deployed
+            variant's connections (``--bot-token``), or ``None``.
+        key: API key a deployed variant's session-start URL is called with
+            (``--bot-key``), or ``None``.
     """
 
     label: str
     bot: Path | None = None
     port: int = 0
     bot_url: str | None = None
+    token: str | None = None
+    key: str | None = None
 
     @property
     def url(self) -> str:
-        """WebSocket URL the variant's scenarios connect to."""
+        """URL the variant's scenarios connect to."""
         return self.bot_url or f"ws://localhost:{self.port}/ws"
+
+    def session_params(self, base: EvalSessionParams) -> EvalSessionParams:
+        """``base``, with this variant's token header and session-start key when it has them."""
+        update: dict = {}
+        if self.token:
+            update["bot_headers"] = {"Authorization": f"Bearer {self.token}"}
+        if self.key:
+            update["bot_start_key"] = self.key
+        return base.model_copy(update=update) if update else base
 
 
 def _check_variant_label(label: str, variants: list[_CompareVariant], hint: str) -> None:
@@ -1062,12 +1102,20 @@ def _check_variant_label(label: str, variants: list[_CompareVariant], hint: str)
         )
 
 
-def _parse_variants(bots: list[str], bot_urls: list[str], base_port: int) -> list[_CompareVariant]:
+def _parse_variants(
+    bots: list[str],
+    bot_urls: list[str],
+    base_port: int,
+    tokens: list[str] | None = None,
+    keys: list[str] | None = None,
+) -> list[_CompareVariant]:
     """Variants from ``--bot-url`` values (``url:label``, deployed, first), then ``--bot`` files.
 
     A ``--bot`` is ``path`` or ``path:label`` (label defaults to the file's
     stem), spawned on ``base_port`` up. A ``--bot-url`` needs an explicit
-    label; a trailing ``:<digits>`` is a port, part of the URL.
+    label; a trailing ``:<digits>`` is a port, part of the URL. A ``--bot-token``
+    is ``label:token`` and names a WebSocket variant; a ``--bot-key`` is
+    ``label:key`` and names a session-start (``http(s)://``) variant.
     """
     variants: list[_CompareVariant] = []
     for value in bot_urls:
@@ -1077,9 +1125,11 @@ def _parse_variants(bots: list[str], bot_urls: list[str], base_port: int) -> lis
                 f"give the deployed variant a label: --bot-url <url>:<label> (got {value!r}).",
                 param_hint="--bot-url",
             )
-        if not url.startswith(("ws://", "wss://")):
+        if not url.startswith(("ws://", "wss://", "http://", "https://")):
             raise typer.BadParameter(
-                f"a bot URL starts with ws:// or wss://: {url!r}.", param_hint="--bot-url"
+                f"a bot URL starts with ws:// or wss://, or a session-start URL with "
+                f"http:// or https://: {url!r}.",
+                param_hint="--bot-url",
             )
         _check_variant_label(label, variants, "--bot-url")
         variants.append(_CompareVariant(label=label, bot_url=url))
@@ -1097,7 +1147,38 @@ def _parse_variants(bots: list[str], bot_urls: list[str], base_port: int) -> lis
         raise typer.BadParameter(
             "compare needs at least two variants (--bot and/or --bot-url).", param_hint="--bot"
         )
+    _assign_variant_credentials(variants, tokens or [], "--bot-token", "token", ("ws://", "wss://"))
+    _assign_variant_credentials(variants, keys or [], "--bot-key", "key", ("http://", "https://"))
     return variants
+
+
+def _assign_variant_credentials(
+    variants: list[_CompareVariant],
+    values: list[str],
+    flag: str,
+    attr: str,
+    schemes: tuple[str, ...],
+) -> None:
+    """Attach ``label:value`` credentials to the deployed variants they name.
+
+    ``attr`` is the :class:`_CompareVariant` field set; the named variant's URL
+    must start with one of ``schemes``.
+    """
+    kind = "session-start" if schemes[0].startswith("http") else "WebSocket"
+    for value in values:
+        label, sep, secret = value.partition(":")
+        if not sep or not label or not secret:
+            raise typer.BadParameter(
+                f"name the variant: {flag} <label>:<value> (got {value!r}).", param_hint=flag
+            )
+        variant = next((v for v in variants if v.label == label), None)
+        if variant is None or variant.bot_url is None or not variant.bot_url.startswith(schemes):
+            raise typer.BadParameter(
+                f"{flag} {label!r} names no {kind} --bot-url variant.", param_hint=flag
+            )
+        if getattr(variant, attr) is not None:
+            raise typer.BadParameter(f"variant {label!r} is given two {attr}s.", param_hint=flag)
+        setattr(variant, attr, secret)
 
 
 def _by_scenario(variant_runs: list[tuple[_CompareVariant, list[EvalRun]]]) -> list[EvalRun]:
@@ -1140,7 +1221,11 @@ def _print_variant_banner(label: str) -> None:
 
 
 async def _run_compare_sequential(
-    variant_runs: list[tuple[_CompareVariant, list[EvalRun]]], *, logs_dir: str, **kwargs
+    variant_runs: list[tuple[_CompareVariant, list[EvalRun]]],
+    *,
+    logs_dir: str,
+    params: EvalSessionParams,
+    **kwargs,
 ) -> None:
     """Run each variant in turn: spawn it (a deployed one is already up), stream its scenarios, stop it."""
     for variant, runs in variant_runs:
@@ -1154,7 +1239,12 @@ async def _run_compare_sequential(
                 continue
         try:
             await _run_scenarios_all(
-                runs, logs_dir=logs_dir, verbose=True, label_files=True, **kwargs
+                runs,
+                logs_dir=logs_dir,
+                params=variant.session_params(params),
+                verbose=True,
+                label_files=True,
+                **kwargs,
             )
         finally:
             if proc is not None:
@@ -1185,14 +1275,14 @@ async def _run_compare_parallel(
     procs = await asyncio.gather(*(up(variant, runs) for variant, runs in variant_runs))
     dashboard = _console.is_terminal
 
-    async def go(runs: list[EvalRun]) -> None:
+    async def go(variant: _CompareVariant, runs: list[EvalRun]) -> None:
         for run in runs:
             if run.status != "done":
                 await _execute_scenario(
                     run,
                     record=record,
                     record_dir=record_dir,
-                    params=params,
+                    params=variant.session_params(params),
                     logs_dir=logs_dir,
                     debug=debug,
                     verbose=False,
@@ -1205,9 +1295,9 @@ async def _run_compare_parallel(
         if dashboard:
             view = _EvalDashboard(_by_scenario(variant_runs), started)
             with Live(view, console=_console, refresh_per_second=12.5):
-                await asyncio.gather(*(go(runs) for _, runs in variant_runs))
+                await asyncio.gather(*(go(variant, runs) for variant, runs in variant_runs))
         else:
-            await asyncio.gather(*(go(runs) for _, runs in variant_runs))
+            await asyncio.gather(*(go(variant, runs) for variant, runs in variant_runs))
     finally:
         await asyncio.gather(*(stop_bot(proc) for proc in procs if proc is not None))
 
@@ -1228,9 +1318,24 @@ def compare(
     bot_urls: list[str] = typer.Option(
         None,
         "--bot-url",
-        help="Already-running bot variant, as `url:label` (e.g. a deployed bot: "
-        "wss://host/ws:baseline); mixable with --bot. Deployed variants run first. "
-        "Latency expectations compare unfairly against localhost variants.",
+        help="Deployed bot variant, as `url:label`: a WebSocket URL (wss://host/ws:baseline) "
+        "or an https:// session-start URL such as a Pipecat Cloud agent's /start route, "
+        "which the harness calls per scenario with --bot-key, connecting to the wsUrl it "
+        "returns with its token. Mixable with --bot; deployed variants run first. Latency "
+        "expectations compare unfairly against localhost variants.",
+    ),
+    bot_keys: list[str] = typer.Option(
+        None,
+        "--bot-key",
+        help="API key a session-start --bot-url variant is called with, as `label:key` "
+        "(default $PIPECAT_PUBLIC_KEY). One key covers the whole run.",
+    ),
+    bot_tokens: list[str] = typer.Option(
+        None,
+        "--bot-token",
+        help="Bearer token for a WebSocket --bot-url variant, as `label:token`; sent as "
+        "the Authorization header on that variant's connections. A one-time-use token "
+        "covers a single scenario; a session-start --bot-url mints its own token instead.",
     ),
     parallel: bool = typer.Option(
         False,
@@ -1298,15 +1403,19 @@ def compare(
 ) -> None:
     """Run the same scenarios against two or more bot variants.
 
-    A variant is a file to spawn (``--bot``) or an already-running bot's URL
+    A variant is a file to spawn (``--bot``) or a deployed bot's URL
     (``--bot-url url:label``, e.g. a deployed baseline against a local
-    candidate). Each spawned variant runs with ``PIPECAT_EVAL_VARIANT`` set to
-    its label, and every output line, log and recording carries the label.
+    candidate): a WebSocket URL, authenticated with ``--bot-token label:token``
+    when needed, or a session-start URL, called with ``--bot-key label:key``.
+    Each spawned variant runs with ``PIPECAT_EVAL_VARIANT`` set to its label,
+    and every output line, log and recording carries the label.
     Variants run one after another by default; ``--parallel`` runs them at
     once. The summary puts each scenario's variants side by side. Exits 1 when
     any variant fails.
     """
-    variants = _parse_variants(bots or [], bot_urls or [], base_port)
+    variants = _parse_variants(
+        bots or [], bot_urls or [], base_port, bot_tokens or [], bot_keys or []
+    )
     selected = _select_scenarios(scenarios)
 
     # pipecat's own logs are captured to <scenario>.<label>.debug.log under --debug;

@@ -49,6 +49,7 @@ from pipecat.evals.serializer import (
     EvalConnectionFlags,
 )
 from pipecat.evals.session import DEFAULT_BOT_READY_TIMEOUT_S, EvalSessionParams
+from pipecat.evals.start_url import is_start_url, start_session
 from pipecat.evals.tts import CachingTTSService, tts_sample_rate
 from pipecat.frames.frames import (
     DataFrame,
@@ -684,6 +685,10 @@ class EvalClient:
         self._worker: PipelineWorker | None = None
         # Set once stop() begins: a disconnect from then on is our own teardown.
         self._stopping = False
+        # A session-start bot URL, resolved once per run into the session's
+        # WebSocket URL and the headers its connection sends.
+        self._resolved_url: str | None = None
+        self._start_headers: dict[str, str] = {}
         # Where the user's turns enter the pipeline (built with the processors).
         self._sink: _BotFrameSink | None = None
         # What sends the persona's replies to the bot (built with the processors).
@@ -718,10 +723,12 @@ class EvalClient:
 
         Raises:
             OSError: The last connect error, when the bot never accepted within
-                the connect timeout.
+                the connect timeout, or an :class:`~pipecat.evals.start_url.EvalStartError`
+                when a session-start bot URL could not be resolved.
             TimeoutError: When the timeout passed without a single attempt failing.
         """
-        u = urlsplit(self._bot_url)
+        await self._resolve_start_url()
+        u = urlsplit(self._resolved_url or self._bot_url)
         host, port = u.hostname or "localhost", u.port or (443 if u.scheme == "wss" else 80)
         deadline = time.monotonic() + self._session_params.connect_timeout_s
         connect_error: Exception | None = None
@@ -740,8 +747,17 @@ class EvalClient:
             return
         raise connect_error or TimeoutError("timed out")
 
+    async def _resolve_start_url(self) -> None:
+        """Resolve a session-start bot URL, once: its wsUrl and the connection's headers."""
+        if not is_start_url(self._bot_url) or self._resolved_url is not None:
+            return
+        url, headers = await start_session(self._bot_url, self._session_params.bot_start_key)
+        self._trace.log(f"start: {self._bot_url} -> {url}")
+        self._resolved_url, self._start_headers = url, headers
+
     async def start(self) -> None:
         """Build the eval pipeline and start running it, which connects to the bot."""
+        await self._resolve_start_url()
         transport = self._transport()
         pipeline = Pipeline(self._processors(transport))
         self._worker = PipelineWorker(
@@ -1046,10 +1062,11 @@ class EvalClient:
             flags.append("capture_bot_images=true")
         if self._session_params.trigger_disconnect or self._params.trigger_disconnect:
             flags.append("trigger_disconnect=true")
+        url = self._resolved_url or self._bot_url
         if not flags:
-            return self._bot_url
-        sep = "&" if "?" in self._bot_url else "?"
-        return f"{self._bot_url}{sep}{'&'.join(flags)}"
+            return url
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}{'&'.join(flags)}"
 
     @property
     def _record_path(self) -> str | None:
@@ -1069,6 +1086,9 @@ class EvalClient:
             audio_in_sample_rate=EVAL_STT_SAMPLE_RATE if self._params.bot_audio else 0,
             audio_out_sample_rate=self._user_audio_rate,
             serializer=EvalClientSerializer(),
+            # A resolved session's token header wins over a configured one.
+            additional_headers={**(self._session_params.bot_headers or {}), **self._start_headers}
+            or None,
         )
         # The recorder is fed the raw audio by both edges; the paced streams
         # would make the recording stutter.
