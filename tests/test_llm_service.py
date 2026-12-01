@@ -1620,3 +1620,71 @@ class TestToolHandlerErrorClassification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("call_some_api", errors[0].error)
         self.assertEqual(errors[0].category, ErrorCategory.APPLICATION)
+
+
+class _SchemaLLM:
+    """``run_inference`` stand-in: records calls; raises ``error`` while a schema is given."""
+
+    def __init__(self, error: Exception | None = None, answer: str = '{"ok": true}', delay=0.0):
+        self.error = error
+        self.answer = answer
+        self.delay = delay
+        self.calls: list[dict | None] = []
+
+    async def run_inference(
+        self, context, max_tokens=None, system_instruction=None, response_schema=None
+    ):
+        self.calls.append(response_schema)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.error is not None and response_schema is not None:
+            raise self.error
+        return self.answer
+
+
+class _Error501(Exception):
+    status_code = 501
+
+
+class TestRunSchemaInference(unittest.IsolatedAsyncioTestCase):
+    """A provider that rejects the response schema answers the same ask unenforced."""
+
+    async def _run(self, llm, timeout_s=5.0):
+        from pipecat.services.llm_service import run_schema_inference
+
+        return await run_schema_inference(
+            llm,
+            context=None,
+            max_tokens=100,
+            system_instruction="sys",
+            response_schema={"type": "object"},
+            timeout_s=timeout_s,
+        )
+
+    async def test_501_message_retries_without_schema(self):
+        llm = _SchemaLLM(Exception("Error code: 501 - structured output is unavailable"))
+        self.assertEqual(await self._run(llm), '{"ok": true}')
+        self.assertEqual(llm.calls, [{"type": "object"}, None])
+
+    async def test_status_code_501_retries_without_schema(self):
+        llm = _SchemaLLM(_Error501("boom"))
+        self.assertEqual(await self._run(llm), '{"ok": true}')
+        self.assertEqual(llm.calls, [{"type": "object"}, None])
+
+    async def test_response_format_message_retries_without_schema(self):
+        llm = _SchemaLLM(Exception("response_format is not supported by this model"))
+        self.assertEqual(await self._run(llm), '{"ok": true}')
+        self.assertEqual(llm.calls, [{"type": "object"}, None])
+
+    async def test_unrelated_error_raises_after_one_call(self):
+        llm = _SchemaLLM(Exception("connection refused"))
+        with self.assertRaises(Exception) as cm:
+            await self._run(llm)
+        self.assertIn("connection refused", str(cm.exception))
+        self.assertEqual(llm.calls, [{"type": "object"}])
+
+    async def test_timeout_raises_without_retry(self):
+        llm = _SchemaLLM(delay=5.0)
+        with self.assertRaises(TimeoutError):
+            await self._run(llm, timeout_s=0.05)
+        self.assertEqual(llm.calls, [{"type": "object"}])

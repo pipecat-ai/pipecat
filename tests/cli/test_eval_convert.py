@@ -79,7 +79,7 @@ class TestEvalConvert(unittest.TestCase):
         drafting.assert_called_once_with(None)
         data = yaml.safe_load(self.output.read_text())
         self.assertEqual([s["name"] for s in data["scenarios"]], ["replay"])
-        self.assertIn(f"pipecat eval run {self.output} --bot bot.py", result.output)
+        self.assertIn(f"pipecat eval run {self.output} --bot <your_bot>.py", result.output)
         self.assertIn("booking/replay", result.output)
 
     def test_both_and_focus(self):

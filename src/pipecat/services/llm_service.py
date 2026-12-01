@@ -2808,3 +2808,70 @@ class WebsocketLLMService(LLMService[TAdapter], WebsocketService, Generic[TAdapt
     async def _report_error(self, error: ErrorFrame, force_treat_as_permanent: bool = False):
         await self._call_event_handler("on_connection_error", error.error)
         await self.push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
+
+
+def schema_rejected(error: BaseException) -> bool:
+    """Whether a provider error says it cannot enforce a response schema.
+
+    Ollama answers HTTP 501 "structured output is unavailable" for a model or
+    server without it; other OpenAI-compatible servers name ``response_format``
+    or ``json_schema`` in the error body.
+    """
+    if getattr(error, "status_code", None) == 501:
+        return True
+    text = str(error).lower()
+    return any(s in text for s in ("structured output", "response_format", "json_schema"))
+
+
+async def run_schema_inference(
+    llm: LLMService,
+    context: Any,
+    *,
+    max_tokens: int | None,
+    system_instruction: str,
+    response_schema: dict[str, Any],
+    timeout_s: float,
+) -> str | None:
+    """One-off inference under ``timeout_s``; a provider that rejects the schema answers unenforced.
+
+    Every prompt behind this spells its JSON shape out in text and its caller
+    parses leniently, so when the server refuses the enforced schema at
+    request time (:func:`schema_rejected`), the same ask runs once more
+    without one.
+
+    Args:
+        llm: An LLM service exposing ``run_inference()``.
+        context: The :class:`LLMContext` holding the ask.
+        max_tokens: Generation budget for the answer.
+        system_instruction: System instruction for the call.
+        response_schema: JSON schema the answer should follow.
+        timeout_s: Seconds each attempt may take.
+
+    Returns:
+        The LLM's answer, or ``None`` when it generated nothing.
+    """
+    try:
+        return await asyncio.wait_for(
+            llm.run_inference(
+                context=context,
+                max_tokens=max_tokens,
+                system_instruction=system_instruction,
+                response_schema=response_schema,
+            ),
+            timeout_s,
+        )
+    except TimeoutError:
+        raise
+    except Exception as e:
+        if not schema_rejected(e):
+            raise
+        logger.warning(f"{llm} rejected the response schema ({e}); asking again without it")
+        return await asyncio.wait_for(
+            llm.run_inference(
+                context=context,
+                max_tokens=max_tokens,
+                system_instruction=system_instruction,
+                response_schema=None,
+            ),
+            timeout_s,
+        )

@@ -257,6 +257,72 @@ async def test_a_failed_llm_call_is_a_classifier_error():
         await classifier.yes_no("hi", {"q": YesNoQuestion(instructions="?")})
 
 
+class _SchemaRejectingLLM(LLMService):
+    """Rejects run_inference() while a response schema is given; answers without one."""
+
+    def __init__(self, reply: str | None, retry_error: Exception | None = None):
+        super().__init__()
+        self._reply = reply
+        self._retry_error = retry_error
+        self.schemas: list[dict | None] = []
+
+    async def run_inference(
+        self,
+        context: LLMContext,
+        max_tokens: int | None = None,
+        system_instruction: str | None = None,
+        response_schema: dict | None = None,
+    ) -> str | None:
+        self.schemas.append(response_schema)
+        if response_schema is not None:
+            raise RuntimeError("Error code: 501 - structured output is unavailable")
+        if self._retry_error is not None:
+            raise self._retry_error
+        return self._reply
+
+
+class _CountingFailingLLM(LLMService):
+    """Fails run_inference() with an unrelated error, counting the calls."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    async def run_inference(self, context, **kwargs) -> str | None:
+        self.calls += 1
+        raise RuntimeError("connection reset")
+
+
+@pytest.mark.asyncio
+async def test_a_schema_rejection_is_asked_again_without_the_schema():
+    llm = _SchemaRejectingLLM('{"greeting": {"probability": 0.9}}')
+    classifier = LLMClassifier(llm=llm)
+    results = await classifier.yes_no(
+        "Hello?", {"greeting": YesNoQuestion(instructions="a greeting?")}
+    )
+    assert results["greeting"].probability == 0.9
+    assert len(llm.schemas) == 2
+    assert llm.schemas[0] is not None
+    assert llm.schemas[1] is None
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_failure_is_not_retried():
+    llm = _CountingFailingLLM()
+    classifier = LLMClassifier(llm=llm)
+    with pytest.raises(ClassifierError, match="connection reset"):
+        await classifier.yes_no("hi", {"q": YesNoQuestion(instructions="?")})
+    assert llm.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_schema_free_retry_is_a_classifier_error():
+    llm = _SchemaRejectingLLM(None, retry_error=RuntimeError("boom"))
+    classifier = LLMClassifier(llm=llm)
+    with pytest.raises(ClassifierError, match="failed to answer: boom"):
+        await classifier.yes_no("hi", {"q": YesNoQuestion(instructions="?")})
+
+
 @pytest.mark.asyncio
 async def test_a_text_reply_is_an_error():
     classifier, _ = _classifier("I think yes.")
