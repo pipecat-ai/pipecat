@@ -373,3 +373,118 @@ class TestDeepgramEar(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError) as cm:
                 stt_service_from_config({"service": "deepgram"})
         self.assertIn("DEEPGRAM_API_KEY", str(cm.exception))
+
+
+class TestEnsureOllama(unittest.TestCase):
+    """The Ollama preflight: start a local server that is down, verify the model is pulled."""
+
+    def setUp(self):
+        from pipecat.evals import services
+
+        self.services = services
+        services._OLLAMA_VERIFIED.clear()
+
+    def tearDown(self):
+        self.services._OLLAMA_VERIFIED.clear()
+
+    def _gets(self, by_url: dict):
+        """A ``_ollama_get`` stub answering by URL suffix (``None`` for the rest)."""
+
+        def get(url, timeout=2.0):
+            for suffix, response in by_url.items():
+                if url.endswith(suffix):
+                    return response
+            return None
+
+        return get
+
+    def test_a_remote_endpoint_is_left_alone(self):
+        with patch.object(self.services, "_ollama_get") as get:
+            self.services.ensure_ollama("http://judge.example.com:11434/v1", "gemma4:12b")
+        get.assert_not_called()
+
+    def test_a_running_server_with_the_model_checks_once(self):
+        responses = self._gets(
+            {"/api/version": {"version": "x"}, "/api/tags": {"models": [{"name": "gemma4:12b"}]}}
+        )
+        with (
+            patch.object(self.services, "_ollama_get", side_effect=responses) as get,
+            patch.object(self.services.subprocess, "Popen") as popen,
+        ):
+            self.services.ensure_ollama("http://localhost:11434/v1", "gemma4:12b")
+            self.services.ensure_ollama("http://localhost:11434/v1", "gemma4:12b")
+        popen.assert_not_called()
+        self.assertEqual(get.call_count, 2)  # one version + one tags; the second call is cached
+
+    def test_a_missing_model_names_the_pull_command(self):
+        responses = self._gets({"/api/version": {"version": "x"}, "/api/tags": {"models": []}})
+        with patch.object(self.services, "_ollama_get", side_effect=responses):
+            with self.assertRaises(ValueError) as cm:
+                self.services.ensure_ollama("http://localhost:11434/v1", "gemma4:12b")
+        self.assertIn("ollama pull gemma4:12b", str(cm.exception))
+
+    def test_an_untagged_model_matches_latest(self):
+        responses = self._gets(
+            {"/api/version": {"version": "x"}, "/api/tags": {"models": [{"name": "llama3:latest"}]}}
+        )
+        with patch.object(self.services, "_ollama_get", side_effect=responses):
+            self.services.ensure_ollama("http://localhost:11434/v1", "llama3")
+
+    def test_no_server_and_no_binary_is_an_error(self):
+        with (
+            patch.object(self.services, "_ollama_get", return_value=None),
+            patch.object(self.services.shutil, "which", return_value=None),
+        ):
+            with self.assertRaises(ValueError) as cm:
+                self.services.ensure_ollama("http://localhost:11434/v1", "gemma4:12b")
+        self.assertIn("ollama is not running", str(cm.exception))
+        self.assertIn("install it", str(cm.exception))
+
+    def test_a_down_server_is_started_and_left_running(self):
+        import contextlib
+        import io
+
+        calls = {"n": 0}
+
+        def get(url, timeout=2.0):
+            if url.endswith("/api/version"):
+                calls["n"] += 1
+                return {"version": "x"} if calls["n"] > 1 else None  # up after the spawn
+            if url.endswith("/api/tags"):
+                return {"models": [{"name": "gemma4:12b"}]}
+            return None
+
+        out = io.StringIO()
+        with (
+            patch.object(self.services, "_ollama_get", side_effect=get),
+            patch.object(self.services.shutil, "which", return_value="/usr/bin/ollama"),
+            patch.object(self.services.subprocess, "Popen") as popen,
+            contextlib.redirect_stdout(out),
+        ):
+            self.services.ensure_ollama("http://localhost:11434/v1", "gemma4:12b")
+        self.assertEqual(popen.call_args.args[0], ["/usr/bin/ollama", "serve"])
+        self.assertIn("started ollama serve (left running)", out.getvalue())
+
+    def test_a_spawn_that_never_answers_is_an_error(self):
+        with (
+            patch.object(self.services, "_ollama_get", return_value=None),
+            patch.object(self.services.shutil, "which", return_value="/usr/bin/ollama"),
+            patch.object(self.services.subprocess, "Popen"),
+            patch.object(self.services, "OLLAMA_START_TIMEOUT_S", 0.0),
+        ):
+            with self.assertRaises(ValueError) as cm:
+                self.services.ensure_ollama("http://localhost:11434/v1", "gemma4:12b")
+        self.assertIn("did not answer", str(cm.exception))
+
+    def test_ollama_service_runs_the_preflight_only_under_the_cli_flag(self):
+        from pipecat.evals.services import ollama_service
+
+        with patch.object(self.services, "ensure_ollama") as ensure:
+            ollama_service({})
+        ensure.assert_not_called()
+        with (
+            patch.object(self.services, "AUTO_START_OLLAMA", True),
+            patch.object(self.services, "ensure_ollama") as ensure,
+        ):
+            ollama_service({"model": "m"})
+        ensure.assert_called_once_with("http://localhost:11434/v1", "m")
