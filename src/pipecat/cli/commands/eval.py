@@ -66,6 +66,7 @@ from pipecat.evals.scenario import (
     load_jury,
     with_jury,
 )
+from pipecat.evals.script import FUNCTION_CALL_EVENTS
 from pipecat.evals.session import DEFAULT_BOT_READY_TIMEOUT_S, EvalSession, EvalSessionParams
 from pipecat.evals.simulation_judge import EvalSimulationJudge
 from pipecat.evals.suite import (
@@ -607,6 +608,69 @@ def _apply_jury(runs: list[EvalRun], *, report: bool = True) -> list[EvalRun]:
     return runs
 
 
+def _expected_call_names(scenario: EvalScriptScenario) -> list[str]:
+    """The function names the scenario's ``function_call`` expectations assert, in order, deduped."""
+    names = [
+        spec.name
+        for turn in scenario.turns
+        for exp in turn.expect
+        if exp.event in FUNCTION_CALL_EVENTS
+        for spec in exp.calls or []
+        if spec.name
+    ]
+    return list(dict.fromkeys(names))
+
+
+def _nearest_manifest(scenario_path: Path) -> Path | None:
+    """The closest ``manifest.yaml`` to the scenario: its directory, then parents up to the working directory."""
+    cwd = Path.cwd().resolve()
+    directory = scenario_path.resolve().parent
+    directories = [directory]
+    while directory.is_relative_to(cwd) and directory != cwd:
+        directory = directory.parent
+        directories.append(directory)
+    for candidate in (d / "manifest.yaml" for d in directories):
+        if candidate.is_file() and is_manifest_file(candidate):
+            return candidate
+    return None
+
+
+def _warn_unregistered_tools(runs: list[EvalRun], bot: Path) -> None:
+    """Warn when a scenario asserting function calls is paired with other bots, not ``bot``.
+
+    The nearest manifest to each scenario is the curated bot pairing: a
+    scenario it lists, but never with this bot file, likely expects tools the
+    bot does not register. One line per scenario file; the run proceeds, and
+    a manifest that cannot be read warns about nothing.
+    """
+    warned: set[Path] = set()
+    for run in runs:
+        scenario_file = run.scenario_path.resolve()
+        if scenario_file in warned or not isinstance(run.loaded, EvalScriptScenario):
+            continue
+        names = _expected_call_names(run.loaded)
+        if not names:
+            continue
+        manifest_path = _nearest_manifest(scenario_file)
+        if manifest_path is None:
+            continue
+        try:
+            manifest = EvalManifest.load(manifest_path)
+        except Exception:  # noqa: BLE001
+            continue
+        paired = {
+            r.bot_path.name
+            for r in manifest.runs
+            if r.bot_path is not None and r.scenario_path.resolve() == scenario_file
+        }
+        if paired and bot.name not in paired:
+            warned.add(scenario_file)
+            print(
+                f"the scenario expects function calls ({', '.join(names)}) "
+                f"that this bot ({bot.name}) may not register"
+            )
+
+
 def _build_selected_runs(
     selected: list[tuple[Path, str | None]], bot_url: str, name: str | None = None
 ) -> list[EvalRun]:
@@ -896,6 +960,8 @@ def run(
             "(a rubric is judged with `pipecat eval judge`)."
         )
         raise typer.Exit(code=1)
+    if bot is not None:
+        _warn_unregistered_tools(runs, bot)
     _print_scenario_configs(runs)
     # Printed only under --record, to say which of the runs will actually record.
     if record:

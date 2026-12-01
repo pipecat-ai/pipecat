@@ -489,3 +489,61 @@ class TestJuryTrace(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ear_lines), 2)
         self.assertIn("ear: ✗ moonshine (said='Erlen.') judge said no: (no)", ear_lines[0])
         self.assertIn("ear: ✓ deepgram (said='Berlin.') judge said yes: (yes)", ear_lines[1])
+
+
+class TestNoFunctionCallsMessage(unittest.IsolatedAsyncioTestCase):
+    """A call expectation that times out with no calls at all says so, naming the tool."""
+
+    def _matcher(self) -> ExpectationMatcher:
+        return ExpectationMatcher(stream=_stream(), judge=None, trace=EvalTrace())
+
+    async def test_zero_calls_names_the_missing_tool(self):
+        from pipecat.evals.script import EvalFunctionCall
+
+        matcher = self._matcher()
+        failure = await matcher.match(
+            EvalExpectation(
+                event="function_call", calls=[EvalFunctionCall(name="get_current_weather")]
+            ),
+            time.monotonic(),
+            50,
+            0,
+            0,
+        )
+        assert failure is not None
+        self.assertEqual(failure.kind, "missing_function_call")
+        self.assertEqual(
+            failure.reason,
+            "the bot made no function calls - does it have a 'get_current_weather' tool call?",
+        )
+
+    async def test_a_wrong_named_call_keeps_the_specific_message(self):
+        from pipecat.evals.script import EvalFunctionCall
+
+        matcher = self._matcher()
+        await matcher._stream.append({"type": "function_call", "name": "other_tool", "args": {}})
+        failure = await matcher.match(
+            EvalExpectation(
+                event="function_call", calls=[EvalFunctionCall(name="get_current_weather")]
+            ),
+            time.monotonic(),
+            50,
+            0,
+            0,
+        )
+        assert failure is not None
+        self.assertIn("'get_current_weather' not seen", failure.reason)
+
+    async def test_a_bare_call_expectation_keeps_the_generic_message(self):
+        from pipecat.evals.script import EvalFunctionCall
+
+        matcher = self._matcher()
+        failure = await matcher.match(
+            EvalExpectation(event="function_call", calls=[EvalFunctionCall(name=None)]),
+            time.monotonic(),
+            50,
+            0,
+            0,
+        )
+        assert failure is not None
+        self.assertIn("'any function' not seen", failure.reason)

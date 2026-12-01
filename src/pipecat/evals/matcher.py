@@ -409,6 +409,16 @@ class ExpectationMatcher:
                         f"no {spec.name!r} call had args {want!r} (saw {near!r})",
                         "function_args_mismatch",
                     )
+                if spec.name and not any(
+                    self._stream.latest_event_times.get(kind) for kind in FUNCTION_CALL_EVENTS
+                ):
+                    return self._failure(
+                        expectation,
+                        turn_idx,
+                        exp_idx,
+                        f"the bot made no function calls - does it have a {spec.name!r} tool call?",
+                        "missing_function_call",
+                    )
                 missing = spec.name or "any function"
                 seen = ", ".join(matched) if matched else "none"
                 return self._failure(
