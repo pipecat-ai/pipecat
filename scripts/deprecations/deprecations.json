@@ -3469,47 +3469,47 @@
     },
     {
       "subject": "GradiumTTSService.InputParams",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "class",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "GradiumTTSService.Settings",
       "message": "`GradiumTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use `GradiumTTSService.Settings` instead.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "GradiumTTSService.model",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "parameter",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "settings=GradiumTTSService.Settings(model=...)",
       "message": "Use ``settings=GradiumTTSService.Settings(model=...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "GradiumTTSService.params",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "parameter",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "settings=GradiumTTSService.Settings(...)",
       "message": "Use ``settings=GradiumTTSService.Settings(...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "GradiumTTSService.voice_id",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "parameter",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "settings=GradiumTTSService.Settings(voice=...)",
       "message": "Use ``settings=GradiumTTSService.Settings(voice=...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "pipecat.services.grok.llm",

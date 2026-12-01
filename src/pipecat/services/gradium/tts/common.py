@@ -1,17 +1,18 @@
+#
 # Copyright (c) 2024-2026, Daily
 #
 # SPDX-License-Identifier: BSD 2-Clause License
+#
 
-"""Gradium Text-to-Speech service implementation."""
+"""Websocket connection and message handling shared by the Gradium TTS services."""
 
 import base64
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import asdict, dataclass
+from typing import Any, ClassVar
 
 from loguru import logger
-from pydantic import BaseModel
 from websockets import ConnectionClosedOK
 from websockets.protocol import State
 
@@ -27,130 +28,105 @@ from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.gradium.utils import GradiumLogLevel, log_server_message
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import WebsocketTTSService
-from pipecat.utils.deprecation import deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
 
 SAMPLE_RATE = 48000
 
 
 @dataclass
-class GradiumTTSSettings(TTSSettings):
-    """Settings for GradiumTTSService."""
+class GradiumTTSJsonConfig:
+    """Advanced model settings sent as a Gradium request's ``json_config``.
 
-    pass
+    Fields left as None are not sent, so the server applies its own default.
+    The server rejects a value out of its range when the request opens.
+
+    Parameters:
+        temp: Sampling temperature. Lower is more deterministic, 0.0 fully so.
+            The server's default is 0.7.
+        padding_bonus: Speech speed: negative is faster, positive slower. The
+            server's default is 0.0.
+        rewrite_rules: Text rewriting applied before synthesis: a language
+            (``"en"``, ``"fr"``, ``"fr-be"``, ``"fr-ch"``, ``"de"``, ``"es"``,
+            ``"pt"``) enables all of its rules, ``"none"`` disables rewriting.
+            The server's default is the voice's language.
+    """
+
+    temp: float | None = None
+    padding_bonus: float | None = None
+    rewrite_rules: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the fields that are set, as the ``json_config`` object to send."""
+        return {k: v for k, v in asdict(self).items() if v is not None}
 
 
-class GradiumTTSService(WebsocketTTSService):
-    """Text-to-Speech service using Gradium's websocket API."""
+@dataclass
+class _GradiumRequest:
+    """State for an open Gradium request.
 
-    Settings = GradiumTTSSettings
-    _settings: Settings
+    Parameters:
+        setup: Setup message sent to the server.
+        speaker: Speaker override for this request, if set.
+    """
 
-    @deprecated(
-        "`GradiumTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
-        "2.0.0. Use `GradiumTTSService.Settings` instead."
-    )
-    class InputParams(BaseModel):
-        """Configuration parameters for Gradium TTS service.
+    setup: dict[str, Any]
+    speaker: int | None = None
 
-        .. deprecated:: 0.0.105
-            Use ``GradiumTTSService.Settings`` directly via the ``settings`` parameter instead.
-            Will be removed in 2.0.0.
 
-        Parameters:
-            temp: Temperature to be used for generation, defaults to 0.6.
-        """
+class GradiumTTSBase(WebsocketTTSService):
+    """Base class for the Gradium TTS services.
 
-        temp: float | None = 0.6
+    Every audio context is a request of its own, multiplexed on one websocket:
+    it opens with a ``setup`` message carrying the context ID as
+    ``client_req_id``, which the server echoes on everything it sends back for
+    that request, and ends with ``end_of_stream``. Subclasses build the
+    ``setup`` and ``text`` messages.
+    """
+
+    JsonConfig = GradiumTTSJsonConfig
+
+    #: Settings carried by the ``setup`` message when a new request opens.
+    SETUP_FIELDS: ClassVar[frozenset[str]] = frozenset()
+    #: Settings read for every ``text`` message, so a change applies to the next one.
+    LIVE_FIELDS: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(
         self,
         *,
         api_key: str,
-        voice_id: str | None = None,
-        url: str = "wss://api.gradium.ai/api/speech/tts",
-        model: str | None = None,
-        json_config: str | None = None,
-        log_level: GradiumLogLevel | None = None,
-        params: InputParams | None = None,
-        settings: Settings | None = None,
+        url: str,
+        json_config: str | dict[str, Any] | None,
+        log_level: GradiumLogLevel | None,
+        settings: TTSSettings,
         **kwargs,
     ):
         """Initialize the Gradium TTS service.
 
         Args:
             api_key: Gradium API key for authentication.
-            voice_id: the voice identifier.
-
-                .. deprecated:: 0.0.105
-                    Use ``settings=GradiumTTSService.Settings(voice=...)`` instead.
-                    Will be removed in 2.0.0.
-
             url: Gradium websocket API endpoint.
-            model: Model ID to use for synthesis.
-
-                .. deprecated:: 0.0.105
-                    Use ``settings=GradiumTTSService.Settings(model=...)`` instead.
-                    Will be removed in 2.0.0.
-
-            json_config: Optional JSON configuration string for additional model settings.
-            log_level: Opt in to the server's log messages, such as a warning
-                about an unknown or deprecated ``json_config`` key: the lowest
-                level to receive ("debug", "info", "warning" or "error"). They
-                are logged at their own level. Off by default.
-            params: Additional configuration parameters.
-
-                .. deprecated:: 0.0.105
-                    Use ``settings=GradiumTTSService.Settings(...)`` instead.
-                    Will be removed in 2.0.0.
-
-            settings: Runtime-updatable settings. When provided alongside deprecated
-                parameters, ``settings`` values take precedence.
-            **kwargs: Additional arguments passed to parent class.
+            json_config: Additional model settings, sent with every request.
+            log_level: Lowest level of the server's log messages to receive.
+            settings: The service's complete settings.
+            **kwargs: Additional arguments passed to the parent class.
         """
-        # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(
-            model="default",
-            voice="_6Aslh2DxfmnRLmP",
-            language=None,
-        )
-
-        # 2. Apply direct init arg overrides (deprecated)
-        if model is not None:
-            self._warn_init_param_moved_to_settings("model", "model")
-            default_settings.model = model
-        if voice_id is not None:
-            self._warn_init_param_moved_to_settings("voice_id", "voice")
-            default_settings.voice = voice_id
-
-        # 3. Apply params overrides — only if settings not provided
-        if params is not None:
-            self._warn_init_param_moved_to_settings("params")
-            # Note: params.temp has no corresponding settings field
-
-        # 4. Apply settings delta (canonical API, always wins)
-        if settings is not None:
-            default_settings.apply_update(settings)
-
         super().__init__(
             push_stop_frames=True,
             push_start_frame=True,
             push_text_frames=False,
             pause_frame_processing=True,
             sample_rate=SAMPLE_RATE,
-            settings=default_settings,
+            settings=settings,
             **kwargs,
         )
 
-        # Store service configuration
         self._api_key = api_key
         self._url = url
         self._json_config = json_config
         self._log_level = log_level
 
-        # State tracking
         self._receive_task = None
-        self._setup_context_ids: set[str] = set()
+        self._requests: dict[str, _GradiumRequest] = {}
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -161,24 +137,20 @@ class GradiumTTSService(WebsocketTTSService):
         return True
 
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect if voice changed.
+        """Apply a settings delta and warn about unsupported fields.
 
         Args:
-            delta: A :class:`TTSSettings` (or ``GradiumTTSService.Settings``) delta.
+            delta: A settings delta.
 
         Returns:
             Dict mapping changed field names to their previous values.
         """
         changed = await super()._update_settings(delta)
-        if "voice" in changed:
-            await self._disconnect()
-            await self._connect()
-        else:
-            self._warn_unhandled_updated_settings(changed)
+        self._warn_unhandled_updated_settings(changed.keys() - self.SETUP_FIELDS - self.LIVE_FIELDS)
         return changed
 
-    def _build_setup_msg(self, context_id: str) -> dict:
-        """Build setup message for Gradium API.
+    def _build_setup_msg(self, context_id: str) -> dict[str, Any]:
+        """Build the ``setup`` message that opens a request.
 
         Args:
             context_id: Context ID to use as ``client_req_id``.
@@ -186,20 +158,25 @@ class GradiumTTSService(WebsocketTTSService):
         setup_msg: dict[str, Any] = {
             "type": "setup",
             "output_format": "pcm",
-            "voice_id": self._settings.voice,
             "close_ws_on_eos": False,
             "client_req_id": context_id,
         }
+        if self._settings.model:
+            setup_msg["model_name"] = self._settings.model
         if self._json_config is not None:
             setup_msg["json_config"] = self._json_config
         if self._log_level is not None:
             setup_msg["log_level"] = self._log_level
         return setup_msg
 
-    def _build_text_msg(self, text: str = "", context_id: str = "") -> dict:
-        """Build text message for Gradium API."""
-        msg = {"text": text, "type": "text", "client_req_id": context_id}
-        return msg
+    def _build_text_msg(self, text: str, context_id: str) -> dict[str, Any]:
+        """Build the ``text`` message that sends text to a request.
+
+        Args:
+            text: The text to synthesize.
+            context_id: Context ID to use as ``client_req_id``.
+        """
+        return {"type": "text", "text": text, "client_req_id": context_id}
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the service and connect.
@@ -265,6 +242,7 @@ class GradiumTTSService(WebsocketTTSService):
 
             headers = {"x-api-key": self._api_key, "x-api-source": "pipecat"}
             self._websocket = await self._websocket_connect(self._url, additional_headers=headers)
+            self._requests.clear()
 
             await self._call_event_handler("on_connected")
         except Exception as e:
@@ -282,7 +260,7 @@ class GradiumTTSService(WebsocketTTSService):
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
         finally:
             self._websocket = None
-            self._setup_context_ids.clear()
+            self._requests.clear()
             await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
@@ -357,7 +335,7 @@ class GradiumTTSService(WebsocketTTSService):
                     await self.append_to_audio_context(ctx_id, TTSStoppedFrame(context_id=ctx_id))
                     await self.remove_audio_context(ctx_id)
                 if ctx_id:
-                    self._setup_context_ids.discard(ctx_id)
+                    self._requests.pop(ctx_id, None)
                 await self.stop_all_metrics()
 
             elif msg["type"] == "log":
@@ -386,9 +364,10 @@ class GradiumTTSService(WebsocketTTSService):
 
             try:
                 ws = self._get_websocket()
-                if context_id not in self._setup_context_ids:
-                    await ws.send(json.dumps(self._build_setup_msg(context_id)))
-                    self._setup_context_ids.add(context_id)
+                if context_id not in self._requests:
+                    setup = self._build_setup_msg(context_id)
+                    await ws.send(json.dumps(setup))
+                    self._requests[context_id] = _GradiumRequest(setup)
                 msg = self._build_text_msg(text=text, context_id=context_id)
                 await ws.send(json.dumps(msg))
                 await self.start_tts_usage_metrics(text)
