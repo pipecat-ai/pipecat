@@ -110,6 +110,7 @@ import asyncio
 from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
+from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.audio.utils import create_stream_resampler, mix_channels, repeat_channels
 from pipecat.frames.frames import (
     CancelFrame,
@@ -157,6 +158,10 @@ AUDIO_IN_DISCARD_BYTES = 65536
 # retry loop can land its remainder after the flush.)
 AUDIO_OUT_BUFFER_SECS = 0.08
 AUDIO_OUT_RETRY_SECS = 0.01
+
+# Hold music is produced in chunks of this length, and the sender tops the
+# caller's transmit buffer up to AUDIO_OUT_BUFFER_SECS once per chunk.
+AUDIO_HOLD_CHUNK_SECS = 0.02
 
 # WARNING: the stream resampler's quality preset directly buys or costs
 # conversational latency. Soxr primes its filter before producing any
@@ -264,6 +269,13 @@ class SIPParams(TransportParams):
         audio_out_10ms_chunks: Overrides the base default of 4 with 2,
             so outbound audio reaches the call in 20 ms buffers matching
             typical RTP packet time.
+        hold_mixer: The music a caller hears while the bot speaks to the
+            target of an attended transfer (see
+            :meth:`SIPTransport.sip_brief_attended_transfer`), for
+            example a :class:`~pipecat.audio.mixers.soundfile_mixer.SoundfileMixer`.
+            Like ``audio_out_mixer`` it is started at the transport's
+            output sample rate and its sound is mono. None leaves the
+            caller in silence.
 
     ``audio_in_channels`` and ``audio_out_channels`` (1 or 2) are the
     pipeline's side of the call. The call's own channel count comes from
@@ -277,6 +289,7 @@ class SIPParams(TransportParams):
     auto_answer: bool = True
     trunk: str | None = None
     audio_out_10ms_chunks: int = 2
+    hold_mixer: BaseAudioMixer | None = None
 
 
 class SIPInputTransport(BaseInputTransport):
@@ -428,6 +441,8 @@ class SIPOutputTransport(BaseOutputTransport):
         self._transport = transport
         self._connection = connection
         self._resampler = _CallResampler()
+        self._hold_music_task: asyncio.Task | None = None
+        self._hold_mixer_started = False
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -442,6 +457,9 @@ class SIPOutputTransport(BaseOutputTransport):
     async def start(self, frame: StartFrame):
         """Mark the transport ready."""
         await super().start(frame)
+        if self._params.hold_mixer and not self._hold_mixer_started:
+            self._hold_mixer_started = True
+            await self._params.hold_mixer.start(self.sample_rate)
         await self.set_transport_ready(frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -475,11 +493,49 @@ class SIPOutputTransport(BaseOutputTransport):
 
     async def _teardown(self):
         await self._transport._before_leave()
+        await self.set_hold_music(False)
+        if self._hold_mixer_started:
+            self._hold_mixer_started = False
+            await self._params.hold_mixer.stop()
         await self._connection.disconnect()
 
     async def _on_media_restarted(self, connection, kind: str):
         if kind == "audio":
             self._resampler.reset()
+
+    async def set_hold_music(self, playing: bool):
+        """Start or stop playing ``hold_mixer`` to the transport's own call."""
+        if playing:
+            if self._hold_mixer_started and self._hold_music_task is None:
+                self._hold_music_task = self.create_task(self._send_hold_music())
+        elif self._hold_music_task is not None:
+            task, self._hold_music_task = self._hold_music_task, None
+            await self.cancel_task(task)
+            # Music already written would delay the bot's first words.
+            self._connection.flush_tx()
+
+    async def _send_hold_music(self):
+        # The pipeline's own audio goes to the other call of the transfer
+        # meanwhile, so this is the only writer on the caller's call.
+        mixer = self._params.hold_mixer
+        silence = bytes(int(self.sample_rate * AUDIO_HOLD_CHUNK_SECS) * 2)
+        resampler = _CallResampler()
+        while True:
+            await asyncio.sleep(AUDIO_HOLD_CHUNK_SECS)
+            info = self._connection.audio_info()
+            if info is None or not info.tx_sample_rate or not info.tx_ready:
+                continue
+            tx_rate = info.tx_sample_rate
+            tx_channels = info.tx_channels or 1
+            bytes_per_sec = tx_rate * 2 * tx_channels
+            missing = int(AUDIO_OUT_BUFFER_SECS * bytes_per_sec) - info.tx_buffered
+            chunk_bytes = int(AUDIO_HOLD_CHUNK_SECS * bytes_per_sec)
+            for _ in range(-(-missing // chunk_bytes) if missing > 0 else 0):
+                audio = await _convert_audio(
+                    resampler, await mixer.mix(silence), self.sample_rate, 1, tx_rate, tx_channels
+                )
+                if audio:
+                    self._connection.write_audio(audio)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write one audio buffer to the call, at its rate and channel count.
@@ -1069,7 +1125,12 @@ class SIPTransport(BaseTransport):
         """
         if self._agent is None:
             return "no attended transfer is in progress"
-        self._set_pipeline_leg(on_agent=True)
+        if not self._on_agent_leg:
+            # Speech already written for the caller would otherwise play on.
+            self._connection.flush_tx()
+            self._on_agent_leg = True
+            if self._output:
+                await self._output.set_hold_music(True)
         return None
 
     async def sip_complete_attended_transfer(self) -> str | None:
@@ -1125,24 +1186,19 @@ class SIPTransport(BaseTransport):
         await self._end_attended_transfer()
         return None
 
-    def _set_pipeline_leg(self, on_agent: bool):
-        if on_agent == self._on_agent_leg:
-            return
-        # Speech already written for the party the pipeline is leaving
-        # would otherwise play on after the move.
-        self._media_connection().flush_tx()
-        self._on_agent_leg = on_agent
-
     async def _end_attended_transfer(self):
         """Drop the call to the transfer target; the pipeline is back with the caller."""
         agent = self._agent
         if agent is None:
             return
-        self._set_pipeline_leg(on_agent=False)
         # Forget the target's call first: the events its teardown raises
         # are then no longer this transfer's.
         self._agent = None
         self._agent_answered = False
+        if self._on_agent_leg:
+            self._on_agent_leg = False
+            if self._output:
+                await self._output.set_hold_music(False)
         await self._teardown_consult(agent)
 
     def _attended_transfer_data(self, data: dict) -> dict:
