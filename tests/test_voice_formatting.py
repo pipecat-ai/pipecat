@@ -840,6 +840,18 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight rupees",
         )
 
+    async def test_thousands_grouping_unchanged(self):
+        self.assertEqual(
+            await expand_currency("$1,234,567", "*"),
+            "one million, two hundred and thirty-four thousand, five hundred and sixty-seven dollars",
+        )
+
+    async def test_indian_digit_grouping_with_scale_word(self):
+        self.assertEqual(
+            await expand_currency("₹12,34,567m", "*"),
+            "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees",
+        )
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):
