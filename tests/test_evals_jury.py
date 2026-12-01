@@ -389,3 +389,103 @@ class TestJuryDisplay(unittest.TestCase):
         self.assertIn(
             '✓ deepgram: "The capital of Germany is Berlin." — judge said yes: y', lines[2]
         )
+
+
+class TestJuryTextChecks(unittest.IsolatedAsyncioTestCase):
+    """Plain text checks read every ear's transcript: one satisfying ear satisfies the check."""
+
+    async def _match(self, exp: EvalExpectation, ears: dict[str, str]):
+        matcher = ExpectationMatcher(stream=_stream(), judge=None, trace=EvalTrace())
+        await matcher._stream.append({"type": "response", "text": ears["moonshine"], "ears": ears})
+        failure = await matcher.match(exp, time.monotonic(), 2000, 0, 0)
+        return matcher, failure
+
+    async def test_text_contains_passes_on_any_ear(self):
+        matcher, failure = await self._match(
+            EvalExpectation(event="response", text_contains="Berlin"),
+            {"moonshine": "The capital is Erlen.", "deepgram": "The capital is Berlin."},
+        )
+        self.assertIsNone(failure)
+        self.assertEqual(matcher.last_match_text, "The capital is Berlin.")
+
+    async def test_text_excludes_passes_when_one_ear_lacks_it(self):
+        _, failure = await self._match(
+            EvalExpectation(event="response", text_contains="capital", text_excludes="Erlen"),
+            {"moonshine": "The capital is Erlen.", "deepgram": "The capital is Berlin."},
+        )
+        self.assertIsNone(failure)
+
+    async def test_text_excludes_fails_when_every_ear_holds_it(self):
+        _, failure = await self._match(
+            EvalExpectation(event="response", text_contains="capital", text_excludes="capital"),
+            {"moonshine": "The capital is Erlen.", "deepgram": "The capital is Berlin."},
+        )
+        assert failure is not None
+        self.assertEqual(failure.kind, "text_present")
+        self.assertIn("The capital is Erlen.", failure.reason)
+
+    async def test_text_matches_passes_on_any_ear(self):
+        _, failure = await self._match(
+            EvalExpectation(event="response", text_contains="capital", text_matches=[r"Berlin\.$"]),
+            {"moonshine": "The capital is Erlen.", "deepgram": "The capital is Berlin."},
+        )
+        self.assertIsNone(failure)
+
+    async def test_text_matches_fails_when_no_ear_matches(self):
+        _, failure = await self._match(
+            EvalExpectation(event="response", text_contains="capital", text_matches=[r"Bern"]),
+            {"moonshine": "The capital is Erlen.", "deepgram": "The capital is Berlin."},
+        )
+        assert failure is not None
+        self.assertEqual(failure.kind, "text_unmatched")
+        self.assertIn("'Bern'", failure.reason)
+
+    async def test_single_event_checks_read_every_ear(self):
+        matcher = ExpectationMatcher(stream=_stream(), judge=None, trace=EvalTrace())
+        await matcher._stream.append(
+            {
+                "type": "response",
+                "text": "The capital is Erlen.",
+                "ears": {
+                    "moonshine": "The capital is Erlen.",
+                    "deepgram": "The capital is Berlin.",
+                },
+            }
+        )
+        failure = await matcher.match(
+            EvalExpectation(event="response", text_excludes="Erlen"), time.monotonic(), 2000, 0, 0
+        )
+        self.assertIsNone(failure)
+
+    async def test_a_single_ear_response_is_unchanged(self):
+        matcher = ExpectationMatcher(stream=_stream(), judge=None, trace=EvalTrace())
+        await matcher._stream.append({"type": "response", "text": "The capital is Berlin."})
+        failure = await matcher.match(
+            EvalExpectation(event="response", text_contains="Berlin"), time.monotonic(), 2000, 0, 0
+        )
+        self.assertIsNone(failure)
+        self.assertEqual(matcher.last_match_text, "The capital is Berlin.")
+
+
+class TestJuryTrace(unittest.IsolatedAsyncioTestCase):
+    """The eval trace records each ear's verdict under the judged reply's ``eval:`` line."""
+
+    async def test_one_trace_line_per_ear(self):
+        trace = EvalTrace()
+        judge = _JuryJudge({"Erlen.": "no", "Berlin.": "yes"})
+        matcher = ExpectationMatcher(stream=_stream(), judge=judge, trace=trace)  # type: ignore[arg-type]
+        await matcher._stream.append(
+            {
+                "type": "response",
+                "text": "Erlen.",
+                "ears": {"moonshine": "Erlen.", "deepgram": "Berlin."},
+            }
+        )
+        failure = await matcher.match(
+            EvalExpectation(event="response", eval="names Berlin"), time.monotonic(), 2000, 0, 0
+        )
+        self.assertIsNone(failure)
+        ear_lines = [line for line in trace.lines if "ear: " in line]
+        self.assertEqual(len(ear_lines), 2)
+        self.assertIn("ear: ✗ moonshine (said='Erlen.') judge said no: (no)", ear_lines[0])
+        self.assertIn("ear: ✓ deepgram (said='Berlin.') judge said yes: (yes)", ear_lines[1])
