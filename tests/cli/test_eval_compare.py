@@ -148,6 +148,89 @@ class TestCompare(unittest.TestCase):
             self.assertIn("label", result.output)
         self.spawn.assert_not_called()
 
+    def test_a_bot_token_reaches_only_its_variant(self):
+        url = "wss://us-west.api.example.com/ws/generic/my-agent.my-org"
+        result = self.invoke(
+            str(self.scenario),
+            "--bot-url",
+            f"{url}:baseline",
+            "--bot",
+            f"{self.bot_a}:candidate",
+            "--bot-token",
+            "baseline:tok",
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        headers = {s.url: s.params.bot_headers for s in _FakeSession.created}
+        self.assertEqual(headers[url], {"Authorization": "Bearer tok"})
+        self.assertIsNone(headers[f"ws://localhost:{DEFAULT_BASE_PORT}/ws"])
+
+    def test_a_bot_token_needs_a_deployed_variant(self):
+        for token in ("candidate:tok", "nope:tok", "tok"):
+            result = self.invoke(
+                str(self.scenario),
+                "--bot-url",
+                "wss://host/ws:baseline",
+                "--bot",
+                f"{self.bot_a}:candidate",
+                "--bot-token",
+                token,
+            )
+            self.assertEqual(result.exit_code, 2, result.output)
+            self.assertIn("--bot-token", result.output)
+        self.spawn.assert_not_called()
+
+    def test_a_bot_key_reaches_only_its_start_url_variant(self):
+        url = "https://api.example.com/v1/public/my-agent/start"
+        result = self.invoke(
+            str(self.scenario),
+            "--bot-url",
+            f"{url}:baseline",
+            "--bot",
+            f"{self.bot_a}:candidate",
+            "--bot-key",
+            "baseline:pk_123",
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        keys = {s.url: s.params.bot_start_key for s in _FakeSession.created}
+        self.assertEqual(keys[url], "pk_123")
+        self.assertIsNone(keys[f"ws://localhost:{DEFAULT_BASE_PORT}/ws"])
+
+    def test_credentials_must_match_the_url_kind(self):
+        # A token on a session-start variant, and a key on a WebSocket variant.
+        for urls, flag, value in (
+            (("https://host/start:baseline",), "--bot-token", "baseline:tok"),
+            (("wss://host/ws:baseline",), "--bot-key", "baseline:pk_123"),
+        ):
+            with self.subTest(flag=flag):
+                result = self.invoke(
+                    str(self.scenario),
+                    "--bot-url",
+                    urls[0],
+                    "--bot",
+                    f"{self.bot_a}:candidate",
+                    flag,
+                    value,
+                )
+                self.assertEqual(result.exit_code, 2, result.output)
+                self.assertIn(flag, result.output)
+        self.spawn.assert_not_called()
+
+    def test_two_tokens_for_one_variant_are_rejected(self):
+        result = self.invoke(
+            str(self.scenario),
+            "--bot-url",
+            "wss://host/ws:baseline",
+            "--bot",
+            f"{self.bot_a}:candidate",
+            "--bot-token",
+            "baseline:tok",
+            "--bot-token",
+            "baseline:tok2",
+        )
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("two tokens", result.output)
+        self.spawn.assert_not_called()
+
     def test_a_bot_url_keeps_its_port(self):
         result = self.invoke(
             str(self.scenario),
@@ -159,9 +242,9 @@ class TestCompare(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(_FakeSession.created[0].url, "ws://remote-host:7860/ws")
 
-    def test_a_non_websocket_url_is_rejected(self):
+    def test_an_unknown_url_scheme_is_rejected(self):
         result = self.invoke(
-            str(self.scenario), "--bot-url", "https://host/ws:baseline", "--bot", str(self.bot_a)
+            str(self.scenario), "--bot-url", "ftp://host/ws:baseline", "--bot", str(self.bot_a)
         )
         self.assertEqual(result.exit_code, 2, result.output)
         self.assertIn("ws://", result.output)
