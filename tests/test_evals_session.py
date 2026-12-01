@@ -1636,7 +1636,7 @@ class TestFunctionCallReportLevelParam(unittest.TestCase):
         self.assertIsNone(self._asked(None, EvalExpectation(event="llm_response")))
 
     def test_the_run_asks_without_a_function_call_expectation(self):
-        for level in ("name", "arguments", "full"):
+        for level in ("name", "full"):
             self.assertEqual(self._asked(level, EvalExpectation(event="llm_response")), level)
 
     def test_the_more_detailed_of_the_run_and_the_expectations_wins(self):
@@ -1644,13 +1644,14 @@ class TestFunctionCallReportLevelParam(unittest.TestCase):
         with_args = EvalExpectation(
             event="function_call", calls=[EvalFunctionCall(name="f", args={"a": 1})]
         )
-        self.assertEqual(self._asked("arguments", named), "arguments")
+        self.assertEqual(self._asked("full", named), "full")
         self.assertEqual(self._asked("name", with_args), "full")
         self.assertEqual(self._asked(None, named), "name")
 
     def test_an_unknown_level_is_rejected(self):
-        with self.assertRaises(ValueError):
-            EvalSessionParams(function_call_report_level="none")
+        for level in ("none", "arguments"):
+            with self.assertRaises(ValueError):
+                EvalSessionParams(function_call_report_level=level)
 
 
 class TestNeedsVadEvents(unittest.TestCase):

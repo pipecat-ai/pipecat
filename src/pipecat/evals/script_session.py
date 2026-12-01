@@ -40,7 +40,7 @@ from pipecat.evals.tts import CachingTTSService
 from pipecat.services.stt_service import STTService
 from pipecat.utils.deprecation import warn_deprecated
 
-_REPORT_LEVELS = (None, "name", "arguments", "full")
+_REPORT_LEVELS = (None, "name", "full")
 
 
 def _most_detailed(*levels: str | None) -> str | None:
