@@ -878,11 +878,12 @@ class FrameProcessor(BaseObject):
     def _is_stale_frame(self, frame: Frame) -> bool:
         """Tell whether a queued frame is stale and must be dropped unprocessed.
 
-        Checked for each non-system frame just before it is processed. An
-        interruption clears the frames waiting to be processed, but it is a
-        system frame and can overtake a frame that was pushed just before it
-        and is still in the input queue. Override this to drop such a frame
-        when it arrives after the interruption that should have cleared it.
+        Checked for each frame just before it is processed, queued or in direct
+        mode. An interruption clears the frames waiting to be processed, but it
+        is a system frame and can overtake a frame that was pushed just before
+        it and is still in an input queue, here or upstream. Override this to
+        drop such a frame when it arrives after the interruption that should
+        have cleared it.
 
         Args:
             frame: The frame about to be processed.
@@ -1347,6 +1348,10 @@ class FrameProcessor(BaseObject):
     async def __process_frame(
         self, frame: Frame, direction: FrameDirection, callback: FrameCallback | None
     ):
+        if self._is_stale_frame(frame):
+            logger.debug(f"{self}: dropping stale {frame}")
+            return
+
         try:
             await self._call_event_handler("on_before_process_frame", frame)
 
@@ -1410,9 +1415,6 @@ class FrameProcessor(BaseObject):
                 self.__should_block_frames = False
                 logger.trace(f"{self}: frame processing resumed")
 
-            if self._is_stale_frame(frame):
-                logger.debug(f"{self}: dropping stale {frame}")
-            else:
-                await self.__process_frame(frame, direction, callback)
+            await self.__process_frame(frame, direction, callback)
 
             self.__process_queue.task_done()

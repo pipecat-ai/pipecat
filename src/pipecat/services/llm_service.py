@@ -455,9 +455,13 @@ class LLMService(AIService, Generic[TAdapter]):
         # Holds a speculative response until its turn is confirmed. Frames are
         # routed through it on the way out, in `push_frame`.
         self._speculation_gate = SpeculationGate(name=f"{self}::SpeculationGate")
-        # Id of the last interruption seen. A context frame created before it
-        # answers a turn the interruption voided. See `_is_stale_frame`.
+        # Ids of the last interruption and the last response cancel seen. A
+        # context frame created before one of them answers a turn it voided.
+        # See `_is_stale_frame`.
         self._last_interruption_frame_id = 0
+        self._last_response_cancel_frame_id = 0
+        # Lazily read from `service_metadata_frame`. See `_is_stale_frame`.
+        self._is_realtime_service: bool | None = None
         # Can drop what this service pushes or the function calls it runs.
         # See `_OutputGate`.
         self._output_gate: _OutputGate | None = None
@@ -1178,6 +1182,7 @@ class LLMService(AIService, Generic[TAdapter]):
             self._last_interruption_frame_id = max(self._last_interruption_frame_id, frame.id)
             await self._handle_interruptions(frame)
         elif isinstance(frame, UserTurnResponseCancelFrame):
+            self._last_response_cancel_frame_id = max(self._last_response_cancel_frame_id, frame.id)
             await self._handle_user_turn_response_cancel(frame)
         elif isinstance(frame, LLMConfigureOutputFrame):
             self._skip_tts = frame.skip_tts
@@ -1291,18 +1296,31 @@ class LLMService(AIService, Generic[TAdapter]):
         await self.push_frame(LLMTextFrame(text))
 
     def _is_stale_frame(self, frame: Frame) -> bool:
-        """Drop a context frame created before the last interruption.
+        """Drop a context frame created before the turn it answers was voided.
 
-        The user aggregator can push a context frame and broadcast an
-        interruption back to back, for example when the user resumes speaking
-        right after a turn's inference was triggered. The interruption is a
-        system frame and can overtake the context frame while both wait in
-        this service's input queue (or one upstream of it), so the
-        interruption finds nothing to cancel and the context frame then starts
-        a run for the voided turn. Frame ids increase in creation order, so a
-        context frame with a lower id than the last interruption is stale.
+        The user aggregator can push a context frame and then, right away, void
+        its turn: an interruption when the user resumes speaking right after a
+        turn's inference was triggered, or a ``UserTurnResponseCancelFrame``
+        when a speculative turn is withdrawn. Both are system frames and can
+        overtake the context frame while it waits in this service's input
+        queue (or one upstream of it), so they find nothing to cancel and the
+        context frame then starts a run for the voided turn. Frame ids increase
+        in creation order, so a context frame with a lower id is stale. A
+        cancel only withdraws speculations, so it never drops a committed one.
+
+        A frame marked not interruptible is kept, as an interruption keeps it
+        in a queue. Realtime services are left alone: a context frame there
+        configures or syncs the session rather than starting a run.
         """
-        return isinstance(frame, LLMContextFrame) and frame.id < self._last_interruption_frame_id
+        if not isinstance(frame, LLMContextFrame) or not frame.interruptible:
+            return False
+        if self._is_realtime_service is None:
+            self._is_realtime_service = self.service_metadata_frame().is_realtime_service
+        if self._is_realtime_service:
+            return False
+        if frame.speculation and frame.id < self._last_response_cancel_frame_id:
+            return True
+        return frame.id < self._last_interruption_frame_id
 
     async def _handle_interruptions(self, _: InterruptionFrame):
         for function_name, entry in self._functions.items():
