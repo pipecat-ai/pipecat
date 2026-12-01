@@ -628,6 +628,13 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         # An amount of a cent or more keeps the cent reading, and zero stays zero.
         self.assertEqual(await expand_currency("$0.015", "*"), "zero dollars and one cent")
         self.assertEqual(await expand_currency("$0.000", "*"), "zero dollars")
+        # Longer fractions and trailing zeros follow the scaled-amount reading.
+        self.assertEqual(
+            await expand_currency("$0.00849", "*"), "zero point zero zero eight four nine dollars"
+        )
+        self.assertEqual(await expand_currency("$0.0050", "*"), "zero point zero zero five dollars")
+        # The same holds with a whole part: the sub-cent remainder is not dropped.
+        self.assertEqual(await expand_currency("$1.005", "*"), "one point zero zero five dollars")
 
     async def test_scaled_amount_drops_trailing_zeros(self):
         # "$2.50 million" is two and a half million, so the zero is not read out.

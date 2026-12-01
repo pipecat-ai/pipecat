@@ -49,6 +49,18 @@ def _amount_to_words(n: float, singular: str, plural: str) -> str:
     return f"{words} {unit}"
 
 
+def _spell_decimal(whole: int, frac_str: str) -> str:
+    """Spell *whole* and the digits of *frac_str* ("2", "50" is "two point five").
+
+    Trailing zeros in *frac_str* are not read out.
+    """
+    number = num2words(whole, lang="en")
+    fraction = frac_str.rstrip("0")
+    if fraction:
+        number += " point " + " ".join(num2words(int(d), lang="en") for d in fraction)
+    return number
+
+
 def _currency_match(match: re.Match) -> str:
     symbol = match.group(1)
     whole_str = match.group(2).replace(",", "")
@@ -65,13 +77,7 @@ def _currency_match(match: re.Match) -> str:
     if scale:
         # "$2.5 billion" and "$2.5bn" read "two point five billion dollars": the fraction
         # belongs to the scaled number, and the unit is always plural.
-        number = num2words(whole, lang="en")
-        fraction = frac_str.rstrip("0") if frac_str else ""
-        if fraction:
-            # "$2.50 million" is two and a half million, so a trailing zero in
-            # the written fraction is not a digit to read out.
-            number += " point " + " ".join(num2words(int(d), lang="en") for d in fraction)
-        return f"{number} {scale.lower()} {plural}"
+        return f"{_spell_decimal(whole, frac_str or '')} {scale.lower()} {plural}"
 
     result = _amount_to_words(whole, singular, plural)
 
@@ -79,11 +85,10 @@ def _currency_match(match: re.Match) -> str:
         frac = int(frac_str[:2].ljust(2, "0"))
         if frac > 0:
             result += " and " + _amount_to_words(frac, c_singular, c_plural)
-        elif whole == 0 and frac_str.strip("0"):
-            # Under one cent there are no whole cents to read, and "zero dollars"
-            # would misstate the price, so read the fraction digit by digit.
-            digits = " ".join(num2words(int(d), lang="en") for d in frac_str.rstrip("0"))
-            return f"{num2words(whole, lang='en')} point {digits} {plural}"
+        elif frac_str.strip("0"):
+            # No whole cents but a non-zero fraction ("$0.0085"): "zero dollars" would
+            # misstate the price, so read the amount as a decimal.
+            return f"{_spell_decimal(whole, frac_str)} {plural}"
 
     return result
 
