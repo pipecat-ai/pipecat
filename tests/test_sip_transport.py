@@ -658,8 +658,8 @@ async def test_start_attended_transfer_reports_a_call_that_cannot_be_placed():
 async def test_attended_transfer_answered_is_reported_once():
     transport, connection, consult, events = await _started_transfer()
 
-    await transport._on_agent_established(consult, AGENT_PAYLOAD)
-    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
     await settle()
 
     expected = {"sessionId": "8", "sipCallId": "agent-abc", "destination": "sip:9196@example.com"}
@@ -702,7 +702,7 @@ async def test_complete_attended_transfer_connects_the_caller_and_the_target():
     )
     connection.attended_transfer.assert_not_awaited()
 
-    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
     await transport.sip_brief_attended_transfer()
 
     async def splice(agent):
@@ -713,6 +713,7 @@ async def test_complete_attended_transfer_connects_the_caller_and_the_target():
     assert await transport.sip_complete_attended_transfer() is None
     await settle()
 
+    consult.wait_established.assert_awaited_once()  # answered is not yet set up
     connection.attended_transfer.assert_awaited_once_with(consult)
     connection.resume.assert_not_awaited()
     consult.disconnect.assert_awaited_once()
@@ -724,7 +725,7 @@ async def test_complete_attended_transfer_connects_the_caller_and_the_target():
 @pytest.mark.asyncio
 async def test_complete_attended_transfer_refused_returns_to_the_caller():
     transport, connection, consult, events = await _started_transfer()
-    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
     await transport.sip_brief_attended_transfer()
     connection.attended_transfer = AsyncMock(side_effect=RuntimeError("501 Not implemented"))
 
@@ -777,7 +778,7 @@ async def test_attended_transfer_target_not_answering_is_reported():
 @pytest.mark.asyncio
 async def test_attended_transfer_target_hanging_up_returns_to_the_caller():
     transport, connection, consult, events = await _started_transfer()
-    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
     await transport.sip_brief_attended_transfer()
 
     await transport._on_agent_closed(consult, {**AGENT_PAYLOAD, "reason": "Connection reset"})

@@ -1110,7 +1110,10 @@ class SIPTransport(BaseTransport):
         if error:
             return error
         agent = self._connection.consult_connection()
-        agent.add_event_handler("call_established", self._on_agent_established)
+        # Answered, not established: the target has picked up even if it has
+        # sent no audio yet, and the bot has a sentence to say before it turns
+        # to the target anyway.
+        agent.add_event_handler("call_answered", self._on_agent_answered)
         agent.add_event_handler("call_failed", self._on_agent_failed)
         agent.add_event_handler("call_closed", self._on_agent_closed)
         self._agent = agent
@@ -1175,6 +1178,9 @@ class SIPTransport(BaseTransport):
         self._completing_transfer = True
         error = None
         try:
+            # The target's answer is reported before its call has finished
+            # setting up, which the splice needs.
+            await agent.wait_established()
             await self._connection.attended_transfer(agent)
         except Exception as e:
             error = str(e)
@@ -1224,7 +1230,7 @@ class SIPTransport(BaseTransport):
     def _attended_transfer_data(self, data: dict) -> dict:
         return {k: data[k] for k in ("sessionId", "sipCallId", "destination") if k in data}
 
-    async def _on_agent_established(self, connection, data: dict):
+    async def _on_agent_answered(self, connection, data: dict):
         if connection is not self._agent or self._agent_answered:
             return
         self._agent_answered = True
