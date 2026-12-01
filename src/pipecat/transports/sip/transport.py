@@ -33,9 +33,10 @@ errors and warnings carry ``errorMsg``. Daily's ``provider`` and
 ``on_connected``, ``on_left``, ``on_before_leave``, ``on_error``,
 ``on_call_state_updated``. Methods: ``start_dialout``, ``stop_dialout``,
 ``send_dtmf``, ``sip_call_transfer``, ``sip_refer``, and the SIP-only
-``sip_attended_transfer`` and ``set_hangup_headers`` — all return
-``str | None`` errors and never raise. ``on_sip_info`` is a SIP-only event:
-a SIP INFO request the far end sent on the call.
+``sip_attended_transfer``, its steered form (below) and
+``set_hangup_headers`` — all return ``str | None`` errors and never
+raise. ``on_sip_info`` is a SIP-only event: a SIP INFO request the far
+end sent on the call.
 
 **Equivalent with deltas:** ``sip_refer`` sends a true SIP REFER, and
 takes Daily's ``sipHeaders`` to carry call context to the destination;
@@ -47,6 +48,22 @@ bridging both legs, is the planned faithful implementation). Both
 (consult-then-splice, REFER with Replaces) are REFER-based, so they
 need a peer that processes REFER — a SIP PBX or registrar
 (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN trunk.
+
+**Attended transfer, steered by the bot (SIP-only).**
+``sip_attended_transfer`` connects the caller the moment the target
+answers. The steered form lets the bot speak to the target first and
+call the transfer off: ``sip_start_attended_transfer`` calls the target
+while the bot keeps talking to the caller,
+``on_attended_transfer_answered`` / ``on_attended_transfer_failed``
+report the target's call, ``sip_brief_attended_transfer`` moves the
+pipeline to the target (the caller hears ``SIPParams.hold_mixer``
+meanwhile), and ``sip_complete_attended_transfer`` or
+``sip_cancel_attended_transfer`` ends it. The pipeline is on one call
+at a time; every other method and event, DTMF included, stays with the
+caller's call. Once the pipeline is with the target, the only way back
+to the caller is to cancel: a bot that wants to tell the caller it is
+still looking cancels and starts the transfer again.
+
 ``on_connected`` fires with no payload (as on LiveKit), while Daily
 passes its join data — a cross-transport handler should accept an
 optional second argument (``on_connected(transport, data=None)``).
