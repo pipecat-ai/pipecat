@@ -60,55 +60,50 @@ _PER_UNIT_MAP: dict[str, str] = {
 # but not "1 m people" (where "m" is a word) or "1 in 5" (preposition).
 _AMBIGUOUS_UNITS = {"in", "m", "g", "l"}
 
-_sorted_unambiguous = sorted(
-    (u for u in _UNIT_MAP if u not in _AMBIGUOUS_UNITS), key=len, reverse=True
-)
+
+def _alternation(units) -> str:
+    """Join units into a regex alternation, longest first so prefixes don't win."""
+    return "|".join(re.escape(u) for u in sorted(units, key=len, reverse=True))
+
+
+def _degree_tail(scale: str) -> str:
+    """Build the regex for a degree sign and its optional scale letter."""
+    return rf"°(?:\s*{scale}(?![a-zA-Z])|(?![a-zA-Z\d]))"
+
+
+_ALL_UNITS = _alternation(_UNIT_MAP)
+_PER_UNITS = _alternation(_PER_UNIT_MAP)
+_UNAMBIGUOUS_UNITS = _alternation(u for u in _UNIT_MAP if u not in _AMBIGUOUS_UNITS)
 # Liters are also written with a capital "L".
-_sorted_ambiguous = sorted(_AMBIGUOUS_UNITS | {"L"}, key=len, reverse=True)
+_AMBIGUOUS_UNIT_ALT = _alternation(_AMBIGUOUS_UNITS | {"L"})
 
 # A rate expands whole, so it is matched before single units. The slash marks
 # any unit as one, so even an ambiguous unit may follow a space ("9.8 m/s").
 # Optional spaces around the slash cover the common written form "km / h".
 _RATE_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*("
-    + "|".join(re.escape(u) for u in sorted(_UNIT_MAP, key=len, reverse=True))
-    + r")\s*/\s*("
-    + "|".join(re.escape(u) for u in sorted(_PER_UNIT_MAP, key=len, reverse=True))
-    + r")\b",
+    rf"(\d+(?:\.\d+)?)\s*({_ALL_UNITS})\s*/\s*({_PER_UNITS})\b",
     re.IGNORECASE,
 )
 
 # Unambiguous units allow optional whitespace between the number and the unit.
-_UNIT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(" + "|".join(re.escape(u) for u in _sorted_unambiguous) + r")\b",
-    re.IGNORECASE,
-)
+_UNIT_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*({_UNAMBIGUOUS_UNITS})\b", re.IGNORECASE)
 
 # Ambiguous units require the unit to follow the digit with no space, and match
 # case-sensitively: "5M" (million) and "5G" (the network) are not meters or grams.
-_AMBIGUOUS_UNIT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)(" + "|".join(re.escape(u) for u in _sorted_ambiguous) + r")\b"
-)
+_AMBIGUOUS_UNIT_RE = re.compile(rf"(\d+(?:\.\d+)?)({_AMBIGUOUS_UNIT_ALT})\b")
 
 # Degrees: "25°C", "25°c", "72 °F", "a 90° turn". The degree sign is not a word, so a TTS
 # engine may skip it or read the scale letter on its own ("twenty-five C").
-_DEGREE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°(?:\s*([CFcf])(?![a-zA-Z])|(?![a-zA-Z\d]))")
+_DEGREE_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*{_degree_tail('([CFcf])')}")
 _DEGREE_SCALES = {"C": " Celsius", "F": " Fahrenheit"}
 
-# A quantity that expand_units will rewrite: a degree, a rate, an unambiguous
-# unit, or an ambiguous unit written tight against the number.
-_UNAMB_ALT = "|".join(re.escape(u) for u in _sorted_unambiguous)
-_AMB_ALT = "|".join(re.escape(u) for u in _sorted_ambiguous)
-_ALL_UNIT_ALT = "|".join(re.escape(u) for u in sorted(_UNIT_MAP, key=len, reverse=True))
-_PER_ALT = "|".join(re.escape(u) for u in sorted(_PER_UNIT_MAP, key=len, reverse=True))
-_DEGREE_UNIT = r"°(?:\s*[CF](?![a-zA-Z])|(?![a-zA-Z\d]))"
+# What follows the number of a quantity that expand_units will rewrite: a degree,
+# a rate, an unambiguous unit, or an ambiguous unit written tight against the number.
 _ATTACHED_UNIT = (
-    r"(?:"
-    r"\s*" + _DEGREE_UNIT + r"|"
-    r"\s*(?:" + _ALL_UNIT_ALT + r")/(?:" + _PER_ALT + r")\b|"
-    r"\s*(?:" + _UNAMB_ALT + r")\b|"
-    r"(?:" + _AMB_ALT + r")\b"
-    r")"
+    rf"(?:\s*{_degree_tail('[CFcf]')}"
+    rf"|\s*(?:{_ALL_UNITS})\s*/\s*(?:{_PER_UNITS})\b"
+    rf"|\s*(?:{_UNAMBIGUOUS_UNITS})\b"
+    rf"|(?:{_AMBIGUOUS_UNIT_ALT})\b)"
 )
 _UNIT_QUANTITY = r"\d[\d,]*(?:\.\d+)?" + _ATTACHED_UNIT
 
