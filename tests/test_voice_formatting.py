@@ -195,6 +195,29 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
         for text, expected in cases.items():
             self.assertEqual(await strip_markdown(text, "*"), expected, text)
 
+    async def test_blockquote_markers(self):
+        cases = {
+            "> A quote.": "A quote.",
+            "> **Note:** a quote.": "Note: a quote.",
+            "> - item one\n> - item two": "item one\nitem two",
+            "> # Heading": "Heading",
+            "> > Nested quote.": "Nested quote.",
+            ">> Nested quote.": "Nested quote.",
+            "> 1. First": "1. First",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(await strip_markdown(text, "*"), expected, text)
+
+    async def test_blockquote_marker_edge_cases(self):
+        cases = {
+            "> a\n>\n> b": "a\n\nb",
+            "> a\r\n> b": "a\r\nb",
+            "a > b": "a > b",
+            "5 >= 3": "5 >= 3",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(await strip_markdown(text, "*"), expected, text)
+
 
 class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
     async def test_dashes(self):
@@ -338,60 +361,91 @@ class TestNormalizeCollapsesCaseAndSplitReplacements(unittest.IsolatedAsyncioTes
 
 class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
     async def test_integer_percent(self):
-        result = await expand_percentages("50% off", "*")
+        result = await expand_percentages()("50% off", "*")
         self.assertIn("percent", result)
         self.assertNotIn("%", result)
 
     async def test_decimal_percent(self):
-        result = await expand_percentages("3.5% rate", "*")
+        result = await expand_percentages()("3.5% rate", "*")
         self.assertIn("percent", result)
 
     async def test_alnum_changes(self):
         text = "50%"
-        result = await expand_percentages(text, "*")
+        result = await expand_percentages()(text, "*")
         self.assertNotEqual(alnum_only(result), alnum_only(text))
 
     async def test_range(self):
         # The dash of a range is read as "to", not left between a digit and a word.
-        self.assertEqual(await expand_percentages("a 5-10% rise", "*"), "a 5 to ten percent rise")
-        self.assertEqual(await expand_percentages("a 5–10% rise", "*"), "a 5 to ten percent rise")
+        self.assertEqual(await expand_percentages()("a 5-10% rise", "*"), "a 5 to ten percent rise")
+        self.assertEqual(await expand_percentages()("a 5–10% rise", "*"), "a 5 to ten percent rise")
         self.assertEqual(
-            await expand_percentages("2.5 - 3% fees", "*"), "2.5 to three percent fees"
+            await expand_percentages()("2.5 - 3% fees", "*"), "2.5 to three percent fees"
         )
-        self.assertEqual(await expand_percentages("5%-10%", "*"), "five percent to ten percent")
+        self.assertEqual(await expand_percentages()("5%-10%", "*"), "five percent to ten percent")
 
     async def test_range_lookalikes_unchanged(self):
         # A dash that is not a range between two standalone numbers is left alone.
-        self.assertEqual(await expand_percentages("Q3-5%", "*"), "Q3-five percent")
-        self.assertEqual(await expand_percentages("+/-5%", "*"), "+/-five percent")
-        self.assertEqual(await expand_percentages("1-2-3%", "*"), "1-2-three percent")
-        self.assertEqual(await expand_percentages("2025-2026", "*"), "2025-2026")
-        self.assertEqual(await expand_percentages("5-10 km", "*"), "5-10 km")
-        self.assertEqual(await expand_percentages("5% -2%", "*"), "five percent minus two percent")
+        self.assertEqual(await expand_percentages()("Q3-5%", "*"), "Q3-five percent")
+        self.assertEqual(await expand_percentages()("+/-5%", "*"), "+/-five percent")
+        self.assertEqual(await expand_percentages()("1-2-3%", "*"), "1-2-three percent")
+        self.assertEqual(await expand_percentages()("2025-2026", "*"), "2025-2026")
+        self.assertEqual(await expand_percentages()("5-10 km", "*"), "5-10 km")
+        self.assertEqual(
+            await expand_percentages()("5% -2%", "*"), "five percent minus two percent"
+        )
 
     async def test_negative(self):
         # A leading minus sign is spoken, not dropped in front of the words.
         self.assertEqual(
-            await expand_percentages("down -5% today", "*"), "down minus five percent today"
+            await expand_percentages()("down -5% today", "*"), "down minus five percent today"
         )
-        self.assertEqual(await expand_percentages("(−2.5%)", "*"), "(minus two point five percent)")
-        self.assertEqual(await expand_percentages("-5%", "*"), "minus five percent")
+        self.assertEqual(
+            await expand_percentages()("(−2.5%)", "*"), "(minus two point five percent)"
+        )
+        self.assertEqual(await expand_percentages()("-5%", "*"), "minus five percent")
+
+    async def test_range_and_negative_with_trailing_zeros(self):
+        transform = expand_percentages(read_trailing_zeros=True)
+        self.assertEqual(await transform("5.0-10.50%", "*"), "5.0 to ten point five zero percent")
+        self.assertEqual(await transform("-1.10%", "*"), "minus one point one zero percent")
 
     async def test_thousands_separator(self):
         # The separator is part of the number, not a prefix left in front of it.
         self.assertEqual(
-            await expand_percentages("1,500%", "*"), "one thousand, five hundred percent"
+            await expand_percentages()("1,500%", "*"), "one thousand, five hundred percent"
         )
         self.assertEqual(
-            await expand_percentages("12,500%", "*"), "twelve thousand, five hundred percent"
+            await expand_percentages()("12,500%", "*"), "twelve thousand, five hundred percent"
         )
-        self.assertEqual(await expand_percentages("1,000,000%", "*"), "one million percent")
+        self.assertEqual(await expand_percentages()("1,000,000%", "*"), "one million percent")
         self.assertEqual(
-            await expand_percentages("1,234.5%", "*"),
+            await expand_percentages()("1,234.5%", "*"),
             "one thousand, two hundred and thirty-four point five percent",
         )
         # A long number without a separator is still read whole.
-        self.assertEqual(await expand_percentages("1000%", "*"), "one thousand percent")
+        self.assertEqual(await expand_percentages()("1000%", "*"), "one thousand percent")
+
+    async def test_fraction_read_as_quantity_by_default(self):
+        # By default a decimal is a quantity, so trailing zeros are not spoken.
+        self.assertEqual(await expand_percentages()("1.10%", "*"), "one point one percent")
+        self.assertEqual(await expand_percentages()("1.0%", "*"), "one percent")
+        self.assertEqual(await expand_percentages()("0.25%", "*"), "zero point two five percent")
+
+    async def test_deprecated_direct_call_keeps_default_output(self):
+        from pipecat.utils import deprecation
+
+        deprecation._warned_sites.clear()
+        with self.assertWarnsRegex(DeprecationWarning, r"Use `expand_percentages\(\)` instead"):
+            result = await expand_percentages("Up 1.0% and 1.10%", "*")
+        self.assertEqual(result, "Up one percent and one point one percent")
+
+    async def test_fraction_read_digit_by_digit_with_trailing_zeros(self):
+        # Opting in reads every written fraction digit, as expand_numbers does.
+        transform = expand_percentages(read_trailing_zeros=True)
+        self.assertEqual(await transform("1.10%", "*"), "one point one zero percent")
+        self.assertEqual(await transform("1.0%", "*"), "one point zero percent")
+        self.assertEqual(await transform("0.25%", "*"), "zero point two five percent")
+        self.assertEqual(await transform("50%", "*"), "fifty percent")
 
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
@@ -408,8 +462,18 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("-1°C", "*"), "-1 degree Celsius")
         self.assertEqual(await expand_units("-5°C", "*"), "-5 degrees Celsius")
         self.assertEqual(await expand_units("72 ° F", "*"), "72 degrees Fahrenheit")
+        # Lowercase scale letters are the same units; informal text often uses them.
+        self.assertEqual(
+            await expand_units("It is 25°c today", "*"), "It is 25 degrees Celsius today"
+        )
+        self.assertEqual(await expand_units("at 72°f", "*"), "at 72 degrees Fahrenheit")
+        self.assertEqual(await expand_units("72 °f", "*"), "72 degrees Fahrenheit")
+        self.assertEqual(await expand_units("1°c warmer", "*"), "1 degree Celsius warmer")
+        self.assertEqual(await expand_units("72 ° f", "*"), "72 degrees Fahrenheit")
         # A degree sign directly followed by another word is left alone.
         self.assertEqual(await expand_units("40°N", "*"), "40°N")
+        # A lowercase "c" that starts a longer word is not a Celsius scale letter.
+        self.assertEqual(await expand_units("25°celsius", "*"), "25°celsius")
         # Degrees-minutes coordinates are left alone.
         self.assertEqual(await expand_units("40°30′N", "*"), "40°30′N")
 
@@ -431,6 +495,26 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("5m/sec", "*"), "5 meters per second")
         self.assertEqual(await expand_units("2 L/min", "*"), "2 liters per minute")
         self.assertEqual(await expand_units("100 MB/s", "*"), "100 megabytes per second")
+        # Spaces around the slash are the same rate, not a unit left next to "/ h".
+        self.assertEqual(
+            await expand_units("Limit is 100 km / h", "*"), "Limit is 100 kilometers per hour"
+        )
+        self.assertEqual(await expand_units("at 50km / h", "*"), "at 50 kilometers per hour")
+        self.assertEqual(await expand_units("80 km/ h", "*"), "80 kilometers per hour")
+        self.assertEqual(await expand_units("80 km /h", "*"), "80 kilometers per hour")
+        self.assertEqual(
+            await expand_units("wind at 9.8 m / s", "*"), "wind at 9.8 meters per second"
+        )
+        self.assertEqual(await expand_units("5 m / sec", "*"), "5 meters per second")
+        self.assertEqual(await expand_units("2 L / min", "*"), "2 liters per minute")
+        self.assertEqual(await expand_units("100 MB / s", "*"), "100 megabytes per second")
+
+    async def test_pounds_written_as_lbs(self):
+        self.assertEqual(await expand_units("It weighs 10 lbs", "*"), "It weighs 10 pounds")
+        self.assertEqual(await expand_units("a 25lbs bag", "*"), "a 25 pounds bag")
+        self.assertEqual(await expand_units("2.5 LBS", "*"), "2.5 pounds")
+        self.assertEqual(await expand_units("1 lbs", "*"), "1 pound")
+        self.assertEqual(await expand_units("10 lb", "*"), "10 pounds")
 
     async def test_km(self):
         result = await expand_units("5km away", "*")
@@ -609,6 +693,11 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
         formatter = VoiceFormatter(expand_numbers=True, number_digit_cutoff=2025)
         self.assertIn("forty-two", await formatter("Room 42", "*"))
 
+    async def test_percentage_trailing_zeros(self):
+        self.assertIn("one percent", await VoiceFormatter()("Up 1.0%", "*"))
+        formatter = VoiceFormatter(percentage_trailing_zeros=True)
+        self.assertIn("one point zero percent", await formatter("Up 1.0%", "*"))
+
     async def test_all_caps_email_not_mangled_by_acronym_expander(self):
         # email_to_speech must run before normalize_acronyms so all-caps addresses
         # like USER@EXAMPLE.COM are detected before letters are spaced out.
@@ -771,6 +860,34 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "charged minus five dollars last month",
         )
 
+    async def test_indian_digit_grouping(self):
+        # Rupee amounts are usually written with lakh/crore grouping (two-digit
+        # groups before the last three digits); the whole amount must be read.
+        self.assertEqual(
+            await expand_currency("The premium is ₹1,00,000 per year", "*"),
+            "The premium is one hundred thousand rupees per year",
+        )
+        self.assertEqual(
+            await expand_currency("₹2,50,000.50", "*"),
+            "two hundred and fifty thousand rupees and fifty paise",
+        )
+        self.assertEqual(
+            await expand_currency("₹1,23,45,678", "*"),
+            "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight rupees",
+        )
+
+    async def test_thousands_grouping_unchanged(self):
+        self.assertEqual(
+            await expand_currency("$1,234,567", "*"),
+            "one million, two hundred and thirty-four thousand, five hundred and sixty-seven dollars",
+        )
+
+    async def test_indian_digit_grouping_with_scale_word(self):
+        self.assertEqual(
+            await expand_currency("₹12,34,567m", "*"),
+            "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees",
+        )
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):
@@ -929,6 +1046,19 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             "1.25": "one point two five",
             "12.345": "twelve point three four five",
             "5.0001": "five point zero zero zero one",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
+    async def test_dotted_number_sequence_left_alone(self):
+        # A version or an IP address is not a decimal. Like expand_currency ("$1.2.3"),
+        # leave it whole rather than reading "1.2" as a decimal and keeping ".3".
+        transform = expand_numbers(digit_cutoff=None)
+        cases = {
+            "Update to version 1.2.3 today.": "Update to version 1.2.3 today.",
+            "Connect to 192.168.1.1 now": "Connect to 192.168.1.1 now",
+            "It costs 3.5.": "It costs three point five.",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
