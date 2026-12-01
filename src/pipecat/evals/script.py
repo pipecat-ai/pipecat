@@ -385,9 +385,10 @@ Top-level optional fields:
     LLM text (``llm_response``), which is faster and silent.
 
 ``transcription:`` may also be a list of STT blocks, a jury: every ear
-transcribes the bot's audio, the judge evaluates each ear's transcript, and
-the expectation passes when any ear's does. The first ear times the bot's
-turns, and ``text_contains``/``text_excludes`` read its transcript.
+transcribes the bot's audio, each check — the judge, ``text_contains``,
+``text_excludes``, ``text_matches`` — reads every ear's transcript, and the
+expectation passes when any ear's satisfies it. The first ear times the
+bot's turns and provides the ``response`` text.
 
 Any value can be pulled from a separate file with ``!include``, resolved
 relative to the file that names it. This is handy for sharing the
@@ -685,8 +686,8 @@ class EvalScriptScenario:
             ``response`` event (``None`` in text modality). Set ``language`` when
             the bot speaks a non-English language so the STT doesn't default to
             English. A list of such configs is a jury: each transcribes the
-            bot's audio, and a judged expectation passes when any ear's
-            transcript passes.
+            bot's audio, and an expectation's judge and text checks pass when
+            any ear's transcript passes them.
         user_audio: Whether the user's turns reach the bot as speech, derived
             from ``user.modality``. False (text, the default): each turn is sent
             as an RTVI ``send-text``. True (audio): the harness streams RTVI
