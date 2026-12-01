@@ -176,7 +176,11 @@ from pipecat.classifiers.base_classifier import (
     YesNoResult,
 )
 from pipecat.classifiers.llm.classifier import LLMClassifier
-from pipecat.evals.services import classifier_from_config, llm_service_from_config
+from pipecat.evals.services import (
+    classifier_from_config,
+    llm_service_from_config,
+    run_schema_inference,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import LLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
@@ -1112,14 +1116,13 @@ class _Explainer:
         )
 
         try:
-            response = await asyncio.wait_for(
-                self._service.run_inference(
-                    context=context,
-                    max_tokens=self._max_tokens if max_tokens is None else max_tokens,
-                    system_instruction=EXPLAIN_SYSTEM_INSTRUCTION,
-                    response_schema=schema,
-                ),
-                _EXPLAINER_TIMEOUT_S,
+            response = await run_schema_inference(
+                self._service,
+                context,
+                max_tokens=self._max_tokens if max_tokens is None else max_tokens,
+                system_instruction=EXPLAIN_SYSTEM_INSTRUCTION,
+                response_schema=schema,
+                timeout_s=_EXPLAINER_TIMEOUT_S,
             )
         except Exception as e:
             logger.error(f"Explainer call failed: {e.__class__.__name__} ({e})")
