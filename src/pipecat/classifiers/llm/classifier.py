@@ -11,7 +11,6 @@ through the service's ``run_inference()``. The LLM is asked for one JSON
 object with an answer per question, and the object is parsed into results.
 """
 
-import asyncio
 import base64
 import json
 import re
@@ -33,7 +32,7 @@ from pipecat.classifiers.base_classifier import (
     YesNoResult,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
-from pipecat.services.llm_service import LLMService
+from pipecat.services.llm_service import LLMService, run_schema_inference
 
 DEFAULT_INSTRUCTIONS = (
     "You are a classifier. Each message describes some input and asks one or "
@@ -60,8 +59,9 @@ class LLMClassifier(BaseClassifier):
     Any service that implements ``run_inference()`` can back a classifier;
     realtime services cannot. The reply's shape is enforced by the provider
     where the service supports a reply schema, and otherwise asked for in
-    the prompt and parsed from the reply. Images go to the LLM with the
-    questions, so they need an LLM that can see them.
+    the prompt and parsed from the reply; a provider that rejects the schema
+    at request time is asked once more without it. Images go to the LLM with
+    the questions, so they need an LLM that can see them.
 
     Example::
 
@@ -124,14 +124,13 @@ class LLMClassifier(BaseClassifier):
         images = [item for item in inputs if isinstance(item, ClassifierImage)]
         context = LLMContext([self._message(state, questions, images)])
         try:
-            reply = await asyncio.wait_for(
-                self._llm.run_inference(
-                    context,
-                    max_tokens=self._max_tokens,
-                    system_instruction=self._instructions,
-                    response_schema=self._schema(questions),
-                ),
-                self._timeout,
+            reply = await run_schema_inference(
+                self._llm,
+                context,
+                max_tokens=self._max_tokens,
+                system_instruction=self._instructions,
+                response_schema=self._schema(questions),
+                timeout_s=self._timeout,
             )
         except NotImplementedError as e:
             raise ClassifierError(f"{self._llm} cannot run a one-shot inference") from e
