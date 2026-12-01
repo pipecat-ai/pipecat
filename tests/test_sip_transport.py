@@ -1024,6 +1024,73 @@ async def test_receive_audio_follows_a_change_of_the_call_rate():
     assert all(frame.sample_rate == 16000 and len(frame.audio) > 0 for frame in frames)
 
 
+def _agent_leg(transport, **info):
+    """Give the transport a second call, to a transfer target."""
+    agent = Mock()
+    agent.audio_info = Mock(return_value=SimpleNamespace(**info))
+    agent.read_audio = Mock(return_value=b"")
+    agent.write_audio = Mock(side_effect=lambda audio: len(audio))
+    transport._agent = agent
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_receive_audio_reads_the_call_the_pipeline_is_on():
+    from pipecat.transports.sip.transport import AUDIO_IN_DISCARD_BYTES, SIPInputTransport
+
+    transport, connection = make_transport()
+    input_transport = SIPInputTransport(transport, connection, transport._params)
+    input_transport._streaming = True
+    input_transport._sample_rate = 8000
+    input_transport.push_audio_frame = AsyncMock()
+    caller_info = SimpleNamespace(rx_sample_rate=8000, rx_channels=1)
+    connection.audio_info = Mock(return_value=caller_info)
+    agent = _agent_leg(transport, rx_sample_rate=8000, rx_channels=1)
+
+    # The pipeline is with the caller: the caller's audio is pushed and the
+    # target's is read and dropped.
+    connection.read_audio = Mock(side_effect=[b"\x01\x00" * 80, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+    assert input_transport.push_audio_frame.await_args.args[0].audio == b"\x01\x00" * 80
+    agent.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
+
+    # The pipeline is with the target: the other way round.
+    transport._on_agent_leg = True
+    input_transport.push_audio_frame.reset_mock()
+    connection.read_audio = Mock(return_value=b"\x01\x00" * 80)
+    agent.read_audio = Mock(side_effect=[b"\x02\x00" * 80, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+    assert input_transport.push_audio_frame.await_args.args[0].audio == b"\x02\x00" * 80
+    connection.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
+
+
+@pytest.mark.asyncio
+async def test_write_audio_frame_and_flush_go_to_the_call_the_pipeline_is_on():
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=8000))
+    connection.write_audio = Mock(side_effect=lambda audio: len(audio))
+    connection.flush_tx = Mock()
+    agent = _agent_leg(transport, **vars(tx_info(tx_sample_rate=8000)))
+    frame = OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=8000, num_channels=1)
+
+    assert await output.write_audio_frame(frame) is True
+    connection.write_audio.assert_called_once()
+    agent.write_audio.assert_not_called()
+
+    transport._on_agent_leg = True
+    assert await output.write_audio_frame(frame) is True
+    connection.write_audio.assert_called_once()
+    agent.write_audio.assert_called_once_with(b"\x00" * 320)
+
+    with patch.object(BaseOutputTransport, "process_frame", AsyncMock()):
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+    agent.flush_tx.assert_called_once()
+    connection.flush_tx.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_receive_audio_downmixes_interleaved_channels():
     from pipecat.transports.sip.transport import SIPInputTransport
