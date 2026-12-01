@@ -173,9 +173,12 @@ class LLMWorker(PipelineWorker):
 
         A frame queued from inside one of this worker's ``@tool`` handlers,
         or from anything that handler awaits, is held and delivered once the
-        last tool finishes. Frames from anywhere else are queued
-        immediately: the worker's own traffic and frames arriving over the
-        bus, which run outside any handler's context, and frames a handler
+        last tool finishes. The handler's context outlives the call in any
+        task it started, so the hold also requires a call to be in flight;
+        without that, a late result from such a task would be held forever.
+        Frames from anywhere else are queued immediately: the worker's own
+        traffic and frames arriving over the bus, which run outside any
+        handler's context, and frames a handler
         on a different worker queues here, which this worker would never
         release.
 
@@ -184,7 +187,12 @@ class LLMWorker(PipelineWorker):
             direction: Direction the frame should travel. Defaults to
                 ``FrameDirection.DOWNSTREAM``.
         """
-        if self._defer_tool_frames and _IN_TOOL_CALL.get() is self and not self._closing:
+        if (
+            self._defer_tool_frames
+            and self._tool_call_inflight
+            and _IN_TOOL_CALL.get() is self
+            and not self._closing
+        ):
             self._deferred_frames.append((frame, direction))
         else:
             await super().queue_frame(frame, direction)

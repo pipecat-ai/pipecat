@@ -168,6 +168,39 @@ class TestToolCallTracking(unittest.IsolatedAsyncioTestCase):
         gate.set()
         await runner_task
 
+    async def test_queue_frame_from_a_task_the_tool_started_is_delivered(self):
+        """A task a handler started stops deferring once the call is over.
+
+        ``TaskManager`` copies the handler's context, so ``_IN_TOOL_CALL`` stays
+        set in any task the handler spawned. The call has finished and its frames
+        were flushed, so a late frame that task queues must be delivered rather
+        than held until some other tool call happens to finish.
+        """
+        worker = self._track(_create_worker())
+        frame = _make_frame("late result")
+        gate = asyncio.Event()
+        queued = asyncio.Event()
+
+        @tool
+        async def spawning_tool(self, params):
+            """Starts a task that queues a frame after the handler returns."""
+
+            async def late_result():
+                await gate.wait()
+                await worker.queue_frame(frame)
+                queued.set()
+
+            asyncio.create_task(late_result())
+
+        wrapped = worker._track_tool_call(spawning_tool.__get__(worker))
+        await wrapped(MagicMock())
+
+        gate.set()
+        await queued.wait()
+
+        self.assertEqual(len(worker._deferred_frames), 0)
+        self.assertEqual(len(_get_delivered_frames(worker)), 1)
+
     async def test_queue_frame_does_not_defer_traffic_from_elsewhere(self):
         """A tool running does not hold back frames from other sources.
 
