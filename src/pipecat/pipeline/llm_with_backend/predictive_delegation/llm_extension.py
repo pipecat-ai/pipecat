@@ -7,6 +7,7 @@
 """The LLM extension that decides predictive delegation's race for each user turn."""
 
 import asyncio
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -111,8 +112,10 @@ class PredictiveDelegationRaceLLMExtension(BaseLLMExtension):
     """
 
     # The race reads what the frontend's inference pushes before any other
-    # extension filters it, and what it drops no other extension sees.
-    order = BaseLLMExtension.ORDER_INNERMOST
+    # extension filters it, and what it drops no other extension sees. Its
+    # order is far below any an application's extension uses, which puts it
+    # "closest" to the frontend.
+    order = -sys.maxsize
 
     def __init__(self, **kwargs):
         """Initialize with no race started.

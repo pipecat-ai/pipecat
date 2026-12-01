@@ -233,21 +233,6 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(_texts(received_down), ["x-earlier-later"])
 
-    async def test_an_innermost_extension_filters_before_turn_completions_order(self):
-        at_turn_completions_order = _Beta(
-            order=LLMTurnCompletionLLMExtension.order, filter=_append("-second")
-        )
-        innermost = _Alpha(order=BaseLLMExtension.ORDER_INNERMOST, filter=_append("-first"))
-        service = _MockLLMService(extensions=[at_turn_completions_order, innermost])
-
-        received_down, _ = await run_test(
-            service,
-            frames_to_send=[LLMTextFrame("x")],
-            expected_down_frames=[LLMServiceMetadataFrame, LLMTextFrame],
-        )
-
-        self.assertEqual(_texts(received_down), ["x-first-second"])
-
     async def test_frames_an_extension_adds_continue_through_the_ones_after_it(self):
         def add_one(frame: Frame) -> list[Frame]:
             if isinstance(frame, LLMTextFrame):

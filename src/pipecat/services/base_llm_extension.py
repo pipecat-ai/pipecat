@@ -8,10 +8,9 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import Frame, FunctionCallFromLLM, LLMContextFrame
@@ -136,13 +135,13 @@ class BaseLLMExtension(BaseObject):
     extension with a lower order is "closer" to the service. The "closest"
     one filters an outgoing frame first and sees an incoming frame last.
     Instructions compose lowest first. Among extensions of equal order, one
-    attached earlier sits "closer"."""
+    attached earlier sits "closer".
 
-    ORDER_INNERMOST: ClassVar[int] = -sys.maxsize
-    """The order of the innermost layer: an extension with it sits "closest"
-    to the service, and filters what the service pushes before any other
-    extension does. If several extensions have it, the one attached first
-    sits "closest", as among any extensions of equal order."""
+    Use a small integer. Pipecat's own extensions that sit among an
+    application's use -1, 0 and 1, so an application's extension that needs to
+    sit inside or outside one of them takes a value just below or above.
+    Orders from -100 to 100 are an application's to use; values beyond are
+    reserved for Pipecat's own extensions."""
 
     def __init__(self, **kwargs):
         """Initialize the extension.
