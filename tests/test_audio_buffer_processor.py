@@ -876,6 +876,12 @@ class TestRecordingSampleRateChanges(unittest.IsolatedAsyncioTestCase):
                 audio_frame(OutputAudioRawFrame, 48000, 1000),
                 audio_frame(InputAudioRawFrame, 48000, 2000),
                 audio_frame(OutputAudioRawFrame, 24000, -2000),
+                audio_frame(InputAudioRawFrame, 24000, 3000),
+                audio_frame(OutputAudioRawFrame, 48000, -3000),
+                audio_frame(InputAudioRawFrame, 16000, 4000),
+                audio_frame(OutputAudioRawFrame, 16000, -4000),
+                audio_frame(InputAudioRawFrame, 24000, 5000),
+                audio_frame(OutputAudioRawFrame, 48000, -5000),
             ],
         )
 
@@ -883,10 +889,14 @@ class TestRecordingSampleRateChanges(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tracks), 1)
         user, bot, sample_rate, num_channels = tracks[0]
         self.assertEqual((sample_rate, num_channels), (16000, 2))
-        # Two 20 ms chunks at 16 kHz, one 16-bit sample per speaker.
-        self.assertEqual((len(user), len(bot)), (1280, 1280))
-        self.assertGreater(struct.unpack_from("<h", user, len(user) - 2)[0], 1500)
-        self.assertLess(struct.unpack_from("<h", bot, len(bot) - 2)[0], -1500)
+        # Five 20 ms chunks at 16 kHz, one 16-bit sample per speaker.
+        chunk_size = 640
+        self.assertEqual((len(user), len(bot)), (5 * chunk_size, 5 * chunk_size))
+        # The fourth frame is already at the recording rate and passes through unchanged.
+        self.assertEqual(user[3 * chunk_size : 4 * chunk_size], struct.pack("<h", 4000) * 320)
+        self.assertEqual(bot[3 * chunk_size : 4 * chunk_size], struct.pack("<h", -4000) * 320)
+        self.assertGreater(struct.unpack_from("<h", user, len(user) - 2)[0], 4500)
+        self.assertLess(struct.unpack_from("<h", bot, len(bot) - 2)[0], -4500)
 
 
 class TestRecordingControlFrames(unittest.IsolatedAsyncioTestCase):

@@ -94,6 +94,7 @@ class AudioBufferProcessor(FrameProcessor):
     - Mono output (num_channels=1): User and bot audio are mixed
     - Stereo output (num_channels=2): User audio on left, bot audio on right
     - Automatic resampling of incoming audio to match desired sample_rate
+    - Source-rate changes discard the previous filter tail to preserve track duration
     - Silence insertion for non-continuous audio streams
     - Buffer synchronization between user and bot audio
     """
