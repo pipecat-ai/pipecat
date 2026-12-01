@@ -208,6 +208,16 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
         for text, expected in cases.items():
             self.assertEqual(await strip_markdown(text, "*"), expected, text)
 
+    async def test_blockquote_marker_edge_cases(self):
+        cases = {
+            "> a\n>\n> b": "a\n\nb",
+            "> a\r\n> b": "a\r\nb",
+            "a > b": "a > b",
+            "5 >= 3": "5 >= 3",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(await strip_markdown(text, "*"), expected, text)
+
 
 class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
     async def test_dashes(self):
