@@ -534,6 +534,8 @@ class SIPConnection(BaseObject):
       ``sipTo``, ``displayName``, ``sipHeaders``).
     - call_progress: the outbound call is ringing or in early dialog;
       receives a payload dict.
+    - call_answered: the far end answered an outbound call, whether or not
+      audio flows yet; receives a payload dict.
     - call_established: media is up — the call is answered and audio RTP
       flows (not merely the SIP handshake); receives a payload dict.
     - call_closed: the call ended; receives a payload dict with ``reason``
@@ -902,6 +904,7 @@ class SIPConnection(BaseObject):
         self._register_event_handler("remote_hold")
         self._register_event_handler("renegotiated")
         self._register_event_handler("call_progress")
+        self._register_event_handler("call_answered")
         self._register_event_handler("call_established")
         self._register_event_handler("call_closed")
         self._register_event_handler("call_failed")
@@ -1046,8 +1049,8 @@ class SIPConnection(BaseObject):
         """Start an outbound call.
 
         Returns as soon as the INVITE is on its way; the outcome arrives
-        as events — ``call_progress``, then ``call_established``, or
-        ``call_failed``.
+        as events — ``call_progress``, then ``call_answered`` and
+        ``call_established``, or ``call_failed``.
 
         Args:
             uri: The SIP URI to call.
@@ -1562,6 +1565,7 @@ class SIPConnection(BaseObject):
             # answer() instead — CALL_ANSWERED is the outbound analog.
             logger.debug("SIP: call answered (CALL_ANSWERED)")
             self._answered = True
+            self._emit("call_answered", self._call_payload())
             self._maybe_emit_connected()
         elif event.event is Event.CALL_RTPESTAB:
             # RTP established, fired once per stream with the media name — a
