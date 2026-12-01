@@ -7,24 +7,29 @@
 """Expand numeric expressions into spoken form for TTS."""
 
 import re
-from collections.abc import Callable
 
 from num2words import num2words
 
-from pipecat.frames.frames import AggregationType
+from pipecat.frames.frames import TextType
+from pipecat.utils.text.transforms._minus import minus_before, say_minus
+from pipecat.utils.text.transforms.text_transform import TextTransform
 
-# Matches integers and decimals, with optional thousand separators.
-_NUMBER_RE = re.compile(r"\b(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b")
+# Matches integers and decimals, with optional thousand separators. A dotted
+# sequence such as a version ("1.2.3") or an IP address is not a decimal, so no
+# part of it matches.
+_NUMBER_RE = re.compile(r"(?<!\d\.)\b(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b(?!\.\d)")
+
+_NEGATIVE_NUMBER_RE = minus_before(r"\d")
 
 
 def expand_numbers(
     digit_cutoff: int | None = 2025,
-) -> Callable[[str, str | AggregationType], object]:
+) -> TextTransform:
     """Return a transform that expands numbers to their spoken form.
 
     When *digit_cutoff* is set, numbers above it are read digit-by-digit
     (e.g. ``"2026"`` → ``"2 0 2 6"``). Numbers at or below the cutoff are
-    expanded as quantities (e.g. ``"42"`` → ``"forty two"``). Pass ``None``
+    expanded as quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None``
     to expand all numbers as words regardless of magnitude.
 
     Decimals are read as the whole part followed by their fractional digits, one at a
@@ -41,7 +46,7 @@ def expand_numbers(
 
         transform = expand_numbers(digit_cutoff=2025)
         result = await transform("Room 42 has 1234 seats and opens in 2026", "*")
-        # "Room forty two has one thousand two hundred thirty four seats and opens in 2 0 2 6"
+        # "Room forty-two has one thousand, two hundred and thirty-four seats and opens in 2 0 2 6"
     """
 
     def _num_to_words(match: re.Match) -> str:
@@ -65,7 +70,8 @@ def expand_numbers(
 
         return num2words(whole, lang="en")
 
-    async def _transform(text: str, aggregation_type: str | AggregationType) -> str:
+    async def _transform(text: str, text_type: str | TextType) -> str:
+        text = say_minus(_NEGATIVE_NUMBER_RE, text)
         return _NUMBER_RE.sub(_num_to_words, text)
 
     return _transform

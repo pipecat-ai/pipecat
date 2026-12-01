@@ -35,10 +35,8 @@ Indian languages:
 See https://docs.sarvam.ai/api-reference-docs/text-to-speech/stream for full API details.
 """
 
-import asyncio
 import base64
 import json
-import warnings
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -60,7 +58,7 @@ from pipecat.services.sarvam._sdk import sdk_headers
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import InterruptibleTTSService, TextAggregationMode, TTSService
 from pipecat.transcriptions.language import Language, resolve_language
-from pipecat.utils.deprecation import deprecated
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
@@ -288,6 +286,12 @@ class SarvamHttpTTSSettings(TTSSettings):
             **Note:** Supported by bulbul:v3; ignored by bulbul:v4-flash.
     """
 
+    _aliases: ClassVar[dict[str, str]] = {
+        **TTSSettings._aliases,
+        "speaker": "voice",
+        "target_language_code": "language",
+    }
+
     enable_preprocessing: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     pace: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     pitch: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -307,8 +311,6 @@ class SarvamTTSSettings(SarvamHttpTTSSettings):
         max_chunk_length: Maximum characters processed in a single chunk.
             Controls memory usage and processing efficiency. Defaults to 150.
     """
-
-    _aliases: ClassVar[dict[str, str]] = {"target_language_code": "language"}
 
     min_buffer_size: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     max_chunk_length: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -510,10 +512,9 @@ class SarvamHttpTTSService(TTSService):
             raise ValueError(f"Unsupported model '{resolved_model}'. Allowed values: {allowed}.")
 
         if resolved_model == SarvamTTSModel.BULBUL_V2:
-            warnings.warn(
+            warn_deprecated(
                 "`SarvamTTSModel.BULBUL_V2` is deprecated since 1.9.0 and will be removed in "
                 "2.0.0. Use `SarvamTTSModel.BULBUL_V3` instead.",
-                DeprecationWarning,
                 stacklevel=2,
             )
 
@@ -943,10 +944,9 @@ class SarvamTTSService(InterruptibleTTSService):
             raise ValueError(f"Unsupported model '{resolved_model}'. Allowed values: {allowed}.")
 
         if resolved_model == SarvamTTSModel.BULBUL_V2:
-            warnings.warn(
+            warn_deprecated(
                 "`SarvamTTSModel.BULBUL_V2` is deprecated since 1.9.0 and will be removed in "
                 "2.0.0. Use `SarvamTTSModel.BULBUL_V3` instead.",
-                DeprecationWarning,
                 stacklevel=2,
             )
 
@@ -1011,7 +1011,6 @@ class SarvamTTSService(InterruptibleTTSService):
         self._api_key = api_key
 
         self._receive_task = None
-        self._keepalive_task = None
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -1088,10 +1087,8 @@ class SarvamTTSService(InterruptibleTTSService):
         if self._websocket and not self._receive_task:
             self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
-        if self._websocket and not self._keepalive_task:
-            self._keepalive_task = self.create_task(
-                self._keepalive_task_handler(),
-            )
+        if self._websocket:
+            self._create_keepalive_task(interval=20)
 
     async def _disconnect(self):
         """Disconnect from Sarvam WebSocket and clean up tasks."""
@@ -1101,9 +1098,7 @@ class SarvamTTSService(InterruptibleTTSService):
             await self.cancel_task(self._receive_task)
             self._receive_task = None
 
-        if self._keepalive_task:
-            await self.cancel_task(self._keepalive_task)
-            self._keepalive_task = None
+        await self._cancel_keepalive_task()
 
         await self._disconnect_websocket()
 
@@ -1192,9 +1187,6 @@ class SarvamTTSService(InterruptibleTTSService):
                 msg = json.loads(message)
                 context_id = self.get_active_audio_context_id()
                 if msg.get("type") == "audio":
-                    request_id = msg.get("data", {}).get("request_id", "N/A")
-                    logger.trace(f"TTS request_id={request_id}, context_id={context_id}")
-
                     # Check for interruption before processing audio
                     await self.stop_ttfb_metrics()
                     audio = base64.b64decode(msg["data"]["audio"])
@@ -1214,27 +1206,24 @@ class SarvamTTSService(InterruptibleTTSService):
                         await self.remove_audio_context(context_id)
                 elif msg.get("type") == "error":
                     error_msg = msg["data"]["message"]
-                    await self.push_error(error_msg=f"TTS Error: {error_msg}")
+                    await self.stop_all_metrics()
+                    error = f"TTS Error: {error_msg}"
+                    if request_id := msg["data"].get("request_id"):
+                        error += f" (request ID: {request_id})"
+                    await self.push_error(error_msg=error)
 
                     # If it's a timeout error, the connection might need to be reset
                     if "too long" in error_msg.lower() or "timeout" in error_msg.lower():
                         logger.warning("Connection timeout detected, service may need restart")
-                    await self.append_to_audio_context(
-                        context_id, ErrorFrame(error=f"TTS Error: {error_msg}")
-                    )
 
-    async def _keepalive_task_handler(self):
-        """Handle keepalive messages to maintain WebSocket connection."""
-        KEEPALIVE_SLEEP = 20
-        while True:
-            await asyncio.sleep(KEEPALIVE_SLEEP)
-            await self._send_keepalive()
+                    # No more audio is coming for the active context, so end it now
+                    # rather than waiting on stop_frame_timeout_s.
+                    if context_id and self.audio_context_available(context_id):
+                        await self.remove_audio_context(context_id)
 
     async def _send_keepalive(self):
-        """Send keepalive message to maintain connection."""
-        if self._websocket and self._websocket.state == State.OPEN:
-            msg = {"type": "ping"}
-            await self._websocket.send(json.dumps(msg))
+        """Send a ping to keep the connection open through silences."""
+        await self._get_websocket().send(json.dumps({"type": "ping"}))
 
     async def _send_text(self, text: str):
         """Send text to Sarvam WebSocket for synthesis."""

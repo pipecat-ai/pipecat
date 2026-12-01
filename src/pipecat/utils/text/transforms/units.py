@@ -8,7 +8,7 @@
 
 import re
 
-from pipecat.frames.frames import AggregationType
+from pipecat.frames.frames import TextType
 
 # Maps unit abbreviation to (singular, plural) spoken forms.
 _UNIT_MAP: dict[str, tuple[str, str]] = {
@@ -24,6 +24,7 @@ _UNIT_MAP: dict[str, tuple[str, str]] = {
     "g": ("gram", "grams"),
     "mg": ("milligram", "milligrams"),
     "lb": ("pound", "pounds"),
+    "lbs": ("pound", "pounds"),
     "oz": ("ounce", "ounces"),
     "l": ("liter", "liters"),
     "ml": ("milliliter", "milliliters"),
@@ -40,6 +41,19 @@ _UNIT_MAP: dict[str, tuple[str, str]] = {
     "ghz": ("gigahertz", "gigahertz"),
 }
 
+# Maps a time unit written after a slash to its spoken form, making the unit
+# before the slash a rate: "km/h", "m/s", "MB/s".
+_PER_UNIT_MAP: dict[str, str] = {
+    "h": "hour",
+    "hr": "hour",
+    "hour": "hour",
+    "s": "second",
+    "sec": "second",
+    "second": "second",
+    "min": "minute",
+    "minute": "minute",
+}
+
 # Single-letter units that are also common English words: only expand when
 # they appear immediately after a digit with no intervening space, e.g. "5m"
 # but not "1 m people" (where "m" is a word) or "1 in 5" (preposition).
@@ -48,7 +62,20 @@ _AMBIGUOUS_UNITS = {"in", "m", "g", "l"}
 _sorted_unambiguous = sorted(
     (u for u in _UNIT_MAP if u not in _AMBIGUOUS_UNITS), key=len, reverse=True
 )
-_sorted_ambiguous = sorted(_AMBIGUOUS_UNITS, key=len, reverse=True)
+# Liters are also written with a capital "L".
+_sorted_ambiguous = sorted(_AMBIGUOUS_UNITS | {"L"}, key=len, reverse=True)
+
+# A rate expands whole, so it is matched before single units. The slash marks
+# any unit as one, so even an ambiguous unit may follow a space ("9.8 m/s").
+# Optional spaces around the slash cover the common written form "km / h".
+_RATE_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*("
+    + "|".join(re.escape(u) for u in sorted(_UNIT_MAP, key=len, reverse=True))
+    + r")\s*/\s*("
+    + "|".join(re.escape(u) for u in sorted(_PER_UNIT_MAP, key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
 
 # Unambiguous units allow optional whitespace between the number and the unit.
 _UNIT_RE = re.compile(
@@ -56,21 +83,26 @@ _UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Ambiguous units require the unit to follow the digit with no space.
+# Ambiguous units require the unit to follow the digit with no space, and match
+# case-sensitively: "5M" (million) and "5G" (the network) are not meters or grams.
 _AMBIGUOUS_UNIT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)(" + "|".join(re.escape(u) for u in _sorted_ambiguous) + r")\b",
-    re.IGNORECASE,
+    r"(\d+(?:\.\d+)?)(" + "|".join(re.escape(u) for u in _sorted_ambiguous) + r")\b"
 )
 
+# Degrees: "25°C", "25°c", "72 °F", "a 90° turn". The degree sign is not a word, so a TTS
+# engine may skip it or read the scale letter on its own ("twenty-five C").
+_DEGREE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*°(?:\s*([CFcf])(?![a-zA-Z])|(?![a-zA-Z\d]))")
+_DEGREE_SCALES = {"C": " Celsius", "F": " Fahrenheit"}
 
-async def expand_units(text: str, aggregation_type: str | AggregationType) -> str:
+
+async def expand_units(text: str, text_type: str | TextType) -> str:
     """Expand unit abbreviations to their full spoken form.
 
     A quantity of exactly one takes the singular form of the unit.
 
     Args:
         text: Input text possibly containing unit expressions.
-        aggregation_type: Aggregation type of the text frame (unused).
+        text_type: Text type of the text frame (unused).
 
     Returns:
         Text with unit abbreviations replaced by spoken equivalents.
@@ -91,5 +123,15 @@ async def expand_units(text: str, aggregation_type: str | AggregationType) -> st
         # plural in speech.
         return f"{number} {singular if number == '1' else plural}"
 
+    def _replace_degrees(match: re.Match) -> str:
+        number = match.group(1)
+        degrees = "degree" if number == "1" else "degrees"
+        return f"{number} {degrees}{_DEGREE_SCALES.get((match.group(2) or '').upper(), '')}"
+
+    def _replace_rate(match: re.Match) -> str:
+        return f"{_replace(match)} per {_PER_UNIT_MAP[match.group(3).lower()]}"
+
+    text = _DEGREE_RE.sub(_replace_degrees, text)
+    text = _RATE_RE.sub(_replace_rate, text)
     text = _UNIT_RE.sub(_replace, text)
     return _AMBIGUOUS_UNIT_RE.sub(_replace, text)

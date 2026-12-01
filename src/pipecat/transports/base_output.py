@@ -23,7 +23,8 @@ from PIL import Image
 
 from pipecat.audio.dtmf.utils import load_dtmf_audio
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
-from pipecat.audio.utils import create_stream_resampler, is_silence
+from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
+from pipecat.audio.utils import create_stream_resampler, is_silence, scale_audio
 from pipecat.frames.frames import (
     AssistantImageRawFrame,
     BotSpeakingFrame,
@@ -48,10 +49,14 @@ from pipecat.frames.frames import (
     SystemFrame,
     TTSAudioRawFrame,
     TTSStoppedFrame,
+    VolumeFrame,
+    VolumeGainFrame,
 )
+from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.transports.base_transport import TransportParams
-from pipecat.utils.frame_queue import FrameQueue
+from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.frame_queue import FramePriorityQueue, FrameQueue
 from pipecat.utils.time import nanoseconds_to_seconds
 
 BOT_VAD_STOP_SECS = 0.35
@@ -93,16 +98,11 @@ class BaseOutputTransport(FrameProcessor):
         self._media_senders: dict[Any, BaseOutputTransport.MediaSender] = {}
 
         if params.video_out_bitrate is not None:
-            import warnings
-
-            with warnings.catch_warnings():
-                warnings.simplefilter("always")
-                warnings.warn(
-                    "Transport parameter `video_out_bitrate` is deprecated and will be removed in "
-                    "2.0.0. Use provider specific settings instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
+            warn_deprecated(
+                "`TransportParams.video_out_bitrate` is deprecated since 1.1.0 and will be "
+                "removed in 2.0.0. Use provider-specific settings instead.",
+                stacklevel=2,
+            )
 
     @property
     def sample_rate(self) -> int:
@@ -122,6 +122,17 @@ class BaseOutputTransport(FrameProcessor):
         """
         return self._audio_chunk_size
 
+    @property
+    def capabilities(self) -> BotCapabilities:
+        """The media this transport sends to the user.
+
+        Returns:
+            The ``audio_out`` and ``video_out`` capabilities.
+        """
+        return BotCapabilities(
+            audio_out=self._params.audio_out_enabled, video_out=self._params.video_out_enabled
+        )
+
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the transport.
 
@@ -130,6 +141,9 @@ class BaseOutputTransport(FrameProcessor):
         """
         await super().setup(setup)
         self._sample_rate = self._params.audio_out_sample_rate or setup.audio_out_sample_rate
+        if self._params.audio_out_enabled:
+            source = "transport params" if self._params.audio_out_sample_rate else "pipeline"
+            logger.debug(f"{self}: output audio sample rate {self._sample_rate} Hz (from {source})")
 
         # We will write 10ms*CHUNKS of audio at a time (where CHUNKS is the
         # `audio_out_10ms_chunks` parameter). If we receive long audio frames we
@@ -449,19 +463,16 @@ class BaseOutputTransport(FrameProcessor):
 
             # Incoming audio waiting to be cut into chunks, as runs of audio that
             # came from frames with the same ``interruptible`` flag, so a chunk
-            # keeps the flag of the audio it holds, along with the type of the
-            # frames it was built from (so a flushed partial chunk can be
-            # reconstructed as the same frame type).
+            # keeps the flag of the audio it holds, along with the type and
+            # channel count of the frames it was built from (so a flushed
+            # partial chunk can be reconstructed as the same kind of frame).
             self._audio_runs: deque[tuple[bytearray, bool]] = deque()
             self._audio_buffer_cls: type[OutputAudioRawFrame] = OutputAudioRawFrame
+            self._audio_buffer_channels = params.audio_out_channels
 
-            # This will be used to resample incoming audio to the output sample
-            # rate. Speech boundaries are signalled explicitly (see
-            # `_enqueue_flushed_audio_buffer` and `_bot_stopped_speaking`), so
-            # the resampler must not discard its filter tail on its own: it runs
-            # ahead of playback and would otherwise treat the pause between two
-            # TTS chunks as the end of the stream.
-            self._resampler = create_stream_resampler(clear_after_secs=None)
+            # Resamples incoming audio to the output sample rate, created when
+            # audio first arrives at another rate.
+            self._resampler: BaseAudioResampler | None = None
 
             # The user can provide a single mixer, to be used by the default
             # destination, or a destination/mixer mapping.
@@ -470,6 +481,11 @@ class BaseOutputTransport(FrameProcessor):
             # The output filter belongs to the default destination, like a
             # single mixer.
             self._filter = None if destination else params.audio_out_filter
+
+            # The output volume (VolumeFrame) and the gain on it (VolumeGainFrame),
+            # updated in order with the audio.
+            self._volume = params.audio_out_volume
+            self._volume_gain = 1.0
 
             # These are the images that we should send at our desired framerate.
             self._video_images = None
@@ -489,6 +505,13 @@ class BaseOutputTransport(FrameProcessor):
             self._audio_task: asyncio.Task | None = None
             self._video_task: asyncio.Task | None = None
             self._clock_task: asyncio.Task | None = None
+
+            # Timed frames as (timestamp, counter, frame), ordered by presentation
+            # time. It outlives the clock task so an interruption can keep its
+            # uninterruptible frames.
+            self._clock_queue = FramePriorityQueue(frame_getter=lambda item: item[2])
+            # The frame the clock task is waiting to push.
+            self._clock_frame: Frame | None = None
 
             # If timestamps are equal, use this count to preserve the insertion order
             self._clock_queue_counter = itertools.count()
@@ -590,28 +613,33 @@ class BaseOutputTransport(FrameProcessor):
             Args:
                 _: The start interruption frame (unused).
             """
-            # Cancel tasks.
-            await self._cancel_clock_task()
-            await self._cancel_video_task()
+            # Keep the audio task running but drain all interruptible frames, so
+            # the frame being written and the pending uninterruptible ones are
+            # still delivered. With a mixer, cancelling the task would also stop
+            # mixer-only output during the restart, causing an audible gap in
+            # the background audio (made worse by telephony serializers that
+            # clear the playout buffer on interruptions).
+            self._audio_queue.reset()
+            # The same goes for the audio still waiting to fill a chunk.
+            self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
 
-            if self._audio_queue.has_uninterruptible or self._mixer:
-                # Keep the audio task running but drain all interruptible frames
-                # so the pending uninterruptible ones are still delivered. With
-                # a mixer, cancelling the task would also stop mixer-only output
-                # during the restart, causing an audible gap in the background
-                # audio (made worse by telephony serializers that clear the
-                # playout buffer on interruptions).
-                self._audio_queue.reset()
-            else:
-                await self._cancel_audio_task()
-                self._create_audio_task()
+            # Likewise, keep the clock task running but drain its interruptible
+            # frames, and cancel it if it's waiting to push one.
+            self._clock_queue.reset()
+            if self._clock_frame and self._clock_frame.interruptible:
+                await self._cancel_clock_task()
+
+            await self._cancel_video_task()
 
             # Create tasks.
             self._create_video_task()
             self._create_clock_task()
 
-            # Let's send a bot stopped speaking if we have to.
-            await self._bot_stopped_speaking()
+            # Let's send a bot stopped speaking if we have to. The bot keeps
+            # speaking while there's uninterruptible audio still to play (after
+            # the reset, everything left in the queue is uninterruptible).
+            if not (self._audio_runs or self._audio_queue.has_frame(OutputAudioRawFrame)):
+                await self._bot_stopped_speaking()
 
         async def handle_audio_frame(self, frame: OutputAudioRawFrame):
             """Handle incoming audio frames by buffering and chunking.
@@ -624,12 +652,13 @@ class BaseOutputTransport(FrameProcessor):
 
             # We might need to resample if incoming audio doesn't match the
             # transport sample rate.
-            resampled = await self._resampler.resample(
-                frame.audio, frame.sample_rate, self._sample_rate
-            )
+            resampled = frame.audio
+            if frame.sample_rate != self._sample_rate:
+                resampled = await self._resample(frame)
 
             cls = type(frame)
             self._audio_buffer_cls = cls
+            self._audio_buffer_channels = frame.num_channels
             self._buffer_audio(resampled, uninterruptible=not frame.interruptible)
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
@@ -750,7 +779,7 @@ class BaseOutputTransport(FrameProcessor):
             """
             # The resampler holds the tail of the audio it was fed, which
             # belongs at the end of this speech run, with the last run's flag.
-            tail = await self._resampler.flush()
+            tail = await self._resampler.flush() if self._resampler else b""
             last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
             self._buffer_audio(tail, uninterruptible=last_uninterruptible)
 
@@ -767,6 +796,17 @@ class BaseOutputTransport(FrameProcessor):
                 audio, uninterruptible = self._take_audio_chunk()
                 padding = bytes(self._audio_chunk_size - len(audio))
                 await self._enqueue_audio_chunk(audio + padding, uninterruptible)
+
+        async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
+            """Resample the frame's audio to the output sample rate."""
+            if not self._resampler:
+                destination = f" [{self._destination}]" if self._destination else ""
+                logger.debug(
+                    f"{self._transport}{destination}: resampling output audio from "
+                    f"{frame.sample_rate} Hz to {self._sample_rate} Hz"
+                )
+                self._resampler = create_stream_resampler()
+            return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
 
         @property
         def _buffered_audio_bytes(self) -> int:
@@ -805,7 +845,7 @@ class BaseOutputTransport(FrameProcessor):
             frame = self._audio_buffer_cls(
                 audio,
                 sample_rate=self._sample_rate,
-                num_channels=self._params.audio_out_channels,
+                num_channels=self._audio_buffer_channels,
             )
             frame.transport_destination = self._destination
             frame.interruptible = not uninterruptible
@@ -824,7 +864,8 @@ class BaseOutputTransport(FrameProcessor):
             # same goes for the audio still inside the resampler, which would
             # otherwise be prepended to whatever the bot says next.
             self._clear_audio_buffer()
-            await self._resampler.reset()
+            if self._resampler:
+                await self._resampler.reset()
 
             logger.debug(
                 f"Bot{f' [{self._destination}]' if self._destination else ''} stopped speaking"
@@ -896,6 +937,10 @@ class BaseOutputTransport(FrameProcessor):
                     await self._bot_stopped_speaking()
             elif isinstance(frame, FilterControlFrame) and self._filter:
                 await self._filter.process_frame(frame)
+            elif isinstance(frame, VolumeFrame):
+                self._volume = frame.volume
+            elif isinstance(frame, VolumeGainFrame):
+                self._volume_gain = frame.gain
             else:
                 await self._transport.write_transport_frame(frame)
 
@@ -907,6 +952,12 @@ class BaseOutputTransport(FrameProcessor):
             """
             if self._filter and isinstance(frame, OutputAudioRawFrame):
                 frame.audio = await self._filter.filter(frame.audio)
+
+        def _apply_volume(self, frame: Frame):
+            """Scale an audio frame taken from the audio queue by the volume and its gain."""
+            volume = self._volume * self._volume_gain
+            if volume != 1.0 and isinstance(frame, OutputAudioRawFrame):
+                frame.audio = scale_audio(frame.audio, volume)
 
         def _next_frame(self) -> AsyncGenerator[Frame, None]:
             """Generate the next frame for audio processing.
@@ -922,6 +973,7 @@ class BaseOutputTransport(FrameProcessor):
                             self._audio_queue.get(), timeout=vad_stop_secs
                         )
                         await self._filter_audio(frame)
+                        self._apply_volume(frame)
                         yield frame
                         self._audio_queue.task_done()
                     except TimeoutError:
@@ -938,6 +990,7 @@ class BaseOutputTransport(FrameProcessor):
                     try:
                         frame = self._audio_queue.get_nowait()
                         await self._filter_audio(frame)
+                        self._apply_volume(frame)
                         if isinstance(frame, OutputAudioRawFrame):
                             frame.audio = await mixer.mix(frame.audio)
                             last_frame_time = time.time()
@@ -1155,7 +1208,6 @@ class BaseOutputTransport(FrameProcessor):
         def _create_clock_task(self):
             """Create the clock/timing processing task."""
             if not self._clock_task:
-                self._clock_queue = asyncio.PriorityQueue()
                 self._clock_task = self._transport.create_task(self._clock_task_handler())
 
         async def _cancel_clock_task(self):
@@ -1163,6 +1215,7 @@ class BaseOutputTransport(FrameProcessor):
             if self._clock_task:
                 await self._transport.cancel_task(self._clock_task)
                 self._clock_task = None
+                self._clock_frame = None
 
         async def _clock_task_handler(self):
             """Main clock/timing task handler for timed frame delivery."""
@@ -1177,6 +1230,8 @@ class BaseOutputTransport(FrameProcessor):
                 # has already passed we process it, otherwise we wait until it's
                 # time to process it.
                 if running:
+                    self._clock_frame = frame
+
                     current_time = self._transport.get_clock().get_time()
                     if timestamp > current_time:
                         wait_time = nanoseconds_to_seconds(timestamp - current_time)
@@ -1184,5 +1239,7 @@ class BaseOutputTransport(FrameProcessor):
 
                     # Push frame downstream.
                     await self._transport.push_frame(frame)
+
+                    self._clock_frame = None
 
                 self._clock_queue.task_done()

@@ -10,23 +10,35 @@ import re
 
 from num2words import num2words
 
-from pipecat.frames.frames import AggregationType
+from pipecat.frames.frames import TextType
 
-_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
+
+# A range such as "5-10%" or "5 – 10%": the dash becomes "to". The first number must not be
+# glued to a word or another dash ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or
+# neither, so "5% -2%" keeps its minus sign.
+_PERCENT_RANGE_RE = re.compile(
+    r"(?<![\w.,\-–])(\d[\d,]*(?:\.\d+)?\s*%?)(?:[-–]|\s[-–]\s)(?=\d[\d,]*(?:\.\d+)?\s*%)"
+)
+
+# A minus sign in front of a percentage, not a hyphen joined to a preceding word or number.
+_NEGATIVE_PERCENT_RE = re.compile(r"(?<![\w.,%/+])[-−](?=\d[\d,]*(?:\.\d+)?\s*%)")
 
 
 def _percent_to_words(match: re.Match) -> str:
-    value = match.group(1)
+    value = match.group(1).replace(",", "")
+    if match.group(2):
+        value += "." + match.group(2)
     number_str = num2words(float(value), lang="en")
     return f"{number_str} percent"
 
 
-async def expand_percentages(text: str, aggregation_type: str | AggregationType) -> str:
+async def expand_percentages(text: str, text_type: str | TextType) -> str:
     """Expand percentage expressions to their spoken form.
 
     Args:
         text: Input text possibly containing percentage expressions.
-        aggregation_type: Aggregation type of the text frame (unused).
+        text_type: Text type of the text frame (unused).
 
     Returns:
         Text with percentages replaced by spoken equivalents.
@@ -36,4 +48,6 @@ async def expand_percentages(text: str, aggregation_type: str | AggregationType)
         result = await expand_percentages("50% off today", "*")
         # "fifty percent off today"
     """
+    text = _PERCENT_RANGE_RE.sub(lambda m: f"{m.group(1).rstrip()} to ", text)
+    text = _NEGATIVE_PERCENT_RE.sub("minus ", text)
     return _PERCENT_RE.sub(_percent_to_words, text)

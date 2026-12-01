@@ -17,6 +17,7 @@ DO NOT edit _configs.py or _imports.py directly - they are auto-generated from t
 This module contains:
   - ServiceDefinition dataclass
   - Service lists (WEBRTC_TRANSPORTS, STT_SERVICES, LLM_SERVICES, etc.)
+  - EXCLUDED_SERVICES: service classes the CLI deliberately doesn't offer
   - FEATURE_DEFINITIONS dict
   - MANUAL_SERVICE_CONFIGS for complex initialization
 
@@ -92,6 +93,24 @@ class ServiceDefinition:
             raise ValueError("client_package and client_package_version go together")
 
 
+# Service classes the CLI doesn't offer, keyed by class name, with the reason.
+# scripts/cli/check_service_coverage.py fails CI for any concrete service class that
+# is neither offered nor listed here. Base classes, deprecated classes and the HTTP
+# versions of streaming services are skipped by that check and don't belong here.
+EXCLUDED_SERVICES: dict[str, str] = {
+    # Offered in another form
+    "AssemblyAISyncSTTService": "The streaming AssemblyAISTTService is offered.",
+    "DeepgramSegmentedSTTService": "The streaming DeepgramSTTService is offered.",
+    "NvidiaSegmentedSTTService": "The streaming NvidiaSTTService is offered.",
+    "WhisperSTTServiceMLX": "Runs only on Apple Silicon; WhisperSTTService is offered.",
+    # Doesn't fit the CLI's bot templates
+    "NvidiaOmniLLMService": (
+        "Hears the user but replies with text, so it needs a TTS service and no STT; "
+        "neither the cascade nor the realtime bot template fits that."
+    ),
+}
+
+
 # Feature definitions with metadata for auto-generation
 # Maps feature names to the list of classes/functions that need to be imported
 FEATURE_DEFINITIONS: dict[str, list[str]] = {
@@ -118,9 +137,12 @@ FEATURE_DEFINITIONS: dict[str, list[str]] = {
     # Imported on the standard (non-PSTN/SIP) transport path: the collapsed bot()
     # calls create_transport. Dial-out and SIP construct their transports by hand.
     "create_transport": ["create_transport"],
-    # The "eval" transport entry (pc create --eval) needs EvalTransportParams so the
-    # generated bot is runnable with `-t eval` for behavioral evals.
+    # The "eval" transport entry (pc create --eval) needs EvalTransportParams so
+    # `pipecat eval` can drive the generated bot for behavioral evals.
     "eval": ["EvalTransportParams"],
+    # Video input on a Daily or SmallWebRTC transport captures its sources from
+    # video_in_sources.
+    "video_in_sources": ["VideoInSourceParams"],
 }
 
 
@@ -158,6 +180,14 @@ class ServiceRegistry:
             class_name=["DailyParams"],
             client_package="@pipecat-ai/daily-transport",
             client_package_version="^1.6.9",
+        ),
+        ServiceDefinition(
+            value="livekit",
+            label="LiveKit (WebRTC)",
+            package="pipecat-ai[livekit]",
+            class_name=["LiveKitParams"],
+            client_package="@pipecat-ai/livekit-transport",
+            client_package_version="^1.0.0",
         ),
         ServiceDefinition(
             value="smallwebrtc",
@@ -348,6 +378,13 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="funasr_stt",
+            label="FunASR (Local)",
+            package="pipecat-ai[funasr]",
+            class_name=["FunASRSTTService"],
+            env_prefix="FUNASR",
+        ),
+        ServiceDefinition(
             value="gemini_stt",
             label="Gemini Transcribe Live",
             package="pipecat-ai[google]",
@@ -436,11 +473,35 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="rime_stt",
+            label="Rime",
+            package="pipecat-ai[rime]",
+            class_name=["RimeSTTService"],
+            env_prefix="RIME",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
             value="sarvam_stt",
             label="Sarvam",
             package="pipecat-ai[sarvam]",
             class_name=["SarvamSTTService"],
             env_prefix="SARVAM",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="sarvam_realtime_stt",
+            label="Sarvam Realtime",
+            package="pipecat-ai[sarvam]",
+            class_name=["SarvamRealtimeSTTService"],
+            env_prefix="SARVAM",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="smallest_stt",
+            label="Smallest",
+            package="pipecat-ai[smallest]",
+            class_name=["SmallestSTTService"],
+            env_prefix="SMALLEST",
             include_params=["api_key"],
         ),
         ServiceDefinition(
@@ -457,6 +518,14 @@ class ServiceRegistry:
             package="pipecat-ai[speechmatics]",
             class_name=["SpeechmaticsSTTService"],
             env_prefix="SPEECHMATICS",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="together_stt",
+            label="Together",
+            package="pipecat-ai[together]",
+            class_name=["TogetherSTTService"],
+            env_prefix="TOGETHER",
             include_params=["api_key"],
         ),
         ServiceDefinition(
@@ -483,6 +552,14 @@ class ServiceRegistry:
             package="pipecat-ai[xai]",
             class_name=["XAISTTService"],
             env_prefix="XAI",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="zoom_ai_stt",
+            label="Zoom AI",
+            package="pipecat-ai[zoom-ai]",
+            class_name=["ZoomAISTTService"],
+            env_prefix="ZOOM_AI",
             include_params=["api_key"],
         ),
     ]
@@ -572,6 +649,24 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="google_interactions_llm",
+            label="Google Gemini Interactions",
+            package="pipecat-ai[google]",
+            class_name=["GoogleInteractionsLLMService"],
+            env_prefix="GOOGLE",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
+            value="google_interactions_vertex_llm",
+            label="Google Vertex AI Interactions",
+            package="pipecat-ai[google]",
+            class_name=["GoogleInteractionsVertexLLMService"],
+            env_prefix="GOOGLE",
+            include_params=["credentials", "location", "project_id"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
             value="google_vertex_llm",
             label="Google Vertex AI",
             package="pipecat-ai[google]",
@@ -599,20 +694,20 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
-            value="inception_llm",
-            label="Inception",
-            package="pipecat-ai[inception]",
-            class_name=["InceptionLLMService"],
-            env_prefix="INCEPTION",
-            include_params=["api_key"],
-            settings_params=["model", "system_instruction"],
-        ),
-        ServiceDefinition(
             value="mistral_llm",
             label="Mistral",
             package="pipecat-ai[mistral]",
             class_name=["MistralLLMService"],
             env_prefix="MISTRAL",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
+            value="nebius_llm",
+            label="Nebius",
+            package="pipecat-ai[nebius]",
+            class_name=["NebiusLLMService"],
+            env_prefix="NEBIUS",
             include_params=["api_key"],
             settings_params=["model", "system_instruction"],
         ),
@@ -675,10 +770,11 @@ class ServiceRegistry:
             value="perplexity_llm",
             label="Perplexity",
             package="pipecat-ai[perplexity]",
-            class_name=["PerplexityLLMService"],
+            class_name=["PerplexityAgentHttpLLMService"],
             env_prefix="PERPLEXITY",
             include_params=["api_key"],
             settings_params=["model", "system_instruction"],
+            param_defaults={"model": "openai/gpt-5.6-luna"},
         ),
         ServiceDefinition(
             value="qwen_llm",
@@ -708,6 +804,15 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="smallest_llm",
+            label="Smallest",
+            package="pipecat-ai[smallest]",
+            class_name=["SmallestLLMService"],
+            env_prefix="SMALLEST",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
             value="together_llm",
             label="Together AI",
             package="pipecat-ai[together]",
@@ -720,6 +825,16 @@ class ServiceRegistry:
 
     # Text-to-Speech Services
     TTS_SERVICES: list[ServiceDefinition] = [
+        ServiceDefinition(
+            value="assemblyai_tts",
+            label="AssemblyAI",
+            package="pipecat-ai[assemblyai]",
+            class_name=["AssemblyAITTSService"],
+            env_prefix="ASSEMBLYAI",
+            include_params=["api_key"],
+            settings_params=["voice"],
+            param_defaults={"voice": "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"},
+        ),
         ServiceDefinition(
             value="asyncai_tts",
             label="Async",
@@ -764,7 +879,7 @@ class ServiceRegistry:
             env_prefix="BLAND",
             include_params=["api_key"],
             settings_params=["voice"],
-            param_defaults={"voice": "2f29fdbb-c55e-4add-9c7c-93437ebf379d"},
+            param_defaults={"voice": "29158307-9893-4149-8a75-bc9ce313d64e"},
         ),
         ServiceDefinition(
             value="cartesia_tts",
@@ -876,13 +991,14 @@ class ServiceRegistry:
             settings_params=["voice"],
         ),
         ServiceDefinition(
-            value="hume_tts",
-            label="Hume TTS",
-            package="pipecat-ai[hume]",
-            class_name=["HumeTTSService"],
-            env_prefix="HUME",
+            value="heygen_tts",
+            label="HeyGen TTS",
+            package="pipecat-ai",
+            class_name=["HeyGenTTSService"],
+            env_prefix="HEYGEN",
             include_params=["api_key"],
             settings_params=["voice"],
+            param_defaults={"voice": "83548de556df48ba8c09c42a57c51d85"},
         ),
         ServiceDefinition(
             value="inworld_tts",
@@ -964,6 +1080,16 @@ class ServiceRegistry:
             settings_params=["voice"],
         ),
         ServiceDefinition(
+            value="plivo_tts",
+            label="Plivo",
+            package="pipecat-ai[plivo]",
+            class_name=["PlivoTTSService"],
+            env_prefix="PLIVO",
+            include_params=["auth_id", "auth_token"],
+            settings_params=["voice"],
+            param_defaults={"voice": "lC7qzMoRE7SSjaNCVeff"},
+        ),
+        ServiceDefinition(
             value="pockettts_tts",
             label="Pocket TTS",
             package="pipecat-ai[pocket-tts]",
@@ -989,6 +1115,16 @@ class ServiceRegistry:
             env_prefix="RIME",
             include_params=["api_key"],
             settings_params=["voice"],
+        ),
+        ServiceDefinition(
+            value="rime_v1_tts",
+            label="Rime (WebSocket v1)",
+            package="pipecat-ai[rime]",
+            class_name=["RimeV1TTSService"],
+            env_prefix="RIME",
+            include_params=["api_key"],
+            settings_params=["model", "voice"],
+            param_defaults={"model": "coda"},
         ),
         ServiceDefinition(
             value="sarvam_tts",
@@ -1018,11 +1154,29 @@ class ServiceRegistry:
             settings_params=["voice"],
         ),
         ServiceDefinition(
+            value="speechmatics_tts",
+            label="Speechmatics",
+            package="pipecat-ai[speechmatics]",
+            class_name=["SpeechmaticsTTSService"],
+            env_prefix="SPEECHMATICS",
+            include_params=["api_key"],
+            settings_params=["voice"],
+        ),
+        ServiceDefinition(
             value="speechify_tts",
             label="Speechify",
             package="pipecat-ai",
             class_name=["SpeechifyHttpTTSService"],
             env_prefix="SPEECHIFY",
+            include_params=["api_key"],
+            settings_params=["voice"],
+        ),
+        ServiceDefinition(
+            value="together_tts",
+            label="Together",
+            package="pipecat-ai[together]",
+            class_name=["TogetherTTSService"],
+            env_prefix="TOGETHER",
             include_params=["api_key"],
             settings_params=["voice"],
         ),
@@ -1036,12 +1190,12 @@ class ServiceRegistry:
             settings_params=["voice"],
         ),
         ServiceDefinition(
-            value="xtts_tts",
-            label="XTTS (Coqui)",
-            package="pipecat-ai[xtts]",
-            class_name=["XTTSService"],
-            env_prefix="XTTS",
-            include_params=["base_url"],
+            value="zoom_ai_tts",
+            label="Zoom AI",
+            package="pipecat-ai[zoom-ai]",
+            class_name=["ZoomAIHttpTTSService"],
+            env_prefix="ZOOM_AI",
+            include_params=["api_key"],
             settings_params=["voice"],
         ),
     ]
@@ -1070,6 +1224,18 @@ class ServiceRegistry:
             ],
         ),
         ServiceDefinition(
+            value="azure_voice_live",
+            label="Azure Voice Live",
+            package="pipecat-ai[azure]",
+            class_name=["AzureVoiceLiveLLMService"],
+            env_prefix="AZURE",
+            include_params=[],
+            manual_config=True,
+            additional_imports=[
+                "from pipecat.services.azure.voice_live.events import AzureStandardVoice, InputAudioTranscription, SessionProperties, TurnDetection"
+            ],
+        ),
+        ServiceDefinition(
             value="gemini_live_realtime",
             label="Gemini Live",
             package="pipecat-ai[google]",
@@ -1085,6 +1251,15 @@ class ServiceRegistry:
             class_name=["GeminiLiveVertexLLMService"],
             env_prefix="GOOGLE_VERTEX",
             include_params=[],
+            manual_config=True,
+        ),
+        ServiceDefinition(
+            value="inworld_realtime",
+            label="Inworld Realtime",
+            package="pipecat-ai",
+            class_name=["InworldRealtimeLLMService"],
+            env_prefix="INWORLD",
+            include_params=["api_key"],
             manual_config=True,
         ),
         ServiceDefinition(
@@ -1110,6 +1285,33 @@ class ServiceRegistry:
                 "InputAudioNoiseReduction",
             ],
             env_prefix="OPENAI",
+            include_params=[],
+            manual_config=True,
+        ),
+        ServiceDefinition(
+            value="openai_live_realtime",
+            label="OpenAI Live",
+            package="pipecat-ai[openai]",
+            class_name=["OpenAILiveLLMService"],
+            env_prefix="OPENAI",
+            include_params=["api_key"],
+            manual_config=True,
+        ),
+        ServiceDefinition(
+            value="rime_realtime",
+            label="Rime Realtime",
+            package="pipecat-ai[rime]",
+            class_name=["RimeRealtimeLLMService"],
+            env_prefix="RIME",
+            include_params=[],
+            manual_config=True,
+        ),
+        ServiceDefinition(
+            value="zoom_ai_realtime",
+            label="Zoom AI Voice Agent",
+            package="pipecat-ai[zoom-ai]",
+            class_name=["ZoomAIRealtimeLLMService"],
+            env_prefix="ZOOM_AI",
             include_params=[],
             manual_config=True,
         ),
@@ -1203,6 +1405,23 @@ MANUAL_SERVICE_CONFIGS = {
         "    ),\n"
         ")"
     ),
+    "azure_voice_live": (
+        "session_properties = SessionProperties(\n"
+        '    voice=AzureStandardVoice(name="en-US-Ava:DragonHDLatestNeural"),\n'
+        '    turn_detection=TurnDetection(type="azure_semantic_vad"),\n'
+        '    input_audio_transcription=InputAudioTranscription(model="azure-speech"),\n'
+        ")\n"
+        "\n"
+        "llm = AzureVoiceLiveLLMService(\n"
+        '    api_key=os.getenv("AZURE_VOICE_LIVE_API_KEY"),\n'
+        '    endpoint=os.getenv("AZURE_VOICE_LIVE_ENDPOINT"),\n'
+        "    settings=AzureVoiceLiveLLMService.Settings(\n"
+        '        model="gpt-4o-mini",\n'
+        "        session_properties=session_properties,\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
     "openai_realtime": (
         "session_properties = SessionProperties(\n"
         "    audio=AudioConfiguration(\n"
@@ -1218,6 +1437,40 @@ MANUAL_SERVICE_CONFIGS = {
         '    api_key=os.getenv("OPENAI_API_KEY"),\n'
         "    settings=OpenAIRealtimeLLMService.Settings(\n"
         "        session_properties=session_properties,\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "inworld_realtime": (
+        "llm = InworldRealtimeLLMService(\n"
+        '    api_key=os.getenv("INWORLD_API_KEY"),\n'
+        '    llm_model=os.getenv("INWORLD_MODEL"),\n'
+        '    voice=os.getenv("INWORLD_VOICE_ID"),\n'
+        "    settings=InworldRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "openai_live_realtime": (
+        "llm = OpenAILiveLLMService(\n"
+        '    api_key=os.getenv("OPENAI_API_KEY"),\n'
+        "    settings=OpenAILiveLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "rime_realtime": (
+        "# The Rime SDK reads RIME_API_KEY from the environment.\n"
+        "llm = RimeRealtimeLLMService(\n"
+        "    settings=RimeRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "zoom_ai_realtime": (
+        "llm = ZoomAIRealtimeLLMService(\n"
+        '    api_key=os.getenv("ZOOM_AI_API_KEY"),\n'
+        "    settings=ZoomAIRealtimeLLMService.Settings(\n"
         f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "    ),\n"
         ")"
@@ -1276,7 +1529,7 @@ MANUAL_SERVICE_CONFIGS = {
         "    service_type=ServiceType.LIVE_AVATAR,\n"
         "    session=session,\n"
         "    session_request=LiveAvatarNewSessionRequest(\n"
-        '        avatar_id="HEYGEN_AVATAR_ID",\n'
+        '        avatar_id=os.getenv("HEYGEN_AVATAR_ID"),\n'
         "    ),\n"
         ")"
     ),
