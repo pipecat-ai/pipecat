@@ -1593,6 +1593,17 @@ class TestJudgeConfidence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.kind, "judge_no")
         self.assertEqual(failure.confidence, 0.99)
 
+    async def test_a_single_event_records_the_confidence(self):
+        exp = EvalExpectation(event="user_transcription", eval="says hello")
+        for verdict, kind in (("yes", None), ("no", "judge_no")):
+            s = _matcher(_FakeJudge([(verdict, 0.8)]))
+            await s._stream.append({"type": "user_transcription", "text": "hello"})
+            failure = await self._match(s, exp)
+            self.assertEqual(failure.kind if failure else None, kind)
+            self.assertEqual(s.last_match_confidence, 0.8)
+            if failure:
+                self.assertEqual(failure.confidence, 0.8)
+
     async def test_a_reply_never_satisfied_carries_the_last_continues_confidence(self):
         s = _matcher(_FakeJudge([("continue", 0.7)]))
         await s._stream.append({"type": "response", "text": "Let me check on that."})
@@ -1610,8 +1621,39 @@ class TestJudgeConfidence(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self._match(s, EvalExpectation(event="response")))
         self.assertIsNone(s.last_match_confidence)
 
-    async def test_judged_function_calls_record_the_lowest_confidence(self):
-        s = _matcher(_FakeJudge([("yes", 0.9), ("yes", 0.6)]))
+    async def test_a_failed_judge_call_has_none(self):
+        # What the judge said of the reply so far doesn't stand in for the failed call.
+        s = _matcher(_FakeJudge([("continue", 0.7), "none"]))
+        await s._stream.append({"type": "response", "text": "Let me check on that."})
+        await s._stream.append({"type": "response", "text": "It's 75 and sunny."})
+        failure = await self._match(s, EvalExpectation(event="response", eval=self.CRITERION))
+        assert failure is not None
+        self.assertEqual(failure.kind, "judge_no_verdict")
+        self.assertIsNone(failure.confidence)
+        self.assertIsNone(s.last_match_confidence)
+
+    async def test_a_text_check_that_fails_a_judged_reply_keeps_the_confidence(self):
+        s = _matcher(_FakeJudge([("yes", 0.9)]))
+        await s._stream.append({"type": "response", "text": "It's 75 and sunny."})
+        exp = EvalExpectation(event="response", eval=self.CRITERION, text_matches=["^●"])
+        failure = await self._match(s, exp)
+        assert failure is not None
+        self.assertEqual(failure.kind, "text_unmatched")
+        self.assertEqual(failure.confidence, 0.9)
+
+    async def test_a_text_check_that_fails_before_the_judge_is_asked_has_none(self):
+        s = _matcher(_FakeJudge([]))  # would IndexError if the judge were asked
+        await s._stream.append({"type": "user_transcription", "text": "hello"})
+        exp = EvalExpectation(
+            event="user_transcription", eval="says hello", text_matches=["^goodbye"]
+        )
+        failure = await self._match(s, exp)
+        assert failure is not None
+        self.assertEqual(failure.kind, "text_unmatched")
+        self.assertIsNone(failure.confidence)
+
+    async def _match_two_calls(self, verdicts: list[str | tuple[str, float]]):
+        s = _matcher(_FakeJudge(verdicts))
         await s._stream.append(_call("first", {}))
         await s._stream.append(_call("second", {}))
         exp = EvalExpectation(
@@ -1619,8 +1661,66 @@ class TestJudgeConfidence(unittest.IsolatedAsyncioTestCase):
             calls=[EvalFunctionCall(name="first"), EvalFunctionCall(name="second")],
             eval="the calls make sense",
         )
-        self.assertIsNone(await self._match(s, exp))
-        self.assertEqual(s.last_match_confidence, 0.6)
+        return s, await self._match(s, exp)
+
+    async def test_passed_function_calls_record_the_lowest_confidence(self):
+        for confidences in ((0.9, 0.6), (0.6, 0.9)):
+            s, failure = await self._match_two_calls([("yes", c) for c in confidences])
+            self.assertIsNone(failure)
+            self.assertEqual(s.last_match_confidence, 0.6)
+
+    async def test_a_rejected_function_call_carries_its_own_confidence(self):
+        _, failure = await self._match_two_calls([("yes", 0.6), ("no", 0.99)])
+        assert failure is not None
+        self.assertEqual(failure.kind, "judge_no")
+        self.assertEqual(failure.confidence, 0.99)
+
+    async def test_a_failed_judge_call_on_a_function_call_has_none(self):
+        _, failure = await self._match_two_calls([("yes", 0.6), "none"])
+        assert failure is not None
+        self.assertEqual(failure.kind, "judge_no_verdict")
+        self.assertIsNone(failure.confidence)
+
+    async def test_the_driver_copies_it_into_passes_and_failures(self):
+        async def on_progress(_):
+            pass
+
+        judged = {"eval": self.CRITERION}
+        turn = EvalScriptTurn(
+            user="hi",
+            expect=[
+                EvalExpectation(event="llm_response", **judged),
+                EvalExpectation(event="user_transcription", **judged),
+                EvalExpectation(event="llm_started"),
+                EvalExpectation(event="response", **judged),
+            ],
+        )
+        stream = _stream()
+        driver = EvalScriptDriver(
+            scenario=EvalScriptScenario(name="t", turns=[turn]),
+            default_timeout_ms=5000,
+            client=None,  # type: ignore[arg-type]
+            stream=stream,
+            judge=_FakeJudge([("yes", 0.52), ("no", 0.99), ("continue", 0.7)]),  # type: ignore[arg-type]
+            trace=EvalTrace(),
+            progress=on_progress,
+        )
+        await stream.append({"type": "llm_response", "text": "It's 75 and sunny."})
+        await stream.append({"type": "user_transcription", "text": "hello"})
+        await stream.append({"type": "llm_started"})
+        await stream.append({"type": "response", "text": "Let me check on that."})
+        # The bot leaves with its last reply judged "continue".
+        stream.bot_ended()
+
+        failures = await driver._match_expectations(turn, 0)
+
+        self.assertEqual(
+            [(e.passed, e.confidence) for e in driver.turns[0].expectations],
+            [(True, 0.52), (False, 0.99), (True, None), (False, 0.7)],
+        )
+        self.assertEqual(
+            [(f.kind, f.confidence) for f in failures], [("judge_no", 0.99), ("bot_ended", 0.7)]
+        )
 
 
 class TestRequiredReportLevel(unittest.TestCase):
