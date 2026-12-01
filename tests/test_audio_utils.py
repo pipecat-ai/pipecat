@@ -9,7 +9,29 @@ import struct
 import unittest
 import wave
 
-from pipecat.audio.utils import pcm_to_wav
+from pipecat.audio.utils import mix_channels, pcm_to_wav
+
+
+class TestMixChannels(unittest.TestCase):
+    def test_mono_is_unchanged(self):
+        pcm = struct.pack("<3h", 1000, -2000, 3000)
+        self.assertEqual(mix_channels(pcm, 1), pcm)
+
+    def test_averages_each_frame(self):
+        stereo = struct.pack("<4h", 1000, 3000, -1000, 1000)
+        self.assertEqual(mix_channels(stereo, 2), struct.pack("<2h", 2000, 0))
+
+        three = struct.pack("<6h", 100, 200, 300, -300, -300, -300)
+        self.assertEqual(mix_channels(three, 3), struct.pack("<2h", 200, -300))
+
+    def test_full_scale_does_not_overflow(self):
+        stereo = struct.pack("<4h", 32767, 32767, -32768, -32768)
+        self.assertEqual(mix_channels(stereo, 2), struct.pack("<2h", 32767, -32768))
+
+    def test_drops_partial_trailing_frame(self):
+        stereo = struct.pack("<3h", 1000, 3000, 500) + b"\x01"
+        self.assertEqual(mix_channels(stereo, 2), struct.pack("<h", 2000))
+        self.assertEqual(mix_channels(b"\x01", 1), b"")
 
 
 class TestPcmToWav(unittest.TestCase):
