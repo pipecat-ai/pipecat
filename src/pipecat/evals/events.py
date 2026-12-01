@@ -147,18 +147,23 @@ class EvalEventStream:
     the bot produced before the user's latest send is not the reply to it. An
     LLM response still streaming at the send, or cut by an interruption, is
     dropped until the bot's next ``llm-started``, and a spoken turn that began
-    before the send is dropped when it ends.
+    before the send is dropped when it ends. In a simulation every spoken turn
+    is kept, even one an interruption cut short: the persona heard it.
     """
 
-    def __init__(self, *, bot_audio: bool, trace: EvalTrace):
+    def __init__(self, *, bot_audio: bool, trace: EvalTrace, persona: bool = False):
         """Initialize the stream.
 
         Args:
             bot_audio: Whether the scenario runs in audio mode; ``tts_response``
                 is emitted only then.
             trace: The run's trace, where each event is logged as it arrives.
+            persona: Whether a persona answers the bot (a simulation); then
+                every spoken turn of the bot's is kept (see
+                :meth:`bot_turn_stopped`).
         """
         self._bot_audio = bot_audio
+        self._persona = persona
         self._trace = trace
         self._queue: asyncio.Queue[dict] = asyncio.Queue()
         # The events popped during the current turn, in order, and which of them
@@ -541,6 +546,10 @@ class EvalEventStream:
         bot's LLM has not restarted since the send: the bot going on with what
         it was saying, which must not pass for the reply.
 
+        A simulation keeps every turn: nothing in it is matched as the reply to
+        a send, and its persona answers the turn whether or not an interruption
+        cut it short.
+
         Args:
             text: The turn's transcription; nothing is appended when empty.
         """
@@ -548,7 +557,7 @@ class EvalEventStream:
         self._update_bot_transcribed()
         if not text:
             return
-        if self._awaiting_reply:
+        if self._awaiting_reply and not self._persona:
             self._trace.log(f"discard: bot turn from before the reply {text!r}")
             return
         await self.append({"type": "response", "text": text})
@@ -594,9 +603,10 @@ class EvalEventStream:
 
         The queue is left as it is. The bot reports the user's turn starting
         just ahead of the interruption, and a driver may not have read those
-        reports yet. The interrupted response's text and spoken turn that
-        still arrive are held back until the bot's next response starts (see
-        ``_awaiting_reply``), and a send drops whatever is left before it.
+        reports yet. The interrupted response's text that still arrives, and
+        in a scripted run its spoken turn, are held back until the bot's next
+        response starts (see ``_awaiting_reply``), and a send drops whatever is
+        left before it.
         """
         self._text_buffer = []
         self._awaiting_reply = True

@@ -72,7 +72,9 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
         )
         self._scenario = scenario
         persona = EvalPersona(scenario.persona, scenario.goal, persona_llm)
-        self._stream = EvalEventStream(bot_audio=scenario.bot_audio, trace=self._trace)
+        self._stream = EvalEventStream(
+            bot_audio=scenario.bot_audio, trace=self._trace, persona=True
+        )
         # The persona hears the bot, and the judge sees its tool calls.
         self._client = EvalClient(
             bot_url,
