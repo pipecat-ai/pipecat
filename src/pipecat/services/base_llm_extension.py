@@ -137,11 +137,11 @@ class BaseLLMExtension(BaseObject):
     Instructions compose lowest first. Among extensions of equal order, one
     attached earlier sits "closer".
 
-    Use a small integer. Pipecat's own extensions that sit among an
-    application's use -1, 0 and 1, so an application's extension that needs to
-    sit inside or outside one of them takes a value just below or above.
-    Orders from -100 to 100 are an application's to use; values beyond are
-    reserved for Pipecat's own extensions."""
+    Use a small integer. Pipecat's own extensions use -1, 0 and 1, so an
+    application's extension that needs to sit inside or outside one of them
+    takes a value just below or above. Orders from -100 to 100 are an
+    application's to use; values beyond are reserved for Pipecat's own
+    extensions."""
 
     def __init__(self, **kwargs):
         """Initialize the extension.
