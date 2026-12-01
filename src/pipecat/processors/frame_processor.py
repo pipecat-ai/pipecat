@@ -875,6 +875,24 @@ class FrameProcessor(BaseObject):
         elif isinstance(frame, (FrameProcessorResumeFrame, FrameProcessorResumeUrgentFrame)):
             await self.__resume(frame)
 
+    def _is_stale_frame(self, frame: Frame) -> bool:
+        """Tell whether a queued frame is stale and must be dropped unprocessed.
+
+        Checked for each frame just before it is processed, queued or in direct
+        mode. An interruption clears the frames waiting to be processed, but it
+        is a system frame and can overtake a frame that was pushed just before
+        it and is still in an input queue, here or upstream. Override this to
+        drop such a frame when it arrives after the interruption that should
+        have cleared it.
+
+        Args:
+            frame: The frame about to be processed.
+
+        Returns:
+            True to drop the frame without processing it.
+        """
+        return False
+
     def _classify_error(self, exception: Exception) -> ErrorCategory | None:
         """Classify an exception this processor knows the shape of.
 
@@ -1330,6 +1348,10 @@ class FrameProcessor(BaseObject):
     async def __process_frame(
         self, frame: Frame, direction: FrameDirection, callback: FrameCallback | None
     ):
+        if self._is_stale_frame(frame):
+            logger.debug(f"{self}: dropping stale {frame}")
+            return
+
         try:
             await self._call_event_handler("on_before_process_frame", frame)
 

@@ -552,6 +552,16 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
                 await self._handle_function_call_cancel(frame)
         await super().push_frame(frame, direction)
 
+    def _is_stale_frame(self, frame: Frame) -> bool:
+        """Keep every context frame, even one an interruption overtook.
+
+        The first context starts the session (see :meth:`_handle_context`), so
+        dropping it would leave the session unstarted. This service doesn't
+        set ``is_realtime_service`` (see :meth:`service_metadata_frame`), so
+        it opts out of the base check here.
+        """
+        return False
+
     async def _handle_context(self, context: LLMContext):
         """Take the context, configuring the session from the first one.
 
