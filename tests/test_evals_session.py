@@ -4175,7 +4175,10 @@ class TestCheckFrom(unittest.IsolatedAsyncioTestCase):
     """Expectations match in order unless one says ``check_from: turn_start``."""
 
     def _queue(self, m: ExpectationMatcher, *events: dict) -> None:
+        # Record arrival like append: latest_event_times feeds the no-calls failure message.
         for event in events:
+            m._stream.events_seen.append(event)
+            m._stream.latest_event_times[event["type"]] = time.monotonic()
             m._stream._queue.put_nowait(event)
 
     async def _match(self, m: ExpectationMatcher, exp_idx: int, **fields) -> str | None:
