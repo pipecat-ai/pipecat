@@ -880,16 +880,16 @@ def run(
             "Use `--record` instead."
         )
         record = True
-    recordings = [path for path in scenarios if path.is_file() and is_conversation_file(path)]
-    if recordings:
+    conversations = [path for path in scenarios if path.is_file() and is_conversation_file(path)]
+    if conversations:
         if len(scenarios) > 1:
             raise typer.BadParameter(
-                f"{recordings[0]} is a conversation recording, which `run` converts on its "
+                f"{conversations[0]} is a conversation recording, which `run` converts on its "
                 "own; pass it without other paths.",
                 param_hint="SCENARIOS",
             )
         logger.remove()
-        _draft_from_recording(recordings[0], bot)
+        _draft_from_conversation_json(conversations[0], bot)
         return
 
     manifests = [path for path in scenarios if is_manifest_file(path)]
@@ -1378,14 +1378,14 @@ def list_scenarios(
 #
 
 
-def _convert_recording(
+def _convert_conversation_json(
     conversation: Path,
     output: Path,
     *,
     kind: str = "scripted",
     focus: str | None = None,
     judge_config: Path | None = None,
-    bot: str | None = "bot.py",
+    bot: str | None = "<your_bot>.py",
     conversation_hint: str = "CONVERSATION",
 ) -> None:
     """Draft ``output`` from a conversation recording, validate it, and print follow-up commands.
@@ -1424,7 +1424,7 @@ def _convert_recording(
     print(f"  pipecat eval run {written}" + (f" --bot {bot}" if bot else ""))
 
 
-def _draft_from_recording(conversation: Path, bot: Path | None) -> None:
+def _draft_from_conversation_json(conversation: Path, bot: Path | None) -> None:
     """Draft a scripted replay beside ``conversation`` for review; never runs it.
 
     An existing draft is kept; ``pipecat eval convert -o`` writes elsewhere.
@@ -1436,7 +1436,7 @@ def _draft_from_recording(conversation: Path, bot: Path | None) -> None:
             f"`pipecat eval convert {conversation} -o <path>`.",
             param_hint="SCENARIOS",
         )
-    _convert_recording(
+    _convert_conversation_json(
         conversation, output, bot=str(bot) if bot else None, conversation_hint="SCENARIOS"
     )
 
@@ -1474,7 +1474,9 @@ def convert_cmd(
     writing no file.
     """
     logger.remove()
-    _convert_recording(conversation, output, kind=kind, focus=focus, judge_config=judge_config)
+    _convert_conversation_json(
+        conversation, output, kind=kind, focus=focus, judge_config=judge_config
+    )
 
 
 #
