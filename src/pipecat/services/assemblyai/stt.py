@@ -1392,9 +1392,7 @@ class AssemblyAISTTService(WebsocketSTTService):
             # --- Pipecat turn detection mode ---
             # No UserStarted/StoppedSpeakingFrame — VAD + smart turn analyzer handle this
             if is_final_turn:
-                finalize_confirmed = bool(message.turn_is_formatted)
-                if finalize_confirmed:
-                    self.confirm_finalize()
+                self.confirm_finalize()
                 logger.debug(f'{self} Transcript: "{transcript_text}"')
                 # Report usage before the transcription frame so tracing can
                 # attach it to the STT span the frame closes.
