@@ -1030,29 +1030,59 @@ class _CompareVariant:
     """One bot variant under comparison.
 
     Parameters:
-        bot: Bot file to spawn.
         label: Name shown in output and added to file names.
-        port: Port the spawned bot listens on.
+        bot: Bot file to spawn, or ``None`` for a deployed bot.
+        port: Port the spawned bot listens on; unused for a deployed bot.
+        bot_url: WebSocket URL of a deployed bot (``--bot-url``), or ``None``
+            for a spawned one.
     """
 
-    bot: Path
     label: str
-    port: int
+    bot: Path | None = None
+    port: int = 0
+    bot_url: str | None = None
 
     @property
     def url(self) -> str:
-        """WebSocket URL of the spawned bot."""
-        return f"ws://localhost:{self.port}/ws"
+        """WebSocket URL the variant's scenarios connect to."""
+        return self.bot_url or f"ws://localhost:{self.port}/ws"
 
 
-def _parse_variants(bots: list[str], base_port: int) -> list[_CompareVariant]:
-    """Variants from ``--bot`` values (``path`` or ``path:label``), on ``base_port + i``.
+def _check_variant_label(label: str, variants: list[_CompareVariant], hint: str) -> None:
+    """Reject a malformed or already-used variant label."""
+    if not _VARIANT_LABEL.fullmatch(label):
+        raise typer.BadParameter(
+            f"invalid variant label {label!r}: use letters, digits, '_', '-' or '.'.",
+            param_hint=hint,
+        )
+    if any(v.label == label for v in variants):
+        raise typer.BadParameter(
+            f"variant label {label!r} is used twice; label each variant with :label.",
+            param_hint=hint,
+        )
 
-    Label defaults to the file's stem.
+
+def _parse_variants(bots: list[str], bot_urls: list[str], base_port: int) -> list[_CompareVariant]:
+    """Variants from ``--bot-url`` values (``url:label``, deployed, first), then ``--bot`` files.
+
+    A ``--bot`` is ``path`` or ``path:label`` (label defaults to the file's
+    stem), spawned on ``base_port`` up. A ``--bot-url`` needs an explicit
+    label; a trailing ``:<digits>`` is a port, part of the URL.
     """
-    if len(bots) < 2:
-        raise typer.BadParameter("compare needs at least two --bot variants.", param_hint="--bot")
     variants: list[_CompareVariant] = []
+    for value in bot_urls:
+        url, _, label = value.rpartition(":")
+        if not url or "/" in label or label.isdigit():
+            raise typer.BadParameter(
+                f"give the deployed variant a label: --bot-url <url>:<label> (got {value!r}).",
+                param_hint="--bot-url",
+            )
+        if not url.startswith(("ws://", "wss://")):
+            raise typer.BadParameter(
+                f"a bot URL starts with ws:// or wss://: {url!r}.", param_hint="--bot-url"
+            )
+        _check_variant_label(label, variants, "--bot-url")
+        variants.append(_CompareVariant(label=label, bot_url=url))
     for i, value in enumerate(bots):
         path, label = Path(value), None
         if not path.is_file() and ":" in value:
@@ -1061,17 +1091,12 @@ def _parse_variants(bots: list[str], base_port: int) -> list[_CompareVariant]:
         if not path.is_file():
             raise typer.BadParameter(f"bot not found: {path}", param_hint="--bot")
         label = label or path.stem
-        if not _VARIANT_LABEL.fullmatch(label):
-            raise typer.BadParameter(
-                f"invalid variant label {label!r}: use letters, digits, '_', '-' or '.'.",
-                param_hint="--bot",
-            )
-        if any(v.label == label for v in variants):
-            raise typer.BadParameter(
-                f"variant label {label!r} is used twice; label each bot with path:label.",
-                param_hint="--bot",
-            )
-        variants.append(_CompareVariant(bot=path.resolve(), label=label, port=base_port + i))
+        _check_variant_label(label, variants, "--bot")
+        variants.append(_CompareVariant(label=label, bot=path.resolve(), port=base_port + i))
+    if len(variants) < 2:
+        raise typer.BadParameter(
+            "compare needs at least two variants (--bot and/or --bot-url).", param_hint="--bot"
+        )
     return variants
 
 
@@ -1088,6 +1113,7 @@ async def _spawn_variant(
     Bot output goes to ``<logs-dir>/<label>.log``. A bot that fails to start
     marks its pending runs done with the error and returns None.
     """
+    assert variant.bot is not None  # deployed variants are never spawned
     Path(logs_dir).mkdir(parents=True, exist_ok=True)
     try:
         return await spawn_bot(
@@ -1116,20 +1142,23 @@ def _print_variant_banner(label: str) -> None:
 async def _run_compare_sequential(
     variant_runs: list[tuple[_CompareVariant, list[EvalRun]]], *, logs_dir: str, **kwargs
 ) -> None:
-    """Run each variant in turn: spawn it, stream its scenarios, stop it."""
+    """Run each variant in turn: spawn it (a deployed one is already up), stream its scenarios, stop it."""
     for variant, runs in variant_runs:
         _print_variant_banner(variant.label)
-        proc = await _spawn_variant(variant, runs, logs_dir=logs_dir)
-        if proc is None:
-            for run in runs:
-                _print_eval_line(run)
-            continue
+        proc = None
+        if variant.bot is not None:
+            proc = await _spawn_variant(variant, runs, logs_dir=logs_dir)
+            if proc is None:
+                for run in runs:
+                    _print_eval_line(run)
+                continue
         try:
             await _run_scenarios_all(
                 runs, logs_dir=logs_dir, verbose=True, label_files=True, **kwargs
             )
         finally:
-            await stop_bot(proc)
+            if proc is not None:
+                await stop_bot(proc)
 
 
 async def _run_compare_parallel(
@@ -1147,9 +1176,13 @@ async def _run_compare_parallel(
     Each variant runs its scenarios in order. Live dashboard in an interactive
     terminal; streamed result lines otherwise.
     """
-    procs = await asyncio.gather(
-        *(_spawn_variant(variant, runs, logs_dir=logs_dir) for variant, runs in variant_runs)
-    )
+
+    async def up(variant: _CompareVariant, runs: list[EvalRun]):
+        if variant.bot is None:
+            return None  # a deployed bot is already up
+        return await _spawn_variant(variant, runs, logs_dir=logs_dir)
+
+    procs = await asyncio.gather(*(up(variant, runs) for variant, runs in variant_runs))
     dashboard = _console.is_terminal
 
     async def go(runs: list[EvalRun]) -> None:
@@ -1191,6 +1224,13 @@ def compare(
         "--bot",
         help="Bot variant file to spawn, as `path` or `path:label` (label defaults to "
         "the file's stem); give two or more. Each runs with PIPECAT_EVAL_VARIANT=<label>.",
+    ),
+    bot_urls: list[str] = typer.Option(
+        None,
+        "--bot-url",
+        help="Already-running bot variant, as `url:label` (e.g. a deployed bot: "
+        "wss://host/ws:baseline); mixable with --bot. Deployed variants run first. "
+        "Latency expectations compare unfairly against localhost variants.",
     ),
     parallel: bool = typer.Option(
         False,
@@ -1256,14 +1296,17 @@ def compare(
         "covers the bot's startup.",
     ),
 ) -> None:
-    """Run the same scenarios against two or more bot variant files.
+    """Run the same scenarios against two or more bot variants.
 
-    Each ``--bot`` is spawned with ``PIPECAT_EVAL_VARIANT`` set to its label, and
-    every output line, log and recording carries that label. Variants run one
-    after another by default; ``--parallel`` runs them at once. The summary puts
-    each scenario's variants side by side. Exits 1 when any variant fails.
+    A variant is a file to spawn (``--bot``) or an already-running bot's URL
+    (``--bot-url url:label``, e.g. a deployed baseline against a local
+    candidate). Each spawned variant runs with ``PIPECAT_EVAL_VARIANT`` set to
+    its label, and every output line, log and recording carries the label.
+    Variants run one after another by default; ``--parallel`` runs them at
+    once. The summary puts each scenario's variants side by side. Exits 1 when
+    any variant fails.
     """
-    variants = _parse_variants(bots or [], base_port)
+    variants = _parse_variants(bots or [], bot_urls or [], base_port)
     selected = _select_scenarios(scenarios)
 
     # pipecat's own logs are captured to <scenario>.<label>.debug.log under --debug;

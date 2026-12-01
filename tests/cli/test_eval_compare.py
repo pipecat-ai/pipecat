@@ -120,6 +120,64 @@ class TestCompare(unittest.TestCase):
         result = self.invoke(str(self.scenario), "--bot", str(self.bot_a), "--bot", str(self.bot_a))
         self.assertEqual(result.exit_code, 2, result.output)
 
+    def test_a_deployed_variant_is_not_spawned(self):
+        url = "wss://us-west.api.example.com/ws/generic/my-agent.my-org"
+        result = self.invoke(
+            str(self.scenario), "--bot-url", f"{url}:baseline", "--bot", f"{self.bot_a}:candidate"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        kinds = [event for event, _ in self.events]
+        self.assertEqual(kinds, ["spawn", "stop"])  # only the file variant
+        self.assertEqual(self.spawns()[0]["bot_path"], self.bot_a)
+        self.assertEqual(
+            [(s.loaded.name, s.url) for s in _FakeSession.created],
+            [
+                ("s/a", url),
+                ("s/b", url),
+                ("s/a", f"ws://localhost:{DEFAULT_BASE_PORT}/ws"),
+                ("s/b", f"ws://localhost:{DEFAULT_BASE_PORT}/ws"),
+            ],
+        )
+        self.assertIn("variant: baseline", result.output)
+        self.assertIn("variant: candidate", result.output)
+
+    def test_a_bot_url_needs_a_label(self):
+        for value in ("wss://host/ws", "wss://host:443"):
+            result = self.invoke(str(self.scenario), "--bot-url", value, "--bot", str(self.bot_a))
+            self.assertEqual(result.exit_code, 2, result.output)
+            self.assertIn("label", result.output)
+        self.spawn.assert_not_called()
+
+    def test_a_bot_url_keeps_its_port(self):
+        result = self.invoke(
+            str(self.scenario),
+            "--bot-url",
+            "ws://remote-host:7860/ws:baseline",
+            "--bot",
+            f"{self.bot_a}:candidate",
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(_FakeSession.created[0].url, "ws://remote-host:7860/ws")
+
+    def test_a_non_websocket_url_is_rejected(self):
+        result = self.invoke(
+            str(self.scenario), "--bot-url", "https://host/ws:baseline", "--bot", str(self.bot_a)
+        )
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("ws://", result.output)
+
+    def test_url_and_file_labels_share_one_namespace(self):
+        result = self.invoke(
+            str(self.scenario), "--bot-url", "wss://host/ws:x", "--bot", f"{self.bot_a}:x"
+        )
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("x", result.output)
+
+    def test_one_url_alone_is_not_enough(self):
+        result = self.invoke(str(self.scenario), "--bot-url", "wss://host/ws:baseline")
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("at least two", result.output)
+
     def test_variants_run_sequentially_in_bot_order(self):
         result = self.invoke(
             str(self.scenario), "--bot", str(self.bot_a), "--bot", f"{self.bot_b}:new"
