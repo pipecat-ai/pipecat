@@ -138,6 +138,12 @@ from pipecat.transports.sip.connection import SIPConnection, _validate_headers
 AUDIO_IN_POLL_SECS = 0.01
 AUDIO_IN_CATCHUP = 4
 
+# During an attended transfer the transport holds two calls and the
+# pipeline is on one of them. The other call's received audio has no
+# reader, so the input reader discards up to this much of it per poll to
+# keep that call's receive buffer from overflowing.
+AUDIO_IN_DISCARD_BYTES = 65536
+
 # The call's transmit buffer never blocks: writes return the bytes
 # accepted and reject the rest, while the native transmit clock drains
 # the buffer at exactly real time (padding silence when it runs dry).
@@ -375,15 +381,19 @@ class SIPInputTransport(BaseInputTransport):
         try:
             while True:
                 await asyncio.sleep(AUDIO_IN_POLL_SECS)
+                unheard = self._transport._unheard_connection()
+                if unheard is not None:
+                    unheard.read_audio(AUDIO_IN_DISCARD_BYTES)
                 if not self._streaming:
                     continue
-                info = self._connection.audio_info()
+                connection = self._transport._media_connection()
+                info = connection.audio_info()
                 if info is None or not info.rx_sample_rate:
                     continue
                 rx_rate = info.rx_sample_rate
                 rx_channels = info.rx_channels or 1
                 max_bytes = int(rx_rate * AUDIO_IN_POLL_SECS) * 2 * rx_channels * AUDIO_IN_CATCHUP
-                pcm = self._connection.read_audio(max_bytes)
+                pcm = connection.read_audio(max_bytes)
                 if not pcm:
                     continue
                 in_channels = self._params.audio_in_channels
@@ -446,7 +456,7 @@ class SIPOutputTransport(BaseOutputTransport):
         # sender waking from its high-water sleep cannot write one more chunk into
         # the buffer after it is emptied.
         if isinstance(frame, InterruptionFrame):
-            self._connection.flush_tx()
+            self._transport._media_connection().flush_tx()
 
     async def stop(self, frame: EndFrame):
         """Flush the base transport and release the shared connection."""
@@ -482,7 +492,8 @@ class SIPOutputTransport(BaseOutputTransport):
         The frame is converted from its own rate and channel count, so a
         mono frame plays correctly whatever ``audio_out_channels`` is.
         """
-        info = self._connection.audio_info()
+        connection = self._transport._media_connection()
+        info = connection.audio_info()
         if info is None or not info.tx_sample_rate:
             return False
         tx_rate = info.tx_sample_rate
@@ -503,10 +514,10 @@ class SIPOutputTransport(BaseOutputTransport):
         if info.tx_buffered > high_water:
             await asyncio.sleep((info.tx_buffered - high_water) / bytes_per_sec)
         while audio:
-            accepted = self._connection.write_audio(audio)
+            accepted = connection.write_audio(audio)
             audio = audio[accepted:]
             if audio:
-                info = self._connection.audio_info()
+                info = connection.audio_info()
                 if info is None or not info.tx_ready:
                     return False
                 await asyncio.sleep(AUDIO_OUT_RETRY_SECS)
@@ -604,6 +615,12 @@ class SIPTransport(BaseTransport):
         self._other_participant_has_joined = False
         self._left = False
 
+        # An attended transfer with a briefing places a second call, to
+        # the transfer target. The pipeline hears and speaks to one call
+        # at a time: the caller's, or the target's while the bot briefs it.
+        self._agent: SIPConnection | None = None
+        self._on_agent_leg = False
+
         # The call's video geometry must match what the base sender
         # produces; align the (not yet connected) connection with the
         # params — a late mismatch raises in configure_video.
@@ -665,6 +682,18 @@ class SIPTransport(BaseTransport):
         answer by itself, and call facts such as ``media_encrypted``.
         """
         return self._connection
+
+    def _media_connection(self) -> SIPConnection:
+        """The connection whose call the pipeline hears and speaks to."""
+        if self._on_agent_leg and self._agent is not None:
+            return self._agent
+        return self._connection
+
+    def _unheard_connection(self) -> SIPConnection | None:
+        """The other call of a transfer, which the pipeline is not on; None without one."""
+        if self._agent is None:
+            return None
+        return self._connection if self._on_agent_leg else self._agent
 
     def input(self) -> FrameProcessor:
         """The input frame processor, created on first use."""
