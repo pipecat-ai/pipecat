@@ -42,7 +42,14 @@ imports stay inside the functions, so importing this module is cheap.
 """
 
 import importlib
+import json
 import os
+import shutil
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import TYPE_CHECKING, Any
 
 from pipecat.classifiers.base_classifier import BaseClassifier
@@ -403,6 +410,83 @@ DEFAULT_OPENAI_MODEL = "gpt-4o"
 # budget the verdict needs.
 DEFAULT_OLLAMA_JUDGE_EXTRA = {"reasoning_effort": "none"}
 
+# Hosts an Ollama endpoint may name and still be this machine's server.
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+# Whether building an Ollama service first runs :func:`ensure_ollama`. The
+# `pipecat eval` CLI turns it on; a library caller manages the server itself.
+AUTO_START_OLLAMA = False
+
+# Seconds to wait for a spawned `ollama serve` to answer /api/version.
+OLLAMA_START_TIMEOUT_S = 10.0
+
+# (server root, model) pairs verified this process, so one run's scenarios
+# check the server once.
+_OLLAMA_VERIFIED: set[tuple[str, str]] = set()
+
+
+def _ollama_get(url: str, timeout: float = 2.0) -> dict | None:
+    """The JSON an Ollama API route answers, or ``None`` when it cannot be reached."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def ensure_ollama(base_url: str, model: str) -> None:
+    """Have the local Ollama server running with ``model`` pulled, or say exactly what to do.
+
+    A remote endpoint is left alone. A local one that does not answer is
+    started with ``ollama serve``, detached and left running; the model is
+    then looked up so a missing pull fails here, with the command, instead of
+    inside the first judge call.
+
+    Args:
+        base_url: The service's OpenAI-compatible base URL; the Ollama API is
+            at its root.
+        model: The model the scenario needs.
+
+    Raises:
+        ValueError: If the server cannot be started, or ``model`` is not pulled.
+    """
+    parts = urllib.parse.urlsplit(base_url)
+    if parts.hostname not in _LOCAL_HOSTS:
+        return
+    root = f"{parts.scheme}://{parts.netloc}"
+    if (root, model) in _OLLAMA_VERIFIED:
+        return
+
+    if _ollama_get(f"{root}/api/version") is None:
+        binary = shutil.which("ollama")
+        if binary is None:
+            raise ValueError(
+                f"ollama is not running at {root} and no `ollama` binary was found; "
+                "install it (https://ollama.com) or start the server yourself"
+            )
+        subprocess.Popen(
+            [binary, "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + OLLAMA_START_TIMEOUT_S
+        while _ollama_get(f"{root}/api/version", timeout=0.5) is None:
+            if time.monotonic() > deadline:
+                raise ValueError(
+                    f"started `ollama serve` but {root} did not answer within "
+                    f"{OLLAMA_START_TIMEOUT_S:.0f}s; start the server yourself and retry"
+                )
+            time.sleep(0.2)
+        print("started ollama serve (left running)")
+
+    tags = _ollama_get(f"{root}/api/tags")
+    if tags is not None:
+        names = {m.get("name", "") for m in tags.get("models", [])}
+        if model not in names and (":" in model or f"{model}:latest" not in names):
+            raise ValueError(f"model {model!r} not found in ollama — run: ollama pull {model}")
+    _OLLAMA_VERIFIED.add((root, model))
+
 
 def classifier_from_config(config: dict | None, *, where: str) -> BaseClassifier:
     """Build the classifier a ``judge.eval:`` block names.
@@ -497,6 +581,10 @@ def llm_service_from_config(config: dict | None, *, where: str) -> LLMService[An
 def ollama_service(config: dict) -> LLMService[Any]:
     """Build a local Ollama LLM service from the ``judge:`` config.
 
+    With :data:`AUTO_START_OLLAMA` on (the ``pipecat eval`` CLI turns it on),
+    a local server that is not running is started first, and the model's
+    presence verified, by :func:`ensure_ollama`.
+
     An ``extra:`` mapping goes to the model as request parameters, which is
     how ``reasoning_effort: none`` reaches a thinking model. The default
     model comes with the extras it needs; a named model gets only the extras
@@ -510,6 +598,8 @@ def ollama_service(config: dict) -> LLMService[Any]:
         extra = dict(DEFAULT_OLLAMA_JUDGE_EXTRA) if model is None else {}
 
     base_url = config.get("endpoint") or "http://localhost:11434/v1"
+    if AUTO_START_OLLAMA:
+        ensure_ollama(base_url, model or DEFAULT_OLLAMA_JUDGE_MODEL)
     return OLLamaLLMService(
         base_url=base_url,
         settings=OLLamaLLMService.Settings(
