@@ -44,6 +44,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
     OutputTransportReadyFrame,
     PlaybackMarkFrame,
+    PlaybackMarkReachedFrame,
     SpeechOutputAudioRawFrame,
     SpriteFrame,
     StartFrame,
@@ -194,7 +195,7 @@ class BaseOutputTransport(FrameProcessor):
         # Nothing more will play, so marks still waiting go on ahead of the EndFrame.
         for mark, task in list(self._playback_marks.values()):
             await self.cancel_task(task)
-            await self.push_frame(mark)
+            await self._playback_mark_reached(mark)
         self._playback_marks.clear()
 
     async def cancel(self, frame: CancelFrame):
@@ -345,7 +346,7 @@ class BaseOutputTransport(FrameProcessor):
         """Push a playback mark on once the user has heard the audio before it."""
         reached = await self.write_playback_mark(frame)
         if reached is None:
-            await self.push_frame(frame)
+            await self._playback_mark_reached(frame)
             return
         task = self.create_task(
             self._push_playback_mark(frame, reached), name=f"{self}::playback_mark"
@@ -361,7 +362,12 @@ class BaseOutputTransport(FrameProcessor):
                 f"{PLAYBACK_MARK_TIMEOUT_SECS}s, pushing it on"
             )
         self._playback_marks.pop(frame.id, None)
+        await self._playback_mark_reached(frame)
+
+    async def _playback_mark_reached(self, frame: PlaybackMarkFrame):
+        """Push a playback mark on, and report upstream that playback reached it."""
         await self.push_frame(frame)
+        await self.push_frame(PlaybackMarkReachedFrame(mark=frame), FrameDirection.UPSTREAM)
 
     def _supports_native_dtmf(self) -> bool:
         """Override in transport implementations that support native DTMF.

@@ -66,6 +66,7 @@ from pipecat.frames.frames import (
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
     LLMThoughtTextFrame,
+    PlaybackMarkReachedFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     ServiceMetadataFrame,
@@ -80,6 +81,7 @@ from pipecat.frames.frames import (
     UserBackchannelFrame,
     UserFileRawFrame,
     UserImageRawFrame,
+    UserMuteFrame,
     UserMuteStartedFrame,
     UserMuteStoppedFrame,
     UserSpeakingFrame,
@@ -648,6 +650,10 @@ class LLMUserAggregator(LLMContextAggregator):
     occur while a user turn is active and pushes the final aggregation when the
     user turn is finished.
 
+    While the user is muted, their speech is dropped. They are muted while any
+    of the user mute strategies says so, and from a ``UserMuteFrame(mute=True)``
+    until a ``UserMuteFrame(mute=False)`` after it has played.
+
     Event handlers available:
 
     - on_user_turn_started: Called when the user turn starts
@@ -786,6 +792,10 @@ class LLMUserAggregator(LLMContextAggregator):
             self._disable_empty_user_turn_recovery()
 
         self._user_is_muted = False
+        # The UserMuteFrames on their way to be played, by frame id, and
+        # whether the last one played muted the user.
+        self._user_mute_requests: dict[int, bool] = {}
+        self._user_mute_played = False
         self._user_turn_start_timestamp = ""
         # One-shot guard: whether the first realtime LLM service metadata frame
         # has been handled this session — see _handle_llm_service_metadata.
@@ -916,6 +926,8 @@ class LLMUserAggregator(LLMContextAggregator):
             direction: The direction of frame flow in the pipeline.
         """
         await super().process_frame(frame, direction)
+
+        self._track_user_mute_requests(frame, direction)
 
         if await self._maybe_mute_frame(frame):
             return
@@ -1372,6 +1384,22 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._user_turn_controller.stop()
         await self._user_idle_controller.stop()
 
+    def _track_user_mute_requests(self, frame: Frame, direction: FrameDirection):
+        """Follow each UserMuteFrame from here until it has played.
+
+        The user is muted while a request to mute them is on its way to be
+        played, and while the last request played was to mute them. So two
+        pairs queued back to back keep the user muted throughout.
+        """
+        if isinstance(frame, UserMuteFrame) and direction == FrameDirection.DOWNSTREAM:
+            self._user_mute_requests[frame.id] = frame.mute
+        elif isinstance(frame, PlaybackMarkReachedFrame) and isinstance(frame.mark, UserMuteFrame):
+            self._user_mute_requests.pop(frame.mark.id, None)
+            self._user_mute_played = frame.mark.mute
+
+    def _user_mute_requested(self) -> bool:
+        return self._user_mute_played or any(self._user_mute_requests.values())
+
     async def _maybe_mute_frame(self, frame: Frame):
         # Lifecycle frames should never be muted and should not trigger mute
         # state changes. Evaluating mute strategies on StartFrame would
@@ -1402,7 +1430,7 @@ class LLMUserAggregator(LLMContextAggregator):
         if should_mute_frame:
             logger.trace(f"{frame.name} suppressed - user currently muted")
 
-        should_mute_next_time = False
+        should_mute_next_time = self._user_mute_requested()
         for s in self._params.user_mute_strategies:
             should_mute_next_time |= await s.process_frame(frame)
 

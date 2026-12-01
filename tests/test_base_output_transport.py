@@ -32,6 +32,7 @@ from pipecat.frames.frames import (
     MixerControlFrame,
     OutputAudioRawFrame,
     PlaybackMarkFrame,
+    PlaybackMarkReachedFrame,
     StartFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -967,8 +968,27 @@ def _pushed_marks(transport) -> list[PlaybackMarkFrame]:
     ]
 
 
+def _reported_marks(transport) -> list[tuple[PlaybackMarkFrame, FrameDirection]]:
+    return [
+        (call.args[0].mark, call.args[1])
+        for call in transport.push_frame.call_args_list
+        if isinstance(call.args[0], PlaybackMarkReachedFrame)
+    ]
+
+
 class TestBaseOutputTransportPlaybackMarks(unittest.IsolatedAsyncioTestCase):
     """A playback mark goes on once the user has heard the audio before it."""
+
+    async def test_mark_is_reported_upstream_as_it_goes_on(self):
+        transport = await _make_transport()
+        try:
+            mark = PlaybackMarkFrame()
+            await transport.process_frame(mark, FrameDirection.DOWNSTREAM)
+
+            await _until(lambda: _reported_marks(transport) == [(mark, FrameDirection.UPSTREAM)])
+            self.assertEqual(_pushed_marks(transport), [mark])
+        finally:
+            await transport.cancel(CancelFrame())
 
     async def test_mark_goes_on_after_the_audio_before_it_is_written(self):
         transport = await _make_transport()

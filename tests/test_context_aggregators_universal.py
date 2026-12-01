@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import unittest
+from dataclasses import dataclass
 
 from loguru import logger
 
@@ -18,6 +19,7 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    ControlFrame,
     EndFrame,
     Frame,
     FunctionCallCancelFrame,
@@ -46,6 +48,8 @@ from pipecat.frames.frames import (
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
     LLMThoughtTextFrame,
+    PlaybackMarkFrame,
+    PlaybackMarkReachedFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     SpeechControlParamsFrame,
@@ -59,6 +63,7 @@ from pipecat.frames.frames import (
     UserBackchannelFrame,
     UserFileRawFrame,
     UserImageRawFrame,
+    UserMuteFrame,
     UserMuteStartedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -143,7 +148,106 @@ class EndAfterTurnStop(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+@dataclass
+class PlayMarkFrame(ControlFrame):
+    """Tells ``HeldPlayback`` to play the oldest playback mark it holds."""
+
+
+class HeldPlayback(FrameProcessor):
+    """Stands in for the output transport, holding each playback mark until a ``PlayMarkFrame``.
+
+    Playing a mark pushes it on and reports upstream that playback reached it,
+    as the output transport does.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._marks: list[PlaybackMarkFrame] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, PlaybackMarkFrame):
+            self._marks.append(frame)
+        elif isinstance(frame, PlayMarkFrame):
+            mark = self._marks.pop(0)
+            await self.push_frame(mark)
+            await self.push_frame(PlaybackMarkReachedFrame(mark=mark), FrameDirection.UPSTREAM)
+        else:
+            await self.push_frame(frame, direction)
+
+
+def user_speech() -> list[Frame]:
+    return [
+        VADUserStartedSpeakingFrame(),
+        VADUserStoppedSpeakingFrame(),
+        TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
+        SleepFrame(),
+    ]
+
+
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
+    def _log_mutes_and_turns(self, user_aggregator: LLMUserAggregator) -> list[str]:
+        events: list[str] = []
+
+        @user_aggregator.event_handler("on_user_mute_started")
+        async def on_user_mute_started(aggregator):
+            events.append("muted")
+
+        @user_aggregator.event_handler("on_user_mute_stopped")
+        async def on_user_mute_stopped(aggregator):
+            events.append("unmuted")
+
+        @user_aggregator.event_handler("on_user_turn_started")
+        async def on_user_turn_started(aggregator, strategy):
+            events.append("turn")
+
+        return events
+
+    async def test_user_mute_frame_mutes_until_the_unmute_has_played(self):
+        user_aggregator = LLMUserAggregator(LLMContext())
+        events = self._log_mutes_and_turns(user_aggregator)
+
+        frames_to_send = [
+            UserMuteFrame(mute=True),
+            UserMuteFrame(mute=False),
+            SleepFrame(),
+            # The unmute hasn't played yet, so the user isn't heard.
+            *user_speech(),
+            PlayMarkFrame(),
+            PlayMarkFrame(),
+            SleepFrame(),
+            *user_speech(),
+        ]
+        await run_test(Pipeline([user_aggregator, HeldPlayback()]), frames_to_send=frames_to_send)
+
+        self.assertEqual(events, ["muted", "unmuted", "turn"])
+
+    async def test_user_mute_frames_back_to_back_keep_the_user_muted_until_the_last_has_played(
+        self,
+    ):
+        user_aggregator = LLMUserAggregator(LLMContext())
+        events = self._log_mutes_and_turns(user_aggregator)
+
+        frames_to_send = [
+            UserMuteFrame(mute=True),
+            UserMuteFrame(mute=False),
+            UserMuteFrame(mute=True),
+            UserMuteFrame(mute=False),
+            SleepFrame(),
+            # The first pair has played, the second hasn't.
+            PlayMarkFrame(),
+            PlayMarkFrame(),
+            SleepFrame(),
+            *user_speech(),
+            PlayMarkFrame(),
+            PlayMarkFrame(),
+            SleepFrame(),
+            *user_speech(),
+        ]
+        await run_test(Pipeline([user_aggregator, HeldPlayback()]), frames_to_send=frames_to_send)
+
+        self.assertEqual(events, ["muted", "unmuted", "turn"])
+
     async def test_llm_run(self):
         context = LLMContext()
 

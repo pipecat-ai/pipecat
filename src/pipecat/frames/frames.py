@@ -1760,6 +1760,21 @@ class BotSpeakingFrame(SystemFrame):
 
 
 @dataclass
+class PlaybackMarkReachedFrame(SystemFrame):
+    """Frame reporting upstream that playback has reached a playback mark.
+
+    Pushed upstream by the BaseOutputTransport as it pushes a
+    :class:`PlaybackMarkFrame` on, so the processors before the transport know
+    the user has heard the audio queued before the mark.
+
+    Parameters:
+        mark: The playback mark playback reached.
+    """
+
+    mark: PlaybackMarkFrame
+
+
+@dataclass
 class MetricsFrame(SystemFrame):
     """Frame containing performance metrics data.
 
@@ -2906,14 +2921,41 @@ class PlaybackMarkFrame(ControlFrame):
     said before. A transport whose peer reports playback, such as a telephony
     provider that echoes marks back, pushes it when the peer says playback
     reached it; any other transport pushes it once the audio before it has
-    been written. Without an output transport, it flows on like any other
-    frame.
+    been written. As it pushes the mark on, the transport reports it upstream
+    with a :class:`PlaybackMarkReachedFrame`. Without an output transport, it
+    flows on like any other frame.
 
     Subclass it for a frame that must act after the user has heard the bot.
     It is uninterruptible, so the user talking over the bot can't drop it.
     """
 
     interruptible: bool = field(default=False, init=False)
+
+
+@dataclass
+class UserMuteFrame(PlaybackMarkFrame):
+    """Frame to mute or unmute the user, in step with what the bot says.
+
+    The user aggregator mutes the user as soon as a ``UserMuteFrame(mute=True)``
+    passes it, and keeps them muted until a ``UserMuteFrame(mute=False)`` after
+    it has played: being a playback mark, it goes past the output transport
+    only once the user has heard the audio queued before it. Put what the user
+    must hear in full, such as a disclosure, between the two::
+
+        await worker.queue_frames(
+            [UserMuteFrame(mute=True), TTSSpeakFrame(disclosure), UserMuteFrame(mute=False)]
+        )
+
+    While the user is muted, the user aggregator drops their speech, as it
+    does when a user mute strategy mutes them. An interruption that doesn't
+    come from the user can still cut the bot off, so make the speech
+    uninterruptible too if nothing may.
+
+    Parameters:
+        mute: Whether to mute (True) or unmute (False) the user.
+    """
+
+    mute: bool
 
 
 # Covariant so a bare ``ServiceUpdateSettingsFrame`` annotation still accepts the
