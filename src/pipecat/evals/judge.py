@@ -179,10 +179,9 @@ from pipecat.classifiers.llm.classifier import LLMClassifier
 from pipecat.evals.services import (
     classifier_from_config,
     llm_service_from_config,
-    run_schema_inference,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.llm_service import LLMService
+from pipecat.services.llm_service import LLMService, run_schema_inference
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.security.redaction import redact_secrets

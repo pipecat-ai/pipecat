@@ -31,9 +31,9 @@ from loguru import logger
 
 from pipecat.evals.scenario import _load_mapping
 from pipecat.evals.scenario_config import _DEFAULT_JUDGE
-from pipecat.evals.services import llm_service_from_config, run_schema_inference
+from pipecat.evals.services import llm_service_from_config
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.llm_service import LLMService
+from pipecat.services.llm_service import LLMService, run_schema_inference
 
 KINDS = ("scripted", "simulation", "both")
 REPLAY_NAME = "replay"
