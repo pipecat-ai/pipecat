@@ -65,11 +65,14 @@ check the verdict against, not how the classifier reached it. The classifier's
 verdict always stands.
 
 **A local LLM.** The explainer, and the caller in simulations, run `gemma4:12b`
-on [Ollama](https://ollama.com). Install Ollama, start it, and pull the model:
+on [Ollama](https://ollama.com). Install Ollama and pull the model:
 
 ```sh
 ollama pull gemma4:12b
 ```
+
+`pipecat eval` starts the server itself when it is not running (and leaves it
+running); a missing model fails fast with the pull command.
 
 Its config sets `reasoning_effort: none`. `gemma4` can think before answering,
 but we only read its JSON answer, so thinking just makes each call slower.

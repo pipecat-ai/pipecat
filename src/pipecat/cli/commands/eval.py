@@ -35,6 +35,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from pipecat.evals import services as eval_services
 from pipecat.evals.authoring import (
     KINDS,
     DraftError,
@@ -147,6 +148,10 @@ def _eval_callback() -> None:
     dotted path (a module kept beside the scenarios) imports under the
     ``pipecat`` console script exactly as under ``python -m pipecat.evals``.
 
+    Turns on Ollama auto-start: building an Ollama judge or persona starts a
+    local server that is not running and verifies the model is pulled (see
+    :func:`pipecat.evals.services.ensure_ollama`).
+
     Also anchors the subcommand structure: typer treats ``run`` and ``suite``
     as explicit subcommands rather than collapsing a single command into a
     flat app.
@@ -155,6 +160,7 @@ def _eval_callback() -> None:
     cwd = os.getcwd()
     if cwd not in sys.path and "" not in sys.path:
         sys.path.insert(0, cwd)
+    eval_services.AUTO_START_OLLAMA = True
 
 
 def _supports_color() -> bool:
