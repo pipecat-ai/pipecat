@@ -761,6 +761,9 @@ class PipelineWorker(BaseWorker):
     def add_observer(self, observer: BaseObserver):
         """Add an observer to monitor pipeline execution.
 
+        An observer added while the pipeline runs is set up before it gets any
+        event. Adding an observer that is already added has no effect.
+
         Args:
             observer: The observer to add to the pipeline monitoring.
         """
