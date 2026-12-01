@@ -578,6 +578,246 @@ async def test_sip_attended_transfer_setup_failure_leaves_active_call_alone():
     consult.disconnect.assert_awaited_once()
 
 
+TRANSFER_EVENTS = ["on_attended_transfer_answered", "on_attended_transfer_failed"]
+AGENT_PAYLOAD = {
+    "sessionId": "8",
+    "sipCallId": "agent-abc",
+    "direction": "out",
+    "origin": "sip:1001@example.com",
+    "destination": "sip:9196@example.com",
+}
+
+
+async def _started_transfer(**settings):
+    """A transport in a call, with a steered attended transfer started."""
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.flush_tx = Mock()
+    connection.attended_transfer = AsyncMock()
+    connection.resume = AsyncMock()
+    consult = _fake_consult()
+    connection.consult_connection = Mock(return_value=consult)
+    events = record_events(transport, TRANSFER_EVENTS)
+    settings = {"toEndPoint": "sip:9196@example.com", **settings}
+    assert await transport.sip_start_attended_transfer(settings) is None
+    return transport, connection, consult, events
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_calls_the_target_and_stays_with_the_caller():
+    headers = {"X-Case": "1234"}
+    transport, connection, consult, events = await _started_transfer(sipHeaders=headers)
+
+    consult.connect.assert_awaited_once()
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=headers)
+    consult.wait_established.assert_not_awaited()  # returns while the target rings
+    assert transport._media_connection() is connection
+    assert events == []
+
+    # One transfer at a time, whichever form asks.
+    busy = "an attended transfer is already in progress"
+    assert await transport.sip_start_attended_transfer({"toEndPoint": "sip:1@x.com"}) == busy
+    assert await transport.sip_attended_transfer({"toEndPoint": "sip:1@x.com"}) == busy
+    connection.consult_connection.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_refuses_bad_settings_before_calling():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.consult_connection = Mock()
+
+    start = transport.sip_start_attended_transfer
+    assert await start({}) == "Can't transfer SIP call if 'toEndPoint' is not set"
+    assert await start({"sessionId": "999", "toEndPoint": "sip:1@x.com"}) == "no such session"
+    error = await start({"toEndPoint": "sip:1@x.com", "sipHeaders": {"X-Case": "1\r\n2"}})
+    assert "single line of text" in error
+    connection.consult_connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_reports_a_call_that_cannot_be_placed():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    consult = _fake_consult()
+    consult.dial = AsyncMock(side_effect=RuntimeError("not connected"))
+    connection.consult_connection = Mock(return_value=consult)
+
+    error = await transport.sip_start_attended_transfer({"toEndPoint": "sip:9196@example.com"})
+
+    assert "not connected" in error
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_answered_is_reported_once():
+    transport, connection, consult, events = await _started_transfer()
+
+    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await settle()
+
+    expected = {"sessionId": "8", "sipCallId": "agent-abc", "destination": "sip:9196@example.com"}
+    assert events == [("on_attended_transfer_answered", (expected,))]
+    assert transport._media_connection() is connection  # the bot chooses when to move
+
+
+@pytest.mark.asyncio
+async def test_brief_attended_transfer_moves_the_pipeline_to_the_target():
+    transport, connection, consult, events = await _started_transfer()
+
+    # Valid before the target answers.
+    assert await transport.sip_brief_attended_transfer() is None
+    assert transport._media_connection() is consult
+    assert transport._unheard_connection() is connection
+    connection.flush_tx.assert_called_once()  # speech queued for the caller is dropped
+
+    assert await transport.sip_brief_attended_transfer() is None  # already there
+    connection.flush_tx.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_steps_need_a_transfer_in_progress():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+
+    none = "no attended transfer is in progress"
+    assert await transport.sip_brief_attended_transfer() == none
+    assert await transport.sip_complete_attended_transfer() == none
+    assert await transport.sip_cancel_attended_transfer() == none
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_connects_the_caller_and_the_target():
+    transport, connection, consult, events = await _started_transfer()
+
+    # Not before the target has answered.
+    assert (
+        await transport.sip_complete_attended_transfer() == "the transfer target has not answered"
+    )
+    connection.attended_transfer.assert_not_awaited()
+
+    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport.sip_brief_attended_transfer()
+
+    async def splice(agent):
+        # The target's call closes by protocol while the splice runs.
+        await transport._on_agent_closed(consult, {**AGENT_PAYLOAD, "reason": "replaced"})
+
+    connection.attended_transfer = AsyncMock(side_effect=splice)
+    assert await transport.sip_complete_attended_transfer() is None
+    await settle()
+
+    connection.attended_transfer.assert_awaited_once_with(consult)
+    connection.resume.assert_not_awaited()
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+    assert transport._media_connection() is connection
+    assert [name for name, _ in events] == ["on_attended_transfer_answered"]
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_refused_returns_to_the_caller():
+    transport, connection, consult, events = await _started_transfer()
+    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport.sip_brief_attended_transfer()
+    connection.attended_transfer = AsyncMock(side_effect=RuntimeError("501 Not implemented"))
+
+    error = await transport.sip_complete_attended_transfer()
+    await settle()
+
+    assert "501 Not implemented" in error
+    connection.resume.assert_awaited_once()  # the splice left the caller on hold
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+    assert transport._media_connection() is connection
+    # The returned error is the report; no event repeats it.
+    assert [name for name, _ in events] == ["on_attended_transfer_answered"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_attended_transfer_drops_the_target_and_returns_to_the_caller():
+    transport, connection, consult, events = await _started_transfer()
+    await transport.sip_brief_attended_transfer()
+    consult.flush_tx = Mock()
+
+    assert await transport.sip_cancel_attended_transfer() is None
+    # The target's call closes because this side hung up: not a failure.
+    await transport._on_agent_closed(consult, {**AGENT_PAYLOAD, "reason": "Rejected by user"})
+    await settle()
+
+    consult.disconnect.assert_awaited_once()
+    consult.flush_tx.assert_called_once()
+    assert transport._agent is None
+    assert transport._media_connection() is connection
+    assert events == []
+    # A new transfer can start.
+    assert await transport.sip_start_attended_transfer({"toEndPoint": "sip:1@x.com"}) is None
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_target_not_answering_is_reported():
+    transport, connection, consult, events = await _started_transfer()
+
+    failure = {"sessionId": "8", "error": "CallBusy", "message": "486 Busy Here"}
+    await transport._on_agent_failed(consult, failure)
+    # The stack reports the same call closing afterwards.
+    await transport._on_agent_closed(consult, {"sessionId": "8", "reason": "486 Busy Here"})
+    await settle()
+
+    expected = {"sessionId": "8", "errorMsg": "486 Busy Here"}
+    assert events == [("on_attended_transfer_failed", (expected,))]
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_target_hanging_up_returns_to_the_caller():
+    transport, connection, consult, events = await _started_transfer()
+    await transport._on_agent_established(consult, AGENT_PAYLOAD)
+    await transport.sip_brief_attended_transfer()
+
+    await transport._on_agent_closed(consult, {**AGENT_PAYLOAD, "reason": "Connection reset"})
+    await settle()
+
+    assert [name for name, _ in events] == [
+        "on_attended_transfer_answered",
+        "on_attended_transfer_failed",
+    ]
+    assert events[1][1][0]["errorMsg"] == "Connection reset"
+    assert transport._media_connection() is connection
+    consult.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_caller_hanging_up_ends_the_call_to_the_transfer_target():
+    transport, connection, consult, events = await _started_transfer()
+    await transport.sip_brief_attended_transfer()
+    stopped = record_events(transport, ["on_dialin_stopped"])
+
+    await transport._on_call_closed(connection, {**IN_PAYLOAD, "reason": "", "established": True})
+    await settle()
+
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+    assert events == []  # the caller's own close is the report
+    assert [name for name, _ in stopped] == ["on_dialin_stopped"]
+
+
+@pytest.mark.asyncio
+async def test_leaving_ends_an_attended_transfer_in_progress():
+    transport, connection, consult, events = await _started_transfer()
+
+    await transport._before_leave()
+
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+
+
 @pytest.mark.asyncio
 async def test_transfer_close_reports_transferred_reason():
     # A completed transfer closes the active call; the connection flags it from the

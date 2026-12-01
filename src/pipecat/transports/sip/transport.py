@@ -619,7 +619,9 @@ class SIPTransport(BaseTransport):
         # the transfer target. The pipeline hears and speaks to one call
         # at a time: the caller's, or the target's while the bot briefs it.
         self._agent: SIPConnection | None = None
+        self._agent_answered = False
         self._on_agent_leg = False
+        self._completing_transfer = False
 
         # The call's video geometry must match what the base sender
         # produces; align the (not yet connected) connection with the
@@ -656,6 +658,8 @@ class SIPTransport(BaseTransport):
         self._register_event_handler("on_participant_left")
         self._register_event_handler("on_participant_updated")
         self._register_event_handler("on_call_quality_stats")
+        self._register_event_handler("on_attended_transfer_answered")
+        self._register_event_handler("on_attended_transfer_failed")
 
         connection.add_event_handler("connected", self._on_connected)
         connection.add_event_handler("disconnected", self._on_disconnected)
@@ -926,21 +930,9 @@ class SIPTransport(BaseTransport):
         Returns:
             An error description, or None on success.
         """
-        settings = settings or {}
-        session_id = (
-            settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
-        )
-        if not session_id:
-            return "Can't transfer SIP call if 'sessionId' is not set"
-        if session_id != self._connection.session_id:
-            return "no such session"
-        to_end_point = settings.get("toEndPoint")
-        if not to_end_point:
-            return "Can't transfer SIP call if 'toEndPoint' is not set"
-        try:
-            sip_headers = _validate_headers(settings.get("sipHeaders"))
-        except ValueError as e:
-            return str(e)
+        to_end_point, sip_headers, error = self._attended_transfer_target(settings)
+        if error:
+            return error
         # The consult leg is a sibling connection on the same account (a shared,
         # already-registered UA); it is dialed, spliced, and torn down entirely
         # within this call, so the bot never addresses it directly.
@@ -980,6 +972,205 @@ class SIPTransport(BaseTransport):
             await consult.disconnect()
         except Exception as e:
             logger.debug(f"{self} consult leg teardown: {e}")
+
+    def _attended_transfer_target(self, settings) -> tuple[str, dict | None, str | None]:
+        """Check an attended transfer's settings: ``(toEndPoint, sipHeaders, error)``."""
+        settings = settings or {}
+        session_id = (
+            settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
+        )
+        if not session_id:
+            return "", None, "Can't transfer SIP call if 'sessionId' is not set"
+        if session_id != self._connection.session_id:
+            return "", None, "no such session"
+        to_end_point = settings.get("toEndPoint")
+        if not to_end_point:
+            return "", None, "Can't transfer SIP call if 'toEndPoint' is not set"
+        try:
+            sip_headers = _validate_headers(settings.get("sipHeaders"))
+        except ValueError as e:
+            return "", None, str(e)
+        if self._agent is not None:
+            return "", None, "an attended transfer is already in progress"
+        return to_end_point, sip_headers, None
+
+    async def sip_start_attended_transfer(self, settings) -> str | None:
+        """Start an attended transfer the bot steers: call the transfer target.
+
+        The first step of a transfer in which the bot can speak to the
+        target before the caller is connected, and can call the transfer
+        off. Unlike :meth:`sip_attended_transfer`, which runs to the end
+        by itself, the steps are the bot's to take:
+
+        1. This method places the call to the target and returns at
+           once. The pipeline stays with the caller, so the bot keeps
+           talking while the target rings.
+        2. ``on_attended_transfer_answered`` reports that the target
+           picked up; ``on_attended_transfer_failed`` that it did not,
+           or hung up later.
+        3. :meth:`sip_brief_attended_transfer` moves the pipeline to the
+           target. The caller hears hold music meanwhile.
+        4. :meth:`sip_complete_attended_transfer` connects the caller to
+           the target and ends the bot's part, or
+           :meth:`sip_cancel_attended_transfer` drops the target and
+           returns the pipeline to the caller.
+
+        A target that does not answer within the stack's 30 seconds
+        fails the transfer. A caller who hangs up ends the call to the
+        target too. Like every REFER-based transfer, completing needs a
+        far end that processes REFER with Replaces.
+
+        Args:
+            settings: ``toEndPoint`` (the target URI); optional
+                ``sessionId`` (the call to transfer; defaults to the
+                active call) and ``sipHeaders`` (header names to string
+                values), sent on the call to the target so it has the
+                call's context when it rings.
+
+        Returns:
+            An error description, or None once the target is being called.
+        """
+        to_end_point, sip_headers, error = self._attended_transfer_target(settings)
+        if error:
+            return error
+        agent = self._connection.consult_connection()
+        agent.add_event_handler("call_established", self._on_agent_established)
+        agent.add_event_handler("call_failed", self._on_agent_failed)
+        agent.add_event_handler("call_closed", self._on_agent_closed)
+        self._agent = agent
+        self._agent_answered = False
+        try:
+            await agent.connect()
+            if sip_headers:
+                await agent.dial(to_end_point, headers=sip_headers)
+            else:
+                await agent.dial(to_end_point)
+        except Exception as e:
+            await self._end_attended_transfer()
+            return str(e)
+        return None
+
+    async def sip_brief_attended_transfer(self) -> str | None:
+        """Move the pipeline to the transfer target; the caller waits.
+
+        From here the pipeline hears and speaks to the target of the
+        transfer :meth:`sip_start_attended_transfer` started, until the
+        transfer is completed, cancelled or fails. Speech still queued
+        for the caller is dropped, so call this once the bot has
+        finished speaking to them.
+
+        Valid before the target answers: the caller waits from then on,
+        and the pipeline is already on the target's call when it picks
+        up. There is no way back to the caller that keeps the target
+        ringing; cancel the transfer and start it again.
+
+        Returns:
+            An error description, or None on success.
+        """
+        if self._agent is None:
+            return "no attended transfer is in progress"
+        self._set_pipeline_leg(on_agent=True)
+        return None
+
+    async def sip_complete_attended_transfer(self) -> str | None:
+        """Connect the caller to the transfer target and leave.
+
+        Sends a REFER with a Replaces header on the caller's call. On
+        success both of the transport's calls close and the caller's
+        close is reported with reason ``"transferred"``. When the far
+        end refuses, the call to the target is dropped and the pipeline
+        is back on the caller's call.
+
+        Returns:
+            An error description, or None on success.
+        """
+        agent = self._agent
+        if agent is None:
+            return "no attended transfer is in progress"
+        if self._completing_transfer:
+            return "the attended transfer is already being completed"
+        if not self._agent_answered:
+            return "the transfer target has not answered"
+        self._completing_transfer = True
+        error = None
+        try:
+            await self._connection.attended_transfer(agent)
+        except Exception as e:
+            error = str(e)
+            # attended_transfer holds the caller's call before the REFER; a
+            # refused splice leaves it on hold, so resume it.
+            if self._connection.has_active_call:
+                try:
+                    await self._connection.resume()
+                except Exception as resume_error:
+                    logger.debug(f"{self} resume after failed transfer: {resume_error}")
+        finally:
+            await self._end_attended_transfer()
+            self._completing_transfer = False
+        return error
+
+    async def sip_cancel_attended_transfer(self) -> str | None:
+        """Call an attended transfer off and return to the caller.
+
+        Ends the call to the transfer target, whether it has answered or
+        still rings, and puts the pipeline back on the caller's call.
+
+        Returns:
+            An error description, or None on success.
+        """
+        if self._agent is None:
+            return "no attended transfer is in progress"
+        if self._completing_transfer:
+            return "the attended transfer is already being completed"
+        await self._end_attended_transfer()
+        return None
+
+    def _set_pipeline_leg(self, on_agent: bool):
+        if on_agent == self._on_agent_leg:
+            return
+        # Speech already written for the party the pipeline is leaving
+        # would otherwise play on after the move.
+        self._media_connection().flush_tx()
+        self._on_agent_leg = on_agent
+
+    async def _end_attended_transfer(self):
+        """Drop the call to the transfer target; the pipeline is back with the caller."""
+        agent = self._agent
+        if agent is None:
+            return
+        self._set_pipeline_leg(on_agent=False)
+        # Forget the target's call first: the events its teardown raises
+        # are then no longer this transfer's.
+        self._agent = None
+        self._agent_answered = False
+        await self._teardown_consult(agent)
+
+    def _attended_transfer_data(self, data: dict) -> dict:
+        return {k: data[k] for k in ("sessionId", "sipCallId", "destination") if k in data}
+
+    async def _on_agent_established(self, connection, data: dict):
+        if connection is not self._agent or self._agent_answered:
+            return
+        self._agent_answered = True
+        await self._call_event_handler(
+            "on_attended_transfer_answered", self._attended_transfer_data(data)
+        )
+
+    async def _on_agent_failed(self, connection, data: dict):
+        await self._fail_attended_transfer(connection, data, data.get("message", ""))
+
+    async def _on_agent_closed(self, connection, data: dict):
+        await self._fail_attended_transfer(connection, data, data.get("reason", ""))
+
+    async def _fail_attended_transfer(self, connection, data: dict, message: str):
+        # While the transfer is being completed the target's call closes by
+        # protocol, and sip_complete_attended_transfer reports the outcome.
+        if connection is not self._agent or self._completing_transfer:
+            return
+        await self._end_attended_transfer()
+        failed = self._attended_transfer_data(data)
+        failed["errorMsg"] = message
+        await self._call_event_handler("on_attended_transfer_failed", failed)
 
     async def request_keyframe(self):
         """Ask the far end for a video keyframe (SIP-only addition).
@@ -1067,6 +1258,7 @@ class SIPTransport(BaseTransport):
         return {"id": data.get("sessionId"), "info": {"userName": user_name}}
 
     async def _before_leave(self):
+        await self._end_attended_transfer()
         if self._left:
             return
         self._left = True
@@ -1125,6 +1317,9 @@ class SIPTransport(BaseTransport):
             await self._input.push_frame(ClientConnectedFrame())
 
     async def _on_call_closed(self, connection, data: dict):
+        if not self._completing_transfer:
+            # The caller is gone; nobody is left to transfer.
+            await self._end_attended_transfer()
         await self._call_event_handler("on_call_state_updated", "closed")
         # Next call on this transport gets its own on_first_participant_joined.
         self._other_participant_has_joined = False
