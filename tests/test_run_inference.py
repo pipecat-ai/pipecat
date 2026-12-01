@@ -114,6 +114,68 @@ async def test_openai_run_inference_client_exception():
             await service.run_inference(mock_context)
 
 
+async def _run_inference_token_limits(service, max_tokens):
+    """Run inference with a mocked client and return the token limits the request sets."""
+    service._client = AsyncMock()
+    mock_response = MagicMock()
+    mock_response.choices = [MagicMock()]
+    mock_response.choices[0].message.content = "summary"
+    service._client.chat.completions.create.return_value = mock_response
+
+    await service.run_inference(
+        LLMContext(messages=[{"role": "user", "content": "Summarize."}]), max_tokens=max_tokens
+    )
+
+    sent = service._client.chat.completions.create.call_args.kwargs
+    return {
+        k: v
+        for k, v in sent.items()
+        if k in ("max_tokens", "max_completion_tokens") and v is not OPENAI_NOT_GIVEN
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured,expected",
+    [
+        ({"max_tokens": 150}, {"max_tokens": 2000}),
+        ({"max_completion_tokens": 150}, {"max_completion_tokens": 2000}),
+        ({"max_tokens": 150, "max_completion_tokens": 150}, {"max_completion_tokens": 2000}),
+        ({}, {"max_completion_tokens": 2000}),
+    ],
+)
+async def test_openai_run_inference_max_tokens_replaces_configured_limit(configured, expected):
+    """The max_tokens override replaces the configured limit, so one limit is sent."""
+    with patch.object(OpenAILLMService, "create_client"):
+        service = OpenAILLMService(
+            settings=OpenAILLMService.Settings(model="gpt-4.1", **configured)
+        )
+
+    assert await _run_inference_token_limits(service, max_tokens=2000) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [{"max_tokens": 150}, {}])
+async def test_deepseek_run_inference_max_tokens_override(configured):
+    """A service whose requests carry only max_tokens gets the override there."""
+    with patch.object(DeepSeekLLMService, "create_client"):
+        service = DeepSeekLLMService(
+            api_key="test-key", settings=DeepSeekLLMService.Settings(**configured)
+        )
+
+    assert await _run_inference_token_limits(service, max_tokens=2000) == {"max_tokens": 2000}
+
+
+@pytest.mark.asyncio
+async def test_openai_run_inference_without_max_tokens_keeps_configured_limit():
+    with patch.object(OpenAILLMService, "create_client"):
+        service = OpenAILLMService(
+            settings=OpenAILLMService.Settings(model="gpt-4.1", max_tokens=150)
+        )
+
+    assert await _run_inference_token_limits(service, max_tokens=None) == {"max_tokens": 150}
+
+
 @pytest.mark.asyncio
 async def test_openrouter_run_inference_converts_developer_messages_to_user():
     """Test OpenRouter requests convert developer messages for broad model compatibility."""
