@@ -199,11 +199,11 @@ class FlowPipeline:
 
     Two pass-through processors sit between the LLM and the assistant
     aggregator, so a frame the LLM pushes reaches the aggregator some steps of
-    the event loop later, as in a bot. A test waits for a state of the flow
-    with :meth:`until`, never for a time.
+    the event loop later, as in a bot. ``tts`` takes the first one's place. A
+    test waits for a state of the flow with :meth:`until`, never for a time.
     """
 
-    def __init__(self, **llm_kwargs: Any):
+    def __init__(self, *, tts: FrameProcessor | None = None, **llm_kwargs: Any):
         self.llm = ScriptedLLM(**llm_kwargs)
         self.context = LLMContext()
         aggregators = LLMContextAggregatorPair(self.context)
@@ -212,7 +212,7 @@ class FlowPipeline:
                 [
                     aggregators.user(),
                     self.llm,
-                    PassThrough(),
+                    tts or PassThrough(),
                     PassThrough(),
                     aggregators.assistant(),
                 ]
