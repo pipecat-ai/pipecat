@@ -558,6 +558,24 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
             await flow_manager.initialize()
             mock_logger.assert_called_once()
 
+    async def test_initialized(self):
+        flow_manager = FlowManager(
+            worker=self.mock_worker,
+            llm=self.mock_llm,
+            context_aggregator=self.mock_context_aggregator,
+        )
+        seen = []
+
+        @flow_manager.event_handler("on_node_entered")
+        async def on_node_entered(flow_manager, entered):
+            seen.append(flow_manager.initialized)
+
+        self.assertFalse(flow_manager.initialized)
+        async with asyncio.timeout(1):
+            await flow_manager.initialize(self.sample_node)
+        self.assertTrue(flow_manager.initialized)
+        self.assertEqual(seen, [True])
+
     async def test_register_action(self):
         """Test registering custom actions."""
         flow_manager = FlowManager(

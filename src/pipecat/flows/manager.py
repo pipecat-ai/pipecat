@@ -410,6 +410,21 @@ class FlowManager(BaseObject):
         return self._current_node
 
     @property
+    def initialized(self) -> bool:
+        """Whether :meth:`initialize` has been called.
+
+        It is already true while the initial node is being entered, so the
+        code entering it can set nodes, and false again if entering that node
+        fails. Once it is true, :meth:`initialize` does nothing and nodes are
+        set with :meth:`set_node_from_config`.
+
+        Returns:
+            True once :meth:`initialize` has been called, unless entering its
+            initial node failed.
+        """
+        return self._initialized
+
+    @property
     def worker(self) -> PipelineWorker:
         """Access the pipeline worker instance for frame queueing.
 
