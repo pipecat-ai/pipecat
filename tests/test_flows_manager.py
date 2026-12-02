@@ -18,6 +18,7 @@ The tests use unittest.IsolatedAsyncioTestCase for async support and
 include mocked dependencies for PipelineTask and LLM services.
 """
 
+import asyncio
 import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -46,7 +47,9 @@ from tests.flows_test_helpers import (
     assert_tts_speak_frames_queued,
     get_advertised_tool_handlers,
     get_advertised_tools,
+    make_function,
     make_mock_worker,
+    make_node,
 )
 
 
@@ -1165,6 +1168,83 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         # writes nothing to the (possibly shared) context.
         self.assertIsNone(flow_manager._pending_transition)
         self.mock_worker.queue_frames.assert_not_called()
+
+    async def _start_with_finish_and_lookup(self, lookup):
+        """A manager at ``start``, whose ``finish`` moves to ``next``, and a way to call them.
+
+        The returned ``call(name)`` runs a function and gives its result's properties.
+        """
+        flow_manager = FlowManager(
+            worker=self.mock_worker,
+            llm=self.mock_llm,
+            context_aggregator=self.mock_context_aggregator,
+        )
+
+        async def finish(args, flow_manager):
+            return None, make_node("next")
+
+        start = make_node(
+            "start", functions=[make_function("finish", finish), make_function("lookup", lookup)]
+        )
+        async with asyncio.timeout(1):
+            await flow_manager.initialize(start)
+        handlers = get_advertised_tool_handlers(self.mock_worker)
+
+        async def call(name):
+            result_callback = AsyncMock()
+            async with asyncio.timeout(1):
+                await handlers[name](
+                    FunctionCallParams(
+                        function_name=name,
+                        tool_call_id=name,
+                        arguments={},
+                        llm=None,
+                        pipeline_worker=self.mock_worker,
+                        context=None,
+                        result_callback=result_callback,
+                    )
+                )
+            return result_callback.call_args.kwargs.get("properties")
+
+        return flow_manager, call
+
+    async def test_other_calls_hold_a_transition_and_their_results_run_no_llm(self):
+        """A handler still running, or a call the aggregator has in progress, holds a transition.
+
+        The call's result, or its error, doesn't run the LLM at the node being left.
+        """
+        in_progress = PropertyMock()
+        type(self.mock_assistant_aggregator).has_function_calls_in_progress = in_progress
+
+        async def lookup(args, flow_manager):
+            running.set()
+            await release.wait()
+            if fails:
+                raise RuntimeError("lookup failed")
+            return {"status": "found"}, None
+
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                in_progress.return_value = False
+                running, release = asyncio.Event(), asyncio.Event()
+                flow_manager, call = await self._start_with_finish_and_lookup(lookup)
+                lookup_call = asyncio.create_task(call("lookup"))
+                async with asyncio.timeout(1):
+                    await running.wait()
+                    await (await call("finish")).on_context_updated()
+                # The aggregator hasn't heard of the call yet.
+                self.assertEqual(flow_manager.current_node, "start")
+
+                in_progress.return_value = True
+                release.set()
+                async with asyncio.timeout(1):
+                    properties = await lookup_call
+                    self.assertFalse(properties.run_llm)
+                    await properties.on_context_updated()
+                    self.assertEqual(flow_manager.current_node, "start")
+                    in_progress.return_value = False
+                    await properties.on_context_updated()
+                self.assertEqual(flow_manager.current_node, "next")
 
     @patch("pipecat.flows.manager.LLMRunFrame")
     async def test_completion_timing(self, mock_llm_run_frame):
