@@ -15,9 +15,10 @@ from pipecat.utils.text.transforms._minus import minus_before, say_minus
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # Matches integers and decimals, with optional thousand separators. A dotted
-# sequence such as a version ("1.2.3") or an IP address is not a decimal, so no
-# part of it matches.
-_NUMBER_RE = re.compile(r"(?<!\d\.)\b(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b(?!\.\d)")
+# sequence such as a version ("1.2.3") or an IP address is not a decimal, and a
+# clock time ("9:05") or ratio ("3:1") is not two numbers, so no part of either
+# matches.
+_NUMBER_RE = re.compile(r"(?<!\d[.:])\b(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b(?![.:]\d)")
 
 _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 
