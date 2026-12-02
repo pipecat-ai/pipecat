@@ -25,9 +25,9 @@ import warnings
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-from pipecat.flows.actions import ActionManager
+from pipecat.flows.actions import ActionFinishedFrame, ActionManager, FunctionActionFrame
 from pipecat.flows.exceptions import ActionError
-from pipecat.frames.frames import Frame, InterruptionFrame, TTSSpeakFrame
+from pipecat.frames.frames import BotStoppedSpeakingFrame, Frame, InterruptionFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, WorkerParams
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -79,6 +79,17 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
         # Verify built-in action handlers are registered
         self.assertIn("tts_say", self.action_manager._action_handlers)
         self.assertIn("end_conversation", self.action_manager._action_handlers)
+
+    def test_keeps_frame_types_the_worker_already_watches(self):
+        worker = PipelineWorker(Pipeline([]), cancel_on_idle_timeout=False)
+        worker.set_reached_downstream_filter((TTSSpeakFrame,))
+
+        ActionManager(worker, self.mock_flow_manager)
+
+        self.assertEqual(
+            set(worker.reached_downstream_types),
+            {TTSSpeakFrame, ActionFinishedFrame, FunctionActionFrame, BotStoppedSpeakingFrame},
+        )
 
     async def test_tts_action(self):
         """Test basic TTS action execution."""
