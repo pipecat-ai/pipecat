@@ -18,6 +18,7 @@ Try: "what's the weather in Lisbon?", then keep talking while it looks.
 
 Requirements:
 
+- DEEPGRAM_API_KEY
 - CARTESIA_API_KEY
 - OPENAI_API_KEY
 """
@@ -33,8 +34,8 @@ from pipecat.pipeline.llm_with_backend import LLMWithBackend
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.cartesia.stt import CartesiaSTTService
 from pipecat.services.cartesia.tts import CartesiaTTSService
+from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.workers.llm import BackendLLMWorker
@@ -68,7 +69,7 @@ async def bot(runner_args: RunnerArguments):
 
     agent = CascadeVoiceAgent(
         transport=transport,
-        stt=CartesiaSTTService(api_key=os.environ["CARTESIA_API_KEY"]),
+        stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
         llm=LLMWithBackend(
             frontend=OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"]),
             backend=BackendLLMWorker(

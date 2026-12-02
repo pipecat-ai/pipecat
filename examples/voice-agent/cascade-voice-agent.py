@@ -15,6 +15,7 @@ Try: "what's the weather in Lisbon?"
 
 Requirements:
 
+- DEEPGRAM_API_KEY
 - CARTESIA_API_KEY
 - OPENAI_API_KEY
 - Optional: krisp_audio and KRISP_VIVA_FILTER_MODEL_PATH, for noise reduction
@@ -27,8 +28,8 @@ from dotenv import load_dotenv
 from pipecat.agents import CascadeVoiceAgent
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.cartesia.stt import CartesiaSTTService
 from pipecat.services.cartesia.tts import CartesiaTTSService
+from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.workers.runner import WorkerRunner
@@ -51,7 +52,7 @@ async def bot(runner_args: RunnerArguments):
 
     agent = CascadeVoiceAgent(
         transport=transport,
-        stt=CartesiaSTTService(api_key=os.environ["CARTESIA_API_KEY"]),
+        stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
         llm=OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"]),
         tts=CartesiaTTSService(
             api_key=os.environ["CARTESIA_API_KEY"],
