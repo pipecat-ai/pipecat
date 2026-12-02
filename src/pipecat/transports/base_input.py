@@ -14,6 +14,7 @@ import asyncio
 
 from loguru import logger
 
+from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -123,6 +124,19 @@ class BaseInputTransport(FrameProcessor):
             The sample rate in Hz.
         """
         return self._sample_rate
+
+    @property
+    def audio_in_filter(self) -> BaseAudioFilter | None:
+        """The filter applied to input audio, from ``TransportParams.audio_in_filter``.
+
+        Set it before the transport starts, as the filter is started with the
+        transport at the input sample rate.
+        """
+        return self._params.audio_in_filter
+
+    @audio_in_filter.setter
+    def audio_in_filter(self, audio_filter: BaseAudioFilter | None):
+        self._params.audio_in_filter = audio_filter
 
     async def _answer_image_requests(self, requests: list[UserImageRequestFrame], error: str):
         """Complete image requests that no frame will answer, with an error.
