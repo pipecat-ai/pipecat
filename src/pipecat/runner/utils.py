@@ -526,34 +526,34 @@ def _default_transport_params(transport_key: str) -> Any:
     Returns:
         The transport's parameter class, with audio input and output enabled.
     """
-    audio = {"audio_in_enabled": True, "audio_out_enabled": True}
+    params_class: type[TransportParams] = TransportParams
     if transport_key == "daily":
         from pipecat.transports.daily.transport import DailyParams
 
-        return DailyParams(**audio)
-    if transport_key == "livekit":
+        params_class = DailyParams
+    elif transport_key == "livekit":
         from pipecat.transports.livekit.transport import LiveKitParams
 
-        return LiveKitParams(**audio)
-    if transport_key == "eval":
+        params_class = LiveKitParams
+    elif transport_key == "eval":
         from pipecat.evals.transport import EvalTransportParams
 
-        return EvalTransportParams(**audio)
-    if transport_key == "sip":
+        params_class = EvalTransportParams
+    elif transport_key == "sip":
         from pipecat.transports.sip.transport import SIPParams
 
-        return SIPParams(**audio)
-    if transport_key == "vonage":
+        params_class = SIPParams
+    elif transport_key == "vonage":
         from pipecat.transports.vonage.video_connector import (
             VonageVideoConnectorTransportParams,
         )
 
-        return VonageVideoConnectorTransportParams(**audio)
-    if transport_key in ("websocket", "twilio", "telnyx", "plivo", "exotel"):
+        params_class = VonageVideoConnectorTransportParams
+    elif transport_key in ("websocket", "twilio", "telnyx", "plivo", "exotel"):
         from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 
-        return FastAPIWebsocketParams(**audio)
-    return TransportParams(**audio)
+        params_class = FastAPIWebsocketParams
+    return params_class(audio_in_enabled=True, audio_out_enabled=True)
 
 
 def _get_transport_params(transport_key: str, transport_params: dict[str, Callable] | None) -> Any:
