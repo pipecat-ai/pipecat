@@ -28,7 +28,7 @@ import asyncio
 import inspect
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -38,7 +38,7 @@ import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.flows.actions import ActionError, ActionManager
+from pipecat.flows.actions import _ENTERING, ActionError, ActionManager
 from pipecat.flows.adapters import LLMAdapter
 from pipecat.flows.exceptions import (
     FlowError,
@@ -117,11 +117,44 @@ class _NodeChange:
         node_id: Name of the node to enter.
         config: Configuration of the node to enter.
         via: Name of the function whose call asked for the move, if any.
+        leaving: For a move a function asked for, the node the flow was at
+            when the function returned.
+        visit: For a move a function asked for, that visit to ``leaving``.
+            The move is dropped unless the flow is still on it when the move
+            is made, so a later visit to the same node doesn't take it.
     """
 
     node_id: str
     config: NodeConfig
     via: str | None = None
+    leaving: str | None = None
+    visit: object | None = None
+
+
+@dataclass(eq=False)
+class _NodeEntry:
+    """A node change in progress: a node being entered, then each change kept meanwhile.
+
+    Parameters:
+        initial: Whether initialize() asked for it. If its first node isn't
+            entered, the manager is uninitialized again.
+        next_node: The change to make once the node being entered is.
+        entered: Whether the first node of the change has been entered.
+        llm_run_skipped: Whether the node entered last gave up its LLM run
+            for ``next_node``.
+        passes: How many nodes in a row were entered without an LLM run.
+    """
+
+    initial: bool = False
+    next_node: _NodeChange | None = None
+    entered: bool = False
+    llm_run_skipped: bool = False
+    passes: int = 0
+
+
+# Nodes one node change can pass through, entering each without an LLM run,
+# before it is taken for a loop.
+_MAX_PASSES = 32
 
 
 class FlowManager(BaseObject):
@@ -149,6 +182,13 @@ class FlowManager(BaseObject):
     there in two cases: a function that returned before the move was asked
     for has run it already, and a call that times out asks for a run as it is
     cancelled, which is made as well as the new node's.
+
+    Node changes are made one at a time: one asked for while a node is being
+    entered, the move a function returned included, waits for that entry to
+    finish, its post-actions included. A function's move is dropped if by then
+    the flow has left the node it was at when the function returned. A change
+    asked for by the code entering the node is made right after the entry
+    instead; see :meth:`set_node_from_config`.
 
     Event handlers available:
 
@@ -239,7 +279,6 @@ class FlowManager(BaseObject):
         self._pending_transition: _NodeChange | None = None
         # Handlers running now, which the assistant aggregator may not have heard of yet.
         self._calls_running = 0
-        self._transition_tasks: set[asyncio.Task] = set()
         self._context_strategy = context_strategy or ContextStrategyConfig(
             strategy=ContextStrategy.APPEND
         )
@@ -250,6 +289,15 @@ class FlowManager(BaseObject):
         self._current_functions: set[str] = set()  # Track registered functions
         self._current_function_metadata: dict[str, dict[str, Any]] = {}
         self._current_node: str | None = None
+        # A new object for each node entered, so a visit is told from a later one.
+        self._visit: object | None = None
+
+        # Node changes are made one at a time; see _change_node.
+        self._node_change_lock = asyncio.Lock()
+        self._entry: _NodeEntry | None = None
+        self._node_change_tasks: set[asyncio.Task] = set()
+        # Set as the worker's on_pipeline_finished handlers run; see _pipeline_finished.
+        self._pipeline_ended = False
 
         self._showed_deprecation_warning_for_role_messages = False
         self._showed_deprecation_warning_for_reset_with_summary = False
@@ -265,7 +313,7 @@ class FlowManager(BaseObject):
             assistant.add_event_handler(
                 "on_function_calls_settled", self._on_function_calls_settled
             )
-            worker.add_event_handler("on_pipeline_finished", self._on_pipeline_finished)
+        worker.event_handler("on_pipeline_finished")(self._on_pipeline_finished)
 
     @property
     def state(self) -> dict[str, Any]:
@@ -411,7 +459,12 @@ class FlowManager(BaseObject):
                 the flow will start at this node immediately.
 
         Raises:
-            ~pipecat.flows.FlowInitializationError: If initialization fails.
+            ~pipecat.flows.FlowInitializationError: If entering the initial
+                node fails, which leaves the manager uninitialized, or if a
+                node change asked for during that entry fails (see
+                :meth:`set_node_from_config`), which leaves it initialized, at
+                the initial node. Also, changing nothing, if the pipeline has
+                finished.
 
         Examples:
             Initialize with an initial node::
@@ -428,23 +481,29 @@ class FlowManager(BaseObject):
                 )
                 await flow_manager.initialize()
         """
+        if self._pipeline_finished:
+            raise FlowInitializationError("Can't initialize: the pipeline has finished")
         if self._initialized:
             logger.warning(f"{self.__class__.__name__} already initialized")
             return
 
         try:
-            self._initialized = True
-            logger.debug(f"Initialized {self.__class__.__name__}")
-
             # Set initial node if provided (otherwise initial node
             # will be set later via set_node_from_config())
-            if initial_node:
-                node_name = get_or_generate_node_name(initial_node)
-                logger.debug(f"Setting initial node: {node_name}")
-                await self._set_node(node_name, initial_node)
+            change = (
+                _NodeChange(get_or_generate_node_name(initial_node), initial_node)
+                if initial_node
+                else None
+            )
+            self._initialized = True
+            logger.debug(f"Initialized {self.__class__.__name__}")
+            if change is not None:
+                logger.debug(f"Setting initial node: {change.node_id}")
+                # If the node isn't entered, the entry makes the manager uninitialized
+                # again, even once this call is cancelled.
+                await self._change_node(change, entry=_NodeEntry(initial=True))
 
         except Exception as e:
-            self._initialized = False
             raise FlowInitializationError(f"Failed to initialize flow: {str(e)}") from e
 
     def get_current_context(self) -> list[dict]:
@@ -626,7 +685,11 @@ class FlowManager(BaseObject):
                     # Edge function: transition to the returned node.
                     node = cast(NodeConfig, next_node)
                     self._pending_transition = _NodeChange(
-                        get_or_generate_node_name(node), node, via=name
+                        get_or_generate_node_name(node),
+                        node,
+                        via=name,
+                        leaving=self._current_node,
+                        visit=self._visit,
                     )
                 if self._pending_transition:
                     properties = properties_while_transition_waits()
@@ -659,14 +722,42 @@ class FlowManager(BaseObject):
         """
         if not self._pending_transition:
             return
-        task = self._worker.create_task(self._check_and_execute_transition(), "flow_transition")
-        self._transition_tasks.add(task)
-        task.add_done_callback(self._transition_tasks.discard)
+        self._start_node_change(self._check_and_execute_transition(), "flow_transition")
+
+    def _start_node_change(self, change: Coroutine[Any, Any, None], name: str) -> None:
+        """Make a node change in a task of the worker's, cancelled if the pipeline finishes."""
+        task = self._worker.create_task(change, name)
+        self._node_change_tasks.add(task)
+        task.add_done_callback(self._node_change_tasks.discard)
 
     async def _on_pipeline_finished(self, worker: PipelineWorker, frame: Frame) -> None:
-        """Cancel transitions still entering their node, whose actions can no longer finish."""
-        for task in list(self._transition_tasks):
-            await self._worker.cancel_task(task)
+        """Cancel node changes still to be made, whose actions can no longer finish.
+
+        Each is cancelled once, before any is awaited, so none waiting its turn
+        starts and none is cancelled again while it cleans up. A change asked
+        for later, as by an action the pipeline's end releases, isn't made.
+        """
+        self._pipeline_ended = True
+        tasks = list(self._node_change_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=1.0)
+            for task in pending:
+                logger.warning(f"{task.get_name()}: timed out waiting for task to cancel")
+
+    @property
+    def _pipeline_finished(self) -> bool:
+        """Whether the pipeline has finished, so no node change is made.
+
+        Either counts: the worker runs its ``on_pipeline_finished`` handlers
+        before it says it has finished, and can finish without running them,
+        as when its setup times out.
+        """
+        worker = self._worker
+        return self._pipeline_ended or (
+            isinstance(worker, PipelineWorker) and worker.has_finished()
+        )
 
     def _function_calls_in_progress(self) -> bool:
         """Whether a Flows handler is running or the assistant aggregator has a call in progress."""
@@ -690,7 +781,7 @@ class FlowManager(BaseObject):
         """Execute the stored transition."""
         try:
             logger.debug(f"Transition to function-returned node: {change.node_id}")
-            await self._set_node(change.node_id, change.config, via=change.via)
+            await self._change_node(change)
         except Exception as e:
             logger.error(f"Error executing transition: {str(e)}")
             raise
@@ -734,7 +825,29 @@ class FlowManager(BaseObject):
     async def set_node_from_config(self, node_config: NodeConfig) -> None:
         """Set up a new conversation node and transition to it.
 
-        Used to manually transition between nodes in a flow.
+        Used to manually transition between nodes in a flow. Cancelling the
+        call doesn't stop the change; the pipeline finishing does.
+
+        Node changes are made one at a time. A call made while another node is
+        being entered waits for that entry to finish, its post-actions
+        included, and returns once its own node is entered.
+
+        A call made by the code entering a node (a pre- or post-action, an
+        ``on_node_entered`` handler, or a task one of them started) returns at
+        once: the change is kept and made right after the entry in progress,
+        so ``current_node`` hasn't changed yet when the call returns, and an
+        error entering the node is raised to whoever asked for the entry in
+        progress. If that code asks more than once, the last change asked for
+        wins. A change asked for before the node's LLM run is queued, by a
+        pre-action or an ``on_node_entered`` handler, takes the place of that
+        run, which the node gets after all if the change fails. Once 32 nodes
+        in a row have been entered this way without an LLM run, the next kept
+        change fails, as a loop.
+
+        The handler of a ``function`` action never waits for the change it
+        asks for, since entering a node waits for ongoing actions, the
+        handler's own among them. A node being entered keeps the change as
+        above; with none, the change is made once the handler has ended.
 
         Args:
             node_config: Configuration for the new node.
@@ -743,7 +856,85 @@ class FlowManager(BaseObject):
             ~pipecat.flows.FlowTransitionError: If manager not initialized.
             ~pipecat.flows.FlowError: If node setup fails.
         """
-        await self._set_node(get_or_generate_node_name(node_config), node_config)
+        await self._change_node(_NodeChange(get_or_generate_node_name(node_config), node_config))
+
+    async def _change_node(self, change: _NodeChange, *, entry: _NodeEntry | None = None) -> None:
+        """Make a node change once the one in progress has finished.
+
+        A change asked for from inside the entry in progress, or by a
+        ``function`` action's handler, is kept and made later instead. See
+        :meth:`set_node_from_config`. A function's move is dropped if the flow
+        has left the node it was at when the function returned.
+
+        Args:
+            change: The change to make.
+            entry: The record of the entry this makes.
+        """
+        function_action = self._action_manager._running_function_action()
+        if self._entry is not None and (self._entry in _ENTERING.get() or function_action):
+            self._entry.next_node = change
+            return
+        if function_action:
+            function_action.after = lambda: self._start_node_change(
+                self._change_node(change), "flow_node_change"
+            )
+            return
+        # Made in a task, so cancelling the caller doesn't stop it. Not a worker
+        # task: one logs its error instead of raising it, and needs the worker running.
+        task = asyncio.create_task(self._make_node_change(change, entry))
+        self._node_change_tasks.add(task)
+        task.add_done_callback(self._node_change_tasks.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._log_node_change_error)
+            raise
+
+    @staticmethod
+    def _log_node_change_error(task: asyncio.Task) -> None:
+        """Log the error of a node change that its cancelled caller can't raise."""
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error(f"Node change failed: {error}")
+
+    async def _make_node_change(self, change: _NodeChange, entry: _NodeEntry | None) -> None:
+        """Make ``change`` once the change in progress has finished."""
+        async with self._node_change_lock:
+            if self._pipeline_finished:
+                logger.debug(f"Not moving to node {change.node_id}: the pipeline has finished")
+                return
+            if change.via is not None and change.visit is not self._visit:
+                logger.debug(
+                    f"Not moving to node {change.node_id}: the flow left node {change.leaving} "
+                    f"before {change.via}'s move was made"
+                )
+                return
+            entry = self._entry = entry or _NodeEntry()
+            token = _ENTERING.set((*_ENTERING.get(), entry))
+            try:
+                await self._set_node(change.node_id, change.config, via=change.via)
+                entry.entered = True
+                # Not after the pipeline's end, as when code caught the entry's cancel.
+                while (kept := entry.next_node) and not self._pipeline_finished:
+                    entry.next_node = None
+                    if entry.passes >= _MAX_PASSES:
+                        raise FlowError(
+                            f"Not entering node {kept.node_id}: {entry.passes} nodes in a "
+                            "row were entered without an LLM run"
+                        )
+                    # A loop of nodes passed through mustn't hold the event loop.
+                    await asyncio.sleep(0)
+                    await self._set_node(kept.node_id, kept.config, via=kept.via)
+            except Exception:
+                if entry.initial and not entry.entered:
+                    # Here, not in initialize(), which may no longer be waiting.
+                    self._initialized = False
+                if entry.llm_run_skipped:
+                    # The node the flow is at gave up its run for a change not made.
+                    await self._worker.queue_frames([LLMRunFrame()])
+                raise
+            finally:
+                _ENTERING.reset(token)
+                self._entry = None
 
     @staticmethod
     def _node_entered_data(entered: NodeEntered) -> RTVI.FlowNodeEnteredMessageData:
@@ -822,7 +1013,8 @@ class FlowManager(BaseObject):
         4. Update LLM context with messages and tools
         5. Update state (current node and functions)
         6. Call ``on_node_entered`` handlers and tell an RTVI client
-        7. Trigger LLM completion with new context
+        7. Trigger LLM completion with new context, unless a node change
+           asked for during this entry is to follow it
         8. Execute post-actions (if any)
 
         Args:
@@ -928,6 +1120,7 @@ class FlowManager(BaseObject):
                 parent=node_config.get("parent"),
             )
             self._current_node = node_id
+            self._visit = object()
             self._current_functions = new_functions
             self._current_function_metadata = new_function_metadata
 
@@ -938,7 +1131,12 @@ class FlowManager(BaseObject):
 
             # Trigger completion with new context
             respond_immediately = node_config.get("respond_immediately", True)
-            if respond_immediately:
+            entry = self._entry
+            skip_llm_run = respond_immediately and entry is not None and entry.next_node is not None
+            if entry is not None:
+                entry.llm_run_skipped = skip_llm_run
+                entry.passes = 0 if respond_immediately and not skip_llm_run else entry.passes + 1
+            if respond_immediately and not skip_llm_run:
                 await self._worker.queue_frames([LLMRunFrame()])
 
             # Execute post-actions if any
