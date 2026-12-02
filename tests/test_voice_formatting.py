@@ -714,6 +714,21 @@ class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("a 5-10kgs bag", "*"), "a 5 to 10 kilograms bag")
         self.assertEqual(await expand_units("1 kgs left", "*"), "1 kilogram left")
 
+    async def test_time_abbreviations_not_read_inside_words(self):
+        for text in ("5 minor issues", "3 seconds", "2 hours", "1 in 5", "5 minimum", "7 section"):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), text)
+
+    async def test_time_abbreviations_in_rates(self):
+        self.assertEqual(await expand_units("5 kms/h", "*"), "5 kilometers per hour")
+        self.assertEqual(await expand_units("30 sec/min", "*"), "30 seconds per minute")
+
+    async def test_time_abbreviation_singular_and_case(self):
+        self.assertEqual(await expand_units("1 min left", "*"), "1 minute left")
+        self.assertEqual(await expand_units("1 hr", "*"), "1 hour")
+        self.assertEqual(await expand_units("5 Mins", "*"), "5 minutes")
+        self.assertEqual(await expand_units("2.5 hrs", "*"), "2.5 hours")
+
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
     async def test_simple_email(self):
