@@ -146,8 +146,8 @@ class ActionManager:
         self._register_action("end_conversation", self._handle_end_action)
         self._register_action("function", self._handle_function_action)
 
-        # Add pipeline observation
-        worker.set_reached_downstream_filter(
+        # Added to, not replacing, the filters other code sets
+        worker.add_reached_downstream_filter(
             (ActionFinishedFrame, FunctionActionFrame, BotStoppedSpeakingFrame)
         )
 
