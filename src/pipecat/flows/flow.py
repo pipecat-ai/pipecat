@@ -15,10 +15,14 @@ config alone, and every transition wired to the node the config names.
 Constructing a flow validates the references the config could not: each
 tool exists and has a valid direct-function signature, each ``function``
 action names a callable. Tool return values are checked at call time against
-the configured-flow contract: a tool returns ``(result, TRANSITION_IN_YAML)``
-and the config decides the next node. ``{{ key }}`` placeholders in prompts
-are left in place; :class:`~pipecat.flows.FlowManager` fills them from its
-state when it enters the node.
+the configured-flow contract: a tool returns its result, alone or as
+``(result, TRANSITION_IN_YAML)``, and the config decides the next node. A
+result of ``None`` is acknowledged to the LLM, and so is a ``NO_RESPONSE`` or
+``TRANSITION_IN_YAML`` returned alone. Any two-item tuple is read as
+``(result, next node)``, so a result that is itself a two-item tuple is
+returned as ``(result, TRANSITION_IN_YAML)``. ``{{ key }}`` placeholders in
+prompts are left in place; :class:`~pipecat.flows.FlowManager` fills them
+from its state when it enters the node.
 
 A config's subflows are flattened before anything is built: a subflow's nodes
 are copied in once for each node that runs it, under the name
@@ -392,40 +396,37 @@ def _retarget(func: "FlowConfig.Function", resolve: Callable[[str], str]) -> "Fl
 def _check_contract(response: Any, name: str, where: str) -> tuple[Any, Any]:
     """Check a tool's return value against the configured-flow contract.
 
-    A tool returns ``(result, TRANSITION_IN_YAML)``, or ``(result, NO_RESPONSE)``
-    to stay on the node without a bot turn.
+    The module docstring gives the contract; ``(result, NO_RESPONSE)`` stays
+    on the node without a bot turn. Returns ``(result, next)``.
     """
+    if response is NO_RESPONSE or response is TRANSITION_IN_YAML:
+        return None, response
     if not isinstance(response, tuple) or len(response) != 2:
-        raise FlowError(
-            f"{where} tool '{name}' must return a (result, next) tuple; "
-            f"got {type(response).__name__}"
-        )
+        return response, TRANSITION_IN_YAML
     result, next_node = response
     if next_node is NO_RESPONSE or next_node is TRANSITION_IN_YAML:
         return result, next_node
     if isinstance(next_node, str):
-        raise FlowError(
-            f"{where} tool '{name}' returned node name '{next_node}', but the flow config "
-            f"decides its transition; return (result, {TRANSITION_IN_YAML!r})"
-        )
-    if next_node is None:
-        raise FlowError(
-            f"{where} tool '{name}' returned None as the next node; in a configured flow "
-            f"return (result, {TRANSITION_IN_YAML!r}) to let the config decide"
-        )
+        problem = f"returned node name '{next_node}'"
+    elif next_node is None:
+        problem = "returned None as the next node"
+    else:
+        problem = f"returned {type(next_node).__name__} as the next node"
     raise FlowError(
-        f"{where} tool '{name}' returned a next node; in a configured flow the config "
-        f"owns transitions, so return (result, {TRANSITION_IN_YAML!r})"
+        f"{where} tool '{name}' {problem}. In a configured flow the config decides the "
+        "next node, and any two-item tuple is read as (result, next node): return the "
+        f"result alone, or return (result, {TRANSITION_IN_YAML!r}) if the result is itself "
+        "a two-item tuple"
     )
 
 
 def _warn_if_annotated_with_node(function: Callable, name: str, where: str) -> None:
     """Log when a tool's return annotation mentions ``NodeConfig``.
 
-    A configured-flow tool returns the ``TRANSITION_IN_YAML`` sentinel in the
-    next-node slot, so an annotation that names ``NodeConfig`` there, including
-    ``NodeConfig | None`` and the ``ConsolidatedFunctionResult`` alias, says the
-    tool was written for a flow built in Python.
+    A configured-flow tool never returns a node, so an annotation that names
+    ``NodeConfig``, including ``NodeConfig | None`` and the
+    ``ConsolidatedFunctionResult`` alias, says the tool was written for a flow
+    built in Python.
     """
     try:
         annotation = inspect.signature(function).return_annotation
@@ -437,5 +438,6 @@ def _warn_if_annotated_with_node(function: Callable, name: str, where: str) -> N
     if "NodeConfig" in text:
         logger.warning(
             f"{where} tool '{name}' is annotated as returning a NodeConfig; "
-            f"in a configured flow it must return (result, {TRANSITION_IN_YAML!r})"
+            "in a configured flow it returns its result alone or as "
+            f"(result, {TRANSITION_IN_YAML!r})"
         )
