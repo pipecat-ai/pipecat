@@ -992,6 +992,22 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
     async def test_indian_scale_abbreviation(self):
         self.assertEqual(await expand_currency("₹1.5cr", "*"), "one point five crore rupees")
 
+    async def test_stacked_scale_words(self):
+        # Large Indian amounts stack scales: a lakh crore is 10^12.
+        self.assertEqual(
+            await expand_currency("₹1.5 lakh crore", "*"), "one point five lakh crore rupees"
+        )
+        self.assertEqual(
+            await expand_currency("₹45 lakh crores", "*"), "forty-five lakh crore rupees"
+        )
+        self.assertEqual(
+            await expand_currency("₹5 lakh crorepati", "*"), "five lakh rupees crorepati"
+        )
+
+    async def test_scale_word_with_lookalike_letters(self):
+        # IGNORECASE matches "ſ" as "s": the word is a scale the table doesn't name.
+        self.assertEqual(await expand_currency("$5 thouſand", "*"), "five thouſand dollars")
+
     async def test_indian_scale_word_in_a_sentence(self):
         self.assertEqual(
             await expand_currency("The flat costs ₹1.5 crore in Pune.", "*"),
