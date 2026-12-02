@@ -150,7 +150,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     llm = OpenAILLMService(
         api_key=os.environ["OPENAI_API_KEY"],
-        system_instruction=system_instruction,
+        settings=OpenAILLMService.Settings(system_instruction=system_instruction),
     )
 
     context = LLMContext(
