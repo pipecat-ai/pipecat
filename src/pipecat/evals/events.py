@@ -561,7 +561,7 @@ class EvalEventStream:
         self._update_bot_transcribed()
         if not text:
             return
-        event = {"type": "response", "text": text}
+        event: dict[str, Any] = {"type": "response", "text": text}
         if self._awaiting_reply:
             self._trace.log(f"stale: bot turn from before the reply {text!r}")
             event["stale"] = True
