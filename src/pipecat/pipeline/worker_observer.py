@@ -127,6 +127,11 @@ class WorkerObserver(BaseObserver):
         Args:
             observer: The observer to remove.
         """
+        # Leave the list before any await, so adding the observer back while
+        # it is cleaned up below takes effect.
+        if observer in self._observers:
+            self._observers.remove(observer)
+
         # If the observer has a proxy, remove it.
         if self._proxies and observer in self._proxies:
             proxy = self._proxies[observer]
@@ -139,10 +144,6 @@ class WorkerObserver(BaseObserver):
                 await self.cancel_task(proxy.task)
             # Shutdown only cleans up the observers in _proxies.
             await observer.cleanup()
-
-        # Remove the observer from the list.
-        if observer in self._observers:
-            self._observers.remove(observer)
 
     async def setup(self, task_manager: BaseTaskManager):
         """Set up a proxy for every managed observer.
