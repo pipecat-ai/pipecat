@@ -1,0 +1,29 @@
+# Wait for the greeting, then ask three FAQ questions. Each must go through the
+# LangGraph agent and come back with what the FAQ says.
+- expect:
+    - event: response
+      eval: "the bot greets the caller or offers to help"
+
+- user: "Can I cancel my booking and get a refund?"
+  expect:
+    - event: function_call
+      calls:
+        - name: ask_travel_support
+    - event: response
+      eval: "the reply says Flexible fares can be cancelled for free up to 24 hours before departure or check-in, or that refunds take 5 to 7 business days"
+
+- user: "How much luggage can I bring?"
+  expect:
+    - event: function_call
+      calls:
+        - name: ask_travel_support
+    - event: response
+      eval: "the reply mentions a carry-on bag up to 7 kilograms or a checked bag for 35 dollars"
+
+- user: "When does online check-in open?"
+  expect:
+    - event: function_call
+      calls:
+        - name: ask_travel_support
+    - event: response
+      eval: "the reply says online check-in opens 24 hours before departure"

@@ -1,0 +1,8 @@
+# Judge on OpenAI instead of the default local Ollama. The factories are in
+# eval_services.py, at the example's root.
+eval:
+  factory: eval_services.openai_llm
+  model: gpt-4.1
+  explainer:
+    factory: eval_services.openai_llm
+    model: gpt-4.1-mini

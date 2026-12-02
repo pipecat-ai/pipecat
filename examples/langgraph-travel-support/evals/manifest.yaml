@@ -1,0 +1,33 @@
+# Evals for the LangGraph travel-support bot.
+#
+# Run from the example's directory, so the harness can import eval_services.py:
+#
+#   uv run python -m pipecat.evals suite evals/manifest.yaml -k script   # scripted only
+#   uv run python -m pipecat.evals suite evals/manifest.yaml             # everything
+
+bots_dir: ..
+scenarios_dir: scenarios
+runs_dir: test-runs
+concurrency: 2
+spawn: "{python} {bot} -t eval --port {port}"
+
+suite:
+  # No graph delay, so these runs stay fast.
+  - bot: bot.py
+    runner_body:
+      data: {slow_delay_secs: 0}
+    scenarios:
+      - text/faq_lookup
+      - text/smalltalk_no_tool
+      - text/unknown_question
+      - text/shared_context
+      - text/model_switch
+      - sim/traveler
+      - audio/faq_lookup
+  - bot: bot.py
+    name: slow-graph
+    runner_body:
+      data: {slow_delay_secs: 10}
+    scenarios:
+      - text/aside_while_waiting
+      - text/wait_reassurance

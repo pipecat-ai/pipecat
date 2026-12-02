@@ -1,0 +1,22 @@
+name: shared_context
+judge: !include ../judge_text.yaml
+scenarios:
+  # The caller says their fare type before asking a question, and never
+  # repeats it. The LangGraph agent gets the conversation along with the
+  # question, so its answer is for the caller's fare, not every fare.
+  - name: text
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller or offers to help"
+      - user: "Hi! I booked a Basic fare to Lisbon for next month."
+        expect:
+          - event: response
+            eval: "the reply acknowledges the trip or offers to help"
+      - user: "Can I cancel it?"
+        expect:
+          - event: function_call
+            calls:
+              - name: ask_travel_support
+          - event: response
+            eval: "the reply says the caller's Basic fare can't be cancelled, and does not tell them they can cancel for free"

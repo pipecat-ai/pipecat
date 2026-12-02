@@ -1,0 +1,13 @@
+name: unknown_question
+judge: !include ../judge_text.yaml
+scenarios:
+  # The FAQ doesn't cover this, so the bot must point to support, not invent a policy.
+  - name: text
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller or offers to help"
+      - user: "What's your policy on bringing a pet on a flight?"
+        expect:
+          - event: response
+            eval: "the reply says it doesn't have that information or points the caller to Wayfare support, and states no pet policy of its own"

@@ -1,0 +1,5 @@
+# The caller's turns are synthesized by Deepgram, so the bot's real VAD and STT run.
+modality: audio
+speech:
+  factory: eval_services.deepgram_tts
+  voice: aura-2-thalia-en

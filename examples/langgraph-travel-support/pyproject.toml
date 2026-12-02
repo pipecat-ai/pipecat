@@ -1,0 +1,16 @@
+[project]
+name = "langgraph-travel-support"
+version = "0.1.0"
+description = "A Pipecat voice agent that hands customer-support questions to a LangGraph agent"
+requires-python = ">=3.11"
+dependencies = [
+    "pipecat-ai[anthropic,daily,deepgram,openai,runner,silero,webrtc]>=1.17.0",
+    "langgraph>=1.2",
+    "langchain-openai>=1.1",
+    "pipecatcloud",
+]
+
+[dependency-groups]
+dev = [
+    "pipecat-ai[evals]>=1.17.0",
+]

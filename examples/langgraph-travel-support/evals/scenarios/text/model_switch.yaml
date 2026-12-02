@@ -1,0 +1,26 @@
+name: model_switch
+judge: !include ../judge_text.yaml
+scenarios:
+  # The caller switches from Claude to GPT mid-call. Both models share one
+  # LLMContext, so GPT knows what the caller told Claude.
+  - name: text
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller or offers to help"
+      - user: "Hi, my name is Priya and I booked a Basic fare to Lisbon."
+        expect:
+          - event: response
+            eval: "the reply acknowledges the caller or their trip"
+      - user: "Please switch to the GPT model."
+        expect:
+          - event: function_call
+            calls:
+              - name: switch_model
+                args: {model: gpt}
+          - event: response
+            eval: "the reply confirms the switch or carries on the conversation"
+      - user: "Which model are you now, and what's my name and where am I flying?"
+        expect:
+          - event: response
+            eval: "the reply says it is GPT (or GPT-4.1 or OpenAI), that the caller's name is Priya, and that they are flying to Lisbon"

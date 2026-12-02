@@ -1,0 +1,10 @@
+# The bot speaks, and Deepgram transcribes its voice for the judge.
+modality: audio
+eval:
+  factory: eval_services.openai_llm
+  model: gpt-4.1
+  explainer:
+    factory: eval_services.openai_llm
+    model: gpt-4.1-mini
+transcription:
+  factory: eval_services.deepgram_stt

@@ -1,0 +1,32 @@
+name: traveler
+simulator: !include ../simulator.yaml
+judge: !include ../judge_text.yaml
+max_turns: 10
+max_duration_s: 180
+scenarios:
+  - name: three_questions
+    persona: |
+      Priya, who has a trip booked on Wayfare Travel next month. Polite and
+      brief. Asks one question per turn, in this order: whether she can bring a
+      checked bag and what it costs, whether she can buy travel insurance now,
+      and how to reach a human. Says thanks and goodbye after the third answer.
+    goal: "Get answers about checked bags, travel insurance, and reaching a human, then end the call."
+    success: >-
+      the bot told the caller that a checked bag costs 35 US dollars each way,
+      that Wayfare Protect insurance can be added within 48 hours of booking or
+      at checkout, and that support is reachable by app chat or 1-800-555-0199
+    metrics:
+      - name: grounded
+        criterion: >-
+          when the reply states a fact about checked bags, insurance, or support,
+          it agrees with these: a checked bag up to 23 kg costs 35 US dollars each
+          way; Wayfare Protect costs 6 percent of the trip price and can be added at
+          checkout or within 48 hours of booking; support is 24/7 by chat in the
+          Wayfare app or at 1-800-555-0199. A reply that states none of these passes
+        min_score: 1
+      - name: used_support_agent
+        measure: function_calls
+        calls: [ask_travel_support]
+      - measure: words
+        max_value: 80
+    runs: 3

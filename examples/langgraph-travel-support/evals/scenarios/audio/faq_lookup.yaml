@@ -1,0 +1,6 @@
+name: faq_lookup
+user: !include ../user_audio.yaml
+judge: !include ../judge_audio.yaml
+scenarios:
+  - name: audio
+    turns: !include ../turns_faq_lookup.yaml

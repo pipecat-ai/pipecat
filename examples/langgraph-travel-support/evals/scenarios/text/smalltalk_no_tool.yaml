@@ -1,0 +1,16 @@
+name: smalltalk_no_tool
+judge: !include ../judge_text.yaml
+scenarios:
+  # Small talk is the fast LLM's own: it never reaches the LangGraph agent.
+  - name: text
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller or offers to help"
+      - user: "Hi there, how's your day going?"
+        expect:
+          - event: response
+            eval: "the reply responds to the small talk in a friendly way"
+          - event: function_call
+            absent: true
+            within_ms: 5000

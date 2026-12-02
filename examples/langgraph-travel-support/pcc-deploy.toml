@@ -1,0 +1,9 @@
+agent_name = "langgraph-travel-support"
+secret_set = "langgraph-travel-support-secrets"
+agent_profile = "agent-1x"
+
+# Scale to zero when idle. Set min_agents = 1 before a live demo to skip the
+# cold start on the first call.
+[scaling]
+    min_agents = 0
+

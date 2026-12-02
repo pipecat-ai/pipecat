@@ -1,0 +1,27 @@
+name: wait_reassurance
+judge: !include ../judge_text.yaml
+scenarios:
+  # The LangGraph agent takes 10 seconds here (runner body slow_delay_secs).
+  # With nothing said for 5 seconds, the bot says on its own that it's still
+  # checking, claiming no answer, and the graph's answer follows.
+  - name: text
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller or offers to help"
+      - user: "How much baggage can I bring?"
+        expect:
+          - event: function_call
+            calls:
+              - name: ask_travel_support
+      # No user turn: the bot's own word while the graph works.
+      - expect:
+          - event: response
+            within_ms: 15000
+            eval: "says, unprompted, that it is still checking, in one or two short sentences, giving no baggage allowance or price and asking nothing"
+            allow_continue: false
+      # No user turn: the graph's answer.
+      - expect:
+          - event: response
+            within_ms: 30000
+            eval: "the reply says a carry-on up to 7 kg is included and a checked bag costs 35 dollars each way"

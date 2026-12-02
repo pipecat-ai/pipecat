@@ -1,0 +1,25 @@
+name: aside_while_waiting
+judge: !include ../judge_text.yaml
+scenarios:
+  # The LangGraph agent takes 10 seconds here (runner body slow_delay_secs).
+  # The caller asks something else meanwhile: the fast LLM answers it without
+  # waiting, and the graph's answer still arrives afterwards.
+  - name: text
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller or offers to help"
+      - user: "Can I change the dates of my trip?"
+        expect:
+          - event: function_call
+            calls:
+              - name: ask_travel_support
+      - user: "While you check, what's your name?"
+        expect:
+          - event: response
+            eval: "the reply answers what the assistant is called or who it is, and does not yet state the date-change policy"
+            allow_continue: false
+      - expect:
+          - event: response
+            eval: "the reply says dates can be changed in My Trips, free for Flexible fares, or with a 50 dollar fee for Basic fares"
+            within_ms: 30000

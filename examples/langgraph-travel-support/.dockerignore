@@ -1,0 +1,5 @@
+.env
+.venv
+evals/
+eval_services.py
+*.md

@@ -1,0 +1,5 @@
+name: faq_lookup
+judge: !include ../judge_text.yaml
+scenarios:
+  - name: text
+    turns: !include ../turns_faq_lookup.yaml
