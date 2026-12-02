@@ -1,4 +1,27 @@
+import asyncio
+import json
+from collections import deque
+from collections.abc import Callable
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
+
+from pipecat.flows.manager import FlowManager
+from pipecat.flows.types import FlowsFunctionSchema, NodeConfig
+from pipecat.frames.frames import (
+    Frame,
+    LLMContextFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
+from pipecat.services.settings import LLMSettings
+from pipecat.workers.runner import WorkerRunner
 
 
 def assert_tts_speak_frames_queued(mock_worker, expected_texts):
@@ -94,3 +117,160 @@ def make_mock_worker():
     mock_worker.event_handler = mock_event_handler
 
     return mock_worker
+
+
+def make_node(name: str, **fields: Any) -> NodeConfig:
+    """A node named ``name`` whose one task message is its name."""
+    return cast(
+        NodeConfig,
+        {"name": name, "task_messages": [{"role": "developer", "content": name}], **fields},
+    )
+
+
+def make_function(name: str, handler: Callable, **options: Any) -> FlowsFunctionSchema:
+    """A function with no parameters, run by ``handler``."""
+    return FlowsFunctionSchema(
+        name=name, description=name, properties={}, required=[], handler=handler, **options
+    )
+
+
+class ScriptedLLM(LLMService):
+    """An LLM whose runs call the functions its script names.
+
+    Each run records the names of the tools it was offered in ``runs`` and
+    calls the functions of the next step of ``script``, if any. A call's id
+    is ``<function>-<run number>``.
+    """
+
+    def __init__(self, **kwargs: Any):
+        super().__init__(
+            settings=LLMSettings(
+                model="scripted",
+                system_instruction=None,
+                temperature=None,
+                max_tokens=None,
+                top_p=None,
+                top_k=None,
+                frequency_penalty=None,
+                presence_penalty=None,
+                seed=None,
+                filter_incomplete_user_turns=None,
+                user_turn_completion_config=None,
+            ),
+            **kwargs,
+        )
+        self.script: deque[list[str]] = deque()
+        self.runs: list[list[str]] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+
+        tools = frame.context.tools
+        self.runs.append([tool.name for tool in tools.standard_tools] if tools else [])
+        calls = self.script.popleft() if self.script else []
+        await self.push_frame(LLMFullResponseStartFrame())
+        await self.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name=name,
+                    tool_call_id=f"{name}-{len(self.runs)}",
+                    arguments={},
+                    context=frame.context,
+                )
+                for name in calls
+            ]
+        )
+        await self.push_frame(LLMFullResponseEndFrame())
+
+
+class PassThrough(FrameProcessor):
+    """Passes every frame on, as the processors between a bot's LLM and its aggregator do."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+
+class FlowPipeline:
+    """A FlowManager on a running pipeline, with a real aggregator pair and a ScriptedLLM.
+
+    Two pass-through processors sit between the LLM and the assistant
+    aggregator, so a frame the LLM pushes reaches the aggregator some steps of
+    the event loop later, as in a bot. A test waits for a state of the flow
+    with :meth:`until`, never for a time.
+    """
+
+    def __init__(self, **llm_kwargs: Any):
+        self.llm = ScriptedLLM(**llm_kwargs)
+        self.context = LLMContext()
+        aggregators = LLMContextAggregatorPair(self.context)
+        self.worker = PipelineWorker(
+            Pipeline(
+                [
+                    aggregators.user(),
+                    self.llm,
+                    PassThrough(),
+                    PassThrough(),
+                    aggregators.assistant(),
+                ]
+            ),
+            cancel_on_idle_timeout=False,
+        )
+        self.flow_manager = FlowManager(
+            worker=self.worker, llm=self.llm, context_aggregator=aggregators
+        )
+        self.entered: list[str] = []
+
+        @self.flow_manager.event_handler("on_node_entered")
+        async def on_node_entered(flow_manager, entered):
+            self.entered.append(entered.node)
+
+        self._runner = WorkerRunner(handle_sigint=False)
+        self._run: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        """Start the pipeline."""
+        await asyncio.wait_for(self._runner.add_workers(self.worker), timeout=2.0)
+        self._run = asyncio.create_task(self._runner.run(auto_end=False))
+
+    async def stop(self) -> None:
+        """Cancel the pipeline and wait for it to end."""
+        if self._run:
+            run, self._run = self._run, None
+            await asyncio.wait_for(self._runner.cancel(), timeout=5.0)
+            await asyncio.wait_for(run, timeout=5.0)
+
+    async def user_says(self, text: str, *script: list[str]) -> None:
+        """Add a user message and run the LLM, whose next runs call the functions of ``script``."""
+        self.llm.script.extend(script)
+        await self.worker.queue_frame(
+            LLMMessagesAppendFrame([{"role": "user", "content": text}], run_llm=True)
+        )
+
+    def result_of(self, name: str) -> Any:
+        """The result in the context of the latest call of ``name``, or None while it has none.
+
+        Only for a call that isn't asynchronous, whose result replaces its
+        ``IN_PROGRESS`` message.
+        """
+        for message in reversed(self.context.get_messages()):
+            if message.get("role") == "tool" and message["tool_call_id"].startswith(f"{name}-"):
+                try:
+                    return json.loads(message["content"])
+                except ValueError:
+                    return None
+        return None
+
+    async def until(self, reached: Callable[[], bool], timeout: float = 2.0) -> None:
+        """Wait until ``reached()`` is true, failing if it isn't within ``timeout`` seconds."""
+        async with asyncio.timeout(timeout):
+            while not reached():
+                await asyncio.sleep(0.005)
+
+    async def settle(self) -> None:
+        """Wait for every frame queued so far, and what they set off, to have gone through."""
+        if not await self.worker.flush_pipeline(timeout=2.0):
+            raise AssertionError("the pipeline didn't settle")
