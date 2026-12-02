@@ -41,7 +41,7 @@ except ModuleNotFoundError as e:
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
 
 _MAX_ERROR_DETAIL = 200
-_STOCK_ERROR = "Sorry, could not call the mcp tool"
+_STOCK_ERROR = "Sorry, could not call the MCP tool"
 
 
 class _NotConnectedError(RuntimeError):
@@ -510,11 +510,11 @@ class MCPClient(BaseObject):
         tool_schema: dict[str, Any],
         handler: Callable | None = None,
     ) -> FunctionSchema:
-        """Convert an mcp tool schema to Pipecat's FunctionSchema format.
+        """Convert an MCP tool schema to Pipecat's FunctionSchema format.
 
         Args:
             tool_name: The name of the tool
-            tool_schema: The mcp tool schema
+            tool_schema: The MCP tool schema
             handler: Optional call handler to attach for LLM auto-registration.
 
         Returns:
@@ -566,7 +566,7 @@ class MCPClient(BaseObject):
 
     async def _run_tool(self, function_name, arguments):
         """Call the tool, returning its results and the error message of a failed call."""
-        logger.debug(f"Calling mcp tool '{function_name}'")
+        logger.debug(f"Calling MCP tool '{function_name}'")
         session = None
         results = None
         error_msg = None
@@ -578,7 +578,7 @@ class MCPClient(BaseObject):
             # goes to the caller, not to the model.
             raise
         except Exception as e:
-            error_msg = f"Error calling mcp tool {function_name}: {_error_detail(e)}"
+            error_msg = f"Error calling MCP tool {function_name}: {_error_detail(e)}"
             logger.error(error_msg)
             if session is not None and _is_connection_lost(e):
                 logger.warning(f"{self} dropping the session that tool '{function_name}' ran on")
