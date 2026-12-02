@@ -304,7 +304,7 @@ class TestNodeChanges(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FlowInitializationError):
             await self.initialize(make_node("a"))
 
-        self.assertTrue(self.flow_manager._initialized)
+        self.assertTrue(self.flow_manager.initialized)
         self.assertEqual(self.flow_manager.current_node, "a")
         self.assertEqual(self.log, ["context a", "entered a", "run"])
         await self.set_node(make_node("b"))
