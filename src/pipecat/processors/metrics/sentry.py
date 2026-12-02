@@ -7,6 +7,7 @@
 """Sentry integration for frame processor metrics."""
 
 import asyncio
+import functools
 
 from loguru import logger
 
@@ -88,6 +89,7 @@ class SentryMetrics(FrameProcessorMetrics):
             self._ttfb_metrics_tx = sentry_sdk.start_transaction(
                 op="ttfb",
                 name=f"TTFB for {self._processor_name()}",
+                start_timestamp=self._start_ttfb_time,
             )
             logger.debug(
                 f"{self} Sentry transaction started (ID: {self._ttfb_metrics_tx.span_id} Name: {self._ttfb_metrics_tx.name})"
@@ -104,10 +106,16 @@ class SentryMetrics(FrameProcessorMetrics):
             Returning the frame is required so ``FrameProcessor.stop_ttfb_metrics``
             can push it downstream to observers.
         """
+        # The base class clears the start when it stops, so read it first.
+        start_time = self._start_ttfb_time
         frame = await super().stop_ttfb_metrics(end_time=end_time)
 
         if self._sentry_available and self._ttfb_metrics_tx:
-            await self._sentry_queue.put(self._ttfb_metrics_tx)
+            if frame:
+                end_timestamp = start_time + self._last_ttfb_time
+                await self._sentry_queue.put(
+                    functools.partial(self._ttfb_metrics_tx.finish, end_timestamp=end_timestamp)
+                )
             self._ttfb_metrics_tx = None
 
         return frame
@@ -143,7 +151,7 @@ class SentryMetrics(FrameProcessorMetrics):
         frame = await super().stop_processing_metrics(end_time=end_time)
 
         if self._sentry_available and self._processing_metrics_tx:
-            await self._sentry_queue.put(self._processing_metrics_tx)
+            await self._sentry_queue.put(self._processing_metrics_tx.finish)
             self._processing_metrics_tx = None
 
         return frame
@@ -152,8 +160,8 @@ class SentryMetrics(FrameProcessorMetrics):
         """Background task handler for completing Sentry transactions."""
         running = True
         while running:
-            tx = await self._sentry_queue.get()
-            if tx:
-                await self.task_manager.get_event_loop().run_in_executor(None, tx.finish)
-            running = tx is not None
+            finish = await self._sentry_queue.get()
+            if finish:
+                await self.task_manager.get_event_loop().run_in_executor(None, finish)
+            running = finish is not None
             self._sentry_queue.task_done()
