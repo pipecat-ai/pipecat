@@ -89,6 +89,11 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._timeout_expired: bool = False
 
     @property
+    def requires_vad(self) -> bool:
+        """This strategy decides from VAD frames, so it needs VAD."""
+        return True
+
+    @property
     def wait_for_transcript(self) -> bool:
         """Whether transcripts gate end-of-turn signalling."""
         return self._wait_for_transcript
