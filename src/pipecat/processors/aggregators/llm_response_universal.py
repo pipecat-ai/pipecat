@@ -1851,6 +1851,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
     - on_assistant_backchannel: Called when the assistant starts saying text of
       type ``backchannel``, such as a ``BotBackchannelFrame``
     - on_summary_applied: Called when a context summarization is applied
+    - on_function_calls_settled: Called when the last function call in progress
+      ends, with its result in the context or cancelled
 
     Example::
 
@@ -1872,6 +1874,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
         @aggregator.event_handler("on_summary_applied")
         async def on_summary_applied(aggregator, summarizer, event: SummaryAppliedEvent):
+            ...
+
+        @aggregator.event_handler("on_function_calls_settled")
+        async def on_function_calls_settled(aggregator):
             ...
 
     """
@@ -1976,6 +1982,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._register_event_handler("on_assistant_thought")
         self._register_event_handler("on_assistant_backchannel")
         self._register_event_handler("on_summary_applied")
+        self._register_event_handler("on_function_calls_settled")
 
     @property
     def has_function_calls_in_progress(self) -> bool:
@@ -2434,6 +2441,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._context_updated_tasks.add(task)
             task.add_done_callback(self._context_updated_task_finished)
 
+        if not self._function_calls_in_progress:
+            await self._call_event_handler("on_function_calls_settled")
+
     async def _maybe_push_context(self) -> None:
         """Decide whether to push a context frame after a function call settles or a message is appended.
 
@@ -2540,6 +2550,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]
+        if not self._function_calls_in_progress:
+            await self._call_event_handler("on_function_calls_settled")
 
         if not frame.run_llm or self._user_speaking:
             return
