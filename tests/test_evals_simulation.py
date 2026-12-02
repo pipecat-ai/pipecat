@@ -303,7 +303,6 @@ from pipecat.evals.judge import JudgeVerdict, RunVerdicts  # noqa: E402
 from pipecat.evals.results import EvalAssertionFailure, EvalTrace  # noqa: E402
 from pipecat.evals.scenario import EvalSimulationMetric  # noqa: E402
 from pipecat.evals.simulation_driver import END_CALL_EVENT, EvalSimulationDriver  # noqa: E402
-from pipecat.evals.simulation_session import EvalSimulationSession  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -410,7 +409,7 @@ def _driver(
     progress_records: list | None = None,
 ):
     trace = EvalTrace()
-    stream = EvalEventStream(bot_audio=simulation.bot_audio, trace=trace, persona=True)
+    stream = EvalEventStream(bot_audio=simulation.bot_audio, trace=trace)
     llm = _FakePersonaLLM()
     client = _FakeClient(stream)
 
@@ -1389,21 +1388,37 @@ class TestInterruptedBotTurn(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([e for e in stream.events_seen if e["type"] == "llm_response"], [])
 
-    async def test_the_session_keeps_every_spoken_turn(self):
-        session = EvalSimulationSession(
-            _simulation(bot_audio=True),
-            "ws://localhost:0",
-            persona_llm=_FakePersonaLLM(),  # type: ignore[arg-type]
-            judge=None,
-        )
-        stream = session._stream
-        await _bot_says(stream, "Yes, on Fridays we're open a bit later, from", cut_by=_INTERRUPTED)
-        await _bot_says(stream, "Sorry, I missed that. On Fridays we're open until eleven.")
+    async def test_a_closing_reply_cut_short_waits_for_the_one_the_bot_starts_over(self):
+        # The bot's turn detection cuts off its reply to the persona's goodbye:
+        # the run ends on the reply it starts over, which the judge sees whole.
+        judge = _FakeConversationJudge(["yes"])
+        driver, stream, llm, _ = _driver(_simulation(bot_audio=True), judge)
+
+        async def conversation():
+            await _bot_says(stream, "Your table is booked.")
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "Great, bye!"})
+            await _end_call(llm, success=True, reason="done")
+            await asyncio.sleep(0.1)
+            await _bot_says(stream, "You're welcome! Your table for four is", cut_by=_INTERRUPTED)
+            await _bot(stream, "user-stopped-speaking")
+            await asyncio.sleep(0.1)
+            await _bot_says(stream, "Sorry about that. See you Friday at seven!")
+
+        task = asyncio.create_task(conversation())
+        await driver.run()
+        await task
+        result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
+        self.assertEqual(result.ended_by, "end_call")
         self.assertEqual(
-            [e["text"] for e in stream.events_seen if e["type"] == "response"],
+            judge.transcript,
             [
-                "Yes, on Fridays we're open a bit later, from",
-                "Sorry, I missed that. On Fridays we're open until eleven.",
+                {"role": "assistant", "content": "Your table is booked."},
+                {"role": "user", "content": "Great, bye!"},
+                {
+                    "role": "assistant",
+                    "content": "You're welcome! Your table for four is "
+                    "Sorry about that. See you Friday at seven!",
+                },
             ],
         )
 

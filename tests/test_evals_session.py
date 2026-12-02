@@ -796,10 +796,14 @@ class TestBotTurn(unittest.IsolatedAsyncioTestCase):
     """The bot's finished spoken turn is the reply only once its LLM has answered the input."""
 
     async def _responses(self, s: EvalEventStream) -> list[str]:
+        """The responses an expectation can match, in order."""
         out = []
-        while not s._queue.empty():
-            out.append(s._queue.get_nowait()["text"])
-        return out
+        while True:
+            try:
+                event = await s.next_event("response", time.monotonic() + 0.01)
+            except TimeoutError:
+                return out
+            out.append(event["text"])
 
     async def test_turn_after_input_and_llm_restart_is_the_reply(self):
         s = _stream(bot_audio=True)

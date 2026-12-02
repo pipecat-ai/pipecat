@@ -1041,8 +1041,8 @@ class EvalClient:
         # bot's turn, so the response comes from the aggregated turn text here
         # (not from a frame at the sink). Transcripts of audio from before an
         # interrupting send never reach it (see _BotSpeechGate); the stream
-        # still holds a turn back until the bot's LLM has answered the send
-        # (see EvalEventStream.bot_turn_stopped).
+        # marks a turn stale until the bot's LLM has answered the send (see
+        # EvalEventStream.bot_turn_stopped).
         @aggregator.event_handler("on_user_turn_started")
         async def _on_user_turn_started(_aggregator, _strategy):
             self._stream.bot_turn_started()
