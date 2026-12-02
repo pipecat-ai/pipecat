@@ -276,6 +276,8 @@ class SmallestSTTService(WebsocketSTTService):
         self._base_url = base_url.rstrip("/")
         self._encoding = encoding
         self._receive_task = None
+        # Finalize requests sent whose ``from_finalize`` reply hasn't arrived yet.
+        self._finalize_inflight = 0
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics."""
@@ -317,10 +319,16 @@ class SmallestSTTService(WebsocketSTTService):
 
         if isinstance(frame, VADUserStoppedSpeakingFrame):
             if self._websocket and self._websocket.state is State.OPEN:
+                # Count the request before sending it: the reply can be processed
+                # while send() is still suspended, and it must find the request.
+                self._finalize_inflight += 1
+                self.request_finalize()
                 try:
                     await self._websocket.send(json.dumps({"type": "finalize"}))
                 except Exception as e:
                     logger.warning(f"{self} failed to send finalize: {e}")
+                    self._finalize_inflight = max(0, self._finalize_inflight - 1)
+                    self._finalize_requested = False
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio to the Smallest Pulse WebSocket for transcription.
@@ -436,6 +444,10 @@ class SmallestSTTService(WebsocketSTTService):
 
     async def _disconnect_websocket(self):
         """Close the WebSocket connection."""
+        # Replies to finalize requests sent on this connection will never arrive.
+        self._finalize_inflight = 0
+        self._finalize_requested = False
+        self._finalize_pending = False
         try:
             if self._websocket and self._websocket.state is State.OPEN:
                 logger.debug("Disconnecting from Smallest STT")
@@ -478,12 +490,25 @@ class SmallestSTTService(WebsocketSTTService):
         """
         is_final = data.get("is_final", False)
         is_last = data.get("is_last", False)
-        text = data.get("transcript", "").strip()
+        text = (data.get("transcript") or "").strip()
 
         if is_last:
             logger.debug(f"{self} received is_last; server will close session")
 
+        # Each finalize request produces exactly one final marked ``from_finalize``.
+        # Only the reply to the newest request closes the utterance: an earlier one
+        # may carry just the words before the user resumed speaking.
+        from_finalize = bool(is_final and data.get("from_finalize"))
+        if from_finalize:
+            self._finalize_inflight = max(0, self._finalize_inflight - 1)
+            if self._finalize_inflight == 0:
+                self.confirm_finalize()
+
         if not text:
+            if from_finalize:
+                # The text already arrived in an earlier final, so the reply has
+                # none of its own to mark as finalized.
+                await self._push_transcription_finalized()
             return
 
         if is_final:
