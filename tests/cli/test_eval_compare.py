@@ -310,15 +310,20 @@ class TestCompare(unittest.TestCase):
         self.assertIn(str(record_dir / "s__a.old.wav"), records)
         self.assertIn(str(record_dir / "s__b.new.wav"), records)
 
-    def test_summary_groups_variants_by_scenario(self):
+    def test_summary_pairs_variants_side_by_side(self):
         result = self.invoke(
             str(self.scenario), "--bot", f"{self.bot_a}:old", "--bot", f"{self.bot_b}:new"
         )
         self.assertEqual(result.exit_code, 0, result.output)
         summary = result.output.split("Summary")[-1]
-        lines = [line for line in summary.splitlines() if " old " in line or " new " in line]
-        order = [tuple(line.split()[1:3]) for line in lines]
-        self.assertEqual(order, [("old", "s/a"), ("new", "s/a"), ("old", "s/b"), ("new", "s/b")])
+        lines = [line for line in summary.splitlines() if " | " in line]
+        self.assertEqual(len(lines), 2, summary)
+        for line, scenario in zip(lines, ("s/a", "s/b"), strict=True):
+            left, right = line.split(" | ")
+            self.assertIn(f"old {scenario}", left)
+            self.assertIn(f"new {scenario}", right)
+        # One scenario per row, columns aligned on the separator.
+        self.assertEqual(lines[0].index(" | "), lines[1].index(" | "))
 
     def test_exit_one_when_a_variant_fails(self):
         _FakeSession.failing_urls = {f"ws://localhost:{DEFAULT_BASE_PORT + 1}/ws"}

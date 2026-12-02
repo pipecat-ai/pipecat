@@ -21,7 +21,7 @@ from pipecat.utils import deprecation
 SCENARIO = "name: s\nscenarios:\n  - name: a\n    turns: []\n"
 MANIFEST = "suite:\n  - bot: bot.py\n    scenarios: [s]\n"
 AUDIO_WARNING = (
-    "`--audio` is deprecated since 1.17.0 and will be removed in 2.0.0. Use `--record` instead."
+    "`--audio` is deprecated since 1.18.0 and will be removed in 2.0.0. Use `--record` instead."
 )
 
 
