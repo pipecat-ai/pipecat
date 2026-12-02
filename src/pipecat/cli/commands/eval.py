@@ -889,12 +889,12 @@ def run(
 
         audio: Record each scenario's conversation audio.
 
-            .. deprecated:: 1.17.0
+            .. deprecated:: 1.18.0
                 Use ``record`` (``--record``) instead. Will be removed in 2.0.0.
     """  # noqa: D301
     if audio:
         warn_deprecated(
-            "`--audio` is deprecated since 1.17.0 and will be removed in 2.0.0. "
+            "`--audio` is deprecated since 1.18.0 and will be removed in 2.0.0. "
             "Use `--record` instead."
         )
         record = True
@@ -1464,8 +1464,7 @@ def compare(
     if not dashboard_shown:
         print()
         print(f"  {_bold('Summary')}")
-        for run in ordered:
-            _print_eval_line(run)
+        _print_compare_summary(variant_runs)
     exit_code = _finalize_evals(
         ordered,
         Path(logs_dir).resolve(),
@@ -2167,17 +2166,40 @@ class _EvalDashboard:
         return self._framed(self._table(cells, 6, width), start, end, n)
 
 
-def _print_eval_line(r: EvalRun, *, show_attempt: bool = False) -> None:
-    """Print a single result line (non-TTY fallback, streamed as each finishes)."""
-    if r.status != "done":
-        return
+def _eval_line(r: EvalRun, *, show_attempt: bool = False) -> tuple[str, int]:
+    """One result line: its colored text and its visible width."""
     glyph, _, code = _EVAL_GLYPH[_eval_verdict(r)]
     extra = f"({r.duration_ms}ms)" if r.duration_ms is not None and not r.error else (r.error or "")
     tally = _turn_tally(r)
     if tally:
         extra = f"{tally} {extra}"
     scenario = f"{r.scenario} #{r.attempt}" if show_attempt else r.scenario
-    print(f"  {_color(glyph, code)} {r.label} {_color(scenario, '36')} {_dim(extra)}", flush=True)
+    text = f"{_color(glyph, code)} {r.label} {_color(scenario, '36')} {_dim(extra)}"
+    return text, len(f"{glyph} {r.label} {scenario} {extra}")
+
+
+def _print_eval_line(r: EvalRun, *, show_attempt: bool = False) -> None:
+    """Print a single result line (non-TTY fallback, streamed as each finishes)."""
+    if r.status != "done":
+        return
+    text, _ = _eval_line(r, show_attempt=show_attempt)
+    print(f"  {text}", flush=True)
+
+
+def _print_compare_summary(variant_runs: list[tuple["_CompareVariant", list[EvalRun]]]) -> None:
+    """Print each scenario's variants side by side, one aligned column per variant."""
+    rows = [
+        [_eval_line(run) for run in group if run.status == "done"]
+        for group in zip(*(runs for _, runs in variant_runs), strict=True)
+    ]
+    rows = [row for row in rows if row]
+    if not rows:
+        return
+    columns = max(len(row) for row in rows)
+    widths = [max(row[i][1] for row in rows if len(row) > i) for i in range(columns)]
+    for row in rows:
+        cells = [text + " " * (widths[i] - width) for i, (text, width) in enumerate(row)]
+        print(f"  {' | '.join(cells).rstrip()}", flush=True)
 
 
 def _plural(count: int, noun: str) -> str:
@@ -2605,7 +2627,7 @@ def suite(
 ) -> None:
     """Spawn the bots in a manifest and run their scenarios concurrently.
 
-    .. deprecated:: 1.17.0
+    .. deprecated:: 1.18.0
         Use ``pipecat eval run <manifest>`` instead. Will be removed in 2.0.0.
     \f
 
@@ -2613,17 +2635,17 @@ def suite(
 
         audio: Record conversation audio.
 
-            .. deprecated:: 1.17.0
+            .. deprecated:: 1.18.0
                 Use ``record`` (``--record``) instead. Will be removed in 2.0.0.
     """  # noqa: D301
     if audio:
         warn_deprecated(
-            "`--audio` is deprecated since 1.17.0 and will be removed in 2.0.0. "
+            "`--audio` is deprecated since 1.18.0 and will be removed in 2.0.0. "
             "Use `--record` instead."
         )
         record = True
     warn_deprecated(
-        "`pipecat eval suite` is deprecated since 1.17.0 and will be removed in 2.0.0. "
+        "`pipecat eval suite` is deprecated since 1.18.0 and will be removed in 2.0.0. "
         "Use `pipecat eval run` instead."
     )
     exit_code = _run_manifest(

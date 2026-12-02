@@ -169,7 +169,7 @@ class TestSuiteIsDeprecated(_Dir):
         self.assertEqual(run.call_args.kwargs["scenario"], "a")
         messages = [str(w.message) for w in caught if w.category is DeprecationWarning]
         self.assertIn(
-            "`pipecat eval suite` is deprecated since 1.17.0 and will be removed in 2.0.0. "
+            "`pipecat eval suite` is deprecated since 1.18.0 and will be removed in 2.0.0. "
             "Use `pipecat eval run` instead.",
             messages,
         )
