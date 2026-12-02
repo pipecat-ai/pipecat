@@ -14,6 +14,7 @@ from pipecat.utils.text.transforms._minus import say_minus
 # Maps unit abbreviation to (singular, plural) spoken forms.
 _UNIT_MAP: dict[str, tuple[str, str]] = {
     "km": ("kilometer", "kilometers"),
+    "kms": ("kilometer", "kilometers"),
     "m": ("meter", "meters"),
     "cm": ("centimeter", "centimeters"),
     "mm": ("millimeter", "millimeters"),
@@ -22,6 +23,7 @@ _UNIT_MAP: dict[str, tuple[str, str]] = {
     "in": ("inch", "inches"),
     "yd": ("yard", "yards"),
     "kg": ("kilogram", "kilograms"),
+    "kgs": ("kilogram", "kilograms"),
     "g": ("gram", "grams"),
     "mg": ("milligram", "milligrams"),
     "lb": ("pound", "pounds"),
@@ -40,6 +42,12 @@ _UNIT_MAP: dict[str, tuple[str, str]] = {
     "khz": ("kilohertz", "kilohertz"),
     "mhz": ("megahertz", "megahertz"),
     "ghz": ("gigahertz", "gigahertz"),
+    "hr": ("hour", "hours"),
+    "hrs": ("hour", "hours"),
+    "min": ("minute", "minutes"),
+    "mins": ("minute", "minutes"),
+    "sec": ("second", "seconds"),
+    "secs": ("second", "seconds"),
 }
 
 # Maps a time unit written after a slash to its spoken form, making the unit
