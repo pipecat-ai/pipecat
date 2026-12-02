@@ -6,12 +6,21 @@
 
 """Tests for SmallestSTTService's Pulse 2.0 model support."""
 
+import json
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from websockets.protocol import State
 
-from pipecat.frames.frames import TranscriptionFrame, TranscriptionSpeaker
+from pipecat.frames.frames import (
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
+    TranscriptionSpeaker,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.smallest.stt import SmallestSTTModel, SmallestSTTService
 from pipecat.services.stt_service import STTSettings
 from pipecat.transcriptions.language import Language
@@ -195,3 +204,178 @@ async def test_speaker_format_update_does_not_reconnect():
 
     assert "speaker_format" in changed
     service._disconnect.assert_not_awaited()
+
+
+# --- Finalize handshake -------------------------------------------------------
+#
+# On a VAD stop the service sends ``{"type": "finalize"}``. Smallest answers with
+# one final marked ``from_finalize``; the transcript on it marks the utterance
+# finalized, so the turn ends without waiting out the STT timeout.
+
+
+class _FakeWebSocket:
+    def __init__(self, fail: bool = False):
+        self.state = State.OPEN
+        self.fail = fail
+        self.sent: list[str] = []
+
+    async def send(self, message):
+        if self.fail:
+            raise ConnectionError("send failed")
+        self.sent.append(message)
+
+
+@pytest.fixture
+def finalize_service(monkeypatch):
+    """A service wired to a fake socket, plus the frames it pushes downstream."""
+    pushed = []
+
+    async def capture(self, frame, direction=FrameDirection.DOWNSTREAM):
+        pushed.append(frame)
+
+    monkeypatch.setattr(FrameProcessor, "push_frame", capture)
+
+    service = SmallestSTTService(api_key="test-key")
+    service._websocket = _FakeWebSocket()
+    service._handle_transcription = AsyncMock()
+    service.emit_stt_usage_metrics = AsyncMock()
+    service.stop_ttfb_metrics = AsyncMock()
+    service._cancel_ttfb_timeout = AsyncMock()
+    service._call_event_handler = AsyncMock()
+    return service, pushed
+
+
+def _flush_reply(text: str = "hello there") -> dict:
+    return {"transcript": text, "is_final": True, "from_finalize": True}
+
+
+def _final(text: str = "hello there") -> dict:
+    return {"transcript": text, "is_final": True}
+
+
+async def _speak(service):
+    await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+
+async def _pause(service):
+    # stop_secs=0.0 skips the TTFB timer task, which needs a running pipeline.
+    await service.process_frame(
+        VADUserStoppedSpeakingFrame(stop_secs=0.0), FrameDirection.DOWNSTREAM
+    )
+
+
+def _finalized(pushed) -> list[bool]:
+    return [f.finalized for f in pushed if isinstance(f, TranscriptionFrame)]
+
+
+@pytest.mark.asyncio
+async def test_finalize_reply_with_text_is_finalized(finalize_service):
+    service, pushed = finalize_service
+    await _speak(service)
+    await _pause(service)
+    assert [json.loads(m) for m in service._websocket.sent] == [{"type": "finalize"}]
+
+    await service._process_response(_flush_reply())
+
+    assert _finalized(pushed) == [True]
+
+
+@pytest.mark.asyncio
+async def test_ordinary_final_is_not_finalized(finalize_service):
+    service, pushed = finalize_service
+    await _speak(service)
+    await service._process_response(_final())
+    await _pause(service)
+    # A final without ``from_finalize`` (the service's own endpointing) never closes the turn.
+    await service._process_response(_final())
+
+    assert _finalized(pushed) == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_empty_finalize_reply_finalizes_the_transcript_already_pushed(finalize_service):
+    service, pushed = finalize_service
+    await _speak(service)
+    await service._process_response(_final())
+    await _pause(service)
+    await service._process_response(_flush_reply(""))
+
+    assert _finalized(pushed) == [False]
+    assert isinstance(pushed[-1], TranscriptionFinalizedFrame)
+
+
+@pytest.mark.asyncio
+async def test_null_transcript_does_not_raise(finalize_service):
+    service, pushed = finalize_service
+    await _speak(service)
+    await _pause(service)
+
+    await service._process_response({"transcript": None, "is_final": True, "from_finalize": True})
+
+    assert isinstance(pushed[-1], TranscriptionFinalizedFrame)
+
+
+@pytest.mark.asyncio
+async def test_reply_after_the_user_resumes_is_not_finalized(finalize_service):
+    service, pushed = finalize_service
+    await _speak(service)
+    await _pause(service)
+    await _speak(service)  # the user resumes before the reply
+    await service._process_response(_flush_reply("first part"))
+
+    assert _finalized(pushed) == [False]
+    assert not any(isinstance(f, TranscriptionFinalizedFrame) for f in pushed)
+
+
+@pytest.mark.asyncio
+async def test_only_the_reply_to_the_newest_finalize_is_finalized(finalize_service):
+    service, pushed = finalize_service
+    await _speak(service)
+    await _pause(service)  # finalize 1
+    await _speak(service)
+    await _pause(service)  # finalize 2
+    await service._process_response(_flush_reply("first part"))
+    await service._process_response(_flush_reply("second part"))
+
+    assert _finalized(pushed) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_reply_processed_while_send_is_suspended_is_finalized(finalize_service):
+    service, pushed = finalize_service
+    socket = service._websocket
+
+    async def send_then_reply(message):
+        socket.sent.append(message)
+        await service._process_response(_flush_reply())
+
+    socket.send = send_then_reply
+    await _speak(service)
+    await _pause(service)
+
+    assert _finalized(pushed) == [True]
+    assert service._finalize_inflight == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_finalize_send_leaves_no_state(finalize_service):
+    service, pushed = finalize_service
+    service._websocket = _FakeWebSocket(fail=True)
+    await _speak(service)
+    await _pause(service)
+
+    assert service._finalize_inflight == 0
+    await service._process_response(_final("late text"))
+    assert _finalized(pushed) == [False]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_forgets_unanswered_finalizes(finalize_service):
+    service, pushed = finalize_service
+    await _speak(service)
+    await _pause(service)
+    await service._disconnect_websocket()
+
+    assert service._finalize_inflight == 0
+    await service._process_response(_flush_reply())  # a reply from the old connection
+    assert _finalized(pushed) == [False]
