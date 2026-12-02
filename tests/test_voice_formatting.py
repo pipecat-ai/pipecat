@@ -1262,6 +1262,21 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_clock_time_left_alone(self):
+        # "9:05" read as two numbers becomes "nine:five", which loses the "oh"; TTS
+        # engines read a clock time or a ratio correctly as written.
+        transform = expand_numbers(digit_cutoff=None)
+        cases = {
+            "The meeting is at 9:05 today.": "The meeting is at 9:05 today.",
+            "Doors open at 12:00.": "Doors open at 12:00.",
+            "It ran for 1:30:45": "It ran for 1:30:45",
+            "Mix it 3:1 with water": "Mix it 3:1 with water",
+            "Step 1: open 2 files": "Step one: open two files",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
 
 class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
     """``expand_units`` and ``expand_numbers`` have to agree on decimal quantities.
