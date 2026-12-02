@@ -65,6 +65,18 @@ class TestTransitions(unittest.IsolatedAsyncioTestCase):
         await self.pipeline.settle()
         self.assertEqual(self.flow_manager.current_node, "start")
 
+    async def finish_while_entering(self, node: NodeConfig) -> None:
+        """Have ``finish`` return while ``node`` is being entered, then let the entry end."""
+        node["pre_actions"] = [{"type": "hold", "handler": self.hold}]
+        moving = asyncio.create_task(self.flow_manager.set_node_from_config(node))
+        async with asyncio.timeout(2):
+            await self.entering.wait()
+        await self.finish_at_start(["finish"])
+        self.release_entry.set()
+        async with asyncio.timeout(2):
+            await moving
+        await self.pipeline.settle()
+
     async def moved_to_next(self) -> None:
         await self.pipeline.until(lambda: self.llm.runs[-1:] == [NEXT])
         await self.pipeline.settle()
@@ -78,6 +90,19 @@ class TestTransitions(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.pipeline.result_of("lookup"), {"status": "found"})
         self.assertEqual(self.llm.runs, [START, START, NEXT])
+
+    async def test_dropped_when_the_flow_is_back_at_its_node_on_a_later_visit(self):
+        await self.start()
+
+        async def back(flow_manager, entered):
+            if entered.node == "middle":
+                await flow_manager.set_node_from_config(make_node("start"))
+
+        self.flow_manager.add_event_handler("on_node_entered", back)
+        # ``finish`` returns at the first visit to ``start``, while ``middle`` is entered.
+        await self.finish_while_entering(make_node("middle"))
+
+        self.assertEqual(self.pipeline.entered, ["start", "middle", "start"])
 
     async def test_made_when_the_other_call_is_interrupted(self):
         await self.start(cancel_on_interruption=True)
@@ -109,6 +134,14 @@ class TestTransitions(unittest.IsolatedAsyncioTestCase):
         await self.moved_to_next()
 
         self.assertEqual(self.llm.runs[runs:], [NEXT])
+
+    async def test_dropped_when_the_flow_leaves_its_node_first(self):
+        await self.start()
+        await self.finish_while_entering(make_node("elsewhere"))
+        await self.pipeline.until(lambda: self.llm.runs[-1:] == [[]])
+
+        self.assertEqual(self.pipeline.entered, ["start", "elsewhere"])
+        self.assertEqual(self.llm.runs, [START, START, []])
 
     async def test_entry_in_progress_ends_with_the_pipeline(self):
         hold = {"type": "hold", "handler": self.hold}
