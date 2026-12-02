@@ -29,6 +29,7 @@ import inspect
 import json
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, cast
 
 from loguru import logger
@@ -65,6 +66,7 @@ from pipecat.flows.types import (
     get_or_generate_node_name,
 )
 from pipecat.frames.frames import (
+    Frame,
     FunctionCallResultProperties,
     LLMMessagesAppendFrame,
     LLMMessagesUpdateFrame,
@@ -75,6 +77,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.llm_switcher import LLMSwitcher
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext, NotGiven
+from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frameworks.rtvi.frames import RTVIFlowNodeEnteredFrame
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 from pipecat.services.settings import LLMSettings
@@ -106,6 +109,21 @@ def _as_json_object(value: Mapping[str, Any] | None, field: str, node: str) -> d
     return sent
 
 
+@dataclass(eq=False)
+class _NodeChange:
+    """A move to a node.
+
+    Parameters:
+        node_id: Name of the node to enter.
+        config: Configuration of the node to enter.
+        via: Name of the function whose call asked for the move, if any.
+    """
+
+    node_id: str
+    config: NodeConfig
+    via: str | None = None
+
+
 class FlowManager(BaseObject):
     r"""Manages conversation flows.
 
@@ -123,6 +141,14 @@ class FlowManager(BaseObject):
     a context reset. ``{{ order.size }}`` walks into a stored mapping, a
     key that is missing raises :class:`~pipecat.flows.FlowError` on entry,
     and ``\{{ key }}`` is left as the literal ``{{ key }}``.
+
+    A function that returns a next node moves the flow there once its result
+    is in the context and every other function call in progress has ended,
+    with a result or by being cancelled. A function that returns while the
+    move waits doesn't run the LLM at the node being left. The LLM still runs
+    there in two cases: a function that returned before the move was asked
+    for has run it already, and a call that times out asks for a run as it is
+    cancelled, which is made as well as the new node's.
 
     Event handlers available:
 
@@ -210,7 +236,10 @@ class FlowManager(BaseObject):
         self._adapter = LLMAdapter()
         self._initialized = False
         self._context_aggregator = context_aggregator
-        self._pending_transition: dict[str, Any] | None = None
+        self._pending_transition: _NodeChange | None = None
+        # Handlers running now, which the assistant aggregator may not have heard of yet.
+        self._calls_running = 0
+        self._transition_tasks: set[asyncio.Task] = set()
         self._context_strategy = context_strategy or ContextStrategyConfig(
             strategy=ContextStrategy.APPEND
         )
@@ -228,6 +257,15 @@ class FlowManager(BaseObject):
         self._showed_deprecation_warning_for_legacy_handler = False
 
         self._register_event_handler("on_node_entered", sync=True)
+
+        # A cancelled function call reports no result, so only the assistant
+        # aggregator can say that the calls a transition waits for have ended.
+        assistant = context_aggregator.assistant() if context_aggregator else None
+        if isinstance(assistant, LLMAssistantAggregator):
+            assistant.add_event_handler(
+                "on_function_calls_settled", self._on_function_calls_settled
+            )
+            worker.add_event_handler("on_pipeline_finished", self._on_pipeline_finished)
 
     @property
     def state(self) -> dict[str, Any]:
@@ -530,6 +568,11 @@ class FlowManager(BaseObject):
             Async function that handles the tool invocation.
         """
 
+        def properties_while_transition_waits() -> FunctionCallResultProperties:
+            return FunctionCallResultProperties(
+                run_llm=False, on_context_updated=self._check_and_execute_transition
+            )
+
         async def transition_func(params: FunctionCallParams) -> None:
             """Inner function that handles the actual tool invocation."""
             try:
@@ -539,14 +582,18 @@ class FlowManager(BaseObject):
                 acknowledged_result = {"status": "acknowledged"}
 
                 # Invoke the handler with the provided arguments
-                if isinstance(handler, FlowsDirectFunctionWrapper):
-                    handler_response = await handler.invoke(params.arguments, self)
-                else:
-                    # Convert Pipecat's Mapping to a fresh dict so handlers may
-                    # mutate without touching Pipecat's internal state. (In 2.0.0
-                    # FlowArgs is planned to widen to Mapping; this conversion
-                    # can go away then.)
-                    handler_response = await self._call_handler(handler, dict(params.arguments))
+                self._calls_running += 1
+                try:
+                    if isinstance(handler, FlowsDirectFunctionWrapper):
+                        handler_response = await handler.invoke(params.arguments, self)
+                    else:
+                        # Convert Pipecat's Mapping to a fresh dict so handlers may
+                        # mutate without touching Pipecat's internal state. (In 2.0.0
+                        # FlowArgs is planned to widen to Mapping; this conversion
+                        # can go away then.)
+                        handler_response = await self._call_handler(handler, dict(params.arguments))
+                finally:
+                    self._calls_running -= 1
                 # Support both "consolidated" handlers that return (result, next_node) and handlers
                 # that return just the result.
                 if isinstance(handler_response, tuple):
@@ -575,23 +622,19 @@ class FlowManager(BaseObject):
                     )
 
                 is_no_response = next_node is NO_RESPONSE
-                if is_no_response or not next_node:
+                if next_node and not is_no_response:
+                    # Edge function: transition to the returned node.
+                    node = cast(NodeConfig, next_node)
+                    self._pending_transition = _NodeChange(
+                        get_or_generate_node_name(node), node, via=name
+                    )
+                if self._pending_transition:
+                    properties = properties_while_transition_waits()
+                else:
                     # Node function: stay on the current node.
                     properties = FunctionCallResultProperties(
                         run_llm=not is_no_response,
                         on_context_updated=None,
-                    )
-                else:
-                    # Edge function: transition to the returned node.
-                    self._pending_transition = {
-                        "next_node": next_node,
-                        "function_name": name,
-                        "arguments": params.arguments,
-                        "result": result,
-                    }
-                    properties = FunctionCallResultProperties(
-                        run_llm=False,
-                        on_context_updated=self._check_and_execute_transition,
                     )
 
                 await params.result_callback(result, properties=properties)
@@ -599,33 +642,55 @@ class FlowManager(BaseObject):
             except Exception as e:
                 logger.error(f"Error in transition function {name}: {str(e)}")
                 error_result = {"status": "error", "error": str(e)}
-                await params.result_callback(error_result)
+                if self._pending_transition:
+                    await params.result_callback(
+                        error_result, properties=properties_while_transition_waits()
+                    )
+                else:
+                    await params.result_callback(error_result)
 
         return transition_func
 
-    async def _check_and_execute_transition(self) -> None:
-        """Check if all functions are complete and execute transition if so."""
+    async def _on_function_calls_settled(self, aggregator: LLMAssistantAggregator) -> None:
+        """Make the waiting transition in a task of its own.
+
+        Entering a node waits for its actions, and the aggregator waits for its
+        event handlers as the pipeline ends, so the entry can't run here.
+        """
         if not self._pending_transition:
             return
+        task = self._worker.create_task(self._check_and_execute_transition(), "flow_transition")
+        self._transition_tasks.add(task)
+        task.add_done_callback(self._transition_tasks.discard)
 
-        # Check if all function calls are complete using Pipecat's state
-        assistant_aggregator = self._context_aggregator.assistant()
-        if not assistant_aggregator.has_function_calls_in_progress:
-            # All functions complete, execute transition
-            transition_info = self._pending_transition
-            self._pending_transition = None
+    async def _on_pipeline_finished(self, worker: PipelineWorker, frame: Frame) -> None:
+        """Cancel transitions still entering their node, whose actions can no longer finish."""
+        for task in list(self._transition_tasks):
+            await self._worker.cancel_task(task)
 
-            await self._execute_transition(transition_info)
+    def _function_calls_in_progress(self) -> bool:
+        """Whether a Flows handler is running or the assistant aggregator has a call in progress."""
+        return (
+            self._calls_running > 0
+            or self._context_aggregator.assistant().has_function_calls_in_progress
+        )
 
-    async def _execute_transition(self, transition_info: dict[str, Any]) -> None:
+    async def _check_and_execute_transition(self) -> None:
+        """Make the waiting transition if no function call is in progress.
+
+        Nothing is awaited between the check and taking the transition, so
+        however many callers race, it is made once.
+        """
+        if not self._pending_transition or self._function_calls_in_progress():
+            return
+        change, self._pending_transition = self._pending_transition, None
+        await self._execute_transition(change)
+
+    async def _execute_transition(self, change: _NodeChange) -> None:
         """Execute the stored transition."""
-        next_node = transition_info.get("next_node")
-
         try:
-            if next_node:
-                node_name = get_or_generate_node_name(next_node)
-                logger.debug(f"Transition to function-returned node: {node_name}")
-                await self._set_node(node_name, next_node, via=transition_info.get("function_name"))
+            logger.debug(f"Transition to function-returned node: {change.node_id}")
+            await self._set_node(change.node_id, change.config, via=change.via)
         except Exception as e:
             logger.error(f"Error executing transition: {str(e)}")
             raise
