@@ -120,8 +120,8 @@ class TTSContext:
         spoken_expression: The delivery and sounds of the words the service
             reports speaking in this context. Part of expressive conversation
             (alpha).
-        texts: The texts requested in this context, one per request, without
-            expression tags and before the service's text transforms.
+        texts: One text per request in this context, exactly as sent to the
+            service, after its text filters and transforms.
     """
 
     append_to_context: bool = True
@@ -1797,7 +1797,7 @@ class TTSService(AIService):
             )
             if spans is not None:
                 context.spoken_expression.add(src_frame.raw_text or "", spans)
-            context.texts.append(text)
+            context.texts.append(prepared_text)
             await self._announce_text(src_frame, context_id)
             await self._call_event_handler("on_tts_request", context_id, prepared_text)
             await self._start_audio_context(context_id)

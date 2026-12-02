@@ -1596,6 +1596,35 @@ async def test_token_streaming_speak_frame_inside_llm_turn_reports_its_own_usage
     assert _tts_usage_values(down) == [len(speak_text), len("Hello there.")]
 
 
+@pytest.mark.asyncio
+async def test_token_streaming_usage_counts_transformed_text():
+    """Usage counts the text sent to the service, after its text transforms."""
+
+    async def spell_out_at(text: str, text_type: str) -> str:
+        return text.replace("@", " at ")
+
+    tts = _MockTokenStreamingMetricsTTSService(
+        text_aggregation_mode=TextAggregationMode.TOKEN, text_transforms=[("*", spell_out_at)]
+    )
+
+    down, _ = await asyncio.wait_for(
+        run_test(
+            tts,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Email "),
+                LLMTextFrame(text="me@"),
+                LLMTextFrame(text="home."),
+                LLMFullResponseEndFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        ),
+        timeout=3.0,
+    )
+
+    assert _tts_usage_values(down) == [len("Email me at home.")]
+
+
 class _MockSlowSpeakTokenStreamingTTSService(_MockTokenStreamingMetricsTTSService):
     """TOKEN-streaming TTS whose run_tts() takes a while for one given text."""
 
