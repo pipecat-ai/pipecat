@@ -15,11 +15,14 @@ from loguru import logger
 
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.filters.krisp_viva_availability import krisp_viva_filter_if_available
+from pipecat.frames.frames import Frame, LLMRunFrame
 from pipecat.pipeline.base_pipeline import BasePipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.utils.types import NOT_GIVEN, NotGiven
+from pipecat.workers.base_worker import BaseWorker
 
 
 class VoiceAgentProfile(Enum):
@@ -60,6 +63,8 @@ class BaseVoiceAgent(PipelineWorker):
     worker. A subclass builds the pipeline for its kind of model; this base
     chooses the defaults the kinds share, logs every choice with its reason
     when the agent is created, and ends the agent when the client disconnects.
+    It can also greet the user on connect and run other workers alongside it,
+    such as one its tools send jobs to.
 
     Anything given explicitly wins over the profile. Arguments a subclass
     doesn't take are passed on to ``PipelineWorker``.
@@ -79,6 +84,8 @@ class BaseVoiceAgent(PipelineWorker):
         transport: BaseTransport,
         profile: VoiceAgentProfile = VoiceAgentProfile.RECOMMENDED,
         noise_filter: BaseAudioFilter | None | NotGiven = NOT_GIVEN,
+        greeting: str | None = None,
+        workers: list[BaseWorker] | None = None,
         **kwargs: Any,
     ):
         """Initialize the voice agent.
@@ -89,10 +96,18 @@ class BaseVoiceAgent(PipelineWorker):
             noise_filter: The filter for the user's audio, or None for none.
                 When not given, the transport's own input filter is kept, and
                 without one the profile decides.
+            greeting: An instruction for the LLM's first reply when the client
+                connects, e.g. ``"Greet the user and ask how you can help."``.
+                When None, the bot waits for the user to speak first.
+            workers: Workers that run alongside the agent for the session,
+                such as one its tools send jobs to. They're added as the
+                agent's children when its pipeline starts, and end with it.
             **kwargs: Additional arguments passed to ``PipelineWorker``.
         """
         self._transport = transport
         self._profile = profile
+        self._greeting = greeting
+        self._workers = list(workers or [])
         self._defaults: list[VoiceAgentDefault] = []
 
         self._resolve_noise_filter(noise_filter)
@@ -102,6 +117,10 @@ class BaseVoiceAgent(PipelineWorker):
         super().__init__(self.build_pipeline(), **kwargs)
 
         transport.add_event_handler("on_client_disconnected", self._on_client_disconnected)
+        if greeting:
+            transport.add_event_handler("on_client_connected", self._on_client_connected)
+        if self._workers:
+            self.add_event_handler("on_pipeline_started", self._on_pipeline_started)
 
         self._log_defaults()
 
@@ -114,6 +133,17 @@ class BaseVoiceAgent(PipelineWorker):
     def profile(self) -> VoiceAgentProfile:
         """The profile the agent's defaults come from."""
         return self._profile
+
+    @property
+    @abstractmethod
+    def context(self) -> LLMContext:
+        """The conversation."""
+        pass
+
+    @property
+    def workers(self) -> list[BaseWorker]:
+        """The workers that run alongside the agent."""
+        return list(self._workers)
 
     @property
     def resolved_defaults(self) -> list[VoiceAgentDefault]:
@@ -186,5 +216,12 @@ class BaseVoiceAgent(PipelineWorker):
         for default in self._defaults:
             logger.info(f"{self}:   {default.feature}: {default.choice} ({default.reason})")
 
+    async def _on_client_connected(self, transport: BaseTransport, client: Any):
+        self.context.add_message({"role": "developer", "content": self._greeting})
+        await self.queue_frame(LLMRunFrame())
+
     async def _on_client_disconnected(self, transport: BaseTransport, client: Any):
         await self.cancel(reason="client disconnected")
+
+    async def _on_pipeline_started(self, worker: PipelineWorker, frame: Frame):
+        await self.add_workers(*self._workers)

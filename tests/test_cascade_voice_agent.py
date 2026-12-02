@@ -12,12 +12,18 @@ from unittest.mock import AsyncMock, patch
 from pipecat.agents import CascadeVoiceAgent, VoiceAgentProfile
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.frames.frames import FilterControlFrame, LLMServiceMetadataFrame, STTMetadataFrame
+from pipecat.frames.frames import (
+    FilterControlFrame,
+    LLMRunFrame,
+    LLMServiceMetadataFrame,
+    STTMetadataFrame,
+)
 from pipecat.pipeline.llm_with_backend import LLMWithBackend
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import ProcessorUnusablePolicy
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.filters.identity_filter import IdentityFilter
-from pipecat.services.llm_service import LLMService
+from pipecat.services.llm_service import FunctionCallParams, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.tests.utils import run_test
 from pipecat.transports.base_input import BaseInputTransport
@@ -35,6 +41,7 @@ from pipecat.turns.user_turn_strategies import (
     UserTurnStrategies,
 )
 from pipecat.turns.wait_reassurance.llm_extension import WaitReassuranceLLMExtension
+from pipecat.workers.llm import BackendLLMWorker
 
 KRISP = "pipecat.agents.base_voice_agent.krisp_viva_filter_if_available"
 
@@ -283,6 +290,115 @@ class TestLifecycle(unittest.IsolatedAsyncioTestCase):
         with patch.object(agent, "cancel", new=AsyncMock()) as cancel:
             await agent._on_client_disconnected(agent.transport, None)
         cancel.assert_awaited_once()
+
+
+async def get_weather(params: FunctionCallParams, location: str):
+    """Get the current weather.
+
+    Args:
+        location: The city.
+    """
+    await params.result_callback({"conditions": "sunny"})
+
+
+async def get_time(params: FunctionCallParams):
+    """Get the current time."""
+    await params.result_callback({"time": "noon"})
+
+
+def _tool_names(context: LLMContext) -> list[str]:
+    return [w.name for w in context.tools.direct_functions]
+
+
+class TestInstructions(unittest.TestCase):
+    def test_added_to_the_llms_system_instruction(self):
+        llm = _TextLLM()
+        _agent(llm=llm, instructions="Be brief.")
+        instruction = llm._settings.system_instruction
+        self.assertTrue(instruction.startswith("You are a voice assistant."))
+        self.assertIn("Be brief.", instruction)
+
+    def test_go_to_the_frontend_of_a_backend_pairing(self):
+        frontend = _TextLLM()
+        _agent(llm=LLMWithBackend(frontend=frontend, backend="backend"), instructions="Be brief.")
+        self.assertIn("Be brief.", frontend._settings.system_instruction)
+
+    def test_need_an_llm_the_agent_can_configure(self):
+        with self.assertRaisesRegex(ValueError, "instructions"):
+            _agent(llm=IdentityFilter(), instructions="Be brief.")
+
+
+class TestTools(unittest.TestCase):
+    def test_tools_go_to_the_agents_context(self):
+        agent = _agent(tools=[get_weather])
+        self.assertEqual(_tool_names(agent.context), ["get_weather"])
+
+    def test_decorator_adds_to_the_given_tools(self):
+        agent = _agent(tools=[get_weather])
+        agent.tool(get_time)
+        self.assertEqual(_tool_names(agent.context), ["get_weather", "get_time"])
+
+    def test_decorator_with_options(self):
+        agent = _agent()
+
+        @agent.tool(cancel_on_interruption=False)
+        async def book_table(params: FunctionCallParams, time: str):
+            """Book a table.
+
+            Args:
+                time: When.
+            """
+
+        wrapper = agent.context.tools.direct_functions[0]
+        self.assertIs(wrapper.function, book_table)
+        # tool_options keeps the call options on the function.
+        self.assertFalse(book_table._pipecat_cancel_on_interruption)
+
+    def test_keeps_tools_already_in_the_context(self):
+        agent = _agent(context=LLMContext(tools=[get_time]), tools=[get_weather])
+        self.assertEqual(_tool_names(agent.context), ["get_time", "get_weather"])
+
+    def test_tools_go_to_a_local_backend(self):
+        backend = BackendLLMWorker(llm=_TextLLM(), context=LLMContext())
+        agent = _agent(
+            llm=LLMWithBackend(frontend=_TextLLM(), backend=backend), tools=[get_weather]
+        )
+        self.assertEqual(_tool_names(backend.context), ["get_weather"])
+        self.assertFalse(agent.context.tools.direct_functions if agent.context.tools else [])
+
+    def test_tools_for_a_remote_backend_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "runs elsewhere"):
+            _agent(llm=LLMWithBackend(frontend=_TextLLM(), backend="backend"), tools=[get_weather])
+
+
+class TestGreeting(unittest.IsolatedAsyncioTestCase):
+    async def test_greets_when_the_client_connects(self):
+        agent = _agent(greeting="Greet the user.")
+        with patch.object(agent, "queue_frame", new=AsyncMock()) as queue_frame:
+            await agent._on_client_connected(agent.transport, None)
+        self.assertEqual(
+            agent.context.get_messages()[-1], {"role": "developer", "content": "Greet the user."}
+        )
+        self.assertIsInstance(queue_frame.await_args.args[0], LLMRunFrame)
+
+
+class TestWorkers(unittest.IsolatedAsyncioTestCase):
+    async def test_workers_are_added_when_the_pipeline_starts(self):
+        helper = BackendLLMWorker(llm=_TextLLM(), context=LLMContext())
+        agent = _agent(workers=[helper])
+        with patch.object(agent, "add_workers", new=AsyncMock()) as add_workers:
+            await agent._on_pipeline_started(agent, None)
+        add_workers.assert_awaited_once_with(helper)
+
+    def test_workers_turn_wait_reassurance_on(self):
+        llm = _TextLLM()
+        _agent(llm=llm, workers=[BackendLLMWorker(llm=_TextLLM(), context=LLMContext())])
+        self.assertIsNotNone(llm.get_extension(WaitReassuranceLLMExtension))
+
+    def test_no_wait_reassurance_without_background_work(self):
+        llm = _TextLLM()
+        _agent(llm=llm)
+        self.assertIsNone(llm.get_extension(WaitReassuranceLLMExtension))
 
 
 if __name__ == "__main__":
