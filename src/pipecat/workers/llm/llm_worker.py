@@ -373,7 +373,7 @@ class LLMWorker(PipelineWorker):
     async def _flush_deferred_frames(self) -> None:
         self._flushing = True
         try:
-            while self._deferred_frames:
+            while self._deferred_frames and not self._tool_call_inflight:
                 frames = list(self._deferred_frames)
                 self._deferred_frames.clear()
 

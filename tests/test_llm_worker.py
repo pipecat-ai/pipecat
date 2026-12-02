@@ -469,6 +469,55 @@ class TestToolCallTracking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f for f, _ in delivered], [first_frame, second_frame])
         self.assertEqual(len(worker._deferred_frames), 0)
 
+    async def test_new_tool_call_during_flush_stays_held(self):
+        """A new tool call starting while _flush_deferred_frames awaits flush_pipeline keeps its frames held."""
+        worker = self._track(_create_worker())
+        flush_entered = asyncio.Event()
+        second_tool_queued = asyncio.Event()
+        finish_second_tool = asyncio.Event()
+        first_frame = _make_frame("1: first tool")
+        second_frame = _make_frame("2: second tool")
+        flush_calls = 0
+
+        async def controlled_flush(timeout=None):
+            nonlocal flush_calls
+            flush_calls += 1
+            if flush_calls == 1:
+                flush_entered.set()
+                await second_tool_queued.wait()
+            return True
+
+        worker.flush_pipeline = controlled_flush
+
+        @tool
+        async def first_tool(self, params):
+            """Queues a frame and completes."""
+            await self.queue_frame(first_frame)
+
+        @tool
+        async def second_tool(self, params):
+            """Starts during the first flush, queues a frame, and stays in flight."""
+            await self.queue_frame(second_frame)
+            second_tool_queued.set()
+            await finish_second_tool.wait()
+
+        async def _start_second_during_flush():
+            await flush_entered.wait()
+            await worker._track_tool_call(second_tool.__get__(worker))(MagicMock())
+
+        second_call_task = asyncio.create_task(_start_second_during_flush())
+        await worker._track_tool_call(first_tool.__get__(worker))(MagicMock())
+
+        # first_tool's deferred frame flushed, while second_tool is still running and its frame stays held
+        self.assertEqual([f for f, _ in _get_delivered_frames(worker)], [first_frame])
+        self.assertEqual([f for f, _ in worker._deferred_frames], [second_frame])
+
+        finish_second_tool.set()
+        await second_call_task
+
+        self.assertEqual([f for f, _ in _get_delivered_frames(worker)], [first_frame, second_frame])
+        self.assertEqual(len(worker._deferred_frames), 0)
+
 
 class TestPipelineWorkerArguments(unittest.TestCase):
     def _llm(self):
