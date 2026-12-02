@@ -1176,6 +1176,19 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
         result = await expand_numbers(digit_cutoff=2025)("opens in 2026", "*")
         self.assertIn("2 0 2 6", result)
 
+    async def test_grouped_number_above_cutoff_expands_to_words(self):
+        # Thousand separators mark a quantity, so the cutoff for IDs and years doesn't apply.
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "5,000 people": "five thousand people",
+            "10,000,000": "ten million",
+            "12,345.5": "twelve thousand, three hundred and forty-five point five",
+            "5000 people": "5 0 0 0 people",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
     async def test_cutoff_is_inclusive(self):
         # The cutoff uses `>` not `>=`, so a number equal to it is still expanded.
         result = await expand_numbers(digit_cutoff=2025)("2025", "*")

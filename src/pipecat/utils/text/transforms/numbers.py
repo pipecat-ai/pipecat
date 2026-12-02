@@ -28,16 +28,18 @@ def expand_numbers(
     """Return a transform that expands numbers to their spoken form.
 
     When *digit_cutoff* is set, numbers above it are read digit-by-digit
-    (e.g. ``"2026"`` → ``"2 0 2 6"``). Numbers at or below the cutoff are
-    expanded as quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None``
-    to expand all numbers as words regardless of magnitude.
+    (e.g. ``"2026"`` → ``"2 0 2 6"``). Numbers at or below the cutoff, and
+    numbers written with thousand separators (``"5,000"``), are expanded as
+    quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None`` to expand all
+    numbers as words regardless of magnitude.
 
     Decimals are read as the whole part followed by their fractional digits, one at a
     time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``).
 
     Args:
-        digit_cutoff: Numbers larger than this value are read digit-by-digit.
-            ``None`` disables the cutoff so every number is expanded as a word.
+        digit_cutoff: Numbers larger than this value are read digit-by-digit,
+            unless written with thousand separators. ``None`` disables the
+            cutoff so every number is expanded as a word.
 
     Returns:
         An async transform callable compatible with ``text_transforms``.
@@ -53,8 +55,10 @@ def expand_numbers(
         whole_str = match.group(1).replace(",", "")
         frac_str = match.group(2)
         whole = int(whole_str)
+        # Thousand separators mark a quantity ("5,000 people"), never an ID or a year.
+        grouped = whole_str != match.group(1)
 
-        if digit_cutoff is not None and whole > digit_cutoff:
+        if digit_cutoff is not None and whole > digit_cutoff and not grouped:
             result = " ".join(whole_str)
             if frac_str:
                 result += " point " + " ".join(frac_str)
