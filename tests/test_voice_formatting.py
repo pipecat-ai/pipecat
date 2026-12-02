@@ -1073,6 +1073,21 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         # A word that merely starts with a scale name is not a scale.
         self.assertEqual(await expand_currency("₹5 lakeside", "*"), "five rupees lakeside")
 
+    async def test_amount_without_leading_zero(self):
+        # "$.99" is "$0.99": it is read like any other amount, not left as written.
+        cases = {
+            "Only $.99 today": "Only zero dollars and ninety-nine cents today",
+            "£.50": "zero pounds and fifty pence",
+            "-$.25": "minus zero dollars and twenty-five cents",
+            "$.0085 per minute": "zero point zero zero eight five dollars per minute",
+            "$.5m": "zero point five million dollars",
+            # A dotted sequence after the symbol is still not an amount.
+            "$.1.2": "$.1.2",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), expected)
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):
