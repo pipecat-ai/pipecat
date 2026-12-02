@@ -16,8 +16,9 @@ from pipecat.frames.frames import TextType
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
-# Matches integers and decimals, with optional thousand separators.
-_PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
+# Matches integers and decimals, with optional thousand separators. A decimal may
+# omit its leading zero (".5%"), as long as the dot is not glued to a word.
+_PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+|(?<![\w.])(?=\.\d))(?:\.(\d+))?\s*%")
 
 # A range such as "5-10%" or "5 – 10%": the dash becomes "to". The first number must not be
 # glued to a word or another dash ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or
@@ -27,7 +28,7 @@ _PERCENT_RANGE_RE = re.compile(
 )
 
 # A minus sign in front of a percentage, not a hyphen joined to a preceding word or number.
-_NEGATIVE_PERCENT_RE = re.compile(r"(?<![\w.,%/+])[-−](?=\d[\d,]*(?:\.\d+)?\s*%)")
+_NEGATIVE_PERCENT_RE = re.compile(r"(?<![\w.,%/+])[-−](?=(?:\d[\d,]*(?:\.\d+)?|\.\d+)\s*%)")
 
 
 @overload
@@ -89,7 +90,8 @@ def expand_percentages(
 
 def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
     def _percent_to_words(match: re.Match) -> str:
-        whole_str = match.group(1).replace(",", "")
+        # A decimal without a leading zero (".5%") has no whole part.
+        whole_str = match.group(1).replace(",", "") or "0"
         frac_str = match.group(2)
         if frac_str and read_trailing_zeros:
             number_str = f"{num2words(int(whole_str), lang='en')} point " + " ".join(

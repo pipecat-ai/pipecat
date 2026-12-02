@@ -462,6 +462,18 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await transform("0.25%", "*"), "zero point two five percent")
         self.assertEqual(await transform("50%", "*"), "fifty percent")
 
+    async def test_decimal_without_leading_zero(self):
+        # ".5%" is "0.5%", not a stray dot in front of "five percent".
+        self.assertEqual(
+            await expand_percentages()("a .5% fee", "*"), "a zero point five percent fee"
+        )
+        self.assertEqual(
+            await expand_percentages()("up .25 %", "*"), "up zero point two five percent"
+        )
+        self.assertEqual(await expand_percentages()("-.5%", "*"), "minus zero point five percent")
+        transform = expand_percentages(read_trailing_zeros=True)
+        self.assertEqual(await transform(".50%", "*"), "zero point five zero percent")
+
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
     async def test_degrees(self):
@@ -1272,6 +1284,21 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             "It ran for 1:30:45": "It ran for 1:30:45",
             "Mix it 3:1 with water": "Mix it 3:1 with water",
             "Step 1: open 2 files": "Step one: open two files",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
+    async def test_decimal_without_leading_zero(self):
+        # ".5" is "0.5": the fraction is read as a decimal, not left behind a stray dot.
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "a .5 chance": "a zero point five chance",
+            "a rate of .25": "a rate of zero point two five",
+            "(.75)": "(zero point seven five)",
+            "-.5": "minus zero point five",
+            # A dotted sequence is still left whole.
+            "version 1.2.3": "version 1.2.3",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):

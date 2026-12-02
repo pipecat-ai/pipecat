@@ -17,10 +17,13 @@ from pipecat.utils.text.transforms.text_transform import TextTransform
 # Matches integers and decimals, with optional thousand separators. A dotted
 # sequence such as a version ("1.2.3") or an IP address is not a decimal, and a
 # clock time ("9:05") or ratio ("3:1") is not two numbers, so no part of either
-# matches.
-_NUMBER_RE = re.compile(r"(?<!\d[.:])\b(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b(?![.:]\d)")
+# matches. A decimal may omit its leading zero (".5"), as long as the dot is not
+# glued to a word or another number.
+_NUMBER_RE = re.compile(
+    r"(?<!\d[.:])(?:\b(\d{1,3}(?:,\d{3})*|\d+)|(?<![\w.])(?=\.\d))(?:\.(\d+))?\b(?![.:]\d)"
+)
 
-_NEGATIVE_NUMBER_RE = minus_before(r"\d")
+_NEGATIVE_NUMBER_RE = minus_before(r"\.?\d")
 
 
 def expand_numbers(
@@ -53,11 +56,13 @@ def expand_numbers(
     """
 
     def _num_to_words(match: re.Match) -> str:
-        whole_str = match.group(1).replace(",", "")
+        # A decimal without a leading zero (".5") has no whole part.
+        written_whole = match.group(1) or "0"
+        whole_str = written_whole.replace(",", "")
         frac_str = match.group(2)
         whole = int(whole_str)
         # Thousand separators mark a quantity ("5,000 people"), never an ID or a year.
-        grouped = whole_str != match.group(1)
+        grouped = whole_str != written_whole
 
         if digit_cutoff is not None and whole > digit_cutoff and not grouped:
             result = " ".join(whole_str)
