@@ -129,6 +129,18 @@ class CompletionStopStrategy(BaseUserTurnStopStrategy):
             await self.report_user_turn_stopped()
 
 
+def _call_in_progress(call_id: str, cancel: bool = True):
+    return FunctionCallInProgressFrame(
+        function_name="f", tool_call_id=call_id, arguments={}, cancel_on_interruption=cancel
+    )
+
+
+def _call_result(call_id: str, result, properties=None):
+    return FunctionCallResultFrame(
+        function_name="f", tool_call_id=call_id, arguments={}, result=result, properties=properties
+    )
+
+
 class EndAfterTurnStop(FrameProcessor):
     """Holds ``EndFrame`` until the turn stops, so ending the session can't stop it first."""
 
@@ -2754,6 +2766,42 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert json.loads(context.messages[-1]["content"]) == {"conditions": "Sunny"}
         assert context_updated
+
+    async def _settle(self, *frames: Frame) -> tuple[LLMAssistantAggregator, list[dict]]:
+        """Send frames to an assistant aggregator and record the tool results each settle saw."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        settled = []
+
+        @aggregator.event_handler("on_function_calls_settled")
+        async def on_function_calls_settled(aggregator):
+            tool_messages = [m for m in context.messages if m.get("role") == "tool"]
+            settled.append({m["tool_call_id"]: m["content"] for m in tool_messages})
+
+        async with asyncio.timeout(5):
+            await run_test(aggregator, frames_to_send=frames, expected_down_frames=[])
+        return aggregator, settled
+
+    async def test_function_calls_settled_when_the_last_call_ends(self):
+        cancel = FunctionCallCancelFrame(function_name="f", tool_call_id="2")
+        for last, content in (
+            ([_call_result("2", "two")], '"two"'),
+            ([SleepFrame(), cancel], "CANCELLED"),
+        ):
+            with self.subTest(content):
+                _, settled = await self._settle(
+                    _call_in_progress("1"), _call_in_progress("2"), _call_result("1", "one"), *last
+                )
+                self.assertEqual(settled, [{"1": '"one"', "2": content}])
+
+    async def test_function_calls_settled_not_by_an_update_or_a_stray_result(self):
+        aggregator, settled = await self._settle(
+            _call_result("stray", "stray"),
+            _call_in_progress("1", cancel=False),
+            _call_result("1", "on it", FunctionCallResultProperties(is_final=False)),
+        )
+        self.assertEqual(settled, [])
+        self.assertTrue(aggregator.has_function_calls_in_progress)
 
     async def test_thought(self):
         context = LLMContext()
