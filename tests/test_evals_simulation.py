@@ -1279,6 +1279,150 @@ class TestClosingTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.ended_by, "end_call")
 
 
+async def _bot(stream: EvalEventStream, *messages: str | tuple[str, dict]):
+    """Feed the bot's RTVI messages to the stream as the client's sink does: a type, or a type and its data."""
+    for message in messages:
+        msg_type, data = message if isinstance(message, tuple) else (message, None)
+        event = stream.rtvi_message_to_event(
+            {"label": RTVI.MESSAGE_LABEL, "type": msg_type, "data": data}
+        )
+        if event is not None:
+            await stream.append(event)
+
+
+async def _bot_says(stream: EvalEventStream, text: str, *, cut_by: tuple[str, ...] = ()):
+    """The bot speaks a new response, which ``cut_by``, the bot's reports, interrupt.
+
+    The harness's turn of the bot's speech starts as the bot speaks and ends
+    once it is silent, after any interruption.
+    """
+    await _bot(stream, "bot-llm-started", "bot-started-speaking")
+    stream.bot_turn_started()
+    await _bot(stream, *cut_by, "bot-stopped-speaking")
+    await stream.bot_turn_stopped(text)
+
+
+# What the bot reports when its own turn detection starts a user turn while
+# nobody speaks, or the caller talks over it: either way it stops speaking.
+_INTERRUPTED = ("user-started-speaking", "bot-interrupted")
+
+
+class TestInterruptedBotTurn(unittest.IsolatedAsyncioTestCase):
+    """What the bot said before an interruption cut it short is judged: the persona heard it."""
+
+    async def _judged(self, conversation) -> tuple[list[dict], EvalEventStream]:
+        """What the judge saw of a spoken conversation, and the stream it was played to."""
+        judge = _FakeConversationJudge(["yes"])
+        driver, stream, llm, _ = _driver(_simulation(bot_audio=True), judge)
+
+        async def play():
+            await conversation(stream)
+            await _end_call(llm, success=True, reason="done")
+
+        task = asyncio.create_task(play())
+        await driver.run()
+        await task
+        return judge.transcript, stream
+
+    async def test_a_line_the_bots_own_interruption_cut_short_is_judged(self):
+        async def conversation(stream):
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "Open late on Fridays?"})
+            await _bot_says(
+                stream, "Yes, on Fridays we're open a bit later, from", cut_by=_INTERRUPTED
+            )
+            await _bot(stream, "user-stopped-speaking")
+            await _bot_says(stream, "Sorry, I missed that. On Fridays we're open until eleven.")
+
+        transcript, _ = await self._judged(conversation)
+        self.assertEqual(
+            transcript,
+            [
+                {"role": "user", "content": "Open late on Fridays?"},
+                {
+                    "role": "assistant",
+                    "content": "Yes, on Fridays we're open a bit later, from "
+                    "Sorry, I missed that. On Fridays we're open until eleven.",
+                },
+            ],
+        )
+
+    async def test_a_line_the_caller_talked_over_is_judged(self):
+        async def conversation(stream):
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "What are your hours?"})
+            await _bot_says(stream, "We're open Monday to Friday, nine to", cut_by=_INTERRUPTED)
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "Just the weekend, please."})
+            await _bot(stream, "user-stopped-speaking")
+            await _bot_says(stream, "On weekends we're open ten to four.")
+
+        transcript, _ = await self._judged(conversation)
+        self.assertEqual(
+            transcript,
+            [
+                {"role": "user", "content": "What are your hours?"},
+                {"role": "assistant", "content": "We're open Monday to Friday, nine to"},
+                {"role": "user", "content": "Just the weekend, please."},
+                {"role": "assistant", "content": "On weekends we're open ten to four."},
+            ],
+        )
+
+    async def test_a_reply_cut_before_it_was_spoken_leaves_nothing(self):
+        async def conversation(stream):
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "What are your hours?"})
+            await _bot(
+                stream,
+                "bot-llm-started",
+                ("bot-llm-text", {"text": "We're open"}),
+                *_INTERRUPTED,
+                "bot-llm-stopped",
+                "user-stopped-speaking",
+            )
+            await _bot_says(stream, "Sorry, could you say that again?")
+
+        transcript, stream = await self._judged(conversation)
+        self.assertEqual(
+            transcript,
+            [
+                {"role": "user", "content": "What are your hours?"},
+                {"role": "assistant", "content": "Sorry, could you say that again?"},
+            ],
+        )
+        self.assertEqual([e for e in stream.events_seen if e["type"] == "llm_response"], [])
+
+    async def test_a_closing_reply_cut_short_waits_for_the_one_the_bot_starts_over(self):
+        # The bot's turn detection cuts off its reply to the persona's goodbye:
+        # the run ends on the reply it starts over, which the judge sees whole.
+        judge = _FakeConversationJudge(["yes"])
+        driver, stream, llm, _ = _driver(_simulation(bot_audio=True), judge)
+
+        async def conversation():
+            await _bot_says(stream, "Your table is booked.")
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "Great, bye!"})
+            await _end_call(llm, success=True, reason="done")
+            await asyncio.sleep(0.1)
+            await _bot_says(stream, "You're welcome! Your table for four is", cut_by=_INTERRUPTED)
+            await _bot(stream, "user-stopped-speaking")
+            await asyncio.sleep(0.1)
+            await _bot_says(stream, "Sorry about that. See you Friday at seven!")
+
+        task = asyncio.create_task(conversation())
+        await driver.run()
+        await task
+        result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
+        self.assertEqual(result.ended_by, "end_call")
+        self.assertEqual(
+            judge.transcript,
+            [
+                {"role": "assistant", "content": "Your table is booked."},
+                {"role": "user", "content": "Great, bye!"},
+                {
+                    "role": "assistant",
+                    "content": "You're welcome! Your table for four is "
+                    "Sorry about that. See you Friday at seven!",
+                },
+            ],
+        )
+
+
 class TestSimulationEarlyEndings(unittest.IsolatedAsyncioTestCase):
     """A lull, a harness failure, or a judge with no verdict ends the run without waiting out the caps."""
 

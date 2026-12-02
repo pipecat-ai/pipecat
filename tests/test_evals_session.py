@@ -796,10 +796,14 @@ class TestBotTurn(unittest.IsolatedAsyncioTestCase):
     """The bot's finished spoken turn is the reply only once its LLM has answered the input."""
 
     async def _responses(self, s: EvalEventStream) -> list[str]:
+        """The responses an expectation can match, in order."""
         out = []
-        while not s._queue.empty():
-            out.append(s._queue.get_nowait()["text"])
-        return out
+        while True:
+            try:
+                event = await s.next_event("response", time.monotonic() + 0.01)
+            except TimeoutError:
+                return out
+            out.append(event["text"])
 
     async def test_turn_after_input_and_llm_restart_is_the_reply(self):
         s = _stream(bot_audio=True)
@@ -823,6 +827,41 @@ class TestBotTurn(unittest.IsolatedAsyncioTestCase):
         s = _stream(bot_audio=True)
         await s.bot_turn_stopped("")
         self.assertEqual(await self._responses(s), [])
+
+    def _bot(self, s: EvalEventStream, *msg_types: str) -> None:
+        for msg_type in msg_types:
+            s.rtvi_message_to_event(_bot_message(msg_type))
+
+    async def test_a_send_that_cuts_into_a_reply_drops_its_tail(self):
+        # The rest of the reply the send talked over is not the reply to it,
+        # however late its turn ends.
+        s = _session(bot_audio=True)._stream
+        self._bot(s, "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        s.input_sent()
+        self._bot(s, "user-started-speaking", "bot-interrupted", "bot-stopped-speaking")
+        await s.bot_turn_stopped("We're open Monday to Friday, nine to")
+        self._bot(s, "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        await s.bot_turn_stopped("On weekends we're open ten to four.")
+        self.assertEqual(await self._responses(s), ["On weekends we're open ten to four."])
+
+    async def test_a_reply_the_bot_cuts_short_itself_is_matched_from_its_next_response(self):
+        # The bot's turn detection starts a user turn while nobody speaks, and
+        # the bot starts its reply over: the scripted turn's reply is the new one.
+        s = _session(bot_audio=True)._stream
+        s.input_sent()
+        self._bot(s, "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        self._bot(s, "user-started-speaking", "bot-interrupted", "bot-stopped-speaking")
+        await s.bot_turn_stopped("Yes, on Fridays we're open a bit later, from")
+        self._bot(s, "user-stopped-speaking", "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        await s.bot_turn_stopped("Sorry, I missed that. On Fridays we're open until eleven.")
+        self.assertEqual(
+            await self._responses(s),
+            ["Sorry, I missed that. On Fridays we're open until eleven."],
+        )
 
 
 class TestInterruptionKeepsTheUsersTurn(unittest.IsolatedAsyncioTestCase):

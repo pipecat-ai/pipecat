@@ -191,7 +191,8 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
                     self._ended_by = "max_turns"
             elif event["type"] == self._bot_said and event.get("text"):
                 await self._report("bot", event["text"])
-                if closing_ends is not None:
+                # What an interruption cut the bot off in is not its reply.
+                if closing_ends is not None and not event.get("stale"):
                     self._ended_by = "end_call"
         self._ended_at = self._stream.elapsed()
         # The persona has said its last word either way: nothing the bot says
