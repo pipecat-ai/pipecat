@@ -172,7 +172,12 @@ class LLMUserAggregatorParams:
             progress (e.g. an asynchronous function call, or a task delegated
             to an `LLMWithBackend` backend), before the aggregator emits an
             `on_user_waiting` event. Set to 0 to disable waiting detection.
-        vad_analyzer: Voice Activity Detection analyzer instance.
+        vad_analyzer: Voice Activity Detection analyzer instance. When None, a
+            ``SileroVADAnalyzer`` runs while the active user turn strategies
+            need VAD (see ``UserTurnStrategies.requires_vad``), as the
+            defaults do. It stops running when a service recommends strategies
+            that don't, such as a realtime LLM service or an STT service with
+            its own turn detection.
         empty_user_turn: How to respond to a user turn that ends with no
             transcript. By default, the bot answers such a turn when it
             interrupted the bot, and leaves it unanswered otherwise. ``None``
@@ -875,11 +880,20 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_idle_controller.add_event_handler("on_user_turn_idle", self._on_user_turn_idle)
         self._user_idle_controller.add_event_handler("on_user_waiting", self._on_user_waiting)
 
-        # VAD controller
+        # VAD controller. Without an analyzer of the user's, a default one runs
+        # while the active strategies need VAD; see _update_default_vad().
         self._vad_controller: VADController | None = None
-        if self._params.vad_analyzer:
+        vad_analyzer = self._params.vad_analyzer
+        self._vad_is_default = vad_analyzer is None and user_turn_strategies.requires_vad
+        self._vad_active = True
+        if self._vad_is_default:
+            from pipecat.audio.vad.silero import SileroVADAnalyzer
+
+            vad_analyzer = SileroVADAnalyzer()
+            logger.debug(f"{self}: no VAD analyzer given; using SileroVADAnalyzer.")
+        if vad_analyzer:
             self._vad_controller = VADController(
-                self._params.vad_analyzer,
+                vad_analyzer,
                 audio_idle_timeout=self._params.audio_idle_timeout,
             )
             self._vad_controller.add_event_handler("on_speech_started", self._on_vad_speech_started)
@@ -1007,7 +1021,7 @@ class LLMUserAggregator(LLMContextAggregator):
         else:
             await self.push_frame(frame, direction)
 
-        if self._vad_controller:
+        if self._vad_controller and self._vad_active:
             await self._vad_controller.process_frame(frame)
 
         await self._user_turn_controller.process_frame(frame)
@@ -1208,6 +1222,23 @@ class LLMUserAggregator(LLMContextAggregator):
             provided.merge_with(user_turn_strategies, params) if provided else user_turn_strategies
         )
         await self._user_turn_controller.update_strategies(strategies)
+        self._update_default_vad()
+
+    def _update_default_vad(self):
+        """Run the default VAD analyzer only while the active strategies need it."""
+        if not self._vad_is_default:
+            return
+        active = self._user_turn_controller.user_turn_strategies.requires_vad
+        if active != self._vad_active:
+            self._vad_active = active
+            if active:
+                logger.debug(
+                    f"{self}: default VAD analyzer running; the active strategies need it."
+                )
+            else:
+                logger.debug(
+                    f"{self}: default VAD analyzer stopped; the active strategies don't need it."
+                )
 
     def _warn_on_discarded_interruption_setting(
         self, service_name: str, recommended: UserTurnStrategies
@@ -1291,6 +1322,7 @@ class LLMUserAggregator(LLMContextAggregator):
             are_user_provided_custom_strategies=self._params.user_turn_strategies is not None,
         )
         await self._user_turn_controller.update_strategies(strategies)
+        self._update_default_vad()
 
     async def _realtime_handoff_flush(self) -> None:
         """Commit the user message in realtime mode, allowing for late transcripts.

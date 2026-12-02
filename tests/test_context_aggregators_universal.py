@@ -151,7 +151,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         pipeline = Pipeline([LLMUserAggregator(context)])
 
         frames_to_send = [LLMRunFrame()]
-        expected_down_frames = [SpeechControlParamsFrame, LLMContextFrame]
+        expected_down_frames = [SpeechControlParamsFrame, SpeechControlParamsFrame, LLMContextFrame]
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
@@ -174,7 +174,8 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             )
         ]
         expected_down_frames = [
-            SpeechControlParamsFrame  # no LLMContextFrame expected, run_llm defaults to False
+            SpeechControlParamsFrame,
+            SpeechControlParamsFrame,  # no LLMContextFrame expected, run_llm defaults to False
         ]
         await run_test(
             pipeline,
@@ -198,7 +199,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
                 run_llm=True,
             )
         ]
-        expected_down_frames = [SpeechControlParamsFrame, LLMContextFrame]
+        expected_down_frames = [SpeechControlParamsFrame, SpeechControlParamsFrame, LLMContextFrame]
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
@@ -221,7 +222,8 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             )
         ]
         expected_down_frames = [
-            SpeechControlParamsFrame  # no LLMContextFrame expected, run_llm defaults to False
+            SpeechControlParamsFrame,
+            SpeechControlParamsFrame,  # no LLMContextFrame expected, run_llm defaults to False
         ]
         await run_test(
             pipeline,
@@ -292,7 +294,8 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
 
         frames_to_send = [LLMMessagesTransformFrame(transform=keep_user_messages)]
         expected_down_frames = [
-            SpeechControlParamsFrame  # no LLMContextFrame expected, run_llm defaults to False
+            SpeechControlParamsFrame,
+            SpeechControlParamsFrame,  # no LLMContextFrame expected, run_llm defaults to False
         ]
         await run_test(
             pipeline,
@@ -315,7 +318,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             return [{"role": m["role"], "content": m["content"].upper()} for m in messages]
 
         frames_to_send = [LLMMessagesTransformFrame(transform=uppercase_content, run_llm=True)]
-        expected_down_frames = [SpeechControlParamsFrame, LLMContextFrame]
+        expected_down_frames = [SpeechControlParamsFrame, SpeechControlParamsFrame, LLMContextFrame]
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
@@ -362,6 +365,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
         ]
         expected_down_frames = [
+            SpeechControlParamsFrame,
             VADUserStartedSpeakingFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,
@@ -371,6 +375,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             UserStoppedSpeakingFrame,
         ]
         expected_up_frames = [
+            SpeechControlParamsFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,
             LLMContextUserTurnFrame,
@@ -1063,7 +1068,12 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         (down_frames, _) = await run_test(
             pipeline,
             frames_to_send=[],
-            expected_down_frames=[StartFrame, UserMuteStartedFrame, SpeechControlParamsFrame],
+            expected_down_frames=[
+                StartFrame,
+                UserMuteStartedFrame,
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+            ],
             ignore_start=False,
         )
 
@@ -1080,6 +1090,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         # TranscriptionUserTurnStartStrategy, so we expect turn-related frames
         # but NOT the InterimTranscriptionFrame itself.
         expected_down_frames = [
+            SpeechControlParamsFrame,
             SpeechControlParamsFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,
@@ -1099,12 +1110,12 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         frames_to_send = [
             TranslationFrame(text="Hola!", user_id="", timestamp="now", language="es"),
         ]
-        # Only the SpeechControlParamsFrame from the default turn strategy on
-        # start is expected — the translation itself is consumed.
+        # Only the SpeechControlParamsFrames from the default VAD and turn
+        # strategy on start are expected — the translation itself is consumed.
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
-            expected_down_frames=[SpeechControlParamsFrame],
+            expected_down_frames=[SpeechControlParamsFrame, SpeechControlParamsFrame],
         )
 
     async def test_inference_triggered_event_fires_on_default_strategies(self):
@@ -1295,7 +1306,11 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         await run_test(
             aggregator,
             frames_to_send=[UserBackchannelFrame(text="mhm", user_id="user", timestamp="now")],
-            expected_down_frames=[SpeechControlParamsFrame, UserBackchannelFrame],
+            expected_down_frames=[
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+                UserBackchannelFrame,
+            ],
         )
 
         self.assertEqual(
@@ -3478,7 +3493,11 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         await run_test(
             aggregator,
             frames_to_send=[LLMSetToolsFrame(tools=tools)],
-            expected_down_frames=[SpeechControlParamsFrame, LLMSetToolsFrame],
+            expected_down_frames=[
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+                LLMSetToolsFrame,
+            ],
         )
 
     async def test_default_off_adds_no_message(self):
@@ -3609,7 +3628,7 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         await run_test(
             pipeline,
             frames_to_send=[LLMSetToolsFrame(tools=_tools("a", "b"))],
-            expected_down_frames=[SpeechControlParamsFrame],
+            expected_down_frames=[SpeechControlParamsFrame, SpeechControlParamsFrame],
         )
         msgs = _developer_messages(context)
         self.assertEqual(len(msgs), 1, f"expected exactly one announcement, got {msgs}")
