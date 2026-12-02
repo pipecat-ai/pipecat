@@ -288,7 +288,7 @@ class TestLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_cancels_when_the_client_disconnects(self):
         agent = _agent()
         with patch.object(agent, "cancel", new=AsyncMock()) as cancel:
-            await agent._on_client_disconnected(agent.transport, None)
+            await agent.on_client_disconnected(None)
         cancel.assert_awaited_once()
 
 
@@ -375,7 +375,7 @@ class TestGreeting(unittest.IsolatedAsyncioTestCase):
     async def test_greets_when_the_client_connects(self):
         agent = _agent(greeting="Greet the user.")
         with patch.object(agent, "queue_frame", new=AsyncMock()) as queue_frame:
-            await agent._on_client_connected(agent.transport, None)
+            await agent.on_client_connected(None)
         self.assertEqual(
             agent.context.get_messages()[-1], {"role": "developer", "content": "Greet the user."}
         )
@@ -399,6 +399,96 @@ class TestWorkers(unittest.IsolatedAsyncioTestCase):
         llm = _TextLLM()
         _agent(llm=llm)
         self.assertIsNone(llm.get_extension(WaitReassuranceLLMExtension))
+
+
+def _agent_pipeline(agent: CascadeVoiceAgent) -> list:
+    """The agent's own pipeline, without the worker's source and sink around it."""
+    pipeline = next(p for p in agent.pipeline.processors if isinstance(p, Pipeline))
+    return pipeline.processors[1:-1]
+
+
+class TestSlots(unittest.TestCase):
+    def test_processors_go_in_their_slots(self):
+        transport = _FakeTransport()
+        stt, tts, llm = IdentityFilter(), IdentityFilter(), _TextLLM()
+        slots = {
+            name: [IdentityFilter()]
+            for name in (
+                "before_stt",
+                "after_stt",
+                "before_llm",
+                "before_tts",
+                "after_tts",
+                "after_output",
+            )
+        }
+        with patch(KRISP, return_value=None):
+            agent = CascadeVoiceAgent(transport=transport, stt=stt, llm=llm, tts=tts, **slots)
+        self.assertEqual(
+            _agent_pipeline(agent),
+            [
+                transport.input(),
+                *slots["before_stt"],
+                stt,
+                *slots["after_stt"],
+                agent.user_aggregator,
+                *slots["before_llm"],
+                llm,
+                *slots["before_tts"],
+                tts,
+                *slots["after_tts"],
+                transport.output(),
+                *slots["after_output"],
+                agent.assistant_aggregator,
+            ],
+        )
+
+    def test_a_slot_keeps_the_order_given(self):
+        first, second = IdentityFilter(), IdentityFilter()
+        agent = _agent(before_tts=[first, second])
+        processors = _agent_pipeline(agent)
+        self.assertEqual(processors.index(second), processors.index(first) + 1)
+
+    def test_an_unknown_slot_is_an_error(self):
+        with self.assertRaises(TypeError):
+            _agent(before_output=[IdentityFilter()])
+
+
+class _ShortPipelineAgent(CascadeVoiceAgent):
+    def build_pipeline(self) -> Pipeline:
+        return Pipeline([self.transport.input(), self.user_aggregator, self.llm])
+
+
+class _CustomHooksAgent(CascadeVoiceAgent):
+    def __init__(self, **kwargs):
+        self.connected = False
+        super().__init__(**kwargs)
+
+    async def on_client_connected(self, client):
+        self.connected = True
+
+
+class TestSubclassing(unittest.IsolatedAsyncioTestCase):
+    def test_build_pipeline_can_be_overridden(self):
+        transport, llm = _FakeTransport(), _TextLLM()
+        with patch(KRISP, return_value=None):
+            agent = _ShortPipelineAgent(
+                transport=transport, stt=IdentityFilter(), llm=llm, tts=IdentityFilter()
+            )
+        self.assertEqual(_agent_pipeline(agent), [transport.input(), agent.user_aggregator, llm])
+
+    async def test_on_client_connected_can_be_overridden(self):
+        with patch(KRISP, return_value=None):
+            agent = _CustomHooksAgent(
+                transport=_FakeTransport(),
+                stt=IdentityFilter(),
+                llm=_TextLLM(),
+                tts=IdentityFilter(),
+                greeting="Greet the user.",
+            )
+        await agent._handle_client_connected(agent.transport, None)
+        self.assertTrue(agent.connected)
+        self.assertEqual(agent.context.get_messages(), [])
 
 
 if __name__ == "__main__":
