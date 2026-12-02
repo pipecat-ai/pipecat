@@ -25,10 +25,10 @@ import warnings
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from pipecat.flows.actions import ActionManager
+from pipecat.flows.actions import ActionFinishedFrame, ActionManager, FunctionActionFrame
 from pipecat.flows.exceptions import ActionError, FlowError
 from pipecat.flows.manager import FlowManager
-from pipecat.frames.frames import Frame, InterruptionFrame, TTSSpeakFrame
+from pipecat.frames.frames import BotStoppedSpeakingFrame, Frame, InterruptionFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, WorkerParams
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -88,6 +88,17 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
         await flow_manager.initialize()
         await flow_manager.set_node_from_config({"task_messages": [], "pre_actions": actions})
         return flow_manager
+
+    def test_keeps_frame_types_the_worker_already_watches(self):
+        worker = PipelineWorker(Pipeline([]), cancel_on_idle_timeout=False)
+        worker.set_reached_downstream_filter((TTSSpeakFrame,))
+
+        ActionManager(worker, self.mock_flow_manager)
+
+        self.assertEqual(
+            set(worker.reached_downstream_types),
+            {TTSSpeakFrame, ActionFinishedFrame, FunctionActionFrame, BotStoppedSpeakingFrame},
+        )
 
     async def test_tts_action(self):
         """Test basic TTS action execution."""
