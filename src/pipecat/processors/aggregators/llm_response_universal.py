@@ -1803,9 +1803,10 @@ class LLMUserAggregator(LLMContextAggregator):
             logger.debug(f"{self}: Empty user turn left unanswered (too many in a row)")
             return False
 
-        # A pending function call result runs the LLM itself, and a muted user
-        # shouldn't be prompted to speak.
-        if self._user_is_muted or self._user_idle_controller.function_calls_in_progress:
+        # A pending synchronous function call result runs the LLM itself, and a
+        # muted user shouldn't be prompted to speak. An asynchronous call's
+        # result can be far off, so it doesn't hold back the recovery.
+        if self._user_is_muted or self._user_idle_controller.synchronous_function_calls_in_progress:
             return False
 
         logger.debug(

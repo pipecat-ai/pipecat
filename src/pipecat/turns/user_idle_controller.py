@@ -140,6 +140,17 @@ class UserIdleController(BaseObject):
         """Whether function calls have started and not finished."""
         return bool(self._function_calls_in_progress)
 
+    @property
+    def synchronous_function_calls_in_progress(self) -> bool:
+        """Whether a function call that is not background work has started and not finished.
+
+        Its result is what runs the bot next. An asynchronous call is
+        background work, and the bot can go on talking while it runs. A call
+        announced but not yet reported as background work counts as
+        synchronous.
+        """
+        return bool(self._function_calls_in_progress - self._background_work)
+
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the controller.
 
