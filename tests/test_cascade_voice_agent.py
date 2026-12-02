@@ -6,12 +6,14 @@
 
 """Tests for CascadeVoiceAgent: the pipeline it builds and the defaults it chooses."""
 
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from pipecat.agents import CascadeVoiceAgent, VoiceAgentProfile
+from pipecat.agents import CascadeMultiAgentVoiceAgent, CascadeVoiceAgent, VoiceAgentProfile
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.bus import BusBridgeProcessor
 from pipecat.frames.frames import (
     FilterControlFrame,
     LLMRunFrame,
@@ -23,6 +25,7 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.filters.identity_filter import IdentityFilter
+from pipecat.registry.types import WorkerReadyData
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.tests.utils import run_test
@@ -41,7 +44,7 @@ from pipecat.turns.user_turn_strategies import (
     UserTurnStrategies,
 )
 from pipecat.turns.wait_reassurance.llm_extension import WaitReassuranceLLMExtension
-from pipecat.workers.llm import BackendLLMWorker
+from pipecat.workers.llm import BackendLLMWorker, LLMWorker
 
 KRISP = "pipecat.agents.base_voice_agent.krisp_viva_filter_if_available"
 
@@ -489,6 +492,106 @@ class TestSubclassing(unittest.IsolatedAsyncioTestCase):
         await agent._handle_client_connected(agent.transport, None)
         self.assertTrue(agent.connected)
         self.assertEqual(agent.context.get_messages(), [])
+
+
+def _llm_agent(name: str) -> LLMWorker:
+    return LLMWorker(name, llm=_TextLLM(), bridged=())
+
+
+def _multi_agent(**kwargs) -> CascadeMultiAgentVoiceAgent:
+    kwargs.setdefault("agents", [_llm_agent("greeter"), _llm_agent("support")])
+    with patch(KRISP, return_value=None):
+        return CascadeMultiAgentVoiceAgent(
+            transport=_FakeTransport(), stt=IdentityFilter(), **kwargs
+        )
+
+
+class TestCascadeMultiAgentVoiceAgent(unittest.IsolatedAsyncioTestCase):
+    def test_a_bridge_takes_the_place_of_the_llm_and_tts(self):
+        agent = _multi_agent()
+        processors = _agent_pipeline(agent)
+        self.assertIsInstance(processors[3], BusBridgeProcessor)
+        self.assertEqual(
+            processors,
+            [
+                agent.transport.input(),
+                agent.stt,
+                agent.user_aggregator,
+                processors[3],
+                agent.transport.output(),
+                agent.assistant_aggregator,
+            ],
+        )
+
+    def test_agents_run_alongside(self):
+        agent = _multi_agent()
+        self.assertEqual([w.name for w in agent.workers], ["greeter", "support"])
+
+    def test_every_agent_gets_the_turn_completion_extension(self):
+        agent = _multi_agent()
+        for child in agent.agents:
+            self.assertIsNotNone(child.llm.get_extension(LLMTurnCompletionLLMExtension))
+
+    def test_no_turn_completion_extension_without_the_filter(self):
+        agent = _multi_agent(filter_incomplete_turns=False)
+        for child in agent.agents:
+            self.assertIsNone(child.llm.get_extension(LLMTurnCompletionLLMExtension))
+
+    async def test_starts_the_first_agent_with_the_greeting(self):
+        agent = _multi_agent(greeting="Greet the user.")
+        with patch.object(agent, "activate_worker", new=AsyncMock()) as activate:
+            await agent._on_agent_ready(agent, WorkerReadyData(worker_name="greeter", runner="r"))
+            await agent.on_client_connected(None)
+        name = activate.await_args.args[0]
+        args = activate.await_args.kwargs["args"]
+        self.assertEqual(name, "greeter")
+        self.assertEqual(args.messages, [{"role": "developer", "content": "Greet the user."}])
+
+    async def test_waits_for_the_start_agent_to_be_ready(self):
+        agent = _multi_agent(start_with="support")
+        with patch.object(agent, "activate_worker", new=AsyncMock()) as activate:
+            connect = asyncio.create_task(agent.on_client_connected(None))
+            await asyncio.sleep(0.01)
+            await agent._on_agent_ready(agent, WorkerReadyData(worker_name="greeter", runner="r"))
+            await asyncio.sleep(0.01)
+            activate.assert_not_awaited()
+            await agent._on_agent_ready(agent, WorkerReadyData(worker_name="support", runner="r"))
+            await connect
+        self.assertEqual(activate.await_args.args[0], "support")
+
+    def test_needs_an_agent(self):
+        with self.assertRaisesRegex(ValueError, "at least one agent"):
+            _multi_agent(agents=[])
+
+    def test_takes_no_llm_tts_instructions_or_tts_slots(self):
+        for kwargs in (
+            {"llm": _TextLLM()},
+            {"tts": IdentityFilter()},
+            {"instructions": "Be brief."},
+            {"before_tts": [IdentityFilter()]},
+        ):
+            with self.subTest(**{k: type(v).__name__ for k, v in kwargs.items()}):
+                with self.assertRaises(TypeError):
+                    _multi_agent(**kwargs)
+
+    def test_keeps_other_workers(self):
+        helper = BackendLLMWorker(llm=_TextLLM(), context=LLMContext())
+        agent = _multi_agent(workers=[helper])
+        self.assertEqual(agent.workers[0], helper)
+        self.assertEqual(len(agent.workers), 3)
+
+    def test_cascade_agent_needs_an_llm_and_tts(self):
+        with self.assertRaises(TypeError):
+            with patch(KRISP, return_value=None):
+                CascadeVoiceAgent(transport=_FakeTransport(), stt=IdentityFilter())
+
+    def test_an_agent_must_be_bridged(self):
+        with self.assertRaisesRegex(ValueError, "bridged"):
+            _multi_agent(agents=[LLMWorker("greeter", llm=_TextLLM())])
+
+    def test_start_with_must_be_an_agent(self):
+        with self.assertRaisesRegex(ValueError, "start_with"):
+            _multi_agent(start_with="sales")
 
 
 if __name__ == "__main__":
