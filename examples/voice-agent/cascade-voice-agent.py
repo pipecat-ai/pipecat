@@ -10,8 +10,6 @@ The agent builds the STT → LLM → TTS pipeline and chooses the recommended
 defaults: Silero VAD, smart turn with incomplete user turns filtered, Krisp
 noise reduction when it's installed, and ending the call when a service
 stops working. It logs each choice and its reason when it starts.
-``cascade-voice-agent-explicit.py`` is the same bot with every default
-written out.
 
 Try: "what's the weather in Lisbon?"
 
