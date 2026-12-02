@@ -975,6 +975,33 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees",
         )
 
+    async def test_indian_scale_words(self):
+        # Lakh and crore scale the amount the way thousand/million/billion do;
+        # left unread they are glued after the unit ("two rupees crore").
+        self.assertEqual(await expand_currency("₹2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("₹1.5 crore", "*"), "one point five crore rupees")
+        self.assertEqual(await expand_currency("₹5 lakh", "*"), "five lakh rupees")
+        self.assertEqual(await expand_currency("₹2.5 lakh", "*"), "two point five lakh rupees")
+
+    async def test_indian_scale_words_are_spoken_singular(self):
+        # Indian English says "five lakh rupees", never "five lakhs rupees".
+        self.assertEqual(await expand_currency("₹5 lakhs", "*"), "five lakh rupees")
+        self.assertEqual(await expand_currency("₹2 crores", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("₹2.5 lac", "*"), "two point five lakh rupees")
+
+    async def test_indian_scale_abbreviation(self):
+        self.assertEqual(await expand_currency("₹1.5cr", "*"), "one point five crore rupees")
+
+    async def test_indian_scale_word_in_a_sentence(self):
+        self.assertEqual(
+            await expand_currency("The flat costs ₹1.5 crore in Pune.", "*"),
+            "The flat costs one point five crore rupees in Pune.",
+        )
+
+    async def test_scale_word_must_be_a_word(self):
+        # A word that merely starts with a scale name is not a scale.
+        self.assertEqual(await expand_currency("₹5 lakeside", "*"), "five rupees lakeside")
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):

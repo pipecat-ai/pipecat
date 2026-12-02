@@ -31,6 +31,22 @@ _SCALE_ABBREVIATIONS: dict[str, str] = {
     "bn": "billion",
     "t": "trillion",
     "tn": "trillion",
+    "cr": "crore",
+}
+
+# Written scale word to spoken one. Indian scales are always singular in speech,
+# so "₹5 lakhs" reads "five lakh rupees", never "five lakhs rupees".
+_SCALE_WORDS: dict[str, str] = {
+    "thousand": "thousand",
+    "million": "million",
+    "billion": "billion",
+    "trillion": "trillion",
+    "lakh": "lakh",
+    "lakhs": "lakh",
+    "lac": "lakh",
+    "lacs": "lakh",
+    "crore": "crore",
+    "crores": "crore",
 }
 
 # An amount may be followed by a scale word ("$2.5 billion") or its abbreviation
@@ -41,7 +57,8 @@ _SCALE_ABBREVIATIONS: dict[str, str] = {
 # thousands grouping ("$1,000,000").
 _CURRENCY_RE = re.compile(
     r"([€£¥₹\$])\s*(\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+)(?!\d)(?:\.(\d+))?(?!\.\d)"
-    r"(?:\s+(thousand|million|billion|trillion)\b|(k|mn|m|bn|b|tn|t)\b)?(?!\w)",
+    r"(?:\s+(thousand|million|billion|trillion|lakh|lakhs|lac|lacs|crore|crores)\b"
+    r"|(k|mn|m|bn|b|tn|t|cr)\b)?(?!\w)",
     re.IGNORECASE,
 )
 
@@ -82,7 +99,7 @@ def _currency_match(match: re.Match) -> str:
     if scale:
         # "$2.5 billion" and "$2.5bn" read "two point five billion dollars": the fraction
         # belongs to the scaled number, and the unit is always plural.
-        return f"{_spell_decimal(whole, frac_str or '')} {scale.lower()} {plural}"
+        return f"{_spell_decimal(whole, frac_str or '')} {_SCALE_WORDS[scale.lower()]} {plural}"
 
     result = _amount_to_words(whole, singular, plural)
 
