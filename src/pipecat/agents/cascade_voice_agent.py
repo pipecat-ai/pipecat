@@ -6,9 +6,12 @@
 
 """A voice agent with separate speech-to-text, LLM and text-to-speech services."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
+from pipecat.adapters.llm.schemas.direct_function import DirectFunction, tool_options
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.agents.base_voice_agent import BaseVoiceAgent, VoiceAgentProfile
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer
@@ -31,7 +34,8 @@ from pipecat.turns.user_turn_strategies import (
     UserTurnStrategies,
     UserTurnStrategiesParams,
 )
-from pipecat.utils.types import NOT_GIVEN, NotGiven
+from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
+from pipecat.workers.base_worker import BaseWorker
 
 
 class CascadeVoiceAgent(BaseVoiceAgent):
@@ -52,9 +56,13 @@ class CascadeVoiceAgent(BaseVoiceAgent):
     - Turn detection: smart turn, with incomplete user turns filtered
       (``RECOMMENDED``). An STT service with its own turn detection keeps it,
       with the incomplete-turn filter added to it.
-    - With an ``LLMWithBackend`` (``RECOMMENDED``): a wait reassurance on the
-      frontend, so the bot says something while the backend works, and RTVI
-      reports the backend's function calls instead of the ``delegate`` call.
+    - With an ``LLMWithBackend`` or other workers (``RECOMMENDED``): a wait
+      reassurance on the LLM, so the bot says something while background work
+      runs. With an ``LLMWithBackend``, RTVI also reports the backend's
+      function calls instead of the ``delegate`` call.
+
+    Tools are direct functions, given with ``tools`` or :meth:`tool`. With an
+    ``LLMWithBackend`` they go to the backend, which does the work.
 
     Example::
 
@@ -63,7 +71,15 @@ class CascadeVoiceAgent(BaseVoiceAgent):
             stt=DeepgramSTTService(...),
             llm=OpenAILLMService(...),
             tts=CartesiaTTSService(...),
+            instructions="You are a helpful assistant.",
+            greeting="Greet the user and ask how you can help.",
         )
+
+        @agent.tool
+        async def get_weather(params: FunctionCallParams, location: str):
+            # The function's docstring tells the LLM what it does and what
+            # each argument is.
+            await params.result_callback({"conditions": "sunny"})
     """
 
     def __init__(
@@ -73,7 +89,11 @@ class CascadeVoiceAgent(BaseVoiceAgent):
         stt: FrameProcessor,
         llm: FrameProcessor,
         tts: FrameProcessor,
+        instructions: str | None = None,
+        greeting: str | None = None,
+        tools: list[DirectFunction] | None = None,
         context: LLMContext | None = None,
+        workers: list[BaseWorker] | None = None,
         profile: VoiceAgentProfile = VoiceAgentProfile.RECOMMENDED,
         noise_filter: BaseAudioFilter | None | NotGiven = NOT_GIVEN,
         vad: VADAnalyzer | None = None,
@@ -91,7 +111,15 @@ class CascadeVoiceAgent(BaseVoiceAgent):
             llm: The LLM service, an ``LLMWithBackend``, or any processor in
                 their place. Not a realtime (speech-to-speech) service.
             tts: The text-to-speech service, or any processor in its place.
+            instructions: What the LLM is told about its job, added to its
+                system instruction (after the LLM's own, if it has one).
+            greeting: An instruction for the LLM's first reply when the client
+                connects. When None, the bot waits for the user to speak first.
+            tools: Direct functions the LLM can call. With an
+                ``LLMWithBackend``, they go to the backend.
             context: The conversation. A new, empty one when None.
+            workers: Workers that run alongside the agent for the session,
+                such as one its tools send jobs to.
             profile: Which defaults to use for what isn't given.
             noise_filter: The filter for the user's audio, or None for none.
                 When not given, the transport's own input filter is kept, and
@@ -109,8 +137,11 @@ class CascadeVoiceAgent(BaseVoiceAgent):
             **kwargs: Additional arguments passed to ``PipelineWorker``.
 
         Raises:
-            ValueError: If ``llm`` is a realtime service, or if
-                ``filter_incomplete_turns`` is combined with turn strategies.
+            ValueError: If ``llm`` is a realtime service, if
+                ``filter_incomplete_turns`` is combined with turn strategies, if
+                ``instructions`` or ``tools`` are given for an LLM the agent
+                can't configure, or if tools are given for a backend that runs
+                elsewhere.
         """
         self._stt = stt
         self._llm = llm
@@ -121,8 +152,17 @@ class CascadeVoiceAgent(BaseVoiceAgent):
         self._turn_strategies = turn_strategies
         self._user_params = user_params
         self._assistant_params = assistant_params
+        self._instructions = instructions
+        self._initial_tools = list(tools or [])
         self._frontend = self._find_frontend(llm)
-        super().__init__(transport=transport, profile=profile, noise_filter=noise_filter, **kwargs)
+        super().__init__(
+            transport=transport,
+            profile=profile,
+            noise_filter=noise_filter,
+            greeting=greeting,
+            workers=workers,
+            **kwargs,
+        )
 
     @property
     def stt(self) -> FrameProcessor:
@@ -153,6 +193,51 @@ class CascadeVoiceAgent(BaseVoiceAgent):
     def assistant_aggregator(self) -> LLMAssistantAggregator:
         """The aggregator that writes the bot's turns to the context."""
         return self._aggregators.assistant()
+
+    def add_tool(self, function: DirectFunction):
+        """Give the LLM a direct function to call.
+
+        Add tools before the agent runs. With an ``LLMWithBackend``, the tool
+        goes to the backend.
+
+        Args:
+            function: The function, documented with a Google-style docstring.
+
+        Raises:
+            ValueError: If the backend runs elsewhere, or the LLM isn't one the
+                agent can give tools to.
+        """
+        self._add_tools_to_context(self._tool_context(), [function])
+
+    def tool(
+        self, function: DirectFunction | None = None, **options: Any
+    ) -> DirectFunction | Callable[[DirectFunction], DirectFunction]:
+        """Decorator that gives the LLM a direct function to call.
+
+        Use it bare, or with the options of ``tool_options``::
+
+            @agent.tool
+            async def get_weather(params: FunctionCallParams, location: str): ...
+
+            @agent.tool(cancel_on_interruption=False)
+            async def book_table(params: FunctionCallParams, time: str): ...
+
+        Args:
+            function: The function, when used bare.
+            **options: ``cancel_on_interruption``, ``timeout_secs`` or
+                ``cancellable_by_llm``.
+
+        Returns:
+            The function, or a decorator when called with options.
+        """
+
+        def register(f: DirectFunction) -> DirectFunction:
+            if options:
+                f = tool_options(**options)(f)
+            self.add_tool(f)
+            return f
+
+        return register(function) if function else register
 
     def build_pipeline(self) -> Pipeline:
         """Build ``input → stt → user aggregator → llm → tts → output → assistant aggregator``.
@@ -192,7 +277,11 @@ class CascadeVoiceAgent(BaseVoiceAgent):
         user_params = replace(self._user_params) if self._user_params else LLMUserAggregatorParams()
         self._resolve_vad(user_params)
         self._resolve_turn_strategies(user_params)
-        self._resolve_backend_defaults(worker_kwargs)
+        self._resolve_instructions()
+        if self._initial_tools:
+            self._add_tools_to_context(self._tool_context(), self._initial_tools)
+        self._resolve_wait_reassurance()
+        self._resolve_rtvi_reports(worker_kwargs)
         self._aggregators = LLMContextAggregatorPair(
             self._context, user_params=user_params, assistant_params=self._assistant_params
         )
@@ -244,20 +333,68 @@ class CascadeVoiceAgent(BaseVoiceAgent):
             )
         self._record_default("turn strategies", "smart turn + filter incomplete turns", reason)
 
-    def _resolve_backend_defaults(self, worker_kwargs: dict[str, Any]):
+    def _resolve_instructions(self):
+        if not self._instructions:
+            return
+        if not self._frontend:
+            raise ValueError(
+                "instructions need an LLMService or an LLMWithBackend as the llm; set the "
+                "system instruction on the processor given as llm instead."
+            )
+        self._frontend.append_system_instruction(self._instructions)
+
+    def _tool_context(self) -> LLMContext:
+        """The context the tools are advertised in: the agent's, or a local backend's."""
+        from pipecat.pipeline.llm_with_backend import LLMWithBackend
+        from pipecat.workers.llm.llm_context_worker import LLMContextWorker
+
+        if not isinstance(self._llm, LLMWithBackend):
+            if not self._frontend:
+                raise ValueError(
+                    "tools need an LLMService or an LLMWithBackend as the llm; give them to "
+                    "the processor given as llm instead."
+                )
+            return self._context
+        backend = self._llm.backend
+        if isinstance(backend, LLMContextWorker):
+            return backend.context
+        raise ValueError(
+            f"The backend {backend!r} runs elsewhere, so the agent can't give it tools; "
+            "give them to that worker instead."
+        )
+
+    @staticmethod
+    def _add_tools_to_context(context: LLMContext, functions: list[DirectFunction]):
+        current = context.tools
+        standard = list(current.standard_tools) if is_given(current) else []
+        direct = [w.function for w in current.direct_functions] if is_given(current) else []
+        custom = current.custom_tools if is_given(current) else None
+        context.set_tools(
+            ToolsSchema(standard_tools=[*standard, *direct, *functions], custom_tools=custom)
+        )
+
+    def _resolve_wait_reassurance(self):
         from pipecat.pipeline.llm_with_backend import LLMWithBackend
         from pipecat.turns.wait_reassurance.llm_extension import WaitReassuranceLLMExtension
 
-        if not isinstance(self._llm, LLMWithBackend) or not self._frontend:
+        has_backend = isinstance(self._llm, LLMWithBackend)
+        if not self._frontend or not (has_backend or self._workers):
             return
 
         if self._frontend.get_extension(WaitReassuranceLLMExtension):
-            self._record_default("wait reassurance", "on", "given on the frontend")
+            self._record_default("wait reassurance", "on", "given on the LLM")
         elif self._profile is VoiceAgentProfile.RECOMMENDED:
             self._frontend.add_extension(WaitReassuranceLLMExtension())
-            self._record_default("wait reassurance", "on", "recommended with a backend")
+            reason = "a backend" if has_backend else "other workers"
+            self._record_default("wait reassurance", "on", f"recommended with {reason}")
         else:
             self._record_default("wait reassurance", "off", "minimal profile")
+
+    def _resolve_rtvi_reports(self, worker_kwargs: dict[str, Any]):
+        from pipecat.pipeline.llm_with_backend import LLMWithBackend
+
+        if not isinstance(self._llm, LLMWithBackend) or not self._frontend:
+            return
 
         if "rtvi_observer_params" in worker_kwargs:
             self._record_default("RTVI function call reports", "given", "given")
