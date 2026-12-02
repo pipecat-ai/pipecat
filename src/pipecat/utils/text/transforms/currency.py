@@ -91,7 +91,7 @@ def _currency_match(match: re.Match) -> str:
 
     whole = int(whole_str)
 
-    scale = match.group(4) or match.group(5)
+    scale: str | None = match.group(4) or match.group(5)
     if scale:
         # "$2.5 billion" and "$2.5bn" read "two point five billion dollars": the fraction
         # belongs to the scaled number, and the unit is always plural. IGNORECASE also
