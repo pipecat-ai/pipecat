@@ -3667,7 +3667,7 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_developer_messages(context), [])
 
     async def test_pipeline_with_both_aggregators_announces_once(self):
-        """User agg runs first; assistant agg sees no diff and stays silent."""
+        """User agg applies the frame; assistant agg leaves it alone."""
         context = LLMContext(tools=_tools("a"))
         user, assistant = LLMContextAggregatorPair(context, add_tool_change_messages=True)
         pipeline = Pipeline([user, assistant])
@@ -3729,6 +3729,47 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(pair.user()._add_tool_change_messages)
         self.assertFalse(pair.assistant()._add_tool_change_messages)
+
+    async def test_pair_older_tools_frame_does_not_undo_a_newer_one(self):
+        """The first frame reaches the assistant after the user aggregator applied the second."""
+
+        class Overtaken(FrameProcessor):
+            held: LLMSetToolsFrame | None = None
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if not isinstance(frame, LLMSetToolsFrame):
+                    await self.push_frame(frame, direction)
+                elif self.held is None:
+                    self.held = frame
+                else:
+                    await self.push_frame(self.held, direction)
+
+        context = LLMContext(tools=_tools("a"))
+        user, assistant = LLMContextAggregatorPair(context, add_tool_change_messages=True)
+        async with asyncio.timeout(5):
+            await run_test(
+                Pipeline([user, Overtaken(), assistant]),
+                frames_to_send=[
+                    LLMSetToolsFrame(tools=_tools("b")),
+                    LLMSetToolsFrame(tools=_tools("c")),
+                ],
+                expected_down_frames=[SpeechControlParamsFrame, SpeechControlParamsFrame],
+            )
+        self.assertEqual([t.name for t in context.tools.standard_tools], ["c"])
+        self.assertEqual(len(_developer_messages(context)), 2)
+
+    async def test_pair_assistant_applies_a_tools_frame_its_user_aggregator_has_not(self):
+        context = LLMContext(tools=_tools("a"))
+        _, assistant = LLMContextAggregatorPair(context, add_tool_change_messages=True)
+        async with asyncio.timeout(5):
+            await run_test(
+                assistant,
+                frames_to_send=[LLMSetToolsFrame(tools=_tools("b"))],
+                expected_down_frames=[],
+            )
+        self.assertEqual([t.name for t in context.tools.standard_tools], ["b"])
+        self.assertEqual(len(_developer_messages(context)), 1)
 
 
 class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
