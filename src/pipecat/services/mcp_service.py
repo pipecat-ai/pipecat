@@ -41,6 +41,7 @@ except ModuleNotFoundError as e:
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
 
 _MAX_ERROR_DETAIL = 200
+_STOCK_ERROR = "Sorry, could not call the MCP tool"
 
 
 class _NotConnectedError(RuntimeError):
@@ -509,11 +510,11 @@ class MCPClient(BaseObject):
         tool_schema: dict[str, Any],
         handler: Callable | None = None,
     ) -> FunctionSchema:
-        """Convert an mcp tool schema to Pipecat's FunctionSchema format.
+        """Convert an MCP tool schema to Pipecat's FunctionSchema format.
 
         Args:
             tool_name: The name of the tool
-            tool_schema: The mcp tool schema
+            tool_schema: The MCP tool schema
             handler: Optional call handler to attach for LLM auto-registration.
 
         Returns:
@@ -553,13 +554,19 @@ class MCPClient(BaseObject):
         response = await self._call_tool_text(function_name, arguments)
         await result_callback(response)
 
-    async def _call_tool_text(self, function_name, arguments) -> str:
+    async def _call_tool_text(self, function_name, arguments) -> Any:
         fixed = self._tools_arguments.get(function_name)
         if fixed:
             # Fixed arguments win over model-supplied values.
             arguments = {**(arguments or {}), **fixed}
 
-        logger.debug(f"Calling mcp tool '{function_name}'")
+        results, error_msg = await self._run_tool(function_name, arguments)
+        text = self._results_text(function_name, results)
+        return self._tool_output(function_name, text, error_msg)
+
+    async def _run_tool(self, function_name, arguments):
+        """Call the tool, returning its results and the error message of a failed call."""
+        logger.debug(f"Calling MCP tool '{function_name}'")
         session = None
         results = None
         error_msg = None
@@ -571,7 +578,7 @@ class MCPClient(BaseObject):
             # goes to the caller, not to the model.
             raise
         except Exception as e:
-            error_msg = f"Error calling mcp tool {function_name}: {_error_detail(e)}"
+            error_msg = f"Error calling MCP tool {function_name}: {_error_detail(e)}"
             logger.error(error_msg)
             if session is not None and _is_connection_lost(e):
                 logger.warning(f"{self} dropping the session that tool '{function_name}' ran on")
@@ -581,8 +588,11 @@ class MCPClient(BaseObject):
                     # The model gets the cause of its call. A transport that
                     # fails on close goes to the log only.
                     logger.error(f"{self} error dropping the dead session: {drop_error}")
+        return results, error_msg
 
-        response = ""
+    def _results_text(self, function_name, results) -> str:
+        """Join the text chunks of a tool's results."""
+        text = ""
         if results:
             if results.content:
                 for i, content in enumerate(results.content):
@@ -590,31 +600,38 @@ class MCPClient(BaseObject):
                     # carries a text field, on either SDK line.
                     if isinstance(content, TextContent) and content.text:
                         logger.debug(f"Tool response chunk {i}: {content.text}")
-                        response += content.text
+                        text += content.text
                     else:
                         logger.debug(
                             f"Tool response chunk {i} carries no text: {type(content).__name__}"
                         )
             else:
                 logger.error(f"Error getting content from {function_name} results.")
+        return text
 
-        # Apply output filter if configured for this tool
-        if function_name in self._tools_output_filters:
-            try:
-                response = self._tools_output_filters[function_name](response)
-                logger.debug(f"Final response (after filter): {response}")
+    def _tool_output(self, function_name, text, error_msg):
+        """Pick what the model reads: the error, the filter's output, or the text.
 
-            except Exception:
-                logger.error(f"Error applying output filter for {function_name}")
-                response = ""
-
-        if isinstance(response, str) and response:
-            logger.info(f"Tool '{function_name}' completed successfully")
-            logger.debug(f"Final response: {response}")
+        A filter owns the output of a successful call, whatever its type.
+        """
+        if error_msg is not None:
+            output = error_msg
+        elif function_name in self._tools_output_filters:
+            output = self._filtered(function_name, text)
+        elif text:
+            output = text
         else:
-            response = error_msg or "Sorry, could not call the mcp tool"
+            output = _STOCK_ERROR
+        return output
 
-        return response
+    def _filtered(self, function_name, text):
+        try:
+            output = self._tools_output_filters[function_name](text)
+            logger.debug(f"Final response (after filter): {output}")
+        except Exception:
+            logger.error(f"Error applying output filter for {function_name}")
+            output = _STOCK_ERROR
+        return output
 
     async def _drop_session(self, session: ClientSession) -> None:
         """Drop the session a failed call ran on, so a later call connects again.
