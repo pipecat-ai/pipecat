@@ -49,7 +49,7 @@ class Proxy:
     observer: BaseObserver
 
 
-class _SetupSignal:
+class _PipelineSetupSignal:
     """Internal sentinel queued first to an observer added after setup."""
 
     pass
@@ -118,7 +118,7 @@ class WorkerObserver(BaseObserver):
         # After setup(), create the proxy immediately; setup() handles earlier additions.
         if self._proxies is not None:
             proxy = self._create_proxy(observer)
-            proxy.queue.put_nowait(_SetupSignal())
+            proxy.queue.put_nowait(_PipelineSetupSignal())
             self._proxies[observer] = proxy
 
     async def remove_observer(self, observer: BaseObserver):
@@ -286,7 +286,7 @@ class WorkerObserver(BaseObserver):
 
     async def _notify_observer(self, observer: BaseObserver, data: Any):
         """Call the observer callback that matches the queued data."""
-        if isinstance(data, _SetupSignal):
+        if isinstance(data, _PipelineSetupSignal):
             await observer.setup(self.task_manager)
         elif isinstance(data, _PipelineStartedSignal):
             await observer.on_pipeline_started()
