@@ -689,6 +689,31 @@ class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
         result = await expand_units("3 GHz processor", "*")
         self.assertIn("gigahertz", result)
 
+    async def test_informal_plurals(self):
+        # "lbs" is a plural abbreviation and reads as pounds, so the metric and
+        # time ones should read the same way rather than being left for the TTS.
+        self.assertEqual(await expand_units("The bag is 20 kgs", "*"), "The bag is 20 kilograms")
+        self.assertEqual(await expand_units("It is 5kms away", "*"), "It is 5 kilometers away")
+        self.assertEqual(await expand_units("Give me 5 mins", "*"), "Give me 5 minutes")
+        self.assertEqual(await expand_units("Wait 30 secs", "*"), "Wait 30 seconds")
+        self.assertEqual(await expand_units("5 hrs later", "*"), "5 hours later")
+
+    async def test_time_abbreviations(self):
+        # These exist only as the thing after a slash ("5 km/h"), so a bare
+        # "30 sec" was left unexpanded.
+        self.assertEqual(await expand_units("in 30 sec", "*"), "in 30 seconds")
+        self.assertEqual(await expand_units("in 5 min", "*"), "in 5 minutes")
+        self.assertEqual(await expand_units("in 2 hr", "*"), "in 2 hours")
+
+    async def test_time_abbreviation_keeps_rate_reading(self):
+        # Adding the bare forms must not change how a rate is read.
+        self.assertEqual(await expand_units("at 5 km/h", "*"), "at 5 kilometers per hour")
+        self.assertEqual(await expand_units("at 10 m/s", "*"), "at 10 meters per second")
+
+    async def test_plural_abbreviation_is_still_one_quantity(self):
+        self.assertEqual(await expand_units("a 5-10kgs bag", "*"), "a 5 to 10 kilograms bag")
+        self.assertEqual(await expand_units("1 kgs left", "*"), "1 kilogram left")
+
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
     async def test_simple_email(self):
