@@ -939,6 +939,7 @@ class LLMUserAggregator(LLMContextAggregator):
         # the context. Without new words, the turn's next inference recovers it
         # like an empty user turn that interrupted the bot.
         self._user_turn_answer_voided = False
+        self._user_turn_generation = 0
 
         self._user_turn_controller = UserTurnController(
             user_turn_strategies=user_turn_strategies,
@@ -1149,7 +1150,11 @@ class LLMUserAggregator(LLMContextAggregator):
         perception = self._perception
         content = f"{format_perception(perception)} {aggregation}" if perception else aggregation
         provider_item_ids = self._aggregation_provider_item_ids
+        generation = self._user_turn_generation
         await self.reset()
+        if generation != self._user_turn_generation:
+            return ""
+
         message = cast(LLMContextMessage, {"role": self.role, "content": content})
         self._context.add_message(message)
         await self._push_realtime_message_written(
@@ -1161,6 +1166,12 @@ class LLMUserAggregator(LLMContextAggregator):
             timestamp=self._user_turn_start_timestamp,
             perception=perception,
         )
+        if generation != self._user_turn_generation:
+            self._context.set_messages(
+                [m for m in self._context.messages if m is not message]
+            )
+            return ""
+
         if run_llm:
             await self._run_llm()
 
@@ -1694,6 +1705,7 @@ class LLMUserAggregator(LLMContextAggregator):
         # The user is still talking, so the answer started for the turn so far
         # is void. An interruption stops it wherever it got to. A turn that
         # doesn't interrupt the bot only withdraws a speculation.
+        self._user_turn_generation += 1
         if params.enable_interruptions:
             await self.broadcast_interruption()
             # An answer ran only if the turn's words were written for it.
