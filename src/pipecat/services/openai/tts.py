@@ -12,7 +12,7 @@ generating high-quality synthetic speech from text input.
 
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from loguru import logger
 from openai import AsyncOpenAI, BadRequestError
@@ -31,6 +31,14 @@ from pipecat.utils.deprecation import deprecated
 from pipecat.utils.http import AsyncHTTPClient
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
+
+_RETIRING_SPEECH_MODELS = {
+    "tts-1",
+    "tts-1-hd",
+    "gpt-4o-mini-tts",
+    "gpt-4o-mini-tts-2025-03-20",
+    "gpt-4o-mini-tts-2025-12-15",
+}
 
 ValidVoice = Literal[
     "alloy",
@@ -221,6 +229,26 @@ class OpenAITTSService(TTSService):
         )
 
         self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
+        self._warn_if_model_is_retiring()
+
+    def _warn_if_model_is_retiring(self):
+        model = self._settings.model
+        host = self._client.base_url.host
+        if model in _RETIRING_SPEECH_MODELS and (
+            host == "api.openai.com" or host.endswith(".api.openai.com")
+        ):
+            logger.warning(
+                f"OpenAI is retiring {model} on January 6, 2027. "
+                "For OpenAI voice output, use gpt-realtime-2.1-mini through the Realtime API. "
+                "To keep a separate TTS stage, switch to another TTS provider. "
+                "See https://developers.openai.com/api/docs/guides/text-to-speech"
+            )
+
+    async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
+        changed = await super()._update_settings(delta)
+        if "model" in changed:
+            self._warn_if_model_is_retiring()
+        return changed
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
