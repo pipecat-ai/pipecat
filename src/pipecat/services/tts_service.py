@@ -1439,11 +1439,7 @@ class TTSService(AIService):
 
         await self._hold_frames_while_audio_contexts_open()
 
-        # Log accumulated streamed text and emit aggregated usage metric.
-        if self._streamed_text:
-            logger.debug(f"{self}: Generating TTS [{self._streamed_text}]")
-            await super().start_tts_usage_metrics(self._streamed_text)
-            self._streamed_text = ""
+        await self._report_streamed_text()
 
         # Reset aggregator state
         self._sent_non_whitespace_in_context = False
@@ -1481,10 +1477,21 @@ class TTSService(AIService):
         frame.transport_destination = self._transport_destination
         await self._audio_context_manager.put_frame(frame)
 
+    async def _report_streamed_text(self):
+        """Log the text streamed so far and report its usage, then clear it."""
+        if self._streamed_text:
+            logger.debug(f"{self}: Generating TTS [{self._streamed_text}]")
+            await super().start_tts_usage_metrics(self._streamed_text)
+            self._streamed_text = ""
+
     async def _handle_tts_speak(self, frame: TTSSpeakFrame):
         """Speak a TTSSpeakFrame as a turn of its own, even in the middle of an LLM turn."""
         saved_sent_non_whitespace = self._sent_non_whitespace_in_context
         self._sent_non_whitespace_in_context = False
+        # The speak frame's text is logged and counted on its own, apart from
+        # the text of any LLM turn around it.
+        saved_streamed_text = self._streamed_text
+        self._streamed_text = ""
         # TTSSpeakFrame is independent — temporarily clear the turn context
         # so create_context_id() generates a fresh UUID for this utterance.
         saved_turn_context_id = self._turn_context_id
@@ -1517,6 +1524,8 @@ class TTSService(AIService):
             await self._aggregated_frame_sequencer.finalize(self._turn_context_id),
             self._turn_context_id,
         )
+        await self._report_streamed_text()
+        self._streamed_text = saved_streamed_text
         await self.on_turn_context_completed()
         if not self.audio_context_available(speak_context_id):
             self._tts_contexts.pop(speak_context_id, None)

@@ -53,6 +53,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    MetricsFrame,
     TextFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
@@ -61,7 +62,9 @@ from pipecat.frames.frames import (
     TTSTextFrame,
     VADUserStartedSpeakingFrame,
 )
+from pipecat.metrics.metrics import TTSUsageMetricsData
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.services.tts_service import TextAggregationMode, TTSService
@@ -1499,6 +1502,98 @@ class _MockTokenStreamingPushTextWSTTSService(TTSService):
             await self.remove_audio_context(ctx)
 
         self.create_task(_close(), name=f"mock_token_push_text_close_{ctx}")
+
+
+class _MockTokenStreamingMetricsTTSService(_MockTokenStreamingPushTextWSTTSService):
+    """TOKEN-streaming TTS that reports metrics."""
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
+
+def _tts_usage_values(frames: Sequence[Frame]) -> list[int]:
+    """Return the character count of each TTS usage metric, in order."""
+    return [
+        data.value
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, TTSUsageMetricsData)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_token_streaming_speak_frame_reports_its_own_usage():
+    """A TTSSpeakFrame outside an LLM turn reports its own usage when streaming tokens.
+
+    The LLM response that follows reports only its own text.
+    """
+    tts = _MockTokenStreamingMetricsTTSService(text_aggregation_mode=TextAggregationMode.TOKEN)
+    speak_text = "Let me check."
+    response_tokens = ["Hello ", "there."]
+
+    down, _ = await asyncio.wait_for(
+        run_test(
+            tts,
+            frames_to_send=[
+                TTSSpeakFrame(text=speak_text, append_to_context=False),
+                SleepFrame(sleep=0.1),
+                LLMFullResponseStartFrame(),
+                *[LLMTextFrame(text=token) for token in response_tokens],
+                LLMFullResponseEndFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        ),
+        timeout=3.0,
+    )
+
+    assert _tts_usage_values(down) == [len(speak_text), len("".join(response_tokens))]
+
+
+@pytest.mark.asyncio
+async def test_token_streaming_speak_frame_usage_survives_interruption():
+    """An interruption after a TTSSpeakFrame doesn't drop the speak frame's usage."""
+    tts = _MockTokenStreamingMetricsTTSService(text_aggregation_mode=TextAggregationMode.TOKEN)
+    speak_text = "Let me check."
+
+    down, _ = await asyncio.wait_for(
+        run_test(
+            tts,
+            frames_to_send=[
+                TTSSpeakFrame(text=speak_text, append_to_context=False),
+                SleepFrame(sleep=0.1),
+                InterruptionFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        ),
+        timeout=3.0,
+    )
+
+    assert _tts_usage_values(down) == [len(speak_text)]
+
+
+@pytest.mark.asyncio
+async def test_token_streaming_speak_frame_inside_llm_turn_reports_its_own_usage():
+    """A TTSSpeakFrame in the middle of an LLM turn is counted apart from the turn's text."""
+    tts = _MockTokenStreamingMetricsTTSService(text_aggregation_mode=TextAggregationMode.TOKEN)
+    speak_text = "Let me check."
+
+    down, _ = await asyncio.wait_for(
+        run_test(
+            tts,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Hello "),
+                TTSSpeakFrame(text=speak_text, append_to_context=False),
+                LLMTextFrame(text="there."),
+                LLMFullResponseEndFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        ),
+        timeout=3.0,
+    )
+
+    assert _tts_usage_values(down) == [len(speak_text), len("Hello there.")]
 
 
 # ---------------------------------------------------------------------------
