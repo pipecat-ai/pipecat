@@ -67,7 +67,9 @@ class BaseVoiceAgent(PipelineWorker):
     such as one its tools send jobs to.
 
     Anything given explicitly wins over the profile. Arguments a subclass
-    doesn't take are passed on to ``PipelineWorker``.
+    doesn't take are passed on to ``PipelineWorker``. For more control,
+    subclass the agent and override :meth:`build_pipeline`,
+    :meth:`on_client_connected` or :meth:`on_client_disconnected`.
 
     The defaults chosen here:
 
@@ -116,9 +118,8 @@ class BaseVoiceAgent(PipelineWorker):
 
         super().__init__(self.build_pipeline(), **kwargs)
 
-        transport.add_event_handler("on_client_disconnected", self._on_client_disconnected)
-        if greeting:
-            transport.add_event_handler("on_client_connected", self._on_client_connected)
+        transport.add_event_handler("on_client_connected", self._handle_client_connected)
+        transport.add_event_handler("on_client_disconnected", self._handle_client_disconnected)
         if self._workers:
             self.add_event_handler("on_pipeline_started", self._on_pipeline_started)
 
@@ -155,11 +156,35 @@ class BaseVoiceAgent(PipelineWorker):
         """Build the agent's pipeline.
 
         Called once, from ``__init__``, after the defaults are resolved.
+        Override it in a subclass to build a pipeline of a different shape
+        from the agent's parts.
 
         Returns:
             The pipeline the worker runs.
         """
         pass
+
+    async def on_client_connected(self, client: Any):
+        """Called when the client connects: runs the greeting, if there is one.
+
+        Override it in a subclass to start the conversation differently.
+
+        Args:
+            client: The transport's client.
+        """
+        if self._greeting:
+            self.context.add_message({"role": "developer", "content": self._greeting})
+            await self.queue_frame(LLMRunFrame())
+
+    async def on_client_disconnected(self, client: Any):
+        """Called when the client disconnects: cancels the agent.
+
+        Override it in a subclass to end the session differently.
+
+        Args:
+            client: The transport's client.
+        """
+        await self.cancel(reason="client disconnected")
 
     @abstractmethod
     def _resolve_defaults(self, worker_kwargs: dict[str, Any]):
@@ -216,12 +241,11 @@ class BaseVoiceAgent(PipelineWorker):
         for default in self._defaults:
             logger.info(f"{self}:   {default.feature}: {default.choice} ({default.reason})")
 
-    async def _on_client_connected(self, transport: BaseTransport, client: Any):
-        self.context.add_message({"role": "developer", "content": self._greeting})
-        await self.queue_frame(LLMRunFrame())
+    async def _handle_client_connected(self, transport: BaseTransport, client: Any):
+        await self.on_client_connected(client)
 
-    async def _on_client_disconnected(self, transport: BaseTransport, client: Any):
-        await self.cancel(reason="client disconnected")
+    async def _handle_client_disconnected(self, transport: BaseTransport, client: Any):
+        await self.on_client_disconnected(client)
 
     async def _on_pipeline_started(self, worker: PipelineWorker, frame: Frame):
         await self.add_workers(*self._workers)

@@ -64,6 +64,14 @@ class CascadeVoiceAgent(BaseVoiceAgent):
     Tools are direct functions, given with ``tools`` or :meth:`tool`. With an
     ``LLMWithBackend`` they go to the backend, which does the work.
 
+    Processors of your own go in slots between the agent's, each a list::
+
+        input → [before_stt] → stt → [after_stt] → user aggregator → [before_llm] → llm
+              → [before_tts] → tts → [after_tts] → output → [after_output] → assistant aggregator
+
+    For a pipeline of another shape, subclass the agent and override
+    :meth:`build_pipeline`.
+
     Example::
 
         agent = CascadeVoiceAgent(
@@ -101,6 +109,12 @@ class CascadeVoiceAgent(BaseVoiceAgent):
         turn_strategies: UserTurnStrategies | None = None,
         user_params: LLMUserAggregatorParams | None = None,
         assistant_params: LLMAssistantAggregatorParams | None = None,
+        before_stt: list[FrameProcessor] | None = None,
+        after_stt: list[FrameProcessor] | None = None,
+        before_llm: list[FrameProcessor] | None = None,
+        before_tts: list[FrameProcessor] | None = None,
+        after_tts: list[FrameProcessor] | None = None,
+        after_output: list[FrameProcessor] | None = None,
         **kwargs: Any,
     ):
         """Initialize the cascade voice agent.
@@ -134,6 +148,18 @@ class CascadeVoiceAgent(BaseVoiceAgent):
             user_params: Parameters for the user aggregator. ``vad`` and
                 ``turn_strategies`` take precedence over the same settings here.
             assistant_params: Parameters for the assistant aggregator.
+            before_stt: Processors for the user's audio, before speech-to-text,
+                e.g. to record or analyze it.
+            after_stt: Processors for the transcriptions, before the user
+                aggregator, e.g. to filter or redact them.
+            before_llm: Processors for the context, before each inference,
+                e.g. to add retrieved documents or check the input.
+            before_tts: Processors for the LLM's text, before text-to-speech,
+                e.g. to change pronunciation.
+            after_tts: Processors for the synthesized audio, before the output,
+                e.g. an avatar's video service.
+            after_output: Processors for what was sent to the user, before the
+                assistant aggregator, e.g. an audio recorder.
             **kwargs: Additional arguments passed to ``PipelineWorker``.
 
         Raises:
@@ -154,6 +180,14 @@ class CascadeVoiceAgent(BaseVoiceAgent):
         self._assistant_params = assistant_params
         self._instructions = instructions
         self._initial_tools = list(tools or [])
+        self._slots = {
+            "before_stt": list(before_stt or []),
+            "after_stt": list(after_stt or []),
+            "before_llm": list(before_llm or []),
+            "before_tts": list(before_tts or []),
+            "after_tts": list(after_tts or []),
+            "after_output": list(after_output or []),
+        }
         self._frontend = self._find_frontend(llm)
         super().__init__(
             transport=transport,
@@ -242,17 +276,26 @@ class CascadeVoiceAgent(BaseVoiceAgent):
     def build_pipeline(self) -> Pipeline:
         """Build ``input → stt → user aggregator → llm → tts → output → assistant aggregator``.
 
+        The processors given for each slot go in their place.
+
         Returns:
             The agent's pipeline.
         """
+        slots = self._slots
         return Pipeline(
             [
                 self._transport.input(),
+                *slots["before_stt"],
                 self._stt,
+                *slots["after_stt"],
                 self.user_aggregator,
+                *slots["before_llm"],
                 self._llm,
+                *slots["before_tts"],
                 self._tts,
+                *slots["after_tts"],
                 self._transport.output(),
+                *slots["after_output"],
                 self.assistant_aggregator,
             ]
         )
@@ -278,8 +321,8 @@ class CascadeVoiceAgent(BaseVoiceAgent):
         self._resolve_vad(user_params)
         self._resolve_turn_strategies(user_params)
         self._resolve_instructions()
-        if self._initial_tools:
-            self._add_tools_to_context(self._tool_context(), self._initial_tools)
+        for function in self._initial_tools:
+            self.add_tool(function)
         self._resolve_wait_reassurance()
         self._resolve_rtvi_reports(worker_kwargs)
         self._aggregators = LLMContextAggregatorPair(
