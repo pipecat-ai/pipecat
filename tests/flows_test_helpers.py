@@ -105,7 +105,7 @@ def make_mock_worker():
     mock_worker.queue_frame = AsyncMock(side_effect=queue_frame)
 
     # Mock stuff necessary for registering on_frame_reached_downstream handler.
-    mock_worker.set_reached_downstream_filter = Mock()
+    mock_worker.add_reached_downstream_filter = Mock()
 
     def mock_event_handler(event_name):
         def decorator(func):
