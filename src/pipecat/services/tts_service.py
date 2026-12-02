@@ -120,12 +120,15 @@ class TTSContext:
         spoken_expression: The delivery and sounds of the words the service
             reports speaking in this context. Part of expressive conversation
             (alpha).
+        texts: The texts requested in this context, one per request, without
+            expression tags and before the service's text transforms.
     """
 
     append_to_context: bool = True
     push_assistant_aggregation: bool = False
     interruptible: bool = True
     spoken_expression: SpokenExpression = field(default_factory=SpokenExpression)
+    texts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -411,8 +414,6 @@ class TTSService(AIService):
         )
 
         self._tts_contexts: dict[str, TTSContext] = {}
-        self._streamed_text: str = ""
-        self._interruption_count: int = 0
         self._sent_non_whitespace_in_context: bool = False
         self._text_aggregation_metrics_started: bool = False
 
@@ -1431,16 +1432,15 @@ class TTSService(AIService):
             await self._aggregated_frame_sequencer.finalize(self._turn_context_id),
             self._turn_context_id,
         )
+        context_id = self._turn_context_id
+        await self._report_streamed_text(context_id)
         # A reply that is only tags speaks nothing, so no audio context ends it
         # to complete its text.
-        context_id = self._turn_context_id
         if context_id in self._tts_contexts and not self.audio_context_available(context_id):
             await self._apply_force_complete(context_id, received_audio=False)
             del self._tts_contexts[context_id]
 
         await self._hold_frames_while_audio_contexts_open()
-
-        await self._report_streamed_text()
 
         # Reset aggregator state
         self._sent_non_whitespace_in_context = False
@@ -1478,22 +1478,20 @@ class TTSService(AIService):
         frame.transport_destination = self._transport_destination
         await self._audio_context_manager.put_frame(frame)
 
-    async def _report_streamed_text(self):
-        """Log the text streamed so far and report its usage, then clear it."""
-        if self._streamed_text:
-            logger.debug(f"{self}: Generating TTS [{self._streamed_text}]")
-            await super().start_tts_usage_metrics(self._streamed_text)
-            self._streamed_text = ""
+    async def _report_streamed_text(self, context_id: str | None):
+        """Log the text streamed in a context and report its usage, when streaming tokens."""
+        if not self._is_streaming_tokens:
+            return
+        context = self._tts_contexts.get(context_id) if context_id else None
+        if context and context.texts:
+            text = "".join(context.texts)
+            logger.debug(f"{self}: Generating TTS [{text}]")
+            await super().start_tts_usage_metrics(text)
 
     async def _handle_tts_speak(self, frame: TTSSpeakFrame):
         """Speak a TTSSpeakFrame as a turn of its own, even in the middle of an LLM turn."""
         saved_sent_non_whitespace = self._sent_non_whitespace_in_context
         self._sent_non_whitespace_in_context = False
-        # The speak frame's text is logged and counted on its own, apart from
-        # the text of any LLM turn around it.
-        saved_streamed_text = self._streamed_text
-        saved_interruption_count = self._interruption_count
-        self._streamed_text = ""
         # TTSSpeakFrame is independent — temporarily clear the turn context
         # so create_context_id() generates a fresh UUID for this utterance.
         saved_turn_context_id = self._turn_context_id
@@ -1526,10 +1524,7 @@ class TTSService(AIService):
             await self._aggregated_frame_sequencer.finalize(self._turn_context_id),
             self._turn_context_id,
         )
-        await self._report_streamed_text()
-        # An interruption while the frame was spoken dropped the turn's text.
-        if self._interruption_count == saved_interruption_count:
-            self._streamed_text = saved_streamed_text
+        await self._report_streamed_text(speak_context_id)
         await self.on_turn_context_completed()
         if not self.audio_context_available(speak_context_id):
             self._tts_contexts.pop(speak_context_id, None)
@@ -1561,8 +1556,6 @@ class TTSService(AIService):
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         """Reset the turn and drop interruptible audio contexts."""
         self._sent_non_whitespace_in_context = False
-        self._streamed_text = ""
-        self._interruption_count += 1
         self._text_aggregation_metrics_started = False
 
         await self._text_aggregator.handle_interruption()
@@ -1776,10 +1769,6 @@ class TTSService(AIService):
         tags, and the request is built from them: the words transformed, and
         the tags formatted in the service's markup.
         """
-        # Accumulate text for a single debug log at flush time when streaming tokens.
-        if self._is_streaming_tokens:
-            self._streamed_text += text
-
         # Two things disqualify the measurement. A service that hands text off
         # for synthesis elsewhere would time only the handoff, and a token is
         # the wrong unit to report a processing time against — one metric per
@@ -1808,6 +1797,7 @@ class TTSService(AIService):
             )
             if spans is not None:
                 context.spoken_expression.add(src_frame.raw_text or "", spans)
+            context.texts.append(text)
             await self._announce_text(src_frame, context_id)
             await self._call_event_handler("on_tts_request", context_id, prepared_text)
             await self._start_audio_context(context_id)
