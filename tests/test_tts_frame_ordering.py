@@ -1596,6 +1596,56 @@ async def test_token_streaming_speak_frame_inside_llm_turn_reports_its_own_usage
     assert _tts_usage_values(down) == [len(speak_text), len("Hello there.")]
 
 
+class _MockSlowSpeakTokenStreamingTTSService(_MockTokenStreamingMetricsTTSService):
+    """TOKEN-streaming TTS whose run_tts() takes a while for one given text."""
+
+    def __init__(self, slow_text: str, **kwargs):
+        super().__init__(**kwargs)
+        self._slow_text = slow_text
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        if text.strip() == self._slow_text:
+            await asyncio.sleep(0.2)
+        async for frame in super().run_tts(text, context_id):
+            yield frame
+
+
+@pytest.mark.asyncio
+async def test_token_streaming_interruption_during_speak_frame_drops_turn_text():
+    """An interruption while an uninterruptible TTSSpeakFrame is spoken drops the turn's text.
+
+    The text the LLM turn streamed before the speak frame isn't counted with
+    the next LLM response.
+    """
+    speak_text = "Let me check."
+    tts = _MockSlowSpeakTokenStreamingTTSService(
+        slow_text=speak_text, text_aggregation_mode=TextAggregationMode.TOKEN
+    )
+    speak_frame = TTSSpeakFrame(text=speak_text, append_to_context=False)
+    speak_frame.interruptible = False
+
+    down, _ = await asyncio.wait_for(
+        run_test(
+            tts,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Hello "),
+                speak_frame,
+                SleepFrame(sleep=0.05),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.4),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Bye."),
+                LLMFullResponseEndFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+        ),
+        timeout=3.0,
+    )
+
+    assert _tts_usage_values(down)[-1] == len("Bye.")
+
+
 # ---------------------------------------------------------------------------
 # Tests: _force_complete_spoken_slots — TTSTextFrame emission for dropped timestamps
 # ---------------------------------------------------------------------------
