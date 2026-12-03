@@ -222,6 +222,11 @@ class NodeConfig(TypedDict, total=False):
             (default: False). :class:`~pipecat.flows.Flow` sets it on every
             node it builds. Leave it off for a node whose prompt text includes
             caller or LLM input, which would otherwise be read as placeholders.
+        on_enter: Hooks to run as the flow enters the node: async functions
+            whose first parameter is ``flow_manager`` and whose others are
+            filled in as a direct function's are or have defaults. See
+            :class:`~pipecat.flows.FlowManager`.
+        on_leave: Hooks to run as the flow leaves the node.
 
     Example::
 
@@ -259,6 +264,8 @@ class NodeConfig(TypedDict, total=False):
     data: dict[str, Any]
     parent: str
     render_placeholders: bool
+    on_enter: list[Callable[..., Awaitable[Any]]]
+    on_leave: list[Callable[..., Awaitable[Any]]]
 
 
 class _NoResponse:
@@ -724,6 +731,26 @@ class FlowsDirectFunctionWrapper(BaseDirectFunctionWrapper):
             for name, hint in self._node_parameters.items():
                 arguments[name] = node if hint is FlowNode else hint.from_node(node)
         return await self.function(flow_manager=flow_manager, **arguments)
+
+
+def _wrap_hook(hook: Callable) -> FlowsDirectFunctionWrapper:
+    """``hook`` wrapped to run as a node's ``on_enter`` or ``on_leave`` hook.
+
+    A hook is a direct function the LLM never calls, so each parameter Flows
+    doesn't fill in needs a default.
+
+    Raises:
+        ~pipecat.flows.InvalidFunctionError: If ``hook`` has a parameter that
+            would have to come from the LLM.
+        Exception: If ``hook`` isn't a valid direct function.
+    """
+    wrapper = FlowsDirectFunctionWrapper(hook)
+    if wrapper.required:
+        raise InvalidFunctionError(
+            f"Hook {wrapper.name} takes {', '.join(repr(p) for p in wrapper.required)}, which "
+            "nothing fills in: give it a default, or annotate it FlowNode or a NodeData subclass"
+        )
+    return wrapper
 
 
 def get_or_generate_node_name(node_config: NodeConfig) -> str:
