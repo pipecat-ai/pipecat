@@ -195,6 +195,8 @@ class _Exit:
     function: str | None = None
     case: str | None = None
     later: bool = False
+    save: tuple[str, ...] = ()
+    save_as: str | None = None
 
 
 @dataclass(frozen=True)
@@ -248,7 +250,14 @@ class _Outcome:
     @property
     def exit(self) -> _Exit:
         """The exit the outcome gives a node."""
-        return _Exit(self.name, self.label, required=not self.later, later=self.later)
+        return _Exit(
+            self.name,
+            self.label,
+            required=not self.later,
+            later=self.later,
+            save=self.save,
+            save_as=self.save_as,
+        )
 
 
 @dataclass(frozen=True)
