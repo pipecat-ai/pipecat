@@ -1,0 +1,58 @@
+{
+  "format": "1",
+  "flow": {
+    "id": "bike_repair",
+    "nodes": [
+      { "id": "start", "type": "start", "position": { "x": 0, "y": 160 } },
+      {
+        "id": "hello",
+        "type": "task",
+        "position": { "x": 200, "y": 160 },
+        "settings": {
+          "role": "You answer the phone at {{ shop }}, a bike repair shop. What you say is spoken aloud, so keep each reply to a sentence or two, with no lists or special characters.",
+          "task": "Greet the caller and ask whether they want to book a bike in or ask about a repair. Call book when they want to book one in, and check when they ask about one.",
+          "transitions": [
+            { "name": "book", "description": "The caller wants to book a bike in for repair." },
+            { "name": "check", "description": "The caller asks how their repair is going." }
+          ]
+        }
+      },
+      {
+        "id": "book_in",
+        "type": "book_in",
+        "position": { "x": 440, "y": 40 },
+        "settings": { "turnaround_days": 2 }
+      },
+      { "id": "look_up", "type": "look_up_repair", "position": { "x": 440, "y": 280 } },
+      {
+        "id": "booked",
+        "type": "end",
+        "position": { "x": 680, "y": 40 },
+        "settings": { "text": "Thanks. Your {{ bike }} will be ready in {{ ready_in }} days. Goodbye." }
+      },
+      {
+        "id": "report",
+        "type": "end",
+        "position": { "x": 680, "y": 220 },
+        "settings": { "text": "Your {{ repair.bike }} is {{ repair.status }}. Goodbye." }
+      },
+      {
+        "id": "unknown",
+        "type": "end",
+        "position": { "x": 680, "y": 340 },
+        "settings": {
+          "text": "I can't find a repair under this number. Please ring the shop in opening hours. Goodbye."
+        }
+      }
+    ],
+    "wires": [
+      { "source": "start", "exit": "next", "target": "hello" },
+      { "source": "hello", "exit": "book", "target": "book_in" },
+      { "source": "hello", "exit": "check", "target": "look_up" },
+      { "source": "book_in", "exit": "book_in", "target": "booked" },
+      { "source": "book_in", "exit": "start_over", "target": "hello" },
+      { "source": "look_up", "exit": "found", "target": "report" },
+      { "source": "look_up", "exit": "not_found", "target": "unknown" }
+    ]
+  }
+}

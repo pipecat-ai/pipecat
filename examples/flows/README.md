@@ -1,6 +1,6 @@
 # Pipecat Flows Examples
 
-[Pipecat Flows](../../src/pipecat/flows) is the structured-conversation framework built into Pipecat: a conversation as nodes, each with its own instructions and tools, and transitions between them. A flow can be written as YAML that the bot loads at runtime, or as Python. These examples show both, and each one exists to show one thing.
+[Pipecat Flows](../../src/pipecat/flows) is the structured-conversation framework built into Pipecat: a conversation as nodes, each with its own instructions and tools, and transitions between them. A flow can be written as YAML that the bot loads at runtime, as Python, or designed as a graph of typed nodes. These examples show all three, and each one exists to show one thing.
 
 ## Which form to use
 
@@ -12,6 +12,8 @@
 - **Structure from runtime data.** A prompt can read state, but a node whose *shape* depends on the conversation, offering different tools or routing somewhere the graph doesn't name, has to be built in code.
 - **A flow driven from outside the conversation.** Nodes set from transport events, a parallel pipeline playing hold music, another worker handing off over the bus.
 - **The flow is incidental.** When the example is about a pipeline feature, the flow stays in Python beside it.
+
+**Design it as a graph when others draw flows from node types you write.** Node types are Python classes beside the bot. An editor or a coding agent wires them into a graph against the registry's catalog, and the bot exports the graph to a `FlowConfig`. See [Flows as graphs](#flows-as-graphs).
 
 Every YAML example is a folder of three files: `bot.py` runs the pipeline, `flow.yaml` is the graph, and `handlers.py` is the Python the graph names. `hello_world` exists in both forms so the two can be read side by side.
 
@@ -46,6 +48,12 @@ The Python examples support multiple LLM providers (OpenAI, Anthropic, Google Ge
 - [`yaml/insurance_quote/`](./yaml/insurance_quote) — prompts built from computed values: the handlers store each quote in state, the results node reads it with `{{ quote.monthly_premium }}`, and adjusting the coverage re-enters the node with the new figures
 - [`yaml/podcast_interview/`](./yaml/podcast_interview) — a node that transitions back to itself
 - [`yaml/clinic_appointments/`](./yaml/clinic_appointments) — a subflow: the steps that verify a caller are written once in `verification.yaml` and run by two nodes, one returning to the booking node and the other to the cancelling node
+
+## Flows as graphs
+
+[`pipecat.flows.graph`](../../src/pipecat/flows/graph) lets a flow be designed as a graph: nodes of named types and the wires between them, as a JSON document an editor or a coding agent writes. A node type is a Python class that says, in Flows' own words, what its nodes tell the LLM and the code they run. Each node sets its type's settings, and the graph's wires say where each exit leads, so one node type can be wired differently in every flow. The bot exports the graph to a plain `FlowConfig` with `export_flow_config(document, registry)` and runs it as any other flow.
+
+- [`graph/bike_repair/`](./graph/bike_repair) — a bike shop's phone line: two node types in `nodes.py`, one whose function reads its node's settings and saves what it returns, and one whose `on_enter` hook looks a repair up and leaves by one of two outcomes, wired with the core `start`, `task` and `end` types in `graph.json`. Its README covers the catalog, `pipecat flows check`, and ejecting to plain YAML
 
 ## Flows in Python
 
