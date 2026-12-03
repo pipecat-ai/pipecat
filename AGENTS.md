@@ -143,7 +143,7 @@ Runnable examples live in `examples/multi-worker/` (local handoff, distributed h
 | `src/pipecat/turns/`       | User turn management                               |
 | `src/pipecat/adapters/`    | LLM adapters (`llm/`): context/tools conversion    |
 | `src/pipecat/runner/`      | Development runner (multi-transport bot hosting)   |
-| `src/pipecat/cli/`         | `pipecat` CLI (`init`, `eval`)                     |
+| `src/pipecat/cli/`         | `pipecat` CLI (`init`, `eval`, `flows`)            |
 | `src/pipecat/evals/`       | Behavioral eval framework (run via `pipecat eval`) |
 | `src/pipecat/metrics/`     | Metrics data models                                |
 | `evals/`                   | Eval suites; `evals/release/` is the release suite |
