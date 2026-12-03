@@ -13,6 +13,7 @@ This module defines the core types used throughout the flow system:
 - NodeConfig: Node configuration type
 - FlowsFunctionSchema: A uniform schema for function calls in flows
 - FlowNode and NodeData: A node, as the code that runs at it is handed it
+- ExitConfig: A way out of a node that the node's own code takes
 
 These types provide structure and validation for flow configurations
 and function interactions.
@@ -217,11 +218,10 @@ class NodeConfig(TypedDict, total=False):
             Flows never sends it to the LLM or to an RTVI client.
         parent: For a node of a subflow, the name of the node that runs the
             subflow. :class:`~pipecat.flows.Flow` sets it.
-        on_enter: Hooks to run as the flow enters the node: async functions
-            whose first parameter is ``flow_manager`` and whose others are
-            filled in as a direct function's are or have defaults. See
+        on_enter: Hooks to run as the flow enters the node; see
             :class:`~pipecat.flows.FlowManager`.
         on_leave: Hooks to run as the flow leaves the node.
+        exits: The node's exits, by name. See :class:`ExitConfig`.
 
     Example::
 
@@ -260,6 +260,30 @@ class NodeConfig(TypedDict, total=False):
     parent: str
     on_enter: list[Callable[..., Awaitable[Any]]]
     on_leave: list[Callable[..., Awaitable[Any]]]
+    exits: "dict[str, ExitConfig]"
+
+
+class ExitConfig(TypedDict, total=False):
+    """A way out of a node that the node's own code takes.
+
+    Taken with :meth:`FlowManager.take_exit <pipecat.flows.FlowManager.take_exit>`,
+    such as when work a hook started has finished.
+
+    Parameters:
+        transition_to: The node the exit leads to, or None for an exit that
+            leads nowhere: taking it moves nothing and saves nothing.
+        later: Whether the exit can still be taken after the flow has left the
+            node, while it is at a node with the same ``parent``. Defaults to
+            False.
+        save: Fields of the result to keep in the manager's ``state``, each
+            under its own name, if the result is a mapping that has it.
+        save_as: A ``state`` key to keep the whole result under.
+    """
+
+    transition_to: Required[NodeConfig | None]
+    later: bool
+    save: list[str]
+    save_as: str
 
 
 class _NoResponse:
