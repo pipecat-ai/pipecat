@@ -1161,6 +1161,40 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "ten dollars to twenty dollars or 5 to ten percent",
         )
 
+    async def test_currency_codes(self):
+        # "Rs" is how Indian amounts are written when no symbol is available.
+        self.assertEqual(await expand_currency("Rs 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs. 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs.500", "*"), "five hundred rupees")
+
+    async def test_currency_code_scales_and_subunits(self):
+        self.assertEqual(await expand_currency("Rs 2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("Rs 2.5 lakh", "*"), "two point five lakh rupees")
+        self.assertEqual(await expand_currency("Rs 42.50", "*"), "forty-two rupees and fifty paise")
+
+    async def test_currency_code_must_start_a_word(self):
+        # A code is case-sensitive and must not start inside a word: "RS232 port",
+        # "Audi RS3" and "cars" all keep their letters, not rupees.
+        for text in (
+            "cars 500",
+            "Mrs 500",
+            "Audi RS3 costs more",
+            "RS232 port",
+            "RS 500",
+            "rs 500",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), text)
+
+    async def test_currency_code_range_and_minus(self):
+        self.assertEqual(await expand_currency("Rs 10-Rs 20", "*"), "ten rupees to twenty rupees")
+        self.assertEqual(await expand_currency("-Rs 5", "*"), "minus five rupees")
+        self.assertEqual(await expand_currency("-Rs 500", "*"), "minus five hundred rupees")
+        # A code that only starts a word ("-Rsvp") or the wrong case ("-RS") is not a
+        # negative amount.
+        self.assertEqual(await expand_currency("-Rsvp now", "*"), "-Rsvp now")
+        self.assertEqual(await expand_currency("-RS 500", "*"), "-RS 500")
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):

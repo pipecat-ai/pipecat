@@ -48,6 +48,20 @@ _SCALES: dict[str, str] = {
 
 _SCALE_WORD = r"(?:thousand|million|billion|trillion|lakhs?|lacs?|crores?)"
 
+# Codes read as the currency they stand for, so "Rs 500" is rupees. "INR" is left out:
+# it is also the International Normalized Ratio ("Patient INR 3.1 on warfarin"), and an
+# unexpanded "INR 500" still reads fine as letters.
+_CURRENCY_CODES: dict[str, str] = {
+    "Rs": "₹",
+}
+
+# A currency is written as a symbol ("$5") or as a code ("Rs 5", "Rs. 5"). A code must
+# start at a word boundary so it is not read inside a word ("cars 500"); a symbol needs
+# no such guard because a code may sit right in front of it ("US$5"). The codes are
+# matched case-sensitively ((?-i:...)) so "RS232 port" or "Audi RS3" is not read as
+# rupees, and the trailing dot of "Rs." is allowed by the ``\.?`` suffix.
+_CURRENCY_START = rf"(?:[€£¥₹\$]|(?<!\w)(?-i:{'|'.join(_CURRENCY_CODES)})\.?)"
+
 # An amount may be followed by scale words ("$2.5 billion", "₹1.5 lakh crore") or an
 # abbreviation ("$2.5bn"), which multiply the whole amount, so the fraction is part
 # of the number rather than a subunit. The amount must end at a word boundary, so an
@@ -56,7 +70,7 @@ _SCALE_WORD = r"(?:thousand|million|billion|trillion|lakhs?|lacs?|crores?)"
 # thousands grouping ("$1,000,000"), and may be left out before a fraction ("$.99");
 # the lookbehind after the fraction keeps a bare symbol from matching.
 _CURRENCY_RE = re.compile(
-    r"([€£¥₹\$])\s*(\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+|(?=\.\d))(?!\d)"
+    rf"({_CURRENCY_START})\s*(\d{{1,2}}(?:,\d{{2}})+,\d{{3}}|\d{{1,3}}(?:,\d{{3}})*|\d+|(?=\.\d))(?!\d)"
     r"(?:\.(\d+))?(?<=\d)(?!\.\d)"
     rf"(?:\s+({_SCALE_WORD}(?:\s+{_SCALE_WORD})*)\b|(k|mn|m|bn|b|tn|t|cr)\b)?(?!\w)",
     re.IGNORECASE,
@@ -66,11 +80,11 @@ _CURRENCY_RE = re.compile(
 # amount is a range. A dash before the second amount's symbol with a space only on
 # its left ("$10 -$5") is a minus sign instead.
 _CURRENCY_RANGE_RE = re.compile(
-    rf"({_CURRENCY_RE.pattern})(?:[-–]|\s[-–]\s)(?=[€£¥₹\$]\s*\d)",
+    rf"({_CURRENCY_RE.pattern})(?:[-–]|\s[-–]\s)(?={_CURRENCY_START}\s*\d)",
     re.IGNORECASE,
 )
 
-_NEGATIVE_CURRENCY_RE = minus_before(r"[€£¥₹\$]")
+_NEGATIVE_CURRENCY_RE = minus_before(rf"{_CURRENCY_START}\s*\.?\d")
 
 
 def _amount_to_words(n: float, singular: str, plural: str) -> str:
@@ -92,7 +106,9 @@ def _spell_decimal(whole: int, frac_str: str) -> str:
 
 
 def _currency_match(match: re.Match) -> str:
-    symbol = match.group(1)
+    # A code stands for a symbol: "Rs 500" is read like "₹500".
+    code: str = match.group(1)
+    symbol = _CURRENCY_CODES.get(code.rstrip("."), code)
     # An amount without a leading zero ("$.99") has no whole part.
     whole_str = match.group(2).replace(",", "") or "0"
     frac_str = match.group(3)
