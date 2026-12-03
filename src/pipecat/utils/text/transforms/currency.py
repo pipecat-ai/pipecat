@@ -48,18 +48,19 @@ _SCALES: dict[str, str] = {
 
 _SCALE_WORD = r"(?:thousand|million|billion|trillion|lakhs?|lacs?|crores?)"
 
-# Codes read as the currency they stand for, so "Rs 500" and "INR 500" are rupees.
+# Codes read as the currency they stand for, so "Rs 500" is rupees. "INR" is left out:
+# it is also the International Normalized Ratio ("Patient INR 3.1 on warfarin"), and an
+# unexpanded "INR 500" still reads fine as letters.
 _CURRENCY_CODES: dict[str, str] = {
-    "rs": "₹",
-    "rs.": "₹",
-    "inr": "₹",
+    "Rs": "₹",
 }
 
-# A currency is written as a symbol ("$5") or as a code ("Rs 5", "Rs. 5", "INR 5").
-# A code must start at a word boundary so it is not read inside a word ("cars 500",
-# "MINR 500"); a symbol needs no such guard because a code may sit right in front of
-# it ("US$5").
-_CURRENCY_START = r"(?:[€£¥₹\$]|(?<!\w)(?:Rs\.?|INR))"
+# A currency is written as a symbol ("$5") or as a code ("Rs 5", "Rs. 5"). A code must
+# start at a word boundary so it is not read inside a word ("cars 500"); a symbol needs
+# no such guard because a code may sit right in front of it ("US$5"). The codes are
+# matched case-sensitively ((?-i:...)) so "RS232 port" or "Audi RS3" is not read as
+# rupees, and the trailing dot of "Rs." is allowed by the ``\.?`` suffix.
+_CURRENCY_START = rf"(?:[€£¥₹\$]|(?<!\w)(?-i:{'|'.join(_CURRENCY_CODES)})\.?)"
 
 # An amount may be followed by scale words ("$2.5 billion", "₹1.5 lakh crore") or an
 # abbreviation ("$2.5bn"), which multiply the whole amount, so the fraction is part
@@ -83,7 +84,7 @@ _CURRENCY_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_NEGATIVE_CURRENCY_RE = minus_before(_CURRENCY_START)
+_NEGATIVE_CURRENCY_RE = minus_before(rf"{_CURRENCY_START}\s*\.?\d")
 
 
 def _amount_to_words(n: float, singular: str, plural: str) -> str:
@@ -107,7 +108,7 @@ def _spell_decimal(whole: int, frac_str: str) -> str:
 def _currency_match(match: re.Match) -> str:
     # A code stands for a symbol: "Rs 500" is read like "₹500".
     code: str = match.group(1)
-    symbol = _CURRENCY_CODES.get(code.lower(), code)
+    symbol = _CURRENCY_CODES.get(code.rstrip("."), code)
     # An amount without a leading zero ("$.99") has no whole part.
     whole_str = match.group(2).replace(",", "") or "0"
     frac_str = match.group(3)
