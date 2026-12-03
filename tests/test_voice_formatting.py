@@ -507,95 +507,105 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
 
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
+    async def test_deprecated_direct_call_keeps_default_output(self):
+        from pipecat.utils import deprecation
+
+        deprecation._warned_sites.clear()
+        with self.assertWarnsRegex(DeprecationWarning, r"Use `expand_units\(\)` instead"):
+            result = await expand_units("Run 5km at 100kph", "*")
+        self.assertEqual(result, "Run 5 kilometers at 100 kilometers per hour")
+
     async def test_degrees(self):
         # The degree sign was left for the TTS engine, which may skip it.
         self.assertEqual(
-            await expand_units("It is 25°C today", "*"), "It is 25 degrees Celsius today"
+            await expand_units()("It is 25°C today", "*"), "It is 25 degrees Celsius today"
         )
-        self.assertEqual(await expand_units("at 98.6°F", "*"), "at 98.6 degrees Fahrenheit")
-        self.assertEqual(await expand_units("72 °F", "*"), "72 degrees Fahrenheit")
-        self.assertEqual(await expand_units("1°C warmer", "*"), "1 degree Celsius warmer")
-        self.assertEqual(await expand_units("a 90° turn", "*"), "a 90 degrees turn")
-        self.assertEqual(await expand_units("1.0°C", "*"), "1.0 degrees Celsius")
-        self.assertEqual(await expand_units("72 ° F", "*"), "72 degrees Fahrenheit")
+        self.assertEqual(await expand_units()("at 98.6°F", "*"), "at 98.6 degrees Fahrenheit")
+        self.assertEqual(await expand_units()("72 °F", "*"), "72 degrees Fahrenheit")
+        self.assertEqual(await expand_units()("1°C warmer", "*"), "1 degree Celsius warmer")
+        self.assertEqual(await expand_units()("a 90° turn", "*"), "a 90 degrees turn")
+        self.assertEqual(await expand_units()("1.0°C", "*"), "1.0 degrees Celsius")
+        self.assertEqual(await expand_units()("72 ° F", "*"), "72 degrees Fahrenheit")
         # Lowercase scale letters are the same units; informal text often uses them.
         self.assertEqual(
-            await expand_units("It is 25°c today", "*"), "It is 25 degrees Celsius today"
+            await expand_units()("It is 25°c today", "*"), "It is 25 degrees Celsius today"
         )
-        self.assertEqual(await expand_units("at 72°f", "*"), "at 72 degrees Fahrenheit")
-        self.assertEqual(await expand_units("72 °f", "*"), "72 degrees Fahrenheit")
-        self.assertEqual(await expand_units("1°c warmer", "*"), "1 degree Celsius warmer")
-        self.assertEqual(await expand_units("72 ° f", "*"), "72 degrees Fahrenheit")
+        self.assertEqual(await expand_units()("at 72°f", "*"), "at 72 degrees Fahrenheit")
+        self.assertEqual(await expand_units()("72 °f", "*"), "72 degrees Fahrenheit")
+        self.assertEqual(await expand_units()("1°c warmer", "*"), "1 degree Celsius warmer")
+        self.assertEqual(await expand_units()("72 ° f", "*"), "72 degrees Fahrenheit")
         # A degree sign directly followed by another word is left alone.
-        self.assertEqual(await expand_units("40°N", "*"), "40°N")
+        self.assertEqual(await expand_units()("40°N", "*"), "40°N")
         # A lowercase "c" that starts a longer word is not a Celsius scale letter.
-        self.assertEqual(await expand_units("25°celsius", "*"), "25°celsius")
+        self.assertEqual(await expand_units()("25°celsius", "*"), "25°celsius")
         # Degrees-minutes coordinates are left alone.
-        self.assertEqual(await expand_units("40°30′N", "*"), "40°30′N")
+        self.assertEqual(await expand_units()("40°30′N", "*"), "40°30′N")
 
     async def test_range(self):
         # The dash of a range is read as "to", not left between a digit and the unit.
-        self.assertEqual(await expand_units("a 5-10km run", "*"), "a 5 to 10 kilometers run")
-        self.assertEqual(await expand_units("a 5–10km run", "*"), "a 5 to 10 kilometers run")
-        self.assertEqual(await expand_units("20-25°C", "*"), "20 to 25 degrees Celsius")
-        self.assertEqual(await expand_units("20–25°C", "*"), "20 to 25 degrees Celsius")
+        self.assertEqual(await expand_units()("a 5-10km run", "*"), "a 5 to 10 kilometers run")
+        self.assertEqual(await expand_units()("a 5–10km run", "*"), "a 5 to 10 kilometers run")
+        self.assertEqual(await expand_units()("20-25°C", "*"), "20 to 25 degrees Celsius")
+        self.assertEqual(await expand_units()("20–25°C", "*"), "20 to 25 degrees Celsius")
         self.assertEqual(
-            await expand_units("2.5 - 3°C overnight", "*"), "2.5 to 3 degrees Celsius overnight"
+            await expand_units()("2.5 - 3°C overnight", "*"), "2.5 to 3 degrees Celsius overnight"
         )
-        self.assertEqual(await expand_units("5 - 10 km", "*"), "5 to 10 kilometers")
-        self.assertEqual(await expand_units("5km-10km", "*"), "5 kilometers to 10 kilometers")
+        self.assertEqual(await expand_units()("5 - 10 km", "*"), "5 to 10 kilometers")
+        self.assertEqual(await expand_units()("5km-10km", "*"), "5 kilometers to 10 kilometers")
         self.assertEqual(
-            await expand_units("5°C-10°C", "*"), "5 degrees Celsius to 10 degrees Celsius"
+            await expand_units()("5°C-10°C", "*"), "5 degrees Celsius to 10 degrees Celsius"
         )
-        self.assertEqual(await expand_units("5-10 m/s", "*"), "5 to 10 meters per second")
+        self.assertEqual(await expand_units()("5-10 m/s", "*"), "5 to 10 meters per second")
 
     async def test_range_lookalikes_unchanged(self):
         # A dash that is not a range between two standalone unit quantities is left alone.
-        self.assertEqual(await expand_units("Q3-5km", "*"), "Q3-5 kilometers")
-        self.assertEqual(await expand_units("1-2-3km", "*"), "1-2-3 kilometers")
-        self.assertEqual(await expand_units("2025-2026", "*"), "2025-2026")
-        self.assertEqual(await expand_units("5-10%", "*"), "5-10%")
-        self.assertEqual(await expand_units("5-10 people", "*"), "5-10 people")
+        self.assertEqual(await expand_units()("Q3-5km", "*"), "Q3-5 kilometers")
+        self.assertEqual(await expand_units()("1-2-3km", "*"), "1-2-3 kilometers")
+        self.assertEqual(await expand_units()("2025-2026", "*"), "2025-2026")
+        self.assertEqual(await expand_units()("5-10%", "*"), "5-10%")
+        self.assertEqual(await expand_units()("5-10 people", "*"), "5-10 people")
         # Uneven spacing is a minus sign, not a range, matching expand_percentages.
-        self.assertEqual(await expand_units("5km -2km", "*"), "5 kilometers minus 2 kilometers")
+        self.assertEqual(await expand_units()("5km -2km", "*"), "5 kilometers minus 2 kilometers")
         # A "+/-" tolerance is not a minus sign, matching expand_percentages.
         self.assertEqual(
-            await expand_units("accurate to +/-0.5°C", "*"),
+            await expand_units()("accurate to +/-0.5°C", "*"),
             "accurate to +/-0.5 degrees Celsius",
         )
-        self.assertEqual(await expand_units("+/-2km", "*"), "+/-2 kilometers")
-        self.assertEqual(await expand_units("5km/-3km", "*"), "5 kilometers/-3 kilometers")
+        self.assertEqual(await expand_units()("+/-2km", "*"), "+/-2 kilometers")
+        self.assertEqual(await expand_units()("5km/-3km", "*"), "5 kilometers/-3 kilometers")
 
     async def test_negative(self):
         # A leading minus sign is spoken, not left as a hyphen in front of the unit.
-        self.assertEqual(await expand_units("-1°C", "*"), "minus 1 degree Celsius")
-        self.assertEqual(await expand_units("-5°C", "*"), "minus 5 degrees Celsius")
-        self.assertEqual(await expand_units("−5°C", "*"), "minus 5 degrees Celsius")
+        self.assertEqual(await expand_units()("-1°C", "*"), "minus 1 degree Celsius")
+        self.assertEqual(await expand_units()("-5°C", "*"), "minus 5 degrees Celsius")
+        self.assertEqual(await expand_units()("−5°C", "*"), "minus 5 degrees Celsius")
         self.assertEqual(
-            await expand_units("down -5°C today", "*"), "down minus 5 degrees Celsius today"
+            await expand_units()("down -5°C today", "*"), "down minus 5 degrees Celsius today"
         )
-        self.assertEqual(await expand_units("(-5°C)", "*"), "(minus 5 degrees Celsius)")
-        self.assertEqual(await expand_units("-5km", "*"), "minus 5 kilometers")
-        self.assertEqual(await expand_units("-5m", "*"), "minus 5 meters")
-        self.assertEqual(await expand_units("-9.8 m/s", "*"), "minus 9.8 meters per second")
-        self.assertEqual(await expand_units("-100 km/h", "*"), "minus 100 kilometers per hour")
+        self.assertEqual(await expand_units()("(-5°C)", "*"), "(minus 5 degrees Celsius)")
+        self.assertEqual(await expand_units()("-5km", "*"), "minus 5 kilometers")
+        self.assertEqual(await expand_units()("-5m", "*"), "minus 5 meters")
+        self.assertEqual(await expand_units()("-9.8 m/s", "*"), "minus 9.8 meters per second")
+        self.assertEqual(await expand_units()("-100 km/h", "*"), "minus 100 kilometers per hour")
         # A +/- tolerance is not a minus sign, matching expand_percentages.
-        self.assertEqual(await expand_units("+/-0.5°C", "*"), "+/-0.5 degrees Celsius")
+        self.assertEqual(await expand_units()("+/-0.5°C", "*"), "+/-0.5 degrees Celsius")
         # Negative ranges speak both signs and still read the dash as "to".
-        self.assertEqual(await expand_units("-10–-5°C", "*"), "minus 10 to minus 5 degrees Celsius")
-        self.assertEqual(await expand_units("−5–10°C", "*"), "minus 5 to 10 degrees Celsius")
         self.assertEqual(
-            await expand_units("-5km–-2km", "*"),
+            await expand_units()("-10–-5°C", "*"), "minus 10 to minus 5 degrees Celsius"
+        )
+        self.assertEqual(await expand_units()("−5–10°C", "*"), "minus 5 to 10 degrees Celsius")
+        self.assertEqual(
+            await expand_units()("-5km–-2km", "*"),
             "minus 5 kilometers to minus 2 kilometers",
         )
         # An evenly spaced dash between a number and a unit is a range, as with percentages.
-        self.assertEqual(await expand_units("10 - 5km", "*"), "10 to 5 kilometers")
+        self.assertEqual(await expand_units()("10 - 5km", "*"), "10 to 5 kilometers")
         # A spaced dash after a non-number is a separator, not a minus.
         self.assertEqual(
-            await expand_units("Distance - 5km left", "*"), "Distance - 5 kilometers left"
+            await expand_units()("Distance - 5km left", "*"), "Distance - 5 kilometers left"
         )
         # A hyphen joined to a preceding word is not a minus.
-        self.assertEqual(await expand_units("COVID-19", "*"), "COVID-19")
+        self.assertEqual(await expand_units()("COVID-19", "*"), "COVID-19")
         # The default VoiceFormatter enables expand_units but not expand_numbers.
         self.assertEqual(
             await VoiceFormatter()("down -5°C today", "*"),
@@ -605,89 +615,89 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
     async def test_rate_written_with_a_slash(self):
         # A unit over time expands as a whole, not just the part before the slash.
         self.assertEqual(
-            await expand_units("Limit is 100 km/h", "*"), "Limit is 100 kilometers per hour"
+            await expand_units()("Limit is 100 km/h", "*"), "Limit is 100 kilometers per hour"
         )
-        self.assertEqual(await expand_units("at 50km/h", "*"), "at 50 kilometers per hour")
-        self.assertEqual(await expand_units("1 km/h", "*"), "1 kilometer per hour")
+        self.assertEqual(await expand_units()("at 50km/h", "*"), "at 50 kilometers per hour")
+        self.assertEqual(await expand_units()("1 km/h", "*"), "1 kilometer per hour")
         self.assertEqual(
-            await expand_units("wind at 9.8 m/s", "*"), "wind at 9.8 meters per second"
+            await expand_units()("wind at 9.8 m/s", "*"), "wind at 9.8 meters per second"
         )
-        self.assertEqual(await expand_units("5m/s", "*"), "5 meters per second")
-        self.assertEqual(await expand_units("100 KM/H", "*"), "100 kilometers per hour")
-        self.assertEqual(await expand_units("80 km/hr", "*"), "80 kilometers per hour")
-        self.assertEqual(await expand_units("80 km/hour", "*"), "80 kilometers per hour")
-        self.assertEqual(await expand_units("30 ft/s", "*"), "30 feet per second")
-        self.assertEqual(await expand_units("5m/sec", "*"), "5 meters per second")
-        self.assertEqual(await expand_units("2 L/min", "*"), "2 liters per minute")
-        self.assertEqual(await expand_units("100 MB/s", "*"), "100 megabytes per second")
+        self.assertEqual(await expand_units()("5m/s", "*"), "5 meters per second")
+        self.assertEqual(await expand_units()("100 KM/H", "*"), "100 kilometers per hour")
+        self.assertEqual(await expand_units()("80 km/hr", "*"), "80 kilometers per hour")
+        self.assertEqual(await expand_units()("80 km/hour", "*"), "80 kilometers per hour")
+        self.assertEqual(await expand_units()("30 ft/s", "*"), "30 feet per second")
+        self.assertEqual(await expand_units()("5m/sec", "*"), "5 meters per second")
+        self.assertEqual(await expand_units()("2 L/min", "*"), "2 liters per minute")
+        self.assertEqual(await expand_units()("100 MB/s", "*"), "100 megabytes per second")
         # Spaces around the slash are the same rate, not a unit left next to "/ h".
         self.assertEqual(
-            await expand_units("Limit is 100 km / h", "*"), "Limit is 100 kilometers per hour"
+            await expand_units()("Limit is 100 km / h", "*"), "Limit is 100 kilometers per hour"
         )
-        self.assertEqual(await expand_units("at 50km / h", "*"), "at 50 kilometers per hour")
-        self.assertEqual(await expand_units("80 km/ h", "*"), "80 kilometers per hour")
-        self.assertEqual(await expand_units("80 km /h", "*"), "80 kilometers per hour")
+        self.assertEqual(await expand_units()("at 50km / h", "*"), "at 50 kilometers per hour")
+        self.assertEqual(await expand_units()("80 km/ h", "*"), "80 kilometers per hour")
+        self.assertEqual(await expand_units()("80 km /h", "*"), "80 kilometers per hour")
         self.assertEqual(
-            await expand_units("wind at 9.8 m / s", "*"), "wind at 9.8 meters per second"
+            await expand_units()("wind at 9.8 m / s", "*"), "wind at 9.8 meters per second"
         )
-        self.assertEqual(await expand_units("5 m / sec", "*"), "5 meters per second")
-        self.assertEqual(await expand_units("2 L / min", "*"), "2 liters per minute")
-        self.assertEqual(await expand_units("100 MB / s", "*"), "100 megabytes per second")
+        self.assertEqual(await expand_units()("5 m / sec", "*"), "5 meters per second")
+        self.assertEqual(await expand_units()("2 L / min", "*"), "2 liters per minute")
+        self.assertEqual(await expand_units()("100 MB / s", "*"), "100 megabytes per second")
 
     async def test_pounds_written_as_lbs(self):
-        self.assertEqual(await expand_units("It weighs 10 lbs", "*"), "It weighs 10 pounds")
-        self.assertEqual(await expand_units("a 25lbs bag", "*"), "a 25 pounds bag")
-        self.assertEqual(await expand_units("2.5 LBS", "*"), "2.5 pounds")
-        self.assertEqual(await expand_units("1 lbs", "*"), "1 pound")
-        self.assertEqual(await expand_units("10 lb", "*"), "10 pounds")
+        self.assertEqual(await expand_units()("It weighs 10 lbs", "*"), "It weighs 10 pounds")
+        self.assertEqual(await expand_units()("a 25lbs bag", "*"), "a 25 pounds bag")
+        self.assertEqual(await expand_units()("2.5 LBS", "*"), "2.5 pounds")
+        self.assertEqual(await expand_units()("1 lbs", "*"), "1 pound")
+        self.assertEqual(await expand_units()("10 lb", "*"), "10 pounds")
 
     async def test_km(self):
-        result = await expand_units("5km away", "*")
+        result = await expand_units()("5km away", "*")
         self.assertIn("kilometers", result)
 
     async def test_mph(self):
-        result = await expand_units("60mph speed", "*")
+        result = await expand_units()("60mph speed", "*")
         self.assertIn("miles per hour", result)
 
     async def test_gb(self):
-        result = await expand_units("2GB file", "*")
+        result = await expand_units()("2GB file", "*")
         self.assertIn("gigabytes", result)
 
     async def test_no_match_unchanged(self):
-        result = await expand_units("Hello world", "*")
+        result = await expand_units()("Hello world", "*")
         self.assertEqual(result, "Hello world")
 
     async def test_ambiguous_in_preposition_not_expanded(self):
         """'in' as a preposition after a number must not be treated as inches."""
-        result = await expand_units("1 in 5 people", "*")
+        result = await expand_units()("1 in 5 people", "*")
         self.assertNotIn("inches", result)
         self.assertEqual(result, "1 in 5 people")
 
     async def test_ambiguous_in_ratio_not_expanded(self):
         """'9 in 10 dentists' must not expand 'in' to 'inches'."""
-        result = await expand_units("9 in 10 dentists recommend it", "*")
+        result = await expand_units()("9 in 10 dentists recommend it", "*")
         self.assertNotIn("inches", result)
 
     async def test_ambiguous_m_not_expanded_as_meters(self):
         """'m' alone after a number is highly ambiguous and must not be auto-expanded."""
-        result = await expand_units("1 m people voted", "*")
+        result = await expand_units()("1 m people voted", "*")
         self.assertNotIn("meters", result)
 
     async def test_ambiguous_g_not_expanded_as_grams(self):
         """'g' standing alone in prose must not expand to 'grams'."""
-        result = await expand_units("1 g of something", "*")
+        result = await expand_units()("1 g of something", "*")
         self.assertNotIn("grams", result)
 
     async def test_ambiguous_uppercase_not_expanded(self):
         """Uppercase 'M' and 'G' after a number are not meters or grams."""
-        self.assertEqual(await expand_units("We raised $5M", "*"), "We raised $5M")
-        self.assertEqual(await expand_units("10M downloads", "*"), "10M downloads")
-        self.assertEqual(await expand_units("Works on 5G networks", "*"), "Works on 5G networks")
+        self.assertEqual(await expand_units()("We raised $5M", "*"), "We raised $5M")
+        self.assertEqual(await expand_units()("10M downloads", "*"), "10M downloads")
+        self.assertEqual(await expand_units()("Works on 5G networks", "*"), "Works on 5G networks")
 
     async def test_ambiguous_lowercase_and_liter_symbol_expanded(self):
-        self.assertEqual(await expand_units("Run 5m", "*"), "Run 5 meters")
-        self.assertEqual(await expand_units("Add 200g of flour", "*"), "Add 200 grams of flour")
-        self.assertEqual(await expand_units("Buy 2L of milk", "*"), "Buy 2 liters of milk")
+        self.assertEqual(await expand_units()("Run 5m", "*"), "Run 5 meters")
+        self.assertEqual(await expand_units()("Add 200g of flour", "*"), "Add 200 grams of flour")
+        self.assertEqual(await expand_units()("Buy 2L of milk", "*"), "Buy 2 liters of milk")
 
     async def test_decimal_without_leading_zero(self):
         # ".1km" is "0.1km": a decimal, so the unit takes the plural.
@@ -698,7 +708,7 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(await expand_units(text, "*"), expected)
+                self.assertEqual(await expand_units()(text, "*"), expected)
 
 
 class TestExpandUnitsSingular(unittest.IsolatedAsyncioTestCase):
@@ -716,10 +726,10 @@ class TestExpandUnitsSingular(unittest.IsolatedAsyncioTestCase):
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(await expand_units(text, "*"), expected)
+                self.assertEqual(await expand_units()(text, "*"), expected)
 
     async def test_singular_with_space(self):
-        result = await expand_units("1 km away", "*")
+        result = await expand_units()("1 km away", "*")
         self.assertEqual(result, "1 kilometer away")
 
     async def test_plural_forms_kept(self):
@@ -730,73 +740,73 @@ class TestExpandUnitsSingular(unittest.IsolatedAsyncioTestCase):
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(await expand_units(text, "*"), expected)
+                self.assertEqual(await expand_units()(text, "*"), expected)
 
     async def test_decimal_one_is_plural(self):
         """A decimal such as "1.0" reads as plural in speech, unlike a bare "1"."""
-        result = await expand_units("1.0km away", "*")
+        result = await expand_units()("1.0km away", "*")
         self.assertEqual(result, "1.0 kilometers away")
 
     async def test_invariant_units_unchanged(self):
         """Units whose singular and plural forms match expand identically."""
-        self.assertEqual(await expand_units("1hz tone", "*"), "1 hertz tone")
-        self.assertEqual(await expand_units("3 GHz processor", "*"), "3 gigahertz processor")
+        self.assertEqual(await expand_units()("1hz tone", "*"), "1 hertz tone")
+        self.assertEqual(await expand_units()("3 GHz processor", "*"), "3 gigahertz processor")
 
 
 class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
     """Units that are unambiguous even with a space before them should still expand."""
 
     async def test_km_with_space(self):
-        result = await expand_units("5 km away", "*")
+        result = await expand_units()("5 km away", "*")
         self.assertIn("kilometers", result)
 
     async def test_mph_with_space(self):
-        result = await expand_units("60 mph speed limit", "*")
+        result = await expand_units()("60 mph speed limit", "*")
         self.assertIn("miles per hour", result)
 
     async def test_ghz_with_space(self):
-        result = await expand_units("3 GHz processor", "*")
+        result = await expand_units()("3 GHz processor", "*")
         self.assertIn("gigahertz", result)
 
     async def test_informal_plurals(self):
         # "lbs" is a plural abbreviation and reads as pounds, so the metric and
         # time ones should read the same way rather than being left for the TTS.
-        self.assertEqual(await expand_units("The bag is 20 kgs", "*"), "The bag is 20 kilograms")
-        self.assertEqual(await expand_units("It is 5kms away", "*"), "It is 5 kilometers away")
-        self.assertEqual(await expand_units("Give me 5 mins", "*"), "Give me 5 minutes")
-        self.assertEqual(await expand_units("Wait 30 secs", "*"), "Wait 30 seconds")
-        self.assertEqual(await expand_units("5 hrs later", "*"), "5 hours later")
+        self.assertEqual(await expand_units()("The bag is 20 kgs", "*"), "The bag is 20 kilograms")
+        self.assertEqual(await expand_units()("It is 5kms away", "*"), "It is 5 kilometers away")
+        self.assertEqual(await expand_units()("Give me 5 mins", "*"), "Give me 5 minutes")
+        self.assertEqual(await expand_units()("Wait 30 secs", "*"), "Wait 30 seconds")
+        self.assertEqual(await expand_units()("5 hrs later", "*"), "5 hours later")
 
     async def test_time_abbreviations(self):
         # These exist only as the thing after a slash ("5 km/h"), so a bare
         # "30 sec" was left unexpanded.
-        self.assertEqual(await expand_units("in 30 sec", "*"), "in 30 seconds")
-        self.assertEqual(await expand_units("in 5 min", "*"), "in 5 minutes")
-        self.assertEqual(await expand_units("in 2 hr", "*"), "in 2 hours")
+        self.assertEqual(await expand_units()("in 30 sec", "*"), "in 30 seconds")
+        self.assertEqual(await expand_units()("in 5 min", "*"), "in 5 minutes")
+        self.assertEqual(await expand_units()("in 2 hr", "*"), "in 2 hours")
 
     async def test_time_abbreviation_keeps_rate_reading(self):
         # Adding the bare forms must not change how a rate is read.
-        self.assertEqual(await expand_units("at 5 km/h", "*"), "at 5 kilometers per hour")
-        self.assertEqual(await expand_units("at 10 m/s", "*"), "at 10 meters per second")
+        self.assertEqual(await expand_units()("at 5 km/h", "*"), "at 5 kilometers per hour")
+        self.assertEqual(await expand_units()("at 10 m/s", "*"), "at 10 meters per second")
 
     async def test_plural_abbreviation_is_still_one_quantity(self):
-        self.assertEqual(await expand_units("a 5-10kgs bag", "*"), "a 5 to 10 kilograms bag")
-        self.assertEqual(await expand_units("1 kgs left", "*"), "1 kilogram left")
+        self.assertEqual(await expand_units()("a 5-10kgs bag", "*"), "a 5 to 10 kilograms bag")
+        self.assertEqual(await expand_units()("1 kgs left", "*"), "1 kilogram left")
 
     async def test_time_abbreviations_not_read_inside_words(self):
         for text in ("5 minor issues", "3 seconds", "2 hours", "1 in 5", "5 minimum", "7 section"):
             with self.subTest(text=text):
-                self.assertEqual(await expand_units(text, "*"), text)
+                self.assertEqual(await expand_units()(text, "*"), text)
 
     async def test_time_abbreviations_in_rates(self):
-        self.assertEqual(await expand_units("5 kms/h", "*"), "5 kilometers per hour")
-        self.assertEqual(await expand_units("30 sec/min", "*"), "30 seconds per minute")
+        self.assertEqual(await expand_units()("5 kms/h", "*"), "5 kilometers per hour")
+        self.assertEqual(await expand_units()("30 sec/min", "*"), "30 seconds per minute")
 
     async def test_time_abbreviation_singular_and_case(self):
-        self.assertEqual(await expand_units("1 min left", "*"), "1 minute left")
-        self.assertEqual(await expand_units("1 hr", "*"), "1 hour")
-        self.assertEqual(await expand_units("5 Mins", "*"), "5 minutes")
-        self.assertEqual(await expand_units("2.5 hrs", "*"), "2.5 hours")
+        self.assertEqual(await expand_units()("1 min left", "*"), "1 minute left")
+        self.assertEqual(await expand_units()("1 hr", "*"), "1 hour")
+        self.assertEqual(await expand_units()("5 Mins", "*"), "5 minutes")
+        self.assertEqual(await expand_units()("2.5 hrs", "*"), "2.5 hours")
 
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):

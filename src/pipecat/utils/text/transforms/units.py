@@ -7,9 +7,13 @@
 """Expand unit abbreviations into their spoken form for TTS."""
 
 import re
+from collections.abc import Awaitable
+from typing import overload
 
 from pipecat.frames.frames import TextType
+from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import missing_zero, say_minus
+from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # Maps unit abbreviation to (singular, plural) spoken forms.
 _UNIT_MAP: dict[str, tuple[str, str]] = {
@@ -134,27 +138,59 @@ _UNIT_RANGE_RE = re.compile(
 _NEGATIVE_UNIT_RE = re.compile(rf"(?<![\w.,/+])[-−](?={_UNIT_QUANTITY})")
 
 
-async def expand_units(text: str, text_type: str | TextType) -> str:
-    """Expand unit abbreviations to their full spoken form.
+@overload
+def expand_units() -> TextTransform: ...
+
+
+@overload
+def expand_units(text: str, text_type: str | TextType) -> Awaitable[str]: ...
+
+
+def expand_units(
+    text: str | None = None,
+    text_type: str | TextType | None = None,
+) -> TextTransform | Awaitable[str]:
+    """Return a transform that expands unit abbreviations to their spoken form.
 
     A quantity of exactly one takes the singular form of the unit.
 
     Args:
-        text: Input text possibly containing unit expressions.
-        text_type: Text type of the text frame (unused).
+        text: Text to transform directly, when ``expand_units`` itself is used
+            as the transform.
+
+            .. deprecated:: 1.18.0
+                Use ``expand_units()`` instead, which returns the transform.
+                Will be removed in 2.0.0.
+
+        text_type: Text type of the text frame, with *text*.
+
+            .. deprecated:: 1.18.0
+                Use ``expand_units()`` instead, which returns the transform.
+                Will be removed in 2.0.0.
 
     Returns:
-        Text with unit abbreviations replaced by spoken equivalents.
+        An async transform callable compatible with ``text_transforms``.
 
     Example::
 
-        result = await expand_units("Run 5km at 100kph", "*")
+        transform = expand_units()
+        result = await transform("Run 5km at 100kph", "*")
         # "Run 5 kilometers at 100 kilometers per hour"
 
-        result = await expand_units("Only 1km left", "*")
+        result = await transform("Only 1km left", "*")
         # "Only 1 kilometer left"
     """
+    if text is not None:
+        warn_deprecated(
+            "`expand_units(text, text_type)` is deprecated since 1.18.0 and will be "
+            "removed in 2.0.0. Use `expand_units()` instead.",
+            stacklevel=2,
+        )
+        return _unit_transform()(text, text_type or "")
+    return _unit_transform()
 
+
+def _unit_transform() -> TextTransform:
     def _replace(match: re.Match) -> str:
         number = match.group(1)
         singular, plural = _UNIT_MAP[match.group(2).lower()]
@@ -175,10 +211,13 @@ async def expand_units(text: str, text_type: str | TextType) -> str:
         second_minus = "minus " if match.group(3) else ""
         return f"{first_minus}{match.group(2).rstrip()} to {second_minus}"
 
-    text = _MISSING_ZERO_RE.sub("0", text)
-    text = _UNIT_RANGE_RE.sub(_replace_range, text)
-    text = say_minus(_NEGATIVE_UNIT_RE, text)
-    text = _DEGREE_RE.sub(_replace_degrees, text)
-    text = _RATE_RE.sub(_replace_rate, text)
-    text = _UNIT_RE.sub(_replace, text)
-    return _AMBIGUOUS_UNIT_RE.sub(_replace, text)
+    async def _transform(text: str, text_type: str | TextType) -> str:
+        text = _MISSING_ZERO_RE.sub("0", text)
+        text = _UNIT_RANGE_RE.sub(_replace_range, text)
+        text = say_minus(_NEGATIVE_UNIT_RE, text)
+        text = _DEGREE_RE.sub(_replace_degrees, text)
+        text = _RATE_RE.sub(_replace_rate, text)
+        text = _UNIT_RE.sub(_replace, text)
+        return _AMBIGUOUS_UNIT_RE.sub(_replace, text)
+
+    return _transform
