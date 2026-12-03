@@ -7,6 +7,7 @@
 """Toy node types, the TOY registry of them, and a manager to run them on."""
 
 import asyncio
+import copy
 from typing import Any
 from unittest.mock import MagicMock, PropertyMock
 
@@ -177,3 +178,76 @@ def prompts(flow_manager: FlowManager) -> list[str]:
         for frame in queued.args[0]
         for message in getattr(frame, "messages", [])
     ]
+
+
+def graph(nodes: dict[str, Any], *wires: tuple[str, str, str], **fields: Any) -> dict[str, Any]:
+    """A graph as a document writes it.
+
+    ``nodes`` are each a type, or a type and settings, by id, and ``wires``
+    each ``(source, exit, target)``.
+    """
+    typed = {id: (given, {}) if isinstance(given, str) else given for id, given in nodes.items()}
+    return {
+        **fields,
+        "nodes": [{"id": id, "type": t, "settings": s} for id, (t, s) in typed.items()],
+        "wires": [{"source": s, "exit": e, "target": t} for s, e, t in wires],
+    }
+
+
+HELLO = {
+    "role": "You answer the phone for a bike shop.",
+    "task": "Greet {{ caller }} and ask what they need.",
+    "transitions": [
+        {"name": "question", "description": "The caller has a question."},
+        {"name": "record", "description": "The caller wants their record."},
+    ],
+}
+
+CHECK_ID = {
+    "task_messages": [{"role": "developer", "content": "Ask for the caller's name."}],
+    "functions": [
+        {"name": "lookup"},
+        {"name": "named", "transition_only": True, "description": "The caller gave their name."},
+    ],
+    "pre_actions": [{"type": "bell", "handler": "ring_bell", "model": "loud"}],
+}
+
+
+def sample() -> dict[str, Any]:
+    """A document with every kind of node and wire TOY can draw, and fields only an editor reads."""
+    flow = graph(
+        {
+            "start": "start",
+            "hello": ("task", HELLO),
+            "ask": ("ask", {"topic": "brakes"}),
+            "verify_first": ("subflow", {"subflow": "verify"}),
+            "verify_again": ("subflow", {"subflow": "verify"}),
+            "look": "look",
+            "bye": ("end", {"text": "Goodbye."}),
+        },
+        ("start", "next", "hello"),
+        ("hello", "question", "ask"),
+        ("hello", "record", "verify_first"),
+        ("ask", "start_over", "hello"),
+        ("ask", "answer", "verify_again"),
+        ("ask", "check:true", "bye"),
+        ("ask", "check:default", "hello"),
+        ("verify_first", "return", "look"),
+        ("verify_again", "return", "bye"),
+        ("look", "found", "ask"),
+        id="front",
+    )
+    flow["nodes"][1]["position"] = {"x": 120, "y": 40}
+    flow["wires"][0]["id"] = "w1"
+    verify = graph(
+        {"start": "start", "check_id": ("node", CHECK_ID), "back": "return"},
+        ("start", "next", "check_id"),
+        ("check_id", "lookup", "back"),
+        ("check_id", "named", "back"),
+        title="Check who is calling",
+    )
+    draft = graph(
+        {"start": "start", "todo": ("end", {"text": "Not yet."})}, ("start", "next", "todo")
+    )
+    document = {"format": "1", "flow": flow, "subflows": {"verify": verify, "draft": draft}}
+    return copy.deepcopy({**document, "by": "me"})

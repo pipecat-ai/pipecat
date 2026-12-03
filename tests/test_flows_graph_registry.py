@@ -9,9 +9,10 @@
 import asyncio
 import types
 from collections.abc import Sequence
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import AfterValidator, Field, computed_field
 
 from pipecat.flows import Flow, FlowConfig
 from pipecat.flows.graph import (
@@ -29,6 +30,7 @@ from pipecat.flows.graph import (
     function,
     outcome,
     transition,
+    validate_graph,
 )
 from tests.flows_graph_helpers import (
     TOY,
@@ -37,6 +39,7 @@ from tests.flows_graph_helpers import (
     MarkA,
     MarkB,
     call,
+    graph,
     help_me,
     lookup,
     make_manager,
@@ -318,3 +321,102 @@ def test_a_catalog_says_what_each_node_type_is_and_what_its_nodes_can_name():
         "actions": [{"name": "ring_bell", "description": "Ring the shop's bell."}],
         "inputs": {"caller": "The caller's name."},
     }
+
+
+def with_node(kind, settings):
+    return {
+        "format": "1",
+        "flow": graph({"start": "start", "a": (kind, settings)}, ("start", "next", "a")),
+    }
+
+
+def test_graph_rules_see_what_a_node_names_that_the_registry_lacks():
+    settings = {
+        "functions": [
+            {"name": "lookup"},
+            {"name": "on", "description": "On.", "transition_only": True},
+            {"name": "ring_bell"},
+        ],
+        "pre_actions": [{"type": "bell", "handler": "ring"}, {"type": "notify"}],
+    }
+    issues = validate_graph(with_node("node", settings), TOY)
+    assert [(i.code, i.exit) for i in issues] == [
+        ("unknown_function", None),
+        ("unknown_action", None),
+        ("unknown_action", None),
+        ("unwired_exit", "on"),
+    ]
+    for issue, name in zip(issues, ["ring_bell", "ring", "notify"]):
+        assert repr(name) in issue.message
+
+    [issue] = validate_graph(with_node("task", {"task": "{{ settings.role }}"}), TOY)
+    assert issue.code == "invalid_settings"
+    assert "a prompt names {{ settings.role }} once its settings are filled in" in issue.message
+    assert [f.name for f in TOY.catalog().global_functions] == ["help_me"]
+
+
+def cents(amount: int) -> int:
+    return amount * 100
+
+
+class Cents(NodeSettings):
+    amount: Annotated[int, AfterValidator(cents)] = Field(2, le=1000)
+
+
+class Doubled(NodeSettings):
+    count: int = 2
+
+    @computed_field
+    @property
+    def double(self) -> int:
+        return self.count * 2
+
+
+class InCents(Cents):
+    amount: int = 2
+
+
+async def quote(flow_manager: Any, settings: Cents):
+    """Quote the amount, read as Cents."""
+
+
+def test_graph_rules_see_settings_a_node_would_read_back_as_others():
+    quoting = node_type("quote", Settings=Cents, quote=function("quote", implementation=quote))
+    registry = NodeRegistry(
+        node_types=[
+            node_type("cost", Settings=Cents),
+            node_type("doubled", Settings=Doubled),
+            node_type("in_cents", quoting, Settings=InCents),
+        ]
+    )
+    assert validate_graph(with_node("doubled", {}), registry) == []
+    for kind, settings, problem in (
+        (
+            "cost",
+            {},
+            "amount is written to the node's data as 200, but Cents reads it back as 20000",
+        ),
+        (
+            "cost",
+            {"amount": 20},
+            "Cents doesn't read the settings back from the node's data: amount: Input should be less than or equal to 1000",
+        ),
+        (
+            "in_cents",
+            {},
+            "amount is written to the node's data as 2, but Cents reads it back as 200",
+        ),
+    ):
+        [issue] = validate_graph(with_node(kind, settings), registry)
+        assert issue.code == "invalid_settings"
+        assert problem in issue.message
+
+
+def test_graph_rules_see_a_function_a_node_cant_hand_its_settings():
+    document = with_node("node", {"functions": [{"name": "settled"}]})
+    [issue] = validate_graph(document, NodeRegistry(functions=[settled]))
+    assert issue.code == "invalid_settings"
+    assert (
+        "function 'settled' reads Ask.Settings, which FlowConfigNode.Settings doesn't subclass"
+        in issue.message
+    )
