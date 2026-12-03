@@ -170,6 +170,13 @@ BROKEN = [
         (None, "verify_first", "return", None),
         "has to be wired",
     ),
+    (
+        # Flows refuses an empty flow id, which no rule of a graph looks at.
+        "not_runnable",
+        lambda d: d["flow"].update(id=""),
+        (None, None, None, None),
+        "id: String should have at least 1 character",
+    ),
 ]
 
 
