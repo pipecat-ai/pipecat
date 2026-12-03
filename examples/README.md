@@ -71,7 +71,7 @@ Full STT + LLM + TTS voice agent pipelines showcasing different speech service p
 
 ### [`voice-agent/`](./voice-agent/)
 
-Voice bots built with `CascadeVoiceAgent`, which builds the pipeline and chooses good defaults (VAD, turn detection, noise reduction), including one whose LLM hands slow work to a backend.
+Voice bots built with `VoiceAgent`, which builds the pipeline and chooses good defaults (VAD, turn detection, noise reduction): with a backend for slow work, with several agents handing the conversation between them, and with recording, a transcript and a tool to end the call.
 
 ### [`function-calling/`](./function-calling/)
 

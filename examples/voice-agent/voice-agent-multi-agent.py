@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""A CascadeMultiAgentVoiceAgent whose two agents hand the conversation to each other.
+"""A VoiceAgent whose two agents hand the conversation to each other.
 
 The voice agent hears the user and keeps the conversation; the greeter and
 the support agent each have their own LLM and TTS voice, and transfer the
@@ -31,7 +31,7 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.agents import CascadeMultiAgentVoiceAgent, CascadeServices, FirstTurn
+from pipecat.agents import CascadeServices, FirstTurn, VoiceAgent
 from pipecat.frames.frames import FunctionCallResultProperties, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.runner.types import RunnerArguments
@@ -123,7 +123,7 @@ async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(runner_args)
 
-    agent = CascadeMultiAgentVoiceAgent(
+    agent = VoiceAgent(
         name="acme",
         transport=transport,
         services=CascadeServices(stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])),

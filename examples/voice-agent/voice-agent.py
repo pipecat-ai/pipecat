@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""A voice bot built with CascadeVoiceAgent.
+"""A voice bot built with VoiceAgent.
 
 The agent builds the STT → LLM → TTS pipeline and chooses the recommended
 defaults: Silero VAD, smart turn with incomplete user turns filtered, Krisp
@@ -25,7 +25,7 @@ import os
 
 from dotenv import load_dotenv
 
-from pipecat.agents import CascadeServices, CascadeVoiceAgent, FirstTurn
+from pipecat.agents import CascadeServices, FirstTurn, VoiceAgent
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
@@ -50,7 +50,7 @@ async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(runner_args)
 
-    agent = CascadeVoiceAgent(
+    agent = VoiceAgent(
         transport=transport,
         services=CascadeServices(
             stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
