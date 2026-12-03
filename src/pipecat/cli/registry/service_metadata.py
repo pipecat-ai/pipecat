@@ -378,6 +378,14 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="fish_stt",
+            label="Fish",
+            package="pipecat-ai[fish]",
+            class_name=["FishAudioSTTService"],
+            env_prefix="FISH",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
             value="funasr_stt",
             label="FunASR (Local)",
             package="pipecat-ai[funasr]",

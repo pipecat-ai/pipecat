@@ -68,6 +68,7 @@ IMPORTS = {
         "from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService"
     ],
     "fal_stt": ["from pipecat.services.fal.stt import FalSTTService"],
+    "fish_stt": ["from pipecat.services.fish.stt import FishAudioSTTService"],
     "funasr_stt": ["from pipecat.services.funasr.stt import FunASRSTTService"],
     "gemini_stt": ["from pipecat.services.google.gemini_live.stt import GeminiSTTService"],
     "gladia_stt": ["from pipecat.services.gladia.stt import GladiaSTTService"],
