@@ -26,12 +26,31 @@ are what each node of the type says for itself::
             return {"bike": bike, "ready_in": settings.turnaround_days}
 
 Where each function and outcome leads is not part of the class: a graph's
-wires say that. A node's settings reach its code as Flows hands a node's
-``data`` to code, so the LLM never sees them.
+wires say that. Code takes its node's settings as a parameter annotated with
+``Settings``, which the LLM never sees.
+
+A bot gathers its node types once, at import, in a :class:`NodeRegistry`,
+beside the core node types every graph is built on, such as
+:class:`StartNode` and :class:`TaskNode`. The registry is also the code a
+graph's ``FlowConfig`` names, as the handlers of a
+:class:`~pipecat.flows.Flow`::
+
+    REGISTRY = NodeRegistry(node_types=[BookIn], inputs={"shop": "The shop's name."})
+
+    flow = Flow(config, handlers=REGISTRY)
 
 Importing :mod:`pipecat.flows` doesn't import this package.
 """
 
+from pipecat.flows.graph.core import (
+    EndNode,
+    FlowConfigNode,
+    GoToFlowNode,
+    ReturnNode,
+    StartNode,
+    SubflowNode,
+    TaskNode,
+)
 from pipecat.flows.graph.node import (
     Node,
     NodeDeclarationError,
@@ -45,6 +64,7 @@ from pipecat.flows.graph.node import (
     setting,
     transition,
 )
+from pipecat.flows.graph.registry import NodeRegistry
 
 __all__ = [
     # Declaring node types
@@ -58,6 +78,16 @@ __all__ = [
     "outcome",
     "on_enter",
     "on_leave",
+    # Core node types
+    "StartNode",
+    "FlowConfigNode",
+    "TaskNode",
+    "EndNode",
+    "ReturnNode",
+    "SubflowNode",
+    "GoToFlowNode",
+    # Registry
+    "NodeRegistry",
     # Errors
     "NodeDeclarationError",
 ]
