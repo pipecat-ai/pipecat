@@ -106,7 +106,8 @@ def _spell_decimal(whole: int, frac_str: str) -> str:
 
 def _currency_match(match: re.Match) -> str:
     # A code stands for a symbol: "Rs 500" is read like "₹500".
-    symbol = _CURRENCY_CODES.get(match.group(1).lower(), match.group(1))
+    code: str = match.group(1)
+    symbol = _CURRENCY_CODES.get(code.lower(), code)
     # An amount without a leading zero ("$.99") has no whole part.
     whole_str = match.group(2).replace(",", "") or "0"
     frac_str = match.group(3)
