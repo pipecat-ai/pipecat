@@ -46,6 +46,7 @@ from pipecat.flows.exceptions import (
     FlowTransitionError,
     InvalidFunctionError,
 )
+from pipecat.flows.flow import Flow
 from pipecat.flows.types import (
     NO_RESPONSE,
     TRANSITION_IN_YAML,
@@ -93,6 +94,13 @@ from pipecat.utils.deprecation import deprecated, warn_deprecated
 _PLACEHOLDER = re.compile(
     r"(\\?)\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\}\}"
 )
+
+
+def _function_name(function: FlowsFunctionSchema | FlowsDirectFunction) -> str:
+    """The name the LLM is offered ``function`` under."""
+    if isinstance(function, FlowsFunctionSchema):
+        return function.name
+    return getattr(function, "__name__", repr(function))
 
 
 def _as_json_object(value: Mapping[str, Any] | None, field: str, node: str) -> dict | None:
@@ -192,6 +200,13 @@ class FlowManager(BaseObject):
     asked for by the code entering the node is made right after the entry
     instead; see :meth:`set_node_from_config`.
 
+    A manager runs a :class:`~pipecat.flows.Flow` when initialized with one,
+    as ``initialize(flow, state=...)``: it checks that its ``state`` has what
+    the flow's ``inputs`` name, then enters the flow's first node. While it
+    runs the flow, :attr:`flow` is the flow, and the manager offers the
+    flow's global functions with its own, a flow's in place of one of its own
+    of the same name.
+
     A node's ``on_enter`` and ``on_leave`` hooks run its own code as the flow
     enters and leaves it. A hook is ``async def hook(flow_manager, ...)``,
     handed the node it belongs to through parameters annotated
@@ -276,7 +291,8 @@ class FlowManager(BaseObject):
             global_functions: Optional list of FlowsFunctionSchemas or FlowsDirectFunctions
                 that will be available at every node. These functions are registered once
                 during initialization and automatically included alongside node-specific
-                functions.
+                functions. A :class:`~pipecat.flows.Flow` the manager runs adds its own,
+                in place of any of these of the same name.
         """
         super().__init__()
 
@@ -306,6 +322,7 @@ class FlowManager(BaseObject):
         )
         self._transport = transport
         self._global_functions = global_functions or []
+        self._flow: Flow | None = None
 
         self._state: dict[str, Any] = {}  # Internal state storage
         self._current_functions: set[str] = set()  # Track registered functions
@@ -435,13 +452,27 @@ class FlowManager(BaseObject):
         return self._current_node
 
     @property
+    def flow(self) -> Flow | None:
+        """The :class:`~pipecat.flows.Flow` the manager runs.
+
+        It is the flow given to :meth:`initialize`. Nodes set with
+        :meth:`set_node_from_config` don't change it, whichever flow built
+        them.
+
+        Returns:
+            The flow, or None when the manager was initialized without one.
+        """
+        return self._flow
+
+    @property
     def initialized(self) -> bool:
         """Whether :meth:`initialize` has been called.
 
         It is already true while the initial node is being entered, so the
         code entering it can set nodes, and false again if entering that node
-        fails. Once it is true, :meth:`initialize` does nothing and nodes are
-        set with :meth:`set_node_from_config`.
+        fails. Once it is true, a second :meth:`initialize` logs a warning and
+        changes nothing, or raises if given a flow, and nodes are set with
+        :meth:`set_node_from_config`.
 
         Returns:
             True once :meth:`initialize` has been called, unless entering its
@@ -491,20 +522,38 @@ class FlowManager(BaseObject):
         """
         return self._worker
 
-    async def initialize(self, initial_node: NodeConfig | None = None) -> None:
+    async def initialize(
+        self,
+        initial_node: NodeConfig | Flow | None = None,
+        *,
+        state: Mapping[str, Any] | None = None,
+    ) -> None:
         """Initialize the flow manager.
 
+        Given a :class:`~pipecat.flows.Flow`, the manager runs it: it checks
+        that :attr:`state`, with ``state`` added, has every key the flow's
+        ``inputs`` name, changing nothing if it doesn't, then enters the
+        flow's first node. While it runs a flow, an action runs with a handler
+        registered in code for its type (see :meth:`register_action`), or else
+        with the one its own config gives, so no node lends its handler to
+        another. A manager is initialized once: a second call given
+        a node config, or none, logs a warning and changes nothing, and one
+        given a flow raises.
+
         Args:
-            initial_node: Optional initial node configuration. If provided,
-                the flow will start at this node immediately.
+            initial_node: The flow to run, or the configuration of the node
+                to start at, entered at once.
+            state: Values to add to :attr:`state` before the first node is
+                entered.
 
         Raises:
-            ~pipecat.flows.FlowInitializationError: If entering the initial
-                node fails, which leaves the manager uninitialized, or if a
-                node change asked for during that entry fails (see
-                :meth:`set_node_from_config`), which leaves it initialized, at
-                the initial node. Also, changing nothing, if the pipeline has
-                finished.
+            ~pipecat.flows.FlowInitializationError: If the flow's inputs are
+                not in state, which changes nothing, or the manager is already
+                initialized and given a flow. Also if entering the initial node
+                fails, leaving the manager uninitialized and running no flow,
+                with ``state`` added; or if a node change asked for during that
+                entry fails, leaving it initialized at the initial node. Also,
+                changing nothing, if the pipeline has finished.
 
         Examples:
             Initialize with an initial node::
@@ -520,23 +569,39 @@ class FlowManager(BaseObject):
                     ... # Initialization parameters
                 )
                 await flow_manager.initialize()
+
+            Run a flow::
+
+                flow = Flow(FlowConfig.from_file("flow.yaml"), handlers=handlers)
+                await flow_manager.initialize(flow, state={"caller_name": caller_name})
         """
         if self._pipeline_finished:
             raise FlowInitializationError("Can't initialize: the pipeline has finished")
+        flow = initial_node if isinstance(initial_node, Flow) else None
         if self._initialized:
+            if flow is not None:
+                raise FlowInitializationError(f"{self.__class__.__name__} already initialized")
             logger.warning(f"{self.__class__.__name__} already initialized")
             return
+        if flow is not None:
+            given = state or {}
+            missing = [k for k in flow.config.inputs if k not in self._state and k not in given]
+            if missing:
+                name = f"flow '{flow.config.id}'" if flow.config.id else "the flow"
+                raise FlowInitializationError(
+                    f"Can't start {name}: state has no {', '.join(repr(k) for k in missing)}"
+                )
+        node = flow.initial_node if flow is not None else cast(NodeConfig | None, initial_node)
 
         try:
+            if state:
+                self._state.update(state)
             # Set initial node if provided (otherwise initial node
             # will be set later via set_node_from_config())
-            change = (
-                _NodeChange(get_or_generate_node_name(initial_node), initial_node)
-                if initial_node
-                else None
-            )
+            change = _NodeChange(get_or_generate_node_name(node), node) if node else None
             self._initialized = True
             logger.debug(f"Initialized {self.__class__.__name__}")
+            self._flow = flow
             if change is not None:
                 logger.debug(f"Setting initial node: {change.node_id}")
                 # If the node isn't entered, the entry makes the manager uninitialized
@@ -580,23 +645,33 @@ class FlowManager(BaseObject):
         """
         self._action_manager._register_action(action_type, handler)
 
-    def _register_action_from_config(self, action: ActionConfig) -> None:
+    def _register_action_from_config(self, action: ActionConfig, *, flow: bool = False) -> None:
         """Register an action handler from action configuration.
 
         Args:
             action: Action configuration dictionary containing type and optional handler.
+            flow: Whether the manager runs a Flow or is moving to one, whose
+                actions run with their own handlers: then nothing is registered.
 
         Raises:
             ~pipecat.flows.ActionError: If action type is not registered and no valid handler provided.
         """
         action_type = action.get("type")
         handler = action.get("handler")
+        if flow:
+            if action_type and self._action_manager._handler(action, flow=True) is None:
+                raise ActionError(
+                    f"Action '{action_type}' not registered. "
+                    "Provide handler in action config or register manually."
+                )
+            return
 
         # Register action if not already registered
         if action_type and action_type not in self._action_manager._action_handlers:
             # Register handler if provided
             if handler and callable(handler):
                 self.register_action(action_type, handler)
+                self._action_manager._config_action_types.add(action_type)
                 logger.debug(f"Registered action handler from config: {action_type}")
             else:
                 raise ActionError(
@@ -970,6 +1045,7 @@ class FlowManager(BaseObject):
                 if entry.initial and not entry.entered:
                     # Here, not in initialize(), which may no longer be waiting.
                     self._initialized = False
+                    self._flow = None
                 if entry.llm_run_skipped:
                     # The node the flow is at gave up its run for a change not made.
                     await self._worker.queue_frames([LLMRunFrame()])
@@ -1100,7 +1176,7 @@ class FlowManager(BaseObject):
                 node_config.get("post_actions", []),
             ]:
                 for action in action_list:
-                    self._register_action_from_config(action)
+                    self._register_action_from_config(action, flow=self._flow is not None)
 
             # Only now that the node can be entered is the node being left told.
             if self._leave_hooks and self._here is not None:
@@ -1115,7 +1191,7 @@ class FlowManager(BaseObject):
             new_function_metadata: dict[str, dict[str, Any]] = {}
 
             # Mix in global functions that should be available at every node
-            functions_list = self._global_functions + node_config.get("functions", [])
+            functions_list = self._offered_global_functions() + node_config.get("functions", [])
 
             standard_functions: list[FunctionSchema] = []
             for func_config in functions_list:
@@ -1211,6 +1287,18 @@ class FlowManager(BaseObject):
         except Exception as e:
             logger.error(f"Error setting node {node_id}: {str(e)}")
             raise FlowError(f"Failed to set node {node_id}: {str(e)}") from e
+
+    def _offered_global_functions(self) -> list[FlowsFunctionSchema | FlowsDirectFunction]:
+        """The functions offered at every node.
+
+        The manager's own, with the running flow's in place of any of the same
+        name, so a flow's also handed to the constructor is offered once.
+        """
+        if self._flow is None:
+            return self._global_functions
+        functions = {_function_name(f): f for f in self._global_functions}
+        functions.update((_function_name(f), f) for f in self._flow.global_functions)
+        return list(functions.values())
 
     async def _run_hooks(
         self, which: str, hooks: list[Callable[..., Awaitable[Any]]], node: FlowNode
