@@ -54,10 +54,14 @@ TOOL_HISTORY = [
 ]
 
 
-def _make_service(model: str) -> tuple[AWSBedrockLLMService, AsyncMock]:
+def _make_service(
+    model: str, additional_model_request_fields: dict | None = None
+) -> tuple[AWSBedrockLLMService, AsyncMock]:
     """A service whose Bedrock client records each converse_stream call."""
     service = AWSBedrockLLMService(
-        settings=AWSBedrockLLMService.Settings(model=model),
+        settings=AWSBedrockLLMService.Settings(
+            model=model, additional_model_request_fields=additional_model_request_fields or {}
+        ),
         aws_access_key="test",
         aws_secret_key="test",
         aws_region="us-east-1",
@@ -79,8 +83,10 @@ def _make_service(model: str) -> tuple[AWSBedrockLLMService, AsyncMock]:
     return service, client.converse_stream
 
 
-async def _tool_config_sent(model: str, tool_choice, messages=None) -> dict | None:
-    service, converse_stream = _make_service(model)
+async def _tool_config_sent(
+    model: str, tool_choice, messages=None, additional_model_request_fields=None
+) -> dict | None:
+    service, converse_stream = _make_service(model, additional_model_request_fields)
     context = LLMContext(
         messages=messages or [{"role": "user", "content": "What's the weather in Paris?"}],
         tools=TOOLS,
@@ -121,6 +127,34 @@ async def test_forced_tool_choice_falls_back_to_auto_where_rejected(model, tool_
     tool_config = await _tool_config_sent(model, tool_choice)
     assert tool_config["toolChoice"] == {"auto": {}}
     assert [t["toolSpec"]["name"] for t in tool_config["tools"]] == ["get_weather"]
+
+
+THINKING_ON = {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", ["required", NAMED])
+async def test_forced_tool_choice_falls_back_to_auto_with_thinking_enabled(tool_choice):
+    # Claude rejects a forced tool choice while extended thinking is on.
+    warnings = []
+    sink = logger.add(lambda m: warnings.append(m.record["message"]), level="WARNING")
+    try:
+        tool_config = await _tool_config_sent(
+            HAIKU_4_5, tool_choice, additional_model_request_fields=THINKING_ON
+        )
+    finally:
+        logger.remove(sink)
+    assert tool_config["toolChoice"] == {"auto": {}}
+    assert [t["toolSpec"]["name"] for t in tool_config["tools"]] == ["get_weather"]
+    assert any("extended thinking is enabled" in w for w in warnings)
+
+
+@pytest.mark.asyncio
+async def test_forced_tool_choice_is_sent_with_thinking_disabled():
+    tool_config = await _tool_config_sent(
+        HAIKU_4_5, "required", additional_model_request_fields={"thinking": {"type": "disabled"}}
+    )
+    assert tool_config["toolChoice"] == {"any": {}}
 
 
 @pytest.mark.asyncio

@@ -269,7 +269,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
         self._retry_timeout_secs = retry_timeout_secs
         self._retry_on_timeout = retry_on_timeout
-        self._warned_forced_tool_choice_models: set[str] = set()
+        self._warned_forced_tool_choice: set[str] = set()
 
         logger.info(f"Using AWS Bedrock model: {self._settings.model}")
         if self._settings.system_instruction:
@@ -445,10 +445,11 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         """Translate the context's ``tool_choice`` into Converse's ``toolChoice``.
 
         "required" becomes ``{"any": {}}`` and a named function becomes
-        ``{"tool": {...}}``. A model in ``_FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS``
-        gets ``{"auto": {}}`` instead, with a warning, since it would reject the
-        request. "none" has no Converse equivalent and is handled by not
-        offering the tools at all.
+        ``{"tool": {...}}``. A model in ``_FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS``,
+        or a request with extended thinking enabled in
+        ``additional_model_request_fields``, gets ``{"auto": {}}`` instead, with
+        a warning, since Bedrock would reject the request. "none" has no
+        Converse equivalent and is handled by not offering the tools at all.
 
         Args:
             tool_choice: The context's tool choice.
@@ -466,16 +467,29 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             return None
 
         model = assert_given(self._settings.model) or ""
-        if _bedrock_model_name(model) not in self._FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS:
+        if _bedrock_model_name(model) in self._FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS:
+            reason = f"{model} does not support a forced tool choice"
+        elif self._thinking_enabled():
+            # Claude rejects a forced tool choice while extended thinking is on:
+            # "Thinking may not be enabled when tool_choice forces tool use."
+            reason = (
+                f"extended thinking is enabled for {model}, which rules out a forced tool choice"
+            )
+        else:
             return forced
-        if model not in self._warned_forced_tool_choice_models:
-            self._warned_forced_tool_choice_models.add(model)
+        if reason not in self._warned_forced_tool_choice:
+            self._warned_forced_tool_choice.add(reason)
             logger.warning(
-                f"{self}: {model} does not support a forced tool choice, so "
-                f"tool_choice={tool_choice!r} is sent as auto and the model may answer "
-                "without calling a tool"
+                f"{self}: {reason}, so tool_choice={tool_choice!r} is sent as auto "
+                "and the model may answer without calling a tool"
             )
         return {"auto": {}}
+
+    def _thinking_enabled(self) -> bool:
+        """Whether ``additional_model_request_fields`` turns on extended thinking."""
+        fields = self._settings.additional_model_request_fields
+        thinking = fields.get("thinking") if isinstance(fields, dict) else None
+        return isinstance(thinking, dict) and thinking.get("type", "disabled") != "disabled"
 
     # Claude models known to support assistant message prefilling (a request
     # whose message list ends with an assistant message). Anthropic dropped
