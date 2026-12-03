@@ -4,17 +4,18 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""The node types a bot has, and the code behind them."""
+"""A bot's node types, the code behind them, and the catalog that describes them."""
 
 import functools
+import inspect
 import re
 import typing
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from pipecat.flows import FlowConfig, FlowNode
 from pipecat.flows.config import RETURN
@@ -30,12 +31,14 @@ from pipecat.flows.graph.core import (
 from pipecat.flows.graph.node import (
     Node,
     NodeDeclarationError,
+    NodeDisplay,
     NodeSettings,
     Transition,
     _Code,
     _Exit,
     _fields,
     _Function,
+    _FunctionKind,
     _Kind,
     _misread,
     _problems,
@@ -73,8 +76,130 @@ _STATE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ExitSetting = Literal["transitions", "functions"]
 
 
+class NodeCatalog(BaseModel):
+    """A registry's node types, for an editor or a coding agent to draw graphs with.
+
+    :meth:`NodeRegistry.catalog` writes it as a bot is built. It holds no
+    code: a graph drawn from it is checked and run where the registry is.
+
+    A node's exits, each the ``exit`` a wire from it names, are its type's
+    ``exits``, then, for each setting in ``exit_settings`` in property order,
+    those its items add: for ``transitions``, a required exit named as each
+    item; for ``functions``, the same for each ``transition_only`` item, and
+    the ``exits`` of the function each other item names in ``functions``.
+
+    A ``required`` exit must be wired, and so must a ``subflow`` node's
+    ``return`` when its subflow's graph has a ``boundary`` node. An unwired
+    ``edge`` exit keeps the call at its node, an unwired ``later`` outcome
+    leads nowhere, and an unwired ``branch`` case goes the way of
+    ``default``, or stays at the node when that isn't wired either.
+
+    Parameters:
+        format: The catalog's format.
+        node_types: The node types, the core ones first.
+        functions: The functions a node type declares by name alone, and
+            that a ``functions`` setting's items can name.
+        global_functions: The functions offered at every node.
+        actions: The handlers a node's actions can name.
+        inputs: State keys the bot's code sets before a flow starts, each
+            with its description. A graph's prompts can name them.
+    """
+
+    class Exit(BaseModel):
+        """One of a node's exits.
+
+        Parameters:
+            id: The ``exit`` a wire from it names.
+            label: Its label, for people.
+            function: The function it belongs to.
+            case: For a branch function, its case.
+            required: Whether it must be wired.
+            later: Whether the node's code can take it once the flow has left the node.
+            save: For an outcome, result fields kept in state under their own names.
+            save_as: For an outcome, the state key the whole result is kept under.
+        """
+
+        id: str
+        label: str | None = None
+        function: str | None = None
+        case: str | None = None
+        required: bool = True
+        later: bool = False
+        save: list[str] = Field(default_factory=list)
+        save_as: str | None = None
+
+    class Function(BaseModel):
+        """A function a node offers.
+
+        Parameters:
+            name: The function's name, as the LLM sees it.
+            kind: ``node`` (stays at the node), ``edge`` (one exit),
+                ``branch`` (an exit per case) or ``transition_only`` (a
+                transition with no code).
+            description: What the LLM is told it is for. A transition's may
+                name its node's settings as ``{{ settings.name }}``.
+            parameters: What the LLM gives it, as JSON Schema.
+            save: Result fields kept in state under their own names.
+            save_as: The state key the whole result is kept under.
+            exits: For one of the catalog's ``functions``, the exits it gives
+                a node whose settings name it; empty elsewhere.
+        """
+
+        name: str
+        kind: _FunctionKind
+        description: str
+        parameters: dict[str, Any]
+        save: list[str] = Field(default_factory=list)
+        save_as: str | None = None
+        exits: list["NodeCatalog.Exit"] = Field(default_factory=list)
+
+    class Action(BaseModel):
+        """An action handler.
+
+        Parameters:
+            name: The name an action's ``handler`` gives.
+            description: What it does.
+        """
+
+        name: str
+        description: str = ""
+
+    class NodeType(BaseModel):
+        """A node type.
+
+        Parameters:
+            type: What a graph's node calls the node type.
+            kind: ``node`` (a Flows node), ``entry`` (where a graph starts),
+                ``subflow`` (runs a subflow) or ``boundary`` (the way back
+                out of one).
+            description: What the node type is, from its docstring.
+            display: How it would like an editor to offer and draw it.
+            settings: Its nodes' settings, as JSON Schema.
+            exits: The exits every node of the type has, in order.
+            exit_settings: The settings whose items add exits, each with what
+                its items are: ``transitions`` or ``functions``.
+            functions: The functions every node of the type offers.
+        """
+
+        type: str
+        kind: _Kind
+        description: str
+        display: NodeDisplay = Field(default_factory=NodeDisplay)
+        settings: dict[str, Any]
+        exits: list["NodeCatalog.Exit"] = Field(default_factory=list)
+        exit_settings: dict[str, _ExitSetting] = Field(default_factory=dict)
+        functions: list["NodeCatalog.Function"] = Field(default_factory=list)
+
+    format: Literal["1"] = "1"
+    node_types: list[NodeType]
+    functions: list[Function] = Field(default_factory=list)
+    global_functions: list[Function] = Field(default_factory=list)
+    actions: list[Action] = Field(default_factory=list)
+    inputs: dict[str, str] = Field(default_factory=dict)
+
+
 class NodeRegistry(Mapping[str, Callable[..., Any]]):
-    """The node types a bot has, and the code behind them.
+    """A bot's node types and the code behind them.
 
     Build one once, at import, beside the node types::
 
@@ -140,8 +265,22 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
 
     @property
     def inputs(self) -> Mapping[str, str]:
-        """What the bot's code puts in the manager's state before a flow starts."""
+        """The state keys the bot's code sets before a flow starts, with descriptions."""
         return self._inputs
+
+    def catalog(self) -> NodeCatalog:
+        """The registry's node types, functions, actions and inputs, as a :class:`NodeCatalog`."""
+        tools = self._tools
+        return NodeCatalog(
+            node_types=[_node_type_item(cls, tools) for cls in self._types.values()],
+            functions=[_function_item(f, tools, exits=True) for f in tools.values()],
+            global_functions=[_function_item(f, tools) for f in self._globals.values()],
+            actions=[
+                NodeCatalog.Action(name=name, description=inspect.getdoc(action) or "")
+                for name, action in self._actions.items()
+            ],
+            inputs=dict(self._inputs),
+        )
 
     def __getitem__(self, name: str) -> Callable[..., Any]:
         return self._handlers[name]
@@ -396,9 +535,53 @@ def _exits(cls: type[Node], offered: Sequence[_Function] | None = None) -> tuple
     return (*(e for f in functions for e in f.exits), *(o.exit for o in cls.outcomes))
 
 
+def _node_type_item(cls: type[Node], tools: Mapping[str, _Function]) -> NodeCatalog.NodeType:
+    """A node type's catalog item."""
+    return NodeCatalog.NodeType(
+        type=cls.type,
+        kind=cls.kind,
+        description=inspect.getdoc(cls) or "",
+        display=cls.display,
+        settings=cls.Settings.model_json_schema(),
+        exits=[_exit_item(e) for e in _exits(cls)],
+        exit_settings=_exit_settings(cls.Settings),
+        functions=[_function_item(f, tools) for f in cls.functions],
+    )
+
+
+def _function_item(
+    declared: _Function, tools: Mapping[str, _Function], *, exits: bool = False
+) -> NodeCatalog.Function:
+    """A function's catalog item, described by its code or, if declared by name, the registry's."""
+    code = declared.bound
+    if code is None and declared.kind != "transition_only":
+        code = tools[declared.name].bound
+    description, properties, required = declared.description or "", {}, []
+    if code is not None:
+        wrapper = FlowsDirectFunctionWrapper(code)
+        description, properties, required = (
+            wrapper.description,
+            wrapper.properties,
+            wrapper.required,
+        )
+    return NodeCatalog.Function(
+        name=declared.name,
+        kind=declared.kind,
+        description=description,
+        parameters={"type": "object", "properties": properties, "required": required},
+        save=list(declared.save),
+        save_as=declared.save_as,
+        exits=[_exit_item(e) for e in declared.exits] if exits else [],
+    )
+
+
+def _exit_item(way_out: _Exit) -> NodeCatalog.Exit:
+    return NodeCatalog.Exit.model_validate(asdict(way_out))
+
+
 @dataclass(frozen=True)
 class _Resolved:
-    """A graph's node as the rules of a graph see it, from its type and settings.
+    """A graph's node as the graph rules see it, from its type and settings.
 
     With ``problems``, the settings don't fit the type, and the rest is the type's alone.
 

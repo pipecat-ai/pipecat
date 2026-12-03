@@ -39,6 +39,9 @@ graph's ``FlowConfig`` names, as the handlers of a
 
     flow = Flow(config, handlers=REGISTRY)
 
+What an editor or a coding agent draws a graph with is the registry's
+:class:`NodeCatalog`, written as the bot is built with ``REGISTRY.catalog()``.
+
 Importing :mod:`pipecat.flows` doesn't import this package.
 """
 
@@ -64,7 +67,7 @@ from pipecat.flows.graph.node import (
     setting,
     transition,
 )
-from pipecat.flows.graph.registry import NodeRegistry
+from pipecat.flows.graph.registry import NodeCatalog, NodeRegistry
 
 __all__ = [
     # Declaring node types
@@ -86,8 +89,9 @@ __all__ = [
     "ReturnNode",
     "SubflowNode",
     "GoToFlowNode",
-    # Registry
+    # Registry and catalog
     "NodeRegistry",
+    "NodeCatalog",
     # Errors
     "NodeDeclarationError",
 ]
