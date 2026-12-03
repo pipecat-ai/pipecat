@@ -31,7 +31,7 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.agents import CascadeMultiAgentVoiceAgent
+from pipecat.agents import CascadeMultiAgentVoiceAgent, CascadeServices, FirstTurn
 from pipecat.frames.frames import FunctionCallResultProperties, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.runner.types import RunnerArguments
@@ -126,7 +126,7 @@ async def bot(runner_args: RunnerArguments):
     agent = CascadeMultiAgentVoiceAgent(
         name="acme",
         transport=transport,
-        stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
+        services=CascadeServices(stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])),
         agents=[
             AcmeAgent(
                 "greeter",
@@ -139,7 +139,9 @@ async def bot(runner_args: RunnerArguments):
                 voice="a167e0f3-df7e-4d52-a9c3-f949145efdab",  # Blake
             ),
         ],
-        greeting="Welcome the user to Acme Corp, mention the products and ask how you can help.",
+        first_turn=FirstTurn.llm(
+            "Welcome the user to Acme Corp, mention the products and ask how you can help."
+        ),
     )
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
