@@ -83,6 +83,17 @@ class StripMarkdown:
         # Backslash escapes (\_, \#, \[): the character is text, not markup, so hold
         # it aside like code and drop the backslash
         text = re.sub(r"(\\)([!-/:-@\[-`{-~])", _hold, text)
+        # Blockquote markers, nested ones included, before the line-start rules
+        # below so a bullet, header or rule inside a quote is still recognized
+        text = re.sub(r"^(?:>[ \t]?)+", "", text, flags=re.MULTILINE)
+        # ATX headers (# ## ### etc.) with any closing run of hashes, before the rules
+        # that rewrite the heading text so a closing run is still at the end of the line
+        text = re.sub(
+            r"^#{1,6}(?:[ \t]+(.*?))??(?:[ \t]+#+)?[ \t]*(?=\r?$)",
+            r"\1",
+            text,
+            flags=re.MULTILINE,
+        )
         # Images and links, keeping the alt text or label. The label may hold one
         # level of brackets and the URL one of parentheses (``wiki/Python_(language)``);
         # a URL with an unbalanced parenthesis ends at the first ``)``.
@@ -92,9 +103,6 @@ class StripMarkdown:
                 r"\1",
                 text,
             )
-        # Blockquote markers, nested ones included, before the line-start rules
-        # below so a bullet, header or rule inside a quote is still recognized
-        text = re.sub(r"^(?:>[ \t]?)+", "", text, flags=re.MULTILINE)
         # Strikethrough, with the space before it so the words around it still join
         text = re.sub(r"[ \t]?~~(?=\S).+?(?<=\S)~~", "", text)
         # Horizontal rules (---, ***, * * *), before list bullets so a spaced one
@@ -114,8 +122,6 @@ class StripMarkdown:
         # asterisk ("Press * then #") is not an opener or a closer.
         text = re.sub(r"\*(?=\S)(.+?)(?<=\S)\*", r"\1", text)
         text = re.sub(r"\b_(.+?)_\b", r"\1", text)
-        # ATX headers (# ## ### etc.)
-        text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
         text = text.replace(_STAR, "*")
         return re.sub(rf"{_CODE_OPEN}(\d+){_CODE_CLOSE}", lambda m: codes[int(m.group(1))], text)
 
