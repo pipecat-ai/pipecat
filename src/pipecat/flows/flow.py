@@ -14,16 +14,16 @@ config alone, and every transition wired to the node the config names.
 
 Constructing a flow validates the references the config could not: each
 tool exists and has a valid direct-function signature, each ``function``
-action names a callable, and the data of each node fits the
-:class:`~pipecat.flows.NodeData` its tools ask for. Tool return values are
-checked at call time against the configured-flow contract: a tool returns its
-result, alone or as ``(result, TRANSITION_IN_YAML)``, and the config decides
-the next node. A result of ``None`` is acknowledged to the LLM, and so is a
-``NO_RESPONSE`` or ``TRANSITION_IN_YAML`` returned alone. Any two-item tuple
-is read as ``(result, next node)``, so a result that is itself a two-item
-tuple is returned as ``(result, TRANSITION_IN_YAML)``. ``{{ key }}``
-placeholders in prompts are left in place; :class:`~pipecat.flows.FlowManager`
-fills them from its state when it enters the node.
+action names a callable, each hook is valid, and each node's data fits the
+:class:`~pipecat.flows.NodeData` its tools and hooks take. Tool return values
+are checked at call time: a tool returns its result, alone or as
+``(result, TRANSITION_IN_YAML)``, and the config decides the next node. Any
+two-item tuple is read as ``(result, next node)``, so a result that is itself
+one must be returned as ``(result, TRANSITION_IN_YAML)``. A sentinel returned
+alone has no result, and a ``None`` result is acknowledged to the LLM.
+``{{ key }}`` placeholders in prompts are left in place;
+:class:`~pipecat.flows.FlowManager` fills them from its state when it enters
+the node.
 
 A config's subflows are flattened before anything is built: a subflow's nodes
 are copied in once for each node that runs it, under the name
@@ -52,6 +52,7 @@ from pipecat.flows.types import (
     FlowsDirectFunctionWrapper,
     FlowsFunctionSchema,
     NodeConfig,
+    _wrap_hook,
 )
 
 if TYPE_CHECKING:
@@ -182,6 +183,14 @@ class Flow:
                 self._build_action(a, where=f"{where} post_actions", node=name)
                 for a in node.post_actions
             ]
+        if node.on_enter:
+            config["on_enter"] = self._build_hooks(
+                node.on_enter, where=f"{where} on_enter", node=name
+            )
+        if node.on_leave:
+            config["on_leave"] = self._build_hooks(
+                node.on_leave, where=f"{where} on_leave", node=name
+            )
         strategy = node.context_strategy_enum()
         if strategy is not None:
             config["context_strategy"] = ContextStrategyConfig(strategy=strategy)
@@ -250,6 +259,24 @@ class Flow:
             config[key] = value  # type: ignore[literal-required]
         return config
 
+    def _build_hooks(self, names: list[str], *, where: str, node: str) -> list[Callable]:
+        """Resolve a node's hooks, recording why any of them can't be used."""
+        hooks = []
+        for name in names:
+            hook = self._lookup(name, kind="hook", where=where, node=node)
+            if hook is None:
+                continue
+            try:
+                wrapper = _wrap_hook(hook)
+            except Exception as e:
+                self._problem(
+                    "invalid_hook", f"{where} hook '{name}' is not a valid hook: {e}", node=node
+                )
+                continue
+            self._check_node_data(wrapper, name, where, [self._flow_nodes[node]], kind="hook")
+            hooks.append(hook)
+        return hooks
+
     def _lookup(self, name: str, *, kind: str, where: str, node: str | None) -> Callable | None:
         """Resolve ``name`` in the handlers, or record why it cannot be resolved."""
         is_tool = kind == "tool"
@@ -292,9 +319,15 @@ class Flow:
         return target
 
     def _check_node_data(
-        self, wrapper: FlowsDirectFunctionWrapper, name: str, where: str, nodes: list[FlowNode]
+        self,
+        wrapper: FlowsDirectFunctionWrapper,
+        name: str,
+        where: str,
+        nodes: list[FlowNode],
+        *,
+        kind: str = "tool",
     ) -> None:
-        """Record each node whose data doesn't fit a :class:`NodeData` the tool takes."""
+        """Record each node whose data doesn't fit a :class:`NodeData` the tool or hook takes."""
         for parameter, hint in wrapper._node_parameters.items():
             if hint is FlowNode:
                 continue
@@ -304,10 +337,10 @@ class Flow:
                 except Exception as e:
                     self._problem(
                         "invalid_node_data",
-                        f"{where} tool '{name}' takes {parameter}: {hint.__name__}, which the "
+                        f"{where} {kind} '{name}' takes {parameter}: {hint.__name__}, which the "
                         f"data of node '{node.name}' doesn't fit: {_one_line(e)}",
                         node=node.name,
-                        function=name,
+                        function=name if kind == "tool" else None,
                     )
 
     def _describe_namespace(self, index: int) -> str:
