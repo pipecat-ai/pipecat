@@ -136,14 +136,28 @@ class FlowConfig(BaseModel):
             save: [status, eta]
             transition_to: report
 
-    Node data: a node also takes an optional ``data`` mapping of JSON values
-    for the code that runs at it, such as the settings of what the node does.
-    It is never sent to the LLM or to an RTVI client. A direct function with a
-    parameter annotated :class:`~pipecat.flows.FlowNode` is handed the node,
-    and one annotated with a :class:`~pipecat.flows.NodeData` subclass is
-    handed the node's ``data`` read as that model. A
-    :class:`~pipecat.flows.Flow` reads the data of every node that offers the
-    function as it is built.
+    Node data: a node's optional ``data`` is a mapping of JSON values for the
+    code that runs at it, never sent to the LLM or to an RTVI client. A direct
+    function with a parameter annotated :class:`~pipecat.flows.FlowNode` is
+    handed the node, and one annotated with a
+    :class:`~pipecat.flows.NodeData` subclass the node's ``data`` read as that
+    model. A :class:`~pipecat.flows.Flow` checks the data of every node that
+    offers the function as it is built.
+
+    Hooks: a node's ``on_enter`` and ``on_leave`` name functions in the
+    handlers to run as the flow enters and leaves the node, for the node's own
+    work that isn't the LLM's, such as starting something it waits for. A hook
+    is ``async def hook(flow_manager, ...)``, whose other parameters are
+    filled in as a direct function's are (see "Node data") or have defaults.
+    See :class:`~pipecat.flows.FlowManager` for when each runs::
+
+        nodes:
+          wait_for_quote:
+            on_enter: [request_quote]
+            on_leave: [cancel_quote]
+            task_messages:
+              - role: developer
+                content: Tell the caller the quote is on its way.
 
     Subflows: a set of nodes used by several flows, or several times in one,
     is written once as a subflow under ``flows``. A node runs it by naming it
@@ -383,6 +397,10 @@ class FlowConfig(BaseModel):
                 "Metadata" in :class:`FlowConfig`.
             data: JSON data for the code that runs at the node. See "Node
                 data" in :class:`FlowConfig`.
+            on_enter: Names of the hooks in the handlers to run as the flow
+                enters this node. See "Hooks" in :class:`FlowConfig`.
+            on_leave: Names of the hooks in the handlers to run as the flow
+                leaves this node.
             flow: Id of the subflow this node runs, a key of the config's
                 ``flows``. A node that runs a subflow takes only
                 ``return_to`` and ``metadata`` besides.
@@ -404,6 +422,8 @@ class FlowConfig(BaseModel):
                         "context_strategy": {"type": "null"},
                         "respond_immediately": {"const": True},
                         "data": {"type": "null"},
+                        "on_enter": {"maxItems": 0},
+                        "on_leave": {"maxItems": 0},
                     }
                 },
                 "else": {
@@ -422,6 +442,8 @@ class FlowConfig(BaseModel):
         respond_immediately: bool = True
         metadata: dict[str, JsonValue] | None = None
         data: dict[str, JsonValue] | None = None
+        on_enter: list[str] = Field(default_factory=list)
+        on_leave: list[str] = Field(default_factory=list)
         flow: str | None = None
         return_to: str | None = None
 
@@ -441,6 +463,8 @@ class FlowConfig(BaseModel):
                 or self.context_strategy is not None
                 or not self.respond_immediately
                 or self.data is not None
+                or self.on_enter
+                or self.on_leave
             ):
                 raise ValueError(
                     f"a node that runs flow '{self.flow}' takes only 'flow', 'return_to' "

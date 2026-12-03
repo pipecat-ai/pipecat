@@ -71,9 +71,11 @@ class FlowProblem:
     Parameters:
         code: Stable identifier for the kind of problem: ``missing_tool``,
             ``ambiguous_tool``, ``invalid_tool``, ``missing_handler``,
-            ``ambiguous_handler``, or ``invalid_node_data`` for a node whose
-            ``data`` doesn't fit the :class:`~pipecat.flows.NodeData` a tool
-            takes.
+            ``ambiguous_handler``, ``invalid_hook``, or ``invalid_node_data``
+            for a node whose ``data`` doesn't fit the
+            :class:`~pipecat.flows.NodeData` a tool or hook takes. A hook
+            missing from the handlers, or in more than one of them, is a
+            ``missing_handler`` or ``ambiguous_handler``.
         message: Human-readable description naming the node, function, or
             variable involved.
         node: The node the problem is about, when there is one.
@@ -90,9 +92,9 @@ class FlowReferenceError(FlowError):
     """Raised when a flow config's references cannot all be resolved.
 
     Constructing a :class:`~pipecat.flows.Flow` checks every tool, action
-    handler, and template variable the config names, and the node data its
-    tools read, and raises this once, with every problem, rather than
-    stopping at the first.
+    handler, hook, and template variable the config names, and the node data
+    its tools and hooks read, and raises this once, with every problem, rather
+    than stopping at the first.
     """
 
     def __init__(self, problems: list[FlowProblem]):
