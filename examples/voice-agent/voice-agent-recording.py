@@ -8,12 +8,14 @@
 
 Three features are turned on:
 
-- ``recording``: both sides of the call, saved to ``recordings/<call>.wav``.
-- ``transcript``: every line, user and bot, saved to ``recordings/<call>.txt``
-  and passed to ``on_transcript``.
+- ``recording``: the agent passes the call's audio, both sides mixed, to
+  ``on_recording`` when the call ends.
+- ``transcript``: the agent passes each line, user and bot, to
+  ``on_transcript``.
 - ``end_call``: a tool the LLM calls to hang up once the user says goodbye.
 
-The agent's events report what happens; here they're logged.
+The event handlers here save each call to ``recordings/<call>.wav`` and
+``recordings/<call>.txt``.
 
 Try: "what's the capital of France?", then "that's all, goodbye".
 
@@ -24,7 +26,10 @@ Requirements:
 - OPENAI_API_KEY
 """
 
+import asyncio
+import datetime
 import os
+import wave
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -34,8 +39,6 @@ from pipecat.agents import (
     EndCall,
     Features,
     FirstTurn,
-    Recording,
-    Transcript,
     TranscriptMessage,
     VoiceAgent,
 )
@@ -48,10 +51,31 @@ from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
 
+RECORDINGS_DIR = "recordings"
+
+
+def append_line(path: str, line: str):
+    """Append a line to a text file."""
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(line)
+
+
+def write_wav(path: str, audio: bytes, sample_rate: int, num_channels: int):
+    """Save 16-bit audio to a WAV file."""
+    with wave.open(path, "wb") as wf:
+        wf.setsampwidth(2)
+        wf.setnchannels(num_channels)
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio)
+
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(runner_args)
+
+    # Unique per call, so calls running at the same time don't share files.
+    os.makedirs(RECORDINGS_DIR, exist_ok=True)
+    call = os.path.join(RECORDINGS_DIR, datetime.datetime.now().strftime("call_%Y%m%d_%H%M%S_%f"))
 
     agent = VoiceAgent(
         transport=transport,
@@ -66,15 +90,21 @@ async def bot(runner_args: RunnerArguments):
         system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Keep answers brief. When the user is done, say goodbye and end the call.",
         first_turn=FirstTurn.llm("Please introduce yourself to the user."),
         features=Features(
-            recording=Recording(save_to="recordings"),
-            transcript=Transcript(save_to="recordings"),
+            recording=True,
+            transcript=True,
             end_call=EndCall(),
         ),
     )
 
     @agent.event_handler("on_transcript")
     async def on_transcript(agent: VoiceAgent, message: TranscriptMessage):
-        logger.info(f"{message.role}: {message.content}")
+        line = f"{message.timestamp} {message.role}: {message.content}\n"
+        await asyncio.to_thread(append_line, f"{call}.txt", line)
+
+    @agent.event_handler("on_recording")
+    async def on_recording(agent: VoiceAgent, audio: bytes, sample_rate: int, num_channels: int):
+        await asyncio.to_thread(write_wav, f"{call}.wav", audio, sample_rate, num_channels)
+        logger.info(f"Recording saved to {call}.wav")
 
     @agent.event_handler("on_client_disconnected")
     async def on_client_disconnected(agent: VoiceAgent, client):
