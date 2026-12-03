@@ -208,6 +208,50 @@ class EvalKind(StrEnum):
 EvalLoadedScenario = EvalScriptScenario | EvalSimulationScenario | EvalRubric
 
 
+# The keys a scenario mapping may carry, whichever kind it is. A file's header
+# keys are defaults for its entries, so the same set applies to both.
+SCENARIO_KEYS = frozenset(
+    {
+        "context",
+        "goal",
+        "judge",
+        "max_duration_s",
+        "max_silence_s",
+        "max_turns",
+        "metrics",
+        "name",
+        "persona",
+        "runs",
+        "simulator",
+        "stop_on_failure",
+        "success",
+        "turns",
+        "trigger_disconnect",
+        "user",
+    }
+)
+
+# What a file adds to a scenario's own keys: the entries, and ``checks:``, which
+# holds the YAML anchors a scenario list reuses and which the parser ignores.
+FILE_KEYS = SCENARIO_KEYS | {"checks", "scenarios"}
+
+
+def _reject_unknown_keys(mapping: dict, accepted: frozenset[str], where: str) -> None:
+    """Reject keys nothing reads, naming the accepted ones.
+
+    A key the parser does not read is a typo, and dropping it silently leaves
+    an assertion that never ran or a default that never applied.
+    """
+    unknown = sorted(set(mapping) - accepted)
+    if not unknown:
+        return
+    keys = ", ".join(repr(key) for key in unknown)
+    raise ValueError(
+        f"{where}: unknown key{'s' if len(unknown) > 1 else ''} {keys} "
+        f"(accepted: {', '.join(sorted(accepted))})"
+    )
+
+
 @dataclass
 class EvalScenarioFile:
     """A scenario file: what it is called, where it is, and the scenarios it holds.
@@ -247,6 +291,7 @@ class EvalScenarioFile:
         """
         path = Path(path)
         data = _load_mapping(path)
+        _reject_unknown_keys(data, FILE_KEYS, str(path))
         name = data.get("name")
         if not name or not isinstance(name, str):
             raise ValueError(f"{path}: missing or invalid 'name:' field")
@@ -273,6 +318,7 @@ class EvalScenarioFile:
                 raise ValueError(
                     f"{path}: scenario #{idx} cannot hold a 'scenarios:' list of its own"
                 )
+            _reject_unknown_keys(entry, SCENARIO_KEYS, f"{path}: scenario #{idx}")
             entry_name = entry.get("name")
             if not entry_name or not isinstance(entry_name, str):
                 raise ValueError(f"{path}: scenario #{idx} needs a 'name:'")
