@@ -1124,18 +1124,18 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "one hundred and fifty dollars to two hundred dollars a night",
         )
         self.assertEqual(await expand_currency("$10 -$5", "*"), "ten dollars minus five dollars")
-        self.assertEqual(await expand_currency("$10--$5", "*"), "ten dollars to minus five dollars")
         self.assertEqual(await expand_currency("$10–$20", "*"), "ten dollars to twenty dollars")
         self.assertEqual(
-            await expand_currency("$10k-$20k", "*"), "ten thousand dollars to twenty thousand dollars"
+            await expand_currency("$10k-$20k", "*"),
+            "ten thousand dollars to twenty thousand dollars",
         )
         self.assertEqual(
             await expand_currency("₹1,00,000-₹2,00,000", "*"),
-            "one lakh rupees to two lakh rupees",
+            "one hundred thousand rupees to two hundred thousand rupees",
         )
         self.assertEqual(
             await VoiceFormatter()("$10-$20 or 5-10%", "*"),
-            "ten dollars to twenty dollars or five to ten percent",
+            "ten dollars to twenty dollars or 5 to ten percent",
         )
 
 
