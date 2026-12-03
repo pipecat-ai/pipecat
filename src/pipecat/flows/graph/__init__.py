@@ -45,6 +45,12 @@ with the registry as the :class:`~pipecat.flows.Flow`'s handlers::
     flow = Flow(config, handlers=REGISTRY)
     await flow_manager.initialize(flow, state={"shop": "Corner Cycles"})
 
+A :class:`WorkerNode` subclass hands a job to the worker it names, another
+Pipecat worker on the same bus, and the call moves straight on. Registering
+one brings :class:`JobAggregator`, which tells the LLM what several jobs
+gave, and :class:`JobWait`, where the call waits for them;
+:mod:`pipecat.flows.graph.workers` says how results reach the conversation.
+
 A Flows node is named by its graph node's id. A node of a subflow's graph
 runs as ``<node>.<id>``, ``<node>`` being the node running the subflow:
 the :class:`~pipecat.flows.FlowNode`'s ``parent``, whose subflow is
@@ -78,6 +84,7 @@ from pipecat.flows.graph.node import (
     transition,
 )
 from pipecat.flows.graph.registry import NodeCatalog, NodeRegistry
+from pipecat.flows.graph.workers import JobAggregator, JobWait, WorkerNode
 
 __all__ = [
     # Declaring node types
@@ -99,6 +106,10 @@ __all__ = [
     "ReturnNode",
     "SubflowNode",
     "GoToFlowNode",
+    # Worker node types
+    "WorkerNode",
+    "JobAggregator",
+    "JobWait",
     # Registry and catalog
     "NodeRegistry",
     "NodeCatalog",
