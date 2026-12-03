@@ -30,20 +30,25 @@ wires say that. Code takes its node's settings as a parameter annotated with
 ``Settings``, which the LLM never sees.
 
 A bot gathers its node types once, at import, in a :class:`NodeRegistry`,
-beside the core node types every graph is built on, such as
-:class:`StartNode` and :class:`TaskNode`. The registry is also the code a
-graph's ``FlowConfig`` names, as the handlers of a
-:class:`~pipecat.flows.Flow`::
+beside the core node types such as :class:`StartNode` and :class:`TaskNode`::
 
     REGISTRY = NodeRegistry(node_types=[BookIn], inputs={"shop": "The shop's name."})
 
-    flow = Flow(config, handlers=REGISTRY)
+An editor or a coding agent draws a :class:`GraphDocument` from the
+registry's :class:`NodeCatalog`, written as the bot is built with
+``REGISTRY.catalog()``. :func:`validate_graph` checks a document against the
+registry, returning each :class:`GraphIssue`. A graph runs as the plain
+:class:`~pipecat.flows.FlowConfig` that :func:`export_flow_config` writes,
+with the registry as the :class:`~pipecat.flows.Flow`'s handlers::
 
-What an editor or a coding agent draws a graph with is the registry's
-:class:`NodeCatalog`, written as the bot is built with ``REGISTRY.catalog()``.
-What it draws is a :class:`GraphDocument`, which :func:`validate_graph`
-checks against the registry: each thing wrong with it is a
-:class:`GraphIssue`.
+    config = export_flow_config(document, REGISTRY)
+    flow = Flow(config, handlers=REGISTRY)
+    await flow_manager.initialize(flow, state={"shop": "Corner Cycles"})
+
+A Flows node is named by its graph node's id. A node of a subflow's graph
+runs as ``<node>.<id>``, ``<node>`` being the node running the subflow:
+the :class:`~pipecat.flows.FlowNode`'s ``parent``, whose subflow is
+``flow.config.nodes[parent].flow``.
 
 Importing :mod:`pipecat.flows` doesn't import this package.
 """
@@ -58,7 +63,7 @@ from pipecat.flows.graph.core import (
     TaskNode,
 )
 from pipecat.flows.graph.document import GraphDocument, GraphError, GraphIssue
-from pipecat.flows.graph.export import validate_graph
+from pipecat.flows.graph.export import export_flow_config, validate_graph
 from pipecat.flows.graph.node import (
     Node,
     NodeDeclarationError,
@@ -101,6 +106,7 @@ __all__ = [
     "GraphDocument",
     "GraphIssue",
     "validate_graph",
+    "export_flow_config",
     # Errors
     "GraphError",
     "NodeDeclarationError",
