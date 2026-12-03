@@ -187,11 +187,25 @@ class FlowConfig(BaseModel):
     subflow's nodes cannot run subflows, and ``global_functions`` are offered
     at them too.
 
+    Running a flow: a :class:`~pipecat.flows.FlowManager` runs a
+    :class:`~pipecat.flows.Flow` built from the config when initialized with
+    it. The config's ``inputs`` name the keys its ``state`` must have from the
+    start, such as what the application knows about the caller, and the
+    manager checks them before it enters the first node::
+
+        id: repairs
+        inputs: [caller_name]
+        initial_node: greet
+
     Parameters:
         initial_node: Name of the node the flow starts in.
         nodes: The flow's nodes, keyed by name.
         global_functions: Tools offered at every node.
         flows: Subflows the flow's nodes can run, keyed by flow id.
+        id: The flow's id, for the application to tell its flows apart.
+            Flows carries it and never acts on it.
+        inputs: Keys the manager's ``state`` must have when it starts on the
+            flow. See "Running a flow".
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -523,6 +537,8 @@ class FlowConfig(BaseModel):
     nodes: dict[str, Node] = Field(min_length=1)
     global_functions: list[Function] = Field(default_factory=list)
     flows: dict[str, Subflow] = Field(default_factory=dict)
+    id: str | None = Field(default=None, min_length=1)
+    inputs: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_graph(self) -> "FlowConfig":
