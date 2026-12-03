@@ -1014,7 +1014,6 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
     async def test_leading_minus_is_read_as_minus(self):
         # "-$5" used to expand to "-five dollars", leaving a bare hyphen that
         # TTS often skips or reads as "dash". A Unicode minus is the same.
-        # A range such as "$10-$20" must keep the hyphen (it is not a negative).
         self.assertEqual(await expand_currency("-$5", "*"), "minus five dollars")
         self.assertEqual(
             await expand_currency("Your balance is -$2.50", "*"),
@@ -1022,12 +1021,10 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await expand_currency("−€3", "*"), "minus three euros")
         self.assertEqual(await expand_currency("(-$5)", "*"), "(minus five dollars)")
-        self.assertEqual(await expand_currency("$10-$20", "*"), "ten dollars-twenty dollars")
         # A spaced hyphen is a dash separator, not a minus sign.
         self.assertEqual(
             await expand_currency("Latte - $4.50", "*"), "Latte - four dollars and fifty cents"
         )
-        self.assertEqual(await expand_currency("$10 - $20", "*"), "ten dollars - twenty dollars")
         self.assertEqual(
             await VoiceFormatter()("charged -$5 last month", "*"),
             "charged minus five dollars last month",
@@ -1118,6 +1115,28 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(await expand_currency(text, "*"), expected)
+
+    async def test_range(self):
+        self.assertEqual(await expand_currency("$10-$20", "*"), "ten dollars to twenty dollars")
+        self.assertEqual(await expand_currency("€5–€8", "*"), "five euros to eight euros")
+        self.assertEqual(
+            await expand_currency("$150 - $200 a night", "*"),
+            "one hundred and fifty dollars to two hundred dollars a night",
+        )
+        self.assertEqual(await expand_currency("$10 -$5", "*"), "ten dollars minus five dollars")
+        self.assertEqual(await expand_currency("$10–$20", "*"), "ten dollars to twenty dollars")
+        self.assertEqual(
+            await expand_currency("$10k-$20k", "*"),
+            "ten thousand dollars to twenty thousand dollars",
+        )
+        self.assertEqual(
+            await expand_currency("₹1,00,000-₹2,00,000", "*"),
+            "one hundred thousand rupees to two hundred thousand rupees",
+        )
+        self.assertEqual(
+            await VoiceFormatter()("$10-$20 or 5-10%", "*"),
+            "ten dollars to twenty dollars or 5 to ten percent",
+        )
 
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
