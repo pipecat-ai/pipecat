@@ -2363,6 +2363,44 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assistant_msg["content"][0]["text"], "(empty)")
         self.assertEqual(assistant_msg["content"][1]["text"], "Valid text")
 
+    async def test_empty_list_and_string_merge_use_bedrock_text_blocks(self):
+        """Empty content lists and merged string-content messages should use Bedrock Converse text blocks."""
+        messages = [
+            {"role": "user", "content": []},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.com/unsupported.png"},
+                    }
+                ],
+            },
+            LLMSpecificMessage(
+                llm="aws",
+                message={"role": "user", "content": "first"},
+            ),
+            LLMSpecificMessage(
+                llm="aws",
+                message={"role": "user", "content": "second"},
+            ),
+            LLMSpecificMessage(
+                llm="aws",
+                message={"role": "assistant", "content": ""},
+            ),
+        ]
+
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        self.assertEqual(params["messages"][0]["content"], [{"text": "(empty)"}])
+        self.assertEqual(params["messages"][1]["content"], [{"text": "(empty)"}])
+        self.assertEqual(
+            params["messages"][2]["content"],
+            [{"text": "first"}, {"text": "second"}],
+        )
+        self.assertEqual(params["messages"][3]["content"], [{"text": "(empty)"}])
+
     async def test_complex_message_content_preserved(self):
         """Test that complex message structures (text + image) are properly converted to AWS Bedrock format."""
         # Create a complex message with both text and image content
