@@ -92,6 +92,43 @@ class BaseEvalDriver(ABC, Generic[R]):
         """The metrics reports the bot sent during the run, for the result: each one's time and data."""
         return [{"at": m["at"], "data": m["data"]} for m in self._stream.metrics]
 
+    def bot_function_calls(self) -> list[dict]:
+        """The calls the bot reported during the run, for the result, in the order it made them.
+
+        Each is the call's ``name``, ``args``, ``tool_call_id`` and ``at``, joined
+        with how it ended: ``cancelled``, and the ``result`` it returned (``None``
+        while it runs, when cancelled, or below the ``full`` report level).
+        """
+        calls: list[dict] = []
+        by_id: dict[str, dict] = {}
+        for event in self._stream.events_seen:
+            if event["type"] == "function_call":
+                call = {
+                    "name": event.get("name"),
+                    "args": event.get("args") or {},
+                    "tool_call_id": event.get("tool_call_id", ""),
+                    "at": event.get("at"),
+                    "cancelled": False,
+                    "result": None,
+                }
+                calls.append(call)
+                if call["tool_call_id"]:
+                    by_id[call["tool_call_id"]] = call
+            elif event["type"] == "function_call_stopped":
+                call = by_id.get((event.get("args") or {}).get("tool_call_id", ""))
+                if call is not None:
+                    call["cancelled"] = bool(event["args"].get("cancelled"))
+                    call["result"] = event.get("result")
+        return calls
+
+    def bot_messages(self) -> list[dict]:
+        """The messages of its own making the bot sent during the run, for the result: each one's time and data."""
+        return [
+            {"at": e["at"], "data": e.get("data")}
+            for e in self._stream.events_seen
+            if e["type"] == "server_message"
+        ]
+
     def record_failure(self, failure: EvalAssertionFailure) -> None:
         """Note a run-level failure the session raised while the driver was running.
 

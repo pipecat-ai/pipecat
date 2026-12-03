@@ -444,7 +444,13 @@ class TestRTVIMessagesToEvents(unittest.TestCase):
             )
         )
         self.assertEqual(
-            event, {"type": "function_call", "name": "get_weather", "args": {"city": "Paris"}}
+            event,
+            {
+                "type": "function_call",
+                "name": "get_weather",
+                "args": {"city": "Paris"},
+                "tool_call_id": "c",
+            },
         )
 
     def test_tts_text_only_in_audio_mode(self):
@@ -3344,6 +3350,103 @@ class TestEvalsHarnessIntegration(unittest.IsolatedAsyncioTestCase):
             if m.get("type") == "client-message" and m["data"].get("t") == "eval-context"
         ]
         self.assertEqual(context_messages, [])
+
+    def _eval_scenario_messages(self) -> list[dict]:
+        return [
+            m["data"]["d"]
+            for m in self.server.received
+            if m.get("type") == "client-message" and m["data"].get("t") == "eval-scenario"
+        ]
+
+    async def test_bot_data_is_sent_with_the_scenario_name(self):
+        self.server.on_text("hi", _rtvi("bot-llm-started"), _rtvi("bot-llm-stopped"))
+        scenario = EvalScriptScenario(
+            name="seeded/cancel",
+            turns=[
+                EvalScriptTurn(
+                    user="hi", expect=[EvalExpectation(event="llm_started", within_ms=2000)]
+                )
+            ],
+            bot_data={"appointments": [{"id": "APT_0000", "status": "scheduled"}]},
+        )
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual(
+            self._eval_scenario_messages(),
+            [
+                {
+                    "scenario": "seeded/cancel",
+                    "bot_data": {"appointments": [{"id": "APT_0000", "status": "scheduled"}]},
+                }
+            ],
+        )
+
+    async def test_no_eval_scenario_message_without_bot_data(self):
+        self.server.on_text("hi", _rtvi("bot-llm-started"), _rtvi("bot-llm-stopped"))
+        scenario = EvalScriptScenario(
+            name="unseeded",
+            turns=[
+                EvalScriptTurn(
+                    user="hi", expect=[EvalExpectation(event="llm_started", within_ms=2000)]
+                )
+            ],
+        )
+        await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+        self.assertEqual(self._eval_scenario_messages(), [])
+
+    async def test_result_lists_the_bots_calls_with_results_and_its_messages(self):
+        self.server.on_text(
+            "cancel it",
+            _rtvi("bot-llm-started"),
+            _rtvi(
+                "llm-function-call-in-progress",
+                {
+                    "function_name": "cancel_appointment",
+                    "tool_call_id": "call_1",
+                    "arguments": {"appointment_id": "APT_0000"},
+                },
+            ),
+            _rtvi(
+                "llm-function-call-stopped",
+                {
+                    "function_name": "cancel_appointment",
+                    "tool_call_id": "call_1",
+                    "cancelled": False,
+                    "result": {"error": "Appointment 'APT_0000' not found."},
+                },
+            ),
+            _rtvi("server-message", {"type": "eval-backend-state", "appointments": []}),
+            _rtvi("bot-llm-stopped"),
+        )
+        scenario = EvalScriptScenario(
+            name="calls",
+            turns=[
+                EvalScriptTurn(
+                    user="cancel it",
+                    expect=[
+                        EvalExpectation(event="function_call_stopped", within_ms=2000),
+                        EvalExpectation(event="server_message", within_ms=2000),
+                    ],
+                )
+            ],
+        )
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        [call] = result.function_calls
+        self.assertEqual(
+            {k: v for k, v in call.items() if k != "at"},
+            {
+                "name": "cancel_appointment",
+                "args": {"appointment_id": "APT_0000"},
+                "tool_call_id": "call_1",
+                "cancelled": False,
+                "result": {"error": "Appointment 'APT_0000' not found."},
+            },
+        )
+        self.assertEqual(
+            [m["data"] for m in result.bot_messages],
+            [{"type": "eval-backend-state", "appointments": []}],
+        )
 
 
 class TestBotUnavailableBeforeReady(unittest.IsolatedAsyncioTestCase):

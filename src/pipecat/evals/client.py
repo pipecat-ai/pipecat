@@ -44,6 +44,7 @@ from pipecat.evals.serializer import (
     EVAL_CONFIGURE_MESSAGE_TYPE,
     EVAL_CONTEXT_MESSAGE_TYPE,
     EVAL_IMAGE_MESSAGE_TYPE,
+    EVAL_SCENARIO_MESSAGE_TYPE,
     EVAL_STT_SAMPLE_RATE,
     EvalClientSerializer,
     EvalConnectionFlags,
@@ -555,6 +556,9 @@ class EvalClientParams(BaseModel):
             emits.
         context: Messages the bot's context starts from, sent right after the
             handshake; empty sends nothing.
+        scenario: The scenario's name, sent with ``bot_data``.
+        bot_data: The scenario's data for the bot, sent after the context as
+            an ``eval-scenario`` message; ``None`` sends nothing.
         trigger_disconnect: Whether the scenario itself asks a bot serving the
             server :class:`~pipecat.evals.transport.EvalTransport` to fire its
             ``on_client_disconnected`` handler when this connection ends; the
@@ -570,6 +574,8 @@ class EvalClientParams(BaseModel):
     vad_events: bool = False
     marker_events: bool = False
     context: list[dict] = Field(default_factory=list)
+    scenario: str = ""
+    bot_data: dict | None = None
     trigger_disconnect: bool = False
 
 
@@ -837,6 +843,12 @@ class EvalClient:
         # set it up.
         if self._params.context:
             await self._send_eval(EVAL_CONTEXT_MESSAGE_TYPE, {"messages": self._params.context})
+
+        if self._params.bot_data is not None:
+            await self._send_eval(
+                EVAL_SCENARIO_MESSAGE_TYPE,
+                {"scenario": self._params.scenario, "bot_data": self._params.bot_data},
+            )
 
     async def stop(self) -> None:
         """Save the recording, end the bot's session, and end the pipeline."""

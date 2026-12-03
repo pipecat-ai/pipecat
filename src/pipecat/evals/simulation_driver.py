@@ -240,6 +240,8 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
             success=self._simulation.success,
             failure_kind=failures[0].kind if failures else None,
             bot_metrics=self.bot_metrics(),
+            function_calls=self.bot_function_calls(),
+            bot_messages=self.bot_messages(),
         )
 
     def timeline(self) -> list[dict]:

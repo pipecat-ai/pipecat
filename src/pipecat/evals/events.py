@@ -89,9 +89,12 @@ rest depends on the type:
 ``user_transcription``          ``transcript``
 ``function_call``               ``name``, the function's name as the bot
                                 reports it, or ``None``; ``args``, its
-                                arguments as reported, or ``{}``
+                                arguments as reported, or ``{}``;
+                                ``tool_call_id``
 ``function_call_stopped``       ``name``, as above; ``args``, holding
-                                ``tool_call_id`` and ``cancelled``
+                                ``tool_call_id`` and ``cancelled``;
+                                ``result``, what the call returned, or
+                                ``None`` below the ``full`` report level
 ``llm_marker``                  ``text``, the marker's text, which may be empty;
                                 ``kind``, as the bot reports it, or ``None``;
                                 ``raw``, the response's raw text; and
@@ -116,7 +119,10 @@ error, when the harness's pipeline reports one; and in a simulation
 ``persona_turn``, with ``text``, the words sent to the bot, and ``end_call``,
 with ``text``, ``success`` and ``reason``, when the persona hangs up. A run's
 result keeps them all, in arrival order, as ``events_seen``, apart from
-``metrics``: those are in ``bot_metrics``, each as ``at`` and ``data``.
+``metrics``: those are in ``bot_metrics``, each as ``at`` and ``data``. A
+result also lists the bot's calls, each with how it ended, as
+``function_calls``, and its ``server_message`` data as ``bot_messages``
+(:class:`~pipecat.evals.results.EvalScriptResult`).
 """
 
 import asyncio
@@ -669,6 +675,7 @@ class EvalEventStream:
                 "type": "function_call",
                 "name": data.get("function_name") or None,
                 "args": dict(data.get("arguments") or {}),
+                "tool_call_id": data.get("tool_call_id", ""),
             }
         elif msg_type == "llm-function-call-stopped":
             # How the call ended is the assertable part, so `cancelled` sits in
@@ -681,6 +688,7 @@ class EvalEventStream:
                     "tool_call_id": data.get("tool_call_id", ""),
                     "cancelled": bool(data.get("cancelled")),
                 },
+                "result": data.get("result"),
             }
         elif msg_type == "user-started-speaking":
             return {"type": "user_started_speaking"}

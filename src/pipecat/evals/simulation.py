@@ -110,6 +110,10 @@ Fields:
     how many times the suite runs the simulation (default 1). Every run must
     pass: a persona does not say the same thing twice, so one run is an
     anecdote and three are a check.
+
+``bot_data``
+    a mapping the harness sends the bot when the run starts, as an
+    ``eval-scenario`` message; see :mod:`pipecat.evals.scenario`.
 """
 
 import math
@@ -125,6 +129,7 @@ from pipecat.evals.scenario_config import (
     _ConfigLine,
     _judge_segments,
     _llm_identity,
+    _parse_bot_data,
     _parse_judge_block,
     _parse_trigger_disconnect,
     _parse_user_block,
@@ -273,6 +278,8 @@ class EvalSimulationScenario:
                 No replacement. A bot fires ``on_client_disconnected`` whenever
                 the harness disconnects. Will be removed in 2.0.0.
         source_path: Path the simulation was loaded from, for error messages.
+        bot_data: A mapping the harness sends the bot when the run starts, or
+            ``None`` to send nothing (see :mod:`pipecat.evals.scenario`).
     """
 
     name: str
@@ -292,6 +299,7 @@ class EvalSimulationScenario:
     runs: int = 1
     trigger_disconnect: bool = False
     source_path: Path | None = None
+    bot_data: dict | None = None
 
     @classmethod
     @deprecated(
@@ -367,6 +375,7 @@ def _parse_simulation(data: dict, path: Path) -> EvalSimulationScenario:
         runs=_positive_int(data, "runs", 1, path),
         trigger_disconnect=_parse_trigger_disconnect(data, path),
         source_path=path,
+        bot_data=_parse_bot_data(data, path),
     )
 
 
