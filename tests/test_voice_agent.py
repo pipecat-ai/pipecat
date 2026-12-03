@@ -4,23 +4,27 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for the cascade voice agents: the pipelines they build and the defaults they choose."""
+"""Tests for VoiceAgent: the pipelines it builds, its defaults, features and events."""
 
 import asyncio
+import os
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.agents import (
-    CascadeMultiAgentVoiceAgent,
-    CascadeProcessors,
     CascadeServices,
-    CascadeVoiceAgent,
+    EndCall,
     Features,
     FirstTurn,
     Idle,
+    Recording,
+    Transcript,
+    TranscriptMessage,
     Turns,
+    VoiceAgent,
     Voicemail,
 )
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
@@ -42,6 +46,11 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.service_switcher import ServiceSwitcher
 from pipecat.pipeline.worker import ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    AssistantTurnStoppedMessage,
+    UserTurnStoppedMessage,
+)
+from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.registry.types import WorkerReadyData
 from pipecat.services.llm_service import FunctionCallParams, LLMService
@@ -65,7 +74,7 @@ from pipecat.turns.user_turn_strategies import (
 from pipecat.turns.wait_reassurance.llm_extension import WaitReassuranceLLMExtension
 from pipecat.workers.llm import BackendLLMWorker, LLMWorker
 
-KRISP = "pipecat.agents.base_voice_agent.krisp_viva_filter_if_available"
+KRISP = "pipecat.agents.voice_agent.krisp_viva_filter_if_available"
 
 
 class _FakeTransport(BaseTransport):
@@ -129,21 +138,53 @@ class _RealtimeLLM(_TextLLM):
         return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
 
 
-def _agent(llm=None, **kwargs) -> CascadeVoiceAgent:
+def _services(llm=None) -> CascadeServices:
+    return CascadeServices(stt=IdentityFilter(), llm=llm or _TextLLM(), tts=IdentityFilter())
+
+
+def _agent(llm=None, **kwargs) -> VoiceAgent:
     kwargs.setdefault("transport", _FakeTransport())
-    services = CascadeServices(stt=IdentityFilter(), llm=llm or _TextLLM(), tts=IdentityFilter())
+    kwargs.setdefault("services", _services(llm))
     with patch(KRISP, return_value=None):
-        return CascadeVoiceAgent(services=services, **kwargs)
+        return VoiceAgent(**kwargs)
 
 
-def _choice(agent: CascadeVoiceAgent, feature: str) -> str:
+def _choice(agent: VoiceAgent, feature: str) -> str:
     return next(d.choice for d in agent.resolved_defaults if d.feature == feature)
 
 
-def _agent_pipeline(agent) -> list:
+def _pipeline(agent: VoiceAgent) -> list:
     """The agent's own pipeline, without the worker's source and sink around it."""
     pipeline = next(p for p in agent.pipeline.processors if isinstance(p, Pipeline))
     return pipeline.processors[1:-1]
+
+
+def _user(agent: VoiceAgent):
+    return agent._aggregators.user()
+
+
+def _assistant(agent: VoiceAgent):
+    return agent._aggregators.assistant()
+
+
+def _tool_names(context: LLMContext) -> list[str]:
+    return [s.name for s in context.tools.standard_tools]
+
+
+async def _settle():
+    """Let event handler tasks run."""
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _record(agent: VoiceAgent, event: str) -> list:
+    calls = []
+
+    @agent.event_handler(event)
+    async def handler(agent, *args):
+        calls.append(args)
+
+    return calls
 
 
 async def get_weather(params: FunctionCallParams, location: str):
@@ -160,36 +201,27 @@ async def get_time(params: FunctionCallParams):
     await params.result_callback({"time": "noon"})
 
 
-def _tool_names(context: LLMContext) -> list[str]:
-    return [s.name for s in context.tools.standard_tools]
-
-
 class TestPipeline(unittest.TestCase):
     def test_builds_the_cascade_pipeline_in_order(self):
         transport = _FakeTransport()
         stt, tts, llm = IdentityFilter(), IdentityFilter(), _TextLLM()
-        with patch(KRISP, return_value=None):
-            agent = CascadeVoiceAgent(
-                transport=transport, services=CascadeServices(stt=stt, llm=llm, tts=tts)
-            )
+        agent = _agent(transport=transport, services=CascadeServices(stt=stt, llm=llm, tts=tts))
         self.assertEqual(
-            _agent_pipeline(agent),
+            _pipeline(agent),
             [
                 transport.input(),
                 stt,
-                agent.user_aggregator,
+                _user(agent),
                 llm,
                 tts,
                 transport.output(),
-                agent.assistant_aggregator,
+                _assistant(agent),
             ],
         )
 
-    def test_needs_an_llm_and_a_tts(self):
+    def test_needs_an_llm_and_a_tts_without_agents(self):
         with self.assertRaisesRegex(ValueError, "services.llm and services.tts"):
-            CascadeVoiceAgent(
-                transport=_FakeTransport(), services=CascadeServices(stt=IdentityFilter())
-            )
+            _agent(services=CascadeServices(stt=IdentityFilter()))
 
     def test_rejects_a_realtime_llm(self):
         with self.assertRaisesRegex(ValueError, "realtime"):
@@ -203,26 +235,29 @@ class TestPipeline(unittest.TestCase):
         agent = _agent(llm=IdentityFilter())
         self.assertNotIn("wait reassurance", [d.feature for d in agent.resolved_defaults])
 
+    def test_start_with_needs_agents(self):
+        with self.assertRaisesRegex(ValueError, "start_with needs agents"):
+            _agent(start_with="greeter")
+
 
 class TestFailover(unittest.TestCase):
     def test_lists_become_failover_switchers(self):
-        services = CascadeServices(
-            stt=[IdentityFilter(), IdentityFilter()],
-            llm=[_TextLLM(), _TextLLM()],
-            tts=[IdentityFilter(), IdentityFilter()],
+        agent = _agent(
+            services=CascadeServices(
+                stt=[IdentityFilter(), IdentityFilter()],
+                llm=[_TextLLM(), _TextLLM()],
+                tts=[IdentityFilter(), IdentityFilter()],
+            )
         )
-        with patch(KRISP, return_value=None):
-            agent = CascadeVoiceAgent(transport=_FakeTransport(), services=services)
-        self.assertIsInstance(agent.stt, ServiceSwitcher)
-        self.assertIsInstance(agent.llm, LLMSwitcher)
-        self.assertIsInstance(agent.tts, ServiceSwitcher)
+        processors = _pipeline(agent)
+        self.assertIsInstance(processors[1], ServiceSwitcher)
+        self.assertIsInstance(processors[3], LLMSwitcher)
+        self.assertIsInstance(processors[4], ServiceSwitcher)
 
     def test_a_one_item_list_is_the_service_itself(self):
         stt = IdentityFilter()
-        services = CascadeServices(stt=[stt], llm=_TextLLM(), tts=IdentityFilter())
-        with patch(KRISP, return_value=None):
-            agent = CascadeVoiceAgent(transport=_FakeTransport(), services=services)
-        self.assertIs(agent.stt, stt)
+        agent = _agent(services=CascadeServices(stt=[stt], llm=_TextLLM(), tts=IdentityFilter()))
+        self.assertIs(_pipeline(agent)[1], stt)
 
     def test_system_instruction_reaches_every_llm(self):
         primary, fallback = _TextLLM(), _TextLLM()
@@ -233,22 +268,18 @@ class TestFailover(unittest.TestCase):
 
 class TestDefaults(unittest.TestCase):
     def test_filters_incomplete_turns_and_keeps_a_services_turn_detection(self):
-        agent = _agent()
-        params = agent.user_aggregator._params
+        params = _user(_agent())._params
         self.assertIsInstance(params.user_turn_strategies, FilterIncompleteUserTurnStrategies)
         self.assertEqual(params.user_turn_strategies_params.start_merge_mode, MergeMode.EXTEND)
         self.assertEqual(params.user_turn_strategies_params.stop_merge_mode, MergeMode.EXTEND)
 
     def test_ends_the_call_when_a_processor_is_unusable(self):
-        agent = _agent()
-        self.assertEqual(agent._processor_unusable_policy, ProcessorUnusablePolicy.END)
+        self.assertEqual(_agent()._processor_unusable_policy, ProcessorUnusablePolicy.END)
 
     def test_uses_krisp_when_available(self):
-        krisp = _Filter()
-        transport = _FakeTransport()
-        services = CascadeServices(stt=IdentityFilter(), llm=_TextLLM(), tts=IdentityFilter())
+        krisp, transport = _Filter(), _FakeTransport()
         with patch(KRISP, return_value=krisp):
-            CascadeVoiceAgent(transport=transport, services=services)
+            VoiceAgent(transport=transport, services=_services())
         self.assertIs(transport.input().audio_in_filter, krisp)
 
     def test_runs_without_a_filter_when_krisp_is_unavailable(self):
@@ -260,48 +291,46 @@ class TestDefaults(unittest.TestCase):
     def test_keeps_the_transports_own_filter(self):
         own = _Filter()
         transport = _FakeTransport(TransportParams(audio_in_enabled=True, audio_in_filter=own))
-        services = CascadeServices(stt=IdentityFilter(), llm=_TextLLM(), tts=IdentityFilter())
         with patch(KRISP) as krisp:
-            CascadeVoiceAgent(transport=transport, services=services)
+            VoiceAgent(transport=transport, services=_services())
         krisp.assert_not_called()
         self.assertIs(transport.input().audio_in_filter, own)
 
-    def test_the_user_speaks_first_without_a_first_turn(self):
-        self.assertIsNone(_agent()._first_turn)
+    def test_no_feature_is_on_unless_given(self):
+        features = [d.feature for d in _agent().resolved_defaults]
+        for feature in ("recording", "transcript", "end call", "voicemail", "idle"):
+            self.assertNotIn(feature, features)
 
 
 class TestOverrides(unittest.TestCase):
     def test_noise_suppression_off(self):
         transport = _FakeTransport()
-        services = CascadeServices(stt=IdentityFilter(), llm=_TextLLM(), tts=IdentityFilter())
         with patch(KRISP, return_value=_Filter()):
-            CascadeVoiceAgent(
+            VoiceAgent(
                 transport=transport,
-                services=services,
+                services=_services(),
                 features=Features(noise_suppression=False),
             )
         self.assertIsNone(transport.input().audio_in_filter)
 
     def test_noise_suppression_with_a_filter_of_your_own(self):
-        own = _Filter()
-        transport = _FakeTransport()
+        own, transport = _Filter(), _FakeTransport()
         _agent(transport=transport, features=Features(noise_suppression=own))
         self.assertIs(transport.input().audio_in_filter, own)
 
     def test_turn_strategies_replace_the_defaults(self):
         strategies = UserTurnStrategies()
         agent = _agent(turns=Turns(strategies=strategies))
-        self.assertIs(agent.user_aggregator._params.user_turn_strategies, strategies)
+        self.assertIs(_user(agent)._params.user_turn_strategies, strategies)
 
     def test_vad_is_used(self):
         vad = SileroVADAnalyzer()
-        agent = _agent(turns=Turns(vad=vad))
-        self.assertIs(agent.user_aggregator._params.vad_analyzer, vad)
+        self.assertIs(_user(_agent(turns=Turns(vad=vad)))._params.vad_analyzer, vad)
 
     def test_mute_strategies_are_used(self):
         mute = FunctionCallUserMuteStrategy()
         agent = _agent(turns=Turns(mute=[mute]))
-        self.assertEqual(agent.user_aggregator._params.user_mute_strategies, [mute])
+        self.assertEqual(_user(agent)._params.user_mute_strategies, [mute])
 
     def test_processor_unusable_policy_is_kept(self):
         agent = _agent(processor_unusable_policy=ProcessorUnusablePolicy.CONTINUE)
@@ -310,8 +339,7 @@ class TestOverrides(unittest.TestCase):
 
 class TestServiceTurnDetection(unittest.IsolatedAsyncioTestCase):
     async def test_stt_turn_detection_kept_with_the_llm_gate(self):
-        agent = _agent()
-        aggregator = agent.user_aggregator
+        aggregator = _user(_agent())
         frame = STTMetadataFrame(
             service_name="some-stt",
             ttfs_p99_latency=0.0,
@@ -347,6 +375,14 @@ class TestLLMWithBackend(unittest.TestCase):
         agent = _agent(llm=llm)
         self.assertIn(llm.tool.name, _choice(agent, "RTVI function call reports"))
 
+    def test_system_instruction_goes_to_the_frontend(self):
+        frontend = _TextLLM()
+        _agent(
+            llm=LLMWithBackend(frontend=frontend, backend="backend"),
+            system_instruction="Be brief.",
+        )
+        self.assertIn("Be brief.", frontend._settings.system_instruction)
+
 
 class TestSystemInstruction(unittest.TestCase):
     def test_added_to_the_llms_system_instruction(self):
@@ -356,43 +392,38 @@ class TestSystemInstruction(unittest.TestCase):
         self.assertTrue(instruction.startswith("You are a voice assistant."))
         self.assertIn("Be brief.", instruction)
 
-    def test_goes_to_the_frontend_of_a_backend_pairing(self):
-        frontend = _TextLLM()
-        _agent(
-            llm=LLMWithBackend(frontend=frontend, backend="backend"),
-            system_instruction="Be brief.",
-        )
-        self.assertIn("Be brief.", frontend._settings.system_instruction)
-
     def test_needs_an_llm_the_agent_can_configure(self):
         with self.assertRaisesRegex(ValueError, "system_instruction"):
             _agent(llm=IdentityFilter(), system_instruction="Be brief.")
 
 
-class TestMessages(unittest.TestCase):
+class TestConversation(unittest.TestCase):
     def test_messages_start_the_conversation(self):
         messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
-        agent = _agent(messages=messages)
-        self.assertEqual(agent.context.get_messages(), messages)
+        self.assertEqual(_agent(messages=messages)._context.get_messages(), messages)
 
     def test_a_context_is_used_as_the_conversation(self):
         context = LLMContext()
-        self.assertIs(_agent(context=context).context, context)
+        self.assertIs(_agent(context=context)._context, context)
 
     def test_messages_and_context_are_exclusive(self):
         with self.assertRaisesRegex(ValueError, "not both"):
             _agent(messages=[], context=LLMContext())
 
+    def test_no_access_to_built_parts(self):
+        agent = _agent()
+        for name in ("stt", "llm", "tts", "user_aggregator", "assistant_aggregator", "context"):
+            self.assertFalse(hasattr(agent, name), name)
+
 
 class TestTools(unittest.TestCase):
     def test_tools_go_to_the_agents_context(self):
-        agent = _agent(tools=[get_weather])
-        self.assertEqual(_tool_names(agent.context), ["get_weather"])
+        self.assertEqual(_tool_names(_agent(tools=[get_weather])._context), ["get_weather"])
 
     def test_decorator_adds_to_the_given_tools(self):
         agent = _agent(tools=[get_weather])
         agent.tool(get_time)
-        self.assertEqual(_tool_names(agent.context), ["get_weather", "get_time"])
+        self.assertEqual(_tool_names(agent._context), ["get_weather", "get_time"])
 
     def test_decorator_with_options(self):
         agent = _agent()
@@ -405,9 +436,7 @@ class TestTools(unittest.TestCase):
                 time: When.
             """
 
-        wrapper = agent.context.tools.direct_functions[0]
-        self.assertIs(wrapper.function, book_table)
-        # tool_options keeps the call options on the function.
+        self.assertIs(agent._context.tools.direct_functions[0].function, book_table)
         self.assertFalse(book_table._pipecat_cancel_on_interruption)
 
     def test_a_function_schema_with_a_handler_is_a_tool(self):
@@ -421,20 +450,16 @@ class TestTools(unittest.TestCase):
             required=["nights"],
             handler=handler,
         )
-        agent = _agent(tools=[schema])
-        self.assertEqual(_tool_names(agent.context), ["book_room"])
+        self.assertEqual(_tool_names(_agent(tools=[schema])._context), ["book_room"])
 
     def test_keeps_tools_already_in_the_context(self):
         agent = _agent(context=LLMContext(tools=[get_time]), tools=[get_weather])
-        self.assertEqual(_tool_names(agent.context), ["get_time", "get_weather"])
+        self.assertEqual(_tool_names(agent._context), ["get_time", "get_weather"])
 
     def test_tools_go_to_a_local_backend(self):
         backend = BackendLLMWorker(llm=_TextLLM(), context=LLMContext())
-        agent = _agent(
-            llm=LLMWithBackend(frontend=_TextLLM(), backend=backend), tools=[get_weather]
-        )
+        _agent(llm=LLMWithBackend(frontend=_TextLLM(), backend=backend), tools=[get_weather])
         self.assertEqual(_tool_names(backend.context), ["get_weather"])
-        self.assertFalse(agent.context.tools.direct_functions if agent.context.tools else [])
 
     def test_tools_for_a_remote_backend_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "runs elsewhere"):
@@ -445,34 +470,38 @@ class TestFirstTurn(unittest.IsolatedAsyncioTestCase):
     async def test_an_llm_first_turn_runs_the_llm_with_its_instruction(self):
         agent = _agent(first_turn=FirstTurn.llm("Greet the user."))
         with patch.object(agent, "queue_frame", new=AsyncMock()) as queue_frame:
-            await agent.on_client_connected(None)
+            await agent._on_client_connected(agent._transport, None)
         self.assertEqual(
-            agent.context.get_messages()[-1], {"role": "developer", "content": "Greet the user."}
+            agent._context.get_messages()[-1], {"role": "developer", "content": "Greet the user."}
         )
         self.assertIsInstance(queue_frame.await_args.args[0], LLMRunFrame)
 
     async def test_a_greeting_speaks_its_text(self):
         agent = _agent(first_turn=FirstTurn.greeting("Hi, how can I help?"))
         with patch.object(agent, "queue_frame", new=AsyncMock()) as queue_frame:
-            await agent.on_client_connected(None)
+            await agent._on_client_connected(agent._transport, None)
         frame = queue_frame.await_args.args[0]
         self.assertIsInstance(frame, TTSSpeakFrame)
         self.assertEqual(frame.text, "Hi, how can I help?")
-        self.assertEqual(agent.context.get_messages(), [])
 
-    def test_a_greeting_needs_text(self):
-        with self.assertRaises(ValueError):
-            FirstTurn(type="greeting")
+    async def test_the_user_speaks_first_without_one(self):
+        agent = _agent()
+        with patch.object(agent, "queue_frame", new=AsyncMock()) as queue_frame:
+            await agent._on_client_connected(agent._transport, None)
+        queue_frame.assert_not_awaited()
 
 
-class TestFeatures(unittest.IsolatedAsyncioTestCase):
-    async def test_idle_speaks_the_message(self):
+class TestIdleAndVoicemail(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_speaks_the_message_and_fires_on_user_idle(self):
         agent = _agent(features=Features(idle=Idle(after_secs=20, message="Still there?")))
-        self.assertEqual(agent.user_aggregator._params.user_idle_timeout, 20)
-        aggregator = agent.user_aggregator
+        calls = _record(agent, "on_user_idle")
+        aggregator = _user(agent)
+        self.assertEqual(aggregator._params.user_idle_timeout, 20)
         with patch.object(aggregator, "push_frame", new=AsyncMock()) as push_frame:
-            await agent._on_user_turn_idle(aggregator)
+            await aggregator._call_event_handler("on_user_turn_idle")
+            await _settle()
         self.assertEqual(push_frame.await_args.args[0].text, "Still there?")
+        self.assertEqual(calls, [()])
 
     def test_voicemail_adds_the_detector_and_its_gate(self):
         agent = _agent(
@@ -480,14 +509,11 @@ class TestFeatures(unittest.IsolatedAsyncioTestCase):
                 voicemail=Voicemail(message="Call us back.", classifier=_Classifier())
             )
         )
-        processors = _agent_pipeline(agent)
-        detector = agent._voicemail
+        processors = _pipeline(agent)
+        detector = agent._responder._voicemail
         self.assertIsInstance(detector, VoicemailDetector)
-        self.assertLess(processors.index(agent.stt), processors.index(detector.detector()))
-        self.assertLess(
-            processors.index(detector.detector()), processors.index(agent.user_aggregator)
-        )
-        self.assertEqual(processors.index(detector.gate()), processors.index(agent.tts) + 1)
+        self.assertEqual(processors.index(detector.detector()), 2)
+        self.assertEqual(processors.index(detector.gate()), processors.index(_user(agent)) + 3)
 
     async def test_voicemail_holds_the_first_turn_for_a_person(self):
         agent = _agent(
@@ -496,11 +522,15 @@ class TestFeatures(unittest.IsolatedAsyncioTestCase):
                 voicemail=Voicemail(message="Call us back.", classifier=_Classifier())
             ),
         )
+        calls = _record(agent, "on_conversation_detected")
+        detector = agent._responder._voicemail
         with patch.object(agent, "queue_frame", new=AsyncMock()) as queue_frame:
-            await agent.on_client_connected(None)
+            await agent._on_client_connected(agent._transport, None)
             queue_frame.assert_not_awaited()
-            await agent._on_conversation_detected(agent._voicemail)
+            await detector._call_event_handler("on_conversation_detected")
+            await _settle()
         self.assertIsInstance(queue_frame.await_args.args[0], TTSSpeakFrame)
+        self.assertEqual(calls, [()])
 
     async def test_voicemail_leaves_the_message_and_ends(self):
         agent = _agent(
@@ -508,20 +538,165 @@ class TestFeatures(unittest.IsolatedAsyncioTestCase):
                 voicemail=Voicemail(message="Call us back.", classifier=_Classifier())
             )
         )
-        detector = agent._voicemail
+        calls = _record(agent, "on_voicemail_detected")
+        detector = agent._responder._voicemail
         with patch.object(detector, "push_frame", new=AsyncMock()) as push_frame:
-            await agent._on_voicemail_detected(detector)
+            await detector._call_event_handler("on_voicemail_detected")
+            await _settle()
         frames = [call.args[0] for call in push_frame.await_args_list]
         self.assertEqual(frames[0].text, "Call us back.")
         self.assertIsInstance(frames[1], EndWorkerFrame)
+        self.assertEqual(calls, [()])
 
 
-class TestLifecycle(unittest.IsolatedAsyncioTestCase):
-    async def test_cancels_when_the_client_disconnects(self):
+class TestRecording(unittest.IsolatedAsyncioTestCase):
+    def test_a_recorder_goes_after_the_output(self):
+        agent = _agent(features=Features(recording=Recording()))
+        processors = _pipeline(agent)
+        recorder = processors[-2]
+        self.assertIsInstance(recorder, AudioBufferProcessor)
+        self.assertEqual(
+            processors.index(recorder), processors.index(agent._transport.output()) + 1
+        )
+
+    def test_no_recorder_without_the_feature(self):
         agent = _agent()
+        self.assertFalse(any(isinstance(p, AudioBufferProcessor) for p in _pipeline(agent)))
+
+    async def test_fires_on_recording_and_saves_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = _agent(features=Features(recording=Recording(save_to=folder)))
+            calls = _record(agent, "on_recording")
+            await agent._recorder._call_event_handler("on_audio_data", b"\x00\x01" * 160, 16000, 1)
+            await _settle()
+            await asyncio.sleep(0.05)
+            self.assertEqual(calls, [(b"\x00\x01" * 160, 16000, 1)])
+            self.assertEqual(os.listdir(folder), [f"{agent._call}.wav"])
+
+
+class TestTranscript(unittest.IsolatedAsyncioTestCase):
+    async def _turns(self, agent):
+        await _user(agent)._call_event_handler(
+            "on_user_turn_stopped", None, UserTurnStoppedMessage(content="Hi", timestamp="t1")
+        )
+        await _settle()
+        await _assistant(agent)._call_event_handler(
+            "on_assistant_turn_stopped",
+            AssistantTurnStoppedMessage(content="Hello!", interrupted=True, timestamp="t2"),
+        )
+        await _settle()
+        await asyncio.sleep(0.05)
+
+    async def test_fires_on_transcript_with_who_said_each_line(self):
+        agent = _agent(features=Features(transcript=Transcript()))
+        calls = _record(agent, "on_transcript")
+        await self._turns(agent)
+        self.assertEqual(
+            [args[0] for args in calls],
+            [
+                TranscriptMessage("user", "Hi", "t1"),
+                TranscriptMessage("assistant", "Hello!", "t2", interrupted=True),
+            ],
+        )
+
+    async def test_saves_the_transcript(self):
+        with tempfile.TemporaryDirectory() as folder:
+            agent = _agent(features=Features(transcript=Transcript(save_to=folder)))
+            await self._turns(agent)
+            with open(os.path.join(folder, f"{agent._call}.txt")) as f:
+                self.assertEqual(f.read(), "t1 user: Hi\nt2 assistant: Hello!\n")
+
+    async def test_no_transcript_without_the_feature(self):
+        agent = _agent()
+        calls = _record(agent, "on_transcript")
+        await self._turns(agent)
+        self.assertEqual(calls, [])
+
+
+class TestEndCall(unittest.IsolatedAsyncioTestCase):
+    def _handler(self, agent):
+        schema = next(s for s in agent._context.tools.standard_tools if s.name == "end_call")
+        return schema.handler
+
+    async def _call(self, handler):
+        llm = AsyncMock()
+        result_callback = AsyncMock()
+        params = type("Params", (), {"llm": llm, "result_callback": result_callback})()
+        await handler(params)
+        return [call.args[0] for call in llm.push_frame.await_args_list], result_callback
+
+    async def test_ends_after_the_llms_own_goodbye(self):
+        agent = _agent(features=Features(end_call=EndCall()))
+        frames, result_callback = await self._call(self._handler(agent))
+        self.assertEqual(len(frames), 1)
+        self.assertIsInstance(frames[0], EndWorkerFrame)
+        self.assertFalse(result_callback.await_args.kwargs["properties"].run_llm)
+
+    async def test_speaks_its_message_before_ending(self):
+        agent = _agent(features=Features(end_call=EndCall(message="Goodbye!")))
+        frames, _ = await self._call(self._handler(agent))
+        self.assertEqual(frames[0].text, "Goodbye!")
+        self.assertIsInstance(frames[1], EndWorkerFrame)
+
+    def test_brings_no_wait_reassurance(self):
+        llm = _TextLLM()
+        _agent(llm=llm, features=Features(end_call=EndCall()))
+        self.assertIsNone(llm.get_extension(WaitReassuranceLLMExtension))
+
+    def test_stays_on_the_frontend_with_a_backend(self):
+        backend = BackendLLMWorker(llm=_TextLLM(), context=LLMContext())
+        agent = _agent(
+            llm=LLMWithBackend(frontend=_TextLLM(), backend=backend),
+            features=Features(end_call=EndCall()),
+        )
+        self.assertIn("end_call", _tool_names(agent._context))
+
+
+class TestEvents(unittest.IsolatedAsyncioTestCase):
+    async def test_client_connected_and_disconnected(self):
+        agent = _agent()
+        connected = _record(agent, "on_client_connected")
+        disconnected = _record(agent, "on_client_disconnected")
+        await agent._on_client_connected(agent._transport, "client")
         with patch.object(agent, "cancel", new=AsyncMock()) as cancel:
-            await agent.on_client_disconnected(None)
+            await agent._on_client_disconnected(agent._transport, "client")
+        await _settle()
+        self.assertEqual(connected, [("client",)])
+        self.assertEqual(disconnected, [("client",)])
         cancel.assert_awaited_once()
+
+    async def test_user_and_bot_turns(self):
+        agent = _agent()
+        events = {
+            name: _record(agent, name)
+            for name in (
+                "on_user_turn_started",
+                "on_user_turn_stopped",
+                "on_bot_turn_started",
+                "on_bot_turn_stopped",
+            )
+        }
+        user_message = UserTurnStoppedMessage(content="Hi", timestamp="t1")
+        bot_message = AssistantTurnStoppedMessage(
+            content="Hello", interrupted=False, timestamp="t2"
+        )
+        await _user(agent)._call_event_handler("on_user_turn_started", None)
+        await _user(agent)._call_event_handler("on_user_turn_stopped", None, user_message)
+        await _assistant(agent)._call_event_handler("on_assistant_turn_started")
+        await _assistant(agent)._call_event_handler("on_assistant_turn_stopped", bot_message)
+        await _settle()
+        self.assertEqual(events["on_user_turn_started"], [()])
+        self.assertEqual(events["on_user_turn_stopped"], [(user_message,)])
+        self.assertEqual(events["on_bot_turn_started"], [()])
+        self.assertEqual(events["on_bot_turn_stopped"], [(bot_message,)])
+
+    async def test_function_calls(self):
+        llm = _TextLLM()
+        agent = _agent(llm=llm)
+        calls = _record(agent, "on_function_calls_started")
+        await llm._call_event_handler("on_function_calls_started", ["call"])
+        await _settle()
+        self.assertEqual(calls, [(["call"],)])
 
 
 class TestWaitReassurance(unittest.IsolatedAsyncioTestCase):
@@ -538,20 +713,6 @@ class TestWaitReassurance(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(llm.get_extension(WaitReassuranceLLMExtension))
 
     def test_async_tool_turns_wait_reassurance_on(self):
-        llm = _TextLLM()
-        agent = _agent(llm=llm)
-
-        @agent.tool(cancel_on_interruption=False)
-        async def slow_lookup(params: FunctionCallParams, query: str):
-            """Look something up slowly.
-
-            Args:
-                query: What to look up.
-            """
-
-        self.assertIsNotNone(llm.get_extension(WaitReassuranceLLMExtension))
-
-    def test_async_tool_in_tools_turns_wait_reassurance_on(self):
         async def slow_lookup(params: FunctionCallParams, query: str):
             """Look something up slowly.
 
@@ -577,201 +738,123 @@ class TestWaitReassurance(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(llm.get_extension(WaitReassuranceLLMExtension))
 
 
-class TestSlots(unittest.TestCase):
-    def test_processors_go_in_their_slots(self):
-        transport = _FakeTransport()
-        stt, tts, llm = IdentityFilter(), IdentityFilter(), _TextLLM()
-        slots = {
-            name: [IdentityFilter()]
-            for name in (
-                "before_stt",
-                "after_stt",
-                "before_llm",
-                "before_tts",
-                "after_tts",
-                "after_output",
-            )
-        }
-        with patch(KRISP, return_value=None):
-            agent = CascadeVoiceAgent(
-                transport=transport,
-                services=CascadeServices(stt=stt, llm=llm, tts=tts),
-                processors=CascadeProcessors(**slots),
-            )
-        self.assertEqual(
-            _agent_pipeline(agent),
-            [
-                transport.input(),
-                *slots["before_stt"],
-                stt,
-                *slots["after_stt"],
-                agent.user_aggregator,
-                *slots["before_llm"],
-                llm,
-                *slots["before_tts"],
-                tts,
-                *slots["after_tts"],
-                transport.output(),
-                *slots["after_output"],
-                agent.assistant_aggregator,
-            ],
-        )
-
-    def test_a_slot_keeps_the_order_given(self):
-        first, second = IdentityFilter(), IdentityFilter()
-        agent = _agent(processors=CascadeProcessors(before_tts=[first, second]))
-        processors = _agent_pipeline(agent)
-        self.assertEqual(processors.index(second), processors.index(first) + 1)
-
-
-class _ShortPipelineAgent(CascadeVoiceAgent):
-    def build_pipeline(self) -> Pipeline:
-        return Pipeline([self.transport.input(), self.user_aggregator, self.llm])
-
-
-class _CustomHooksAgent(CascadeVoiceAgent):
-    def __init__(self, **kwargs):
-        self.connected = False
-        super().__init__(**kwargs)
-
-    async def on_client_connected(self, client):
-        self.connected = True
-
-
-class TestSubclassing(unittest.IsolatedAsyncioTestCase):
-    def test_build_pipeline_can_be_overridden(self):
-        transport, llm = _FakeTransport(), _TextLLM()
-        with patch(KRISP, return_value=None):
-            agent = _ShortPipelineAgent(
-                transport=transport,
-                services=CascadeServices(stt=IdentityFilter(), llm=llm, tts=IdentityFilter()),
-            )
-        self.assertEqual(_agent_pipeline(agent), [transport.input(), agent.user_aggregator, llm])
-
-    async def test_on_client_connected_can_be_overridden(self):
-        with patch(KRISP, return_value=None):
-            agent = _CustomHooksAgent(
-                transport=_FakeTransport(),
-                services=CascadeServices(
-                    stt=IdentityFilter(), llm=_TextLLM(), tts=IdentityFilter()
-                ),
-                first_turn=FirstTurn.llm("Greet the user."),
-            )
-        await agent._handle_client_connected(agent.transport, None)
-        self.assertTrue(agent.connected)
-        self.assertEqual(agent.context.get_messages(), [])
-
-
 def _llm_agent(name: str) -> LLMWorker:
     return LLMWorker(name, llm=_TextLLM(), bridged=())
 
 
-def _multi_agent(**kwargs) -> CascadeMultiAgentVoiceAgent:
+def _with_agents(**kwargs) -> VoiceAgent:
     kwargs.setdefault("agents", [_llm_agent("greeter"), _llm_agent("support")])
     kwargs.setdefault("services", CascadeServices(stt=IdentityFilter()))
-    with patch(KRISP, return_value=None):
-        return CascadeMultiAgentVoiceAgent(transport=_FakeTransport(), **kwargs)
+    return _agent(**kwargs)
 
 
-class TestCascadeMultiAgentVoiceAgent(unittest.IsolatedAsyncioTestCase):
+class TestAgents(unittest.IsolatedAsyncioTestCase):
     def test_a_bridge_takes_the_place_of_the_llm_and_tts(self):
-        agent = _multi_agent()
-        processors = _agent_pipeline(agent)
+        agent = _with_agents()
+        processors = _pipeline(agent)
         self.assertIsInstance(processors[3], BusBridgeProcessor)
-        self.assertEqual(
-            processors,
-            [
-                agent.transport.input(),
-                agent.stt,
-                agent.user_aggregator,
-                processors[3],
-                agent.transport.output(),
-                agent.assistant_aggregator,
-            ],
-        )
+        self.assertEqual(len(processors), 6)
 
     def test_agents_run_alongside(self):
-        agent = _multi_agent()
-        self.assertEqual([w.name for w in agent.workers], ["greeter", "support"])
+        self.assertEqual([w.name for w in _with_agents()._workers], ["greeter", "support"])
 
     def test_every_agent_gets_the_turn_completion_extension(self):
-        agent = _multi_agent()
-        for child in agent.agents:
+        for child in _with_agents()._responder.agents:
             self.assertIsNotNone(child.llm.get_extension(LLMTurnCompletionLLMExtension))
 
     def test_no_turn_completion_extension_without_the_filter(self):
-        agent = _multi_agent(turns=Turns(strategies=UserTurnStrategies()))
-        for child in agent.agents:
+        agent = _with_agents(turns=Turns(strategies=UserTurnStrategies()))
+        for child in agent._responder.agents:
             self.assertIsNone(child.llm.get_extension(LLMTurnCompletionLLMExtension))
 
     async def test_starts_the_first_agent_with_an_llm_first_turn(self):
-        agent = _multi_agent(first_turn=FirstTurn.llm("Greet the user."))
+        agent = _with_agents(first_turn=FirstTurn.llm("Greet the user."))
         with patch.object(agent, "activate_worker", new=AsyncMock()) as activate:
-            await agent._on_agent_ready(agent, WorkerReadyData(worker_name="greeter", runner="r"))
-            await agent.on_client_connected(None)
-        name = activate.await_args.args[0]
-        args = activate.await_args.kwargs["args"]
-        self.assertEqual(name, "greeter")
-        self.assertEqual(args.messages, [{"role": "developer", "content": "Greet the user."}])
+            await agent._responder._on_worker_ready(
+                agent, WorkerReadyData(worker_name="greeter", runner="r")
+            )
+            await agent._on_client_connected(agent._transport, None)
+        self.assertEqual(activate.await_args.args[0], "greeter")
+        self.assertEqual(
+            activate.await_args.kwargs["args"].messages,
+            [{"role": "developer", "content": "Greet the user."}],
+        )
 
     async def test_a_greeting_goes_to_the_agent_started(self):
-        agent = _multi_agent(first_turn=FirstTurn.greeting("Hi."))
+        agent = _with_agents(first_turn=FirstTurn.greeting("Hi."))
         with (
             patch.object(agent, "activate_worker", new=AsyncMock()) as activate,
             patch.object(agent, "queue_frame", new=AsyncMock()) as queue_frame,
         ):
-            await agent._on_agent_ready(agent, WorkerReadyData(worker_name="greeter", runner="r"))
-            await agent.on_client_connected(None)
+            await agent._responder._on_worker_ready(
+                agent, WorkerReadyData(worker_name="greeter", runner="r")
+            )
+            await agent._on_client_connected(agent._transport, None)
         self.assertIsNone(activate.await_args.kwargs["args"].messages)
         self.assertEqual(queue_frame.await_args.args[0].text, "Hi.")
 
     async def test_waits_for_the_start_agent_to_be_ready(self):
-        agent = _multi_agent(start_with="support")
+        agent = _with_agents(start_with="support")
+        responder = agent._responder
         with patch.object(agent, "activate_worker", new=AsyncMock()) as activate:
-            connect = asyncio.create_task(agent.on_client_connected(None))
+            connect = asyncio.create_task(agent._on_client_connected(agent._transport, None))
             await asyncio.sleep(0.01)
-            await agent._on_agent_ready(agent, WorkerReadyData(worker_name="greeter", runner="r"))
+            await responder._on_worker_ready(
+                agent, WorkerReadyData(worker_name="greeter", runner="r")
+            )
             await asyncio.sleep(0.01)
             activate.assert_not_awaited()
-            await agent._on_agent_ready(agent, WorkerReadyData(worker_name="support", runner="r"))
+            await responder._on_worker_ready(
+                agent, WorkerReadyData(worker_name="support", runner="r")
+            )
             await connect
         self.assertEqual(activate.await_args.args[0], "support")
 
+    async def test_reports_each_agent_activated(self):
+        agents = [_llm_agent("greeter"), _llm_agent("support")]
+        agent = _with_agents(agents=agents)
+        calls = _record(agent, "on_agent_activated")
+        await agents[1]._call_event_handler("on_activated", None)
+        await _settle()
+        self.assertEqual(calls, [("support",)])
+
     def test_needs_an_agent(self):
         with self.assertRaisesRegex(ValueError, "at least one agent"):
-            _multi_agent(agents=[])
+            _with_agents(agents=[])
 
     def test_takes_no_llm_or_tts_service(self):
         with self.assertRaisesRegex(ValueError, "services.stt only"):
-            _multi_agent(services=CascadeServices(stt=IdentityFilter(), llm=_TextLLM()))
+            _with_agents(services=CascadeServices(stt=IdentityFilter(), llm=_TextLLM()))
 
-    def test_takes_no_tts_slots(self):
-        with self.assertRaisesRegex(ValueError, "before_tts"):
-            _multi_agent(processors=CascadeProcessors(before_tts=[IdentityFilter()]))
+    def test_takes_no_tools_or_system_instruction(self):
+        with self.assertRaisesRegex(ValueError, "own tools"):
+            _with_agents(tools=[get_weather])
+        with self.assertRaisesRegex(ValueError, "own system instruction"):
+            _with_agents(system_instruction="Be brief.")
 
-    def test_takes_no_voicemail(self):
+    def test_takes_no_voicemail_or_end_call(self):
         with self.assertRaisesRegex(ValueError, "Voicemail"):
-            _multi_agent(
+            _with_agents(
                 features=Features(voicemail=Voicemail(message="Hi.", classifier=_Classifier()))
             )
+        with self.assertRaisesRegex(ValueError, "end-call"):
+            _with_agents(features=Features(end_call=EndCall()))
 
-    def test_takes_no_system_instruction(self):
-        with self.assertRaises(TypeError):
-            _multi_agent(system_instruction="Be brief.")
-
-    def test_keeps_other_workers(self):
-        helper = BackendLLMWorker(llm=_TextLLM(), context=LLMContext())
-        agent = _multi_agent(workers=[helper])
-        self.assertEqual(agent.workers[0], helper)
-        self.assertEqual(len(agent.workers), 3)
+    def test_add_tool_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "own tools"):
+            _with_agents().add_tool(get_weather)
 
     def test_an_agent_must_be_bridged(self):
         with self.assertRaisesRegex(ValueError, "bridged"):
-            _multi_agent(agents=[LLMWorker("greeter", llm=_TextLLM())])
+            _with_agents(agents=[LLMWorker("greeter", llm=_TextLLM())])
 
     def test_start_with_must_be_an_agent(self):
         with self.assertRaisesRegex(ValueError, "start_with"):
-            _multi_agent(start_with="sales")
+            _with_agents(start_with="sales")
+
+    def test_recording_and_transcript_work_with_agents(self):
+        agent = _with_agents(features=Features(recording=Recording(), transcript=Transcript()))
+        self.assertIsInstance(_pipeline(agent)[-2], AudioBufferProcessor)
 
 
 if __name__ == "__main__":

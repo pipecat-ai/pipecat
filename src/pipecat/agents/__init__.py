@@ -4,40 +4,40 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Voice agents: pipeline workers that build a voice pipeline with good defaults.
+"""Voice agents: a pipeline worker that builds a voice bot with good defaults.
 
-A voice agent takes the services and the transport, builds the pipeline, and
-chooses defaults for what it isn't given, logging each choice with its reason.
-Anything passed explicitly wins over the defaults. An agent is configured with
-sections (:class:`CascadeServices`, :class:`FirstTurn`, :class:`Turns`,
-:class:`Features`, :class:`CascadeProcessors`), each grouping what belongs together.
+:class:`VoiceAgent` takes the services and the transport, builds the pipeline,
+and chooses defaults for what it isn't given, logging each choice with its
+reason. It is configured through sections (:class:`CascadeServices`,
+:class:`FirstTurn`, :class:`Turns`, :class:`Features`), each grouping what
+belongs together, and reports what happens through its events.
 """
 
-from pipecat.agents.base_cascade_voice_agent import BaseCascadeVoiceAgent
-from pipecat.agents.base_voice_agent import BaseVoiceAgent, VoiceAgentDefault
-from pipecat.agents.cascade_multi_agent_voice_agent import CascadeMultiAgentVoiceAgent
-from pipecat.agents.cascade_voice_agent import CascadeVoiceAgent
 from pipecat.agents.config import (
-    CascadeProcessors,
     CascadeServices,
+    EndCall,
     Features,
     FirstTurn,
     Idle,
+    Recording,
+    Transcript,
+    TranscriptMessage,
     Turns,
     Voicemail,
 )
+from pipecat.agents.voice_agent import VoiceAgent, VoiceAgentDefault
 
 __all__ = [
-    "BaseCascadeVoiceAgent",
-    "BaseVoiceAgent",
-    "CascadeMultiAgentVoiceAgent",
-    "CascadeVoiceAgent",
+    "CascadeServices",
+    "EndCall",
     "Features",
     "FirstTurn",
     "Idle",
-    "CascadeProcessors",
-    "CascadeServices",
+    "Recording",
+    "Transcript",
+    "TranscriptMessage",
     "Turns",
+    "VoiceAgent",
     "VoiceAgentDefault",
     "Voicemail",
 ]
