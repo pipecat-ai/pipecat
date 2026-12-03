@@ -27,8 +27,8 @@ the node.
 
 A config's subflows are flattened before anything is built: a subflow's nodes
 are copied in once for each node that runs it, under the name
-``<node>.<subflow node>``, with every transition pointing at the node it
-leads to.
+``<node>.<subflow node>``, with every transition and exit pointing at the
+node it leads to.
 """
 
 import inspect
@@ -46,6 +46,7 @@ from pipecat.flows.types import (
     ActionConfig,
     ConsolidatedFunctionResult,
     ContextStrategyConfig,
+    ExitConfig,
     FlowArgs,
     FlowNode,
     FlowsDirectFunction,
@@ -115,6 +116,13 @@ class Flow:
         }
         for name, parent in parents.items():
             self._nodes[name]["parent"] = parent
+        # An exit holds the node config it leads to, so every node is built first.
+        for name, node in nodes.items():
+            if node.exits:
+                self._nodes[name]["exits"] = {
+                    exit_name: self._build_exit(way_out)
+                    for exit_name, way_out in node.exits.items()
+                }
         self._global_functions = [
             schema
             for ref in global_functions
@@ -251,6 +259,17 @@ class Flow:
             timeout_secs=wrapper.timeout_secs,
             metadata=ref.metadata,
         )
+
+    def _build_exit(self, way_out: "FlowConfig.Exit") -> ExitConfig:
+        target = way_out.transition_to
+        config: ExitConfig = {
+            "transition_to": self._nodes[target] if target is not None else None,
+            "later": way_out.later,
+            "save": list(way_out.save),
+        }
+        if way_out.save_as is not None:
+            config["save_as"] = way_out.save_as
+        return config
 
     def _build_action(self, action: "FlowConfig.Action", *, where: str, node: str) -> ActionConfig:
         config: ActionConfig = {"type": action.type}
@@ -411,8 +430,8 @@ class _ConfiguredFunction(FlowsDirectFunctionWrapper):
         response = await super().invoke(args, flow_manager, node=node)
         result, next_node = _check_contract(response, self._ref.name, self._where)
         if self._ref.save or self._ref.save_as is not None:
-            # Kept before the next node is chosen and entered, so its prompts can name them.
-            _save(flow_manager.state, result, self._ref)
+            # Saved before the next node is chosen, so its prompts can name them.
+            _save(flow_manager.state, result, self._ref.save, self._ref.save_as)
         if next_node is NO_RESPONSE:
             return result, NO_RESPONSE
         return result, self._flow._destination(self._ref, result, self._where)
@@ -477,9 +496,16 @@ def _flatten(
 
 
 def _retarget_node(node: "FlowConfig.Node", resolve: Callable[[str], str]) -> "FlowConfig.Node":
-    """A copy of ``node`` with each function's transition targets passed through ``resolve``."""
-    functions = [_retarget(func, resolve) for func in node.functions]
-    return node.model_copy(update={"functions": functions})
+    """A copy of ``node`` with each function's and exit's targets passed through ``resolve``."""
+    update: dict[str, Any] = {"functions": [_retarget(func, resolve) for func in node.functions]}
+    if node.exits:
+        update["exits"] = {
+            name: way_out.model_copy(update={"transition_to": resolve(way_out.transition_to)})
+            if way_out.transition_to is not None
+            else way_out
+            for name, way_out in node.exits.items()
+        }
+    return node.model_copy(update=update)
 
 
 def _retarget(func: "FlowConfig.Function", resolve: Callable[[str], str]) -> "FlowConfig.Function":
@@ -497,12 +523,12 @@ def _retarget(func: "FlowConfig.Function", resolve: Callable[[str], str]) -> "Fl
     return func.model_copy(update={"transition_to": branch})
 
 
-def _save(state: dict[str, Any], result: Any, ref: "FlowConfig.Function") -> None:
+def _save(state: dict[str, Any], result: Any, save: list[str], save_as: str | None) -> None:
     """Keep the ``save`` fields ``result`` has in ``state``, and all of it under ``save_as``."""
     if isinstance(result, Mapping):
-        state.update({key: result[key] for key in ref.save if key in result})
-    if ref.save_as is not None:
-        state[ref.save_as] = result
+        state.update({key: result[key] for key in save if key in result})
+    if save_as is not None:
+        state[save_as] = result
 
 
 def _one_line(error: Exception) -> str:

@@ -38,7 +38,13 @@ import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.flows.actions import _ENTERING, ActionError, ActionManager
+from pipecat.flows.actions import (
+    _ENTERING,
+    _FUNCTION_ACTION,
+    ActionError,
+    ActionManager,
+    _FunctionActionRun,
+)
 from pipecat.flows.adapters import LLMAdapter
 from pipecat.flows.exceptions import (
     FlowError,
@@ -46,7 +52,7 @@ from pipecat.flows.exceptions import (
     FlowTransitionError,
     InvalidFunctionError,
 )
-from pipecat.flows.flow import Flow
+from pipecat.flows.flow import Flow, _save
 from pipecat.flows.types import (
     NO_RESPONSE,
     TRANSITION_IN_YAML,
@@ -54,6 +60,7 @@ from pipecat.flows.types import (
     ConsolidatedFunctionResult,
     ContextStrategy,
     ContextStrategyConfig,
+    ExitConfig,
     FlowArgs,
     FlowFunctionHandler,
     FlowNode,
@@ -119,6 +126,54 @@ def _as_json_object(value: Mapping[str, Any] | None, field: str, node: str) -> d
     return sent
 
 
+@dataclass(frozen=True, eq=False)
+class _Visit:
+    """One entry into a node, as the FlowNode handed out for it records it.
+
+    Parameters:
+        exits: The node's exits.
+        run: The manager's run of a flow that the entry was made in.
+    """
+
+    exits: Mapping[str, ExitConfig]
+    run: object
+
+
+def _visit_of(node: FlowNode) -> _Visit | None:
+    """The entry ``node`` was handed out for, or None for a node made by hand."""
+    visit = node._visit
+    return visit if isinstance(visit, _Visit) else None
+
+
+@dataclass(eq=False)
+class _ExitTaken:
+    """An exit a node's code took.
+
+    Parameters:
+        name: The exit's name.
+        node: The node whose exit it is, as its code was handed it.
+        config: The exit.
+        result: What the exit was taken with.
+        accepted: Whether ``take_exit`` accepted the exit before its move was
+            made, saving what it saves. One accepted and not made is dropped.
+    """
+
+    name: str
+    node: FlowNode
+    config: ExitConfig
+    result: Any
+    accepted: bool = False
+
+    @property
+    def later(self) -> bool:
+        """Whether the exit can be taken once the flow has left its node."""
+        return self.config.get("later", False)
+
+    def save(self, state: dict[str, Any]) -> None:
+        """Keep in ``state`` what the exit saves from its result."""
+        _save(state, self.result, self.config.get("save", []), self.config.get("save_as"))
+
+
 @dataclass(eq=False)
 class _NodeChange:
     """A move to a node.
@@ -132,6 +187,9 @@ class _NodeChange:
         visit: For a move a function asked for, that visit to ``leaving``.
             The move is dropped unless the flow is still on it when the move
             is made, so a later visit to the same node doesn't take it.
+        exit: For a move by an exit, the exit taken.
+        action: For a move a ``function`` action's handler asked for, the
+            handler's run. A waiting move waits for it to end.
     """
 
     node_id: str
@@ -139,6 +197,8 @@ class _NodeChange:
     via: str | None = None
     leaving: str | None = None
     visit: object | None = None
+    exit: _ExitTaken | None = None
+    action: _FunctionActionRun | None = None
 
 
 @dataclass(eq=False)
@@ -153,6 +213,8 @@ class _NodeEntry:
         llm_run_skipped: Whether the node entered last gave up its LLM run
             for ``next_node``.
         passes: How many nodes in a row were entered without an LLM run.
+        node: The node being entered, as its code is handed it, once it is
+            built. For the code entering it, the flow is at this node.
     """
 
     initial: bool = False
@@ -160,10 +222,10 @@ class _NodeEntry:
     entered: bool = False
     llm_run_skipped: bool = False
     passes: int = 0
+    node: FlowNode | None = None
 
 
-# Nodes one node change can pass through, entering each without an LLM run,
-# before it is taken for a loop.
+# Nodes a node change may enter in a row without an LLM run before it counts as a loop.
 _MAX_PASSES = 32
 
 
@@ -227,6 +289,16 @@ class FlowManager(BaseObject):
 
         flow_manager.worker.create_task(watch(flow_manager), context=contextvars.Context())
 
+    A node's ``exits`` are ways out of it that its own code takes with
+    :meth:`take_exit`, rather than the LLM by calling a function. The move an
+    exit asks for is made in its turn, as other node changes are: one taken
+    by the code entering a node right after that entry, one taken while a
+    function call is in progress once the calls in progress have ended, and
+    otherwise at once. An exit that is accepted and then not made, because
+    another node change takes its place or comes first, or entering its node
+    fails, is logged as a warning and reported to ``on_exit_dropped``
+    handlers.
+
     Event handlers available:
 
     - on_node_entered: Called each time the flow enters a node, including the
@@ -234,11 +306,19 @@ class FlowManager(BaseObject):
       :class:`~pipecat.flows.NodeEntered`. Handlers run in order before the
       node's LLM response starts, so they must be fast; create a task for
       slow work.
+    - on_exit_dropped: Called when an exit :meth:`take_exit` accepted is not
+      taken after all, with the exit's node as its code was handed it, its
+      name and its result. What it saved stays in :attr:`state`. A node change
+      a handler asks for waits for the one that dropped the exit.
 
     Example::
 
         @flow_manager.event_handler("on_node_entered")
         async def on_node_entered(flow_manager, entered: NodeEntered):
+            ...
+
+        @flow_manager.event_handler("on_exit_dropped")
+        async def on_exit_dropped(flow_manager, node: FlowNode, name: str, result: Any):
             ...
 
     An RTVI client is told about each node too, so it can follow the
@@ -323,6 +403,9 @@ class FlowManager(BaseObject):
         self._transport = transport
         self._global_functions = global_functions or []
         self._flow: Flow | None = None
+        # The run of a flow the nodes are entered in: a ``later`` exit of a
+        # node can't be taken in another.
+        self._run = object()
 
         self._state: dict[str, Any] = {}  # Internal state storage
         self._current_functions: set[str] = set()  # Track registered functions
@@ -345,6 +428,7 @@ class FlowManager(BaseObject):
         self._showed_deprecation_warning_for_legacy_handler = False
 
         self._register_event_handler("on_node_entered", sync=True)
+        self._register_event_handler("on_exit_dropped")
 
         # A cancelled function call reports no result, so only the assistant
         # aggregator can say that the calls a transition waits for have ended.
@@ -594,6 +678,7 @@ class FlowManager(BaseObject):
             self._initialized = True
             logger.debug(f"Initialized {self.__class__.__name__}")
             self._flow = flow
+            self._run = object()
             if change is not None:
                 logger.debug(f"Setting initial node: {change.node_id}")
                 # If the node isn't entered, the entry makes the manager uninitialized
@@ -786,12 +871,14 @@ class FlowManager(BaseObject):
                 if next_node and not is_no_response:
                     # Edge function: transition to the returned node.
                     node = cast(NodeConfig, next_node)
-                    self._pending_transition = _NodeChange(
-                        get_or_generate_node_name(node),
-                        node,
-                        via=name,
-                        leaving=self._current_node,
-                        visit=self._visit,
+                    await self._wait(
+                        _NodeChange(
+                            get_or_generate_node_name(node),
+                            node,
+                            via=name,
+                            leaving=self._current_node,
+                            visit=self._visit,
+                        )
                     )
                 if self._pending_transition:
                     properties = properties_while_transition_waits()
@@ -826,7 +913,7 @@ class FlowManager(BaseObject):
             return
         self._start_node_change(self._check_and_execute_transition(), "flow_transition")
 
-    def _start_node_change(self, change: Coroutine[Any, Any, None], name: str) -> None:
+    def _start_node_change(self, change: Coroutine[Any, Any, Any], name: str) -> None:
         """Make a node change in a task of the worker's, cancelled if the pipeline finishes."""
         task = self._worker.create_task(change, name)
         self._node_change_tasks.add(task)
@@ -854,14 +941,19 @@ class FlowManager(BaseObject):
         )
 
     async def _check_and_execute_transition(self) -> None:
-        """Make the waiting transition if no function call is in progress.
+        """Make the waiting transition if no function call, or action it waits for, is in progress.
 
         Nothing is awaited between the check and taking the transition, so
         however many callers race, it is made once.
         """
-        if not self._pending_transition or self._function_calls_in_progress():
+        change = self._pending_transition
+        if (
+            change is None
+            or self._function_calls_in_progress()
+            or change.action in self._action_manager._function_action_runs
+        ):
             return
-        change, self._pending_transition = self._pending_transition, None
+        self._pending_transition = None
         await self._execute_transition(change)
 
     async def _execute_transition(self, change: _NodeChange) -> None:
@@ -942,34 +1034,190 @@ class FlowManager(BaseObject):
         """
         await self._change_node(_NodeChange(get_or_generate_node_name(node_config), node_config))
 
-    async def _change_node(self, change: _NodeChange, *, entry: _NodeEntry | None = None) -> None:
+    async def take_exit(
+        self, name: str, result: Any = None, *, node: FlowNode | None = None
+    ) -> bool:
+        """Take one of a node's exits, as the node's own code decides.
+
+        Keeps in :attr:`state` what the exit saves from ``result``, then moves
+        to the exit's node (see :class:`~pipecat.flows.ExitConfig`).
+
+        The exit is ``node``'s: a hook or function passes the node it was
+        handed, and so does a task it started. Without ``node``, it is the
+        node the flow is at, which for the code entering a node (a pre- or
+        post-action, a hook, an ``on_node_entered`` handler, or a task one of
+        them started) is the node being entered, so in an ``on_leave`` hook
+        it is the next node. A :class:`~pipecat.flows.FlowNode` made by hand
+        stands for the node the flow is at if it has its name.
+
+        Each entry into a node hands out a node of its own, and an exit is
+        taken while the flow is at the entry ``node`` was handed out for.
+        Once the flow has left it, only an exit marked ``later`` can be
+        taken, while the flow is at a node with the same ``parent`` and the
+        manager hasn't been initialized again since.
+
+        When the move is made:
+
+        - Taken by the code entering a node: right after that entry, as with
+          :meth:`set_node_from_config`.
+        - Taken while a function call is in progress, or by a ``function``
+          action's handler with no node being entered: once the calls and the
+          handler have ended, cancelled or not, if it can still be taken then.
+          It replaces a waiting transition a function returned, and one
+          returned later replaces it.
+        - Otherwise: at once, after any node being entered; this method
+          returns once the node is entered. Cancelling the call doesn't stop
+          the move.
+
+        An exit accepted and then not made, because another node change took
+        its place or came first or its node failed to enter, is logged as a
+        warning and reported to ``on_exit_dropped`` handlers; what it saved
+        stays saved.
+
+        Args:
+            name: The exit's name.
+            result: What the exit's ``save`` and ``save_as`` keep.
+            node: The node whose exit it is, as its code was handed it.
+
+        Returns:
+            True if the move is made, or accepted and waiting its turn. False,
+            with nothing saved, if the exit leads nowhere or can't be taken
+            from where the flow is.
+
+        Raises:
+            ~pipecat.flows.FlowTransitionError: If the manager isn't
+                initialized or the flow is at no node.
+            ~pipecat.flows.FlowError: If the node has no exit called ``name``,
+                or the move is made at once and entering its node fails.
+
+        Example::
+
+            async def start_quote(flow_manager: FlowManager, node: FlowNode):
+                async def quote():
+                    price = await fetch_quote()
+                    await flow_manager.take_exit("quoted", {"price": price}, node=node)
+
+                flow_manager.worker.create_task(quote(), context=contextvars.Context())
+        """
+        if not self._initialized:
+            raise FlowTransitionError(f"{self.__class__.__name__} must be initialized first")
+        function_action = self._action_manager._running_function_action()
+        entry = self._entry
+        if entry is not None and entry not in _ENTERING.get() and function_action is None:
+            entry = None  # Not the caller's entry: it waits for it to end.
+        here = (entry.node if entry is not None else None) or self._here
+        if here is None:
+            raise FlowTransitionError(f"Can't take exit '{name}': the flow is at no node")
+        if node is None or (_visit_of(node) is None and node.name == here.name):
+            node = here
+        visit = _visit_of(node)
+        if visit is None:
+            logger.debug(f"Not taking exit '{name}': the flow is not at node '{node.name}'")
+            return False
+        config = visit.exits.get(name)
+        if config is None:
+            raise FlowError(f"Node '{node.name}' has no exit '{name}'")
+        target = config.get("transition_to")
+        if target is None:
+            logger.debug(f"Not taking exit '{name}' of node '{node.name}': it leads nowhere")
+            return False
+        taken = _ExitTaken(name, node, config, result)
+        if not self._can_take(taken, here):
+            logger.debug(
+                f"Not taking exit '{name}' of node '{node.name}': the flow has left it for "
+                f"node '{here.name}'"
+            )
+            return False
+
+        change = _NodeChange(get_or_generate_node_name(target), target, exit=taken)
+        if entry is not None:
+            taken.save(self._state)
+            taken.accepted = True
+            await self._keep(entry, change)
+            return True
+        if function_action is not None or self._function_calls_in_progress():
+            taken.save(self._state)
+            taken.accepted = True
+            change.action = function_action
+            await self._wait(change)
+            if function_action is not None:
+                function_action.after = lambda: self._start_node_change(
+                    self._check_and_execute_transition(), "flow_exit"
+                )
+            return True
+        return await self._change_node(change)
+
+    @staticmethod
+    def _can_take(taken: _ExitTaken, here: FlowNode) -> bool:
+        """Whether ``taken`` can be taken with the flow at ``here``."""
+        if taken.node._visit is here._visit:
+            return True
+        visit, at = _visit_of(taken.node), _visit_of(here)
+        return (
+            taken.later
+            and visit is not None
+            and at is not None
+            and visit.run is at.run
+            and taken.node.parent == here.parent
+        )
+
+    async def _keep(self, entry: _NodeEntry, change: _NodeChange) -> None:
+        """Have ``entry`` make ``change`` right after itself, in place of what it kept."""
+        replaced, entry.next_node = entry.next_node, change
+        await self._drop(replaced, "another node change took its place")
+
+    async def _wait(self, change: _NodeChange) -> None:
+        """Have ``change`` wait for the function calls in progress, in place of what waits."""
+        replaced, self._pending_transition = self._pending_transition, change
+        await self._drop(replaced, "another node change took its place")
+
+    async def _drop(self, change: _NodeChange | None, reason: str) -> None:
+        """Report a move by an exit that was accepted and won't be made."""
+        taken = change.exit if change is not None else None
+        if taken is None or not taken.accepted:
+            return
+        logger.warning(f"Exit '{taken.name}' of node '{taken.node.name}' is not taken: {reason}")
+        # The handlers' tasks are not part of the entry or function action
+        # that dropped the exit, so a node change they ask for waits its turn.
+        entering, acting = _ENTERING.set(()), _FUNCTION_ACTION.set(None)
+        try:
+            await self._call_event_handler("on_exit_dropped", taken.node, taken.name, taken.result)
+        finally:
+            _FUNCTION_ACTION.reset(acting)
+            _ENTERING.reset(entering)
+
+    async def _change_node(self, change: _NodeChange, *, entry: _NodeEntry | None = None) -> bool:
         """Make a node change once the one in progress has finished.
 
         A change asked for from inside the entry in progress, or by a
-        ``function`` action's handler, is kept and made later instead. See
-        :meth:`set_node_from_config`. A function's move is dropped if the flow
-        has left the node it was at when the function returned.
+        ``function`` action's handler, is kept and made later instead. A
+        function's move is dropped if the flow has left the function's node,
+        and an exit's if it can't be taken from where the flow is by then. An
+        exit made at once saves only once it is sure to be made.
 
         Args:
             change: The change to make.
             entry: The record of the entry this makes.
+
+        Returns:
+            False if the change was dropped as it came to be made, True otherwise.
         """
         function_action = self._action_manager._running_function_action()
         if self._entry is not None and (self._entry in _ENTERING.get() or function_action):
-            self._entry.next_node = change
-            return
+            await self._keep(self._entry, change)
+            return True
         if function_action:
             function_action.after = lambda: self._start_node_change(
                 self._change_node(change), "flow_node_change"
             )
-            return
+            return True
         # Made in a task, so cancelling the caller doesn't stop it. Not a worker
         # task: one logs its error instead of raising it, and needs the worker running.
         task = asyncio.create_task(self._make_node_change(change, entry))
         self._node_change_tasks.add(task)
         task.add_done_callback(self._node_change_tasks.discard)
         try:
-            await asyncio.shield(task)
+            return await asyncio.shield(task)
         except asyncio.CancelledError:
             task.add_done_callback(self._log_node_change_error)
             raise
@@ -980,7 +1228,7 @@ class FlowManager(BaseObject):
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.error(f"Node change failed: {error}")
 
-    async def _make_node_change(self, change: _NodeChange, entry: _NodeEntry | None) -> None:
+    async def _make_node_change(self, change: _NodeChange, entry: _NodeEntry | None) -> bool:
         """Make ``change`` once the change in progress has finished."""
         async with self._node_change_lock:
             if change.via is not None and change.visit is not self._visit:
@@ -988,14 +1236,22 @@ class FlowManager(BaseObject):
                     f"Not moving to node {change.node_id}: the flow left node {change.leaving} "
                     f"before {change.via}'s move was made"
                 )
-                return
+                return False
+            if (taken := change.exit) is not None:
+                if self._here is None or not self._can_take(taken, self._here):
+                    await self._drop(change, f"the flow left node '{taken.node.name}' first")
+                    return False
+                if not taken.accepted:
+                    taken.save(self._state)
             entry = self._entry = entry or _NodeEntry()
             token = _ENTERING.set((*_ENTERING.get(), entry))
+            making, visit = change, self._visit
             try:
                 await self._set_node(change.node_id, change.config, via=change.via)
                 entry.entered = True
                 while kept := entry.next_node:
                     entry.next_node = None
+                    making, visit = kept, self._visit
                     if entry.passes >= _MAX_PASSES:
                         raise FlowError(
                             f"Not entering node {kept.node_id}: {entry.passes} nodes in a "
@@ -1003,12 +1259,26 @@ class FlowManager(BaseObject):
                         )
                     # A loop of nodes passed through mustn't hold the event loop.
                     await asyncio.sleep(0)
+                    if (taken := kept.exit) is not None and (
+                        self._here is None or not self._can_take(taken, self._here)
+                    ):
+                        # Taken from a node the flow has since left.
+                        making = None
+                        await self._drop(kept, f"the flow left node '{taken.node.name}' first")
+                        continue
                     await self._set_node(kept.node_id, kept.config, via=kept.via)
+                if entry.llm_run_skipped:
+                    # The node the flow is at gave up its run for an exit not taken.
+                    await self._worker.queue_frames([LLMRunFrame()])
             except Exception:
                 if entry.initial and not entry.entered:
                     # Here, not in initialize(), which may no longer be waiting.
                     self._initialized = False
                     self._flow = None
+                if self._visit is not visit:
+                    making = None  # It entered its node, so it was made.
+                await self._drop(making, "entering its node failed")
+                await self._drop(entry.next_node, "a node change before it failed")
                 if entry.llm_run_skipped:
                     # The node the flow is at gave up its run for a change not made.
                     await self._worker.queue_frames([LLMRunFrame()])
@@ -1016,6 +1286,7 @@ class FlowManager(BaseObject):
             finally:
                 _ENTERING.reset(token)
                 self._entry = None
+        return True
 
     @staticmethod
     def _node_entered_data(entered: NodeEntered) -> RTVI.FlowNodeEnteredMessageData:
@@ -1117,7 +1388,8 @@ class FlowManager(BaseObject):
             # This ensures clean state regardless of how we arrived here:
             # - Normal transition flow (already cleared in _check_and_execute_transition)
             # - Direct calls to set_node/set_node_from_config
-            self._pending_transition = None
+            cleared, self._pending_transition = self._pending_transition, None
+            await self._drop(cleared, f"the flow entered node '{node_id}' first")
 
             self._validate_node_config(node_id, node_config)
             node_config = self._render_node(node_id, node_config)
@@ -1127,7 +1399,10 @@ class FlowManager(BaseObject):
                 parent=node_config.get("parent"),
                 metadata=node_config.get("metadata"),
                 data=node_config.get("data"),
+                _visit=_Visit(node_config.get("exits") or {}, self._run),
             )
+            if self._entry is not None:
+                self._entry.node = flow_node
             logger.debug(f"Setting node: {node_id}")
 
             # Clear any deferred post-actions from previous node
