@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""A CascadeVoiceAgent with a slow tool that runs in the background.
+"""A VoiceAgent with a slow tool that runs in the background.
 
 The weather lookup takes about fifteen seconds and doesn't hold the
 conversation: it is asynchronous (``cancel_on_interruption=False``), so the
@@ -26,7 +26,7 @@ import os
 
 from dotenv import load_dotenv
 
-from pipecat.agents import CascadeServices, CascadeVoiceAgent, FirstTurn
+from pipecat.agents import CascadeServices, FirstTurn, VoiceAgent
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
@@ -42,7 +42,7 @@ async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(runner_args)
 
-    agent = CascadeVoiceAgent(
+    agent = VoiceAgent(
         transport=transport,
         services=CascadeServices(
             stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),

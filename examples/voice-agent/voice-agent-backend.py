@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""A CascadeVoiceAgent whose LLM hands slow work to a backend.
+"""A VoiceAgent whose LLM hands slow work to a backend.
 
 The frontend LLM keeps the conversation going and has no tools of its own;
 ``LLMWithBackend`` gives it a ``delegate`` tool and runs the backend as a
@@ -29,7 +29,7 @@ import os
 from dotenv import load_dotenv
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
-from pipecat.agents import CascadeServices, CascadeVoiceAgent, FirstTurn
+from pipecat.agents import CascadeServices, FirstTurn, VoiceAgent
 from pipecat.pipeline.llm_with_backend import LLMWithBackend
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.runner.types import RunnerArguments
@@ -68,7 +68,7 @@ async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(runner_args)
 
-    agent = CascadeVoiceAgent(
+    agent = VoiceAgent(
         transport=transport,
         services=CascadeServices(
             stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
