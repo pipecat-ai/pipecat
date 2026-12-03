@@ -7,8 +7,6 @@
 """Tests for VoiceAgent: the pipelines it builds, its defaults, features and events."""
 
 import asyncio
-import os
-import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -20,8 +18,6 @@ from pipecat.agents import (
     Features,
     FirstTurn,
     Idle,
-    Recording,
-    Transcript,
     TranscriptMessage,
     Turns,
     VoiceAgent,
@@ -551,7 +547,7 @@ class TestIdleAndVoicemail(unittest.IsolatedAsyncioTestCase):
 
 class TestRecording(unittest.IsolatedAsyncioTestCase):
     def test_a_recorder_goes_after_the_output(self):
-        agent = _agent(features=Features(recording=Recording()))
+        agent = _agent(features=Features(recording=True))
         processors = _pipeline(agent)
         recorder = processors[-2]
         self.assertIsInstance(recorder, AudioBufferProcessor)
@@ -563,15 +559,19 @@ class TestRecording(unittest.IsolatedAsyncioTestCase):
         agent = _agent()
         self.assertFalse(any(isinstance(p, AudioBufferProcessor) for p in _pipeline(agent)))
 
-    async def test_fires_on_recording_and_saves_the_file(self):
-        with tempfile.TemporaryDirectory() as folder:
-            agent = _agent(features=Features(recording=Recording(save_to=folder)))
-            calls = _record(agent, "on_recording")
-            await agent._recorder._call_event_handler("on_audio_data", b"\x00\x01" * 160, 16000, 1)
-            await _settle()
-            await asyncio.sleep(0.05)
-            self.assertEqual(calls, [(b"\x00\x01" * 160, 16000, 1)])
-            self.assertEqual(os.listdir(folder), [f"{agent._call}.wav"])
+    async def test_fires_on_recording(self):
+        agent = _agent(features=Features(recording=True))
+        calls = _record(agent, "on_recording")
+        await agent._recorder._call_event_handler("on_audio_data", b"\x00\x01" * 160, 16000, 1)
+        await _settle()
+        self.assertEqual(calls, [(b"\x00\x01" * 160, 16000, 1)])
+
+    async def test_no_on_recording_without_audio(self):
+        agent = _agent(features=Features(recording=True))
+        calls = _record(agent, "on_recording")
+        await agent._recorder._call_event_handler("on_audio_data", b"", 16000, 1)
+        await _settle()
+        self.assertEqual(calls, [])
 
 
 class TestTranscript(unittest.IsolatedAsyncioTestCase):
@@ -585,10 +585,9 @@ class TestTranscript(unittest.IsolatedAsyncioTestCase):
             AssistantTurnStoppedMessage(content="Hello!", interrupted=True, timestamp="t2"),
         )
         await _settle()
-        await asyncio.sleep(0.05)
 
     async def test_fires_on_transcript_with_who_said_each_line(self):
-        agent = _agent(features=Features(transcript=Transcript()))
+        agent = _agent(features=Features(transcript=True))
         calls = _record(agent, "on_transcript")
         await self._turns(agent)
         self.assertEqual(
@@ -598,13 +597,6 @@ class TestTranscript(unittest.IsolatedAsyncioTestCase):
                 TranscriptMessage("assistant", "Hello!", "t2", interrupted=True),
             ],
         )
-
-    async def test_saves_the_transcript(self):
-        with tempfile.TemporaryDirectory() as folder:
-            agent = _agent(features=Features(transcript=Transcript(save_to=folder)))
-            await self._turns(agent)
-            with open(os.path.join(folder, f"{agent._call}.txt")) as f:
-                self.assertEqual(f.read(), "t1 user: Hi\nt2 assistant: Hello!\n")
 
     async def test_no_transcript_without_the_feature(self):
         agent = _agent()
@@ -853,7 +845,7 @@ class TestAgents(unittest.IsolatedAsyncioTestCase):
             _with_agents(start_with="sales")
 
     def test_recording_and_transcript_work_with_agents(self):
-        agent = _with_agents(features=Features(recording=Recording(), transcript=Transcript()))
+        agent = _with_agents(features=Features(recording=True, transcript=True))
         self.assertIsInstance(_pipeline(agent)[-2], AudioBufferProcessor)
 
 

@@ -142,34 +142,6 @@ class Voicemail(BaseModel):
     classifier: BaseClassifier
 
 
-class Recording(BaseModel):
-    """Record the call's audio, both sides mixed.
-
-    The agent fires ``on_recording`` with the audio when the call ends.
-
-    Parameters:
-        save_to: A folder to also save the recording to, as
-            ``<save_to>/<call>.wav``. When None, it is only passed to
-            ``on_recording``.
-    """
-
-    save_to: str | None = None
-
-
-class Transcript(BaseModel):
-    """Keep a transcript of the conversation.
-
-    The agent fires ``on_transcript`` with each line, user and bot, in order.
-
-    Parameters:
-        save_to: A folder to also save the transcript to, as
-            ``<save_to>/<call>.txt``, one line per turn. When None, it is only
-            passed to ``on_transcript``.
-    """
-
-    save_to: str | None = None
-
-
 class EndCall(BaseModel):
     """Give the LLM a tool to end the call.
 
@@ -195,8 +167,10 @@ class Features(BaseModel):
             runs: an asynchronous tool, a backend, or other workers.
         idle: What the bot says when the user has been quiet for a while.
         voicemail: The message to leave when the call goes to voicemail.
-        recording: Record the call's audio.
-        transcript: Keep a transcript of the conversation.
+        recording: Whether to record the call, both sides mixed. The agent
+            fires ``on_recording`` with the audio when the call ends.
+        transcript: Whether to keep a transcript. The agent fires
+            ``on_transcript`` with each line, user and bot, in order.
         end_call: Give the LLM a tool to end the call.
     """
 
@@ -206,8 +180,8 @@ class Features(BaseModel):
     wait_reassurance: bool = True
     idle: Idle | None = None
     voicemail: Voicemail | None = None
-    recording: Recording | None = None
-    transcript: Transcript | None = None
+    recording: bool = False
+    transcript: bool = False
     end_call: EndCall | None = None
 
 
