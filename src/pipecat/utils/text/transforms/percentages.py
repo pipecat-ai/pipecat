@@ -19,6 +19,11 @@ from pipecat.utils.text.transforms.text_transform import TextTransform
 # Matches integers and decimals, with optional thousand separators.
 _PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
 
+# A percentage written without its leading zero (".5%") would otherwise match only
+# from its first digit, leaving the dot in front of "five percent". Insert the zero
+# so the dot is read as "point", with the same guard as expand_numbers.
+_LEADING_DOT_PERCENT_RE = re.compile(r"(?<![\w.])\.(\d)(?=\d*\s*%)")
+
 # A range such as "5-10%" or "5 – 10%": the dash becomes "to". The first number must not be
 # glued to a word or another dash ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or
 # neither, so "5% -2%" keeps its minus sign.
@@ -101,6 +106,7 @@ def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
         return f"{number_str} percent"
 
     async def _transform(text: str, text_type: str | TextType) -> str:
+        text = _LEADING_DOT_PERCENT_RE.sub(r"0.\g<1>", text)
         text = _PERCENT_RANGE_RE.sub(lambda m: f"{m.group(1).rstrip()} to ", text)
         text = _NEGATIVE_PERCENT_RE.sub("minus ", text)
         return _PERCENT_RE.sub(_percent_to_words, text)

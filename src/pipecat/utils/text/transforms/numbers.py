@@ -22,6 +22,13 @@ _NUMBER_RE = re.compile(r"(?<!\d[.:])\b(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b(?!
 
 _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 
+# A decimal written without its leading zero (".5", ".25") would otherwise match
+# only from its first digit, leaving the dot in front of the spoken words (".five").
+# Insert the zero so the dot is read as "point". The dot must not follow a word
+# character or another dot, so a version ("1.2.3") or an IP ("192.168.1.1") keeps
+# its dots and a normal decimal ("3.5") is not rewritten to "30.5".
+_LEADING_DOT_DECIMAL_RE = re.compile(r"(?<![\w.])\.(\d)")
+
 
 def expand_numbers(
     digit_cutoff: int | None = 2025,
@@ -76,6 +83,7 @@ def expand_numbers(
         return num2words(whole, lang="en")
 
     async def _transform(text: str, text_type: str | TextType) -> str:
+        text = _LEADING_DOT_DECIMAL_RE.sub(r"0.\g<1>", text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text)
         return _NUMBER_RE.sub(_num_to_words, text)
 

@@ -477,6 +477,14 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_percentages()("1.0%", "*"), "one percent")
         self.assertEqual(await expand_percentages()("0.25%", "*"), "zero point two five percent")
 
+    async def test_decimal_without_leading_zero(self):
+        # A percentage written without its leading zero (".5%") reads the dot as
+        # "point" instead of leaving it in front of "five percent".
+        transform = expand_percentages()
+        self.assertEqual(await transform("a .5% fee", "*"), "a zero point five percent fee")
+        self.assertEqual(await transform(".25%", "*"), "zero point two five percent")
+        self.assertEqual(await transform("-.5%", "*"), "minus zero point five percent")
+
     async def test_deprecated_direct_call_keeps_default_output(self):
         from pipecat.utils import deprecation
 
@@ -1298,6 +1306,26 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
+
+    async def test_decimal_without_leading_zero(self):
+        # A decimal written without its leading zero ("a .5 chance") reads the dot as
+        # "point" instead of leaving it in front of the words (".five").
+        transform = expand_numbers(digit_cutoff=None)
+        cases = {
+            "a .5 chance": "a zero point five chance",
+            "a rate of .25": "a rate of zero point two five",
+            ".5": "zero point five",
+            "(.5)": "(zero point five)",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
+    async def test_negative_decimal_without_leading_zero(self):
+        # The minus sign in "-.5" must also read as "minus", matching "-0.5".
+        transform = expand_numbers(digit_cutoff=None)
+        self.assertEqual(await transform("-.5", "*"), "minus zero point five")
+        self.assertEqual(await transform("-.25", "*"), "minus zero point two five")
 
     async def test_fractions_without_trailing_zeros_unchanged(self):
         # The digit-by-digit reading covers every decimal, not just the ones with a
