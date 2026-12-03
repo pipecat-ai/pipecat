@@ -27,6 +27,7 @@ from pipecat.flows.graph import (
     StartNode,
     TaskNode,
     Transition,
+    export_flow_config,
     function,
     outcome,
     transition,
@@ -420,3 +421,85 @@ def test_graph_rules_see_a_function_a_node_cant_hand_its_settings():
         "function 'settled' reads Ask.Settings, which FlowConfigNode.Settings doesn't subclass"
         in issue.message
     )
+
+
+def test_core_node_types_fill_in_their_flows_fields():
+    fields = {
+        "task_messages": [{"role": "system", "content": "Hi."}],
+        "role_message": None,
+        "pre_actions": [{"type": "bell", "handler": "ring_bell", "model": "m"}],
+        "post_actions": [{"type": "end_conversation"}],
+        "respond_immediately": False,
+        "context_strategy": "reset",
+    }
+    task = export_flow_config(with_node("task", {"task": "Ask about {{ caller }}."}), TOY).nodes[
+        "a"
+    ]
+    assert task.task_messages == [
+        FlowConfig.Message(role="developer", content="Ask about {{ caller }}.")
+    ]
+    assert task.role_message is None
+    node = (
+        export_flow_config(with_node("node", fields), TOY)
+        .nodes["a"]
+        .model_dump(mode="json", exclude_none=True)
+    )
+    assert {key: node.get(key) for key in fields} == fields
+
+
+@pytest.mark.parametrize(
+    "kind, settings, exits, functions",
+    [
+        (
+            "task",
+            {"task": "t", "transitions": [{"name": "on", "description": "On."}]},
+            ["on"],
+            ["on"],
+        ),
+        (
+            "ask",
+            {},
+            ["start_over", "lookup", "answer", "check:true", "check:false", "check:default"],
+            ["start_over", "lookup", "answer", "check"],
+        ),
+    ],
+)
+def test_graph_rules_see_a_node_through_its_type_and_settings(kind, settings, exits, functions):
+    document = with_node(kind, settings)
+    document["flow"]["wires"].extend(
+        {"source": "a", "exit": exit_id, "target": "a"} for exit_id in exits
+    )
+    node = export_flow_config(document, TOY).nodes["a"]
+    assert [f.name for f in node.functions] == functions
+
+
+@pytest.mark.parametrize(
+    "text, rendered",
+    [
+        ("{{ settings.topic }} for {{settings.tries}}", "bikes for 2"),
+        ("{{ name }}, {{ settings_x }}", "{{ name }}, {{ settings_x }}"),
+        (r"\{{ settings.topic }}", r"\{{ settings.topic }}"),
+        ("{{ settings.items }}", "a, b"),
+        ("{{ settings.none }}!", "!"),
+        ("{{ settings.held }}", "{{ name }}"),
+    ],
+)
+def test_settings_placeholders_are_filled_in(text, rendered):
+    class Report(Node):
+        """Read the settings aloud."""
+
+        type = "report"
+        task_messages = [text]
+
+        class Settings(NodeSettings):
+            topic: str = "bikes"
+            tries: int = 2
+            items: list[str] = ["a", "b"]
+            none: str | None = None
+            held: str = "{{ name }}"
+
+    registry = NodeRegistry(
+        node_types=[Report], inputs={"name": "A name.", "settings_x": "A value."}
+    )
+    config = export_flow_config(with_node("report", {}), registry)
+    assert config.nodes["a"].task_messages[0].content == rendered
