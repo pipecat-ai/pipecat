@@ -6,10 +6,6 @@
 
 """A pipeline worker that builds a voice pipeline and chooses its own defaults."""
 
-import asyncio
-import datetime
-import os
-import wave
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -49,21 +45,6 @@ from pipecat.turns.user_turn_strategies import (
 )
 from pipecat.workers.base_worker import BaseWorker
 from pipecat.workers.llm import LLMWorker
-
-
-def _append_line(path: str, line: str):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "a") as f:
-        f.write(line)
-
-
-def _write_wav(path: str, audio: bytes, sample_rate: int, num_channels: int):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with wave.open(path, "wb") as wf:
-        wf.setsampwidth(2)
-        wf.setnchannels(num_channels)
-        wf.setframerate(sample_rate)
-        wf.writeframes(audio)
 
 
 @dataclass
@@ -147,7 +128,7 @@ class VoiceAgent(PipelineWorker):
             ),
             system_instruction="You are a helpful assistant.",
             first_turn=FirstTurn.llm("Greet the user and ask how you can help."),
-            features=Features(transcript=Transcript(save_to="transcripts")),
+            features=Features(transcript=True),
         )
 
         @agent.tool
@@ -228,7 +209,6 @@ class VoiceAgent(PipelineWorker):
         self._user_params = user_params
         self._assistant_params = assistant_params
         self._defaults: list[VoiceAgentDefault] = []
-        self._call = datetime.datetime.now().strftime("call_%Y%m%d_%H%M%S_%f")
 
         self._responder: Responder
         if agents is not None:
@@ -486,24 +466,12 @@ class VoiceAgent(PipelineWorker):
                 await self._on_recording(audio, sample_rate, num_channels)
 
     async def _add_transcript_line(self, message: TranscriptMessage):
-        transcript = self._features.transcript
-        if not transcript:
-            return
-        await self._call_event_handler("on_transcript", message)
-        if transcript.save_to:
-            path = os.path.join(transcript.save_to, f"{self._call}.txt")
-            line = f"{message.timestamp} {message.role}: {message.content}\n"
-            await asyncio.to_thread(_append_line, path, line)
+        if self._features.transcript:
+            await self._call_event_handler("on_transcript", message)
 
     async def _on_recording(self, audio: bytes, sample_rate: int, num_channels: int):
-        recording = self._features.recording
-        if not recording or not audio:
-            return
-        await self._call_event_handler("on_recording", audio, sample_rate, num_channels)
-        if recording.save_to:
-            path = os.path.join(recording.save_to, f"{self._call}.wav")
-            await asyncio.to_thread(_write_wav, path, audio, sample_rate, num_channels)
-            logger.info(f"{self}: recording saved to {path}")
+        if self._features.recording and audio:
+            await self._call_event_handler("on_recording", audio, sample_rate, num_channels)
 
     def _log_defaults(self):
         logger.info(f"{self}: defaults")
