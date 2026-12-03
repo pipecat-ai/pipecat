@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.bus.messages import BusDataMessage, BusFrameMessage
+from pipecat.bus.messages import BusDataMessage, BusFrameMessage, BusJobInputMessage
 from pipecat.bus.serializers.json import JSONMessageSerializer
 from pipecat.frames.frames import (
     LLMUpdateSettingsFrame,
@@ -143,6 +143,10 @@ class TestExplicitNullRoundTrip(unittest.TestCase):
 
         self.assertEqual(restored.frame.delta.given_fields(), delta.given_fields())
         self.assertIs(restored.frame.delta.model, NOT_GIVEN)
+
+    def test_job_input(self):
+        message = BusJobInputMessage(source="a", target="b", job_id="j1", data={"n": [1, None]})
+        self.assertEqual(self.round_trip(message), message)
 
     def test_unsupported_callable_remains_omitted(self):
         message = NullableMessage(source="controller", callback=lambda: None)
