@@ -10,10 +10,11 @@ import asyncio
 from typing import Any
 
 from pipecat.agents.base_cascade_voice_agent import BaseCascadeVoiceAgent
+from pipecat.agents.config import CascadeProcessors, CascadeServices, Features, FirstTurn
 from pipecat.bus import BusBridgeProcessor
+from pipecat.frames.frames import TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregatorParams
-from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.registry.types import WorkerReadyData
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.turns.user_stop.llm_turn_completion.llm_extension import (
@@ -40,8 +41,11 @@ class CascadeMultiAgentVoiceAgent(BaseCascadeVoiceAgent):
     router to pick a specialist. Only one agent should speak at a time, or
     their answers overlap; an agent that only listens, such as a note-taker,
     can be created with ``active=True``. ``start_with`` (the first agent, by
-    default) is activated when the client connects, with the greeting as its
-    first instruction.
+    default) is activated when the client connects, and takes the first turn.
+
+    A transfer tool that hands the conversation over should say its handoff
+    line itself and return with ``FunctionCallResultProperties(run_llm=False)``:
+    an LLM reply to the tool result would go to the next agent, already active.
 
     The agents share the agent's conversation. The defaults chosen here, on
     top of :class:`BaseCascadeVoiceAgent`'s:
@@ -53,9 +57,9 @@ class CascadeMultiAgentVoiceAgent(BaseCascadeVoiceAgent):
 
         agent = CascadeMultiAgentVoiceAgent(
             transport=transport,
-            stt=DeepgramSTTService(...),
+            services=CascadeServices(stt=DeepgramSTTService(...)),
             agents=[greeter, support],
-            greeting="Welcome the user and ask how you can help.",
+            first_turn=FirstTurn.llm("Welcome the user and ask how you can help."),
         )
     """
 
@@ -63,30 +67,56 @@ class CascadeMultiAgentVoiceAgent(BaseCascadeVoiceAgent):
         self,
         *,
         transport: BaseTransport,
-        stt: FrameProcessor,
+        services: CascadeServices,
         agents: list[LLMWorker],
         start_with: str | None = None,
+        first_turn: FirstTurn | None = None,
+        features: Features | None = None,
+        processors: CascadeProcessors | None = None,
+        workers: list[BaseWorker] | None = None,
         **kwargs: Any,
     ):
         """Initialize the multi-agent voice agent.
 
         Args:
             transport: The transport the user talks over.
-            stt: The speech-to-text service, or any processor in its place.
+            services: The STT service only; each agent has its own LLM and TTS.
             agents: Bridged ``LLMWorker`` s that answer the user, each with its
                 own LLM and TTS. They run alongside the agent for the session.
             start_with: The name of the agent activated when the client
                 connects. The first of ``agents`` when None.
+            first_turn: What ``start_with`` does when the client connects.
+                When None, it waits for the user to speak first.
+            features: Behaviors the agent adds to the conversation. Voicemail
+                detection isn't available here, since the TTS runs in the agents.
+            processors: Processors of your own. ``before_tts`` and
+                ``after_tts`` aren't available here, since the TTS runs in the
+                agents.
+            workers: Other workers that run alongside the agent for the session.
             **kwargs: Additional arguments passed to
-                :class:`BaseCascadeVoiceAgent`, such as ``greeting``,
-                ``context``, ``workers`` and the slots, and on to
-                ``PipelineWorker``.
+                :class:`BaseCascadeVoiceAgent`, such as ``messages``, ``context`` and
+                ``turns``, and on to ``PipelineWorker``.
 
         Raises:
             ValueError: If there are no agents, an agent isn't bridged,
-                ``start_with`` isn't one of them, or ``filter_incomplete_turns``
-                is combined with turn strategies.
+                ``start_with`` isn't one of them, or a service, feature or
+                slot that runs in the agents is given.
         """
+        if services.llm is not None or services.tts is not None:
+            raise ValueError(
+                "Each agent has its own LLM and TTS; give CascadeMultiAgentVoiceAgent "
+                "services.stt only."
+            )
+        if processors and (processors.before_tts or processors.after_tts):
+            raise ValueError(
+                "The TTS runs in each agent; put before_tts and after_tts processors in the "
+                "agents' pipelines."
+            )
+        if features and features.voicemail:
+            raise ValueError(
+                "Voicemail detection gates the TTS, which runs in each agent; it isn't "
+                "available with CascadeMultiAgentVoiceAgent."
+            )
         if not agents:
             raise ValueError("CascadeMultiAgentVoiceAgent needs at least one agent.")
         for agent in agents:
@@ -102,8 +132,15 @@ class CascadeMultiAgentVoiceAgent(BaseCascadeVoiceAgent):
         self._agents = list(agents)
         self._start_agent_ready = asyncio.Event()
 
-        workers = [*(kwargs.pop("workers", None) or []), *self._agents]
-        super().__init__(transport=transport, stt=stt, workers=workers, **kwargs)
+        super().__init__(
+            transport=transport,
+            services=services,
+            first_turn=first_turn,
+            features=features,
+            processors=processors,
+            workers=[*(workers or []), *self._agents],
+            **kwargs,
+        )
         self.add_event_handler("on_worker_ready", self._on_agent_ready)
 
     @property
@@ -126,19 +163,20 @@ class CascadeMultiAgentVoiceAgent(BaseCascadeVoiceAgent):
         """
         return Pipeline([*self._input_stages(), BusBridgeProcessor(), *self._output_stages()])
 
-    async def on_client_connected(self, client: Any):
-        """Called when the client connects: activates ``start_with`` once it's ready.
-
-        The greeting, if there is one, is the agent's first instruction.
-
-        Args:
-            client: The transport's client.
-        """
+    async def _start_first_turn(self):
+        """Activate ``start_with`` once it's ready, and have it take the first turn."""
         await self._start_agent_ready.wait()
-        messages = [{"role": "developer", "content": self._greeting}] if self._greeting else None
+        first_turn = self._first_turn
+        messages = None
+        if first_turn and first_turn.type == "llm":
+            instruction = first_turn.instruction or "Start the conversation."
+            messages = [{"role": "developer", "content": instruction}]
         await self.activate_worker(
             self._start_with, args=LLMWorkerActivationArgs(messages=messages)
         )
+        if first_turn and first_turn.type == "greeting":
+            # Through the bridge to the agent just activated, which speaks it.
+            await self.queue_frame(TTSSpeakFrame(first_turn.text or ""))
 
     def _resolve_answering_defaults(
         self, user_params: LLMUserAggregatorParams, worker_kwargs: dict[str, Any]
