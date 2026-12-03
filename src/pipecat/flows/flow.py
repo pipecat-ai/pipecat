@@ -374,6 +374,9 @@ class _ConfiguredFunction(FlowsDirectFunctionWrapper):
         """Run the tool, then pick the next node from its result."""
         response = await super().invoke(args, flow_manager, node=node)
         result, next_node = _check_contract(response, self._ref.name, self._where)
+        if self._ref.save or self._ref.save_as is not None:
+            # Kept before the next node is chosen and entered, so its prompts can name them.
+            _save(flow_manager.state, result, self._ref)
         if next_node is NO_RESPONSE:
             return result, NO_RESPONSE
         return result, self._flow._destination(self._ref, result, self._where)
@@ -456,6 +459,14 @@ def _retarget(func: "FlowConfig.Function", resolve: Callable[[str], str]) -> "Fl
         }
     )
     return func.model_copy(update={"transition_to": branch})
+
+
+def _save(state: dict[str, Any], result: Any, ref: "FlowConfig.Function") -> None:
+    """Keep the ``save`` fields ``result`` has in ``state``, and all of it under ``save_as``."""
+    if isinstance(result, Mapping):
+        state.update({key: result[key] for key in ref.save if key in result})
+    if ref.save_as is not None:
+        state[ref.save_as] = result
 
 
 def _one_line(error: Exception) -> str:
