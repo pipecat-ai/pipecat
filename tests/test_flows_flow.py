@@ -661,6 +661,42 @@ class TestBranches(unittest.IsolatedAsyncioTestCase):
         self.assertIn("has no such field", str(cm.exception))
 
 
+class TestSavingResults(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.flow_manager = SimpleNamespace(state={})
+
+    async def call(self, function: dict, args: dict | None = None):
+        flow = make_flow(single_node(function))
+        return await flow.node("a")["functions"][0].handler(args or {}, self.flow_manager)
+
+    async def test_fields_and_the_whole_result_are_kept(self):
+        result, _ = await self.call(
+            {"name": "report", "save": ["status", "missing"], "save_as": "report"},
+            {"status": "booked"},
+        )
+        self.assertEqual(self.flow_manager.state, {"status": "booked", "report": result})
+
+    async def test_kept_before_the_transition_is_read(self):
+        with self.assertRaises(FlowError):
+            await self.call(
+                {
+                    "name": "report",
+                    "save": ["status"],
+                    "transition_to": {"field": "missing", "cases": {"x": "next"}},
+                },
+                {"status": "booked"},
+            )
+        self.assertEqual(self.flow_manager.state, {"status": "booked"})
+
+    async def test_kept_for_a_function_that_stays_quiet(self):
+        await self.call({"name": "stay_quiet", "save": ["ok"], "save_as": "quiet"})
+        self.assertEqual(self.flow_manager.state, {"ok": True, "quiet": {"ok": True}})
+
+    async def test_a_result_that_is_not_a_mapping_is_kept_whole_only(self):
+        await self.call({"name": "returns_non_mapping", "save": ["status"], "save_as": "said"})
+        self.assertEqual(self.flow_manager.state, {"said": "sold out"})
+
+
 def _node(*functions: dict, **extras) -> dict:
     node: dict = {"task_messages": [{"role": "developer", "content": "hi"}], **extras}
     if functions:
@@ -1041,6 +1077,17 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             flow.initial_node["task_messages"][0]["content"], "Greet the {{ caller }}."
         )
+
+    async def test_a_saved_field_fills_the_next_prompt(self):
+        cfg = single_node({"name": "report", "save": ["status"], "transition_to": "next"})
+        cfg.nodes["next"].task_messages[0].content = "Report that it is {{ status }}."
+        flow = make_flow(cfg)
+        flow_manager = self.make_manager(flow)
+        async with asyncio.timeout(1):
+            await flow_manager.initialize(flow.initial_node)
+            await self.invoke("report", {"status": "booked"})
+        self.assertEqual(flow_manager.current_node, "next")
+        self.assertIn("Report that it is booked.", [m["content"] for m in self.queued_messages()])
 
     async def test_render_node_walks_into_mappings(self):
         flow_manager = self.make_manager(make_flow(config()))
