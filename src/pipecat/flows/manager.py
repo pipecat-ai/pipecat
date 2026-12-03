@@ -55,6 +55,7 @@ from pipecat.flows.types import (
     ContextStrategyConfig,
     FlowArgs,
     FlowFunctionHandler,
+    FlowNode,
     FlowsDirectFunction,
     FlowsDirectFunctionWrapper,
     FlowsFunctionSchema,
@@ -630,6 +631,7 @@ class FlowManager(BaseObject):
         self,
         name: str,
         handler: Callable | FlowsDirectFunctionWrapper,
+        flow_node: FlowNode | None = None,
     ) -> Callable:
         """Create a transition function for the given name and handler.
 
@@ -637,6 +639,8 @@ class FlowManager(BaseObject):
             name: Name of the function being registered.
             handler: Function to process the call: a Flows function handler or a
                 direct-function wrapper.
+            flow_node: The node the function is offered at, for a direct
+                function that takes it.
 
         Returns:
             Async function that handles the tool invocation.
@@ -659,7 +663,9 @@ class FlowManager(BaseObject):
                 self._calls_running += 1
                 try:
                     if isinstance(handler, FlowsDirectFunctionWrapper):
-                        handler_response = await handler.invoke(params.arguments, self)
+                        handler_response = await handler.invoke(
+                            params.arguments, self, node=flow_node
+                        )
                     else:
                         # Convert Pipecat's Mapping to a fresh dict so handlers may
                         # mutate without touching Pipecat's internal state. (In 2.0.0
@@ -802,7 +808,7 @@ class FlowManager(BaseObject):
             raise
 
     async def _create_function_schema(
-        self, tool: FlowsFunctionSchema | FlowsDirectFunctionWrapper
+        self, tool: FlowsFunctionSchema | FlowsDirectFunctionWrapper, flow_node: FlowNode
     ) -> FunctionSchema:
         """Build a FunctionSchema that carries the handler the LLM service will run.
 
@@ -812,6 +818,7 @@ class FlowManager(BaseObject):
         Args:
             tool: The node's function, as a ``FlowsFunctionSchema`` or a wrapped
                 direct function.
+            flow_node: The node it is offered at.
 
         Returns:
             A ``FunctionSchema`` describing the tool and carrying its handler.
@@ -827,7 +834,7 @@ class FlowManager(BaseObject):
         transition_func = tool_options(
             cancel_on_interruption=tool.cancel_on_interruption,
             timeout_secs=tool.timeout_secs,
-        )(await self._create_transition_func(tool.name, handler))
+        )(await self._create_transition_func(tool.name, handler, flow_node))
         base = tool.to_function_schema()
         return FunctionSchema(
             name=base.name,
@@ -1053,6 +1060,13 @@ class FlowManager(BaseObject):
 
             self._validate_node_config(node_id, node_config)
             node_config = self._render_node(node_id, node_config)
+            # The node as this entry hands it to the code that runs at it.
+            flow_node = FlowNode(
+                node_id,
+                parent=node_config.get("parent"),
+                metadata=node_config.get("metadata"),
+                data=node_config.get("data"),
+            )
             logger.debug(f"Setting node: {node_id}")
 
             # Clear any deferred post-actions from previous node
@@ -1088,7 +1102,7 @@ class FlowManager(BaseObject):
                         f"Invalid function format in node '{node_id}'. "
                         "Use FlowsFunctionSchema or direct functions."
                     )
-                standard_functions.append(await self._create_function_schema(tool))
+                standard_functions.append(await self._create_function_schema(tool, flow_node))
                 new_functions.add(tool.name)
                 if isinstance(tool, FlowsFunctionSchema) and tool.metadata is not None:
                     new_function_metadata[tool.name] = tool.metadata

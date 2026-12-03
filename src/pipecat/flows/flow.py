@@ -14,15 +14,16 @@ config alone, and every transition wired to the node the config names.
 
 Constructing a flow validates the references the config could not: each
 tool exists and has a valid direct-function signature, each ``function``
-action names a callable. Tool return values are checked at call time against
-the configured-flow contract: a tool returns its result, alone or as
-``(result, TRANSITION_IN_YAML)``, and the config decides the next node. A
-result of ``None`` is acknowledged to the LLM, and so is a ``NO_RESPONSE`` or
-``TRANSITION_IN_YAML`` returned alone. Any two-item tuple is read as
-``(result, next node)``, so a result that is itself a two-item tuple is
-returned as ``(result, TRANSITION_IN_YAML)``. ``{{ key }}`` placeholders in
-prompts are left in place; :class:`~pipecat.flows.FlowManager` fills them
-from its state when it enters the node.
+action names a callable, and the data of each node fits the
+:class:`~pipecat.flows.NodeData` its tools ask for. Tool return values are
+checked at call time against the configured-flow contract: a tool returns its
+result, alone or as ``(result, TRANSITION_IN_YAML)``, and the config decides
+the next node. A result of ``None`` is acknowledged to the LLM, and so is a
+``NO_RESPONSE`` or ``TRANSITION_IN_YAML`` returned alone. Any two-item tuple
+is read as ``(result, next node)``, so a result that is itself a two-item
+tuple is returned as ``(result, TRANSITION_IN_YAML)``. ``{{ key }}``
+placeholders in prompts are left in place; :class:`~pipecat.flows.FlowManager`
+fills them from its state when it enters the node.
 
 A config's subflows are flattened before anything is built: a subflow's nodes
 are copied in once for each node that runs it, under the name
@@ -31,11 +32,11 @@ leads to.
 """
 
 import inspect
-import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
+from pydantic import ValidationError
 
 from pipecat.flows.config import RETURN, case_key
 from pipecat.flows.exceptions import FlowError, FlowProblem, FlowReferenceError
@@ -46,6 +47,7 @@ from pipecat.flows.types import (
     ConsolidatedFunctionResult,
     ContextStrategyConfig,
     FlowArgs,
+    FlowNode,
     FlowsDirectFunction,
     FlowsDirectFunctionWrapper,
     FlowsFunctionSchema,
@@ -99,6 +101,11 @@ class Flow:
         self._problems: list[FlowProblem] = []
 
         nodes, global_functions, self._entries, parents = _flatten(config)
+        # Each node as its code is handed it, to check the data its tools read.
+        self._flow_nodes = {
+            name: FlowNode(name, parent=parents.get(name), metadata=node.metadata, data=node.data)
+            for name, node in nodes.items()
+        }
         self._nodes: dict[str, NodeConfig] = {
             name: self._build_node(name, node) for name, node in nodes.items()
         }
@@ -180,6 +187,8 @@ class Flow:
             config["context_strategy"] = ContextStrategyConfig(strategy=strategy)
         if node.metadata is not None:
             config["metadata"] = node.metadata
+        if node.data is not None:
+            config["data"] = node.data
         return config
 
     def _build_function(
@@ -199,7 +208,7 @@ class Flow:
         if function is None:
             return None
         try:
-            wrapper = FlowsDirectFunctionWrapper(function)
+            wrapper = _ConfiguredFunction(function, ref=ref, flow=self, where=where)
         except Exception as e:
             self._problem(
                 "invalid_tool",
@@ -209,6 +218,12 @@ class Flow:
             )
             return None
         _warn_if_annotated_with_node(function, ref.name, where)
+        self._check_node_data(
+            wrapper,
+            ref.name,
+            where,
+            [self._flow_nodes[node]] if node else list(self._flow_nodes.values()),
+        )
 
         # The config's name is the tool's identity: it is what the LLM sees,
         # what the config's other entries and the evals refer to, and it may
@@ -219,7 +234,7 @@ class Flow:
             description=schema.description,
             properties=schema.properties,
             required=schema.required,
-            handler=self._make_handler(ref, wrapper, where),
+            handler=wrapper if wrapper._node_parameters else _plain_handler(wrapper),
             cancel_on_interruption=wrapper.cancel_on_interruption,
             timeout_secs=wrapper.timeout_secs,
             metadata=ref.metadata,
@@ -276,6 +291,25 @@ class Flow:
             return None
         return target
 
+    def _check_node_data(
+        self, wrapper: FlowsDirectFunctionWrapper, name: str, where: str, nodes: list[FlowNode]
+    ) -> None:
+        """Record each node whose data doesn't fit a :class:`NodeData` the tool takes."""
+        for parameter, hint in wrapper._node_parameters.items():
+            if hint is FlowNode:
+                continue
+            for node in nodes:
+                try:
+                    hint.from_node(node)
+                except Exception as e:
+                    self._problem(
+                        "invalid_node_data",
+                        f"{where} tool '{name}' takes {parameter}: {hint.__name__}, which the "
+                        f"data of node '{node.name}' doesn't fit: {_one_line(e)}",
+                        node=node.name,
+                        function=name,
+                    )
+
     def _describe_namespace(self, index: int) -> str:
         namespace = self._handlers[index]
         name = getattr(namespace, "__name__", None)
@@ -287,20 +321,6 @@ class Flow:
         self._problems.append(FlowProblem(code, message, node=node, function=function))
 
     # Calling
-
-    def _make_handler(
-        self, ref: "FlowConfig.Function", wrapper: FlowsDirectFunctionWrapper, where: str
-    ) -> Callable[[FlowArgs, "FlowManager"], Any]:
-        async def handler(
-            args: FlowArgs, flow_manager: "FlowManager"
-        ) -> ConsolidatedFunctionResult:
-            response = await wrapper.invoke(args, flow_manager)
-            result, next_node = _check_contract(response, ref.name, where)
-            if next_node is NO_RESPONSE:
-                return result, NO_RESPONSE
-            return result, self._destination(ref, result, where)
-
-        return handler
 
     def _make_transition_handler(
         self, ref: "FlowConfig.Function"
@@ -331,6 +351,51 @@ class Flow:
             logger.debug(f"{where} tool '{ref.name}': no branch case matched, staying")
             return None
         return self._nodes[node_name]
+
+
+class _ConfiguredFunction(FlowsDirectFunctionWrapper):
+    """A tool a config names, whose next node is the one its config entry leads to.
+
+    It is the handler of a tool that takes its node, which FlowManager invokes
+    with the node it was offered at. Any other tool's handler is
+    :func:`_plain_handler` of it.
+    """
+
+    def __init__(self, function: Callable, *, ref: "FlowConfig.Function", flow: Flow, where: str):
+        self._ref = ref
+        self._flow = flow
+        self._where = where
+        super().__init__(function)
+        self.name = ref.name
+
+    async def invoke(
+        self, args: Mapping[str, Any], flow_manager: "FlowManager", *, node: FlowNode | None = None
+    ) -> ConsolidatedFunctionResult:
+        """Run the tool, then pick the next node from its result."""
+        response = await super().invoke(args, flow_manager, node=node)
+        result, next_node = _check_contract(response, self._ref.name, self._where)
+        if next_node is NO_RESPONSE:
+            return result, NO_RESPONSE
+        return result, self._flow._destination(self._ref, result, self._where)
+
+    async def __call__(
+        self, args: FlowArgs, flow_manager: "FlowManager"
+    ) -> ConsolidatedFunctionResult:
+        """Run the tool as a handler, at no node."""
+        return await self.invoke(args, flow_manager)
+
+
+def _plain_handler(function: _ConfiguredFunction) -> Callable[[FlowArgs, "FlowManager"], Any]:
+    """``function`` as a plain async function, for a tool that doesn't take its node.
+
+    A coroutine function like any other handler, which a deep copy of its node
+    config shares rather than copying the flow behind it.
+    """
+
+    async def handler(args: FlowArgs, flow_manager: "FlowManager") -> ConsolidatedFunctionResult:
+        return await function.invoke(args, flow_manager)
+
+    return handler
 
 
 def _flatten(
@@ -391,6 +456,16 @@ def _retarget(func: "FlowConfig.Function", resolve: Callable[[str], str]) -> "Fl
         }
     )
     return func.model_copy(update={"transition_to": branch})
+
+
+def _one_line(error: Exception) -> str:
+    """``error`` described on one line."""
+    if isinstance(error, ValidationError):
+        return "; ".join(
+            f"{'.'.join(str(part) for part in e['loc']) or 'data'}: {e['msg']}"
+            for e in error.errors()
+        )
+    return str(error)
 
 
 def _check_contract(response: Any, name: str, where: str) -> tuple[Any, Any]:
