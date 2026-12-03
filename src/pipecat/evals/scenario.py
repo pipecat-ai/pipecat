@@ -31,6 +31,30 @@ read by a ``SafeLoader`` that resolves only plain-decimal integers, so a DTMF ``
 an ``!include <path>`` tag that splices in another YAML file relative to the
 including one, so files can share their ``user:`` and ``judge:`` blocks.
 
+A path that is not beside the including file is looked up on the *include
+search path*: the directories given to :meth:`EvalScenarioFile.load`
+(``pipecat eval``'s ``--include-dir``, a manifest's ``include_dirs:``), then
+those in :data:`INCLUDE_PATH_ENV`, separated like ``PATH``. Scenarios kept apart
+from the blocks they share, such as a bot's scenarios in the bot's repository
+and a judge kept with the tooling that runs them, include those blocks by name::
+
+    judge: !include judge_text.yaml      # found on the include search path
+
+Either kind may carry ``bot_data:``, a mapping the harness hands the bot for
+that scenario: right after the handshake it sends an ``eval-scenario`` RTVI
+client message whose data is ``{"scenario": <name>, "bot_data": <mapping>}``
+(:data:`~pipecat.evals.serializer.EVAL_SCENARIO_MESSAGE_TYPE`). The eval
+transport passes it through, so the bot reads it in its RTVI
+``on_client_message`` handler. The harness gives it no meaning. A bot uses it to
+set up what the scenario assumes, such as the records a mock backend starts
+with, and a bot that does not handle it ignores it. A scenario without
+``bot_data:`` sends nothing::
+
+    - name: cancel_booking
+      persona: "Mark, cancelling Tuesday's appointment."
+      bot_data:
+        appointments: [{id: APT_0000, day: Tuesday, status: scheduled}]
+
 Any key a scenario can have may also sit at the top of the file. There it is
 the default for every scenario in the file. A scenario that sets the same key
 replaces the whole value; nothing is merged, so a ``context:`` is written out in
@@ -121,7 +145,9 @@ scenario from a fragment it includes.
 """
 
 import dataclasses
+import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -167,15 +193,35 @@ __all__ = [
     "EvalSimulationMetric",
     "EvalSimulationScenario",
     "EvalTurn",
+    "INCLUDE_PATH_ENV",
     "JURY_FILE",
     "describe_config",
     "describe_simulation",
+    "include_search_path",
     "is_scenario_file",
     "jury_search_paths",
     "load_jury",
     "load_scenario_file",
     "with_jury",
 ]
+
+
+# Directories, separated by ``os.pathsep``, where an ``!include`` path not found
+# beside the including file is looked for, after those a caller passes.
+INCLUDE_PATH_ENV = "PIPECAT_EVAL_INCLUDE_PATH"
+
+
+def include_search_path(include_dirs: Sequence[str | Path] = ()) -> tuple[Path, ...]:
+    """The include search path: ``include_dirs``, then :data:`INCLUDE_PATH_ENV`'s directories.
+
+    Args:
+        include_dirs: Directories to search first, in order.
+
+    Returns:
+        Every directory to try, in order.
+    """
+    from_env = [d for d in os.environ.get(INCLUDE_PATH_ENV, "").split(os.pathsep) if d]
+    return tuple(Path(d) for d in (*include_dirs, *from_env))
 
 
 class _ScenarioLoader(yaml.SafeLoader):
@@ -232,7 +278,7 @@ class EvalScenarioFile:
     scenarios: list[EvalLoadedScenario]
 
     @classmethod
-    def load(cls, path: str | Path) -> "EvalScenarioFile":
+    def load(cls, path: str | Path, include_dirs: Sequence[str | Path] = ()) -> "EvalScenarioFile":
         """Read a scenario file, parsing each scenario as whichever kind it is.
 
         A file in the deprecated shape, a scenario's own keys at the top level
@@ -241,6 +287,8 @@ class EvalScenarioFile:
 
         Args:
             path: Path to a scenario YAML file.
+            include_dirs: Directories an ``!include`` not found beside the file
+                is looked for in, before :data:`INCLUDE_PATH_ENV`'s.
 
         Returns:
             The loaded file.
@@ -251,7 +299,7 @@ class EvalScenarioFile:
             FileNotFoundError: If the path doesn't exist.
         """
         path = Path(path)
-        data = _load_mapping(path)
+        data = _load_mapping(path, include_dirs)
         name = data.get("name")
         if not name or not isinstance(name, str):
             raise ValueError(f"{path}: missing or invalid 'name:' field")
@@ -337,19 +385,22 @@ def load_scenario_file(path: str | Path) -> EvalLoadedScenario:
     return scenarios[0]
 
 
-def _load_yaml(path: Path):
-    """Load a scenario file's YAML, resolving ``!include`` tags relative to the file."""
+def _load_yaml(path: Path, include_dirs: Sequence[str | Path] = ()):
+    """Load a scenario file's YAML, resolving ``!include`` tags beside the file, then on the search path."""
+    loader = include_loader(
+        path.parent, base=_ScenarioLoader, search_path=include_search_path(include_dirs)
+    )
     with path.open(encoding="utf-8") as f:
-        return yaml.load(f, include_loader(path.parent, base=_ScenarioLoader))
+        return yaml.load(f, loader)
 
 
-def _load_mapping(path: Path) -> dict:
-    """Load a scenario file's top-level mapping, resolving ``!include`` tags relative to the file.
+def _load_mapping(path: Path, include_dirs: Sequence[str | Path] = ()) -> dict:
+    """Load a scenario file's top-level mapping, resolving ``!include`` tags as :func:`_load_yaml` does.
 
     Raises:
         ValueError: If the top level is not a mapping.
     """
-    data = _load_yaml(path)
+    data = _load_yaml(path, include_dirs)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top level must be a mapping")
     return data
@@ -384,7 +435,7 @@ def _scenario_from_mapping(data: dict, path: Path, own: dict | None = None) -> E
     )
 
 
-def is_scenario_file(path: str | Path) -> bool:
+def is_scenario_file(path: str | Path, include_dirs: Sequence[str | Path] = ()) -> bool:
     """Whether a YAML file is a scenario of either kind, rather than a fragment one includes.
 
     Every scenario file is a mapping with a ``name:``; an included fragment is
@@ -394,12 +445,14 @@ def is_scenario_file(path: str | Path) -> bool:
 
     Args:
         path: Path to a YAML file.
+        include_dirs: The include search path's first directories, as for
+            :meth:`EvalScenarioFile.load`.
 
     Returns:
         True unless the file parses to something other than a mapping with a ``name``.
     """
     try:
-        data = _load_yaml(Path(path))
+        data = _load_yaml(Path(path), include_dirs)
     except (OSError, yaml.YAMLError):
         return True
     return isinstance(data, dict) and "name" in data

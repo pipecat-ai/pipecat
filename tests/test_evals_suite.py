@@ -76,6 +76,36 @@ class TestEvalManifestLoad(unittest.TestCase):
         self.assertEqual(special.runner_body_path, self.base / "bodies" / "cat.yaml")
         self.assertIsNone(special.runner_body)
 
+    def test_include_dirs_load_scenarios_that_include_shared_blocks(self):
+        (self.base / "shared").mkdir()
+        (self.base / "shared" / "judge_text.yaml").write_text(
+            "modality: text\neval: {service: ollama, model: shared-judge}\n"
+        )
+        (self.base / "my-scenarios").mkdir()
+        (self.base / "my-scenarios" / "greet.yaml").write_text(
+            "name: greet\njudge: !include judge_text.yaml\n"
+            "scenarios:\n  - name: hello\n    turns: [{user: hi}]\n"
+        )
+        self.manifest_path.write_text(
+            "scenarios_dir: my-scenarios\ninclude_dirs: [shared]\n"
+            "suite:\n  - bot: a.py\n    scenarios: [greet]\n"
+        )
+        cli_dir = self.base / "first"
+        run = EvalManifest.load(self.manifest_path, include_dirs=[cli_dir]).runs[0]
+        self.assertEqual(run.scenario, "greet/hello")
+        self.assertEqual(run.loaded.judge["model"], "shared-judge")
+        # The command line's directories come first, then the manifest's.
+        self.assertEqual(run.include_dirs, (cli_dir.resolve(), self.base / "shared"))
+        # A run that reads its file again (as the harness worker does) finds the block too.
+        self.assertEqual(
+            dataclasses.replace(run, loaded=None).load().judge["model"], "shared-judge"
+        )
+
+    def test_include_dirs_must_be_a_list(self):
+        self.manifest_path.write_text("include_dirs: shared\nsuite:\n  - bot: a.py\n")
+        with self.assertRaisesRegex(ValueError, "'include_dirs:' must be a list"):
+            EvalManifest.load(self.manifest_path)
+
     def test_runner_body_given_inline(self):
         self.manifest_path.write_text(
             "suite:\n"
@@ -962,6 +992,17 @@ class TestScenarioRecords(unittest.TestCase):
             bot_metrics=[
                 {"at": 1.2, "data": {"ttfb": [{"processor": "STT#0", "value": 0.31}]}},
             ],
+            function_calls=[
+                {
+                    "name": "cancel_appointment",
+                    "args": {"appointment_id": "APT_0000"},
+                    "tool_call_id": "call_1",
+                    "at": 0.9,
+                    "cancelled": False,
+                    "result": {"status": "cancelled"},
+                }
+            ],
+            bot_messages=[{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
         )
 
     def test_result_roundtrips_through_the_worker_json(self):
@@ -1021,6 +1062,25 @@ class TestScenarioRecords(unittest.TestCase):
                 [{"at": 1.2, "data": {"ttfb": [{"processor": "STT#0", "value": 0.31}]}}],
             )
 
+    def test_results_jsonl_record_keeps_the_bots_calls_and_messages_of_a_passed_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            run = EvalRun(
+                bot="voice/x.py",
+                scenario="greet",
+                scenario_path=base / "greet.yaml",
+                status="done",
+                result=self._result(),
+            )
+            _append_result(base / "results.jsonl", run, "voice_x.py__greet", base, None)
+            record = json.loads((base / "results.jsonl").read_text())
+            self.assertTrue(record["passed"])
+            self.assertEqual(record["function_calls"][0]["result"], {"status": "cancelled"})
+            self.assertEqual(
+                record["bot_messages"],
+                [{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
+            )
+
 
 class TestSimulationRecords(unittest.TestCase):
     def test_result_roundtrips_through_the_worker_json(self):
@@ -1057,6 +1117,17 @@ class TestSimulationRecords(unittest.TestCase):
             probabilities={"yes": 0.8, "no": 0.2},
             success="the bot booked a table",
             bot_metrics=[{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}],
+            function_calls=[
+                {
+                    "name": "cancel_appointment",
+                    "args": {"appointment_id": "APT_0000"},
+                    "tool_call_id": "call_1",
+                    "at": 0.9,
+                    "cancelled": False,
+                    "result": {"status": "cancelled"},
+                }
+            ],
+            bot_messages=[{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
         )
         rebuilt = _simulation_result_from_dict(json.loads(json.dumps(dataclasses.asdict(result))))
         self.assertEqual(rebuilt, result)

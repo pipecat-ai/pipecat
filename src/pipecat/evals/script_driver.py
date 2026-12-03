@@ -133,6 +133,8 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
             debug_log=debug_log,
             skipped=skipped,
             bot_metrics=self.bot_metrics(),
+            function_calls=self.bot_function_calls(),
+            bot_messages=self.bot_messages(),
         )
 
     def record_failure(self, failure: EvalAssertionFailure) -> None:

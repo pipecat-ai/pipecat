@@ -117,6 +117,8 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
                 vad_events=scenario.needs_vad_events(),
                 marker_events=scenario.needs_marker_events(),
                 context=list(scenario.context or []),
+                scenario=scenario.name,
+                bot_data=scenario.bot_data,
                 trigger_disconnect=scenario.trigger_disconnect,
             ),
             session_params=self._params,

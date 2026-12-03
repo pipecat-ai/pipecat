@@ -116,6 +116,16 @@ def ear_labels(ears: list[dict]) -> list[str]:
     return labels
 
 
+def _parse_bot_data(data: dict, path: Path) -> dict | None:
+    """A scenario's ``bot_data:`` field: a mapping for the bot, or ``None`` when absent."""
+    bot_data = data.get("bot_data")
+    if bot_data is None:
+        return None
+    if not isinstance(bot_data, dict):
+        raise ValueError(f"{path}: 'bot_data:' must be a mapping")
+    return bot_data
+
+
 def _parse_trigger_disconnect(data: dict, path: Path) -> bool:
     """A scenario's ``trigger_disconnect:`` field, warning that it is deprecated when given."""
     if "trigger_disconnect" not in data:

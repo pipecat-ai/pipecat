@@ -55,6 +55,7 @@ from pipecat.evals.results import (
     EvalSimulationResult,
 )
 from pipecat.evals.scenario import (
+    INCLUDE_PATH_ENV,
     EvalKind,
     EvalRubric,
     EvalScenarioFile,
@@ -274,7 +275,7 @@ def _record_path(record_dir: str | None, scenario_name: str) -> str | None:
     return str(Path(record_dir) / f"{scenario_name}.wav")
 
 
-def _expand_scenario_paths(paths: list[Path]) -> list[Path]:
+def _expand_scenario_paths(paths: list[Path], include_dirs: list[Path] = ()) -> list[Path]:
     """Expand directory arguments into sorted YAML scenario paths.
 
     Both YAML suffixes are taken, matching the scenario names a manifest
@@ -293,7 +294,7 @@ def _expand_scenario_paths(paths: list[Path]) -> list[Path]:
             for scenario_path in path.iterdir()
             if scenario_path.suffix in SCENARIO_SUFFIXES
             and scenario_path.is_file()
-            and is_scenario_file(scenario_path)
+            and is_scenario_file(scenario_path, include_dirs)
         )
         if not scenario_paths:
             raise typer.BadParameter(f"No .yaml or .yml scenario files found in {path}")
@@ -301,18 +302,22 @@ def _expand_scenario_paths(paths: list[Path]) -> list[Path]:
     return expanded
 
 
-def _build_scenario_runs(paths: list[Path], bot_url: str, name: str | None = None) -> list[EvalRun]:
+def _build_scenario_runs(
+    paths: list[Path], bot_url: str, name: str | None = None, include_dirs: list[Path] = ()
+) -> list[EvalRun]:
     """Build an EvalRun per scenario in each file, scripted or a simulation, run against ``bot_url``.
 
-    ``name`` labels every run in place of ``bot_url``.
+    ``name`` labels every run in place of ``bot_url``. ``include_dirs`` is the
+    include search path the files load with (``--include-dir``).
 
     A file that fails to load becomes an EvalRun already marked done with an
     error, so it shows in the dashboard and the final tally like any other failure.
     """
     runs: list[EvalRun] = []
+    include_dirs = tuple(include_dirs)
     for path in paths:
         try:
-            file = EvalScenarioFile.load(path)
+            file = EvalScenarioFile.load(path, include_dirs)
         except (ValueError, FileNotFoundError) as e:
             run = EvalRun(
                 bot=bot_url, name=name, scenario=path.stem, scenario_path=path, bot_url=bot_url
@@ -339,6 +344,7 @@ def _build_scenario_runs(paths: list[Path], bot_url: str, name: str | None = Non
                     scenario_path=path,
                     bot_url=bot_url,
                     kind=kind,
+                    include_dirs=include_dirs,
                 )
             )
     return runs
@@ -514,6 +520,21 @@ async def _run_scenarios_with_bot(
         await stop_bot(proc)
 
 
+# `--include-dir`, shared by the commands that load scenario files.
+_INCLUDE_DIR_OPTION = typer.Option(
+    None,
+    "--include-dir",
+    help="Directory to look for an !include in when it is not beside the including file; "
+    "repeatable, searched in order, before a manifest's include_dirs and "
+    f"${INCLUDE_PATH_ENV}.",
+)
+
+
+def _resolved_include_dirs(include_dir: list[Path] | None) -> list[Path]:
+    """``--include-dir`` values, resolved against the working directory."""
+    return [d.resolve() for d in include_dir or []]
+
+
 # Options that apply only to a manifest, by parameter name.
 _MANIFEST_OPTIONS = {
     "pattern": "--pattern",
@@ -556,7 +577,9 @@ def _given_options(ctx: typer.Context, options: dict[str, str]) -> list[str]:
     ]
 
 
-def _select_scenarios(args: list[Path]) -> list[tuple[Path, str | None]]:
+def _select_scenarios(
+    args: list[Path], include_dirs: list[Path] = ()
+) -> list[tuple[Path, str | None]]:
     """Scenario files to run, each with the one scenario selected from it or ``None`` for all.
 
     An existing path, or one ending in ``.yaml``/``.yml``, is taken as a path;
@@ -566,7 +589,7 @@ def _select_scenarios(args: list[Path]) -> list[tuple[Path, str | None]]:
     selected: list[tuple[Path, str | None]] = []
     for arg in args:
         if arg.exists() or arg.suffix in SCENARIO_SUFFIXES:
-            selected.extend((path, None) for path in _expand_scenario_paths([arg]))
+            selected.extend((path, None) for path in _expand_scenario_paths([arg], include_dirs))
             continue
         try:
             selected.append(resolve(str(arg), discovery_roots(None, None)))
@@ -680,12 +703,15 @@ def _warn_unregistered_tools(runs: list[EvalRun], bot: Path) -> None:
 
 
 def _build_selected_runs(
-    selected: list[tuple[Path, str | None]], bot_url: str, name: str | None = None
+    selected: list[tuple[Path, str | None]],
+    bot_url: str,
+    name: str | None = None,
+    include_dirs: list[Path] = (),
 ) -> list[EvalRun]:
     """Build runs for each selected file, keeping only the selected scenario when one is named."""
     runs: list[EvalRun] = []
     for path, scenario in selected:
-        built = _build_scenario_runs([path], bot_url, name=name)
+        built = _build_scenario_runs([path], bot_url, name=name, include_dirs=include_dirs)
         runs.extend(run for run in built if scenario is None or run.scenario == scenario)
     return runs
 
@@ -863,6 +889,7 @@ def run(
     python: str = typer.Option(
         None, "--python", help="Manifest only: override manifest python interpreter."
     ),
+    include_dir: list[Path] = _INCLUDE_DIR_OPTION,
 ) -> None:
     """Run scenarios against one bot, or a manifest's bots.
 
@@ -944,6 +971,7 @@ def run(
             record=record,
             debug=debug,
             verbose=verbose,
+            include_dirs=_resolved_include_dirs(include_dir),
         )
         raise typer.Exit(code=exit_code)
 
@@ -979,8 +1007,12 @@ def run(
     # way, silence the console sink so it can't corrupt the live display.
     logger.remove()
 
+    include_dirs = _resolved_include_dirs(include_dir)
     built = _build_selected_runs(
-        _select_scenarios(scenarios), bot_url, name=bot.stem if bot else None
+        _select_scenarios(scenarios, include_dirs),
+        bot_url,
+        name=bot.stem if bot else None,
+        include_dirs=include_dirs,
     )
     runs = _repeat_runs(_apply_jury(built) if jury else built, repeat)
     if not runs:
@@ -1400,6 +1432,7 @@ def compare(
         help="Seconds to wait, once connected, for the bot's RTVI bot-ready, which "
         "covers the bot's startup.",
     ),
+    include_dir: list[Path] = _INCLUDE_DIR_OPTION,
 ) -> None:
     """Run the same scenarios against two or more bot variants.
 
@@ -1416,14 +1449,20 @@ def compare(
     variants = _parse_variants(
         bots or [], bot_urls or [], base_port, bot_tokens or [], bot_keys or []
     )
-    selected = _select_scenarios(scenarios)
+    include_dirs = _resolved_include_dirs(include_dir)
+    selected = _select_scenarios(scenarios, include_dirs)
 
     # pipecat's own logs are captured to <scenario>.<label>.debug.log under --debug;
     # either way, silence the console sink so it can't corrupt the output.
     logger.remove()
 
     variant_runs = [
-        (variant, _build_selected_runs(selected, variant.url, name=variant.label))
+        (
+            variant,
+            _build_selected_runs(
+                selected, variant.url, name=variant.label, include_dirs=include_dirs
+            ),
+        )
         for variant in variants
     ]
     if jury:
@@ -1635,10 +1674,12 @@ def convert_cmd(
 #
 
 
-def _judged_scenario(path: Path, name: str | None) -> EvalSimulationScenario | EvalRubric:
+def _judged_scenario(
+    path: Path, name: str | None, include_dirs: list[Path] = ()
+) -> EvalSimulationScenario | EvalRubric:
     """The simulation or rubric in ``path`` to judge with: the one called ``name``, or the file's only one."""
     try:
-        file = EvalScenarioFile.load(path)
+        file = EvalScenarioFile.load(path, include_dirs)
     except (ValueError, FileNotFoundError) as e:
         raise typer.BadParameter(str(e), param_hint="SCENARIO_PATH")
     judging = [s for s in file if isinstance(s, (EvalSimulationScenario, EvalRubric))]
@@ -1794,6 +1835,7 @@ def judge(
     verbose: bool = typer.Option(
         False, "-v", "--verbose", help="Print the judge's reason and each metric's score."
     ),
+    include_dir: list[Path] = _INCLUDE_DIR_OPTION,
 ) -> None:
     """Judge saved conversations against a simulation's or a rubric's success and criterion metrics.
 
@@ -1803,7 +1845,7 @@ def judge(
     they come from a live run. Exits non-zero when a conversation did not pass.
     """
     logger.remove()
-    simulation = _judged_scenario(scenario_path, scenario)
+    simulation = _judged_scenario(scenario_path, scenario, _resolved_include_dirs(include_dir))
     results = asyncio.run(_judge_all(simulation, conversations, output, concurrency, verbose))
     passed = sum(1 for r in results if r.passed)
     print()
@@ -2508,6 +2550,7 @@ def _run_manifest(
     record: bool = False,
     debug: bool = False,
     verbose: bool = False,
+    include_dirs: list[Path] = (),
 ) -> int:
     """Spawn the bots in a manifest, run their scenarios, and return the exit code.
 
@@ -2527,6 +2570,7 @@ def _run_manifest(
         base_port=base_port,
         record=record or None,
         cache_dir=cache_dir,
+        include_dirs=list(include_dirs),
     )
 
     suite = EvalSuite(manifest)

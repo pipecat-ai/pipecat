@@ -20,6 +20,7 @@ Manifest format (YAML)::
     record: false                 # record conversation audio
     cache_dir: null               # optional
     scenarios_dir: scenarios      # resolved relative to this manifest file
+    include_dirs: [shared]        # where an !include not beside its file is looked for
     # {python}=interpreter (default sys.executable), {bot}=bot path,
     # {port}=assigned per run by the suite runner
     spawn: "{python} {bot} --port {port}"
@@ -84,8 +85,14 @@ entries for the same bot stay separate: each keeps its place in the manifest
 order and its own cap.
 
 Manifest-relative paths (``bot``/``bots_dir``, ``scenarios_dir``,
-``runs_dir``) resolve relative to the manifest file, so a manifest is portable;
-the same values passed as CLI overrides resolve against the working directory.
+``runs_dir``, ``include_dirs``) resolve relative to the manifest file, so a
+manifest is portable; the same values passed as CLI overrides resolve against
+the working directory.
+
+``include_dirs`` is the include search path the manifest's scenario files load
+with (see :mod:`pipecat.evals.scenario`): an ``!include`` that is not beside
+its file is looked for there, in order. It lets scenarios kept in one place,
+such as a bot's own repository, include judge and user blocks kept in another.
 
 ``repeat`` (or ``--repeat``) runs every (bot, scenario) pair N times, which is how
 a flaky behavior gets measured rather than sampled: a bot that passes a scenario
@@ -279,6 +286,8 @@ def _scenario_record(run: "EvalRun", artifacts: dict) -> dict:
             for t in (result.turns if result else [])
         ],
         "bot_metrics": result.bot_metrics if result else [],
+        "function_calls": result.function_calls if result else [],
+        "bot_messages": result.bot_messages if result else [],
         "artifacts": artifacts,
     }
     if result is not None and not record["passed"]:
@@ -287,7 +296,7 @@ def _scenario_record(run: "EvalRun", artifacts: dict) -> dict:
 
 
 def _simulation_record(run: "EvalRun", artifacts: dict) -> dict:
-    """The results.jsonl record of a simulation run: how it ended, what the judge said and on what wording, each metric's score, the conversation, and for a failed run the bot's events."""
+    """The results.jsonl record of a simulation run: how it ended, what the judge said and on what wording, each metric's score, the conversation, the bot's calls and messages, and for a failed run the bot's events."""
     result = run.result if isinstance(run.result, EvalSimulationResult) else None
     record = {
         "bot": run.bot,
@@ -333,6 +342,8 @@ def _simulation_record(run: "EvalRun", artifacts: dict) -> dict:
         "duration_ms": run.duration_ms,
         "messages": result.messages if result else [],
         "bot_metrics": result.bot_metrics if result else [],
+        "function_calls": result.function_calls if result else [],
+        "bot_messages": result.bot_messages if result else [],
         "artifacts": artifacts,
     }
     if result is not None and not record["passed"]:
@@ -367,6 +378,8 @@ def _simulation_result_from_dict(data: dict) -> EvalSimulationResult:
         debug_log=data.get("debug_log", []),
         success=data.get("success", ""),
         bot_metrics=data.get("bot_metrics", []),
+        function_calls=data.get("function_calls", []),
+        bot_messages=data.get("bot_messages", []),
     )
 
 
@@ -391,6 +404,8 @@ def _result_from_dict(data: dict) -> EvalScriptResult:
         debug_log=data.get("debug_log", []),
         skipped=data.get("skipped"),
         bot_metrics=data.get("bot_metrics", []),
+        function_calls=data.get("function_calls", []),
+        bot_messages=data.get("bot_messages", []),
     )
 
 
@@ -466,6 +481,7 @@ class EvalRun:
         duration_ms: Wall-clock time the run took, in milliseconds.
         loaded: The scenario, when the run was built from a loaded file;
             :meth:`load` returns it, or reads the file when it is ``None``.
+        include_dirs: The include search path :meth:`load` reads the file with.
     """
 
     bot: str
@@ -489,6 +505,7 @@ class EvalRun:
     error: str | None = None
     started_at: float | None = None
     duration_ms: int | None = None
+    include_dirs: tuple[Path, ...] = ()
 
     @property
     def label(self) -> str:
@@ -511,7 +528,7 @@ class EvalRun:
         """
         loaded = self.loaded
         if loaded is None:
-            found = EvalScenarioFile.load(self.scenario_path)[self.scenario]
+            found = EvalScenarioFile.load(self.scenario_path, self.include_dirs)[self.scenario]
             if isinstance(found, EvalRubric):
                 raise ValueError(f"{self.scenario} is a rubric, which has nothing to run")
             loaded = self.loaded = found
@@ -541,6 +558,7 @@ class _ManifestSettings:
     base_port: int
     record: bool
     cache_dir: str | None
+    include_dirs: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -590,6 +608,7 @@ class EvalManifest:
         base_port: int | None = None,
         record: bool | None = None,
         cache_dir: str | None = None,
+        include_dirs: list[str | Path] | None = None,
     ) -> "EvalManifest":
         """Parse a manifest YAML into an :class:`EvalManifest`.
 
@@ -611,6 +630,8 @@ class EvalManifest:
             base_port: Override for the first port assigned.
             record: Override for whether to record conversation audio.
             cache_dir: Override for the synthesized-audio cache directory.
+            include_dirs: Directories searched before the manifest's own
+                ``include_dirs``.
 
         Returns:
             The parsed :class:`EvalManifest`.
@@ -637,6 +658,7 @@ class EvalManifest:
             base_port=base_port,
             record=record,
             cache_dir=cache_dir,
+            include_dirs=include_dirs,
         )
         return cls(
             runs=cls._runs(data, base, path, settings),
@@ -667,6 +689,7 @@ class EvalManifest:
         base_port: int | None,
         record: bool | None,
         cache_dir: str | None,
+        include_dirs: list[str | Path] | None,
     ) -> "_ManifestSettings":
         """The manifest's settings with the overrides applied: an override wins, and its paths resolve against the working directory rather than the manifest's."""
 
@@ -708,6 +731,20 @@ class EvalManifest:
             ),
             record=record if record is not None else bool(data.get("record", False)),
             cache_dir=cache_dir if cache_dir is not None else data.get("cache_dir"),
+            include_dirs=cls._include_dirs(data, base, path, include_dirs),
+        )
+
+    @classmethod
+    def _include_dirs(
+        cls, data: dict, base: Path, path: Path, given: list[str | Path] | None
+    ) -> tuple[Path, ...]:
+        """The include search path: the given directories, then the manifest's ``include_dirs``."""
+        listed = data.get("include_dirs") or []
+        if not isinstance(listed, list) or not all(isinstance(d, str) for d in listed):
+            raise ValueError(f"{path}: 'include_dirs:' must be a list of directories")
+        return (
+            *(Path(d).resolve() for d in given or []),
+            *((base / d).resolve() for d in listed),
         )
 
     @classmethod
@@ -743,7 +780,10 @@ class EvalManifest:
                 # A file that fails to load still gets a run, under the
                 # manifest's name for it, so the failure is reported.
                 try:
-                    named = [(one.name, one) for one in EvalScenarioFile.load(scenario_path)]
+                    named = [
+                        (one.name, one)
+                        for one in EvalScenarioFile.load(scenario_path, settings.include_dirs)
+                    ]
                 except (ValueError, FileNotFoundError):
                     named = [(file_name, None)]
                 for run_name, one in named:
@@ -769,6 +809,7 @@ class EvalManifest:
                             kind=kind,
                             attempts=attempts,
                             sweep=settings.repeat_given,
+                            include_dirs=settings.include_dirs,
                         )
                     )
         seen: set[tuple[str, str]] = set()
@@ -1291,6 +1332,7 @@ class EvalSuite(BaseObject):
         config = {
             "scenario_path": str(run.scenario_path),
             "scenario_name": run.scenario,
+            "include_dirs": [str(d) for d in run.include_dirs],
             "bot_url": f"ws://localhost:{port}/ws",
             "params": run_params.model_dump(),
             "debug": debug,
