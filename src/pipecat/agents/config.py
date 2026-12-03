@@ -7,10 +7,11 @@
 """The sections a voice agent is configured with.
 
 Each section groups what belongs together: the services, the first turn,
-turn-taking, features, and the agent's own processors. They hold plain values
-and Pipecat objects, so an agent can be built from data as easily as in code.
+turn-taking and features. They hold plain values and Pipecat objects, so an
+agent can be built from data as easily as in code.
 """
 
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -141,6 +142,48 @@ class Voicemail(BaseModel):
     classifier: BaseClassifier
 
 
+class Recording(BaseModel):
+    """Record the call's audio, both sides mixed.
+
+    The agent fires ``on_recording`` with the audio when the call ends.
+
+    Parameters:
+        save_to: A folder to also save the recording to, as
+            ``<save_to>/<call>.wav``. When None, it is only passed to
+            ``on_recording``.
+    """
+
+    save_to: str | None = None
+
+
+class Transcript(BaseModel):
+    """Keep a transcript of the conversation.
+
+    The agent fires ``on_transcript`` with each line, user and bot, in order.
+
+    Parameters:
+        save_to: A folder to also save the transcript to, as
+            ``<save_to>/<call>.txt``, one line per turn. When None, it is only
+            passed to ``on_transcript``.
+    """
+
+    save_to: str | None = None
+
+
+class EndCall(BaseModel):
+    """Give the LLM a tool to end the call.
+
+    The LLM says goodbye, then calls ``end_call``; the call ends once the
+    goodbye has been spoken.
+
+    Parameters:
+        message: What the bot says before hanging up. When None, the LLM says
+            goodbye in its own words before calling the tool.
+    """
+
+    message: str | None = None
+
+
 class Features(BaseModel):
     """Behaviors the agent adds to the conversation.
 
@@ -152,6 +195,9 @@ class Features(BaseModel):
             runs: an asynchronous tool, a backend, or other workers.
         idle: What the bot says when the user has been quiet for a while.
         voicemail: The message to leave when the call goes to voicemail.
+        recording: Record the call's audio.
+        transcript: Keep a transcript of the conversation.
+        end_call: Give the LLM a tool to end the call.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -160,36 +206,23 @@ class Features(BaseModel):
     wait_reassurance: bool = True
     idle: Idle | None = None
     voicemail: Voicemail | None = None
+    recording: Recording | None = None
+    transcript: Transcript | None = None
+    end_call: EndCall | None = None
 
 
-class CascadeProcessors(BaseModel):
-    """Processors of your own, in a cascade agent's pipeline.
-
-    Each slot is a list, kept in order::
-
-        input → [before_stt] → stt → [after_stt] → user aggregator → [before_llm] → llm
-              → [before_tts] → tts → [after_tts] → output → [after_output] → assistant aggregator
+@dataclass
+class TranscriptMessage:
+    """One line of the conversation, passed to ``on_transcript``.
 
     Parameters:
-        before_stt: For the user's audio, before speech-to-text, e.g. to
-            record or analyze it.
-        after_stt: For the transcriptions, before the user aggregator, e.g. to
-            filter or redact them.
-        before_llm: For the context, before each inference, e.g. to add
-            retrieved documents or check the input.
-        before_tts: For the LLM's text, before text-to-speech, e.g. to change
-            pronunciation.
-        after_tts: For the synthesized audio, before the output, e.g. an
-            avatar's video service.
-        after_output: For what was sent to the user, before the assistant
-            aggregator, e.g. an audio recorder.
+        role: Who said it: ``"user"`` or ``"assistant"``.
+        content: What was said.
+        timestamp: When the turn started.
+        interrupted: For an assistant line, whether the user cut it off.
     """
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    before_stt: list[FrameProcessor] = Field(default_factory=list)
-    after_stt: list[FrameProcessor] = Field(default_factory=list)
-    before_llm: list[FrameProcessor] = Field(default_factory=list)
-    before_tts: list[FrameProcessor] = Field(default_factory=list)
-    after_tts: list[FrameProcessor] = Field(default_factory=list)
-    after_output: list[FrameProcessor] = Field(default_factory=list)
+    role: Literal["user", "assistant"]
+    content: str
+    timestamp: str
+    interrupted: bool = False
