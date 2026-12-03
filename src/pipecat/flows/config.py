@@ -125,6 +125,17 @@ class FlowConfig(BaseModel):
     Metadata is sent to the client, so keep anything the end user should not
     see out of it.
 
+    Saving results: a function's ``save`` lists fields of its result to keep
+    in the manager's ``state`` under their own names, and ``save_as`` names a
+    key for the whole result; a ``transition_only`` function takes neither.
+    They are saved when the function returns, before its transition is read,
+    so the next node's prompts can name them::
+
+        functions:
+          - name: look_up_order
+            save: [status, eta]
+            transition_to: report
+
     Node data: a node also takes an optional ``data`` mapping of JSON values
     for the code that runs at it, such as the settings of what the node does.
     It is never sent to the LLM or to an RTVI client. A direct function with a
@@ -240,6 +251,10 @@ class FlowConfig(BaseModel):
                 ``return``; see "Subflows" in :class:`FlowConfig`.
             metadata: JSON data the application attaches to the tool. See
                 "Metadata" in :class:`FlowConfig`.
+            save: Fields of the tool's result to keep in the manager's
+                ``state``, each under its own name, if the result is a mapping
+                that has it. See "Saving results" in :class:`FlowConfig`.
+            save_as: A ``state`` key to keep the tool's whole result under.
         """
 
         model_config = ConfigDict(
@@ -251,7 +266,11 @@ class FlowConfig(BaseModel):
                 },
                 "then": {
                     "required": ["description", "transition_to"],
-                    "properties": {"transition_to": {"type": "string"}},
+                    "properties": {
+                        "transition_to": {"type": "string"},
+                        "save": {"maxItems": 0},
+                        "save_as": {"type": "null"},
+                    },
                 },
                 "else": {"not": {"required": ["description"]}},
             },
@@ -262,6 +281,8 @@ class FlowConfig(BaseModel):
         description: str | None = None
         transition_to: "str | FlowConfig.Branch | None" = None
         metadata: dict[str, JsonValue] | None = None
+        save: list[str] = Field(default_factory=list)
+        save_as: str | None = None
 
         @model_validator(mode="after")
         def _check_shape(self) -> "FlowConfig.Function":
@@ -274,6 +295,10 @@ class FlowConfig(BaseModel):
                     raise ValueError(
                         f"function '{self.name}' is transition_only and must name the node "
                         "it transitions to"
+                    )
+                if self.save or self.save_as is not None:
+                    raise ValueError(
+                        f"function '{self.name}' is transition_only, so it has no result to save"
                     )
             elif self.description is not None:
                 raise ValueError(
