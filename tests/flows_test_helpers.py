@@ -21,6 +21,7 @@ from pipecat.processors.aggregators.llm_response_universal import LLMContextAggr
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
 from pipecat.services.settings import LLMSettings
+from pipecat.workers.base_worker import BaseWorker
 from pipecat.workers.runner import WorkerRunner
 
 
@@ -198,9 +199,9 @@ class FlowPipeline:
     """A FlowManager on a running pipeline, with a real aggregator pair and a ScriptedLLM.
 
     Two pass-through processors sit between the LLM and the assistant
-    aggregator, so a frame the LLM pushes reaches the aggregator some steps of
-    the event loop later, as in a bot. ``tts`` takes the first one's place. A
-    test waits for a state of the flow with :meth:`until`, never for a time.
+    aggregator, as in a bot; ``tts`` takes the first one's place. ``workers``
+    run beside the pipeline worker, on its bus. Wait for a state with
+    :meth:`until`, never for a time.
     """
 
     def __init__(
@@ -208,6 +209,7 @@ class FlowPipeline:
         *,
         tts: FrameProcessor | None = None,
         global_functions: list | None = None,
+        workers: list[BaseWorker] | tuple[BaseWorker, ...] = (),
         **llm_kwargs: Any,
     ):
         self.llm = ScriptedLLM(**llm_kwargs)
@@ -239,10 +241,12 @@ class FlowPipeline:
 
         self._runner = WorkerRunner(handle_sigint=False)
         self._run: asyncio.Task | None = None
+        self.workers = list(workers)
 
     async def start(self) -> None:
-        """Start the pipeline."""
         await asyncio.wait_for(self._runner.add_workers(self.worker), timeout=2.0)
+        if self.workers:
+            await asyncio.wait_for(self._runner.add_workers(*self.workers), timeout=2.0)
         self._run = asyncio.create_task(self._runner.run(auto_end=False))
 
     async def stop(self) -> None:
