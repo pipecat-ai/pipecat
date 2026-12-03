@@ -387,12 +387,15 @@ class LLMService(AIService, Generic[TAdapter]):
         """Initialize the LLM service.
 
         Args:
-            run_in_parallel: Whether to run function calls in parallel or sequentially.
+            run_in_parallel: Whether the function calls of one LLM response run
+                at the same time (True) or one after another (False). Defaults to
+                True.
+            group_parallel_tools: Whether the function calls of one LLM response
+                are grouped, so inference runs once, after every call in the
+                group has completed. This applies whether the calls run at the
+                same time or one after another (see ``run_in_parallel``). When
+                False, each function call result runs inference as it arrives.
                 Defaults to True.
-            group_parallel_tools: Whether to group parallel function calls so the LLM
-                is triggered exactly once after all calls in the batch complete. When
-                False, each function call result triggers the LLM independently as it
-                arrives. Defaults to True.
             function_call_timeout_secs: Optional timeout in seconds for function calls.
                 A call that runs past it is cancelled: its handler is thrown an
                 ``asyncio.CancelledError``, the call is settled as cancelled, and
