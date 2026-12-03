@@ -6,24 +6,18 @@
 
 r"""Declaring node types.
 
-A node type is a class that describes one kind of Flows node in Flows' own
-words: its ``task_messages``, its functions, its actions. Where each function
-leads is not part of the class: a graph's wires say that, so one node type can
-be wired differently in every graph. :class:`Node` says how to declare one.
+A node type is a class describing one kind of Flows node in Flows' words: its
+``task_messages``, functions and actions. A graph's wires, not the class, say
+where each function leads. See :class:`Node`. A node type declared wrongly
+raises :class:`NodeDeclarationError` at import.
 
-A node's settings are what each node of the type says for itself. Text the
-class declares names one as ``{{ settings.name }}``, which is filled in from
-the node's settings when a graph is made into a
-:class:`~pipecat.flows.FlowConfig`. That placeholder is this package's own:
-every other ``{{ key }}`` is Flows', filled from the manager's state as the
-call enters the node, and an escaped ``\{{ settings.name }}`` is left for
-Flows to show as written. The node's code is handed its settings as Flows
-hands a node's data to code: see :class:`NodeSettings`.
-
-A class is checked as it is defined, so a node type declared wrongly raises
-:class:`NodeDeclarationError` at import, not when a graph is drawn from it.
+Declared text names a setting as ``{{ settings.name }}``, filled in from each
+node's settings when a graph is exported to a :class:`~pipecat.flows.FlowConfig`.
+Every other ``{{ key }}`` is Flows', filled from state, and an escaped
+``\{{ settings.name }}`` is left for Flows to show as written.
 """
 
+import builtins
 import functools
 import inspect
 import re
@@ -565,6 +559,9 @@ class Node:
     respond_immediately: ClassVar[bool] = True
     context_strategy: ClassVar[str | None] = None
     Settings: ClassVar[_SettingsClass] = NodeSettings
+    # Node types this one's code relies on, which a registry adds unless it
+    # already has one of the same ``type``.
+    _companions: ClassVar[Sequence[builtins.type["Node"]]] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Gather the node type's declarations and check it."""
@@ -575,8 +572,33 @@ class Node:
         except NodeDeclarationError as error:
             raise NodeDeclarationError(f"{cls.__module__}.{cls.__qualname__}: {error}") from None
 
+    @classmethod
+    def _flows_fields(cls, settings: NodeSettings) -> dict[str, Any]:
+        """The Flows node fields of a node of this type, with ``settings`` filled in.
 
-# A declaration can't be named like what a node type says of itself.
+        A ``role_message`` that fills in empty is None, so the LLM keeps its role.
+        """
+        values = settings.model_dump(mode="json")
+        fields = _fields(cls)
+
+        def fill(value: Any) -> Any:
+            return _render(value, values) if isinstance(value, str) else value
+
+        def actions(listed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [{key: fill(value) for key, value in action.items()} for action in listed]
+
+        return {
+            **fields,
+            "task_messages": [
+                {**message, "content": fill(message["content"])}
+                for message in fields["task_messages"]
+            ],
+            "role_message": fill(fields["role_message"]) or None,
+            "pre_actions": actions(fields["pre_actions"]),
+            "post_actions": actions(fields["post_actions"]),
+        }
+
+
 _RESERVED = frozenset(Node.__annotations__)
 
 _DECLARATIONS = (_Function, _Outcome, _Hook)
