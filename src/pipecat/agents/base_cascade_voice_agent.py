@@ -11,9 +11,10 @@ from dataclasses import replace
 from typing import Any
 
 from pipecat.agents.base_voice_agent import BaseVoiceAgent
-from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
-from pipecat.audio.vad.vad_analyzer import VADAnalyzer
-from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.agents.config import CascadeProcessors, CascadeServices, Features, FirstTurn, Turns
+from pipecat.frames.frames import TTSSpeakFrame
+from pipecat.pipeline.service_switcher import ServiceSwitcher, ServiceSwitcherStrategyFailover
+from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
     LLMAssistantAggregatorParams,
@@ -26,107 +27,109 @@ from pipecat.transports.base_transport import BaseTransport
 from pipecat.turns.user_turn_strategies import (
     FilterIncompleteUserTurnStrategies,
     MergeMode,
-    UserTurnStrategies,
     UserTurnStrategiesParams,
 )
-from pipecat.utils.types import NOT_GIVEN, NotGiven
 from pipecat.workers.base_worker import BaseWorker
+
+
+def failover(services: FrameProcessor | list[FrameProcessor]) -> FrameProcessor:
+    """One service, or a failover switcher for a list of them.
+
+    Args:
+        services: A service, or services in failover order.
+
+    Returns:
+        The service, or a ``ServiceSwitcher`` that moves to the next service
+        when the active one stops working.
+    """
+    if not isinstance(services, list):
+        return services
+    if len(services) == 1:
+        return services[0]
+    return ServiceSwitcher(services=services, strategy_type=ServiceSwitcherStrategyFailover)
 
 
 class BaseCascadeVoiceAgent(BaseVoiceAgent):
     """A voice agent that hears the user with an STT service.
 
     Holds what every cascade agent shares: the STT service, the conversation,
-    the user and assistant aggregators, VAD and turn detection, and the slots
-    around them. A subclass decides what answers the user, between the user
-    aggregator and the output. Use :class:`CascadeVoiceAgent` or
+    the user and assistant aggregators, turn-taking, and the slots around them.
+    A subclass decides what answers the user, between the user aggregator and
+    the output. Use :class:`CascadeVoiceAgent` or
     :class:`CascadeMultiAgentVoiceAgent`.
 
     The defaults chosen here, on top of :class:`BaseVoiceAgent`'s:
 
-    - VAD: the user aggregator's default Silero VAD, unless ``vad`` is given.
-    - Turn detection: smart turn, with incomplete user turns filtered
-      (on by default). An STT service with its own turn detection keeps it,
-      with the incomplete-turn filter added to it.
+    - VAD: the user aggregator's default Silero VAD, unless ``turns.vad`` is
+      given.
+    - Turn detection: smart turn, with incomplete user turns filtered. An STT
+      service with its own turn detection keeps it, with the incomplete-turn
+      filter added to it.
     """
 
     def __init__(
         self,
         *,
         transport: BaseTransport,
-        stt: FrameProcessor,
-        greeting: str | None = None,
+        services: CascadeServices,
+        messages: list[LLMContextMessage] | None = None,
         context: LLMContext | None = None,
+        first_turn: FirstTurn | None = None,
+        turns: Turns | None = None,
+        features: Features | None = None,
+        processors: CascadeProcessors | None = None,
         workers: list[BaseWorker] | None = None,
-        noise_filter: BaseAudioFilter | None | NotGiven = NOT_GIVEN,
-        vad: VADAnalyzer | None = None,
-        filter_incomplete_turns: bool | None = None,
-        turn_strategies: UserTurnStrategies | None = None,
         user_params: LLMUserAggregatorParams | None = None,
         assistant_params: LLMAssistantAggregatorParams | None = None,
-        before_stt: list[FrameProcessor] | None = None,
-        after_stt: list[FrameProcessor] | None = None,
-        before_llm: list[FrameProcessor] | None = None,
-        after_output: list[FrameProcessor] | None = None,
         **kwargs: Any,
     ):
         """Initialize the cascade voice agent.
 
         Args:
             transport: The transport the user talks over.
-            stt: The speech-to-text service, or any processor in its place.
-            greeting: An instruction for the LLM's first reply when the client
-                connects. When None, the bot waits for the user to speak first.
-            context: The conversation. A new, empty one when None.
+            services: The services. A list gives ordered failover.
+            messages: The conversation so far, to start a new context with.
+            context: A context to use as the conversation, e.g. one shared
+                with other code. Give ``messages`` or ``context``, not both.
+            first_turn: What happens when the client connects. When None, the
+                user speaks first.
+            turns: How the agent decides when the user starts and stops a
+                turn. The defaults when None.
+            features: Behaviors the agent adds to the conversation. The
+                defaults when None.
+            processors: Processors of your own, in the agent's pipeline.
             workers: Workers that run alongside the agent for the session,
                 such as one its tools send jobs to.
-            noise_filter: The filter for the user's audio, or None for none.
-                When not given, the transport's own input filter is kept, and
-                without one Krisp is used when it's available.
-            vad: The VAD analyzer. When None, the one in ``user_params``, or
-                the user aggregator's default Silero VAD.
-            filter_incomplete_turns: Whether the LLM marks incomplete user
-                turns so the bot waits for the rest. On unless set to False. Can't be combined with ``turn_strategies``.
-            turn_strategies: The user turn strategies, replacing the agent's.
-            user_params: Parameters for the user aggregator. ``vad`` and
-                ``turn_strategies`` take precedence over the same settings here.
+            user_params: Parameters for the user aggregator. ``turns`` takes
+                precedence over the same settings here.
             assistant_params: Parameters for the assistant aggregator.
-            before_stt: Processors for the user's audio, before speech-to-text,
-                e.g. to record or analyze it.
-            after_stt: Processors for the transcriptions, before the user
-                aggregator, e.g. to filter or redact them.
-            before_llm: Processors for the context, before each inference,
-                e.g. to add retrieved documents or check the input.
-            after_output: Processors for what was sent to the user, before the
-                assistant aggregator, e.g. an audio recorder.
             **kwargs: Additional arguments passed to ``PipelineWorker``.
 
         Raises:
-            ValueError: If ``filter_incomplete_turns`` is combined with turn
-                strategies.
+            ValueError: If both ``messages`` and ``context`` are given.
         """
-        self._stt = stt
-        self._context = context or LLMContext()
-        self._vad = vad
-        self._filter_incomplete_turns = filter_incomplete_turns
-        self._turn_strategies = turn_strategies
+        self._services = services
+        self._stt = failover(services.stt)
+        if context is not None and messages is not None:
+            raise ValueError("Give messages or context, not both.")
+        self._context = context if context is not None else LLMContext(list(messages or []))
+        self._turns = turns or Turns()
+        self._processors = processors or CascadeProcessors()
         self._user_params = user_params
         self._assistant_params = assistant_params
-        self._before_stt = list(before_stt or [])
-        self._after_stt = list(after_stt or [])
-        self._before_llm = list(before_llm or [])
-        self._after_output = list(after_output or [])
         super().__init__(
             transport=transport,
-            noise_filter=noise_filter,
-            greeting=greeting,
+            first_turn=first_turn,
+            features=features,
             workers=workers,
             **kwargs,
         )
+        if self._features.idle:
+            self.user_aggregator.add_event_handler("on_user_turn_idle", self._on_user_turn_idle)
 
     @property
     def stt(self) -> FrameProcessor:
-        """The speech-to-text service, or the processor in its place."""
+        """The speech-to-text service, or the failover switcher for several."""
         return self._stt
 
     @property
@@ -144,20 +147,28 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
         """The aggregator that writes the bot's turns to the context."""
         return self._aggregators.assistant()
 
-    def _input_stages(self) -> list[FrameProcessor]:
-        """The pipeline up to what answers the user: input, STT, user aggregator."""
+    def _input_stages(self, after_stt: list[FrameProcessor] | None = None) -> list[FrameProcessor]:
+        """The pipeline up to what answers the user: input, STT, user aggregator.
+
+        Args:
+            after_stt: The agent's own processors after the user's
+                ``after_stt`` slot, before the user aggregator.
+        """
+        slots = self._processors
         return [
             self._transport.input(),
-            *self._before_stt,
+            *slots.before_stt,
             self._stt,
-            *self._after_stt,
+            *slots.after_stt,
+            *(after_stt or []),
             self.user_aggregator,
-            *self._before_llm,
+            *slots.before_llm,
         ]
 
     def _output_stages(self) -> list[FrameProcessor]:
         """The pipeline after what answers the user: output, assistant aggregator."""
-        return [self._transport.output(), *self._after_output, self.assistant_aggregator]
+        slots = self._processors
+        return [self._transport.output(), *slots.after_output, self.assistant_aggregator]
 
     @abstractmethod
     def _resolve_answering_defaults(
@@ -178,15 +189,20 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
         user_params = replace(self._user_params) if self._user_params else LLMUserAggregatorParams()
         self._resolve_vad(user_params)
         self._resolve_turn_strategies(user_params)
+        if self._turns.mute:
+            user_params.user_mute_strategies = list(self._turns.mute)
+        if self._features.idle:
+            user_params.user_idle_timeout = self._features.idle.after_secs
+            self._record_default("idle", f"after {self._features.idle.after_secs}s", "given")
         self._resolve_answering_defaults(user_params, worker_kwargs)
         self._aggregators = LLMContextAggregatorPair(
             self._context, user_params=user_params, assistant_params=self._assistant_params
         )
 
     def _resolve_vad(self, user_params: LLMUserAggregatorParams):
-        if self._vad:
-            user_params.vad_analyzer = self._vad
-            self._record_default("VAD", type(self._vad).__name__, "given")
+        if self._turns.vad:
+            user_params.vad_analyzer = self._turns.vad
+            self._record_default("VAD", type(self._turns.vad).__name__, "given")
         elif user_params.vad_analyzer:
             choice = type(user_params.vad_analyzer).__name__
             self._record_default("VAD", choice, "from user_params")
@@ -196,28 +212,13 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
             )
 
     def _resolve_turn_strategies(self, user_params: LLMUserAggregatorParams):
-        given = self._turn_strategies or user_params.user_turn_strategies
-        if given and self._filter_incomplete_turns is not None:
-            raise ValueError(
-                "filter_incomplete_turns can't be combined with turn strategies; pass "
-                "FilterIncompleteUserTurnStrategies(...) as the turn strategies instead."
-            )
-
-        if self._turn_strategies:
-            user_params.user_turn_strategies = self._turn_strategies
-            self._record_default("turn strategies", type(given).__name__, "given")
+        if self._turns.strategies:
+            user_params.user_turn_strategies = self._turns.strategies
+            self._record_default("turn strategies", type(self._turns.strategies).__name__, "given")
             return
         if user_params.user_turn_strategies:
-            self._record_default("turn strategies", type(given).__name__, "from user_params")
-            return
-
-        if self._filter_incomplete_turns is not None:
-            enabled, reason = self._filter_incomplete_turns, "given"
-        else:
-            enabled, reason = True, "default"
-
-        if not enabled:
-            self._record_default("turn strategies", "smart turn", reason)
+            choice = type(user_params.user_turn_strategies).__name__
+            self._record_default("turn strategies", choice, "from user_params")
             return
 
         user_params.user_turn_strategies = FilterIncompleteUserTurnStrategies()
@@ -227,4 +228,8 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
             user_params.user_turn_strategies_params = UserTurnStrategiesParams(
                 start_merge_mode=MergeMode.EXTEND, stop_merge_mode=MergeMode.EXTEND
             )
-        self._record_default("turn strategies", "smart turn + filter incomplete turns", reason)
+        self._record_default("turn strategies", "smart turn + filter incomplete turns", "default")
+
+    async def _on_user_turn_idle(self, aggregator: LLMUserAggregator):
+        if self._features.idle:
+            await aggregator.push_frame(TTSSpeakFrame(self._features.idle.message))
