@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Shared handling of a leading minus sign for the number-like transforms."""
+"""Shared handling of how an amount is written, for the number-like transforms."""
 
 import re
 
@@ -28,3 +28,20 @@ def minus_before(amount_start: str) -> re.Pattern[str]:
 def say_minus(pattern: re.Pattern[str], text: str) -> str:
     """Replace each sign matched by ``pattern`` with the word "minus "."""
     return pattern.sub("minus ", text)
+
+
+def missing_zero(amount_end: str) -> re.Pattern[str]:
+    """Build a pattern for the missing leading zero of a decimal such as ".5".
+
+    Substituting ``"0"`` at each match writes the decimal in full (``"0.5"``), so
+    a transform reads it like any other. The dot must not follow a word
+    character or another dot, so the end of a dotted sequence ("1.2.3", "v1.5")
+    or an ellipsis ("...5") is not a decimal.
+
+    Args:
+        amount_end: Regex fragment for what must follow the decimal's digits.
+
+    Returns:
+        A compiled pattern matching the empty position in front of the dot.
+    """
+    return re.compile(rf"(?<![\w.])(?=\.\d+{amount_end})")

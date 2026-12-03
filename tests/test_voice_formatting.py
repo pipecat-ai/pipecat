@@ -493,6 +493,18 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await transform("0.25%", "*"), "zero point two five percent")
         self.assertEqual(await transform("50%", "*"), "fifty percent")
 
+    async def test_decimal_without_leading_zero(self):
+        # ".5%" is "0.5%", not a stray dot in front of "five percent".
+        self.assertEqual(
+            await expand_percentages()("a .5% fee", "*"), "a zero point five percent fee"
+        )
+        self.assertEqual(
+            await expand_percentages()("up .25 %", "*"), "up zero point two five percent"
+        )
+        self.assertEqual(await expand_percentages()("-.5%", "*"), "minus zero point five percent")
+        transform = expand_percentages(read_trailing_zeros=True)
+        self.assertEqual(await transform(".50%", "*"), "zero point five zero percent")
+
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
     async def test_degrees(self):
@@ -676,6 +688,17 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("Run 5m", "*"), "Run 5 meters")
         self.assertEqual(await expand_units("Add 200g of flour", "*"), "Add 200 grams of flour")
         self.assertEqual(await expand_units("Buy 2L of milk", "*"), "Buy 2 liters of milk")
+
+    async def test_decimal_without_leading_zero(self):
+        # ".1km" is "0.1km": a decimal, so the unit takes the plural.
+        cases = {
+            "only .1km left": "only 0.1 kilometers left",
+            ".5 kg of flour": "0.5 kilograms of flour",
+            "-.5°C": "minus 0.5 degrees Celsius",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), expected)
 
 
 class TestExpandUnitsSingular(unittest.IsolatedAsyncioTestCase):
@@ -1342,6 +1365,21 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_decimal_without_leading_zero(self):
+        # ".5" is "0.5": the fraction is read as a decimal, not left behind a stray dot.
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "a .5 chance": "a zero point five chance",
+            "a rate of .25": "a rate of zero point two five",
+            "(.75)": "(zero point seven five)",
+            "-.5": "minus zero point five",
+            # A dotted sequence is still left whole.
+            "version 1.2.3": "version 1.2.3",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
 
 class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
     """``expand_units`` and ``expand_numbers`` have to agree on decimal quantities.
@@ -1371,6 +1409,7 @@ class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
             "2.0km left": "two point zero kilometers left",
             "1.5km left": "one point five kilometers left",
             "1.0hz tone": "one point zero hertz tone",
+            ".1km left": "zero point one kilometers left",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):

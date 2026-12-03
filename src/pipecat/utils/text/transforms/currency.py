@@ -11,7 +11,7 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._minus import minus_before, say_minus
+from pipecat.utils.text.transforms._amount import minus_before, say_minus
 
 # Maps currency symbol to (singular, plural, cents_singular, cents_plural)
 _CURRENCY_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
