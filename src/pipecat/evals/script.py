@@ -330,6 +330,10 @@ Top-level optional fields:
     sends them before driving turns (replacing the bot's context); omit to leave
     the bot's own context untouched.
 
+``bot_data:``
+    a mapping the harness sends the bot when the scenario starts, as an
+    ``eval-scenario`` message; see :mod:`pipecat.evals.scenario`.
+
 ``stop_on_failure:``
     whether the first failed turn ends the scenario (default true). A failure
     leaves the conversation in an unknown state, so the remaining turns usually
@@ -408,6 +412,7 @@ from loguru import logger
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.evals.scenario_config import (
     _DEFAULT_JUDGE,
+    _parse_bot_data,
     _parse_judge_block,
     _parse_trigger_disconnect,
     _parse_user_block,
@@ -670,6 +675,10 @@ class EvalScriptScenario:
             context); bots without an LLM context aggregator ignore the frame.
             Omitted or empty (the default): the harness sends nothing and the
             bot keeps the context it set up itself.
+        bot_data: A mapping the harness sends the bot right after the
+            handshake, in an ``eval-scenario`` client message with the
+            scenario's name, or ``None`` to send nothing (see
+            :mod:`pipecat.evals.scenario`).
         judge: Judge LLM configuration dict with keys ``service``, ``model``,
             optional ``endpoint``, and an optional ``extra`` mapping forwarded to
             the model as top-level request parameters. Defaults to
@@ -730,6 +739,7 @@ class EvalScriptScenario:
     trigger_disconnect: bool = False
     stop_on_failure: bool = True
     source_path: Path | None = None
+    bot_data: dict | None = None
 
     @classmethod
     @deprecated(
@@ -859,6 +869,7 @@ def _parse_script(data: dict, path: Path) -> EvalScriptScenario:
         trigger_disconnect=_parse_trigger_disconnect(data, path),
         stop_on_failure=bool(data.get("stop_on_failure", True)),
         source_path=path,
+        bot_data=_parse_bot_data(data, path),
     )
 
 

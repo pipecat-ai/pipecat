@@ -290,6 +290,29 @@ class TestCompare(unittest.TestCase):
         self.assertIn("variant: bot_a", result.output)
         self.assertIn("variant: new", result.output)
 
+    def test_include_dir_finds_a_judge_kept_elsewhere(self):
+        shared = self.base / "shared"
+        shared.mkdir()
+        (shared / "judge_text.yaml").write_text(
+            "modality: text\neval: {service: ollama, model: shared-judge}\n"
+        )
+        self.scenario.write_text(
+            "name: s\njudge: !include judge_text.yaml\nscenarios:\n  - name: a\n    turns: []\n"
+        )
+        args = (str(self.scenario), "--bot", str(self.bot_a), "--bot", f"{self.bot_b}:new")
+
+        with mock.patch.dict("os.environ", {"PIPECAT_EVAL_INCLUDE_PATH": ""}):
+            missing = self.invoke(*args)
+        self.assertNotEqual(missing.exit_code, 0, missing.output)
+        self.assertEqual(_FakeSession.created, [])
+
+        with mock.patch.dict("os.environ", {"PIPECAT_EVAL_INCLUDE_PATH": ""}):
+            found = self.invoke(*args, "--include-dir", str(shared))
+        self.assertEqual(found.exit_code, 0, found.output)
+        self.assertEqual(
+            [s.loaded.judge["model"] for s in _FakeSession.created], ["shared-judge"] * 2
+        )
+
     def test_output_files_carry_the_label(self):
         record_dir = self.base / "rec"
         result = self.invoke(

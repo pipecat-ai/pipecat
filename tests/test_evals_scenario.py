@@ -4,14 +4,17 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import os
 import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from unittest.mock import patch
 
 from loguru import logger
 
 from pipecat.evals.scenario import (
+    INCLUDE_PATH_ENV,
     EvalExpectation,
     EvalFunctionCall,
     EvalRubric,
@@ -21,6 +24,7 @@ from pipecat.evals.scenario import (
     EvalSendAfter,
     EvalSimulationScenario,
     _load_mapping,
+    include_search_path,
     load_scenario_file,
 )
 from pipecat.evals.script import _parse_script
@@ -1253,3 +1257,80 @@ class TestCheckFrom(unittest.TestCase):
                 _write(self._turns("{event: response, absent: true, check_from: turn_start}"))
             )
         self.assertIn("cannot be combined with 'check_from'", str(cm.exception))
+
+
+class TestBotData(unittest.TestCase):
+    def test_both_kinds_carry_bot_data(self):
+        file = EvalScenarioFile.load(
+            _write(
+                "name: seeded\n"
+                "bot_data: {clock: '2026-01-15T09:00:00'}\n"
+                "scenarios:\n"
+                "  - name: scripted\n"
+                "    turns: [{user: hi}]\n"
+                "  - name: simulated\n"
+                "    persona: Mark\n"
+                "    goal: cancel\n"
+                "    success: cancelled\n"
+                "    bot_data: {appointments: []}\n"
+            )
+        )
+        scripted, simulated = file.scenarios
+        self.assertEqual(scripted.bot_data, {"clock": "2026-01-15T09:00:00"})
+        self.assertEqual(simulated.bot_data, {"appointments": []})  # replaces the file's
+
+    def test_no_bot_data_is_none(self):
+        file = EvalScenarioFile.load(
+            _write("name: plain\nscenarios:\n  - name: a\n    turns: [{user: hi}]\n")
+        )
+        self.assertIsNone(file.scenarios[0].bot_data)
+
+    def test_bot_data_must_be_a_mapping(self):
+        with self.assertRaisesRegex(ValueError, "'bot_data:' must be a mapping"):
+            EvalScenarioFile.load(
+                _write(
+                    "name: bad\nscenarios:\n  - name: a\n    turns: [{user: hi}]\n    bot_data: [1]\n"
+                )
+            )
+
+
+class TestScenarioIncludeSearchPath(unittest.TestCase):
+    def _layout(self) -> tuple[Path, Path]:
+        """A scenario file in one directory that includes a judge kept in another."""
+        root = Path(tempfile.mkdtemp())
+        (root / "bot" / "scenarios").mkdir(parents=True)
+        (root / "bench").mkdir()
+        (root / "bench" / "judge_text.yaml").write_text(
+            "modality: text\neval: {service: ollama, model: shared-judge}\n", encoding="utf-8"
+        )
+        scenario = root / "bot" / "scenarios" / "s.yaml"
+        scenario.write_text(
+            "name: s\njudge: !include judge_text.yaml\nscenarios:\n"
+            "  - name: a\n    turns: [{user: hi}]\n",
+            encoding="utf-8",
+        )
+        return scenario, root / "bench"
+
+    def test_include_dirs_find_a_shared_judge(self):
+        scenario, bench = self._layout()
+        file = EvalScenarioFile.load(scenario, [bench])
+        self.assertEqual(file.scenarios[0].judge["model"], "shared-judge")
+
+    def test_the_environment_adds_to_the_search_path(self):
+        scenario, bench = self._layout()
+        with patch.dict(os.environ, {INCLUDE_PATH_ENV: str(bench)}):
+            file = EvalScenarioFile.load(scenario)
+        self.assertEqual(file.scenarios[0].judge["model"], "shared-judge")
+
+    def test_without_the_search_path_the_include_is_missing(self):
+        scenario, _ = self._layout()
+        with patch.dict(os.environ, {INCLUDE_PATH_ENV: ""}), self.assertRaises(FileNotFoundError):
+            EvalScenarioFile.load(scenario)
+
+    def test_search_path_order(self):
+        self.assertEqual(
+            include_search_path(["a", "b"]),
+            (Path("a"), Path("b")),
+        )
+        with patch.dict(os.environ, {INCLUDE_PATH_ENV: os.pathsep.join(["c", "", "d"])}):
+            self.assertEqual(include_search_path(["a"]), (Path("a"), Path("c"), Path("d")))

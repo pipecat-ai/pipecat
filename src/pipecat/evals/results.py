@@ -170,6 +170,16 @@ class EvalScriptResult:
             the report as the bot sent it, its measurements grouped by kind
             (``ttfb``, ``processing``, ``tokens``, ...). Empty for a bot that
             runs without metrics.
+        function_calls: Every call the bot reported, in the order it made
+            them: ``name``, ``args``, ``tool_call_id``, ``at``, ``cancelled``,
+            and ``result``, what the call returned. Arguments and results are
+            there only when the bot reports at the ``full`` level, which a
+            simulation always asks for and a scripted scenario asks for when
+            it asserts on arguments.
+        bot_messages: Every message of its own making the bot sent (an
+            ``RTVIServerMessageFrame``), in order: ``at`` and ``data``. A bot
+            reports state it keeps for the run this way, such as a mock
+            backend's records, for a check to read once the run is over.
     """
 
     scenario_name: str
@@ -181,6 +191,8 @@ class EvalScriptResult:
     debug_log: list[str] = field(default_factory=list)
     skipped: str | None = None
     bot_metrics: list[dict] = field(default_factory=list)
+    function_calls: list[dict] = field(default_factory=list)
+    bot_messages: list[dict] = field(default_factory=list)
 
 
 @deprecated(
@@ -316,6 +328,16 @@ class EvalSimulationResult:
             order: ``at`` (seconds since the run's stream began) and ``data``,
             the report as the bot sent it. These are the bot's own
             measurements, not the quality ``metrics`` the run was scored on.
+        function_calls: Every call the bot reported, in the order it made
+            them: ``name``, ``args``, ``tool_call_id``, ``at``, ``cancelled``,
+            and ``result``, what the call returned. Arguments and results are
+            there only when the bot reports at the ``full`` level, which a
+            simulation always asks for and a scripted scenario asks for when
+            it asserts on arguments.
+        bot_messages: Every message of its own making the bot sent (an
+            ``RTVIServerMessageFrame``), in order: ``at`` and ``data``. A bot
+            reports state it keeps for the run this way, such as a mock
+            backend's records, for a check to read once the run is over.
     """
 
     simulation_name: str
@@ -336,6 +358,8 @@ class EvalSimulationResult:
     success: str = ""
     failure_kind: str | None = None
     bot_metrics: list[dict] = field(default_factory=list)
+    function_calls: list[dict] = field(default_factory=list)
+    bot_messages: list[dict] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:

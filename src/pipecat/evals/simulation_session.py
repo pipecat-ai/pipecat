@@ -85,6 +85,8 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
                 # The bot's function calls, with their arguments, are the judge's
                 # evidence of what the bot actually did.
                 report_level="full",
+                scenario=scenario.name,
+                bot_data=scenario.bot_data,
                 trigger_disconnect=scenario.trigger_disconnect,
             ),
             session_params=self._params,
