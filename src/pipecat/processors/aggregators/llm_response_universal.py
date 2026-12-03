@@ -2523,9 +2523,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # The cancel is a system frame and can arrive before the call's
         # in-progress frame, which the output transport holds behind the speech
         # that preceded the call (e.g. the user interrupts that speech, or a
-        # timeout fires while it plays), so function_call can be None. We don't return early for it: its siblings may have already
-        # finished and be waiting on it, so this cancel may be the one that has
-        # to run the LLM.
+        # timeout fires while it plays), so function_call can be None. We don't
+        # return early for it: its siblings may have already finished and be
+        # waiting on it, so this cancel may be the one that has to run the LLM.
         if frame.tool_call_id not in self._function_calls_in_progress:
             return
         function_call = self._function_calls_in_progress[frame.tool_call_id]
