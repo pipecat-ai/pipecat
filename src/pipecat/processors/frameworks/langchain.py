@@ -98,8 +98,7 @@ class LangchainProcessor(FrameProcessor):
             case str():
                 return text
             case AIMessageChunk():
-                content = text.content
-                return content if isinstance(content, str) else text.text
+                return text.text
             case _:
                 return ""
 
