@@ -792,6 +792,41 @@ class EvalScriptScenario:
         return any(exp.event == "llm_marker" for turn in self.turns for exp in turn.expect)
 
 
+# Keys the turn and expectation parsers read; anything else is a typo, rejected at load.
+_TURN_KEYS = ("user", "dtmf", "expect", "send_after", "audio", "image")
+_EXPECTATION_KEYS = (
+    "event",
+    "within_ms",
+    "text_contains",
+    "text_excludes",
+    "text_matches",
+    "eval",
+    "allow_continue",
+    "absent",
+    "check_from",
+    "calls",
+    "name",
+    "args",
+    "marker",
+    "marker_first",
+    "markers",
+    "text_after",
+    "metric",
+    "processor",
+)
+
+
+def _reject_unknown_keys(mapping: dict, accepted: tuple[str, ...], where: str) -> None:
+    """Raise if ``mapping`` has a key the parser does not read.
+
+    A misspelled key would otherwise be dropped silently, leaving an assertion
+    that never runs.
+    """
+    unknown = [key for key in mapping if key not in accepted]
+    if unknown:
+        raise ValueError(f"{where}: unknown key {unknown[0]!r} (accepted: {', '.join(accepted)})")
+
+
 def _parse_script(data: dict, path: Path) -> EvalScriptScenario:
     """Parse a scripted scenario's mapping, as read from ``path``.
 
@@ -917,6 +952,7 @@ def _parse_turn(t: Any, path: Path, idx: int) -> EvalScriptTurn:
     """Parse one entry from the ``turns:`` list."""
     if not isinstance(t, dict):
         raise ValueError(f"{path}: turn #{idx} must be a mapping")
+    _reject_unknown_keys(t, _TURN_KEYS, f"{path}: turn #{idx}")
 
     user, parts = _parse_user(t.get("user"), path, idx)
 
@@ -1066,6 +1102,7 @@ def _parse_expectation(e: Any, path: Path, turn_idx: int, exp_idx: int) -> EvalE
     """Parse one entry from a turn's ``expect:`` list."""
     if not isinstance(e, dict):
         raise ValueError(f"{path}: turn #{turn_idx} expectation #{exp_idx} must be a mapping")
+    _reject_unknown_keys(e, _EXPECTATION_KEYS, f"{path}: turn #{turn_idx} expectation #{exp_idx}")
 
     event = e.get("event")
     if not event or not isinstance(event, str):
