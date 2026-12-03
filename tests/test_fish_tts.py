@@ -55,10 +55,10 @@ async def _connect_headers(settings=None):
 
 
 @pytest.mark.asyncio
-async def test_default_model_is_s2_1_pro():
+async def test_default_model_is_s3_pro():
     headers = await _connect_headers()
 
-    assert headers["model"] == "s2.1-pro"
+    assert headers["model"] == "s3-pro"
 
 
 @pytest.mark.asyncio
@@ -66,6 +66,13 @@ async def test_drama_3_model_is_sent_in_handshake():
     headers = await _connect_headers(FishAudioTTSService.Settings(model="drama-3"))
 
     assert headers["model"] == "drama-3"
+
+
+@pytest.mark.asyncio
+async def test_s2_1_pro_model_is_sent_in_handshake():
+    headers = await _connect_headers(FishAudioTTSService.Settings(model="s2.1-pro"))
+
+    assert headers["model"] == "s2.1-pro"
 
 
 @pytest.mark.asyncio
@@ -207,6 +214,8 @@ class TestS2ExpressionAdapter:
 @pytest.mark.parametrize(
     "model, adapter",
     [
+        ("s3-pro", FishAudioS2ExpressionAdapter),
+        ("s3-pro-free", FishAudioS2ExpressionAdapter),
         ("s2.1-pro", FishAudioS2ExpressionAdapter),
         ("s2-pro", FishAudioS2ExpressionAdapter),
         ("s1", BaseExpressionAdapter),
