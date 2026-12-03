@@ -63,13 +63,16 @@ if TYPE_CHECKING:
 class Flow:
     """A :class:`~pipecat.flows.FlowConfig` joined to handlers.
 
-    The flow hands ready-made node configs to
-    :class:`~pipecat.flows.FlowManager`::
+    A :class:`~pipecat.flows.FlowManager` runs it::
 
         config = FlowConfig.from_file("flow.yaml")
         flow = Flow(config, handlers=handlers)
-        flow_manager = FlowManager(..., global_functions=flow.global_functions)
-        await flow_manager.initialize(flow.initial_node)
+        flow_manager = FlowManager(...)
+        await flow_manager.initialize(flow, state={"caller_name": caller_name})
+
+    Its node configs also work with a manager set up by hand, as
+    ``FlowManager(..., global_functions=flow.global_functions)`` and
+    ``initialize(flow.initial_node)``.
     """
 
     def __init__(
