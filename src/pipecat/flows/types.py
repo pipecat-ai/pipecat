@@ -12,25 +12,32 @@ This module defines the core types used throughout the flow system:
 - FlowArgs: Function argument type
 - NodeConfig: Node configuration type
 - FlowsFunctionSchema: A uniform schema for function calls in flows
+- FlowNode and NodeData: A node, as the code that runs at it is handed it
 
 These types provide structure and validation for flow configurations
 and function interactions.
 """
 
+import inspect
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
     Required,
+    Self,
     TypedDict,
+    get_args,
+    get_type_hints,
 )
+
+from pydantic import BaseModel
 
 from pipecat.adapters.llm.schemas.direct_function import BaseDirectFunctionWrapper, tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-from pipecat.flows.exceptions import InvalidFunctionError
+from pipecat.flows.exceptions import FlowError, InvalidFunctionError
 from pipecat.utils.deprecation import deprecated
 
 if TYPE_CHECKING:
@@ -206,6 +213,8 @@ class NodeConfig(TypedDict, total=False):
             node. Flows never acts on it and never sends it to the LLM. An
             RTVI client receives it when the node is entered, so keep anything
             the end user should not see out of it.
+        data: Data for the code that runs at the node (see :class:`NodeData`).
+            Flows never sends it to the LLM or to an RTVI client.
         parent: For a node of a subflow, the name of the node that runs the
             subflow. :class:`~pipecat.flows.Flow` sets it.
 
@@ -242,6 +251,7 @@ class NodeConfig(TypedDict, total=False):
     context_strategy: ContextStrategyConfig
     respond_immediately: bool
     metadata: dict[str, Any]
+    data: dict[str, Any]
     parent: str
 
 
@@ -448,6 +458,116 @@ class NodeEntered:
     parent: str | None = None
 
 
+@dataclass(frozen=True, eq=False)
+class FlowNode:
+    """A node, as the code that runs at it is handed it.
+
+    A direct function or hook with a parameter annotated ``FlowNode`` is
+    handed the node it was offered at or hooked to, even if the flow moves
+    while it runs; the LLM never sees the parameter. The annotation must be
+    ``FlowNode`` itself: one built from it, such as ``FlowNode | None``, is
+    refused with :class:`~pipecat.flows.InvalidFunctionError`. Each entry into
+    a node hands out a node of its own, so compare nodes by ``name``.
+
+    Example::
+
+        async def check_stock(flow_manager: FlowManager, node: FlowNode, item: str):
+            '''Check whether an item is in stock.'''
+            logger.info(f"Checking stock at {node.name}")
+            ...
+
+    Parameters:
+        name: The node's name: ``<parent>.<node>`` for a node of a subflow.
+        parent: For a node of a subflow, the name of the node that runs the
+            subflow; None otherwise.
+        metadata: The node's ``metadata``, or None.
+        data: The node's ``data``, or None. A :class:`NodeData` subclass reads
+            it as a model.
+    """
+
+    name: str
+    parent: str | None = None
+    metadata: Mapping[str, Any] | None = None
+    data: Mapping[str, Any] | None = None
+    # FlowManager's record of the entry that handed the node out.
+    _visit: object | None = field(default=None, repr=False, kw_only=True)
+
+
+class NodeData(BaseModel):
+    """A base for the typed ``data`` of a node.
+
+    A direct function or hook with a parameter annotated with a subclass is
+    handed its node's ``data``, read by :meth:`from_node`; the LLM never sees
+    the parameter. As with :class:`FlowNode`, the annotation must be the
+    subclass itself. A :class:`~pipecat.flows.Flow` checks the data of every
+    node that offers the function as it is built.
+
+    Example::
+
+        class Lookup(NodeData):
+            table: str
+            limit: int = 10
+
+        async def search(flow_manager: FlowManager, lookup: Lookup, query: str):
+            '''Search the records for a query.'''
+            ...
+    """
+
+    @classmethod
+    def from_node(cls, node: FlowNode) -> Self:
+        """Read a node's data as this model.
+
+        Override it to read the data some other way.
+
+        Args:
+            node: The node.
+
+        Returns:
+            The node's ``data`` validated as this model, with no ``data``
+            read as an empty mapping.
+
+        Raises:
+            pydantic.ValidationError: If the data doesn't fit the model.
+        """
+        return cls.model_validate(dict(node.data or {}))
+
+
+def _is_node_parameter(hint: Any) -> bool:
+    """Whether a parameter annotated ``hint`` is filled in with the node or its data."""
+    return hint is FlowNode or (inspect.isclass(hint) and issubclass(hint, NodeData))
+
+
+def _mentions_node_parameter(hint: Any) -> bool:
+    """Whether ``hint`` is, or is built from, a type Flows fills in."""
+    if isinstance(hint, list):
+        # The parameter list of a Callable.
+        return any(_mentions_node_parameter(item) for item in hint)
+    return _is_node_parameter(hint) or any(_mentions_node_parameter(a) for a in get_args(hint))
+
+
+def _node_parameters(function: Callable) -> dict[str, Any]:
+    """The parameters of ``function`` after its first that Flows fills in, with their types.
+
+    Raises:
+        ~pipecat.flows.InvalidFunctionError: If a parameter's annotation is
+            built from :class:`FlowNode` or a :class:`NodeData` subclass
+            without being one, such as ``FlowNode | None``.
+    """
+    hints = get_type_hints(function)
+    parameters: dict[str, Any] = {}
+    for name in list(inspect.signature(function).parameters)[1:]:
+        hint = hints.get(name)
+        if _is_node_parameter(hint):
+            parameters[name] = hint
+        elif _mentions_node_parameter(hint):
+            raise InvalidFunctionError(
+                f"{getattr(function, '__name__', repr(function))} parameter '{name}' is "
+                f"annotated {hint}, which Flows can't fill in: annotate it FlowNode or a "
+                "NodeData subclass itself"
+            )
+    return parameters
+
+
 def flows_tool_options(
     *, cancel_on_interruption: bool = False, timeout_secs: float | None = None
 ) -> Callable[[Callable], Callable]:
@@ -512,6 +632,9 @@ class FlowsDirectFunctionWrapper(BaseDirectFunctionWrapper):
     - extracts metadata from the function signature and docstring
     - generates a corresponding FunctionSchema
     - helps with function invocation
+
+    A parameter annotated :class:`FlowNode` or with a :class:`NodeData`
+    subclass is left out of the schema and filled in on invocation.
     """
 
     @classmethod
@@ -540,7 +663,11 @@ class FlowsDirectFunctionWrapper(BaseDirectFunctionWrapper):
 
     def _initialize_metadata(self):
         """Initialize metadata from function signature, docstring, and decorator."""
+        self._node_parameters = _node_parameters(self.function)
         super()._initialize_metadata()
+        for name in self._node_parameters:
+            self.properties.pop(name, None)
+        self.required = [name for name in self.required if name not in self._node_parameters]
         # Read the call options attached by @flows_tool_options (built on Pipecat's
         # @tool_options, which stores them under the _pipecat_* attributes). Fall
         # back to Flows' defaults when the function is undecorated.
@@ -549,17 +676,38 @@ class FlowsDirectFunctionWrapper(BaseDirectFunctionWrapper):
         )
         self.timeout_secs = getattr(self.function, "_pipecat_timeout_secs", None)
 
-    async def invoke(self, args: Mapping[str, Any], flow_manager: "FlowManager"):
+    def _typehint_to_jsonschema(self, type_hint: Any) -> dict[str, Any]:
+        # The LLM never sees a parameter Flows fills in, so its type isn't read.
+        if _is_node_parameter(type_hint):
+            return {}
+        return super()._typehint_to_jsonschema(type_hint)
+
+    async def invoke(
+        self, args: Mapping[str, Any], flow_manager: "FlowManager", *, node: FlowNode | None = None
+    ):
         """Invoke the wrapped function with the provided arguments.
 
         Args:
-            args: Arguments to pass to the function.
+            args: Arguments to pass to the function. One named like a
+                parameter Flows fills in is dropped.
             flow_manager: FlowManager instance for function execution context.
+            node: The node the function was offered at, for its
+                :class:`FlowNode` and :class:`NodeData` parameters.
 
         Returns:
             The result of the function call.
+
+        Raises:
+            ~pipecat.flows.FlowError: If the function takes its node and
+                ``node`` is None.
         """
-        return await self.function(flow_manager=flow_manager, **args)
+        arguments = {key: value for key, value in args.items() if key not in self._node_parameters}
+        if self._node_parameters:
+            if node is None:
+                raise FlowError(f"Function {self.name} takes the node it runs at, but has none")
+            for name, hint in self._node_parameters.items():
+                arguments[name] = node if hint is FlowNode else hint.from_node(node)
+        return await self.function(flow_manager=flow_manager, **arguments)
 
 
 def get_or_generate_node_name(node_config: NodeConfig) -> str:
