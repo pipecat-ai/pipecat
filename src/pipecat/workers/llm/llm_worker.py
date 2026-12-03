@@ -12,7 +12,6 @@ pipeline and automatic tool registration.
 
 import contextvars
 import functools
-import warnings
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -20,7 +19,7 @@ from typing import Any
 
 from loguru import logger
 
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     Frame,
     FunctionCallResultProperties,
@@ -31,6 +30,7 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import LLMService
+from pipecat.utils.deprecation import warn_deprecated
 from pipecat.workers.base_worker import WorkerActivationArgs
 from pipecat.workers.llm.tool_decorator import _collect_tools
 
@@ -82,18 +82,21 @@ class LLMWorker(PipelineWorker):
 
     def __init__(
         self,
-        name: str,
+        name: str | None = None,
         *,
         llm: LLMService[Any],
         pipeline: Pipeline | None = None,
         active: bool = False,
         bridged: tuple[str, ...] | None = None,
         defer_tool_frames: bool = True,
+        **kwargs: Any,
     ):
         """Initialize the LLMWorker.
 
         Args:
-            name: Unique name for this worker.
+            name: Unique name for this worker on the bus. Auto-generated when
+                omitted; give one when other workers address this one by
+                name, as they must when it runs in another process.
             llm: The LLM service. ``@tool`` decorated methods are
                 automatically registered on it.
             pipeline: Optional pipeline override. When ``None``,
@@ -107,6 +110,10 @@ class LLMWorker(PipelineWorker):
                 bridged worker.
             defer_tool_frames: Whether to defer frames queued during
                 tool execution until all tools complete. Defaults to True.
+            **kwargs: Additional arguments forwarded to ``PipelineWorker``,
+                such as ``enable_tracing``, ``conversation_id`` or
+                ``observers``. ``params`` defaults to metrics and usage
+                metrics enabled, and ``idle_timeout_secs`` to ``None``.
         """
         # State referenced by tool wrapper closures; must be set before
         # _register_tools wraps any handlers.
@@ -122,17 +129,9 @@ class LLMWorker(PipelineWorker):
 
         pipeline = pipeline if pipeline is not None else Pipeline([self._llm])
 
-        super().__init__(
-            pipeline,
-            name=name,
-            bridged=bridged,
-            enable_rtvi=bridged is None,
-            idle_timeout_secs=None,
-            params=PipelineParams(
-                enable_metrics=True,
-                enable_usage_metrics=True,
-            ),
-        )
+        kwargs.setdefault("idle_timeout_secs", None)
+        kwargs.setdefault("params", PipelineParams(enable_metrics=True, enable_usage_metrics=True))
+        super().__init__(pipeline, name=name, bridged=bridged, **kwargs)
         # PipelineWorker's __init__ doesn't accept active; configure after.
         self._active = active
         self._pending_activation = active
@@ -232,10 +231,10 @@ class LLMWorker(PipelineWorker):
         """
         self._closing = True
         if messages is not None or result_callback is not None:
-            warnings.warn(
-                "Passing messages or result_callback to LLMWorker.end() is deprecated, "
-                "call params.result_callback(result) before end() instead.",
-                DeprecationWarning,
+            warn_deprecated(
+                "`LLMWorker.end(messages=..., result_callback=...)` is deprecated since 1.8.0 "
+                "and will be removed in 2.0.0. Use `params.result_callback(result)` before "
+                "`end()` instead.",
                 stacklevel=2,
             )
             await self._finish_function_call(result_callback, messages=messages)
@@ -280,11 +279,10 @@ class LLMWorker(PipelineWorker):
                     :meth:`activate_worker` instead. Will be removed in 2.0.0.
         """
         if messages is not None or result_callback is not None:
-            warnings.warn(
-                "Passing messages or result_callback to LLMWorker.activate_worker() is "
-                "deprecated, call params.result_callback(result) before activate_worker() "
-                "instead.",
-                DeprecationWarning,
+            warn_deprecated(
+                "`LLMWorker.activate_worker(messages=..., result_callback=...)` is deprecated "
+                "since 1.8.0 and will be removed in 2.0.0. Use "
+                "`params.result_callback(result)` before `activate_worker()` instead.",
                 stacklevel=2,
             )
             await self._finish_function_call(result_callback, messages=messages)

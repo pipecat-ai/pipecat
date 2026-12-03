@@ -27,6 +27,7 @@ from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
+from pipecat.transports.livekit.transport import LiveKitParams
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 from pipecat.workers.runner import WorkerRunner
 
@@ -38,6 +39,10 @@ transport_params = {
         audio_out_enabled=True,
     ),
     "daily": lambda: DailyParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+    ),
+    "livekit": lambda: LiveKitParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
     ),
@@ -62,7 +67,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         settings=ElevenLabsTTSService.Settings(
             voice=os.getenv(
                 "ELEVENLABS_VOICE_ID",
-                "Xb7hH8MSUJpSbSDYk0k2",
+                "BFd5oBc2DDna33pSi4Gf",
             )
         ),
     )
@@ -127,7 +132,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
                 delta=ElevenLabsTTSService.Settings(
                     voice=os.getenv(
                         "ELEVENLABS_VOICE_ID_ALT",
-                        "CwhRBWXzGAHq8TQ4Fs17",
+                        "gOupLcAkjEnguROwi4oS",
                     )
                 )
             )

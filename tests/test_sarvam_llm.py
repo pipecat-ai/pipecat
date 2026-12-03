@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
 
-from pipecat.adapters.services.open_ai_adapter import OpenAILLMInvocationParams
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.frames.frames import LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
@@ -18,6 +18,13 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.sarvam._sdk import sdk_headers
 from pipecat.services.sarvam.llm import SarvamLLMService
 from pipecat.utils.types import NotGiven
+
+
+def _mock_adapter() -> MagicMock:
+    """Adapter mock with an async get_llm_invocation_params."""
+    adapter = MagicMock()
+    adapter.get_llm_invocation_params = AsyncMock()
+    return adapter
 
 
 class _FakeSarvamError(Exception):
@@ -51,9 +58,9 @@ def test_sarvam_llm_constructor_rejects_unsupported_model():
 @pytest.mark.parametrize(
     "model",
     [
-        "deepseekv4-flash",
+        "deepseekv4.1-flash",
         "gemma4",
-        "glm5.2",
+        "glm5.3",
         "sarvam-105b",
         "sarvam-105b-conversations",
     ],
@@ -77,9 +84,9 @@ def test_sarvam_llm_default_model_is_sarvam_105b():
     "model, expected_base_url",
     [
         ("sarvam-105b", "https://api.sarvam.ai/v2"),
-        ("deepseekv4-flash", "https://api.sarvam.ai/v2"),
+        ("deepseekv4.1-flash", "https://api.sarvam.ai/v2"),
         ("gemma4", "https://api.sarvam.ai/v2"),
-        ("glm5.2", "https://api.sarvam.ai/v2"),
+        ("glm5.3", "https://api.sarvam.ai/v2"),
         ("sarvam-105b-conversations", "https://api.sarvam.ai/v1"),
     ],
 )
@@ -127,7 +134,7 @@ def test_sarvam_llm_create_client_injects_required_headers():
     assert headers["User-Agent"] == sdk_headers()["User-Agent"]
 
 
-@pytest.mark.parametrize("reasoning_effort", ["low", "medium", "high"])
+@pytest.mark.parametrize("reasoning_effort", ["none", "low", "medium", "high", "max"])
 def test_sarvam_llm_reasoning_effort_passed_to_request(reasoning_effort):
     with patch.object(SarvamLLMService, "create_client"):
         settings = SarvamLLMService.Settings(
@@ -565,12 +572,12 @@ def test_sarvam_llm_conversations_supports_tool_calling():
     assert built_params["tools"][0]["function"]["name"] == "get_weather"
 
 
-def test_sarvam_llm_glm52_supports_reasoning_effort():
+def test_sarvam_llm_glm53_supports_reasoning_effort():
     with patch.object(SarvamLLMService, "create_client"):
         service = SarvamLLMService(
             api_key="test-key",
             settings=SarvamLLMService.Settings(
-                model="glm5.2",
+                model="glm5.3",
                 reasoning_effort="high",
             ),
         )
@@ -585,12 +592,12 @@ def test_sarvam_llm_glm52_supports_reasoning_effort():
 
 
 @pytest.mark.asyncio
-async def test_sarvam_llm_glm52_rejects_wiki_grounding():
+async def test_sarvam_llm_glm53_rejects_wiki_grounding():
     with patch.object(SarvamLLMService, "create_client"):
         service = SarvamLLMService(
             api_key="test-key",
             settings=SarvamLLMService.Settings(
-                model="glm5.2",
+                model="glm5.3",
                 wiki_grounding=True,
             ),
         )
@@ -612,11 +619,11 @@ async def test_sarvam_llm_glm52_rejects_wiki_grounding():
 
 
 @pytest.mark.asyncio
-async def test_sarvam_llm_glm52_rejects_image_input():
+async def test_sarvam_llm_glm53_rejects_image_input():
     with patch.object(SarvamLLMService, "create_client"):
         service = SarvamLLMService(
             api_key="test-key",
-            settings=SarvamLLMService.Settings(model="glm5.2"),
+            settings=SarvamLLMService.Settings(model="glm5.3"),
         )
         service._client = AsyncMock()
 
@@ -693,7 +700,7 @@ async def test_sarvam_llm_vision_validation_skips_non_dict_messages():
     service.push_error = mock_push_error
 
     # Non-dict entries should be skipped by vision validation, not cause an error
-    mock_adapter = MagicMock()
+    mock_adapter = _mock_adapter()
     mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
         messages=[
             "not a dict",
@@ -731,7 +738,7 @@ async def test_sarvam_llm_run_inference_with_llm_context():
         service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = MagicMock()
+        mock_adapter = _mock_adapter()
         test_messages = [
             {"role": "system", "content": "You are a helpful assistant"},
             {"role": "user", "content": "Hello, world!"},
@@ -797,7 +804,7 @@ async def test_sarvam_llm_run_inference_max_tokens_override():
         service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = MagicMock()
+        mock_adapter = _mock_adapter()
         mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
             messages=[{"role": "user", "content": "Hello"}],
             tools=OPENAI_NOT_GIVEN,
@@ -827,7 +834,7 @@ async def test_sarvam_llm_run_inference_forwards_system_instruction():
         service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = MagicMock()
+        mock_adapter = _mock_adapter()
         mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
             messages=[{"role": "user", "content": "Hello"}],
             tools=OPENAI_NOT_GIVEN,
@@ -859,7 +866,7 @@ async def test_sarvam_llm_timeout_errors_are_not_wrapped():
         service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = MagicMock()
+        mock_adapter = _mock_adapter()
         mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
             messages=[{"role": "user", "content": "Hello"}],
             tools=OPENAI_NOT_GIVEN,
@@ -882,7 +889,7 @@ async def test_sarvam_llm_run_inference_surfaces_raw_server_error():
         service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = MagicMock()
+        mock_adapter = _mock_adapter()
         mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
             messages=[{"role": "user", "content": "Hello"}],
             tools=OPENAI_NOT_GIVEN,
@@ -912,7 +919,7 @@ async def test_sarvam_llm_get_chat_completions_propagates_response_error():
         )
 
         mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = MagicMock()
+        mock_adapter = _mock_adapter()
         mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
             messages=[{"role": "user", "content": "Hello"}],
             tools=OPENAI_NOT_GIVEN,
@@ -938,7 +945,7 @@ async def test_sarvam_llm_process_frame_surfaces_raw_server_error():
 
         pushed_errors = []
 
-        async def mock_push_error(error_msg, exception=None):
+        async def mock_push_error(error_msg, exception=None, **kwargs):
             pushed_errors.append({"error_msg": error_msg, "exception": exception})
 
         service.push_error = mock_push_error
@@ -1002,3 +1009,109 @@ async def test_sarvam_llm_stream_closed_on_cancellation():
             await service._process_context(context)
 
     assert stream_closed
+
+
+def _thinking_params(service: SarvamLLMService) -> dict:
+    return service.build_chat_completion_params(
+        OpenAILLMInvocationParams(
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=OPENAI_NOT_GIVEN,
+            tool_choice=OPENAI_NOT_GIVEN,
+        )
+    )
+
+
+def _thinking_service(base_url: str | None = None, **settings) -> SarvamLLMService:
+    with patch.object(SarvamLLMService, "create_client"):
+        return SarvamLLMService(
+            api_key="test-key", base_url=base_url, settings=SarvamLLMService.Settings(**settings)
+        )
+
+
+@pytest.mark.parametrize(
+    "model,effort",
+    [
+        ("gemma4", "none"),
+        ("deepseekv4.1-flash", "none"),
+        ("glm5.3", "low"),
+    ],
+)
+def test_sarvam_llm_sends_the_lowest_reasoning_setting_by_default(model, effort):
+    """A voice agent needs a fast first reply, so reasoning is off unless configured."""
+    service = _thinking_service(model=model)
+    with patch("pipecat.services.llm_service.logger") as mock_logger:
+        params = _thinking_params(service)
+        _thinking_params(service)
+    assert params["extra_body"]["reasoning_effort"] == effort
+    assert "reasoning_effort" not in params
+    mock_logger.info.assert_called_once()
+    message = mock_logger.info.call_args.args[0]
+    assert f"sending extra_body={{'reasoning_effort': '{effort}'}} to {model}" in message
+    assert "set `reasoning_effort` in SarvamLLMService.Settings" in message
+    mock_logger.warning.assert_not_called()
+
+
+def test_sarvam_llm_configured_reasoning_effort_wins_over_the_default():
+    service = _thinking_service(model="glm5.3", reasoning_effort="high")
+    with patch("pipecat.services.llm_service.logger") as mock_logger:
+        params = _thinking_params(service)
+    assert params["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in params.get("extra_body", {})
+    mock_logger.info.assert_not_called()
+    mock_logger.warning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"reasoning_effort": "low"}, {"extra_body": {"reasoning_effort": "low"}}],
+)
+def test_sarvam_llm_reasoning_effort_in_extra_wins_over_the_default(extra):
+    service = _thinking_service(model="glm5.3", extra=extra)
+    params = _thinking_params(service)
+    sent = params.get("reasoning_effort") or params["extra_body"]["reasoning_effort"]
+    assert sent == "low"
+
+
+def test_sarvam_llm_use_provider_thinking_default_sends_no_default():
+    service = _thinking_service(model="glm5.3", use_provider_thinking_default=True)
+    with patch("pipecat.services.llm_service.logger") as mock_logger:
+        params = _thinking_params(service)
+    assert "reasoning_effort" not in params.get("extra_body", {})
+    mock_logger.debug.assert_called_once()
+    assert "runs at Sarvam's default" in mock_logger.debug.call_args.args[0]
+
+
+@pytest.mark.parametrize("base_url", [None, "https://api.sarvam.ai/v1"])
+def test_sarvam_llm_105b_keeps_sarvams_reasoning_default(base_url):
+    """sarvam-105b skips some tool calls without reasoning, so it gets no default."""
+    service = _thinking_service(base_url=base_url, model="sarvam-105b")
+    with patch("pipecat.services.llm_service.logger") as mock_logger:
+        params = _thinking_params(service)
+        _thinking_params(service)
+    assert "reasoning_effort" not in params
+    assert "reasoning_effort" not in params.get("extra_body", {})
+    mock_logger.info.assert_not_called()
+    mock_logger.warning.assert_called_once()
+    assert "no thinking default for sarvam-105b" in mock_logger.warning.call_args.args[0]
+
+
+def test_sarvam_llm_105b_accepts_none_when_configured():
+    service = _thinking_service(model="sarvam-105b", reasoning_effort="none")
+    params = _thinking_params(service)
+    assert params["reasoning_effort"] == "none"
+
+
+def test_sarvam_llm_v1_api_sends_no_v2_values():
+    """A /v2 default like glm5.3's "low" isn't sent to an explicit /v1 base_url."""
+    service = _thinking_service(base_url="https://api.sarvam.ai/v1/", model="glm5.3")
+    params = _thinking_params(service)
+    assert "reasoning_effort" not in params.get("extra_body", {})
+
+
+def test_sarvam_llm_model_without_reasoning_gets_no_default_and_no_log():
+    service = _thinking_service(model="sarvam-105b-conversations")
+    with patch("pipecat.services.llm_service.logger") as mock_logger:
+        params = _thinking_params(service)
+    assert "reasoning_effort" not in params.get("extra_body", {})
+    mock_logger.info.assert_not_called()
+    mock_logger.warning.assert_not_called()

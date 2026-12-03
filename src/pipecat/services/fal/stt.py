@@ -276,6 +276,13 @@ class FalSTTService(SegmentedSTTService):
         """
         return True
 
+    async def cleanup(self):
+        """Close the HTTP session at teardown, unless the caller provided it."""
+        await super().cleanup()
+        if self._owns_session and self._session:
+            await self._session.close()
+            self._session = None
+
     def language_to_service_language(self, language: Language) -> str | None:
         """Convert a Language enum to Fal's service-specific language code.
 
@@ -294,7 +301,7 @@ class FalSTTService(SegmentedSTTService):
         """Handle a transcription result with tracing."""
         await self.stop_processing_metrics()
 
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribes an audio segment using Fal's Wizper API.
 
         Args:

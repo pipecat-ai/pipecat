@@ -12,12 +12,12 @@ import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
-from typing import Any, TypeAlias, cast
+from typing import Any, TypeAlias
 
 from loguru import logger
 
-from pipecat.adapters.schemas.function_schema import FunctionSchema
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.pipeline.llm_switcher import LLMSwitcher
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 from pipecat.utils.base_object import BaseObject
@@ -31,23 +31,17 @@ try:
     from mcp.client.sse import sse_client
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
-    from mcp.shared import exceptions as mcp_exceptions
+    from mcp.shared.exceptions import MCPError
     from mcp.types import CONNECTION_CLOSED, TextContent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use an MCP client, you need to `uv add "pipecat-ai[mcp]"`.')
     raise ImportError(f"Missing module: {e}") from e
 
-# The SDK names the class McpError on 1.x and MCPError on 2.x. The string cast
-# keeps the 1.x name out of a 2.x import.
-_MCPError = cast(
-    "type[mcp_exceptions.McpError]",
-    getattr(mcp_exceptions, "MCPError", None) or mcp_exceptions.McpError,
-)
-
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
 
 _MAX_ERROR_DETAIL = 200
+_STOCK_ERROR = "Sorry, could not call the MCP tool"
 
 
 class _NotConnectedError(RuntimeError):
@@ -62,7 +56,7 @@ def _is_connection_lost(error: BaseException) -> bool:
     """
     if isinstance(error, BaseExceptionGroup):
         return any(_is_connection_lost(sub) for sub in error.exceptions)
-    if isinstance(error, _MCPError):
+    if isinstance(error, MCPError):
         return error.error.code == CONNECTION_CLOSED
     return isinstance(
         error, (anyio.ClosedResourceError, anyio.BrokenResourceError, anyio.EndOfStream)
@@ -152,6 +146,55 @@ def _connect_failure_cause(*candidates: BaseException | None) -> Exception | Non
         if isinstance(cause, Exception):
             return cause
     return None
+
+
+_MAX_INLINED_SCHEMA_NODES = 100_000
+
+
+def _inline_defs(schema: Any, defs: dict[str, Any], recursive: set[str]) -> Any:
+    """Replace each ``#/$defs/<name>`` reference in a tool schema with its definition.
+
+    Only the ``properties`` and ``required`` of a tool's input schema reach the LLM,
+    so its ``$defs`` are dropped and a reference into them would point at nothing.
+    A reference back into a definition being expanded (a recursive model) keeps
+    only the keywords beside it, so it accepts any value.
+
+    Args:
+        schema: The schema to process.
+        defs: The ``$defs`` of the tool's input schema.
+        recursive: Collects the references that recursed.
+
+    Returns:
+        A copy of the schema with its references inlined.
+
+    Raises:
+        ValueError: If the copy would exceed ``_MAX_INLINED_SCHEMA_NODES`` dicts and
+            lists, as each reference gets its own copy of its definition.
+    """
+    nodes = 0
+
+    def inline(node: Any, expanding: tuple[str, ...]) -> Any:
+        nonlocal nodes
+        if isinstance(node, (dict, list)):
+            nodes += 1
+            if nodes > _MAX_INLINED_SCHEMA_NODES:
+                raise ValueError(f"inlining exceeds {_MAX_INLINED_SCHEMA_NODES} schema nodes")
+        if isinstance(node, list):
+            return [inline(item, expanding) for item in node]
+        if not isinstance(node, dict):
+            return node
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            siblings = {k: inline(v, expanding) for k, v in node.items() if k != "$ref"}
+            if ref in expanding:
+                recursive.add(ref)
+                return siblings
+            target = defs.get(ref.removeprefix("#/$defs/"))
+            if isinstance(target, dict):
+                return {**inline(target, expanding + (ref,)), **siblings}
+        return {k: inline(v, expanding) for k, v in node.items()}
+
+    return inline(schema, ())
 
 
 class _ToolWrapperWithCleanup:
@@ -339,19 +382,17 @@ class MCPClient(BaseObject):
 
         try:
             if isinstance(self._server_params, StdioServerParameters):
-                streams = await exit_stack.enter_async_context(stdio_client(self._server_params))
-                read_stream, write_stream = streams[0], streams[1]
+                read_stream, write_stream = await exit_stack.enter_async_context(
+                    stdio_client(self._server_params)
+                )
             elif isinstance(self._server_params, SseServerParameters):
                 read_stream, write_stream = await exit_stack.enter_async_context(
                     sse_client(**self._server_params.model_dump())
                 )
             else:  # StreamableHttpParameters (validated in __init__)
-                # Indexed rather than unpacked: the transport yields three
-                # stream elements on the SDK's 1.x line and two on 2.x.
-                streams = await exit_stack.enter_async_context(
+                read_stream, write_stream = await exit_stack.enter_async_context(
                     _streamable_http_transport(self._server_params)
                 )
-                read_stream, write_stream = streams[0], streams[1]
 
             session = await exit_stack.enter_async_context(ClientSession(read_stream, write_stream))
             await session.initialize()
@@ -518,11 +559,11 @@ class MCPClient(BaseObject):
         tool_schema: dict[str, Any],
         handler: Callable | None = None,
     ) -> FunctionSchema:
-        """Convert an mcp tool schema to Pipecat's FunctionSchema format.
+        """Convert an MCP tool schema to Pipecat's FunctionSchema format.
 
         Args:
             tool_name: The name of the tool
-            tool_schema: The mcp tool schema
+            tool_schema: The MCP tool schema
             handler: Optional call handler to attach for LLM auto-registration.
 
         Returns:
@@ -539,6 +580,16 @@ class MCPClient(BaseObject):
             # Fixed arguments are injected on every call, so hide them from the model.
             properties = {k: v for k, v in properties.items() if k not in fixed}
             required = [r for r in required if r not in fixed]
+
+        defs = tool_schema["input_schema"].get("$defs")
+        if defs:
+            recursive: set[str] = set()
+            properties = _inline_defs(properties, defs, recursive)
+            if recursive:
+                logger.warning(
+                    f"{self} tool '{tool_name}' has a recursive schema"
+                    f" ({', '.join(sorted(recursive))}); any value is accepted where it recurses"
+                )
 
         schema = FunctionSchema(
             name=tool_name,
@@ -562,13 +613,19 @@ class MCPClient(BaseObject):
         response = await self._call_tool_text(function_name, arguments)
         await result_callback(response)
 
-    async def _call_tool_text(self, function_name, arguments) -> str:
+    async def _call_tool_text(self, function_name, arguments) -> Any:
         fixed = self._tools_arguments.get(function_name)
         if fixed:
             # Fixed arguments win over model-supplied values.
             arguments = {**(arguments or {}), **fixed}
 
-        logger.debug(f"Calling mcp tool '{function_name}'")
+        results, error_msg = await self._run_tool(function_name, arguments)
+        text = self._results_text(function_name, results)
+        return self._tool_output(function_name, text, error_msg)
+
+    async def _run_tool(self, function_name, arguments):
+        """Call the tool, returning its results and the error message of a failed call."""
+        logger.debug(f"Calling MCP tool '{function_name}'")
         session = None
         results = None
         error_msg = None
@@ -580,7 +637,7 @@ class MCPClient(BaseObject):
             # goes to the caller, not to the model.
             raise
         except Exception as e:
-            error_msg = f"Error calling mcp tool {function_name}: {_error_detail(e)}"
+            error_msg = f"Error calling MCP tool {function_name}: {_error_detail(e)}"
             logger.error(error_msg)
             if session is not None and _is_connection_lost(e):
                 logger.warning(f"{self} dropping the session that tool '{function_name}' ran on")
@@ -590,8 +647,11 @@ class MCPClient(BaseObject):
                     # The model gets the cause of its call. A transport that
                     # fails on close goes to the log only.
                     logger.error(f"{self} error dropping the dead session: {drop_error}")
+        return results, error_msg
 
-        response = ""
+    def _results_text(self, function_name, results) -> str:
+        """Join the text chunks of a tool's results."""
+        text = ""
         if results:
             if results.content:
                 for i, content in enumerate(results.content):
@@ -599,31 +659,38 @@ class MCPClient(BaseObject):
                     # carries a text field, on either SDK line.
                     if isinstance(content, TextContent) and content.text:
                         logger.debug(f"Tool response chunk {i}: {content.text}")
-                        response += content.text
+                        text += content.text
                     else:
                         logger.debug(
                             f"Tool response chunk {i} carries no text: {type(content).__name__}"
                         )
             else:
                 logger.error(f"Error getting content from {function_name} results.")
+        return text
 
-        # Apply output filter if configured for this tool
-        if function_name in self._tools_output_filters:
-            try:
-                response = self._tools_output_filters[function_name](response)
-                logger.debug(f"Final response (after filter): {response}")
+    def _tool_output(self, function_name, text, error_msg):
+        """Pick what the model reads: the error, the filter's output, or the text.
 
-            except Exception:
-                logger.error(f"Error applying output filter for {function_name}")
-                response = ""
-
-        if isinstance(response, str) and response:
-            logger.info(f"Tool '{function_name}' completed successfully")
-            logger.debug(f"Final response: {response}")
+        A filter owns the output of a successful call, whatever its type.
+        """
+        if error_msg is not None:
+            output = error_msg
+        elif function_name in self._tools_output_filters:
+            output = self._filtered(function_name, text)
+        elif text:
+            output = text
         else:
-            response = error_msg or "Sorry, could not call the mcp tool"
+            output = _STOCK_ERROR
+        return output
 
-        return response
+    def _filtered(self, function_name, text):
+        try:
+            output = self._tools_output_filters[function_name](text)
+            logger.debug(f"Final response (after filter): {output}")
+        except Exception:
+            logger.error(f"Error applying output filter for {function_name}")
+            output = _STOCK_ERROR
+        return output
 
     async def _drop_session(self, session: ClientSession) -> None:
         """Drop the session a failed call ran on, so a later call connects again.
@@ -662,14 +729,9 @@ class MCPClient(BaseObject):
             logger.debug(f"Tool description: {tool.description}")
 
             try:
-                # Convert the schema
-                # The SDK spells this field inputSchema on 1.x, input_schema on 2.x.
-                input_schema = (
-                    tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
-                )
                 function_schema = self._convert_mcp_schema_to_pipecat(
                     tool_name,
-                    {"description": tool.description, "input_schema": input_schema},
+                    {"description": tool.description, "input_schema": tool.input_schema},
                     handler=self._tool_wrapper_with_cleanup if attach_handlers else None,
                 )
 

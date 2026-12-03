@@ -12,12 +12,16 @@ configurations and event-driven processing.
 """
 
 import time
-import warnings
 from dataclasses import dataclass
 
 from loguru import logger
 
-from pipecat.audio.utils import create_stream_resampler, interleave_stereo_audio, mix_audio
+from pipecat.audio.utils import (
+    create_stream_resampler,
+    interleave_stereo_audio,
+    mix_audio,
+    mix_channels,
+)
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
     AudioBufferStopRecordingFrame,
@@ -29,10 +33,12 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     OutputAudioRawFrame,
     StartFrame,
+    UserMuteStoppedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
+from pipecat.utils.deprecation import warn_deprecated
 
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 _DEPRECATED_TURN_AUDIO_EVENTS = {
@@ -167,10 +173,9 @@ class AudioBufferProcessor(FrameProcessor):
         """
         replacement = _DEPRECATED_TURN_AUDIO_EVENTS.get(event_name)
         if replacement:
-            warnings.warn(
+            warn_deprecated(
                 f"`{event_name}` is deprecated since 1.8.0 and will be removed in 2.0.0. "
                 f"Use `{replacement}` instead.",
-                DeprecationWarning,
                 stacklevel=2,
             )
         super().add_event_handler(event_name, handler)
@@ -242,6 +247,8 @@ class AudioBufferProcessor(FrameProcessor):
             return
         self._recording = True
         self._reset_recording()
+        await self._input_resampler.reset()
+        await self._output_resampler.reset()
         await self._call_event_handler("on_recording_started")
 
     async def stop_recording(self):
@@ -250,6 +257,10 @@ class AudioBufferProcessor(FrameProcessor):
         Calls audio handlers with any remaining buffered audio before stopping,
         then triggers the ``on_recording_stopped`` event. Does nothing when
         recording is not active.
+
+        Stops at once, so bot audio still queued in the pipeline isn't recorded.
+        To stop after queued audio has played, push an
+        ``AudioBufferStopRecordingFrame`` instead.
         """
         if not self._recording:
             return
@@ -296,8 +307,14 @@ class AudioBufferProcessor(FrameProcessor):
             self._user_speaking = False
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
+            # No bot audio arrives between replies, so each reply starts the
+            # resampler clean instead of with the end of the previous one.
+            await self._output_resampler.reset()
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
+        elif isinstance(frame, UserMuteStoppedFrame):
+            # Likewise for user audio, which doesn't arrive while the user is muted.
+            await self._input_resampler.reset()
 
         resampled = None
         if isinstance(frame, InputAudioRawFrame):
@@ -587,10 +604,9 @@ class AudioBufferProcessor(FrameProcessor):
             self._sync_buffer_to_position(self._bot_audio_buffer, target_len)
 
     async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        return await self._input_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._input_resampler.resample(audio, frame.sample_rate, self._sample_rate)
 
     async def _resample_output_audio(self, frame: OutputAudioRawFrame) -> bytes:
         """Resample audio frame to the target sample rate."""
