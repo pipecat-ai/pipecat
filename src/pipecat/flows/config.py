@@ -125,6 +125,15 @@ class FlowConfig(BaseModel):
     Metadata is sent to the client, so keep anything the end user should not
     see out of it.
 
+    Node data: a node also takes an optional ``data`` mapping of JSON values
+    for the code that runs at it, such as the settings of what the node does.
+    It is never sent to the LLM or to an RTVI client. A direct function with a
+    parameter annotated :class:`~pipecat.flows.FlowNode` is handed the node,
+    and one annotated with a :class:`~pipecat.flows.NodeData` subclass is
+    handed the node's ``data`` read as that model. A
+    :class:`~pipecat.flows.Flow` reads the data of every node that offers the
+    function as it is built.
+
     Subflows: a set of nodes used by several flows, or several times in one,
     is written once as a subflow under ``flows``. A node runs it by naming it
     as its ``flow``, in place of prompts and functions of its own, and says
@@ -347,6 +356,8 @@ class FlowConfig(BaseModel):
                 is entered. Defaults to True.
             metadata: JSON data the application attaches to the node. See
                 "Metadata" in :class:`FlowConfig`.
+            data: JSON data for the code that runs at the node. See "Node
+                data" in :class:`FlowConfig`.
             flow: Id of the subflow this node runs, a key of the config's
                 ``flows``. A node that runs a subflow takes only
                 ``return_to`` and ``metadata`` besides.
@@ -367,6 +378,7 @@ class FlowConfig(BaseModel):
                         "post_actions": {"maxItems": 0},
                         "context_strategy": {"type": "null"},
                         "respond_immediately": {"const": True},
+                        "data": {"type": "null"},
                     }
                 },
                 "else": {
@@ -384,6 +396,7 @@ class FlowConfig(BaseModel):
         context_strategy: Literal["append", "reset"] | None = None
         respond_immediately: bool = True
         metadata: dict[str, JsonValue] | None = None
+        data: dict[str, JsonValue] | None = None
         flow: str | None = None
         return_to: str | None = None
 
@@ -402,6 +415,7 @@ class FlowConfig(BaseModel):
                 or self.post_actions
                 or self.context_strategy is not None
                 or not self.respond_immediately
+                or self.data is not None
             ):
                 raise ValueError(
                     f"a node that runs flow '{self.flow}' takes only 'flow', 'return_to' "
