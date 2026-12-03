@@ -1,0 +1,54 @@
+name: bike_repair
+
+# Text modality, against flows/graph/bike_repair/bot.py: a scripted caller rings
+# a bike shop whose flow is designed as a graph of typed nodes, graph.json. One
+# caller books a bike in at a node whose function reads the node's settings
+# (repairs take two days there) and saves what it returns for the goodbye. The
+# other asks after a repair, which a node's own code looks up by the number the
+# bot starts the call with, leaving by one of its outcomes: the LLM takes no
+# turn there, so the scenario checks the nodes the call passes through. The
+# repair under that number is a blue road bike, ready to collect. The last turn
+# of each scenario asserts no response: end_conversation tears the pipeline
+# down before the goodbye reaches the harness.
+
+judge: !include ../judge_text.yaml
+
+scenarios:
+  - name: book_in
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller and asks whether they want to book a bike in or ask about a repair"
+
+      - user: "I'd like to book my bike in for a repair."
+        expect:
+          - event: function_call
+            calls:
+              - name: book
+          - event: response
+            eval: "the bot asks which bike it is and what is wrong with it"
+
+      - user: "It's a red mountain bike, and the back brake is sticking."
+        expect:
+          - event: function_call
+            calls:
+              - name: book_in
+            eval: "the bike is a red mountain bike and the problem is a sticking back brake"
+
+  # The lookup is the node's own code: it finds the repair booked under the
+  # caller's number and takes the exit that leads to the report.
+  - name: check_repair
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller and asks whether they want to book a bike in or ask about a repair"
+
+      - user: "I'm ringing to ask how my repair is coming along."
+        expect:
+          - event: function_call
+            calls:
+              - name: check
+          - event: flow_node
+            text_matches: ['^look_up$']
+          - event: flow_node
+            text_matches: ['^report$']
