@@ -2545,7 +2545,11 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         assert not aggregator.has_function_calls_in_progress
 
     async def test_last_sibling_cancelled_before_in_progress_runs_inference(self):
-        """The last call of a group, cancelled before it started, runs inference."""
+        """A timeout cancel that overtakes its in-progress frame settles the call.
+
+        The cancel, the group's last word, runs inference. The in-progress frame
+        that lands after it is dropped, so the call doesn't come back.
+        """
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)
         frames_to_send = [
@@ -2575,8 +2579,17 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             ),
             # FunctionCallCancelFrame is a SystemFrame: let the result land first.
             SleepFrame(),
-            # Call 2 times out before it ran: its cancel is the group's last word.
+            # Call 2 times out, and its cancel overtakes its in-progress frame.
             FunctionCallCancelFrame(function_name="get_restaurant", tool_call_id="2", run_llm=True),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            SleepFrame(),
         ]
         await run_test(
             aggregator,
@@ -2585,6 +2598,8 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
         assert not aggregator.has_function_calls_in_progress
+        tool_call_ids = [m["tool_call_id"] for m in context.messages if m.get("role") == "tool"]
+        self.assertEqual(tool_call_ids, ["1"])
 
     async def test_ungrouped_function_call_results_run_inference_each(self):
         """Without a group, each result runs inference even if others are announced."""

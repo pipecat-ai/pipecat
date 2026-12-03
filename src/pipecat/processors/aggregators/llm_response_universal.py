@@ -1918,6 +1918,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Group of each call announced by FunctionCallsStartedFrame, for the
         # calls whose in-progress frame (which carries the group) hasn't arrived.
         self._announced_group_ids: dict[str, str | None] = {}
+        # Calls cancelled before their in-progress frame arrived. The cancel is
+        # a system frame and can overtake it; when it lands, it is dropped.
+        self._cancelled_before_in_progress: set[str] = set()
         self._function_calls_image_results: dict[str, UserImageRawFrame] = {}
         # Markers seen on LLMMarkerFrames: the only text stripped from
         # transcripts, whatever marker set the service is configured with.
@@ -2310,7 +2313,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._announced_group_ids[function_call.tool_call_id] = frame.group_id
 
     def _has_pending_siblings(self, group_id: str, tool_call_id: str) -> bool:
-        """Whether another call of the group is still running or not yet started."""
+        """Whether another call of the group is still running or not yet in progress."""
         return any(
             other_id != tool_call_id
             and (f.group_id if f else self._announced_group_ids.get(other_id)) == group_id
@@ -2321,6 +2324,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         logger.debug(
             f"{self} FunctionCallInProgressFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
+
+        # The call was already settled by a cancel that overtook this frame.
+        if frame.tool_call_id in self._cancelled_before_in_progress:
+            self._cancelled_before_in_progress.discard(frame.tool_call_id)
+            return
 
         # Update context with the in-progress function call
         self._context.add_message(
@@ -2512,10 +2520,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         logger.debug(
             f"{self} FunctionCallCancelFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
-        # A call can be cancelled before its in-progress frame arrives (e.g. it
-        # timed out before it ran), so function_call can be None. We don't
-        # return early for it: its siblings may have already finished and be
-        # waiting on it, so this cancel may be the one that has to run the LLM.
+        # The cancel is a system frame and can arrive before the call's
+        # in-progress frame (e.g. a timeout overtaking it), so function_call can
+        # be None. We don't return early for it: its siblings may have already
+        # finished and be waiting on it, so this cancel may be the one that has
+        # to run the LLM.
         if frame.tool_call_id not in self._function_calls_in_progress:
             return
         function_call = self._function_calls_in_progress[frame.tool_call_id]
@@ -2531,13 +2540,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 async_tool_messages.build_cancelled_message(frame.tool_call_id)
             )
 
-        # A call that never got its in-progress frame only has its group in the
-        # announced map.
-        group_id = (
-            function_call.group_id
-            if function_call
-            else self._announced_group_ids.pop(frame.tool_call_id, None)
-        )
+        # A call whose in-progress frame hasn't arrived only has its group in
+        # the announced map, and that frame is dropped if it arrives later.
+        if function_call:
+            group_id = function_call.group_id
+        else:
+            group_id = self._announced_group_ids.pop(frame.tool_call_id, None)
+            self._cancelled_before_in_progress.add(frame.tool_call_id)
         del self._function_calls_in_progress[frame.tool_call_id]
 
         if not frame.run_llm or self._user_speaking:
