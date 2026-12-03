@@ -29,7 +29,7 @@ import os
 from dotenv import load_dotenv
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
-from pipecat.agents import CascadeVoiceAgent
+from pipecat.agents import CascadeServices, CascadeVoiceAgent, FirstTurn
 from pipecat.pipeline.llm_with_backend import LLMWithBackend
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.runner.types import RunnerArguments
@@ -70,23 +70,25 @@ async def bot(runner_args: RunnerArguments):
 
     agent = CascadeVoiceAgent(
         transport=transport,
-        stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
-        llm=LLMWithBackend(
-            frontend=OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"]),
-            backend=BackendLLMWorker(
-                llm=OpenAILLMService(
-                    api_key=os.environ["OPENAI_API_KEY"],
-                    settings=OpenAILLMService.Settings(system_instruction=BACKEND_INSTRUCTIONS),
+        services=CascadeServices(
+            stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
+            llm=LLMWithBackend(
+                frontend=OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"]),
+                backend=BackendLLMWorker(
+                    llm=OpenAILLMService(
+                        api_key=os.environ["OPENAI_API_KEY"],
+                        settings=OpenAILLMService.Settings(system_instruction=BACKEND_INSTRUCTIONS),
+                    ),
+                    context=LLMContext(),
                 ),
-                context=LLMContext(),
+            ),
+            tts=CartesiaTTSService(
+                api_key=os.environ["CARTESIA_API_KEY"],
+                settings=CartesiaTTSService.Settings(voice="86e30c1d-714b-4074-a1f2-1cb6b552fb49"),
             ),
         ),
-        tts=CartesiaTTSService(
-            api_key=os.environ["CARTESIA_API_KEY"],
-            settings=CartesiaTTSService.Settings(voice="86e30c1d-714b-4074-a1f2-1cb6b552fb49"),
-        ),
-        instructions=INSTRUCTIONS,
-        greeting="Greet the user and ask how you can help.",
+        system_instruction=INSTRUCTIONS,
+        first_turn=FirstTurn.llm("Greet the user and ask how you can help."),
         # With an LLMWithBackend, the tools go to the backend.
         tools=[get_current_weather],
     )

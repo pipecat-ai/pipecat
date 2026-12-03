@@ -26,7 +26,7 @@ import os
 
 from dotenv import load_dotenv
 
-from pipecat.agents import CascadeVoiceAgent
+from pipecat.agents import CascadeServices, CascadeVoiceAgent, FirstTurn
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
@@ -44,14 +44,16 @@ async def bot(runner_args: RunnerArguments):
 
     agent = CascadeVoiceAgent(
         transport=transport,
-        stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
-        llm=OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"]),
-        tts=CartesiaTTSService(
-            api_key=os.environ["CARTESIA_API_KEY"],
-            settings=CartesiaTTSService.Settings(voice="86e30c1d-714b-4074-a1f2-1cb6b552fb49"),
+        services=CascadeServices(
+            stt=DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"]),
+            llm=OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"]),
+            tts=CartesiaTTSService(
+                api_key=os.environ["CARTESIA_API_KEY"],
+                settings=CartesiaTTSService.Settings(voice="86e30c1d-714b-4074-a1f2-1cb6b552fb49"),
+            ),
         ),
-        instructions="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Keep answers brief.",
-        greeting="Please introduce yourself to the user.",
+        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Keep answers brief.",
+        first_turn=FirstTurn.llm("Please introduce yourself to the user."),
     )
 
     @agent.tool(cancel_on_interruption=False)
