@@ -14,7 +14,7 @@ from num2words import num2words
 
 from pipecat.frames.frames import TextType
 from pipecat.utils.deprecation import warn_deprecated
-from pipecat.utils.text.transforms._leading_zero import missing_zero
+from pipecat.utils.text.transforms._amount import missing_zero
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # Matches integers and decimals, with optional thousand separators.
