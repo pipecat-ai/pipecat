@@ -14,10 +14,13 @@ from num2words import num2words
 
 from pipecat.frames.frames import TextType
 from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.text.transforms._amount import missing_zero
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # Matches integers and decimals, with optional thousand separators.
 _PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
+
+_MISSING_ZERO_RE = missing_zero(r"\s*%")
 
 # A range such as "5-10%" or "5 – 10%": the dash becomes "to". The first number must not be
 # glued to a word or another dash ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or
@@ -101,6 +104,7 @@ def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
         return f"{number_str} percent"
 
     async def _transform(text: str, text_type: str | TextType) -> str:
+        text = _MISSING_ZERO_RE.sub("0", text)
         text = _PERCENT_RANGE_RE.sub(lambda m: f"{m.group(1).rstrip()} to ", text)
         text = _NEGATIVE_PERCENT_RE.sub("minus ", text)
         return _PERCENT_RE.sub(_percent_to_words, text)

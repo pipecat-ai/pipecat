@@ -9,7 +9,7 @@
 import re
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._minus import say_minus
+from pipecat.utils.text.transforms._amount import missing_zero, say_minus
 
 # Maps unit abbreviation to (singular, plural) spoken forms.
 _UNIT_MAP: dict[str, tuple[str, str]] = {
@@ -115,6 +115,8 @@ _ATTACHED_UNIT = (
 )
 _UNIT_QUANTITY = r"\d[\d,]*(?:\.\d+)?" + _ATTACHED_UNIT
 
+_MISSING_ZERO_RE = missing_zero(_ATTACHED_UNIT)
+
 # A range such as "5-10km" or "20 – 25°C": the dash becomes "to". The first
 # number must not be glued to a word or another dash ("Q3-5km", "1-2-3km"), and
 # the dash is spaced on both sides or neither, so "5km -2km" keeps its minus sign.
@@ -173,6 +175,7 @@ async def expand_units(text: str, text_type: str | TextType) -> str:
         second_minus = "minus " if match.group(3) else ""
         return f"{first_minus}{match.group(2).rstrip()} to {second_minus}"
 
+    text = _MISSING_ZERO_RE.sub("0", text)
     text = _UNIT_RANGE_RE.sub(_replace_range, text)
     text = say_minus(_NEGATIVE_UNIT_RE, text)
     text = _DEGREE_RE.sub(_replace_degrees, text)

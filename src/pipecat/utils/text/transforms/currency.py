@@ -11,7 +11,7 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._minus import minus_before, say_minus
+from pipecat.utils.text.transforms._amount import minus_before, say_minus
 
 # Maps currency symbol to (singular, plural, cents_singular, cents_plural)
 _CURRENCY_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
@@ -53,10 +53,20 @@ _SCALE_WORD = r"(?:thousand|million|billion|trillion|lakhs?|lacs?|crores?)"
 # of the number rather than a subunit. The amount must end at a word boundary, so an
 # unrecognised suffix ("$1.5x") is left alone instead of being read as cents.
 # The whole amount accepts Indian lakh/crore grouping ("₹1,00,000") as well as
-# thousands grouping ("$1,000,000").
+# thousands grouping ("$1,000,000"), and may be left out before a fraction ("$.99");
+# the lookbehind after the fraction keeps a bare symbol from matching.
 _CURRENCY_RE = re.compile(
-    r"([€£¥₹\$])\s*(\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+)(?!\d)(?:\.(\d+))?(?!\.\d)"
+    r"([€£¥₹\$])\s*(\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+|(?=\.\d))(?!\d)"
+    r"(?:\.(\d+))?(?<=\d)(?!\.\d)"
     rf"(?:\s+({_SCALE_WORD}(?:\s+{_SCALE_WORD})*)\b|(k|mn|m|bn|b|tn|t|cr)\b)?(?!\w)",
+    re.IGNORECASE,
+)
+
+# An amount followed by a dash (unspaced, or with a space on both sides) and another
+# amount is a range. A dash before the second amount's symbol with a space only on
+# its left ("$10 -$5") is a minus sign instead.
+_CURRENCY_RANGE_RE = re.compile(
+    rf"({_CURRENCY_RE.pattern})(?:[-–]|\s[-–]\s)(?=[€£¥₹\$]\s*\d)",
     re.IGNORECASE,
 )
 
@@ -83,7 +93,8 @@ def _spell_decimal(whole: int, frac_str: str) -> str:
 
 def _currency_match(match: re.Match) -> str:
     symbol = match.group(1)
-    whole_str = match.group(2).replace(",", "")
+    # An amount without a leading zero ("$.99") has no whole part.
+    whole_str = match.group(2).replace(",", "") or "0"
     frac_str = match.group(3)
 
     currency = _CURRENCY_MAP.get(symbol, ("unit", "units", "cent", "cents"))
@@ -140,5 +151,6 @@ async def expand_currency(text: str, text_type: str | TextType) -> str:
         result = await expand_currency("Your balance is $42.50", "*")
         # "Your balance is forty-two dollars and fifty cents"
     """
+    text = _CURRENCY_RANGE_RE.sub(lambda m: f"{m.group(1)} to ", text)
     text = say_minus(_NEGATIVE_CURRENCY_RE, text)
     return _CURRENCY_RE.sub(_keep_code_apart, text)

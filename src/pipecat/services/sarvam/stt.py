@@ -2047,7 +2047,7 @@ class SarvamHttpSTTService(SegmentedSTTService):
 
         return await self._sarvam_client.speech_to_text.transcribe(**request_kwargs)
 
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribe an audio segment using Sarvam's REST API.
 
         A segment longer than the REST endpoint's 30-second limit is sent as
