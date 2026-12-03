@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     LLMMarkerResponseFrame,
+    LLMRunFrame,
     UserIdleTimeoutUpdateFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -323,6 +324,78 @@ class TestUserIdleController(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
         self.assertTrue(idle_triggered)
 
+        await controller.cleanup()
+
+    async def test_silent_function_call_result_rearms_idle_timer(self):
+        """A final function call result with run_llm=False re-arms the idle timer when quiet."""
+        for result_kwargs in (
+            {"run_llm": False},
+            {"properties": FunctionCallResultProperties(run_llm=False)},
+        ):
+            with self.subTest(result_kwargs=result_kwargs):
+                controller = UserIdleController(user_idle_timeout=USER_IDLE_TIMEOUT)
+                await controller.setup(frame_processor_setup(self.task_manager))
+                idle_triggered = False
+
+                @controller.event_handler("on_user_turn_idle")
+                async def on_user_turn_idle(controller):
+                    nonlocal idle_triggered
+                    idle_triggered = True
+
+                for frame in (
+                    BotStartedSpeakingFrame(),
+                    BotStoppedSpeakingFrame(),
+                    UserStartedSpeakingFrame(),
+                    UserStoppedSpeakingFrame(),
+                    FunctionCallsStartedFrame(
+                        function_calls=[unittest.mock.Mock(tool_call_id="call-1")]
+                    ),
+                    FunctionCallResultFrame(
+                        function_name="record_answer",
+                        tool_call_id="call-1",
+                        arguments={},
+                        result="ok",
+                        **result_kwargs,
+                    ),
+                ):
+                    await controller.process_frame(frame)
+
+                self.assertTrue(controller.waiting_for_user)
+                await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
+                self.assertTrue(idle_triggered)
+                await controller.cleanup()
+
+        # If an LLMRunFrame follows (e.g. a flow transition with respond_immediately=True),
+        # the re-armed idle timer is cancelled until the bot finishes speaking.
+        controller = UserIdleController(user_idle_timeout=USER_IDLE_TIMEOUT)
+        await controller.setup(frame_processor_setup(self.task_manager))
+        idle_triggered = False
+
+        @controller.event_handler("on_user_turn_idle")
+        async def on_user_turn_idle_run(controller):
+            nonlocal idle_triggered
+            idle_triggered = True
+
+        for frame in (
+            BotStartedSpeakingFrame(),
+            BotStoppedSpeakingFrame(),
+            UserStartedSpeakingFrame(),
+            UserStoppedSpeakingFrame(),
+            FunctionCallsStartedFrame(function_calls=[unittest.mock.Mock(tool_call_id="call-2")]),
+            FunctionCallResultFrame(
+                function_name="edge_fn",
+                tool_call_id="call-2",
+                arguments={},
+                result="ok",
+                properties=FunctionCallResultProperties(run_llm=False),
+            ),
+            LLMRunFrame(),
+        ):
+            await controller.process_frame(frame)
+
+        self.assertFalse(controller.waiting_for_user)
+        await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
+        self.assertFalse(idle_triggered)
         await controller.cleanup()
 
     async def test_disabled_by_default(self):

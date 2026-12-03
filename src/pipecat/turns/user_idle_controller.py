@@ -19,6 +19,9 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallsStartedFrame,
     LLMMarkerResponseFrame,
+    LLMMessagesAppendFrame,
+    LLMMessagesUpdateFrame,
+    LLMRunFrame,
     UserIdleTimeoutUpdateFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -218,6 +221,11 @@ class UserIdleController(BaseObject):
             # decision.
             if self._quiet:
                 await self._start_after_bot_turn()
+        elif isinstance(frame, LLMRunFrame) or (
+            isinstance(frame, (LLMMessagesAppendFrame, LLMMessagesUpdateFrame)) and frame.run_llm
+        ):
+            self._waiting_for_user = False
+            await self._cancel_timer()
         elif isinstance(frame, FunctionCallsStartedFrame):
             self._waiting_for_user = False
             self._function_calls_in_progress.update(
@@ -229,7 +237,9 @@ class UserIdleController(BaseObject):
             # while it keeps running; only its final result settles the call.
             is_final = frame.properties.is_final if frame.properties else True
             if is_final:
-                await self._settle_function_call(frame.tool_call_id)
+                await self._settle_function_call(
+                    frame.tool_call_id, rearm_if_silent=_asks_for_no_llm(frame)
+                )
         elif isinstance(frame, FunctionCallCancelFrame):
             await self._settle_function_call(frame.tool_call_id)
         elif isinstance(frame, BackgroundWorkStartedFrame):
@@ -281,14 +291,17 @@ class UserIdleController(BaseObject):
             self._waiting_for_user = True
         await self._start_timer()
 
-    async def _settle_function_call(self, tool_call_id: str):
+    async def _settle_function_call(self, tool_call_id: str, *, rearm_if_silent: bool = False):
         """Count a function call as finished.
 
         The call's start cancelled the timer. A reply that speaks first and
         calls the function after, and then says nothing on its result, leaves
         the conversation quiet with the background work still in flight, so
         the last call settling starts the waiting timer over; the bot speaking
-        on the result restarts it as usual.
+        on the result restarts it as usual. When the last call's final result
+        explicitly asks for no LLM run (``run_llm=False``) and the
+        conversation is quiet, re-arm as after a bot turn so idle detection
+        covers the user silence that follows.
 
         A call the controller did not see start settles nothing: a built-in
         tool whose calls are not announced still reports a result, and a bus
@@ -297,8 +310,11 @@ class UserIdleController(BaseObject):
         if tool_call_id not in self._function_calls_in_progress:
             return
         self._function_calls_in_progress.remove(tool_call_id)
-        if not self._function_calls_in_progress and self._background_work and self._quiet:
-            await self._start_waiting_timer()
+        if not self._function_calls_in_progress and self._quiet:
+            if rearm_if_silent:
+                await self._start_after_bot_turn()
+            elif self._background_work:
+                await self._start_waiting_timer()
 
     @property
     def _quiet(self) -> bool:
@@ -349,3 +365,9 @@ class UserIdleController(BaseObject):
         await asyncio.sleep(timeout)
         self._timer_task = None
         await self._call_event_handler(event)
+
+
+def _asks_for_no_llm(frame: FunctionCallResultFrame) -> bool:
+    if frame.properties and frame.properties.run_llm is not None:
+        return not frame.properties.run_llm
+    return frame.run_llm is False
