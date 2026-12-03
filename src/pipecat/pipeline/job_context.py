@@ -306,7 +306,8 @@ class JobGroupContext:
 
     Sends job requests on enter, waits for all responses on exit.
     Supports ``async for`` to receive intermediate events (updates
-    and streaming data) from workers while waiting for completion.
+    and streaming data) from workers while waiting for completion,
+    and ``send_input()`` to send the workers input while they run.
 
     On normal completion, results are available via ``responses``.
     On worker error (with ``cancel_on_error=True``) or timeout, raises
@@ -358,6 +359,27 @@ class JobGroupContext:
         if not self._group:
             raise RuntimeError("Job group has not been started")
         return self._group.responses
+
+    async def send_input(self, data: dict | None = None, *, worker_name: str | None = None) -> None:
+        """Send input to the group's workers while they run their jobs.
+
+        Each worker receives it in ``on_job_input`` once its job's handler has
+        started, while the job is active.
+
+        Args:
+            data: Optional input data.
+            worker_name: Send to this worker only. Defaults to every worker.
+
+        Raises:
+            RuntimeError: If the group has not been started.
+            ValueError: If ``worker_name`` is not a worker of the group.
+        """
+        if not self._group:
+            raise RuntimeError("Job group has not been started")
+        if worker_name is not None and worker_name not in self._group.worker_names:
+            raise ValueError(f"Worker '{worker_name}' is not in job group '{self.job_id}'")
+        for name in [worker_name] if worker_name is not None else self._group.worker_names:
+            await self._worker.send_job_input(self.job_id, name, data)
 
     async def cancel(self, reason: str | None = None) -> None:
         """Cancel the group's jobs.
@@ -415,7 +437,8 @@ class JobContext:
 
     Sends a job request on enter, waits for the response on exit.
     Supports ``async for`` to receive intermediate events (updates
-    and streaming data) from the worker while waiting for completion.
+    and streaming data) from the worker while waiting for completion,
+    and ``send_input()`` to send the worker input while it runs.
 
     On normal completion, the result is available via ``response``.
     On worker error or timeout, raises ``JobError``, whose ``kind`` says
@@ -476,6 +499,20 @@ class JobContext:
         if not self._group:
             raise RuntimeError("Job has not been started")
         return self._group._statuses.get(self._worker_name)
+
+    async def send_input(self, data: dict | None = None) -> None:
+        """Send input to the worker while it runs the job.
+
+        The worker receives it in ``on_job_input`` once the job's handler has
+        started, while the job is active.
+
+        Args:
+            data: Optional input data.
+
+        Raises:
+            RuntimeError: If the job has not been started.
+        """
+        await self._worker.send_job_input(self.job_id, self._worker_name, data)
 
     async def cancel(self, reason: str | None = None) -> None:
         """Cancel the job.

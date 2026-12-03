@@ -29,6 +29,7 @@ from pipecat.bus import (
     BusEndMessage,
     BusEndWorkerMessage,
     BusJobCancelMessage,
+    BusJobInputMessage,
     BusJobRequestMessage,
     BusJobResponseMessage,
     BusJobResponseUrgentMessage,
@@ -162,6 +163,8 @@ class BaseWorker(BaseObject, BusSubscriber):
       for a progress update.
     - ``on_job_group_created(group)``: Called when this worker creates a
       job group, before its requests go out.
+    - ``on_job_input(message)``: Called when the requester sends input to a
+      job this worker is running.
     - ``on_job_completed(result)``: Called when all workers in a job group
       have responded.
     - ``on_job_error(message)``: Called when a worker errors and the group
@@ -188,6 +191,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     - on_job_update: A worker sent a progress update.
     - on_job_update_requested: Requester asked for a progress update.
     - on_job_group_created: This worker created a job group.
+    - on_job_input: Requester sent input to a job this worker is running.
     - on_job_completed: All workers in a job group responded.
     - on_job_error: A worker errored and the group was cancelled.
     - on_job_stream_start: A worker started streaming.
@@ -262,6 +266,9 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._job_groups: dict[str, JobGroup] = {}
         self._job_handlers = _collect_job_handlers(self)
         self._job_locks: dict[str, asyncio.Lock] = {}
+        # Input for a job whose handler hasn't started, or whose held input is
+        # still being delivered, in the order it arrived.
+        self._held_job_inputs: dict[str, list[BusJobInputMessage]] = {}
 
         # Worker-ready handlers collected from @worker_ready decorated methods.
         self._worker_ready_handlers = _collect_worker_ready_handlers(self)
@@ -275,6 +282,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._register_event_handler("on_job_update")
         self._register_event_handler("on_job_update_requested")
         self._register_event_handler("on_job_group_created")
+        self._register_event_handler("on_job_input")
         self._register_event_handler("on_job_completed")
         self._register_event_handler("on_job_error")
         self._register_event_handler("on_job_stream_start")
@@ -582,6 +590,8 @@ class BaseWorker(BaseObject, BusSubscriber):
             await self._handle_job_update(message)
         elif isinstance(message, BusJobUpdateRequestMessage):
             await self._handle_job_update_request(message)
+        elif isinstance(message, BusJobInputMessage):
+            await self._handle_job_input(message)
         elif isinstance(message, BusJobCancelMessage):
             await self._handle_job_cancel(message)
         elif isinstance(message, BusJobStreamStartMessage):
@@ -625,6 +635,16 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Called when this worker creates a job group, before its requests go out.
 
         If this raises or is cancelled, the group is cancelled.
+        """
+        pass
+
+    async def on_job_input(self, message: BusJobInputMessage) -> None:
+        """Called when the requester sends input to a job this worker is running.
+
+        Input arrives in the order it was sent, once the job's handler has
+        started (after any ``sequential`` lock is acquired): input sent before
+        then is held until then. Only called while the job is active, until
+        this worker responds or ends its stream.
         """
         pass
 
@@ -1087,6 +1107,21 @@ class BaseWorker(BaseObject, BusSubscriber):
             BusJobUpdateRequestMessage(source=self.name, target=worker_name, job_id=job_id)
         )
 
+    async def send_job_input(self, job_id: str, worker_name: str, data: dict | None = None) -> None:
+        """Send input to a worker running a job this worker requested.
+
+        The worker receives it in :meth:`on_job_input` once the job's handler
+        has started, while the job is active.
+
+        Args:
+            job_id: The job identifier.
+            worker_name: The name of the worker running the job.
+            data: Optional input data.
+        """
+        await self.send_bus_message(
+            BusJobInputMessage(source=self.name, target=worker_name, job_id=job_id, data=data)
+        )
+
     async def create_job_group_and_request_job(
         self,
         worker_names: list[str],
@@ -1210,6 +1245,7 @@ class BaseWorker(BaseObject, BusSubscriber):
             )
         )
         self._active_jobs.pop(job_id, None)
+        self._held_job_inputs.pop(job_id, None)
 
     async def send_job_update(
         self, job_id: str, update: dict | None = None, *, urgent: bool = False
@@ -1306,6 +1342,7 @@ class BaseWorker(BaseObject, BusSubscriber):
             )
         )
         self._active_jobs.pop(job_id, None)
+        self._held_job_inputs.pop(job_id, None)
 
     async def _register_ready(self) -> None:
         """Register this worker as ready in the shared registry.
@@ -1446,9 +1483,11 @@ class BaseWorker(BaseObject, BusSubscriber):
         to on_job_request. The handler always runs in its own asyncio
         worker so the bus message loop is never blocked. When the matched
         handler is marked ``sequential=True``, requests with the same
-        job name are queued and run one at a time in FIFO order.
+        job name are queued and run one at a time in FIFO order. Input for
+        the job is held until its handler has started.
         """
         self._active_jobs[message.job_id] = message
+        self._held_job_inputs[message.job_id] = []
 
         handler = self._job_handlers.get(message.job_name) if message.job_name else None
         if handler is None:
@@ -1476,8 +1515,10 @@ class BaseWorker(BaseObject, BusSubscriber):
         try:
             if lock is not None:
                 async with lock:
+                    self._release_job_input(job_id)
                     await handler(message)
             else:
+                self._release_job_input(job_id)
                 await handler(message)
         except asyncio.CancelledError:
             pass
@@ -1536,6 +1577,43 @@ class BaseWorker(BaseObject, BusSubscriber):
         if message.job_id in self._active_jobs:
             await self.on_job_update_requested(message)
             await self._call_event_handler("on_job_update_requested", message)
+
+    async def _handle_job_input(self, message: BusJobInputMessage) -> None:
+        """Handle input from the requester, held until the job's handler has started."""
+        held = self._held_job_inputs.get(message.job_id)
+        if held is not None:
+            held.append(message)
+        else:
+            await self._deliver_job_input(message)
+
+    async def _deliver_job_input(self, message: BusJobInputMessage) -> None:
+        """Hand input to its job, if the job is still active."""
+        if message.job_id in self._active_jobs:
+            await self.on_job_input(message)
+            await self._call_event_handler("on_job_input", message)
+
+    def _release_job_input(self, job_id: str) -> None:
+        """Deliver a job's held input once its handler, about to be awaited, yields."""
+        if self._held_job_inputs.get(job_id):
+            self.create_task(self._deliver_held_job_input(job_id), f"job_input_{job_id[:8]}")
+        else:
+            self._held_job_inputs.pop(job_id, None)
+
+    async def _deliver_held_job_input(self, job_id: str) -> None:
+        """Deliver a job's held input in order, then let later input through directly.
+
+        Input that arrives meanwhile joins the held input, so none overtakes it.
+        Delivery waits one event-loop turn, so the handler reaches its first
+        ``await`` first even when tasks start eagerly.
+        """
+        await asyncio.sleep(0)
+        while held := self._held_job_inputs.get(job_id):
+            message = held.pop(0)
+            try:
+                await self._deliver_job_input(message)
+            except Exception:
+                logger.exception(f"Worker '{self}': error handling input for job '{job_id}'")
+        self._held_job_inputs.pop(job_id, None)
 
     async def _handle_job_cancel(self, message: BusJobCancelMessage) -> None:
         """Handle a job cancellation.
