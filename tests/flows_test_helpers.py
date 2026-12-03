@@ -203,7 +203,13 @@ class FlowPipeline:
     test waits for a state of the flow with :meth:`until`, never for a time.
     """
 
-    def __init__(self, *, tts: FrameProcessor | None = None, **llm_kwargs: Any):
+    def __init__(
+        self,
+        *,
+        tts: FrameProcessor | None = None,
+        global_functions: list | None = None,
+        **llm_kwargs: Any,
+    ):
         self.llm = ScriptedLLM(**llm_kwargs)
         self.context = LLMContext()
         aggregators = LLMContextAggregatorPair(self.context)
@@ -220,7 +226,10 @@ class FlowPipeline:
             cancel_on_idle_timeout=False,
         )
         self.flow_manager = FlowManager(
-            worker=self.worker, llm=self.llm, context_aggregator=aggregators
+            worker=self.worker,
+            llm=self.llm,
+            context_aggregator=aggregators,
+            global_functions=global_functions,
         )
         self.entered: list[str] = []
 
