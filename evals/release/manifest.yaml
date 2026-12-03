@@ -431,7 +431,7 @@ suite:
   # respond only to the finished thought (anchored on the raw VAD stop signal).
   #
   - bot: turn-management/turn-management-filter-incomplete-turns.py
-    scenarios: [scripted/filter_incomplete_turns]
+    scenarios: [scripted/filter_incomplete_turns, scripted/unfinished_sentence]
   - bot: turn-management/turn-management-filter-incomplete-turns-function-calling.py
     scenarios: [scripted/filter_incomplete_turns_function_calling]
   - bot: turn-management/turn-management-filter-incomplete-turns-function-calling.py
@@ -623,6 +623,28 @@ suite:
     scenarios: [scripted/acme_handoff_voices]
 
   #
+  # Voice agents: the examples/voice-agent bots, which take the agent's
+  # defaults. Each scenario checks one of them: turn-taking on a caller who
+  # pauses or stops mid-sentence (incomplete-turn filtering), a reassurance
+  # while slow work runs (wait reassurance with an async tool or a backend),
+  # and a handoff between agents.
+  #
+  - bot: voice-agent/cascade-voice-agent.py
+    scenarios:
+      - scripted/capital_question
+      - scripted/multi_turn
+      - scripted/interruption
+      - scripted/weather_function_call
+      - scripted/hesitant_pause
+      - scripted/unfinished_sentence
+  - bot: voice-agent/cascade-voice-agent-async-tool.py
+    scenarios: [scripted/async_tool_wait_reassurance]
+  - bot: voice-agent/cascade-voice-agent-backend.py
+    scenarios: [scripted/async_tool_wait_reassurance]
+  - bot: voice-agent/cascade-multi-agent-voice-agent.py
+    scenarios: [scripted/acme_handoff_voices]
+
+  #
   # Simulations: an autonomous caller, an LLM playing a persona with a goal
   # (OpenAI by default, so OPENAI_API_KEY must be set), holds the conversation
   # with the bot, and the judge reads the whole exchange together with the
@@ -634,6 +656,8 @@ suite:
   # one run as a verdict.
   #
   - bot: voice/voice-cartesia.py
+    scenarios: [simulated/capital_curious]
+  - bot: voice-agent/cascade-voice-agent.py
     scenarios: [simulated/capital_curious]
   - bot: flows/yaml/restaurant_reservation/bot.py
     scenarios: [simulated/book_table]
