@@ -200,9 +200,9 @@ class FlowConfig(BaseModel):
 
     Running a flow: a :class:`~pipecat.flows.FlowManager` runs a
     :class:`~pipecat.flows.Flow` built from the config when initialized with
-    it. The config's ``inputs`` name the keys its ``state`` must have from the
-    start, such as what the application knows about the caller, and the
-    manager checks them before it enters the first node::
+    it or moved to it with ``set_flow()``. The config's ``inputs`` name the
+    keys the manager's ``state`` must have by then, which it checks before it
+    enters the flow::
 
         id: repairs
         inputs: [caller_name]
@@ -214,9 +214,9 @@ class FlowConfig(BaseModel):
         global_functions: Tools offered at every node.
         flows: Subflows the flow's nodes can run, keyed by flow id.
         id: The flow's id, for the application to tell its flows apart.
-            Flows carries it and never acts on it.
-        inputs: Keys the manager's ``state`` must have when it starts on the
-            flow. See "Running a flow".
+            Flows uses it only to name the flow in logs and errors.
+        inputs: Keys the manager's ``state`` must have when it starts on or
+            moves to the flow. See "Running a flow".
     """
 
     model_config = ConfigDict(extra="forbid")
