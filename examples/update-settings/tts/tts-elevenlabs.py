@@ -67,7 +67,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         settings=ElevenLabsTTSService.Settings(
             voice=os.getenv(
                 "ELEVENLABS_VOICE_ID",
-                "Xb7hH8MSUJpSbSDYk0k2",
+                "BFd5oBc2DDna33pSi4Gf",
             )
         ),
     )
@@ -132,7 +132,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
                 delta=ElevenLabsTTSService.Settings(
                     voice=os.getenv(
                         "ELEVENLABS_VOICE_ID_ALT",
-                        "CwhRBWXzGAHq8TQ4Fs17",
+                        "gOupLcAkjEnguROwi4oS",
                     )
                 )
             )
