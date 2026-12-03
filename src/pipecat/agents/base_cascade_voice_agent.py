@@ -10,7 +10,7 @@ from abc import abstractmethod
 from dataclasses import replace
 from typing import Any
 
-from pipecat.agents.base_voice_agent import BaseVoiceAgent, VoiceAgentProfile
+from pipecat.agents.base_voice_agent import BaseVoiceAgent
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -46,7 +46,7 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
 
     - VAD: the user aggregator's default Silero VAD, unless ``vad`` is given.
     - Turn detection: smart turn, with incomplete user turns filtered
-      (``RECOMMENDED``). An STT service with its own turn detection keeps it,
+      (on by default). An STT service with its own turn detection keeps it,
       with the incomplete-turn filter added to it.
     """
 
@@ -58,7 +58,6 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
         greeting: str | None = None,
         context: LLMContext | None = None,
         workers: list[BaseWorker] | None = None,
-        profile: VoiceAgentProfile = VoiceAgentProfile.RECOMMENDED,
         noise_filter: BaseAudioFilter | None | NotGiven = NOT_GIVEN,
         vad: VADAnalyzer | None = None,
         filter_incomplete_turns: bool | None = None,
@@ -81,17 +80,14 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
             context: The conversation. A new, empty one when None.
             workers: Workers that run alongside the agent for the session,
                 such as one its tools send jobs to.
-            profile: Which defaults to use for what isn't given.
             noise_filter: The filter for the user's audio, or None for none.
                 When not given, the transport's own input filter is kept, and
-                without one the profile decides.
+                without one Krisp is used when it's available.
             vad: The VAD analyzer. When None, the one in ``user_params``, or
                 the user aggregator's default Silero VAD.
             filter_incomplete_turns: Whether the LLM marks incomplete user
-                turns so the bot waits for the rest. When None, the profile
-                decides. Can't be combined with ``turn_strategies``.
-            turn_strategies: The user turn strategies, replacing the
-                profile's.
+                turns so the bot waits for the rest. On unless set to False. Can't be combined with ``turn_strategies``.
+            turn_strategies: The user turn strategies, replacing the agent's.
             user_params: Parameters for the user aggregator. ``vad`` and
                 ``turn_strategies`` take precedence over the same settings here.
             assistant_params: Parameters for the assistant aggregator.
@@ -122,7 +118,6 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
         self._after_output = list(after_output or [])
         super().__init__(
             transport=transport,
-            profile=profile,
             noise_filter=noise_filter,
             greeting=greeting,
             workers=workers,
@@ -219,8 +214,7 @@ class BaseCascadeVoiceAgent(BaseVoiceAgent):
         if self._filter_incomplete_turns is not None:
             enabled, reason = self._filter_incomplete_turns, "given"
         else:
-            enabled = self._profile is VoiceAgentProfile.RECOMMENDED
-            reason = f"{self._profile.value} profile"
+            enabled, reason = True, "default"
 
         if not enabled:
             self._record_default("turn strategies", "smart turn", reason)

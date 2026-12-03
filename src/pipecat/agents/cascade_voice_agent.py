@@ -12,7 +12,6 @@ from typing import Any
 from pipecat.adapters.llm.schemas.direct_function import DirectFunction, tool_options
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.agents.base_cascade_voice_agent import BaseCascadeVoiceAgent
-from pipecat.agents.base_voice_agent import VoiceAgentProfile
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregatorParams
@@ -37,10 +36,12 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
 
     The defaults chosen here, on top of :class:`BaseCascadeVoiceAgent`'s:
 
-    - With an ``LLMWithBackend`` or other workers (``RECOMMENDED``): a wait
-      reassurance on the LLM, so the bot says something while background work
-      runs. With an ``LLMWithBackend``, RTVI also reports the backend's
-      function calls instead of the ``delegate`` call.
+    - With background work: a wait reassurance on the LLM,
+      so the bot says something while it runs. Background work is an
+      asynchronous tool (``cancel_on_interruption=False``), an
+      ``LLMWithBackend``, or other workers. With an ``LLMWithBackend``, RTVI
+      also reports the backend's function calls instead of the ``delegate``
+      call.
 
     Tools are direct functions, given with ``tools`` or :meth:`tool`. With an
     ``LLMWithBackend`` they go to the backend, which does the work.
@@ -102,7 +103,7 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
                 e.g. an avatar's video service.
             **kwargs: Additional arguments passed to
                 :class:`BaseCascadeVoiceAgent`, such as ``greeting``,
-                ``context``, ``workers``, ``profile`` and the other slots, and
+                ``context``, ``workers`` and the other slots, and
                 on to ``PipelineWorker``.
 
         Raises:
@@ -119,6 +120,7 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
         self._before_tts = list(before_tts or [])
         self._after_tts = list(after_tts or [])
         self._frontend = self._find_frontend(llm)
+        self._wait_reassurance_resolved = False
         super().__init__(transport=transport, stt=stt, **kwargs)
 
     @property
@@ -135,7 +137,8 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
         """Give the LLM a direct function to call.
 
         Add tools before the agent runs. With an ``LLMWithBackend``, the tool
-        goes to the backend.
+        goes to the backend. An asynchronous tool (``cancel_on_interruption=False``)
+        on the agent's LLM brings a wait reassurance.
 
         Args:
             function: The function, documented with a Google-style docstring.
@@ -144,7 +147,11 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
             ValueError: If the backend runs elsewhere, or the LLM isn't one the
                 agent can give tools to.
         """
-        self._add_tools_to_context(self._tool_context(), [function])
+        context = self._tool_context()
+        self._add_tools_to_context(context, [function])
+        is_async = getattr(function, "_pipecat_cancel_on_interruption", True) is False
+        if is_async and context is self._context:
+            self._resolve_wait_reassurance("an asynchronous tool")
 
     def tool(
         self, function: DirectFunction | None = None, **options: Any
@@ -217,7 +224,12 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
         self._resolve_instructions()
         for function in self._initial_tools:
             self.add_tool(function)
-        self._resolve_wait_reassurance()
+        from pipecat.pipeline.llm_with_backend import LLMWithBackend
+
+        if isinstance(self._llm, LLMWithBackend):
+            self._resolve_wait_reassurance("a backend")
+        elif self._workers:
+            self._resolve_wait_reassurance("other workers")
         self._resolve_rtvi_reports(worker_kwargs)
 
     def _resolve_instructions(self):
@@ -260,22 +272,18 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
             ToolsSchema(standard_tools=[*standard, *direct, *functions], custom_tools=custom)
         )
 
-    def _resolve_wait_reassurance(self):
-        from pipecat.pipeline.llm_with_backend import LLMWithBackend
+    def _resolve_wait_reassurance(self, background_work: str):
+        """Give the LLM a wait reassurance for ``background_work``, unless it has one."""
         from pipecat.turns.wait_reassurance.llm_extension import WaitReassuranceLLMExtension
 
-        has_backend = isinstance(self._llm, LLMWithBackend)
-        if not self._frontend or not (has_backend or self._workers):
+        if not self._frontend or self._wait_reassurance_resolved:
             return
-
+        self._wait_reassurance_resolved = True
         if self._frontend.get_extension(WaitReassuranceLLMExtension):
             self._record_default("wait reassurance", "on", "given on the LLM")
-        elif self._profile is VoiceAgentProfile.RECOMMENDED:
-            self._frontend.add_extension(WaitReassuranceLLMExtension())
-            reason = "a backend" if has_backend else "other workers"
-            self._record_default("wait reassurance", "on", f"recommended with {reason}")
         else:
-            self._record_default("wait reassurance", "off", "minimal profile")
+            self._frontend.add_extension(WaitReassuranceLLMExtension())
+            self._record_default("wait reassurance", "on", f"default with {background_work}")
 
     def _resolve_rtvi_reports(self, worker_kwargs: dict[str, Any]):
         from pipecat.pipeline.llm_with_backend import LLMWithBackend
@@ -285,7 +293,7 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
 
         if "rtvi_observer_params" in worker_kwargs:
             self._record_default("RTVI function call reports", "given", "given")
-        elif self._profile is VoiceAgentProfile.RECOMMENDED:
+        else:
             worker_kwargs["rtvi_observer_params"] = RTVIObserverParams(
                 function_call_report_level={
                     "*": RTVIFunctionCallReportLevel.FULL,
@@ -295,5 +303,5 @@ class CascadeVoiceAgent(BaseCascadeVoiceAgent):
             self._record_default(
                 "RTVI function call reports",
                 f"backend's calls, not {self._llm.tool.name}",
-                "recommended with a backend",
+                "default with a backend",
             )

@@ -79,7 +79,7 @@ class CascadeMultiAgentVoiceAgent(BaseCascadeVoiceAgent):
                 connects. The first of ``agents`` when None.
             **kwargs: Additional arguments passed to
                 :class:`BaseCascadeVoiceAgent`, such as ``greeting``,
-                ``context``, ``workers``, ``profile`` and the slots, and on to
+                ``context``, ``workers`` and the slots, and on to
                 ``PipelineWorker``.
 
         Raises:

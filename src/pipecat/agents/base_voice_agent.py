@@ -8,7 +8,6 @@
 
 from abc import abstractmethod
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any
 
 from loguru import logger
@@ -25,21 +24,6 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven
 from pipecat.workers.base_worker import BaseWorker
 
 
-class VoiceAgentProfile(Enum):
-    """Which set of defaults a voice agent uses for what it isn't given.
-
-    Parameters:
-        RECOMMENDED: The defaults for the best conversation Pipecat can offer:
-            Krisp noise reduction when it's available, filtering of incomplete
-            user turns, and ending the call when a service stops working.
-        MINIMAL: Only the defaults every Pipecat pipeline has: Silero VAD and
-            smart turn detection.
-    """
-
-    RECOMMENDED = "recommended"
-    MINIMAL = "minimal"
-
-
 @dataclass
 class VoiceAgentDefault:
     """A choice a voice agent made for one feature, and why.
@@ -47,7 +31,7 @@ class VoiceAgentDefault:
     Parameters:
         feature: What the choice is about, e.g. ``"noise filter"``.
         choice: What the agent uses.
-        reason: Why: given by the user, from the profile, or a fallback.
+        reason: Why: given by the user, the agent's default, or a fallback.
     """
 
     feature: str
@@ -66,25 +50,23 @@ class BaseVoiceAgent(PipelineWorker):
     It can also greet the user on connect and run other workers alongside it,
     such as one its tools send jobs to.
 
-    Anything given explicitly wins over the profile. Arguments a subclass
+    Anything given explicitly wins over the defaults. Arguments a subclass
     doesn't take are passed on to ``PipelineWorker``. For more control,
     subclass the agent and override :meth:`build_pipeline`,
     :meth:`on_client_connected` or :meth:`on_client_disconnected`.
 
     The defaults chosen here:
 
-    - Noise filter: Krisp, when it's installed and has a model file
-      (``RECOMMENDED``), unless the transport already has an input filter.
-    - Processor unusable policy: ``ProcessorUnusablePolicy.END``
-      (``RECOMMENDED``), so a call ends instead of going silent when a
-      service stops working.
+    - Noise filter: Krisp, when it's installed and has a model file, unless
+      the transport already has an input filter.
+    - Processor unusable policy: ``ProcessorUnusablePolicy.END``, so a call
+      ends instead of going silent when a service stops working.
     """
 
     def __init__(
         self,
         *,
         transport: BaseTransport,
-        profile: VoiceAgentProfile = VoiceAgentProfile.RECOMMENDED,
         noise_filter: BaseAudioFilter | None | NotGiven = NOT_GIVEN,
         greeting: str | None = None,
         workers: list[BaseWorker] | None = None,
@@ -94,10 +76,9 @@ class BaseVoiceAgent(PipelineWorker):
 
         Args:
             transport: The transport the user talks over.
-            profile: Which defaults to use for what isn't given.
             noise_filter: The filter for the user's audio, or None for none.
                 When not given, the transport's own input filter is kept, and
-                without one the profile decides.
+                without one Krisp is used when it's available.
             greeting: An instruction for the LLM's first reply when the client
                 connects, e.g. ``"Greet the user and ask how you can help."``.
                 When None, the bot waits for the user to speak first.
@@ -107,7 +88,6 @@ class BaseVoiceAgent(PipelineWorker):
             **kwargs: Additional arguments passed to ``PipelineWorker``.
         """
         self._transport = transport
-        self._profile = profile
         self._greeting = greeting
         self._workers = list(workers or [])
         self._defaults: list[VoiceAgentDefault] = []
@@ -129,11 +109,6 @@ class BaseVoiceAgent(PipelineWorker):
     def transport(self) -> BaseTransport:
         """The transport the user talks over."""
         return self._transport
-
-    @property
-    def profile(self) -> VoiceAgentProfile:
-        """The profile the agent's defaults come from."""
-        return self._profile
 
     @property
     @abstractmethod
@@ -214,30 +189,26 @@ class BaseVoiceAgent(PipelineWorker):
         elif transport_input.audio_in_filter:
             choice = type(transport_input.audio_in_filter).__name__
             self._record_default("noise filter", choice, "from the transport params")
-        elif self._profile is VoiceAgentProfile.RECOMMENDED:
-            krisp = krisp_viva_filter_if_available()
-            if krisp:
-                transport_input.audio_in_filter = krisp
-                self._record_default("noise filter", "Krisp", "recommended, and available")
-            else:
-                self._record_default(
-                    "noise filter", "none", "Krisp isn't installed or has no model file"
-                )
+        elif krisp := krisp_viva_filter_if_available():
+            transport_input.audio_in_filter = krisp
+            self._record_default("noise filter", "Krisp", "default, and available")
         else:
-            self._record_default("noise filter", "none", "minimal profile")
+            self._record_default(
+                "noise filter", "none", "Krisp isn't installed or has no model file"
+            )
 
     def _resolve_processor_unusable_policy(self, worker_kwargs: dict[str, Any]):
         if "processor_unusable_policy" in worker_kwargs:
             policy = worker_kwargs["processor_unusable_policy"]
             self._record_default("processor unusable policy", policy.name, "given")
-        elif self._profile is VoiceAgentProfile.RECOMMENDED:
+        else:
             worker_kwargs["processor_unusable_policy"] = ProcessorUnusablePolicy.END
             self._record_default(
-                "processor unusable policy", "END", "recommended: end the call, not go silent"
+                "processor unusable policy", "END", "default: end the call, not go silent"
             )
 
     def _log_defaults(self):
-        logger.info(f"{self}: {self._profile.value} profile")
+        logger.info(f"{self}: defaults")
         for default in self._defaults:
             logger.info(f"{self}:   {default.feature}: {default.choice} ({default.reason})")
 

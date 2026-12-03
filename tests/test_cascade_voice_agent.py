@@ -10,7 +10,8 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from pipecat.agents import CascadeMultiAgentVoiceAgent, CascadeVoiceAgent, VoiceAgentProfile
+from pipecat.adapters.llm.schemas.direct_function import tool_options
+from pipecat.agents import CascadeMultiAgentVoiceAgent, CascadeVoiceAgent
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.bus import BusBridgeProcessor
@@ -149,7 +150,7 @@ class TestPipeline(unittest.TestCase):
         self.assertNotIn("wait reassurance", [d.feature for d in agent.resolved_defaults])
 
 
-class TestRecommendedProfile(unittest.TestCase):
+class TestDefaults(unittest.TestCase):
     def test_filters_incomplete_turns_and_keeps_a_services_turn_detection(self):
         agent = _agent()
         params = agent.user_aggregator._params
@@ -187,22 +188,6 @@ class TestRecommendedProfile(unittest.TestCase):
         self.assertIs(transport.input().audio_in_filter, own)
 
 
-class TestMinimalProfile(unittest.TestCase):
-    def test_uses_only_the_core_defaults(self):
-        transport = _FakeTransport()
-        with patch(KRISP) as krisp:
-            agent = CascadeVoiceAgent(
-                transport=transport,
-                stt=IdentityFilter(),
-                llm=_TextLLM(),
-                tts=IdentityFilter(),
-                profile=VoiceAgentProfile.MINIMAL,
-            )
-        krisp.assert_not_called()
-        self.assertIsNone(agent.user_aggregator._params.user_turn_strategies)
-        self.assertEqual(agent._processor_unusable_policy, ProcessorUnusablePolicy.CONTINUE)
-
-
 class TestOverrides(unittest.TestCase):
     def test_noise_filter_none_turns_krisp_off(self):
         transport = _FakeTransport()
@@ -220,7 +205,7 @@ class TestOverrides(unittest.TestCase):
         agent = _agent(filter_incomplete_turns=False)
         self.assertIsNone(agent.user_aggregator._params.user_turn_strategies)
 
-    def test_turn_strategies_replace_the_profiles(self):
+    def test_turn_strategies_replace_the_defaults(self):
         strategies = UserTurnStrategies()
         agent = _agent(turn_strategies=strategies)
         self.assertIs(agent.user_aggregator._params.user_turn_strategies, strategies)
@@ -277,14 +262,6 @@ class TestLLMWithBackend(unittest.TestCase):
         llm = LLMWithBackend(frontend=_TextLLM(), backend="backend")
         agent = _agent(llm=llm)
         self.assertIn(llm.tool.name, _choice(agent, "RTVI function call reports"))
-
-    def test_minimal_profile_adds_nothing_to_the_frontend(self):
-        frontend = _TextLLM()
-        _agent(
-            llm=LLMWithBackend(frontend=frontend, backend="backend"),
-            profile=VoiceAgentProfile.MINIMAL,
-        )
-        self.assertIsNone(frontend.get_extension(WaitReassuranceLLMExtension))
 
 
 class TestLifecycle(unittest.IsolatedAsyncioTestCase):
@@ -398,9 +375,35 @@ class TestWorkers(unittest.IsolatedAsyncioTestCase):
         _agent(llm=llm, workers=[BackendLLMWorker(llm=_TextLLM(), context=LLMContext())])
         self.assertIsNotNone(llm.get_extension(WaitReassuranceLLMExtension))
 
+    def test_async_tool_turns_wait_reassurance_on(self):
+        llm = _TextLLM()
+        agent = _agent(llm=llm)
+
+        @agent.tool(cancel_on_interruption=False)
+        async def slow_lookup(params: FunctionCallParams, query: str):
+            """Look something up slowly.
+
+            Args:
+                query: What to look up.
+            """
+
+        self.assertIsNotNone(llm.get_extension(WaitReassuranceLLMExtension))
+
+    def test_async_tool_in_tools_turns_wait_reassurance_on(self):
+        async def slow_lookup(params: FunctionCallParams, query: str):
+            """Look something up slowly.
+
+            Args:
+                query: What to look up.
+            """
+
+        llm = _TextLLM()
+        _agent(llm=llm, tools=[tool_options(cancel_on_interruption=False)(slow_lookup)])
+        self.assertIsNotNone(llm.get_extension(WaitReassuranceLLMExtension))
+
     def test_no_wait_reassurance_without_background_work(self):
         llm = _TextLLM()
-        _agent(llm=llm)
+        _agent(llm=llm, tools=[get_weather])
         self.assertIsNone(llm.get_extension(WaitReassuranceLLMExtension))
 
 
