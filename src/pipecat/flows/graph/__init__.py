@@ -41,6 +41,9 @@ graph's ``FlowConfig`` names, as the handlers of a
 
 What an editor or a coding agent draws a graph with is the registry's
 :class:`NodeCatalog`, written as the bot is built with ``REGISTRY.catalog()``.
+What it draws is a :class:`GraphDocument`, which :func:`validate_graph`
+checks against the registry: each thing wrong with it is a
+:class:`GraphIssue`.
 
 Importing :mod:`pipecat.flows` doesn't import this package.
 """
@@ -54,6 +57,8 @@ from pipecat.flows.graph.core import (
     SubflowNode,
     TaskNode,
 )
+from pipecat.flows.graph.document import GraphDocument, GraphError, GraphIssue
+from pipecat.flows.graph.export import validate_graph
 from pipecat.flows.graph.node import (
     Node,
     NodeDeclarationError,
@@ -92,6 +97,11 @@ __all__ = [
     # Registry and catalog
     "NodeRegistry",
     "NodeCatalog",
+    # Graph documents
+    "GraphDocument",
+    "GraphIssue",
+    "validate_graph",
     # Errors
+    "GraphError",
     "NodeDeclarationError",
 ]
