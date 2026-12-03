@@ -28,7 +28,7 @@ import asyncio
 import inspect
 import json
 import re
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -64,6 +64,7 @@ from pipecat.flows.types import (
     NodeConfig,
     NodeEntered,
     ZeroArgFunctionHandler,
+    _wrap_hook,
     get_or_generate_node_name,
 )
 from pipecat.frames.frames import (
@@ -191,6 +192,26 @@ class FlowManager(BaseObject):
     asked for by the code entering the node is made right after the entry
     instead; see :meth:`set_node_from_config`.
 
+    A node's ``on_enter`` and ``on_leave`` hooks run its own code as the flow
+    enters and leaves it. A hook is ``async def hook(flow_manager, ...)``,
+    handed the node it belongs to through parameters annotated
+    :class:`~pipecat.flows.FlowNode` or with a
+    :class:`~pipecat.flows.NodeData` subclass; any other parameter needs a
+    default. ``on_leave`` runs once the next node is validated, rendered and
+    its actions registered, before its pre-actions; ``on_enter`` runs once
+    the node is current and its context and tools are queued, before the
+    ``on_node_entered`` handlers. Re-entering the current node runs both. A
+    hook that raises is logged and the entry carries on. If the entry fails
+    after ``on_leave`` ran, the flow stays at that node and runs it again
+    when it does leave. Nothing runs ``on_leave`` when the call ends.
+
+    The entry waits for its hooks, so they must be quick and start a task for
+    slow work. A task started during an entry counts as part of it until the
+    entry ends, so start background work that may change the node later in a
+    fresh :class:`contextvars.Context`::
+
+        flow_manager.worker.create_task(watch(flow_manager), context=contextvars.Context())
+
     Event handlers available:
 
     - on_node_entered: Called each time the flow enters a node, including the
@@ -292,6 +313,9 @@ class FlowManager(BaseObject):
         self._current_node: str | None = None
         # A new object for each node entered, so a visit is told from a later one.
         self._visit: object | None = None
+        # The current node as its code was handed it, and its on_leave hooks.
+        self._here: FlowNode | None = None
+        self._leave_hooks: list[Callable[..., Awaitable[Any]]] = []
 
         # Node changes are made one at a time; see _change_node.
         self._node_change_lock = asyncio.Lock()
@@ -830,26 +854,22 @@ class FlowManager(BaseObject):
         Used to manually transition between nodes in a flow. Cancelling the
         call doesn't stop the change; the pipeline finishing does.
 
-        Node changes are made one at a time. A call made while another node is
-        being entered waits for that entry to finish, its post-actions
-        included, and returns once its own node is entered.
+        Node changes are made one at a time: a call made while another node is
+        being entered waits for that entry, post-actions included, and returns
+        once its own node is entered.
 
-        A call made by the code entering a node (a pre- or post-action, an
+        A call from the code entering a node (a pre- or post-action, a hook, an
         ``on_node_entered`` handler, or a task one of them started) returns at
-        once: the change is kept and made right after the entry in progress,
-        so ``current_node`` hasn't changed yet when the call returns, and an
-        error entering the node is raised to whoever asked for the entry in
-        progress. If that code asks more than once, the last change asked for
-        wins. A change asked for before the node's LLM run is queued, by a
-        pre-action or an ``on_node_entered`` handler, takes the place of that
-        run, which the node gets after all if the change fails. Once 32 nodes
-        in a row have been entered this way without an LLM run, the next kept
-        change fails, as a loop.
+        once, before ``current_node`` changes, and the change is made right
+        after that entry; the last one asked for wins, and an error entering
+        its node is raised to whoever asked for the entry in progress. One
+        asked for before the node's LLM run is queued replaces that run, which
+        the node gets back if the change fails. After 32 nodes in a row are
+        entered without an LLM run, the next kept change fails as a loop.
 
-        The handler of a ``function`` action never waits for the change it
-        asks for, since entering a node waits for ongoing actions, the
-        handler's own among them. A node being entered keeps the change as
-        above; with none, the change is made once the handler has ended.
+        A ``function`` action's handler never waits for the change it asks
+        for, since entering a node waits for the handler's own action: a node
+        being entered keeps it, or else it is made once the handler ends.
 
         Args:
             node_config: Configuration for the new node.
@@ -1005,15 +1025,17 @@ class FlowManager(BaseObject):
         """Set up a new conversation node and transition to it.
 
         Handles the complete node transition process in the following order:
-        1. Execute pre-actions (if any)
-        2. Set up messages (role and task)
-        3. Register node functions
-        4. Update LLM context with messages and tools
-        5. Update state (current node and functions)
-        6. Call ``on_node_entered`` handlers and tell an RTVI client
-        7. Trigger LLM completion with new context, unless a node change
+        1. Run the ``on_leave`` hooks of the node being left
+        2. Execute pre-actions (if any)
+        3. Set up messages (role and task)
+        4. Register node functions
+        5. Update LLM context with messages and tools
+        6. Update state (current node and functions)
+        7. Run the node's ``on_enter`` hooks
+        8. Call ``on_node_entered`` handlers and tell an RTVI client
+        9. Trigger LLM completion with new context, unless a node change
            asked for during this entry is to follow it
-        8. Execute post-actions (if any)
+        10. Execute post-actions (if any)
 
         Args:
             node_id: Identifier for the new node.
@@ -1055,6 +1077,10 @@ class FlowManager(BaseObject):
             ]:
                 for action in action_list:
                     self._register_action_from_config(action)
+
+            # Only now that the node can be entered is the node being left told.
+            if self._leave_hooks and self._here is not None:
+                await self._run_hooks("on_leave", self._leave_hooks, self._here)
 
             # Execute pre-actions if any
             if pre_actions := node_config.get("pre_actions"):
@@ -1128,7 +1154,11 @@ class FlowManager(BaseObject):
             self._visit = object()
             self._current_functions = new_functions
             self._current_function_metadata = new_function_metadata
+            self._here = flow_node
+            self._leave_hooks = node_config.get("on_leave", [])
 
+            if enter_hooks := node_config.get("on_enter"):
+                await self._run_hooks("on_enter", enter_hooks, flow_node)
             await self._call_event_handler("on_node_entered", entered)
             await self._worker.queue_frame(
                 RTVIFlowNodeEnteredFrame(data=self._node_entered_data(entered))
@@ -1157,6 +1187,17 @@ class FlowManager(BaseObject):
         except Exception as e:
             logger.error(f"Error setting node {node_id}: {str(e)}")
             raise FlowError(f"Failed to set node {node_id}: {str(e)}") from e
+
+    async def _run_hooks(
+        self, which: str, hooks: list[Callable[..., Awaitable[Any]]], node: FlowNode
+    ) -> None:
+        """Run a node's hooks in order, each handed ``node``; one that raises is logged."""
+        for hook in hooks:
+            try:
+                await _wrap_hook(hook).invoke({}, self, node=node)
+            except Exception as e:
+                name = getattr(hook, "__name__", repr(hook))
+                logger.error(f"{self}: node '{node.name}' {which} hook '{name}' failed: {e}")
 
     def _schedule_deferred_post_actions(self, post_actions: list[ActionConfig]) -> None:
         self._action_manager.schedule_deferred_post_actions(post_actions=post_actions)
@@ -1311,6 +1352,7 @@ class FlowManager(BaseObject):
         1. Required fields (task_messages) are present.
         2. Each function is either a ``FlowsFunctionSchema`` or a valid direct
            function.
+        3. Each ``on_enter`` and ``on_leave`` hook is a valid hook.
 
         Args:
             node_id: Identifier for the node being validated.
@@ -1336,3 +1378,6 @@ class FlowManager(BaseObject):
                     f"Invalid function format in node '{node_id}'. "
                     "Use FlowsFunctionSchema or direct functions."
                 )
+
+        for hook in [*config.get("on_enter", []), *config.get("on_leave", [])]:
+            _wrap_hook(hook)
