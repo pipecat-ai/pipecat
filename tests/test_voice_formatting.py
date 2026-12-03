@@ -1138,6 +1138,30 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "ten dollars to twenty dollars or 5 to ten percent",
         )
 
+    async def test_currency_codes(self):
+        # "Rs" and "INR" are how Indian amounts are written when no symbol is available.
+        self.assertEqual(await expand_currency("Rs 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs. 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs.500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("INR 500", "*"), "five hundred rupees")
+
+    async def test_currency_code_scales_and_subunits(self):
+        self.assertEqual(await expand_currency("Rs 2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("Rs 2.5 lakh", "*"), "two point five lakh rupees")
+        self.assertEqual(
+            await expand_currency("INR 42.50", "*"), "forty-two rupees and fifty paise"
+        )
+
+    async def test_currency_code_must_start_a_word(self):
+        # A code inside a word is not a currency: "Rs" in "cars" or "MINR".
+        for text in ("cars 500", "MINR 500", "Mrs 500"):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), text)
+
+    async def test_currency_code_range_and_minus(self):
+        self.assertEqual(await expand_currency("Rs 10-Rs 20", "*"), "ten rupees to twenty rupees")
+        self.assertEqual(await expand_currency("-Rs 5", "*"), "minus five rupees")
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):
