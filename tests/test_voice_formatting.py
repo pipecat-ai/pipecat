@@ -658,6 +658,17 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("Add 200g of flour", "*"), "Add 200 grams of flour")
         self.assertEqual(await expand_units("Buy 2L of milk", "*"), "Buy 2 liters of milk")
 
+    async def test_decimal_without_leading_zero(self):
+        # ".1km" is "0.1km": a decimal, so the unit takes the plural.
+        cases = {
+            "only .1km left": "only 0.1 kilometers left",
+            ".5 kg of flour": "0.5 kilograms of flour",
+            "-.5°C": "minus 0.5 degrees Celsius",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), expected)
+
 
 class TestExpandUnitsSingular(unittest.IsolatedAsyncioTestCase):
     """A quantity of exactly one takes the singular form of the unit."""
@@ -1333,6 +1344,7 @@ class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
             "2.0km left": "two point zero kilometers left",
             "1.5km left": "one point five kilometers left",
             "1.0hz tone": "one point zero hertz tone",
+            ".1km left": "zero point one kilometers left",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):

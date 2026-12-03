@@ -11,19 +11,19 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
+from pipecat.utils.text.transforms._leading_zero import missing_zero
 from pipecat.utils.text.transforms._minus import minus_before, say_minus
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # Matches integers and decimals, with optional thousand separators. A dotted
 # sequence such as a version ("1.2.3") or an IP address is not a decimal, and a
 # clock time ("9:05") or ratio ("3:1") is not two numbers, so no part of either
-# matches. A decimal may omit its leading zero (".5"), as long as the dot is not
-# glued to a word or another number.
-_NUMBER_RE = re.compile(
-    r"(?<!\d[.:])(?:\b(\d{1,3}(?:,\d{3})*|\d+)|(?<![\w.])(?=\.\d))(?:\.(\d+))?\b(?![.:]\d)"
-)
+# matches.
+_NUMBER_RE = re.compile(r"(?<!\d[.:])\b(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b(?![.:]\d)")
 
-_NEGATIVE_NUMBER_RE = minus_before(r"\.?\d")
+_MISSING_ZERO_RE = missing_zero(r"\b(?![.:]\d)")
+
+_NEGATIVE_NUMBER_RE = minus_before(r"\d")
 
 
 def expand_numbers(
@@ -38,7 +38,9 @@ def expand_numbers(
     numbers as words regardless of magnitude.
 
     Decimals are read as the whole part followed by their fractional digits, one at a
-    time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``).
+    time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``). A
+    decimal written without its leading zero reads as if it had one (``".5"`` →
+    ``"zero point five"``).
 
     Args:
         digit_cutoff: Numbers larger than this value are read digit-by-digit,
@@ -56,13 +58,11 @@ def expand_numbers(
     """
 
     def _num_to_words(match: re.Match) -> str:
-        # A decimal without a leading zero (".5") has no whole part.
-        written_whole = match.group(1) or "0"
-        whole_str = written_whole.replace(",", "")
+        whole_str = match.group(1).replace(",", "")
         frac_str = match.group(2)
         whole = int(whole_str)
         # Thousand separators mark a quantity ("5,000 people"), never an ID or a year.
-        grouped = whole_str != written_whole
+        grouped = whole_str != match.group(1)
 
         if digit_cutoff is not None and whole > digit_cutoff and not grouped:
             result = " ".join(whole_str)
@@ -81,6 +81,7 @@ def expand_numbers(
         return num2words(whole, lang="en")
 
     async def _transform(text: str, text_type: str | TextType) -> str:
+        text = _MISSING_ZERO_RE.sub("0", text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text)
         return _NUMBER_RE.sub(_num_to_words, text)
 

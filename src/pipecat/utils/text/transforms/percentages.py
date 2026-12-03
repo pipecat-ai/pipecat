@@ -14,11 +14,13 @@ from num2words import num2words
 
 from pipecat.frames.frames import TextType
 from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.text.transforms._leading_zero import missing_zero
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
-# Matches integers and decimals, with optional thousand separators. A decimal may
-# omit its leading zero (".5%"), as long as the dot is not glued to a word.
-_PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+|(?<![\w.])(?=\.\d))(?:\.(\d+))?\s*%")
+# Matches integers and decimals, with optional thousand separators.
+_PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
+
+_MISSING_ZERO_RE = missing_zero(r"\s*%")
 
 # A range such as "5-10%" or "5 – 10%": the dash becomes "to". The first number must not be
 # glued to a word or another dash ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or
@@ -28,7 +30,7 @@ _PERCENT_RANGE_RE = re.compile(
 )
 
 # A minus sign in front of a percentage, not a hyphen joined to a preceding word or number.
-_NEGATIVE_PERCENT_RE = re.compile(r"(?<![\w.,%/+])[-−](?=(?:\d[\d,]*(?:\.\d+)?|\.\d+)\s*%)")
+_NEGATIVE_PERCENT_RE = re.compile(r"(?<![\w.,%/+])[-−](?=\d[\d,]*(?:\.\d+)?\s*%)")
 
 
 @overload
@@ -90,8 +92,7 @@ def expand_percentages(
 
 def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
     def _percent_to_words(match: re.Match) -> str:
-        # A decimal without a leading zero (".5%") has no whole part.
-        whole_str = match.group(1).replace(",", "") or "0"
+        whole_str = match.group(1).replace(",", "")
         frac_str = match.group(2)
         if frac_str and read_trailing_zeros:
             number_str = f"{num2words(int(whole_str), lang='en')} point " + " ".join(
@@ -103,6 +104,7 @@ def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
         return f"{number_str} percent"
 
     async def _transform(text: str, text_type: str | TextType) -> str:
+        text = _MISSING_ZERO_RE.sub("0", text)
         text = _PERCENT_RANGE_RE.sub(lambda m: f"{m.group(1).rstrip()} to ", text)
         text = _NEGATIVE_PERCENT_RE.sub("minus ", text)
         return _PERCENT_RE.sub(_percent_to_words, text)
