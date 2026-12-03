@@ -54,13 +54,14 @@ it in one or two plain sentences."""
 
 @tool_options(cancel_on_interruption=False)
 async def get_current_weather(params: FunctionCallParams, location: str):
-    """Get the current weather in a place. Takes a few seconds.
+    """Get the current weather in a place. Takes about fifteen seconds.
 
     Args:
         location: The city, e.g. "Lisbon".
     """
-    await asyncio.sleep(5)
-    await params.result_callback({"location": location, "conditions": "sunny", "celsius": 24})
+    # Long enough for the wait reassurance to speak while the backend works.
+    await asyncio.sleep(15)
+    await params.result_callback({"location": location, "conditions": "sunny", "fahrenheit": 75})
 
 
 async def bot(runner_args: RunnerArguments):
