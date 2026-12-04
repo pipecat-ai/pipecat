@@ -59,7 +59,10 @@ class TestSimpleTextAggregator(unittest.IsolatedAsyncioTestCase):
             assert results == ["1. The morning sun warmed the quiet street.", "\n2. Birds sang."]
 
     async def test_emphasis_closer(self):
-        text = "**Great question!** Let me explain. I loved *Oklahoma!*. It was great. _Really?_"
+        text = (
+            "**Great question!** Let me explain. **Note: _this matters!_** "
+            "I loved *Oklahoma!*. It was great. _Really?_"
+        )
         for chunk_size in (1, 3, len(text)):
             aggregator = SimpleTextAggregator()
             results = []
@@ -68,6 +71,7 @@ class TestSimpleTextAggregator(unittest.IsolatedAsyncioTestCase):
             assert results == [
                 "**Great question!**",
                 "Let me explain.",
+                "**Note: _this matters!_**",
                 "I loved *Oklahoma!*.",
                 "It was great.",
             ]

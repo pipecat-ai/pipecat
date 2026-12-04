@@ -11,11 +11,14 @@ until it finds an end-of-sentence marker, making it suitable for basic TTS
 text processing scenarios.
 """
 
-import re
 from collections.abc import AsyncIterator
 from enum import Enum, auto
 
-from pipecat.utils.string import SENTENCE_ENDING_PUNCTUATION, match_endofsentence
+from pipecat.utils.string import (
+    SENTENCE_ENDING_PUNCTUATION,
+    match_endofsentence,
+    open_emphasis_runs,
+)
 from pipecat.utils.text.base_text_aggregator import Aggregation, BaseTextAggregator, TextType
 
 
@@ -193,11 +196,11 @@ class SimpleTextAggregator(BaseTextAggregator):
             case _LookaheadState.AWAITING_CHARACTER:
                 if char.isspace() or is_punctuation:
                     return False
-                # Wait for the rest of a closing marker ("**Hi!**") while a span may be open.
+                # Wait for the rest of a closing marker ("**Hi!**") while a span is open.
                 if (
                     char in "*_"
                     and not self._text[-2:-1].isspace()
-                    and re.search(r"(?:^|\s)[*_]", self._text[:-1])
+                    and open_emphasis_runs(self._text[:-1])
                 ):
                     return False
                 self._lookahead_state = (
