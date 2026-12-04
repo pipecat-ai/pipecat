@@ -71,7 +71,7 @@ Full STT + LLM + TTS voice agent pipelines showcasing different speech service p
 
 ### [`voice-agent/`](./voice-agent/)
 
-Voice bots built with `VoiceAgent`, which builds the pipeline and chooses good defaults (VAD, turn detection, noise reduction): with a backend for slow work, with several agents handing the conversation between them, and with recording, a transcript and a tool to end the call.
+Voice bots built with `VoiceAgent`: describe the agent and it builds the pipeline, filling in what isn't given with the settings Pipecat recommends (VAD, turn detection, noise reduction). The examples show it on its own, with a backend for slow work, with several agents handing the conversation between them, and with recording, a transcript and a tool to end the call.
 
 ### [`function-calling/`](./function-calling/)
 

@@ -4,13 +4,12 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Voice agents: a pipeline worker that builds a voice bot with good defaults.
+"""Voice agents: describe the agent and VoiceAgent builds the pipeline.
 
-:class:`VoiceAgent` takes the services and the transport, builds the pipeline,
-and chooses defaults for what it isn't given, logging each choice with its
-reason. It is configured through sections (:class:`CascadeServices`,
-:class:`FirstTurn`, :class:`Turns`, :class:`Features`), each grouping what
-belongs together, and reports what happens through its events.
+:class:`VoiceAgent` takes the transport, the services and the agent's sections
+(:class:`FirstTurn`, :class:`Turns`, :class:`Features`), builds the voice
+pipeline, and fills in what isn't given with the settings Pipecat recommends,
+logging each choice with its reason. It reports what happens through its events.
 """
 
 from pipecat.agents.config import (

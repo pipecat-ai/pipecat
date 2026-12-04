@@ -81,8 +81,9 @@ class VoiceAgent(PipelineWorker):
                                             ⇅
                               active agents (llm → tts)
 
-    The agent chooses good defaults for what it isn't given and logs each
-    choice with its reason when it's created; anything given explicitly wins.
+    Describe the agent and it builds the pipeline. What isn't given is filled
+    in with the settings Pipecat recommends, and each choice is logged with its
+    reason when the agent is created; anything given explicitly wins.
     It is configured through its sections (``services``, ``first_turn``,
     ``turns``, ``features``) and reports what happens through its events.
 
