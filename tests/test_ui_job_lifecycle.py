@@ -708,6 +708,40 @@ class TestBaseUIWorkerJobGroups(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_cancel_while_announcing_ui_group_cleans_up_without_orphan_completed(self):
+        for make_worker in (_make_solo_worker, _make_solo_base_worker):
+            worker = await make_worker()
+            sent = []
+            announcing = asyncio.Event()
+
+            async def _ready(names):
+                fut = asyncio.get_running_loop().create_future()
+                fut.set_result(None)
+                return fut
+
+            async def _send_bus_message(message, announcing=announcing, sent=sent):
+                if isinstance(message, BusUIJobGroupStartedMessage):
+                    announcing.set()
+                    await asyncio.Event().wait()
+                sent.append(message)
+
+            worker._wait_workers_ready = _ready  # type: ignore[method-assign]
+            worker.send_bus_message = _send_bus_message  # type: ignore[method-assign]
+
+            task = asyncio.create_task(worker.create_job_group_and_request_job(["w1"]))
+            await asyncio.wait_for(announcing.wait(), timeout=2.0)
+
+            self.assertEqual(len(worker._job_groups), 1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            self.assertEqual(len(worker._job_groups), 0)
+            self.assertEqual(
+                [type(m).__name__ for m in sent],
+                ["BusJobRequestMessage", "BusJobCancelMessage"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

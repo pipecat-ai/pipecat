@@ -1002,13 +1002,15 @@ class BaseWorker(BaseObject, BusSubscriber):
             # rest of this method, leaving the group's waiter blocked forever.
             if group.timeout_task and group.timeout_task is not asyncio.current_task():
                 await self.cancel_task(group.timeout_task)
-            for worker_name in group.worker_names:
-                await self.send_bus_message(
-                    BusJobCancelMessage(
-                        source=self.name, target=worker_name, job_id=job_id, reason=reason
+            try:
+                for worker_name in group.worker_names:
+                    await self.send_bus_message(
+                        BusJobCancelMessage(
+                            source=self.name, target=worker_name, job_id=job_id, reason=reason
+                        )
                     )
-                )
-            group.fail(reason)
+            finally:
+                group.fail(reason)
 
     async def request_cancel_job_group(self, job_id: str, *, reason: str | None = None) -> bool:
         """Honor an externally requested cancellation, if the group allows it.
@@ -1107,13 +1109,28 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         group = self._create_job_group(worker_names, params=group_params)
 
-        for worker_name in worker_names:
-            await self._send_job_request(
-                worker_name,
-                group.job_id,
-                job_name=group_params.name,
-                payload=group_params.payload,
-            )
+        try:
+            for worker_name in worker_names:
+                await self._send_job_request(
+                    worker_name,
+                    group.job_id,
+                    job_name=group_params.name,
+                    payload=group_params.payload,
+                )
+        except BaseException:
+            # Shield cleanup so a cancelled requester still removes the group,
+            # stops its timeout task, and cancels any requests already sent.
+            # Call BaseWorker.cancel_job_group directly so subclasses (e.g. UI
+            # workers) do not emit completion events before announcing start.
+            try:
+                await asyncio.shield(
+                    BaseWorker.cancel_job_group(self, group.job_id, reason="job request cancelled")
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"Worker '{self}': failed to cancel job group '{group.job_id}': {exc}"
+                )
+            raise
 
         return group
 

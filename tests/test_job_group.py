@@ -779,6 +779,113 @@ class TestJobContext(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(response_msgs), 1)
         self.assertEqual(response_msgs[0].status, JobStatus.CANCELLED)
 
+    async def test_cancel_during_job_request_send_cleans_up_group_and_timeout(self):
+        """Cancelling a requester while its job request is in flight closes the group."""
+        sending = asyncio.Event()
+        release = asyncio.Event()
+        sent = []
+        original_send = self.bus.send
+
+        async def gated_send(message):
+            if isinstance(message, BusJobRequestMessage):
+                sending.set()
+                await release.wait()
+            sent.append(message)
+            return await original_send(message)
+
+        self.bus.send = gated_send
+
+        parent = StubTask("parent")
+        worker = StubTask("worker")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, worker)
+
+        async def ask():
+            async with parent.job("worker", params=JobParams(timeout=5.0)):
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(ask())
+        await asyncio.wait_for(sending.wait(), timeout=2.0)
+
+        self.assertEqual(len(parent.job_groups), 1)
+        group = next(iter(parent.job_groups.values()))
+        timeout_task = group.timeout_task
+        self.assertIsNotNone(timeout_task)
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(len(parent.job_groups), 0)
+        self.assertTrue(timeout_task.done())
+        cancel_msgs = [m for m in sent if isinstance(m, BusJobCancelMessage)]
+        self.assertEqual(len(cancel_msgs), 1)
+        self.assertEqual(cancel_msgs[0].target, "worker")
+
+    async def test_cancel_during_second_worker_send_cancels_first_worker(self):
+        """Cancelling mid-dispatch cancels workers that already received the request."""
+        sending_w2 = asyncio.Event()
+        release_w2 = asyncio.Event()
+        original_send = self.bus.send
+
+        async def gated_send(message):
+            if isinstance(message, BusJobRequestMessage) and message.target == "w2":
+                sending_w2.set()
+                await release_w2.wait()
+            return await original_send(message)
+
+        self.bus.send = gated_send
+
+        parent = StubTask("parent")
+        w1 = SlowWorkerTask("w1")
+        w2 = SlowWorkerTask("w2")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, w1)
+        await setup_task(self.bus, self.registry, w2)
+
+        async def ask():
+            async with parent.job_group("w1", "w2"):
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(ask())
+        await asyncio.wait_for(w1.started.wait(), timeout=2.0)
+        await asyncio.wait_for(sending_w2.wait(), timeout=2.0)
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(parent.job_groups), 0)
+        self.assertTrue(w1.was_cancelled)
+        self.assertFalse(w2.started.is_set())
+
+    async def test_send_error_during_job_request_cleans_up_and_reraises(self):
+        """A bus error mid-dispatch cancels the group and re-raises the original error."""
+        original_send = self.bus.send
+
+        async def failing_send(message):
+            if isinstance(message, BusJobRequestMessage) and message.target == "w2":
+                raise RuntimeError("bus disconnected")
+            return await original_send(message)
+
+        self.bus.send = failing_send
+
+        parent = StubTask("parent")
+        w1 = SlowWorkerTask("w1")
+        w2 = SlowWorkerTask("w2")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, w1)
+        await setup_task(self.bus, self.registry, w2)
+
+        with self.assertRaisesRegex(RuntimeError, "bus disconnected"):
+            async with parent.job_group("w1", "w2", params=JobGroupParams(timeout=5.0)):
+                await asyncio.Event().wait()
+
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(parent.job_groups), 0)
+        self.assertTrue(w1.was_cancelled)
+
 
 if __name__ == "__main__":
     unittest.main()

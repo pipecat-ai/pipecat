@@ -13,6 +13,7 @@
     removed in 2.0.0.
 """
 
+import asyncio
 import time
 
 from loguru import logger
@@ -87,17 +88,28 @@ class BaseUIWorker(BaseWorker):
             The created ``JobGroup``.
         """
         group = await super().create_job_group_and_request_job(worker_names, **kwargs)
-        await self.send_bus_message(
-            BusUIJobGroupStartedMessage(
-                source=self.name,
-                target=None,
-                job_id=group.job_id,
-                workers=list(group.worker_names),
-                label=group.label,
-                cancellable=group.cancellable,
-                at=int(time.time() * 1000),
+        try:
+            await self.send_bus_message(
+                BusUIJobGroupStartedMessage(
+                    source=self.name,
+                    target=None,
+                    job_id=group.job_id,
+                    workers=list(group.worker_names),
+                    label=group.label,
+                    cancellable=group.cancellable,
+                    at=int(time.time() * 1000),
+                )
             )
-        )
+        except BaseException:
+            try:
+                await asyncio.shield(
+                    super().cancel_job_group(group.job_id, reason="job request cancelled")
+                )
+            except Exception as exc:
+                logger.warning(
+                    f"Worker '{self}': failed to cancel job group '{group.job_id}': {exc}"
+                )
+            raise
         return group
 
     async def cancel_job_group(self, job_id: str, *, reason: str | None = None) -> None:
