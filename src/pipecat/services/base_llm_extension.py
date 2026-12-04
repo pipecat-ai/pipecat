@@ -32,7 +32,7 @@ class LLMExtensionTool:
     Parameters:
         schema: The tool, carrying its handler.
         cancel_on_interruption: Whether a call of the tool is cancelled when
-            the user interrupts; ``False`` makes it an asynchronous tool.
+            the user interrupts.
         announce_call_start: Whether the service announces a call of the tool
             when it starts, with its ``on_function_calls_started`` event and
             a ``FunctionCallsStartedFrame``, as it does for an application's
@@ -41,11 +41,19 @@ class LLMExtensionTool:
             the pipeline need not hear about. Either way, the call's
             ``FunctionCallInProgressFrame`` and ``FunctionCallResultFrame``
             are pushed, and the call and its result go into the context.
+        run_in_background: Whether the conversation continues while a call of
+            the tool runs (asynchronous execution). Defaults to ``None``, which
+            resolves to ``not cancel_on_interruption``.
     """
 
     schema: FunctionSchema
     cancel_on_interruption: bool = True
     announce_call_start: bool = False
+    run_in_background: bool | None = None
+
+    def __post_init__(self):
+        if self.run_in_background is None:
+            self.run_in_background = not self.cancel_on_interruption
 
 
 class BaseLLMExtension(BaseObject):

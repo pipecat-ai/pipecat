@@ -210,9 +210,8 @@ class FunctionCallObserver(BaseObserver):
                     tool_call_id=frame.tool_call_id,
                     timestamp=at,
                     group_id=frame.group_id,
-                    # A call that survives an interruption is one the
-                    # conversation was never waiting on.
-                    blocking=frame.cancel_on_interruption,
+                    # A background call does not hold the conversation while it runs.
+                    blocking=not frame.run_in_background,
                     arguments=frame.arguments if self._include_arguments else None,
                     started_at=self._started_at.pop(frame.tool_call_id, None),
                 )

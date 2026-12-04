@@ -297,6 +297,7 @@ def tool_options(
     cancel_on_interruption: bool = True,
     timeout_secs: float | None = None,
     cancellable_by_llm: bool = False,
+    run_in_background: bool | None = None,
 ):
     """Configure a handler's call options.
 
@@ -320,6 +321,10 @@ def tool_options(
         async def end_call(params, reason: str):
             ...
 
+        @tool_options(cancel_on_interruption=False, run_in_background=False)
+        async def save_state(params, value: str):
+            ...
+
     Args:
         fn: The function to decorate (when used without arguments).
         cancel_on_interruption: Whether to cancel this function call when an
@@ -328,13 +333,20 @@ def tool_options(
             it is cancelled. Defaults to None (uses the LLM service default).
         cancellable_by_llm: Whether the LLM may cancel this call once it is running,
             by calling the ``cancel_<name>`` tool advertised alongside it. Only
-            meaningful together with ``cancel_on_interruption=False``: a
-            synchronous call blocks the LLM until it returns, so there is no
+            meaningful for background calls (``run_in_background=True``, or
+            ``cancel_on_interruption=False`` when ``run_in_background`` is omitted):
+            a synchronous call blocks the LLM until it returns, so there is no
             moment at which it could ask for the call to stop. What decides it is
             duration: the LLM reaches the cancel tool a few seconds in at best, so
             work that finishes before then can't be stopped whatever it costs.
             Every tool that opts in also adds a tool for the LLM to weigh.
             Defaults to False.
+        run_in_background: Whether the conversation continues while this call
+            runs (asynchronous execution with the async-tool context protocol).
+            Set ``False`` alongside ``cancel_on_interruption=False`` for fast
+            calls that must survive interruptions without injecting async-tool
+            instructions or envelopes into the context. Defaults to ``None``
+            (derived as ``not cancel_on_interruption`` when registered).
 
     Returns:
         The decorated function, unchanged except for pipecat call-option metadata
@@ -346,6 +358,7 @@ def tool_options(
         fn._pipecat_cancel_on_interruption = cancel_on_interruption
         fn._pipecat_timeout_secs = timeout_secs
         fn._pipecat_cancellable_by_llm = cancellable_by_llm
+        fn._pipecat_run_in_background = run_in_background
         return fn
 
     if fn is not None:

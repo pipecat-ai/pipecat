@@ -113,6 +113,7 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         cancel_on_interruption: bool | None = None,
         timeout_secs: float | None = None,
         cancellable_by_llm: bool | None = None,
+        run_in_background: bool | None = None,
     ):
         """Register a function handler for LLM function calls, on all LLMs, active or not.
 
@@ -127,8 +128,13 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
             timeout_secs: Optional timeout in seconds for the function call.
             cancellable_by_llm: Whether the LLM may cancel this call while it runs,
                 through the ``cancel_<name>`` tool advertised alongside it. Pair it
-                with ``cancel_on_interruption=False``. Defaults to ``None`` (fall
+                with ``run_in_background=True`` (or ``cancel_on_interruption=False``
+                when ``run_in_background`` is omitted). Defaults to ``None`` (fall
                 back to the ``@tool_options`` decorator value, then to False).
+            run_in_background: Whether the conversation continues while this call
+                runs (asynchronous execution). Defaults to ``None`` (fall back to
+                the ``@tool_options`` decorator value, then to
+                ``not cancel_on_interruption``).
         """
         for llm in self.llms:
             llm.register_function(
@@ -137,6 +143,7 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
                 cancel_on_interruption=cancel_on_interruption,
                 timeout_secs=timeout_secs,
                 cancellable_by_llm=cancellable_by_llm,
+                run_in_background=run_in_background,
             )
 
     @deprecated(

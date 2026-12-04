@@ -29,7 +29,8 @@ if TYPE_CHECKING:
 class AsyncToolLLMExtension(BaseLLMExtension):
     """Teaches the model about its asynchronous tools, and gives it a cancel tool for each it may stop.
 
-    An asynchronous tool (``cancel_on_interruption=False``) keeps running after
+    An asynchronous tool (``run_in_background=True``, which is also the default
+    when ``cancel_on_interruption=False``) keeps running after
     the model has replied, and its result arrives later. While any is
     registered, the extension adds the guidance on such tools to the system
     instruction. A tool registered with ``cancellable_by_llm=True`` gets a
@@ -85,7 +86,7 @@ class AsyncToolLLMExtension(BaseLLMExtension):
             The cancel tools.
         """
         self._has_async_tools = any(
-            name not in self._cancel_tool_names and not item.cancel_on_interruption
+            name not in self._cancel_tool_names and bool(item.run_in_background)
             for name, item in registered.items()
         )
         wanted = {

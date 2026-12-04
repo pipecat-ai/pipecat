@@ -1984,14 +1984,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
     def has_synchronous_function_calls_in_progress(self) -> bool:
         """Whether a synchronous call is in flight, one whose result the model waits for.
 
-        A synchronous call leaves the context without its result until it
-        returns, so the model cannot run in the meantime; an asynchronous one
-        (``cancel_on_interruption=False``) has a placeholder result in the
-        context and the model runs on. A call announced but not yet started
-        counts as synchronous.
+        A synchronous call (``run_in_background=False``) leaves the context
+        without its result until it returns, so the model cannot run in the
+        meantime; a background one (``run_in_background=True``) has a
+        placeholder result in the context and the model runs on. A call
+        announced but not yet started counts as synchronous.
         """
         return any(
-            frame is None or frame.cancel_on_interruption
+            frame is None or not frame.run_in_background
             for frame in self._function_calls_in_progress.values()
         )
 
@@ -2327,7 +2327,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             }
         )
 
-        is_async = not frame.cancel_on_interruption
+        is_async = bool(frame.run_in_background)
         if is_async:
             self._context.add_message(async_tool_messages.build_started_message(frame.tool_call_id))
         else:
@@ -2512,7 +2512,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # settled with a developer message, the same channel its results use,
         # whether or not the conversation moved on, since the notice says the
         # call did not complete and asks for the user to be told.
-        if function_call.cancel_on_interruption:
+        if not function_call.run_in_background:
             self._update_function_call_result(frame.function_name, frame.tool_call_id, "CANCELLED")
         else:
             self._context.add_message(
@@ -2792,7 +2792,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
     def _is_deferred(self, in_progress_frame: FunctionCallInProgressFrame) -> bool:
         """Whether a call's final result must be delivered as a deferred message.
 
-        An async call (``cancel_on_interruption=False``) whose result arrives
+        An async call (``run_in_background=True``) whose result arrives
         before the conversation moved on is indistinguishable from a synchronous
         one, and settles in place: its "started" placeholder becomes the tool
         result, and the LLM sees an ordinary call. The context alone decides.
@@ -2814,7 +2814,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         Returns:
             True when the result goes into a developer message.
         """
-        if in_progress_frame.cancel_on_interruption:
+        if not in_progress_frame.run_in_background:
             return False
         tool_call_id = in_progress_frame.tool_call_id
         after_placeholder = False

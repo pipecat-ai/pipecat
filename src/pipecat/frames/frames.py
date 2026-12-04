@@ -1081,7 +1081,8 @@ class FunctionCallResultProperties:
         on_context_updated: Callback to execute when context is updated.
         is_final: Whether this is the final result for the function call. When
             ``False`` the result is treated as an intermediate update. Defaults to ``True``.
-            Only meaningful for async function calls (``cancel_on_interruption=False``).
+            Only meaningful for background function calls (``run_in_background=True``,
+            which is also the default when ``cancel_on_interruption=False``).
             A speech-to-speech service takes one output per call, so it puts an
             intermediate result to its model some other way — a conversation
             item, a text event, a response that keeps the call open — and
@@ -1908,7 +1909,7 @@ class BackgroundWorkStartedFrame(SystemFrame):
     """Background work has started: work the bot runs without blocking the conversation.
 
     Broadcast by the component that starts the work, e.g. ``LLMService`` for
-    an asynchronous function call (``cancel_on_interruption=False``) and
+    a background function call (``run_in_background=True``) and
     ``BackendConnector`` for a task delegated to an ``LLMWithBackend``
     backend, with a :class:`BackgroundWorkFinishedFrame` carrying the same
     ``work_id`` once the work is over. Anything else that dispatches such
@@ -2863,14 +2864,17 @@ class FunctionCallInProgressFrame(ControlFrame):
         tool_call_id: Unique identifier for this function call.
         arguments: Arguments passed to the function.
         cancel_on_interruption: Whether to cancel this call if interrupted.
-            When ``False`` the call is treated as asynchronous: the
-            conversation is not held while it runs, and a result that arrives
-            after the conversation has moved on is injected via a developer
-            message. A result that arrives before then settles in place like
-            a synchronous call's.
         group_id: Identifier shared by all function calls originating from the
             same LLM response batch. Used to determine when the last call in a
             group completes so the LLM can be triggered exactly once.
+        run_in_background: Whether the conversation continues while this call
+            runs (asynchronous execution with the async-tool context protocol).
+            When ``True``, the conversation is not held while it runs and a
+            result that arrives after the conversation has moved on is injected
+            via a developer message (a result arriving before then settles in
+            place). When ``False``, the call blocks inference and settles in
+            place without async-tool envelopes. Defaults to ``None``, which
+            resolves to ``not cancel_on_interruption``.
     """
 
     interruptible: bool = field(default=False, init=False)
@@ -2880,6 +2884,12 @@ class FunctionCallInProgressFrame(ControlFrame):
     arguments: Any
     cancel_on_interruption: bool = False
     group_id: str | None = None
+    run_in_background: bool | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.run_in_background is None:
+            self.run_in_background = not self.cancel_on_interruption
 
 
 @dataclass

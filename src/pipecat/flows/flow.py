@@ -219,6 +219,7 @@ class Flow:
             cancel_on_interruption=wrapper.cancel_on_interruption,
             timeout_secs=wrapper.timeout_secs,
             metadata=ref.metadata,
+            run_in_background=wrapper.run_in_background,
         )
 
     def _build_action(self, action: "FlowConfig.Action", *, where: str, node: str) -> ActionConfig:

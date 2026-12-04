@@ -656,6 +656,7 @@ class FlowManager(BaseObject):
         transition_func = tool_options(
             cancel_on_interruption=tool.cancel_on_interruption,
             timeout_secs=tool.timeout_secs,
+            run_in_background=tool.run_in_background,
         )(await self._create_transition_func(tool.name, handler))
         base = tool.to_function_schema()
         return FunctionSchema(

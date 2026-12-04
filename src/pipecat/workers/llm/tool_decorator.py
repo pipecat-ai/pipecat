@@ -10,7 +10,14 @@ from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.utils.deprecation import warn_deprecated
 
 
-def tool(fn=None, *, cancel_on_interruption=True, timeout_secs=None, timeout=None):
+def tool(
+    fn=None,
+    *,
+    cancel_on_interruption=True,
+    timeout_secs=None,
+    timeout=None,
+    run_in_background=None,
+):
     """Mark a method as a tool.
 
     On ``LLMWorker`` subclasses, decorated methods are automatically
@@ -18,8 +25,9 @@ def tool(fn=None, *, cancel_on_interruption=True, timeout_secs=None, timeout=Non
     included in ``build_tools()``.
 
     This is the worker-flavored variant of ``@tool_options``: it attaches the
-    same ``cancel_on_interruption`` / ``timeout_secs`` call options and additionally
-    marks the method (with ``_pipecat_is_llm_tool``) so the worker collects it from the MRO.
+    same ``cancel_on_interruption`` / ``run_in_background`` / ``timeout_secs``
+    call options and additionally marks the method (with ``_pipecat_is_llm_tool``)
+    so the worker collects it from the MRO.
 
     Can be used with or without arguments::
 
@@ -29,6 +37,10 @@ def tool(fn=None, *, cancel_on_interruption=True, timeout_secs=None, timeout=Non
 
         @tool(cancel_on_interruption=False, timeout_secs=60)
         async def my_tool(self, params, arg: str):
+            ...
+
+        @tool(cancel_on_interruption=False, run_in_background=False)
+        async def save_note(self, params, note: str):
             ...
 
     Args:
@@ -43,6 +55,11 @@ def tool(fn=None, *, cancel_on_interruption=True, timeout_secs=None, timeout=Non
 
             .. deprecated:: 1.4.0
                 Use ``timeout_secs`` instead. Will be removed in 2.0.0.
+
+        run_in_background: Whether the conversation continues while this tool
+            call runs (asynchronous execution). Defaults to ``None`` (derived
+            as ``not cancel_on_interruption``). Only applies to ``LLMWorker``
+            tools.
     """
     if timeout is not None:
         warn_deprecated(
@@ -55,9 +72,11 @@ def tool(fn=None, *, cancel_on_interruption=True, timeout_secs=None, timeout=Non
             timeout_secs = timeout
 
     def decorator(fn):
-        fn = tool_options(cancel_on_interruption=cancel_on_interruption, timeout_secs=timeout_secs)(
-            fn
-        )
+        fn = tool_options(
+            cancel_on_interruption=cancel_on_interruption,
+            timeout_secs=timeout_secs,
+            run_in_background=run_in_background,
+        )(fn)
         fn._pipecat_is_llm_tool = True
         return fn
 
