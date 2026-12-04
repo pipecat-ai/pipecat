@@ -10,7 +10,8 @@ Provides two TTS services:
 
 - ``OpenAIRealtimeTTSService``: WebSocket-based streaming synthesis using the
   Realtime API.
-- ``OpenAITTSService``: HTTP synthesis using the Speech API.
+- ``OpenAITTSService``: HTTP synthesis using the Speech API. Deprecated, since
+  OpenAI shuts down its Speech API models on January 6, 2027.
 """
 
 import base64
@@ -86,12 +87,21 @@ class OpenAITTSSettings(TTSSettings):
     speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
+@deprecated(
+    "`OpenAITTSService` is deprecated since 1.18.0 and will be removed in 2.0.0. "
+    "Use `OpenAIRealtimeTTSService` instead."
+)
 class OpenAITTSService(TTSService):
     """OpenAI Text-to-Speech service that generates audio from text.
 
     This service uses the OpenAI TTS API to generate PCM-encoded audio at 24kHz.
     Supports multiple voice models and configurable parameters for high-quality
     speech synthesis with streaming audio output.
+
+    .. deprecated:: 1.18.0
+        Use :class:`OpenAIRealtimeTTSService` instead. OpenAI shuts down every
+        Speech API model (``gpt-4o-mini-tts``, ``tts-1`` and ``tts-1-hd``) on
+        January 6, 2027. Will be removed in 2.0.0.
     """
 
     Settings = OpenAITTSSettings
