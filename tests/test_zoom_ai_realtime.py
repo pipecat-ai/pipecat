@@ -655,7 +655,9 @@ async def test_a_retryable_end_reconnects_and_restores_the_conversation(monkeypa
     assert not service._response_active
 
     # In the new session, the conversation so far is created again.
-    service._context = LLMContext(messages=[{"role": "user", "content": "My mug broke."}])
+    service._context_sync._context = LLMContext(
+        messages=[{"role": "user", "content": "My mug broke."}]
+    )
     sent: list[Any] = []
 
     async def _send_client_event(event):

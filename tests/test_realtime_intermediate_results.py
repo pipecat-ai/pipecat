@@ -53,6 +53,19 @@ def _result(call_id: str = "call_1", *, is_final: bool, run_llm: bool = True, re
     )
 
 
+def _run_on_context(service, context: LLMContext):
+    """Put a service in a session that already runs on a context.
+
+    A service built on ``RealtimeContextSync`` keeps its context there. The
+    others keep it themselves.
+    """
+    context_sync = getattr(service, "_context_sync", None)
+    if context_sync is not None:
+        context_sync._context = context
+    else:
+        service._context = context
+
+
 class OpenAIProtocolIntermediateResultsTests:
     """The checks every service speaking the OpenAI realtime protocol answers.
 
@@ -68,7 +81,7 @@ class OpenAIProtocolIntermediateResultsTests:
         self.service.send_client_event = AsyncMock()
         self.service._api_session_ready = True
         self.service._llm_needs_conversation_setup = False
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         # The API is waiting on this call.
         self.service._open_function_calls.add("call_1")
 
