@@ -101,7 +101,8 @@ class OpenAITTSService(TTSService):
     .. deprecated:: 1.18.0
         Use :class:`OpenAIRealtimeTTSService` instead. OpenAI shuts down every
         Speech API model (``gpt-4o-mini-tts``, ``tts-1`` and ``tts-1-hd``) on
-        January 6, 2027. Will be removed in 2.0.0.
+        January 6, 2027. Will be removed in 2.0.0 or in the first release after
+        January 6, 2027, whichever comes first.
     """
 
     Settings = OpenAITTSSettings
