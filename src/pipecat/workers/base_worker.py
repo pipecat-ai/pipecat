@@ -1448,6 +1448,12 @@ class BaseWorker(BaseObject, BusSubscriber):
                 await handler(message)
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            # A handler that raises has to answer, or the requester waits for a
+            # response that never comes: JobParams.timeout defaults to None.
+            logger.error(f"Worker '{self}': job '{job_id}' handler raised: {exc}")
+            if job_id in self._active_jobs:
+                await self.send_job_response(job_id, {"error": str(exc)}, status=JobStatus.ERROR)
         finally:
             self._job_handler_tasks.pop(job_id, None)
 

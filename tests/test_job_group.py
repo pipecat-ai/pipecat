@@ -23,6 +23,7 @@ from pipecat.pipeline.job_context import (
     JobParams,
     JobStatus,
 )
+from pipecat.pipeline.job_decorator import job
 from pipecat.registry import WorkerRegistry
 from pipecat.registry.types import WorkerReadyData
 from pipecat.utils.asyncio.task_manager import TaskManager
@@ -182,6 +183,38 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
         request_msgs = [m for m in sent if isinstance(m, BusJobRequestMessage)]
         self.assertEqual(len(request_msgs), 1)
         self.assertEqual(request_msgs[0].payload, {"data": 1})
+
+    async def test_a_raising_handler_answers_with_an_error(self):
+        """A handler that raises must answer, or the requester waits forever.
+
+        Only CancelledError used to be caught, so any other exception went to
+        TaskManager, which logged it and dropped it: no response reached the
+        requester, and with JobParams.timeout defaulting to None it waited for
+        a response that would never come.
+        """
+
+        class Broken(BaseWorker):
+            @job(name="crash")
+            async def crash(self, message):
+                raise RuntimeError("handler bug")
+
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, Broken("worker"))
+
+        sent = capture_bus(self.bus)
+
+        async def run():
+            async with parent.job("worker", params=JobParams(name="crash")):
+                pass
+
+        with self.assertRaises(JobError):
+            await asyncio.wait_for(run(), timeout=2)
+
+        responses = [m for m in sent if isinstance(m, BusJobResponseMessage)]
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(responses[0].status, JobStatus.ERROR)
+        self.assertIn("handler bug", responses[0].response["error"])
 
     async def test_job_group_raises_on_cancel(self):
         """job_group() raises JobGroupError when group is cancelled."""
