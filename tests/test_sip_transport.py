@@ -269,6 +269,12 @@ async def test_auto_answer_disabled_leaves_call_ringing():
     connection.answer.assert_not_awaited()
 
 
+def test_connection_property_returns_the_connection_given():
+    transport, connection = make_transport()
+
+    assert transport.connection is connection
+
+
 @pytest.mark.asyncio
 async def test_video_params_answer_with_video():
     transport, connection = make_transport(video_in_enabled=True)
@@ -292,6 +298,20 @@ async def test_dtmf_event_and_frame_push():
     frame = transport._input.push_frame.await_args.args[0]
     assert isinstance(frame, InputDTMFFrame)
     assert frame.button.value == "5"
+
+
+@pytest.mark.asyncio
+async def test_sip_info_reaches_the_on_sip_info_handler():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=9, incoming=True)
+    recorded = record_events(transport, ["on_sip_info"])
+    data = {"sessionId": "9", "contentType": "application/json", "body": b'{"event":"hold"}'}
+
+    await connection._call_event_handler("info", data)
+    await settle()
+
+    assert recorded == [("on_sip_info", (data,))]
+    transport._input.push_frame.assert_not_awaited()  # an event only, no frame
 
 
 @pytest.mark.asyncio
@@ -348,6 +368,25 @@ async def test_send_dtmf_method_validated_against_connection_mode():
 
 
 @pytest.mark.asyncio
+async def test_set_hangup_headers_reaches_the_connection_and_reports_errors():
+    transport, connection = make_transport()
+
+    # No call yet: the connection refuses, and the transport reports it.
+    assert "no active call" in await transport.set_hangup_headers({"X-RouteType": "queue"})
+
+    set_active_call(connection, handle=7)
+    connection._answered = True
+    assert await transport.set_hangup_headers({"X-RouteType": "queue"}) is None
+    assert connection._hangup_headers == {"X-RouteType": "queue"}
+
+    assert "invalid SIP header name" in await transport.set_hangup_headers({"X Bad": "v"})
+    assert connection._hangup_headers == {"X-RouteType": "queue"}
+
+    assert await transport.set_hangup_headers(None) is None
+    assert connection._hangup_headers is None
+
+
+@pytest.mark.asyncio
 async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
     transport, connection = make_transport()
     set_active_call(connection, handle=7)
@@ -355,7 +394,7 @@ async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
 
     assert await transport.sip_refer({}) == "Can't transfer SIP call if 'toEndPoint' is not set"
     assert await transport.sip_refer({"toEndPoint": "sip:9197@example.com"}) is None
-    connection.transfer.assert_awaited_once_with("sip:9197@example.com")
+    connection.transfer.assert_awaited_once_with("sip:9197@example.com", headers=None)
 
     connection.transfer = AsyncMock(side_effect=RuntimeError("declined"))
     assert "declined" in await transport.sip_refer({"toEndPoint": "sip:9198@x.com"})
@@ -363,6 +402,63 @@ async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
     error = await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"})
     assert "not supported" in error and "sip_refer" in error
     assert connection.transfer.await_count == 1  # the rejection never touched the call
+
+
+@pytest.mark.asyncio
+async def test_sip_refer_passes_sip_headers_to_the_transfer():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    headers = {"User-to-User": "56a390f3;encoding=hex", "X-Case": "1234"}
+
+    assert (
+        await transport.sip_refer({"toEndPoint": "sip:9197@x.com", "sipHeaders": headers}) is None
+    )
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com", headers=headers)
+
+
+@pytest.mark.parametrize(
+    "sip_headers",
+    ["X-Case: 1", ["X-Case"], {"X-Case": None}, {"X Case": "1"}, {"Content-Length": "0"}],
+)
+@pytest.mark.asyncio
+async def test_sip_refer_refuses_malformed_sip_headers(sip_headers):
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+
+    error = await transport.sip_refer({"toEndPoint": "sip:9197@x.com", "sipHeaders": sip_headers})
+
+    assert "SIP header" in error
+    connection.transfer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sip_refer_sends_sip_header_values_as_strings():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+
+    settings = {"toEndPoint": "sip:9197@x.com", "sipHeaders": {"X-Case": 1234}}
+    assert await transport.sip_refer(settings) is None
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com", headers={"X-Case": "1234"})
+
+
+@pytest.mark.asyncio
+async def test_sip_refer_refuses_headers_in_both_places():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+
+    error = await transport.sip_refer(
+        {"toEndPoint": "sip:9197@x.com?X-A=1", "sipHeaders": {"X-B": "2"}}
+    )
+    assert "both toEndPoint and sipHeaders" in error
+    connection.transfer.assert_not_awaited()
+
+    # Headers in the URI alone still go through untouched, as before.
+    assert await transport.sip_refer({"toEndPoint": "sip:9197@x.com?X-A=1"}) is None
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com?X-A=1", headers=None)
 
 
 def _fake_consult():
@@ -400,10 +496,43 @@ async def test_sip_attended_transfer_dials_consult_then_splices():
     # consult leg down.
     assert await transport.sip_attended_transfer({"toEndPoint": "sip:9196@example.com"}) is None
     consult.connect.assert_awaited_once()
-    consult.dial.assert_awaited_once_with("sip:9196@example.com")
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=None)
     consult.wait_established.assert_awaited_once()
     connection.attended_transfer.assert_awaited_once_with(consult)
     consult.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sip_attended_transfer_sends_sip_headers_on_the_consult_call():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.attended_transfer = AsyncMock()
+    consult = _fake_consult()
+    connection.consult_connection = Mock(return_value=consult)
+
+    headers = {"User-to-User": "56a390f3;encoding=hex", "X-Case": "1234"}
+    settings = {"toEndPoint": "sip:9196@example.com", "sipHeaders": headers}
+    assert await transport.sip_attended_transfer(settings) is None
+
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=headers)
+    connection.attended_transfer.assert_awaited_once_with(consult)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sip_headers", ["X-Case: 1", {"Call-ID": "abc"}])
+async def test_sip_attended_transfer_refuses_malformed_sip_headers(sip_headers):
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.consult_connection = Mock()
+
+    error = await transport.sip_attended_transfer(
+        {"toEndPoint": "sip:9196@example.com", "sipHeaders": sip_headers}
+    )
+
+    assert "SIP header" in error
+    connection.consult_connection.assert_not_called()
 
 
 @pytest.mark.asyncio
