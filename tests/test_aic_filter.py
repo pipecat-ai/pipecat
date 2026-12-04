@@ -600,6 +600,37 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await filter_instance.filter(input_audio), input_audio)
 
+    async def test_filter_passes_audio_through_after_processing_error(self):
+        """Test a processing error returns the held audio and later audio passes through."""
+        filter_instance = self._create_filter_with_mocks()
+        await self._start_filter_with_mocks(filter_instance)
+
+        calls = 0
+
+        async def failing_process_async(audio_array):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise aic_sdk.ProcessingNotAllowedError("license rejected")
+            return audio_array.copy()
+
+        self.mock_processor.process_async = failing_process_async
+
+        # 3 complete blocks + 50 samples: block 1 is enhanced, block 2 fails.
+        samples = np.random.randint(-32768, 32767, size=530, dtype=np.int16)
+        input_audio = samples.tobytes()
+
+        output_audio = await filter_instance.filter(input_audio)
+
+        # The mock processor is an identity transform, so no audio is lost.
+        self.assertEqual(output_audio, input_audio)
+        self.assertEqual(len(filter_instance._audio_buffer), 0)
+        self.assertFalse(filter_instance._aic_ready)
+
+        later_audio = np.random.randint(-32768, 32767, size=100, dtype=np.int16).tobytes()
+        self.assertEqual(await filter_instance.filter(later_audio), later_audio)
+        self.assertEqual(calls, 2)
+
     async def test_multiple_start_stop_cycles(self):
         """Test multiple start/stop cycles."""
         filter_instance = self._create_filter_with_mocks()
