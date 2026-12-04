@@ -433,11 +433,58 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         # A dash that is not a range between two standalone numbers is left alone.
         self.assertEqual(await expand_percentages()("Q3-5%", "*"), "Q3-five percent")
         self.assertEqual(await expand_percentages()("+/-5%", "*"), "+/-five percent")
+        self.assertEqual(await expand_percentages()("+/-5-10%", "*"), "+/-5-ten percent")
+        self.assertEqual(await expand_percentages()("+-5-10%", "*"), "+-5-ten percent")
+        self.assertEqual(await expand_percentages()("5%/-3%", "*"), "five percent/-three percent")
+        self.assertEqual(
+            await expand_percentages()("5%/-3-5%", "*"), "five percent/-3-five percent"
+        )
         self.assertEqual(await expand_percentages()("1-2-3%", "*"), "1-2-three percent")
+        self.assertEqual(await expand_percentages()("-1-2-3%", "*"), "-1-2-three percent")
+        self.assertEqual(await expand_percentages()("1.2.3-4%", "*"), "1.2.3-four percent")
         self.assertEqual(await expand_percentages()("2025-2026", "*"), "2025-2026")
         self.assertEqual(await expand_percentages()("5-10 km", "*"), "5-10 km")
         self.assertEqual(
             await expand_percentages()("5% -2%", "*"), "five percent minus two percent"
+        )
+        self.assertEqual(
+            await expand_percentages()("5 % -2%", "*"), "five percent minus two percent"
+        )
+        self.assertEqual(await expand_percentages()("5 -2%", "*"), "5 minus two percent")
+        self.assertEqual(
+            await expand_percentages()("3-5% -2%", "*"), "3 to five percent minus two percent"
+        )
+        self.assertEqual(
+            await expand_percentages()("Discount - 5-10%", "*"), "Discount - 5 to ten percent"
+        )
+        self.assertEqual(await expand_percentages()("+5-10%", "*"), "+5 to ten percent")
+        self.assertEqual(await expand_percentages()("+5–-2%", "*"), "+5 to minus two percent")
+        self.assertEqual(
+            await expand_percentages()("0%/5-10%", "*"), "zero percent/5 to ten percent"
+        )
+
+    async def test_negative_range(self):
+        cases = {
+            "-10–-5%": "minus 10 to minus five percent",
+            "-10–−5%": "minus 10 to minus five percent",
+            "−5–10%": "minus 5 to ten percent",
+            "-5-10%": "minus 5 to ten percent",
+            "-5%–-2%": "minus five percent to minus two percent",
+            "-5%-10%": "minus five percent to ten percent",
+            "-0.5% - -1.5%": "minus zero point five percent to minus one point five percent",
+            "5% - -2%": "five percent to minus two percent",
+            "(-5–-2%)": "(minus 5 to minus two percent)",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_percentages()(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter()("down -10–-5% today", "*"),
+            "down minus 10 to minus five percent today",
+        )
+        self.assertEqual(
+            await VoiceFormatter(expand_numbers=True)("-10–-5%", "*"),
+            "minus ten to minus five percent",
         )
 
     async def test_negative(self):
@@ -454,6 +501,14 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         transform = expand_percentages(read_trailing_zeros=True)
         self.assertEqual(await transform("5.0-10.50%", "*"), "5.0 to ten point five zero percent")
         self.assertEqual(await transform("-1.10%", "*"), "minus one point one zero percent")
+        self.assertEqual(
+            await transform("-1.10%–-0.50%", "*"),
+            "minus one point one zero percent to minus zero point five zero percent",
+        )
+        self.assertEqual(
+            await transform("-.50-1.10%", "*"),
+            "minus 0.50 to one point one zero percent",
+        )
 
     async def test_thousands_separator(self):
         # The separator is part of the number, not a prefix left in front of it.
@@ -504,6 +559,24 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_percentages()("-.5%", "*"), "minus zero point five percent")
         transform = expand_percentages(read_trailing_zeros=True)
         self.assertEqual(await transform(".50%", "*"), "zero point five zero percent")
+
+    async def test_range_without_leading_zero(self):
+        cases = {
+            ".5-1%": "0.5 to one percent",
+            "-.5–.5%": "minus 0.5 to zero point five percent",
+            "-.5%–-.25%": "minus zero point five percent to minus zero point two five percent",
+            ".5 - 1.5%": "0.5 to one point five percent",
+            "...5-1%": "...5-one percent",
+            "+/-.5-1%": "+/-.5-one percent",
+            "foo-.5-1%": "foo-.5-one percent",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_percentages()(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter(expand_numbers=True)(".5-1%", "*"),
+            "zero point five to one percent",
+        )
 
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
