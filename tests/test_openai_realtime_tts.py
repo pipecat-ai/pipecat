@@ -173,3 +173,14 @@ async def test_model_change_reconnects_and_speed_change_updates_the_session(monk
 
     await service._update_settings(OpenAIRealtimeTTSService.Settings(model="gpt-realtime-2.1"))
     assert calls == ["d", "c"]
+
+
+@pytest.mark.asyncio
+async def test_clearing_speed_resets_the_session_to_normal_speed(monkeypatch):
+    # session.update keeps fields it leaves out, so a cleared speed must be sent.
+    service, sent, _, _ = _service(monkeypatch, speed=1.5)
+
+    await service._update_settings(OpenAIRealtimeTTSService.Settings(speed=None))
+
+    assert sent[-1]["type"] == "session.update"
+    assert sent[-1]["session"]["audio"]["output"]["speed"] == 1.0

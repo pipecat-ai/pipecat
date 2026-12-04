@@ -545,9 +545,13 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
 
     async def _send_session_update(self):
         """Configure the session for audio-only output."""
-        output: dict[str, Any] = {"format": {"type": "audio/pcm", "rate": OPENAI_SAMPLE_RATE}}
-        if self._settings.speed:
-            output["speed"] = self._settings.speed
+        # session.update keeps any field it leaves out, so speed is always sent:
+        # clearing it has to reset the server to its default.
+        speed = self._settings.speed
+        output: dict[str, Any] = {
+            "format": {"type": "audio/pcm", "rate": OPENAI_SAMPLE_RATE},
+            "speed": speed if speed is not None else 1.0,
+        }
         await self._ws_send(
             {
                 "type": "session.update",
