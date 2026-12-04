@@ -104,11 +104,10 @@ shared between instances (see
 
 import asyncio
 
-import numpy as np
 from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.audio.utils import create_stream_resampler
+from pipecat.audio.utils import create_stream_resampler, mix_channels, repeat_channels
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
@@ -162,21 +161,6 @@ AUDIO_OUT_RETRY_SECS = 0.01
 _RESAMPLER_QUALITY = "QQ"
 
 
-def _to_mono(pcm: bytes, channels: int) -> bytes:
-    """Average interleaved 16-bit PCM down to one channel."""
-    if channels == 1:
-        return pcm
-    samples = np.frombuffer(pcm, dtype=np.int16).reshape(-1, channels)
-    return samples.mean(axis=1).astype(np.int16).tobytes()
-
-
-def _from_mono(pcm: bytes, channels: int) -> bytes:
-    """Repeat mono 16-bit PCM across ``channels`` interleaved channels."""
-    if channels == 1:
-        return pcm
-    return np.repeat(np.frombuffer(pcm, dtype=np.int16), channels).tobytes()
-
-
 async def _convert_audio(
     resampler, pcm: bytes, in_rate: int, in_channels: int, out_rate: int, out_channels: int
 ) -> bytes:
@@ -188,10 +172,10 @@ async def _convert_audio(
     """
     if in_rate == out_rate and in_channels == out_channels:
         return pcm
-    pcm = _to_mono(pcm, in_channels)
+    pcm = mix_channels(pcm, in_channels)
     if in_rate != out_rate:
         pcm = await resampler.resample(pcm, in_rate, out_rate)
-    return _from_mono(pcm, out_channels)
+    return repeat_channels(pcm, out_channels)
 
 
 def _get_cv2():
