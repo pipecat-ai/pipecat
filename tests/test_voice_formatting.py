@@ -1311,6 +1311,32 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_indian_digit_grouping(self):
+        # Indian lakh/crore grouping (2-digit groups before the last 3 digits) must
+        # be read as a single quantity, matching expand_currency, rather than split
+        # at the first comma ("1,00,000" -> "one,zero").
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "1,00,000 people": "one hundred thousand people",
+            "2,50,000": "two hundred and fifty thousand",
+            "2,50,000.50": "two hundred and fifty thousand point five zero",
+            "10,00,000": "one million",
+            "1,23,45,678": (
+                "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight"
+            ),
+            "-1,00,000": "minus one hundred thousand",
+            "1, 20, 300": "one, twenty, three hundred",
+            "1,2,3": "one,two,three",
+            "10,20,30": "ten,twenty,thirty",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter(expand_numbers=True)("Population is 1,00,000.", "*"),
+            "Population is one hundred thousand.",
+        )
+
     async def test_cutoff_is_inclusive(self):
         # The cutoff uses `>` not `>=`, so a number equal to it is still expanded.
         result = await expand_numbers(digit_cutoff=2025)("2025", "*")
