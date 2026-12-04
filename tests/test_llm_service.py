@@ -967,6 +967,33 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
             [FunctionCallsStartedFrame, FunctionCallInProgressFrame, FunctionCallCancelFrame],
         )
 
+    async def test_a_call_that_reported_its_result_is_not_cancelled(self):
+        """A handler still running after its final result keeps that result."""
+        service, frames = self._service()
+        cancelled = []
+        cleaned_up = []
+
+        @service.event_handler("on_function_calls_cancelled")
+        async def on_cancelled(service, function_calls):
+            cancelled.extend(f.tool_call_id for f in function_calls)
+
+        async def tool(params: FunctionCallParams):
+            await params.result_callback({"answer": 42})
+            await asyncio.sleep(self.TIMEOUT)
+            cleaned_up.append(params.tool_call_id)
+
+        service.register_function("tool", tool)
+        await self._run_call(service, "tool")
+        await asyncio.sleep(self.TIMEOUT / 2)
+
+        self.assertEqual(await service.cancel_function_calls(), [])
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(cleaned_up, ["call_1"])
+        self.assertEqual(cancelled, [])
+        self.assertFalse(any(isinstance(frame, FunctionCallCancelFrame) for frame in frames))
+        self.assertEqual(frames[-1].result, {"answer": 42})
+
     async def test_per_tool_timeout_overrides_the_global_one(self):
         service, frames = self._service(function_call_timeout_secs=10.0)
 

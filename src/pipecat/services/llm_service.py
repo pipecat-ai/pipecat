@@ -286,6 +286,9 @@ class FunctionCallRunnerItem:
         in_progress_sent: Whether the call's in-progress frame has been
             broadcast. A call cancelled before then has it broadcast ahead of
             the cancel, so the aggregator always has a call to settle.
+        result_delivered: Whether the handler has reported its final result.
+            Such a call is over for the pipeline and is no longer cancelled,
+            even while its handler is still running.
     """
 
     registry_item: FunctionCallRegistryItem
@@ -297,6 +300,7 @@ class FunctionCallRunnerItem:
     group_id: str | None = None
     settled: bool = False
     in_progress_sent: bool = False
+    result_delivered: bool = False
 
 
 # `default=BaseLLMAdapter` (PEP 696) so that unparameterized subclasses
@@ -2272,6 +2276,7 @@ class LLMService(AIService, Generic[TAdapter]):
 
             if is_final:
                 runner_item.settled = True
+                runner_item.result_delivered = True
                 # Only a final result settles the call, so only a final result
                 # clears the deadline. An intermediate update must leave it
                 # armed — otherwise a progress report permanently unbounds a
@@ -2486,7 +2491,9 @@ class LLMService(AIService, Generic[TAdapter]):
         # Snapshot first: cancel_task awaits, during which done callbacks may
         # mutate _function_call_tasks.
         for task, runner_item in list(self._function_call_tasks.items()):
-            if not predicate(runner_item):
+            # A call that reported its final result is over for the pipeline,
+            # though its handler may still be running (e.g. cleaning up).
+            if runner_item.result_delivered or not predicate(runner_item):
                 continue
 
             name = runner_item.function_name

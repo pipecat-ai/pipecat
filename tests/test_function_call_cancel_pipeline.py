@@ -183,6 +183,63 @@ class TestFunctionCallCancelPipeline(unittest.IsolatedAsyncioTestCase):
         assert not aggregator.has_function_calls_in_progress
         self.assertEqual(_tool_results(context), {"call_1": "CANCELLED"})
 
+    async def test_interruption_keeps_the_result_of_a_call_still_cleaning_up(self):
+        """A call that already replied keeps its result when the user interrupts.
+
+        The handler is still running after its result, and the result waits
+        behind the speech before the call when the user interrupts that speech.
+        """
+        llm = _ToolCallingLLM()
+
+        async def slow_tool(params: FunctionCallParams):
+            await params.result_callback({"answer": 42})
+            await asyncio.sleep(10)
+
+        llm.register_function("slow_tool", slow_tool)
+
+        context = LLMContext()
+        aggregator = _ArrivalRecorder(context)
+        frames_to_send = [
+            *_speech(),
+            _CallToolFrame(),
+            SleepFrame(sleep=0.3),
+            InterruptionFrame(),
+            SleepFrame(sleep=1.0),
+        ]
+
+        await run_test(Pipeline([llm, _transport(), aggregator]), frames_to_send=frames_to_send)
+
+        self.assertEqual(aggregator.arrivals, [FunctionCallInProgressFrame])
+        assert not aggregator.has_function_calls_in_progress
+        self.assertEqual(_tool_results(context), {"call_1": '{"answer": 42}'})
+
+    async def test_interruption_keeps_the_result_queued_behind_the_call_s_speech(self):
+        """A call that spoke, then replied, keeps its result when that speech is interrupted."""
+        llm = _ToolCallingLLM()
+
+        async def speaking_tool(params: FunctionCallParams):
+            for frame in _speech():
+                await params.llm.push_frame(frame)
+            await params.result_callback({"answer": 42})
+            await asyncio.sleep(10)
+
+        llm.register_function("slow_tool", speaking_tool)
+
+        context = LLMContext()
+        aggregator = _ArrivalRecorder(context)
+        frames_to_send = [
+            _CallToolFrame(),
+            SleepFrame(sleep=0.3),
+            InterruptionFrame(),
+            SleepFrame(sleep=1.0),
+        ]
+
+        await run_test(Pipeline([llm, _transport(), aggregator]), frames_to_send=frames_to_send)
+
+        self.assertEqual(aggregator.arrivals, [FunctionCallInProgressFrame])
+        assert not aggregator.has_function_calls_in_progress
+        self.assertEqual(_tool_results(context), {"call_1": '{"answer": 42}'})
+
 
 if __name__ == "__main__":
     unittest.main()
