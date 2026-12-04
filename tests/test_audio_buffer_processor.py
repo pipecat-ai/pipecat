@@ -19,6 +19,7 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     EndFrame,
+    ErrorFrame,
     InputAudioRawFrame,
     OutputAudioRawFrame,
     StartFrame,
@@ -864,6 +865,58 @@ class TestResamplingAcrossPauses(unittest.IsolatedAsyncioTestCase):
 
         # 100 ms at 16 kHz, 16-bit.
         self.assertEqual(user[3200:], bytes(len(user) - 3200))
+
+
+class TestRecordingSampleRateChanges(unittest.IsolatedAsyncioTestCase):
+    async def test_recording_continues_when_each_source_changes_sample_rate(self):
+        """The native resamplers accept each source's new rate independently."""
+        processor = AudioBufferProcessor(
+            sample_rate=16000, num_channels=2, auto_start_recording=True
+        )
+        tracks = []
+
+        @processor.event_handler("on_track_audio_data")
+        async def on_tracks(_, user, bot, sample_rate, num_channels):
+            tracks.append((user, bot, sample_rate, num_channels))
+
+        def audio_frame(frame_type, rate, value):
+            # Each source chunk is 20 ms long at its respective rate.
+            return frame_type(
+                audio=struct.pack("<h", value) * (rate // 50),
+                sample_rate=rate,
+                num_channels=1,
+            )
+
+        _, upstream = await run_test(
+            processor,
+            frames_to_send=[
+                UserStartedSpeakingFrame(),
+                BotStartedSpeakingFrame(),
+                audio_frame(InputAudioRawFrame, 24000, 1000),
+                audio_frame(OutputAudioRawFrame, 48000, 1000),
+                audio_frame(InputAudioRawFrame, 48000, 2000),
+                audio_frame(OutputAudioRawFrame, 24000, -2000),
+                audio_frame(InputAudioRawFrame, 24000, 3000),
+                audio_frame(OutputAudioRawFrame, 48000, -3000),
+                audio_frame(InputAudioRawFrame, 16000, 4000),
+                audio_frame(OutputAudioRawFrame, 16000, -4000),
+                audio_frame(InputAudioRawFrame, 24000, 5000),
+                audio_frame(OutputAudioRawFrame, 48000, -5000),
+            ],
+        )
+
+        self.assertEqual([frame for frame in upstream if isinstance(frame, ErrorFrame)], [])
+        self.assertEqual(len(tracks), 1)
+        user, bot, sample_rate, num_channels = tracks[0]
+        self.assertEqual((sample_rate, num_channels), (16000, 2))
+        # Five 20 ms chunks at 16 kHz, one 16-bit sample per speaker.
+        chunk_size = 640
+        self.assertEqual((len(user), len(bot)), (5 * chunk_size, 5 * chunk_size))
+        # The fourth frame is already at the recording rate and passes through unchanged.
+        self.assertEqual(user[3 * chunk_size : 4 * chunk_size], struct.pack("<h", 4000) * 320)
+        self.assertEqual(bot[3 * chunk_size : 4 * chunk_size], struct.pack("<h", -4000) * 320)
+        self.assertGreater(struct.unpack_from("<h", user, len(user) - 2)[0], 4500)
+        self.assertLess(struct.unpack_from("<h", bot, len(bot) - 2)[0], -4500)
 
 
 class TestRecordingControlFrames(unittest.IsolatedAsyncioTestCase):
