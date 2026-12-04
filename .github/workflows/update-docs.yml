@@ -125,6 +125,9 @@ jobs:
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # The dispatch job starts this run with GITHUB_TOKEN, so the action
+          # sees github-actions[bot] as the actor and refuses it unless allowed.
+          allowed_bots: "github-actions"
           prompt: |
             You are updating documentation for the pipecat-ai/docs repository based on
             changes merged in PR #${{ steps.pr.outputs.number }} of pipecat-ai/pipecat.
@@ -291,6 +294,9 @@ jobs:
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # The dispatch job starts this run with GITHUB_TOKEN, so the action
+          # sees github-actions[bot] as the actor and refuses it unless allowed.
+          allowed_bots: "github-actions"
           prompt: |
             Review the docs update written for PR #${{ steps.pr.outputs.number }} of
             pipecat-ai/pipecat. Read `.claude/skills/update-docs/REVIEW.md` and follow it,
