@@ -142,6 +142,16 @@ class Voicemail(BaseModel):
     classifier: BaseClassifier
 
 
+class Phone(BaseModel):
+    """Features for phone calls.
+
+    Parameters:
+        voicemail: The message to leave when the call goes to voicemail.
+    """
+
+    voicemail: Voicemail | None = None
+
+
 class EndCall(BaseModel):
     """Give the LLM a tool to end the call.
 
@@ -166,12 +176,12 @@ class Features(BaseModel):
         wait_reassurance: Whether the bot says something while background work
             runs: an asynchronous tool, a backend, or other workers.
         idle: What the bot says when the user has been quiet for a while.
-        voicemail: The message to leave when the call goes to voicemail.
         recording: Whether to record the call, both sides mixed. The agent
             fires ``on_recording`` with the audio when the call ends.
         transcript: Whether to keep a transcript. The agent fires
             ``on_transcript`` with each line, user and bot, in order.
         end_call: Give the LLM a tool to end the call.
+        phone: Features for phone calls, such as voicemail.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -179,10 +189,10 @@ class Features(BaseModel):
     noise_suppression: bool | BaseAudioFilter = True
     wait_reassurance: bool = True
     idle: Idle | None = None
-    voicemail: Voicemail | None = None
     recording: bool = False
     transcript: bool = False
     end_call: EndCall | None = None
+    phone: Phone = Field(default_factory=Phone)
 
 
 @dataclass

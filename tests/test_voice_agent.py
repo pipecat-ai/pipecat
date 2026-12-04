@@ -18,6 +18,7 @@ from pipecat.agents import (
     Features,
     FirstTurn,
     Idle,
+    Phone,
     TranscriptMessage,
     Turns,
     VoiceAgent,
@@ -502,7 +503,7 @@ class TestIdleAndVoicemail(unittest.IsolatedAsyncioTestCase):
     def test_voicemail_adds_the_detector_and_its_gate(self):
         agent = _agent(
             features=Features(
-                voicemail=Voicemail(message="Call us back.", classifier=_Classifier())
+                phone=Phone(voicemail=Voicemail(message="Call us back.", classifier=_Classifier()))
             )
         )
         processors = _pipeline(agent)
@@ -515,7 +516,7 @@ class TestIdleAndVoicemail(unittest.IsolatedAsyncioTestCase):
         agent = _agent(
             first_turn=FirstTurn.greeting("Hi."),
             features=Features(
-                voicemail=Voicemail(message="Call us back.", classifier=_Classifier())
+                phone=Phone(voicemail=Voicemail(message="Call us back.", classifier=_Classifier()))
             ),
         )
         calls = _record(agent, "on_conversation_detected")
@@ -531,7 +532,7 @@ class TestIdleAndVoicemail(unittest.IsolatedAsyncioTestCase):
     async def test_voicemail_leaves_the_message_and_ends(self):
         agent = _agent(
             features=Features(
-                voicemail=Voicemail(message="Call us back.", classifier=_Classifier())
+                phone=Phone(voicemail=Voicemail(message="Call us back.", classifier=_Classifier()))
             )
         )
         calls = _record(agent, "on_voicemail_detected")
@@ -827,7 +828,9 @@ class TestAgents(unittest.IsolatedAsyncioTestCase):
     def test_takes_no_voicemail_or_end_call(self):
         with self.assertRaisesRegex(ValueError, "Voicemail"):
             _with_agents(
-                features=Features(voicemail=Voicemail(message="Hi.", classifier=_Classifier()))
+                features=Features(
+                    phone=Phone(voicemail=Voicemail(message="Hi.", classifier=_Classifier()))
+                )
             )
         with self.assertRaisesRegex(ValueError, "end-call"):
             _with_agents(features=Features(end_call=EndCall()))
