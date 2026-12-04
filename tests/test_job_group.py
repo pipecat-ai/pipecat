@@ -339,6 +339,24 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(completed), 1)
         self.assertEqual(completed[0].responses, {"w1": {"ok": True}})
 
+    async def test_job_group_on_job_group_created_fires(self):
+        """on_job_group_created fires with the group job_group() dispatches."""
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, JobWorkerTask("w1"))
+
+        created = []
+
+        @parent.event_handler("on_job_group_created")
+        async def on_created(task, group):
+            created.append(group)
+
+        async with parent.job_group("w1") as tg:
+            pass
+
+        self.assertEqual([g.job_id for g in created], [tg.job_id])
+        self.assertEqual(created[0].worker_names, ["w1"])
+
     async def test_job_group_iterates_updates(self):
         """async for yields update events from workers."""
         parent = StubTask("parent")

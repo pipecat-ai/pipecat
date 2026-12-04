@@ -139,6 +139,8 @@ class BaseWorker(BaseObject, BusSubscriber):
       update.
     - ``on_job_update_requested(message)``: Called when the requester asks
       for a progress update.
+    - ``on_job_group_created(group)``: Called when this worker creates a
+      job group, before its requests go out.
     - ``on_job_completed(result)``: Called when all workers in a job group
       have responded.
     - ``on_job_error(message)``: Called when a worker errors and the group
@@ -164,6 +166,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     - on_job_response: A worker sent a response.
     - on_job_update: A worker sent a progress update.
     - on_job_update_requested: Requester asked for a progress update.
+    - on_job_group_created: This worker created a job group.
     - on_job_completed: All workers in a job group responded.
     - on_job_error: A worker errored and the group was cancelled.
     - on_job_stream_start: A worker started streaming.
@@ -250,6 +253,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._register_event_handler("on_job_response")
         self._register_event_handler("on_job_update")
         self._register_event_handler("on_job_update_requested")
+        self._register_event_handler("on_job_group_created")
         self._register_event_handler("on_job_completed")
         self._register_event_handler("on_job_error")
         self._register_event_handler("on_job_stream_start")
@@ -591,6 +595,13 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Called when the requester asks for a progress update.
 
         Override to send back a progress update via ``send_job_update()``.
+        """
+        pass
+
+    async def on_job_group_created(self, group: JobGroup) -> None:
+        """Called when this worker creates a job group, before its requests go out.
+
+        If this raises or is cancelled, the group is cancelled.
         """
         pass
 
@@ -1114,6 +1125,8 @@ class BaseWorker(BaseObject, BusSubscriber):
         group = self._create_job_group(worker_names, params=group_params, timeout=timeout)
 
         try:
+            await self.on_job_group_created(group)
+            await self._call_event_handler("on_job_group_created", group)
             for worker_name in worker_names:
                 await self._send_job_request(
                     worker_name,
