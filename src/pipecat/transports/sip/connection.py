@@ -333,9 +333,9 @@ class _RuntimeSettings:
     def _extra_config_text(self) -> str:
         """The application's own ``extra_config`` lines, one per line.
 
-        They come after the lines this class renders, so the text a
-        connection produced before ``extra_config`` existed is unchanged at
-        its start. Nothing given renders nothing.
+        They come after the lines this class renders. The stack reads the
+        first line for a setting, so they cannot override a setting the
+        other arguments make. Nothing given renders nothing.
         """
         return "".join(f"{line}\n" for line in self.extra_config)
 
