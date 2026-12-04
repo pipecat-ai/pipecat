@@ -227,6 +227,25 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("not ready", str(ctx.exception))
 
+    async def test_job_group_timeout_includes_readiness_and_execution(self):
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+
+        class DelayedWorker(JobWorkerTask):
+            async def on_job_request(self, message):
+                await asyncio.sleep(0.6)
+                await super().on_job_request(message)
+
+        async def register_worker():
+            await asyncio.sleep(0.6)
+            await setup_task(self.bus, self.registry, DelayedWorker("worker"))
+
+        registration = asyncio.create_task(register_worker())
+        with self.assertRaisesRegex(JobGroupError, "^timeout$"):
+            async with parent.job_group("worker", params=JobGroupParams(timeout=1.0)):
+                pass
+        await registration
+
     async def test_job_group_cancels_on_block_exception(self):
         """job_group() cancels remaining jobs when the block raises."""
         sent = capture_bus(self.bus)

@@ -1099,13 +1099,19 @@ class BaseWorker(BaseObject, BusSubscriber):
             timeout=timeout,
             cancel_on_error=cancel_on_error,
         )
-        all_ready = await self._wait_workers_ready(worker_names)
+        deadline = (
+            asyncio.get_running_loop().time() + group_params.timeout
+            if group_params.timeout is not None
+            else None
+        )
         try:
-            await asyncio.wait_for(all_ready, timeout=group_params.timeout)
+            async with asyncio.timeout_at(deadline):
+                all_ready = await self._wait_workers_ready(worker_names)
+                await all_ready
         except TimeoutError:
             raise JobGroupError("workers not ready within timeout")
 
-        group = self._create_job_group(worker_names, params=group_params)
+        group = self._create_job_group(worker_names, params=group_params, deadline=deadline)
 
         for worker_name in worker_names:
             await self._send_job_request(
@@ -1527,6 +1533,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         worker_names: list[str],
         *,
         params: JobGroupParams,
+        deadline: float | None,
     ) -> JobGroup:
         job_id = str(uuid.uuid4())
         group = JobGroup(
@@ -1538,9 +1545,9 @@ class BaseWorker(BaseObject, BusSubscriber):
         )
         self._job_groups[job_id] = group
 
-        if params.timeout is not None:
+        if deadline is not None:
             group.timeout_task = self.create_task(
-                self._task_timeout(job_id, params.timeout), f"task_timeout_{job_id[:8]}"
+                self._task_timeout(job_id, deadline), f"task_timeout_{job_id[:8]}"
             )
 
         return group
@@ -1586,9 +1593,9 @@ class BaseWorker(BaseObject, BusSubscriber):
             )
         )
 
-    async def _task_timeout(self, job_id: str, timeout: float) -> None:
+    async def _task_timeout(self, job_id: str, deadline: float) -> None:
         try:
-            await asyncio.sleep(timeout)
+            await asyncio.sleep(deadline - asyncio.get_running_loop().time())
         except asyncio.CancelledError:
             return
         await self.cancel_job_group(job_id, reason="timeout")
