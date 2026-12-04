@@ -631,6 +631,41 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await filter_instance.filter(later_audio), later_audio)
         self.assertEqual(calls, 2)
 
+    async def test_restart_after_processing_error_reenables_enhancement(self):
+        """Test stop() then start() turns enhancement back on after a processing error."""
+        filter_instance = self._create_filter_with_mocks()
+        tap_calls = 0
+
+        def tap(block, sample_rate):
+            nonlocal tap_calls
+            tap_calls += 1
+
+        filter_instance.set_pre_process_tap(tap)
+        await self._start_filter_with_mocks(filter_instance)
+
+        async def failing_process_async(audio_array):
+            raise aic_sdk.ProcessingNotAllowedError("license rejected")
+
+        self.mock_processor.process_async = failing_process_async
+        block = np.random.randint(-32768, 32767, size=160, dtype=np.int16).tobytes()
+        await filter_instance.filter(block)
+        self.assertFalse(filter_instance._aic_ready)
+
+        # Passing through: neither the SDK nor the tap sees audio.
+        tap_calls = 0
+        self.assertEqual(await filter_instance.filter(block), block)
+        self.assertEqual(tap_calls, 0)
+
+        await filter_instance.stop()
+        self.mock_processor = MockProcessor()
+        await self._start_filter_with_mocks(filter_instance)
+        self.assertTrue(filter_instance._aic_ready)
+
+        output = await filter_instance.filter(block)
+        self.assertEqual(len(output), len(block))
+        self.assertEqual(len(self.mock_processor.process_calls), 1)
+        self.assertEqual(tap_calls, 1)
+
     async def test_multiple_start_stop_cycles(self):
         """Test multiple start/stop cycles."""
         filter_instance = self._create_filter_with_mocks()

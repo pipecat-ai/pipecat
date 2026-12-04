@@ -319,7 +319,8 @@ class AICFilter(BaseAudioFilter):
         stops. The caller that sets the tap must also remove it.
 
         The tap gets no audio when the enhancement processor fails to
-        initialize, because the filter then passes audio through unchanged.
+        initialize, or after it fails while processing, because the filter then
+        passes audio through unchanged until it is started again.
 
         Args:
             tap: The callable to call for each block, or None to remove the tap.
