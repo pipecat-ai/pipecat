@@ -779,6 +779,26 @@ class TestJobContext(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(response_msgs), 1)
         self.assertEqual(response_msgs[0].status, JobStatus.CANCELLED)
 
+    async def test_job_timeout_covers_the_wait_for_readiness(self):
+        """A job's timeout counts the wait for its worker to be ready and the job together."""
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+
+        async def ready_late():
+            await asyncio.sleep(0.25)
+            await setup_task(self.bus, self.registry, StubTask("worker"))
+
+        readying = asyncio.create_task(ready_late())
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with self.assertRaises(JobError):
+            async with parent.job("worker", params=JobParams(timeout=0.3)):
+                pass
+        elapsed = loop.time() - started
+        await readying
+
+        self.assertLess(elapsed, 0.45)
+
 
 if __name__ == "__main__":
     unittest.main()

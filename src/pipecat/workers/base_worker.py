@@ -1099,13 +1099,19 @@ class BaseWorker(BaseObject, BusSubscriber):
             timeout=timeout,
             cancel_on_error=cancel_on_error,
         )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         all_ready = await self._wait_workers_ready(worker_names)
         try:
             await asyncio.wait_for(all_ready, timeout=group_params.timeout)
         except TimeoutError:
             raise JobGroupError("workers not ready within timeout")
 
-        group = self._create_job_group(worker_names, params=group_params)
+        # The timeout covers the wait for readiness too, so the job has what is left of it.
+        timeout = group_params.timeout
+        if timeout is not None:
+            timeout = max(timeout - (loop.time() - started), 0.0)
+        group = self._create_job_group(worker_names, params=group_params, timeout=timeout)
 
         for worker_name in worker_names:
             await self._send_job_request(
@@ -1527,6 +1533,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         worker_names: list[str],
         *,
         params: JobGroupParams,
+        timeout: float | None,
     ) -> JobGroup:
         job_id = str(uuid.uuid4())
         group = JobGroup(
@@ -1538,9 +1545,9 @@ class BaseWorker(BaseObject, BusSubscriber):
         )
         self._job_groups[job_id] = group
 
-        if params.timeout is not None:
+        if timeout is not None:
             group.timeout_task = self.create_task(
-                self._task_timeout(job_id, params.timeout), f"task_timeout_{job_id[:8]}"
+                self._task_timeout(job_id, timeout), f"task_timeout_{job_id[:8]}"
             )
 
         return group
