@@ -83,6 +83,9 @@ STABLE_SESSION_SECS = 30.0
 # How long to wait for SageMaker to open a session, connect retries included.
 SESSION_START_TIMEOUT_SECS = 10.0
 
+# How long a replaced session has to acknowledge its Terminate.
+SESSION_TERMINATE_TIMEOUT_SECS = 5.0
+
 # How long to wait for SageMaker to close a session's request stream.
 SESSION_CLOSE_TIMEOUT_SECS = 2.0
 
@@ -235,8 +238,11 @@ class AssemblyAISageMakerSTTService(AssemblyAIStreamingSTTBase):
         # Set while the service closes its session, so the session ending isn't
         # taken for a failure.
         self._disconnecting = False
-        # Set while the session is being ended for the next one to replace it.
+        # Set while a new session replaces the current one.
         self._rotating = False
+        # The session being replaced. Audio waits for its replacement, and it
+        # stays open until it has ended its last turn.
+        self._retiring_client: SageMakerBidiClient | None = None
         # A VAD stop that arrived while no session was open, to send to the
         # next one.
         self._pending_force_endpoint = False
@@ -258,7 +264,8 @@ class AssemblyAISageMakerSTTService(AssemblyAIStreamingSTTBase):
     # ------------------------------------------------------------------
 
     def _transport_is_open(self) -> bool:
-        return self._client is not None and self._client.is_active and not self._rotating
+        client = self._client
+        return client is not None and client.is_active and client is not self._retiring_client
 
     async def _transport_send_audio(self, audio: bytes):
         await self._session_client().send_audio_chunk(audio)
@@ -340,6 +347,9 @@ class AssemblyAISageMakerSTTService(AssemblyAIStreamingSTTBase):
         self._rotating = False
         self._pending_force_endpoint = False
 
+        if self._retiring_client is not None:
+            await self._close_client(self._retiring_client)
+            self._retiring_client = None
         if self._client is not None:
             await self._close_client(self._client)
             await self._call_event_handler("on_disconnected")
@@ -358,7 +368,8 @@ class AssemblyAISageMakerSTTService(AssemblyAIStreamingSTTBase):
         """
         failures = 0
         while not self._disconnecting:
-            if failures:
+            client = self._client
+            if client is None:
                 if failures > self._max_reconnect_attempts:
                     await self._report_error(
                         ErrorFrame(
@@ -368,27 +379,37 @@ class AssemblyAISageMakerSTTService(AssemblyAIStreamingSTTBase):
                         force_treat_as_permanent=True,
                     )
                     return
-                await asyncio.sleep(exponential_backoff_time(failures, min_wait=1, max_wait=8))
+                if failures:
+                    await asyncio.sleep(exponential_backoff_time(failures, min_wait=1, max_wait=8))
+                client = await self._open_session()
+                if client is None:
+                    failures += 1
+                    if not self.is_usable:
+                        return
+                    continue
 
-            client = await self._open_session()
-            if client is None:
-                failures += 1
-            else:
-                await self._receive_session(client)
-                rotated = self._rotating
-                stable = self._session_transcribed or (
-                    time.monotonic() - self._session_opened_at >= STABLE_SESSION_SECS
-                )
-                await self._close_client(client)
-                self._rotating = False
-                if self._disconnecting or not self.is_usable:
-                    return
-                if not rotated:
-                    logger.warning(f"{self} SageMaker session ended unexpectedly, reopening")
-                failures = 0 if rotated or stable else failures + 1
-
-            if not self.is_usable:
+            await self._receive_session(client)
+            rotation = self._rotation_task
+            if rotation is not None and self._retiring_client is client:
+                # The session being replaced ended before its Termination, while
+                # its replacement may still be opening. Nothing more will come
+                # from it, so the replacement needn't wait for one.
+                self._termination_event.set()
+                await asyncio.wait({rotation})
+            replaced = self._client is not client
+            stable = (
+                replaced
+                or self._session_transcribed
+                or (time.monotonic() - self._session_opened_at >= STABLE_SESSION_SECS)
+            )
+            await self._close_client(client)
+            if self._retiring_client is client:
+                self._retiring_client = None
+            if self._disconnecting or not self.is_usable:
                 return
+            if not replaced:
+                logger.warning(f"{self} SageMaker session ended unexpectedly, reopening")
+            failures = 0 if stable else failures + 1
 
     async def _open_session(self) -> SageMakerBidiClient | None:
         """Open a session and send it what must precede the audio.
@@ -470,6 +491,10 @@ class AssemblyAISageMakerSTTService(AssemblyAIStreamingSTTBase):
                         payload = bytes(message)
                         message.clear()
                         await self._handle_payload(payload)
+                        if self._client is not client and self._termination_event.is_set():
+                            # A replaced session is done once it has ended its
+                            # last turn; its stream closes a few seconds later.
+                            return
                 elif isinstance(
                     event,
                     (ResponseStreamEventModelStreamError, ResponseStreamEventInternalStreamFailure),
@@ -512,20 +537,41 @@ class AssemblyAISageMakerSTTService(AssemblyAIStreamingSTTBase):
             self._client = None
 
     def _start_rotation(self):
-        """End the session so the session task opens a fresh one."""
+        """Replace the session with a new one before SageMaker ends it."""
         if self._rotating or self._disconnecting or not self._transport_is_open():
             return
         logger.debug(f"{self} replacing the SageMaker session before its 30-minute limit")
-        client = self._client
         self._rotating = True
-        self._rotation_task = self.create_task(self._rotate(client))
+        self._rotation_task = self.create_task(self._rotate())
 
-    async def _rotate(self, client: SageMakerBidiClient | None):
-        """End a session gracefully, closing it if AssemblyAI doesn't acknowledge."""
-        await self._terminate_session()
-        if client is not None and client.is_active and self._client is client:
-            await self._close_client(client)
-        self._rotation_task = None
+    async def _rotate(self):
+        """Move the audio to a new session, then end the old one.
+
+        Audio is held while the new session opens and goes to it once it does,
+        so no speech is split between the two. The old session then ends, and
+        the session task reads the new one once the old one's Termination
+        arrives. If the new session doesn't open, the old one carries on.
+        """
+        old = self._client
+        if old is None:
+            return
+        self._retiring_client = old
+        try:
+            if await self._open_session() is None:
+                self._retiring_client = None
+                return
+            try:
+                await old.send_text(json.dumps({"type": "Terminate"}))
+                await asyncio.wait_for(
+                    self._termination_event.wait(), timeout=SESSION_TERMINATE_TIMEOUT_SECS
+                )
+            except Exception as e:
+                logger.warning(f"{self} the replaced SageMaker session didn't end cleanly: {e!r}")
+                # Closing it ends the session task's read of it.
+                await self._close_client(old)
+        finally:
+            self._rotating = False
+            self._rotation_task = None
 
     # ------------------------------------------------------------------
     # Protocol

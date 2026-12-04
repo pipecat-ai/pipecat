@@ -79,6 +79,9 @@ class FakeEndpoint:
     opening_messages: list[list[dict]] = []
     final_transcript = "hello world"
     start_delay = 0.0
+    # Whether the stream closes with the Termination. A real endpoint closes it
+    # a few seconds later.
+    close_on_terminate = True
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -132,7 +135,8 @@ class FakeEndpoint:
                     "session_duration_seconds": 1.0,
                 }
             )
-            self.end_stream()
+            if FakeEndpoint.close_on_terminate:
+                self.end_stream()
 
     async def receive_response(self):
         response = await self._responses.get()
@@ -168,6 +172,7 @@ def endpoint():
     FakeEndpoint.opening_messages = []
     FakeEndpoint.final_transcript = "hello world"
     FakeEndpoint.start_delay = 0.0
+    FakeEndpoint.close_on_terminate = True
     with (
         patch.object(sagemaker_stt, "SageMakerBidiClient", new=FakeEndpoint),
         patch.object(sagemaker_stt, "exponential_backoff_time", new=lambda *a, **k: 0.0),
@@ -629,4 +634,95 @@ async def test_a_stream_error_the_sdk_raises_ends_the_session_and_reopens_it(end
     assert endpoint.sessions[0].closed
     assert len(endpoint.sessions) == 2
     assert service.is_usable
+    await service._disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_session_hands_over_without_waiting_for_its_stream_to_close(endpoint):
+    endpoint.close_on_terminate = False
+    service = _service(vad_force_turn_endpoint=False)
+    await _set_up(service)
+    pushed = []
+
+    async def push_frame(frame, direction=None):
+        pushed.append(frame)
+
+    service.push_frame = push_frame
+    first = endpoint.sessions[0]
+
+    with patch.object(sagemaker_stt, "SESSION_ROTATE_AFTER_SECS", 0):
+        first.push(_turn("first turn", final=True))
+        await _settle()
+    second = endpoint.sessions[1]
+    second.push(_turn("second turn", final=True, turn_order=1))
+    await _settle()
+
+    # The old stream never closed on its own; its Termination was enough.
+    assert first.messages == [{"type": "Terminate"}]
+    assert first.closed
+    finals = [f.text for f in pushed if isinstance(f, TranscriptionFrame)]
+    assert finals == ["first turn", "second turn"]
+    await service._disconnect()
+
+
+@pytest.mark.asyncio
+async def test_audio_while_the_new_session_opens_goes_to_the_new_session(endpoint):
+    service = _service()
+    await _set_up(service)
+    first = endpoint.sessions[0]
+
+    endpoint.start_delay = 0.05
+    with patch.object(sagemaker_stt, "SESSION_ROTATE_AFTER_SECS", 0):
+        first.push(_turn("done", final=True))
+        await _settle()
+        async for _ in service.run_stt(_audio(50, b"\1\0")):
+            pass
+        await asyncio.sleep(0.1)
+    async for _ in service.run_stt(_audio(50, b"\2\0")):
+        pass
+
+    # Held while the new session opened, then sent there with what followed.
+    assert first.audio == b""
+    assert endpoint.sessions[1].audio == _audio(50, b"\1\0") + _audio(50, b"\2\0")
+    assert first.messages == [{"type": "Terminate"}]
+    await service._disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_replacement_keeps_the_current_session(endpoint):
+    service = _service()
+    await _set_up(service)
+    first = endpoint.sessions[0]
+
+    endpoint.start_failures = [RuntimeError("no capacity")]
+    with patch.object(sagemaker_stt, "SESSION_ROTATE_AFTER_SECS", 0):
+        first.push(_turn("done", final=True))
+        await _settle()
+    async for _ in service.run_stt(_audio(50)):
+        pass
+
+    assert first.messages == []
+    assert first.audio == _audio(50)
+    assert service._client is first
+    await service._disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_session_ending_while_its_replacement_opens_is_replaced_once(endpoint):
+    service = _service()
+    await _set_up(service)
+    first = endpoint.sessions[0]
+
+    endpoint.start_delay = 0.05
+    with patch.object(sagemaker_stt, "SESSION_ROTATE_AFTER_SECS", 0):
+        first.push(_turn("done", final=True))
+        await _settle()
+        first.end_stream()
+        await asyncio.sleep(0.1)
+
+    assert len(endpoint.sessions) == 2
+    assert service._client is endpoint.sessions[1]
+    async for _ in service.run_stt(_audio(50)):
+        pass
+    assert endpoint.sessions[1].audio == _audio(50)
     await service._disconnect()
