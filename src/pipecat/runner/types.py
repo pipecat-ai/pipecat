@@ -166,6 +166,10 @@ class RunnerArguments:
             (``file_resolver=FileResolver(file_storage=runner_args.file_storage)``)
             so send-file messages can resolve the URLs it mints. ``None`` when
             uploads are disabled.
+        agent_config: The configuration for the agent the session runs, as
+            text exactly as the host running the bot delivered it. Its format
+            belongs to the bot that reads it; Pipecat neither sets nor parses
+            it. ``None`` when the session carries none.
     """
 
     # Use kw_only so subclasses don't need to worry about ordering.
@@ -177,6 +181,7 @@ class RunnerArguments:
     session_id: str | None = field(default=None, kw_only=True)
     cli_args: argparse.Namespace | None = field(default=None, init=False, kw_only=True)
     file_storage: FileStorage | None = field(default=None, kw_only=True)
+    agent_config: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self):
         self.handle_sigint = False
