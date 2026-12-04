@@ -24,6 +24,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
+    ErrorFrame,
     FilterControlFrame,
     FilterEnableFrame,
     FilterUpdateSettingsFrame,
@@ -883,6 +884,53 @@ class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(audio_filter.calls, [audio[0], audio[1], *controls, audio[2]])
         finally:
             await transport.cancel(CancelFrame())
+
+    def _errors(self, transport: BaseOutputTransport) -> list[ErrorFrame]:
+        return [
+            call.args[0]
+            for call in transport.push_frame.call_args_list
+            if isinstance(call.args[0], ErrorFrame) and call.args[1] == FrameDirection.UPSTREAM
+        ]
+
+    async def test_failing_filter_is_reported_and_audio_passes_through(self):
+        audio_filter = _InvertingFilter()
+        audio_filter.filter = AsyncMock(side_effect=RuntimeError("license rejected"))
+        transport = await _make_transport(audio_filter=audio_filter)
+        try:
+            first, second = self._audio(transport, 1), self._audio(transport, 2)
+            audio = [_fingerprint(frame.audio) for frame in (first, second)]
+            for frame in (first, second):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(audio_filter.filter.call_count, 1)
+            self.assertEqual(self._written(transport), audio)
+            errors = self._errors(transport)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0].exception, RuntimeError)
+            self.assertTrue(transport.is_usable)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_filter_that_fails_to_start_is_reported_and_never_used(self):
+        audio_filter = _InvertingFilter()
+        audio_filter.start = AsyncMock(side_effect=RuntimeError("license rejected"))
+        audio_filter.filter = AsyncMock(side_effect=AssertionError("filter called"))
+        transport = await _make_transport(audio_filter=audio_filter)
+        try:
+            frame = self._audio(transport)
+            audio = frame.audio
+            await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            audio_filter.filter.assert_not_called()
+            self.assertEqual(self._written(transport), [_fingerprint(audio)])
+            self.assertEqual(len(self._errors(transport)), 1)
+            self.assertTrue(transport.is_usable)
+        finally:
+            await transport.cleanup()
+        # Stopped anyway, to release whatever start() acquired before failing.
+        self.assertEqual(audio_filter.stops, 1)
 
 
 class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):

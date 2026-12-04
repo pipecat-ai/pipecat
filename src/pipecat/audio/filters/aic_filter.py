@@ -330,6 +330,10 @@ class AICFilter(BaseAudioFilter):
     async def start(self, sample_rate: int):
         """Initialize the filter with the transport's sample rate.
 
+        If the enhancement processor can't be created (for example, a rejected
+        license key), the error is raised and :meth:`filter` passes audio
+        through unchanged until the filter is started again.
+
         Args:
             sample_rate: The sample rate of the input transport in Hz.
 
@@ -358,20 +362,10 @@ class AICFilter(BaseAudioFilter):
             sample_rate=self._sample_rate,
         )
 
-        # Create async processor
-        try:
-            self._processor = ProcessorAsync(self._model, self._license_key, config)
-        except Exception as e:  # noqa: BLE001 - surfacing SDK initialization errors
-            logger.error(f"AIC model initialization failed: {e}")
-            self._processor = None
-
-        self._aic_ready = self._processor is not None
-
-        if not self._aic_ready:
-            logger.debug("ai-coustics filter is not ready.")
-            return
-
-        assert self._processor is not None  # necessarily true
+        # Create async processor. If this raises, _aic_ready stays False and
+        # filter() passes audio through.
+        self._processor = ProcessorAsync(self._model, self._license_key, config)
+        self._aic_ready = True
 
         # Get context for parameter control
         self._processor_ctx = self._processor.get_context()
@@ -445,8 +439,9 @@ class AICFilter(BaseAudioFilter):
 
         Buffers incoming audio and processes it in chunks that match the AIC
         model's required block length. Returns enhanced audio data. If the SDK
-        fails while processing (for example, a rejected license), the audio it
-        holds is returned unfiltered and later audio passes through unchanged.
+        fails while processing (for example, a rejected license), the error is
+        raised and later audio passes through unchanged until the filter is
+        started again.
 
         Args:
             audio: Raw audio data as bytes (int16 PCM).
@@ -489,14 +484,12 @@ class AICFilter(BaseAudioFilter):
 
             try:
                 out_f32 = await self._processor.process_async(self._in_f32)
-            except Exception as e:  # noqa: BLE001 - e.g. ProcessingNotAllowedError on license checks
-                # Pass audio through for the rest of the session, as start() does when
-                # the processor can't be created, so the input transport keeps running.
-                logger.error(f"AIC processing failed, passing audio through unfiltered: {e}")
+            except Exception:
+                # e.g. ProcessingNotAllowedError on a license check. The caller
+                # reports the error; later audio passes through.
                 self._aic_ready = False
-                unprocessed = blocks_data[start:] + bytes(self._audio_buffer)
                 self._audio_buffer.clear()
-                return b"".join(filtered_chunks) + unprocessed
+                raise
 
             # Convert float32 output back to int16
             np.multiply(out_f32, self._scale, out=self._in_f32)  # reuse in_f32 as temp
