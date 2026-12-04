@@ -1,0 +1,163 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+import asyncio
+import struct
+import unittest
+
+from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
+from pipecat.frames.frames import (
+    AudioBufferStartRecordingFrame,
+    AudioBufferStopRecordingFrame,
+    ErrorFrame,
+    InputAudioRawFrame,
+)
+from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
+from pipecat.tests.utils import SleepFrame, run_test
+
+SAMPLE_RATE = 16000
+ONE_SECOND = SAMPLE_RATE * 2
+
+
+class _PassthroughResampler:
+    async def resample(self, audio: bytes, in_rate: int, out_rate: int) -> bytes:
+        return audio
+
+    async def reset(self):
+        pass
+
+
+class FakeStorage(BaseRecordingStorage):
+    def __init__(self, write_delay: float = 0, fail_on_write: int | None = None):
+        self.calls: list[tuple] = []
+        self._write_delay = write_delay
+        self._fail_on_write = fail_on_write
+        self._writes = 0
+
+    async def start(self, sample_rate: int, num_channels: int):
+        self.calls.append(("start", sample_rate, num_channels))
+
+    async def write(self, audio: bytes):
+        index = self._writes
+        self._writes += 1
+        await asyncio.sleep(self._write_delay)
+        if index == self._fail_on_write:
+            raise RuntimeError("upload failed")
+        self.calls.append(("write", audio))
+
+    async def finish(self):
+        self.calls.append(("finish",))
+
+    async def abort(self):
+        self.calls.append(("abort",))
+
+    def names(self) -> list[str]:
+        return [call[0] for call in self.calls]
+
+    def written(self) -> bytes:
+        return b"".join(call[1] for call in self.calls if call[0] == "write")
+
+
+def _make_processor(storage: FakeStorage, **kwargs) -> AudioBufferProcessor:
+    processor = AudioBufferProcessor(
+        sample_rate=SAMPLE_RATE, num_channels=1, storage=storage, **kwargs
+    )
+    processor._input_resampler = _PassthroughResampler()
+    processor._output_resampler = _PassthroughResampler()
+    return processor
+
+
+def _user_audio(seconds: float) -> tuple[list[InputAudioRawFrame], bytes]:
+    """10 ms frames whose samples count up, so order and content can be checked."""
+    samples = int(SAMPLE_RATE * seconds)
+    audio = struct.pack(f"<{samples}h", *(i % 30000 for i in range(samples)))
+    frames = [
+        InputAudioRawFrame(audio=audio[i : i + 320], sample_rate=SAMPLE_RATE, num_channels=1)
+        for i in range(0, len(audio), 320)
+    ]
+    return frames, audio
+
+
+class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
+    async def test_stores_recording_in_one_second_chunks(self):
+        storage = FakeStorage()
+        processor = _make_processor(storage, auto_start_recording=True)
+        frames, audio = _user_audio(3.5)
+
+        await run_test(processor, frames_to_send=frames)
+
+        self.assertEqual(storage.calls[0], ("start", SAMPLE_RATE, 1))
+        self.assertEqual(storage.names()[-1], "finish")
+        writes = [call[1] for call in storage.calls if call[0] == "write"]
+        self.assertEqual([len(w) for w in writes], [ONE_SECOND] * 3 + [ONE_SECOND // 2])
+        self.assertEqual(storage.written(), audio)
+
+    async def test_slow_storage_keeps_order_and_finishes_before_stop_event(self):
+        storage = FakeStorage(write_delay=0.02)
+        processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
+        frames, audio = _user_audio(0.2)
+        names_at_stop: list[str] = []
+
+        @processor.event_handler("on_recording_stopped")
+        async def on_recording_stopped(processor):
+            names_at_stop.extend(storage.names())
+
+        await run_test(processor, frames_to_send=frames)
+
+        self.assertEqual(storage.written(), audio)
+        self.assertEqual(names_at_stop[-1], "finish")
+
+    async def test_failure_aborts_and_pushes_error(self):
+        storage = FakeStorage(fail_on_write=1)
+        processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
+        frames, _ = _user_audio(0.2)
+
+        await run_test(processor, frames_to_send=frames, expected_up_frames=[ErrorFrame])
+
+        self.assertEqual(storage.names(), ["start", "write", "abort"])
+
+    async def test_each_recording_is_stored_separately(self):
+        storage = FakeStorage()
+        processor = _make_processor(storage, buffer_size=640)
+        frames, _ = _user_audio(0.1)
+
+        await run_test(
+            processor,
+            # Input audio is a system frame and would overtake the control
+            # frames that start and stop recording, so each group waits.
+            frames_to_send=[
+                AudioBufferStartRecordingFrame(),
+                SleepFrame(sleep=0.05),
+                *frames,
+                SleepFrame(sleep=0.05),
+                AudioBufferStopRecordingFrame(),
+                SleepFrame(sleep=0.05),
+                AudioBufferStartRecordingFrame(),
+                SleepFrame(sleep=0.05),
+                *frames,
+                SleepFrame(sleep=0.05),
+                AudioBufferStopRecordingFrame(),
+            ],
+        )
+
+        names = storage.names()
+        self.assertEqual(names[0], "start")
+        self.assertEqual(names.count("start"), 2)
+        self.assertEqual(names.count("finish"), 2)
+        self.assertEqual(names[names.index("finish") + 1], "start")
+        self.assertEqual(names[-1], "finish")
+
+    async def test_recording_without_audio_stores_nothing(self):
+        storage = FakeStorage()
+        processor = _make_processor(storage, auto_start_recording=True)
+
+        await run_test(processor, frames_to_send=[])
+
+        self.assertEqual(storage.calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
