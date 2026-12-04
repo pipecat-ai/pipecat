@@ -907,6 +907,8 @@ class TTSService(AIService):
                         is_yielding_frames = True
         finally:
             self._synthesizing_context_ids.discard(context_id)
+            # The context's idle timeout starts once its request ends.
+            self._refresh_audio_context(context_id)
 
         self._is_yielding_frames_synchronously = is_yielding_frames
 
@@ -2260,7 +2262,6 @@ class TTSService(AIService):
     async def _next_audio_context_item(self, context_id: str) -> Frame | WordTimestamp | None:
         """Wait for the context's next item, or None once it ends or goes quiet."""
         while True:
-            synthesizing = context_id in self._synthesizing_context_ids
             try:
                 return await self._audio_context_manager.get(
                     context_id, timeout=self._stop_frame_timeout_s
@@ -2268,14 +2269,12 @@ class TTSService(AIService):
             except TimeoutError:
                 # A slow request (e.g. a local model synthesizing a long
                 # sentence) can take longer than the timeout to produce its
-                # first audio. Ending the context then would report it silent
-                # and push its stop frame ahead of its audio. The context goes
-                # quiet only after a full timeout with no request running.
-                if synthesizing or context_id in self._synthesizing_context_ids:
-                    continue
-                # We didn't get audio, so let's consider this context finished.
-                logger.trace(f"{self} time out on audio context {context_id}")
-                return None
+                # first audio, so a context with a request running never goes
+                # quiet. tts_process_generator restarts this wait when the
+                # request ends.
+                if context_id not in self._synthesizing_context_ids:
+                    logger.trace(f"{self} time out on audio context {context_id}")
+                    return None
 
     async def _push_audio_context_item(
         self, context_id: str, item: Frame | WordTimestamp, playback: _AudioContextPlayback
