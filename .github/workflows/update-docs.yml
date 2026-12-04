@@ -17,35 +17,37 @@ on:
         type: string
 
 jobs:
-  # A push event carries no PR number, so find the PR that produced the commit.
-  # Direct pushes to main with no PR resolve to nothing and skip the update.
-  find-pr:
+  # claude-code-action rejects push events, so a push only finds the PR that
+  # produced the commit and dispatches this workflow with its number; the
+  # update itself always runs as workflow_dispatch. Direct pushes to main with
+  # no PR resolve to nothing and dispatch nothing. A workflow_dispatch started
+  # with GITHUB_TOKEN still triggers a run.
+  dispatch:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
-    outputs:
-      number: ${{ steps.find.outputs.number }}
+      actions: write
     steps:
-      - name: Find merged PR
-        id: find
+      - name: Dispatch update for the merged PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_PR: ${{ inputs.pr_number }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "number=$INPUT_PR" >> "$GITHUB_OUTPUT"
-          else
-            NUMBER=$(gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/pulls" \
-              --jq '[.[] | select(.merged_at != null)][0].number // empty')
-            echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          NUMBER=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null)][0].number // empty')
+          if [ -z "$NUMBER" ]; then
+            echo "No merged PR produced $SHA; nothing to document."
+            exit 0
           fi
+          echo "Dispatching the docs update for PR #$NUMBER."
+          gh workflow run update-docs.yml --repo "$REPO" --ref main -f pr_number="$NUMBER"
 
   update-docs:
-    needs: find-pr
-    if: needs.find-pr.outputs.number != ''
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -89,7 +91,7 @@ jobs:
       - name: Resolve PR number
         id: pr
         run: |
-          echo "number=${{ needs.find-pr.outputs.number }}" >> "$GITHUB_OUTPUT"
+          echo "number=${{ inputs.pr_number }}" >> "$GITHUB_OUTPUT"
 
       - name: Determine assignee
         id: assignee
