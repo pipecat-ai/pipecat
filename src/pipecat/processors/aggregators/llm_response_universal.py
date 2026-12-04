@@ -1403,20 +1403,9 @@ class LLMUserAggregator(LLMContextAggregator):
         while a realtime service takes them in without answering, so they're
         already in its session for whatever it answers next.)
 
-        Why the service takes the messages from the frame, not from the
-        context:
-
-        - Timing. A realtime service doesn't wait for a context frame before it
-          answers the user. It answers as soon as the user stops talking, using
-          only what's already in its session. The assistant aggregator may send
-          the context much later (after the bot finishes speaking, for
-          example), or not at all (when the append doesn't ask the model to
-          answer). Messages that only arrived with the context could miss the
-          model's next answer.
-        - Telling messages apart. The user's own speech also ends up in the
-          context, sometimes late. The service has already heard that speech,
-          so it mustn't send it again, but in the context it looks just like an
-          appended message.
+        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+        explains why the service takes the messages from the frame, not from
+        the context.
         """
         await self.push_frame(frame)
 

@@ -62,6 +62,19 @@ def _names(tools) -> set[str]:
     return {t.get("name") or t["function"]["name"] for t in tools}
 
 
+def _run_on_context(service, context: LLMContext):
+    """Put a service in a session that already runs on a context.
+
+    A service built on ``RealtimeContextSync`` keeps its context there. The
+    others keep it themselves.
+    """
+    context_sync = getattr(service, "_context_sync", None)
+    if context_sync is not None:
+        context_sync._context = context
+    else:
+        service._context = context
+
+
 class _ServiceToolSyncTests:
     """Shared cases for services that auto-register their service-configured tools.
 
@@ -157,7 +170,7 @@ class _SessionUpdateToolPreservationTests:
         service.get_llm_adapter().builtin_tools["delegate"] = FunctionSchema(
             name="delegate", description="Delegate.", properties={}, required=[]
         )
-        service._context = LLMContext()
+        _run_on_context(service, LLMContext())
 
         await service._send_session_update()
 
@@ -170,7 +183,7 @@ class _SessionUpdateToolPreservationTests:
         service.get_llm_adapter().builtin_tools["delegate"] = FunctionSchema(
             name="delegate", description="Delegate.", properties={}, required=[]
         )
-        service._context = LLMContext()
+        _run_on_context(service, LLMContext())
 
         await service._send_session_update()
 
