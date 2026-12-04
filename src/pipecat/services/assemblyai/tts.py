@@ -473,7 +473,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         """
         await self.stop_all_metrics()
         if self._requests:
-            # Audio still in transit for these requests is dropped by flush_id.
+            # Audio still in transit for these requests is dropped until Cancelled.
             self._requests.clear()
             if self._websocket and self._websocket.state is State.OPEN:
                 self._next_flush_id += 1
@@ -516,20 +516,8 @@ class AssemblyAITTSService(WebsocketTTSService):
                 continue
 
             msg_type = msg.get("type")
-            if msg_type in ("Audio", "FlushDone"):
-                if self._cancels_pending:
-                    continue
-                if self._rebase_flush_id:
-                    if not self._requests:
-                        continue
-                    # Cancel may skip IDs. Requests sent after it have provisional
-                    # IDs until the first Audio or FlushDone establishes the base.
-                    shift = msg["flush_id"] - min(self._requests)
-                    self._requests = {
-                        flush_id + shift: owner for flush_id, owner in self._requests.items()
-                    }
-                    self._next_flush_id += shift
-                    self._rebase_flush_id = False
+            if msg_type in ("Audio", "FlushDone") and not self._follow_server_flush_id(msg):
+                continue
             if msg_type == "Audio":
                 await self._handle_audio(msg)
             elif msg_type == "FlushDone":
@@ -547,6 +535,23 @@ class AssemblyAITTSService(WebsocketTTSService):
             else:
                 # The protocol may add frame types, which are safe to ignore.
                 logger.trace(f"{self}: unhandled message: {msg}")
+
+    def _follow_server_flush_id(self, msg: dict) -> bool:
+        """Whether an Audio or FlushDone is for a request still due.
+
+        Frames before the last Cancelled are for cancelled requests. Cancelled
+        carries no ID, so each one is paired with its Cancel by order. Cancel
+        may skip IDs, so the first frame after it gives the ID of the oldest
+        request sent since, and the provisional IDs shift to match.
+        """
+        if self._cancels_pending:
+            return False
+        if self._rebase_flush_id and self._requests:
+            shift = msg["flush_id"] - min(self._requests)
+            self._requests = {flush_id + shift: owner for flush_id, owner in self._requests.items()}
+            self._next_flush_id += shift
+            self._rebase_flush_id = False
+        return True
 
     def _handle_begin(self, msg: dict):
         configuration = msg.get("configuration") or {}

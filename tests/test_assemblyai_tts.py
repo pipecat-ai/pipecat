@@ -156,7 +156,6 @@ def _skipping_cancel_server(
                 await ws.send(json.dumps({"type": "Cancelled", "audio_duration_seconds": 0.08}))
             elif msg["type"] == "Flush":
                 text, buffer = buffer, ""
-                captured.setdefault("requests", []).append((flush_id, text))
                 interrupted = text.startswith("Interrupted")
                 duration = 0 if empty_due else CHUNK_MS
                 if duration:
@@ -231,7 +230,6 @@ async def test_repeated_interruptions_follow_server_flush_ids(skip, token_mode):
         service = _service(server, text_aggregation_mode=mode, stop_frame_timeout_s=0.3)
         down, up = await asyncio.wait_for(run_test(service, frames_to_send=frames), timeout=5)
     words = [f.text for f in down if isinstance(f, TTSTextFrame)]
-    print("skip=", skip, "token=", token_mode, "requests=", captured["requests"], "words=", words)
     assert words == ["Recovered", "0.", "Recovered", "1."]
     assert len(_sent(captured, "Cancel")) == 2
     assert captured["connections"] == 1
@@ -263,7 +261,6 @@ async def test_empty_flush_done_after_cancel_anchors_next_audio_request():
             timeout=5,
         )
     words = [f.text for f in down if isinstance(f, TTSTextFrame)]
-    print("empty first: requests=", captured["requests"], "words=", words)
     assert words == ["Recovered", "audio."]
 
 
@@ -297,8 +294,12 @@ async def test_queued_replies_after_overlapping_cancel_acknowledgments():
             timeout=5,
         )
     words = [f.text for f in down if isinstance(f, TTSTextFrame)]
-    print("overlapping cancels: requests=", captured["requests"], "words=", words)
     assert words == ["Recovered", "first.", "Recovered", "second."]
+    recovered = {f.context_id for f in down if isinstance(f, TTSTextFrame)}
+    audio = b"".join(
+        f.audio for f in down if isinstance(f, TTSAudioRawFrame) and f.context_id in recovered
+    )
+    assert audio == AUDIO_CHUNK * 2
     assert len(_sent(captured, "Cancel")) == 2
     assert not any(isinstance(f, ErrorFrame) for f in up)
     assert not service.get_audio_contexts()
