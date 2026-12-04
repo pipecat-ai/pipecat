@@ -526,6 +526,26 @@ class TestPatternPairAggregatorTokenMode(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(results), 2)
         self.assertEqual(results[1].text, "< world")
 
+    async def test_token_preserves_whitespace_before_aggregate_pattern(self):
+        self.aggregator.add_pattern(
+            type="code_pattern",
+            start_pattern="<code>",
+            end_pattern="</code>",
+            action=MatchAction.AGGREGATE,
+        )
+
+        text = "Here is code <code>pattern content</code> more"
+        results = [result async for result in self.aggregator.aggregate(text)]
+
+        self.assertEqual(
+            [(result.type, result.text) for result in results],
+            [
+                ("token", "Here is code "),
+                ("code_pattern", "pattern content"),
+                ("token", " more"),
+            ],
+        )
+
     async def test_token_split_aggregate_delimiter_recognized(self):
         """A split AGGREGATE delimiter still reassembles: content is yielded as
         its own aggregation instead of the fragments leaking as plain tokens.
