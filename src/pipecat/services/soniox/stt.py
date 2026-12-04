@@ -18,6 +18,7 @@ from typing import Any, ClassVar
 from loguru import logger
 from pydantic import BaseModel
 from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import ConnectionClosedError
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
@@ -987,81 +988,90 @@ class SonioxSTTService(WebsocketSTTService):
             await send_endpoint_transcript()
             await self._user_turn_stopped()
 
-        async for message in self._get_websocket():
-            try:
-                content = json.loads(message)
+        try:
+            async for message in self._get_websocket():
+                try:
+                    content = json.loads(message)
 
-                tokens = content["tokens"]
+                    tokens = content["tokens"]
 
-                if tokens:
-                    if len(tokens) == 1 and tokens[0]["text"] == FINALIZED_TOKEN:
-                        # Ignore finalized token, prevent auto-finalize cycling.
-                        pass
-                    else:
-                        # Got at least one token, so we can reset the auto finalize delay.
-                        self._last_tokens_received = time.time()
-
-                # We will only send the final tokens after we get the "endpoint" event.
-                non_final_transcription = []
-
-                for token in tokens:
-                    if not is_end_token(token):
-                        # In Soniox turn-detection mode, the first token of a new
-                        # turn opens it (no-op in Pipecat mode or when a VAD
-                        # signal already opened the turn).
-                        await self._user_turn_started()
-                    if token["is_final"]:
-                        if is_end_token(token):
-                            # Found an endpoint, tokens until here will be sent as transcript,
-                            # the rest will be sent as interim tokens (even final tokens).
-                            await finalize_turn()
+                    if tokens:
+                        if len(tokens) == 1 and tokens[0]["text"] == FINALIZED_TOKEN:
+                            # Ignore finalized token, prevent auto-finalize cycling.
+                            pass
                         else:
-                            self._final_transcription_buffer.append(token)
-                    else:
-                        non_final_transcription.append(token)
+                            # Got at least one token, so we can reset the auto finalize delay.
+                            self._last_tokens_received = time.time()
 
-                if self._final_transcription_buffer or non_final_transcription:
-                    final_text = "".join(
-                        map(lambda token: token["text"], self._final_transcription_buffer)
-                    )
-                    non_final_text = "".join(
-                        map(lambda token: token["text"], non_final_transcription)
-                    )
+                    # We will only send the final tokens after we get the "endpoint" event.
+                    non_final_transcription = []
 
-                    await self.push_frame(
-                        InterimTranscriptionFrame(
-                            # Even final tokens are sent as interim tokens as we want to send
-                            # nicely formatted messages - therefore waiting for the endpoint.
-                            text=final_text + non_final_text,
-                            user_id=self._user_id,
-                            timestamp=time_now_iso8601(),
-                            result=self._final_transcription_buffer + non_final_transcription,
+                    for token in tokens:
+                        if not is_end_token(token):
+                            # In Soniox turn-detection mode, the first token of a new
+                            # turn opens it (no-op in Pipecat mode or when a VAD
+                            # signal already opened the turn).
+                            await self._user_turn_started()
+                        if token["is_final"]:
+                            if is_end_token(token):
+                                # Found an endpoint, tokens until here will be sent as transcript,
+                                # the rest will be sent as interim tokens (even final tokens).
+                                await finalize_turn()
+                            else:
+                                self._final_transcription_buffer.append(token)
+                        else:
+                            non_final_transcription.append(token)
+
+                    if self._final_transcription_buffer or non_final_transcription:
+                        final_text = "".join(
+                            map(lambda token: token["text"], self._final_transcription_buffer)
                         )
-                    )
+                        non_final_text = "".join(
+                            map(lambda token: token["text"], non_final_transcription)
+                        )
 
-                error_code = content.get("error_code")
-                error_message = content.get("error_message")
-                if error_code or error_message:
-                    # In case of error, still send the final transcript (if any remaining
-                    # in the buffer) and close any open user turn.
-                    await finalize_turn()
-                    await self.push_error(
-                        error_msg=f"Error: {error_code} (_receive_messages) - {error_message}",
-                        category=classify_error_code(error_code),
-                    )
+                        await self.push_frame(
+                            InterimTranscriptionFrame(
+                                # Even final tokens are sent as interim tokens as we want to send
+                                # nicely formatted messages - therefore waiting for the endpoint.
+                                text=final_text + non_final_text,
+                                user_id=self._user_id,
+                                timestamp=time_now_iso8601(),
+                                result=self._final_transcription_buffer + non_final_transcription,
+                            )
+                        )
 
-                finished = content.get("finished")
-                if finished:
-                    # When finished, still send the final transcript (if any remaining
-                    # in the buffer) and close any open user turn.
-                    await finalize_turn()
-                    logger.debug("Transcription finished.")
-                    return
+                    error_code = content.get("error_code")
+                    error_message = content.get("error_message")
+                    if error_code or error_message:
+                        # In case of error, still send the final transcript (if any remaining
+                        # in the buffer) and close any open user turn.
+                        await finalize_turn()
+                        await self.push_error(
+                            error_msg=f"Error: {error_code} (_receive_messages) - {error_message}",
+                            category=classify_error_code(error_code),
+                        )
 
-            except json.JSONDecodeError:
-                logger.warning(f"Received non-JSON message: {message}")
-            except Exception as e:
-                logger.warning(f"Error processing message: {e}")
+                    finished = content.get("finished")
+                    if finished:
+                        # When finished, still send the final transcript (if any remaining
+                        # in the buffer) and close any open user turn.
+                        await finalize_turn()
+                        logger.debug("Transcription finished.")
+                        return
+
+                except json.JSONDecodeError:
+                    logger.warning(f"Received non-JSON message: {message}")
+                except Exception as e:
+                    logger.warning(f"Error processing message: {e}")
+        except ConnectionClosedError:
+            # The next session starts from new audio, so final tokens still
+            # waiting for an endpoint would never be sent.
+            await finalize_turn()
+            raise
+
+        # The server closed the connection without a "finished" message.
+        await finalize_turn()
 
     async def _send_keepalive(self, silence: bytes):
         """Send a Soniox protocol-level keepalive message.
