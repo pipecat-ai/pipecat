@@ -330,6 +330,15 @@ OPENAI_REALTIME_TTS_INSTRUCTIONS = (
 )
 
 
+def _is_reasoning_model(model: str) -> bool:
+    """Whether a Realtime model takes a reasoning effort (``gpt-realtime-2`` and later).
+
+    Matched by prefix, since the dated ``gpt-realtime-2025-08-28`` snapshot of
+    the original ``gpt-realtime`` contains ``gpt-realtime-2`` too.
+    """
+    return model == "gpt-realtime-2" or model.startswith(("gpt-realtime-2.", "gpt-realtime-2-"))
+
+
 @dataclass
 class OpenAIRealtimeTTSSettings(TTSSettings):
     """Settings for OpenAIRealtimeTTSService.
@@ -588,7 +597,7 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
             ],
             "metadata": {"context_id": context_id},
         }
-        if self._settings.reasoning_effort and "gpt-realtime-2" in str(self._settings.model):
+        if self._settings.reasoning_effort and _is_reasoning_model(str(self._settings.model)):
             response["reasoning"] = {"effort": self._settings.reasoning_effort}
         await self._ws_send({"type": "response.create", "response": response})
 

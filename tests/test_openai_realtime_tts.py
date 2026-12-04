@@ -162,7 +162,12 @@ async def test_error_events_are_reported_without_closing_the_session(monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model,expected",
-    [("gpt-realtime-2.1-mini", {"effort": "minimal"}), ("gpt-realtime-mini", None)],
+    [
+        ("gpt-realtime-2.1-mini", {"effort": "minimal"}),
+        ("gpt-realtime-2", {"effort": "minimal"}),
+        ("gpt-realtime-mini", None),
+        ("gpt-realtime-2025-08-28", None),
+    ],
 )
 async def test_reasoning_is_sent_only_to_reasoning_models(monkeypatch, model, expected):
     service, sent, _, _ = _service(monkeypatch, model=model)
