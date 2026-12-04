@@ -417,17 +417,31 @@ async def test_sip_refer_passes_sip_headers_to_the_transfer():
     connection.transfer.assert_awaited_once_with("sip:9197@x.com", headers=headers)
 
 
-@pytest.mark.parametrize("sip_headers", ["X-Case: 1", ["X-Case"], {"X-Case": 1}, {"X-Case": None}])
+@pytest.mark.parametrize(
+    "sip_headers",
+    ["X-Case: 1", ["X-Case"], {"X-Case": None}, {"X Case": "1"}, {"Content-Length": "0"}],
+)
 @pytest.mark.asyncio
-async def test_sip_refer_refuses_sip_headers_of_the_wrong_shape(sip_headers):
+async def test_sip_refer_refuses_malformed_sip_headers(sip_headers):
     transport, connection = make_transport()
     set_active_call(connection, handle=7)
     transport._dial_in_session_id = "7"
 
     error = await transport.sip_refer({"toEndPoint": "sip:9197@x.com", "sipHeaders": sip_headers})
 
-    assert error == "sipHeaders must be a dict of header names to string values"
+    assert "SIP header" in error
     connection.transfer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sip_refer_sends_sip_header_values_as_strings():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+
+    settings = {"toEndPoint": "sip:9197@x.com", "sipHeaders": {"X-Case": 1234}}
+    assert await transport.sip_refer(settings) is None
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com", headers={"X-Case": "1234"})
 
 
 @pytest.mark.asyncio
@@ -506,7 +520,7 @@ async def test_sip_attended_transfer_sends_sip_headers_on_the_consult_call():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("sip_headers", ["X-Case: 1", {"X-Case": 1}])
+@pytest.mark.parametrize("sip_headers", ["X-Case: 1", {"Call-ID": "abc"}])
 async def test_sip_attended_transfer_refuses_malformed_sip_headers(sip_headers):
     transport, connection = make_transport()
     set_active_call(connection, handle=7)
@@ -517,7 +531,7 @@ async def test_sip_attended_transfer_refuses_malformed_sip_headers(sip_headers):
         {"toEndPoint": "sip:9196@example.com", "sipHeaders": sip_headers}
     )
 
-    assert error == "sipHeaders must be a dict of header names to string values"
+    assert "SIP header" in error
     connection.consult_connection.assert_not_called()
 
 

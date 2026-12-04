@@ -919,7 +919,11 @@ async def test_hangup_headers_need_an_answered_call(env):
         {"X-Bad:": "v"},
         {"X-Bad\n": "v"},
         {"X-Ok": "a\r\nInjected: 1"},
+        {"X-Ok": "a\0b"},
         {"X-Ok": None},
+        {"Content-Length": "0"},
+        {"call-id": "abc"},
+        "X-Ok: 1",
     ],
 )
 @pytest.mark.asyncio
@@ -1040,6 +1044,17 @@ async def test_transfer_passes_headers_through(env):
 
 
 @pytest.mark.asyncio
+async def test_transfer_checks_headers_like_every_other_path(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    with pytest.raises(ValueError, match="invalid SIP header name"):
+        await connection.transfer("sip:9197@example.com", headers={"X Case": "1"})
+    call.transfer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_reject_defaults_to_busy_here(env):
     connection = make_connection()
     await connection.connect()
@@ -1063,6 +1078,21 @@ async def test_reject_passes_status_reason_and_headers_through(env):
     call.reject.assert_awaited_once_with(
         status=503, reason="Try Elsewhere", headers={"Retry-After": "30"}
     )
+
+
+@pytest.mark.asyncio
+async def test_reject_checks_headers_like_every_other_path(env):
+    connection = make_connection()
+    await connection.connect()
+    call = make_fake_call()
+    env.ua.incoming_callbacks[0](call)
+
+    with pytest.raises(ValueError, match="written by the SIP stack"):
+        await connection.reject(503, headers={"Content-Length": "0"})
+    call.reject.assert_not_awaited()
+
+    await connection.reject(503, headers={"Retry-After": 30})
+    call.reject.assert_awaited_once_with(status=503, reason=None, headers={"Retry-After": "30"})
 
 
 @pytest.mark.asyncio

@@ -194,42 +194,62 @@ def _validate_extra_config(lines: tuple | None) -> tuple:
     return checked
 
 
-# The stack's buffer for the headers of the message that ends a call, in
-# bytes. The headers are held there as ``"Name: value\r\n"`` lines with a
+# Headers the stack writes on every message it sends, with their compact
+# forms. A custom one would sit next to the stack's own, and the far end would
+# read a malformed message.
+_STACK_HEADERS = frozenset(
+    {"via", "from", "to", "call-id", "cseq", "max-forwards", "content-length"}
+    | {"v", "f", "t", "i", "l"}
+)
+
+# The stack's buffer for the custom headers of the message that ends a call,
+# in bytes. The headers are held there as ``"Name: value\r\n"`` lines with a
 # terminator, so their lines must come to less than this.
-_HANGUP_HEADERS_MAX_BYTES = 2048
+_HEADERS_MAX_BYTES = 2048
+
+
+def _validate_header(name, value) -> str:
+    """Check one custom SIP header and return its value as a string.
+
+    Raises:
+        ValueError: A name that is empty, holds a colon, a space or a line
+            break, or is one the stack writes itself; a value that is None,
+            or holds a line break or a NUL.
+    """
+    if not isinstance(name, str) or not name or any(c in name for c in "\r\n: "):
+        raise ValueError(f"invalid SIP header name {name!r}")
+    if name.lower() in _STACK_HEADERS:
+        raise ValueError(f"SIP header {name} is written by the SIP stack and cannot be set")
+    if value is None:
+        raise ValueError(f"SIP header {name}: the value is None")
+    value = str(value)
+    if any(c in value for c in "\r\n\0"):
+        raise ValueError(f"SIP header {name}: the value must be a single line of text")
+    return value
 
 
 def _validate_headers(headers: dict | None) -> dict | None:
     """Check custom SIP headers and return a copy, or None for no headers.
 
-    The binding makes the same checks when the headers are sent. Headers
-    stored for later (see :meth:`SIPConnection.set_hangup_headers`) are
-    checked here instead, so a bad one is reported where it was given and
-    not while the call is being torn down.
+    Hang-up headers, refusals and transfers all run this check, so their
+    headers are accepted or refused the same way, and headers stored for
+    later (see :meth:`SIPConnection.set_hangup_headers`) fail where they
+    were given and not while the call is being torn down.
 
     Raises:
-        ValueError: A name that is empty or holds a colon, a space or a line
-            break; a value that is None or holds a line break; or headers
-            too long for the stack to carry.
+        ValueError: ``headers`` is not a dict, a header fails
+            :func:`_validate_header`, or the headers are too long for the
+            stack to carry.
     """
     if not headers:
         return None
-    checked = {}
-    size = 0
-    for name, value in headers.items():
-        if not isinstance(name, str) or not name or any(c in name for c in "\r\n: "):
-            raise ValueError(f"invalid SIP header name {name!r}")
-        if value is None:
-            raise ValueError(f"SIP header {name}: the value is None")
-        value = str(value)
-        if "\r" in value or "\n" in value:
-            raise ValueError(f"SIP header {name}: the value must be a single line")
-        checked[name] = value
-        size += len(f"{name}: {value}\r\n".encode())
-    if size >= _HANGUP_HEADERS_MAX_BYTES:
+    if not isinstance(headers, dict):
+        raise ValueError(f"SIP headers must be a dict of names to values, got {headers!r}")
+    checked = {name: _validate_header(name, value) for name, value in headers.items()}
+    size = sum(len(f"{name}: {value}\r\n".encode()) for name, value in checked.items())
+    if size >= _HEADERS_MAX_BYTES:
         raise ValueError(
-            f"SIP headers must come to less than {_HANGUP_HEADERS_MAX_BYTES} bytes, got {size}"
+            f"SIP headers must come to less than {_HEADERS_MAX_BYTES} bytes, got {size}"
         )
     return checked
 
@@ -1110,7 +1130,7 @@ class SIPConnection(BaseObject):
                 value that cannot go on the wire.
         """
         call = self._require_call()
-        await call.reject(status=status, reason=reason, headers=headers)
+        await call.reject(status=status, reason=reason, headers=_validate_headers(headers))
 
     async def hangup(self):
         """Hang up the active call; valid in any state.
@@ -1190,7 +1210,7 @@ class SIPConnection(BaseObject):
             TransferFailed: The far end refused or the transfer failed.
         """
         call = self._require_call()
-        await call.transfer(uri, headers=headers)
+        await call.transfer(uri, headers=_validate_headers(headers))
 
     async def attended_transfer(self, consult: "SIPConnection"):
         """Splice the active call together with a consult call.

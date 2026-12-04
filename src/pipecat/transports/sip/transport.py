@@ -131,7 +131,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, F
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.sip.connection import SIPConnection
+from pipecat.transports.sip.connection import SIPConnection, _validate_headers
 
 # How often the input reader polls the call for received audio, and how
 # much it will pull per poll (catch-up headroom, in multiples of the
@@ -809,8 +809,7 @@ class SIPTransport(BaseTransport):
 
         Args:
             settings: ``toEndPoint`` (the destination URI); optional
-                ``sessionId`` and ``sipHeaders`` (header names to string
-                values).
+                ``sessionId`` and ``sipHeaders`` (header names to values).
 
         Returns:
             An error description, or None on success.
@@ -837,7 +836,7 @@ class SIPTransport(BaseTransport):
         Args:
             settings: ``toEndPoint`` (the target URI); optional ``sessionId``
                 (the leg to transfer; defaults to the active call) and
-                ``sipHeaders`` (header names to string values), sent on the
+                ``sipHeaders`` (header names to values), sent on the
                 consultation call so the target has the call's context when
                 it rings.
 
@@ -855,12 +854,10 @@ class SIPTransport(BaseTransport):
         to_end_point = settings.get("toEndPoint")
         if not to_end_point:
             return "Can't transfer SIP call if 'toEndPoint' is not set"
-        sip_headers = settings.get("sipHeaders")
-        if sip_headers is not None and (
-            not isinstance(sip_headers, dict)
-            or not all(isinstance(value, str) for value in sip_headers.values())
-        ):
-            return "sipHeaders must be a dict of header names to string values"
+        try:
+            sip_headers = _validate_headers(settings.get("sipHeaders"))
+        except ValueError as e:
+            return str(e)
         # The consult leg is a sibling connection on the same account (a shared,
         # already-registered UA); it is dialed, spliced, and torn down entirely
         # within this call, so the bot never addresses it directly.
@@ -963,17 +960,15 @@ class SIPTransport(BaseTransport):
         to_end_point = settings.get("toEndPoint")
         if not to_end_point:
             return "Can't transfer SIP call if 'toEndPoint' is not set"
-        sip_headers = settings.get("sipHeaders")
-        if sip_headers is not None:
-            if not isinstance(sip_headers, dict) or not all(
-                isinstance(value, str) for value in sip_headers.values()
-            ):
-                return "sipHeaders must be a dict of header names to string values"
-            if sip_headers and "?" in to_end_point:
-                return (
-                    "SIP headers were given in both toEndPoint and sipHeaders: "
-                    "put them all in sipHeaders"
-                )
+        try:
+            sip_headers = _validate_headers(settings.get("sipHeaders"))
+        except ValueError as e:
+            return str(e)
+        if sip_headers and "?" in to_end_point:
+            return (
+                "SIP headers were given in both toEndPoint and sipHeaders: "
+                "put them all in sipHeaders"
+            )
         try:
             await self._connection.transfer(to_end_point, headers=sip_headers)
         except Exception as e:
