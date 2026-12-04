@@ -49,6 +49,9 @@ IMPORTS = {
     "exotel": ["from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams"],
     # STT Services
     "assemblyai_stt": ["from pipecat.services.assemblyai.stt import AssemblyAISTTService"],
+    "assemblyai_sagemaker_stt": [
+        "from pipecat.services.assemblyai.sagemaker.stt import AssemblyAISageMakerSTTService"
+    ],
     "aws_transcribe_stt": ["from pipecat.services.aws.stt import AWSTranscribeSTTService"],
     "azure_stt": ["from pipecat.services.azure.stt import AzureSTTService"],
     "cartesia_stt": ["from pipecat.services.cartesia.stt import CartesiaSTTService"],

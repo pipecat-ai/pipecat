@@ -12,6 +12,12 @@ Source: scripts/cli/configs/config_generator.py
 SERVICE_CONFIGS = {
     # STT Services
     "assemblyai_stt": 'AssemblyAISTTService(api_key=os.getenv("ASSEMBLYAI_API_KEY"))',
+    "assemblyai_sagemaker_stt": (
+        "AssemblyAISageMakerSTTService(\n"
+        '        endpoint_name=os.getenv("ASSEMBLYAI_SAGEMAKER_STT_ENDPOINT_NAME"),\n'
+        '        region=os.getenv("ASSEMBLYAI_SAGEMAKER_STT_REGION")\n'
+        "    )\n"
+    ),
     "aws_transcribe_stt": (
         "AWSTranscribeSTTService(\n"
         '        aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),\n'
