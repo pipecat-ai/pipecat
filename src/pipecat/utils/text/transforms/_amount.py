@@ -8,6 +8,10 @@
 
 import re
 
+# A whole number written with thousands grouping ("1,000,000"), Indian lakh/crore
+# grouping ("1,00,000") or no grouping. Meant to sit inside a capture group.
+GROUPED_DIGITS = r"\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+"
+
 
 def minus_before(amount_start: str) -> re.Pattern[str]:
     """Build a pattern for a minus sign touching an amount.
