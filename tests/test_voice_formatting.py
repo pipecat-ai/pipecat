@@ -1171,9 +1171,13 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             # A scale written once applies to both amounts.
             "$20-30 million": "twenty million dollars to thirty million dollars",
             "$2-3bn": "two billion dollars to three billion dollars",
+            "₹2-3 lakh crore": "two lakh crore rupees to three lakh crore rupees",
+            "Rs 10-20": "ten rupees to twenty rupees",
             # The second number is not a price.
             "$10-20%": "ten dollars-20%",
             "$50-3-day pass": "fifty dollars-3-day pass",
+            "$5–30–day pass": "five dollars–30–day pass",
+            "$3-4 million-a-year": "three dollars-4 million-a-year",
             "$99-12 month plan": "ninety-nine dollars-12 month plan",
             "$50 - 2 nights": "fifty dollars - 2 nights",
             "$100-2026-01-05": "one hundred dollars-2026-01-05",
