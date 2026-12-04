@@ -387,17 +387,11 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
         Args:
             api_key: OpenAI API key for authentication.
             base_url: WebSocket base URL for the Realtime API.
-            sample_rate: Output audio sample rate in Hz. The Realtime API outputs
-                24 kHz audio only.
+            sample_rate: Output audio sample rate in Hz. The Realtime API's 24 kHz
+                audio is resampled to it. If None, uses the pipeline's output rate.
             settings: Runtime-updatable settings.
             **kwargs: Additional arguments passed to WebsocketTTSService.
         """
-        if sample_rate and sample_rate != OPENAI_SAMPLE_RATE:
-            logger.warning(
-                f"OpenAI Realtime TTS only supports {OPENAI_SAMPLE_RATE}Hz sample rate. "
-                f"Current rate of {sample_rate}Hz may cause issues."
-            )
-
         default_settings = self.Settings(
             model="gpt-realtime-2.1-mini",
             voice="marin",
@@ -668,9 +662,11 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
         if not context_id or not delta or not self.audio_context_available(context_id):
             return
         await self.stop_ttfb_metrics()
+        # The session's audio is always 24 kHz, and the base class resamples it
+        # to the pipeline's rate.
         frame = TTSAudioRawFrame(
             audio=base64.b64decode(delta),
-            sample_rate=self.sample_rate,
+            sample_rate=OPENAI_SAMPLE_RATE,
             num_channels=1,
             context_id=context_id,
         )

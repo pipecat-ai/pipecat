@@ -97,6 +97,19 @@ async def test_parallel_responses_append_to_their_own_contexts(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_audio_is_labelled_with_the_sessions_24khz_rate(monkeypatch):
+    # The base class resamples to the pipeline's rate only when the label differs.
+    service, _, appended, _ = _service(monkeypatch)
+    service._sample_rate = 8000
+
+    await service._handle_response_created(_created("ctx-a", "resp-a"))
+    await service._handle_audio_delta(_delta("resp-a", b"\x01\x02"))
+
+    _, frame = appended[0]
+    assert frame.sample_rate == 24000
+
+
+@pytest.mark.asyncio
 async def test_response_done_closes_its_context(monkeypatch):
     service, _, appended, _ = _service(monkeypatch)
 
