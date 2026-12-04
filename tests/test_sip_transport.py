@@ -394,7 +394,7 @@ async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
 
     assert await transport.sip_refer({}) == "Can't transfer SIP call if 'toEndPoint' is not set"
     assert await transport.sip_refer({"toEndPoint": "sip:9197@example.com"}) is None
-    connection.transfer.assert_awaited_once_with("sip:9197@example.com")
+    connection.transfer.assert_awaited_once_with("sip:9197@example.com", headers=None)
 
     connection.transfer = AsyncMock(side_effect=RuntimeError("declined"))
     assert "declined" in await transport.sip_refer({"toEndPoint": "sip:9198@x.com"})
@@ -415,11 +415,6 @@ async def test_sip_refer_passes_sip_headers_to_the_transfer():
         await transport.sip_refer({"toEndPoint": "sip:9197@x.com", "sipHeaders": headers}) is None
     )
     connection.transfer.assert_awaited_once_with("sip:9197@x.com", headers=headers)
-
-    # An empty dict is the same as none: the bare call, as without the key.
-    connection.transfer.reset_mock()
-    assert await transport.sip_refer({"toEndPoint": "sip:9197@x.com", "sipHeaders": {}}) is None
-    connection.transfer.assert_awaited_once_with("sip:9197@x.com")
 
 
 @pytest.mark.parametrize("sip_headers", ["X-Case: 1", ["X-Case"], {"X-Case": 1}, {"X-Case": None}])
@@ -449,7 +444,7 @@ async def test_sip_refer_refuses_headers_in_both_places():
 
     # Headers in the URI alone still go through untouched, as before.
     assert await transport.sip_refer({"toEndPoint": "sip:9197@x.com?X-A=1"}) is None
-    connection.transfer.assert_awaited_once_with("sip:9197@x.com?X-A=1")
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com?X-A=1", headers=None)
 
 
 def _fake_consult():
@@ -487,7 +482,7 @@ async def test_sip_attended_transfer_dials_consult_then_splices():
     # consult leg down.
     assert await transport.sip_attended_transfer({"toEndPoint": "sip:9196@example.com"}) is None
     consult.connect.assert_awaited_once()
-    consult.dial.assert_awaited_once_with("sip:9196@example.com")
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=None)
     consult.wait_established.assert_awaited_once()
     connection.attended_transfer.assert_awaited_once_with(consult)
     consult.disconnect.assert_awaited_once()
@@ -508,12 +503,6 @@ async def test_sip_attended_transfer_sends_sip_headers_on_the_consult_call():
 
     consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=headers)
     connection.attended_transfer.assert_awaited_once_with(consult)
-
-    # An empty dict is the same as no headers.
-    consult.dial.reset_mock()
-    settings = {"toEndPoint": "sip:9196@example.com", "sipHeaders": {}}
-    assert await transport.sip_attended_transfer(settings) is None
-    consult.dial.assert_awaited_once_with("sip:9196@example.com")
 
 
 @pytest.mark.asyncio

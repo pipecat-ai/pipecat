@@ -766,6 +766,7 @@ class SIPConnection(BaseObject):
             **kwargs: Additional arguments passed to the parent.
         """
         super().__init__(**kwargs)
+        media_encryption = SIPMediaEncryption.parse(media_encryption)
         account_args: dict = dict(
             user=user,
             domain=domain,
@@ -775,12 +776,10 @@ class SIPConnection(BaseObject):
             transport=transport,
             dtmf_mode=dtmf_mode,
             auth_user=auth_user,
+            media_encryption=media_encryption.value,
         )
-        media_encryption = SIPMediaEncryption.parse(media_encryption)
         if audio_codecs is not None:
             account_args["audio_codecs"] = tuple(audio_codecs)
-        if media_encryption is not SIPMediaEncryption.NONE:
-            account_args["media_encryption"] = media_encryption.value
         if extra_params is not None:
             account_args["extra_params"] = tuple(extra_params)
         self._account = Account(**account_args)
@@ -975,7 +974,7 @@ class SIPConnection(BaseObject):
         call = self._call
         if call is not None:
             try:
-                await self._hangup_call(call)
+                await call.hangup(headers=self._hangup_headers)
             except ValueError as e:
                 # The stack refused the hang-up headers. Teardown must still
                 # finish and the far end must still be released, so the call
@@ -1123,7 +1122,7 @@ class SIPConnection(BaseObject):
         # Local hangup of a still-ringing dial is a stop, not a failure;
         # the establishment watcher stays quiet on the close it causes.
         self._hangup_requested = True
-        await self._hangup_call(call)
+        await call.hangup(headers=self._hangup_headers)
 
     def set_hangup_headers(self, headers: dict | None):
         """Set the custom headers for the BYE that ends the active call.
@@ -1191,10 +1190,7 @@ class SIPConnection(BaseObject):
             TransferFailed: The far end refused or the transfer failed.
         """
         call = self._require_call()
-        if headers:
-            await call.transfer(uri, headers=headers)
-        else:
-            await call.transfer(uri)
+        await call.transfer(uri, headers=headers)
 
     async def attended_transfer(self, consult: "SIPConnection"):
         """Splice the active call together with a consult call.
@@ -1370,13 +1366,6 @@ class SIPConnection(BaseObject):
         if self._call is None:
             raise RuntimeError("SIPConnection has no active call")
         return self._call
-
-    async def _hangup_call(self, call: Call):
-        """Hang up ``call``, with the headers from :meth:`set_hangup_headers`."""
-        if self._hangup_headers:
-            await call.hangup(headers=self._hangup_headers)
-        else:
-            await call.hangup()
 
     @property
     def dtmf_mode(self) -> str:

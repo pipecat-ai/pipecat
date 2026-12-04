@@ -598,7 +598,7 @@ async def test_local_hangup_of_ringing_dial_does_not_emit_call_failed(env):
         raise CallFailed("hangup")
 
     call.wait_established = wait_established
-    call.hangup = AsyncMock(side_effect=lambda: hung_up.set())
+    call.hangup = AsyncMock(side_effect=lambda **_: hung_up.set())
     env.ua.dial.return_value = call
     payloads, arrived = capture(connection, "call_failed")
 
@@ -848,14 +848,14 @@ async def _answered_outbound_call(env, connection):
 
 
 @pytest.mark.asyncio
-async def test_hangup_without_headers_calls_the_binding_bare(env):
+async def test_hangup_without_headers_sends_none(env):
     connection = make_connection()
     await connection.connect()
     call = await _answered_outbound_call(env, connection)
 
     await connection.hangup()
 
-    call.hangup.assert_awaited_once_with()
+    call.hangup.assert_awaited_once_with(headers=None)
 
 
 @pytest.mark.asyncio
@@ -895,7 +895,7 @@ async def test_hangup_headers_are_replaced_and_cleared(env):
     connection.set_hangup_headers(None)
     await connection.hangup()
 
-    call.hangup.assert_awaited_once_with()
+    call.hangup.assert_awaited_once_with(headers=None)
 
 
 @pytest.mark.asyncio
@@ -984,7 +984,7 @@ async def test_hangup_headers_do_not_reach_the_next_call(env):
     second = await _answered_outbound_call(env, connection)
     await connection.hangup()
 
-    second.hangup.assert_awaited_once_with()
+    second.hangup.assert_awaited_once_with(headers=None)
 
 
 @pytest.mark.asyncio
@@ -1016,14 +1016,14 @@ async def test_sip_info_listener_is_removed_when_the_call_closes(env):
 
 
 @pytest.mark.asyncio
-async def test_transfer_without_headers_calls_the_binding_bare(env):
+async def test_transfer_without_headers_sends_none(env):
     connection = make_connection()
     await connection.connect()
     call = await _answered_outbound_call(env, connection)
 
     await connection.transfer("sip:9197@example.com")
 
-    call.transfer.assert_awaited_once_with("sip:9197@example.com")
+    call.transfer.assert_awaited_once_with("sip:9197@example.com", headers=None)
 
 
 @pytest.mark.asyncio

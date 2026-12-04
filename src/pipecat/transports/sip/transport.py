@@ -867,10 +867,7 @@ class SIPTransport(BaseTransport):
         consult = self._connection.consult_connection()
         try:
             await consult.connect()
-            if sip_headers:
-                await consult.dial(to_end_point, headers=sip_headers)
-            else:
-                await consult.dial(to_end_point)
+            await consult.dial(to_end_point, headers=sip_headers)
             await consult.wait_established()
         except Exception as e:
             # The splice never started, so the active call is untouched.
@@ -978,10 +975,7 @@ class SIPTransport(BaseTransport):
                     "put them all in sipHeaders"
                 )
         try:
-            if sip_headers:
-                await self._connection.transfer(to_end_point, headers=sip_headers)
-            else:
-                await self._connection.transfer(to_end_point)
+            await self._connection.transfer(to_end_point, headers=sip_headers)
         except Exception as e:
             return str(e)
         return None
