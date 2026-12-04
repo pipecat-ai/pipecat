@@ -164,6 +164,29 @@ AUDIO_OUT_RETRY_SECS = 0.01
 _RESAMPLER_QUALITY = "QQ"
 
 
+class _CallResampler:
+    """Stream resampler that follows the call's rate.
+
+    A renegotiation can change the call's rate in place, and a stream
+    resampler serves one pair of rates, so a new pair gets a new one.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Discard the audio held in the filter and accept any pair of rates."""
+        self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._rates: tuple[int, int] | None = None
+
+    async def resample(self, audio: bytes, in_rate: int, out_rate: int) -> bytes:
+        """Resample one chunk, starting over when the pair of rates changes."""
+        if (in_rate, out_rate) != self._rates:
+            self.reset()
+            self._rates = (in_rate, out_rate)
+        return await self._resampler.resample(audio, in_rate, out_rate)
+
+
 async def _convert_audio(
     resampler, pcm: bytes, in_rate: int, in_channels: int, out_rate: int, out_channels: int
 ) -> bytes:
@@ -266,7 +289,7 @@ class SIPInputTransport(BaseInputTransport):
         self._connection = connection
         self._receive_audio_task: asyncio.Task | None = None
         self._receive_video_task: asyncio.Task | None = None
-        self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._resampler = _CallResampler()
         self._streaming = False
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
@@ -322,7 +345,7 @@ class SIPInputTransport(BaseInputTransport):
 
     async def _on_media_restarted(self, connection, kind: str):
         if kind == "audio":
-            self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+            self._resampler.reset()
 
     async def _receive_video(self):
         # Poll at the configured frame pacing; the call delivers
@@ -394,7 +417,7 @@ class SIPOutputTransport(BaseOutputTransport):
         super().__init__(params)
         self._transport = transport
         self._connection = connection
-        self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._resampler = _CallResampler()
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -446,7 +469,7 @@ class SIPOutputTransport(BaseOutputTransport):
 
     async def _on_media_restarted(self, connection, kind: str):
         if kind == "audio":
-            self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+            self._resampler.reset()
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write one audio buffer to the call, at its rate and channel count.
