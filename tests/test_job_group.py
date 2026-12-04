@@ -799,6 +799,34 @@ class TestJobContext(unittest.IsolatedAsyncioTestCase):
 
         self.assertLess(elapsed, 0.45)
 
+    async def test_job_group_closed_when_its_request_is_cancelled_while_sending(self):
+        """A requester cancelled while its request is being sent leaves no group open."""
+        sending = asyncio.Event()
+        send = self.bus.send
+
+        async def slow_send(message):
+            if isinstance(message, BusJobRequestMessage):
+                sending.set()
+                await asyncio.Event().wait()
+            await send(message)
+
+        self.bus.send = slow_send
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, StubTask("worker"))
+
+        async def ask():
+            async with parent.job("worker"):
+                pass
+
+        task = asyncio.create_task(ask())
+        await asyncio.wait_for(sending.wait(), timeout=2.0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertEqual(parent.job_groups, {})
+
 
 if __name__ == "__main__":
     unittest.main()

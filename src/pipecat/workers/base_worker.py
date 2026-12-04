@@ -1113,13 +1113,18 @@ class BaseWorker(BaseObject, BusSubscriber):
             timeout = max(timeout - (loop.time() - started), 0.0)
         group = self._create_job_group(worker_names, params=group_params, timeout=timeout)
 
-        for worker_name in worker_names:
-            await self._send_job_request(
-                worker_name,
-                group.job_id,
-                job_name=group_params.name,
-                payload=group_params.payload,
-            )
+        try:
+            for worker_name in worker_names:
+                await self._send_job_request(
+                    worker_name,
+                    group.job_id,
+                    job_name=group_params.name,
+                    payload=group_params.payload,
+                )
+        except BaseException:
+            # The caller never gets the group, so nothing else would close it.
+            await asyncio.shield(self.cancel_job_group(group.job_id, reason="request not sent"))
+            raise
 
         return group
 
