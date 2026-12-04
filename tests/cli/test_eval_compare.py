@@ -8,6 +8,7 @@
 
 import asyncio
 import contextlib
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -332,6 +333,38 @@ class TestCompare(unittest.TestCase):
         records = [s.params.record_path for s in _FakeSession.created]
         self.assertIn(str(record_dir / "s__a.old.wav"), records)
         self.assertIn(str(record_dir / "s__b.new.wav"), records)
+
+    def test_logs_default_under_timestamped_eval_runs(self):
+        cwd = self.base / "run_here"
+        cwd.mkdir()
+        prev = os.getcwd()
+        os.chdir(cwd)
+        try:
+            with (
+                mock.patch.object(eval_cmd, "spawn_bot", self.spawn),
+                mock.patch.object(eval_cmd, "stop_bot", self.stop),
+                mock.patch.object(eval_cmd, "EvalSession", _FakeSession),
+            ):
+                result = CliRunner().invoke(
+                    eval_app,
+                    [
+                        "compare",
+                        str(self.scenario),
+                        "--bot",
+                        f"{self.bot_a}:old",
+                        "--bot",
+                        f"{self.bot_b}:new",
+                    ],
+                    catch_exceptions=False,
+                )
+        finally:
+            os.chdir(prev)
+        self.assertEqual(result.exit_code, 0, result.output)
+        # <cwd>/eval-runs/<timestamp>/logs/<scenario>.<label>.eval.log
+        run_dirs = list((cwd / "eval-runs").iterdir())
+        self.assertEqual(len(run_dirs), 1, result.output)
+        logs = run_dirs[0] / "logs"
+        self.assertTrue(list(logs.glob("*.eval.log")), result.output)
 
     def test_summary_pairs_variants_side_by_side(self):
         result = self.invoke(

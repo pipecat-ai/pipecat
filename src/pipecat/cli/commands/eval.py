@@ -540,8 +540,6 @@ _MANIFEST_OPTIONS = {
     "pattern": "--pattern",
     "scenario": "--scenario",
     "kind": "--kind",
-    "name": "--name",
-    "runs_dir": "--runs-dir",
     "bots_dir": "--bots-dir",
     "scenarios_dir": "--scenarios-dir",
     "concurrency": "--concurrency",
@@ -716,6 +714,21 @@ def _build_selected_runs(
     return runs
 
 
+def _run_output_dirs(
+    runs_dir: Path | None, name: str | None, logs_dir: str | None, record_dir: str | None
+) -> tuple[str, str]:
+    """Logs and recordings dirs for a single-bot run or a compare.
+
+    Both default under ``<runs-dir>/<name>/`` — ``eval-runs/`` and a timestamp
+    when unset — so each invocation's output is grouped the way a suite's is. An
+    explicit ``--logs-dir`` or ``--record-dir`` overrides its own path.
+    """
+    run_dir = (runs_dir or Path("eval-runs")) / (name or datetime.now().strftime("%Y%m%d_%H%M%S"))
+    logs = logs_dir if logs_dir is not None else str(run_dir / "logs")
+    recordings = record_dir if record_dir is not None else str(run_dir / "recordings")
+    return logs, recordings
+
+
 @eval_app.command("run")
 def run(
     ctx: typer.Context,
@@ -788,9 +801,10 @@ def run(
         "expectation passes when any one's transcript passes.",
     ),
     record_dir: str = typer.Option(
-        "recordings",
+        None,
         "--record-dir",
-        help="Directory for --record recordings: <record-dir>/<scenario>.wav.",
+        help="Directory for --record recordings (default <runs-dir>/<name>/recordings): "
+        "<record-dir>/<scenario>.wav.",
     ),
     cache_dir: str = typer.Option(
         None,
@@ -810,10 +824,11 @@ def run(
         "within_ms).",
     ),
     logs_dir: str = typer.Option(
-        ".",
+        None,
         "--logs-dir",
-        help="Directory for each scenario's logs: <logs-dir>/<scenario>.eval.log (+ .debug.log, "
-        "and a simulation's .conversation.json).",
+        help="Directory for each scenario's logs (default <runs-dir>/<name>/logs): "
+        "<logs-dir>/<scenario>.eval.log (+ .debug.log, and a simulation's "
+        ".conversation.json). Created if missing.",
     ),
     debug: bool = typer.Option(
         False,
@@ -863,13 +878,14 @@ def run(
         None,
         "-n",
         "--name",
-        help="Manifest only: run subdir name under runs_dir (default a timestamp).",
+        help="Run subdir name under runs_dir, holding logs/ and recordings/ (default a "
+        "timestamp). For a manifest, the suite's run subdir.",
     ),
     runs_dir: Path = typer.Option(
         None,
         "--runs-dir",
-        help="Manifest only: output base, overriding the manifest's runs_dir (a <name>/ "
-        "subdir with logs/ and recordings/ is created under it; default eval-runs).",
+        help="Output base: a <name>/ subdir with logs/ and recordings/ is created under it "
+        "(default eval-runs). For a manifest, overrides its runs_dir.",
     ),
     bots_dir: Path = typer.Option(
         None, "--bots-dir", help="Manifest only: override manifest bots_dir."
@@ -1002,6 +1018,10 @@ def run(
                 )
             runner_body = runner_body.resolve()
         bot_url = f"ws://localhost:{port}/ws"
+
+    # Group this run's logs and recordings under <runs-dir>/<name>/, a timestamped
+    # subdir by default, the way a suite's output is grouped.
+    logs_dir, record_dir = _run_output_dirs(runs_dir, name, logs_dir, record_dir)
 
     # pipecat's own logs are captured to <scenario>.debug.log under --debug; either
     # way, silence the console sink so it can't corrupt the live display.
@@ -1380,15 +1400,28 @@ def compare(
         "--base-port",
         help="Port of the first variant; each next variant takes the next port.",
     ),
+    name: str = typer.Option(
+        None,
+        "-n",
+        "--name",
+        help="Run subdir name under runs_dir, holding logs/ and recordings/ (default a timestamp).",
+    ),
+    runs_dir: Path = typer.Option(
+        None,
+        "--runs-dir",
+        help="Output base: a <name>/ subdir with logs/ and recordings/ is created under it "
+        "(default eval-runs).",
+    ),
     record: bool = typer.Option(
         False,
         "--record",
         help="Record each scenario's conversation audio (audio-mode scenarios).",
     ),
     record_dir: str = typer.Option(
-        "recordings",
+        None,
         "--record-dir",
-        help="Directory for --record recordings: <record-dir>/<scenario>.<label>.wav.",
+        help="Directory for --record recordings (default <runs-dir>/<name>/recordings): "
+        "<record-dir>/<scenario>.<label>.wav.",
     ),
     jury: bool = typer.Option(
         False,
@@ -1415,10 +1448,11 @@ def compare(
         "within_ms).",
     ),
     logs_dir: str = typer.Option(
-        ".",
+        None,
         "--logs-dir",
-        help="Directory for logs: <logs-dir>/<scenario>.<label>.eval.log (+ .debug.log, and "
-        "a simulation's .conversation.json), and each bot's <logs-dir>/<label>.log.",
+        help="Directory for logs (default <runs-dir>/<name>/logs): "
+        "<logs-dir>/<scenario>.<label>.eval.log (+ .debug.log, and a simulation's "
+        ".conversation.json), and each bot's <logs-dir>/<label>.log. Created if missing.",
     ),
     debug: bool = typer.Option(
         False,
@@ -1449,6 +1483,9 @@ def compare(
     variants = _parse_variants(
         bots or [], bot_urls or [], base_port, bot_tokens or [], bot_keys or []
     )
+    # Group this run's logs and recordings under <runs-dir>/<name>/, a timestamped
+    # subdir by default, the way a suite's output is grouped.
+    logs_dir, record_dir = _run_output_dirs(runs_dir, name, logs_dir, record_dir)
     include_dirs = _resolved_include_dirs(include_dir)
     selected = _select_scenarios(scenarios, include_dirs)
 
