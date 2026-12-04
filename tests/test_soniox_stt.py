@@ -610,6 +610,27 @@ async def test_soniox_turn_detection_error_closes_open_turn(soniox):
     ]
 
 
+@pytest.mark.parametrize("with_error", [True, False])
+@pytest.mark.asyncio
+async def test_connection_drop_sends_final_tokens_and_closes_turn(soniox, with_error):
+    """Final tokens waiting for an endpoint are sent when the connection drops."""
+    async with _running(_service(vad_force_turn_endpoint=False)) as run:
+        soniox.connection.tokens(_final("Book a table"))
+        if with_error:
+            soniox.connection.drop()
+        else:
+            await soniox.connection.close()
+        await run.wait_for(ProposedUserStoppedSpeakingFrame)
+
+    assert [frame.text for frame in run.of(TranscriptionFrame)] == ["Book a table"]
+    assert run.turn_frames() == [
+        ProposedUserStartedSpeakingFrame,
+        InterimTranscriptionFrame,
+        TranscriptionFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
+
+
 def _audio(seconds: float) -> InputAudioRawFrame:
     return InputAudioRawFrame(
         audio=b"\x00\x00" * int(SAMPLE_RATE * seconds), sample_rate=SAMPLE_RATE, num_channels=1
