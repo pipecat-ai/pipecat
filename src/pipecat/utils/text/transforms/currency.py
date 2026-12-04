@@ -84,6 +84,18 @@ _CURRENCY_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A range may write the symbol only once, and a scale only on its last amount ("$10-20",
+# "$20-30 million"). Only an unspaced dash counts here, since "$50 - 2 nights" is not a
+# range, and the second number must not be part of a percentage, a word or a longer
+# dashed number ("$10-20%", "$50-3-day pass"). The scale is possessive, so a word joined
+# to it ("$3-4 million-a-year") rejects the range instead of leaving the scale out.
+_SHARED_SYMBOL_RANGE_RE = re.compile(
+    rf"({_CURRENCY_RE.pattern})[-–](\d[\d,]*(?:\.\d+)?)"
+    rf"(\s+{_SCALE_WORD}(?:\s+{_SCALE_WORD})*\b|(?:k|mn|m|bn|b|tn|t|cr)\b)?+"
+    r"(?![\w%]|[.,/:]\d|[-–]\w|\s*%)",
+    re.IGNORECASE,
+)
+
 _NEGATIVE_CURRENCY_RE = minus_before(rf"{_CURRENCY_START}\s*\.?\d")
 
 
@@ -140,6 +152,21 @@ def _currency_match(match: re.Match) -> str:
     return result
 
 
+def _repeat_symbol(match: re.Match) -> str:
+    """Write a range with one symbol ("$10-20") in full ("$10 to $20")."""
+    first, symbol, whole, fraction = match.group(1, 2, 3, 4)
+    second, second_scale = match.group(7), match.group(8) or ""
+    if not (match.group(5) or match.group(6)):
+        # A range goes up: in "$99-12 month plan" the second number is not a price.
+        low = float(f"{whole.replace(',', '') or '0'}.{fraction or '0'}")
+        if float(second.replace(",", "")) <= low:
+            return match.group(0)
+        first += second_scale
+    elif not second_scale:
+        return match.group(0)
+    return f"{first} to {symbol}{second}{second_scale}"
+
+
 def _keep_code_apart(match: re.Match) -> str:
     """Expand *match*, keeping a currency code written directly before the symbol separate.
 
@@ -167,6 +194,7 @@ async def expand_currency(text: str, text_type: str | TextType) -> str:
         result = await expand_currency("Your balance is $42.50", "*")
         # "Your balance is forty-two dollars and fifty cents"
     """
+    text = _SHARED_SYMBOL_RANGE_RE.sub(_repeat_symbol, text)
     text = _CURRENCY_RANGE_RE.sub(lambda m: f"{m.group(1)} to ", text)
     text = say_minus(_NEGATIVE_CURRENCY_RE, text)
     return _CURRENCY_RE.sub(_keep_code_apart, text)
