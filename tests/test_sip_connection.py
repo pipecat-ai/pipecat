@@ -639,7 +639,7 @@ async def test_call_events_relay_established_and_closed(env):
 
 
 @pytest.mark.asyncio
-async def test_call_closed_by_the_audio_timeout_reports_rtp_timeout(env):
+async def test_call_closed_by_the_rtp_timeout_reports_rtp_timeout(env):
     connection = make_connection()
     await connection.connect()
     call = make_fake_call()

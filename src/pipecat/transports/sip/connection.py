@@ -1520,8 +1520,9 @@ class SIPConnection(BaseObject):
             if reason == _STACK_RTP_TIMEOUT_REASON:
                 reason = RTP_TIMEOUT_CLOSE_REASON
                 logger.warning(
-                    f"SIP: closing the call: no audio received for {self._settings.rtp_timeout} s "
-                    "(rtp_timeout). The far end is gone, or its hang-up never arrived."
+                    "SIP: closing the call: a stream received no RTP for "
+                    f"{self._settings.rtp_timeout} s (rtp_timeout). The far end is gone, "
+                    "or its hang-up never arrived."
                 )
             payload = self._call_payload(
                 reason=reason,
