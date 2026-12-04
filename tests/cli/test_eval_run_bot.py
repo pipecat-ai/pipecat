@@ -160,6 +160,81 @@ class TestRunBot(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIsNone(captured["params"].bot_headers)
 
+    def test_logs_and_recordings_default_under_eval_runs(self):
+        captured = {}
+
+        async def capture(run, **kwargs):
+            captured.update(kwargs)
+            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
+            run.status = "done"
+
+        with (
+            mock.patch("pipecat.cli.commands.eval.spawn_bot", self.spawn),
+            mock.patch("pipecat.cli.commands.eval.stop_bot", self.stop),
+            mock.patch("pipecat.cli.commands.eval._execute_scenario", capture),
+        ):
+            result = CliRunner().invoke(
+                eval_app, ["run", str(self.scenario), "--bot-url", "ws://x/ws"]
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        logs = Path(captured["logs_dir"])
+        recordings = Path(captured["record_dir"])
+        # <eval-runs>/<timestamp>/{logs,recordings}
+        self.assertEqual(logs.name, "logs")
+        self.assertEqual(recordings.name, "recordings")
+        self.assertEqual(logs.parent, recordings.parent)
+        self.assertEqual(logs.parent.parent.name, "eval-runs")
+
+    def test_name_sets_the_run_subdir(self):
+        captured = {}
+
+        async def capture(run, **kwargs):
+            captured.update(kwargs)
+            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
+            run.status = "done"
+
+        with (
+            mock.patch("pipecat.cli.commands.eval.spawn_bot", self.spawn),
+            mock.patch("pipecat.cli.commands.eval.stop_bot", self.stop),
+            mock.patch("pipecat.cli.commands.eval._execute_scenario", capture),
+        ):
+            result = CliRunner().invoke(
+                eval_app,
+                [
+                    "run",
+                    str(self.scenario),
+                    "--bot-url",
+                    "ws://x/ws",
+                    "--runs-dir",
+                    "out",
+                    "--name",
+                    "nightly",
+                ],
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(Path(captured["logs_dir"]), Path("out/nightly/logs"))
+        self.assertEqual(Path(captured["record_dir"]), Path("out/nightly/recordings"))
+
+    def test_logs_dir_override_still_wins(self):
+        captured = {}
+
+        async def capture(run, **kwargs):
+            captured.update(kwargs)
+            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
+            run.status = "done"
+
+        with (
+            mock.patch("pipecat.cli.commands.eval.spawn_bot", self.spawn),
+            mock.patch("pipecat.cli.commands.eval.stop_bot", self.stop),
+            mock.patch("pipecat.cli.commands.eval._execute_scenario", capture),
+        ):
+            result = CliRunner().invoke(
+                eval_app,
+                ["run", str(self.scenario), "--bot-url", "ws://x/ws", "--logs-dir", "/tmp/mine"],
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(captured["logs_dir"], "/tmp/mine")
+
     def test_bot_url_mode_spawns_nothing(self):
         result = self.invoke(str(self.scenario), "--bot-url", "ws://x/ws")
         self.assertEqual(result.exit_code, 0, result.output)

@@ -58,6 +58,16 @@ class TestRunDetectsManifest(_Dir):
         self.assertEqual(kwargs["repeat"], 3)
         self.assertEqual(kwargs["timeout"], 5)
 
+    def test_runs_dir_and_name_still_reach_the_manifest(self):
+        with mock.patch("pipecat.cli.commands.eval._run_manifest", return_value=0) as run:
+            result = self.invoke(
+                "run", str(self.manifest), "--runs-dir", "out", "--name", "nightly"
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["runs_dir"], Path("out"))
+        self.assertEqual(kwargs["name"], "nightly")
+
     def test_the_manifest_exit_code_is_the_commands(self):
         with mock.patch("pipecat.cli.commands.eval._run_manifest", return_value=1):
             result = self.invoke("run", str(self.manifest))
@@ -75,7 +85,6 @@ class TestRunDetectsManifest(_Dir):
             ("-p", "x"),
             ("--scenario", "a"),
             ("--kind", "script"),
-            ("--runs-dir", "out"),
             ("-c", "2"),
             ("--spawn", "x {bot}"),
             ("--base-port", "7900"),
