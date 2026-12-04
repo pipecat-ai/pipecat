@@ -1107,13 +1107,21 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         group = self._create_job_group(worker_names, params=group_params)
 
-        for worker_name in worker_names:
-            await self._send_job_request(
-                worker_name,
-                group.job_id,
-                job_name=group_params.name,
-                payload=group_params.payload,
-            )
+        try:
+            for worker_name in worker_names:
+                await self._send_job_request(
+                    worker_name,
+                    group.job_id,
+                    job_name=group_params.name,
+                    payload=group_params.payload,
+                )
+        except BaseException:
+            # Sending awaits I/O on a network bus, so the requester can be
+            # cancelled here, before the context that would cancel the group
+            # exists. Drop the group, or it stays registered with nobody
+            # waiting on it while the workers run the job for no one.
+            await self.cancel_job_group(group.job_id, reason="requester cancelled")
+            raise
 
         return group
 

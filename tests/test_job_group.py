@@ -499,6 +499,37 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
         # First message should be the urgent response
         self.assertIsInstance(received[0], BusJobResponseUrgentMessage)
 
+    async def test_cancel_while_the_requests_are_sent_leaves_no_open_group(self):
+        """A requester cancelled during the sends drops the group it created."""
+
+        class LatentBus(AsyncQueueBus):
+            """A bus whose sends await, the way a network bus does."""
+
+            async def send(self, message):
+                await asyncio.sleep(0.01)
+                await super().send(message)
+
+        bus = LatentBus()
+        await bus.setup(self.tm)
+        await bus.start()
+        self.addAsyncCleanup(bus.stop)
+
+        parent, worker = StubTask("parent"), StubTask("worker")
+        await setup_task(bus, self.registry, parent)
+        await setup_task(bus, self.registry, worker)
+
+        async def ask():
+            async with parent.job("worker"):
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(ask())
+        while not parent.job_groups:
+            await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual(list(parent.job_groups), [])
+
 
 class TestRequestCancelJobGroup(unittest.IsolatedAsyncioTestCase):
     """External cancellation requests, which ``cancellable`` governs."""
