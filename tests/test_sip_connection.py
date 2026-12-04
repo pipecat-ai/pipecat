@@ -127,13 +127,13 @@ async def test_connect_registers_and_emits_registered(env):
 
 
 @pytest.mark.asyncio
-async def test_rtp_timeout_defaults_to_thirty_seconds(env):
+async def test_rtp_timeout_is_off_by_default(env):
     connection = make_connection()
 
     await connection.connect()
 
     (config,) = env.runtime.start.await_args.args
-    assert config.rtp_timeout == 30
+    assert config.rtp_timeout == 0
 
 
 @pytest.mark.asyncio

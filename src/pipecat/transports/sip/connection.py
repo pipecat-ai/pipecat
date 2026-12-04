@@ -121,8 +121,8 @@ _STDLIB_LOG_LEVELS = {
 # hangup on the close, so the flag that requests a transfer need not be trusted
 # across the close race.
 _TRANSFER_CLOSE_REASON = "Call transfered"
-# The stack's close reason when no audio arrived for ``rtp_timeout`` seconds,
-# and the reason the connection reports in its place.
+# The stack's close reason when a stream received nothing for ``rtp_timeout``
+# seconds, and the reason the connection reports in its place.
 _STACK_RTP_TIMEOUT_REASON = "rtp stream error"
 RTP_TIMEOUT_CLOSE_REASON = "rtp timeout"
 
@@ -247,7 +247,7 @@ class _RuntimeSettings:
     sip_port: int | None = None
     expose_headers: tuple = ()
     max_concurrent_calls: int | None = 2
-    rtp_timeout: int = 30
+    rtp_timeout: int = 0
     instance_id: str | None = None
     video_size: tuple = (640, 480)
     video_fps: float = 30.0
@@ -604,7 +604,7 @@ class SIPConnection(BaseObject):
         sip_port: int | None = None,
         expose_headers: tuple = (),
         max_concurrent_calls: int | None = 2,
-        rtp_timeout: int = 30,
+        rtp_timeout: int = 0,
         instance_id: str | None = None,
         video_size: tuple = (640, 480),
         video_fps: float = 30.0,
@@ -715,14 +715,17 @@ class SIPConnection(BaseObject):
             max_concurrent_calls: Stack-wide simultaneous-call cap;
                 further inbound INVITEs are refused with 486. None means
                 unlimited. Runtime-wide.
-            rtp_timeout: Seconds without received RTP after which a call
-                is declared dead and closed (close reason
-                ``"rtp timeout"``) — catches peers that vanish
-                without a BYE, and a BYE that never arrives because the
-                connection it would travel on has gone. Direction-aware:
-                held and send-only streams are not checked, and a call
-                that has received no RTP yet is not timed. Defaults to
-                30; 0 disables detection. Runtime-wide.
+            rtp_timeout: Seconds without received RTP or RTCP on a
+                stream after which the call is declared dead and closed
+                (close reason ``"rtp timeout"``) — catches peers that
+                vanish without a BYE, and a BYE that never arrives because
+                the connection it would travel on has gone. Every stream
+                is timed, video included, from the moment the call is
+                established. A stream that is not receiving (held,
+                send-only, inactive) is not checked, but its clock keeps
+                running, so a hold or a paused video longer than the
+                timeout can close the call as it resumes. 0 (the default)
+                disables detection. Runtime-wide.
             instance_id: A canonical lowercase UUID identifying this
                 endpoint across restarts, carried on registration
                 Contacts as ``+sip.instance`` (RFC 5626): a supporting
