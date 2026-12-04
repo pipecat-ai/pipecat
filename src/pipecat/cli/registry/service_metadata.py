@@ -1076,7 +1076,7 @@ class ServiceRegistry:
             value="openai_tts",
             label="OpenAI TTS",
             package="pipecat-ai[openai]",
-            class_name=["OpenAITTSService"],
+            class_name=["OpenAIRealtimeTTSService"],
             env_prefix="OPENAI",
             include_params=["api_key"],
             settings_params=["voice"],

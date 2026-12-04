@@ -580,9 +580,9 @@ SERVICE_CONFIGS = {
         ")\n"
     ),
     "openai_tts": (
-        "OpenAITTSService(\n"
+        "OpenAIRealtimeTTSService(\n"
         '        api_key=os.getenv("OPENAI_API_KEY"),\n'
-        "        settings=OpenAITTSService.Settings(\n"
+        "        settings=OpenAIRealtimeTTSService.Settings(\n"
         '            voice=os.getenv("OPENAI_VOICE_ID"),\n'
         "        ),\n"
         "    )\n"
