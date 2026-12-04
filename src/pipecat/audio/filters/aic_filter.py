@@ -319,7 +319,8 @@ class AICFilter(BaseAudioFilter):
         stops. The caller that sets the tap must also remove it.
 
         The tap gets no audio when the enhancement processor fails to
-        initialize, because the filter then passes audio through unchanged.
+        initialize, or after it fails while processing, because the filter then
+        passes audio through unchanged until it is started again.
 
         Args:
             tap: The callable to call for each block, or None to remove the tap.
@@ -443,7 +444,9 @@ class AICFilter(BaseAudioFilter):
         """Apply AIC enhancement to audio data.
 
         Buffers incoming audio and processes it in chunks that match the AIC
-        model's required block length. Returns enhanced audio data.
+        model's required block length. Returns enhanced audio data. If the SDK
+        fails while processing (for example, a rejected license), the audio it
+        holds is returned unfiltered and later audio passes through unchanged.
 
         Args:
             audio: Raw audio data as bytes (int16 PCM).
@@ -484,7 +487,16 @@ class AICFilter(BaseAudioFilter):
             if self._pre_process_tap is not None:
                 self._pre_process_tap(self._in_f32, self._sample_rate)
 
-            out_f32 = await self._processor.process_async(self._in_f32)
+            try:
+                out_f32 = await self._processor.process_async(self._in_f32)
+            except Exception as e:  # noqa: BLE001 - e.g. ProcessingNotAllowedError on license checks
+                # Pass audio through for the rest of the session, as start() does when
+                # the processor can't be created, so the input transport keeps running.
+                logger.error(f"AIC processing failed, passing audio through unfiltered: {e}")
+                self._aic_ready = False
+                unprocessed = blocks_data[start:] + bytes(self._audio_buffer)
+                self._audio_buffer.clear()
+                return b"".join(filtered_chunks) + unprocessed
 
             # Convert float32 output back to int16
             np.multiply(out_f32, self._scale, out=self._in_f32)  # reuse in_f32 as temp
