@@ -201,19 +201,21 @@ class FunctionCallRegistryItem:
         function_name: The name of the function (None for catch-all handler).
         handler: The handler for processing function call parameters.
         cancel_on_interruption: Whether to cancel the call on interruption.
-            When ``False`` the call is treated as asynchronous: the LLM
-            continues the conversation immediately without waiting for the
-            result, and the result is injected later via a developer message.
         timeout_secs: Optional per-tool timeout in seconds. Overrides the global
             ``function_call_timeout_secs`` for this specific function. A call
             that runs past it is cancelled.
         cancellable_by_llm: Whether the LLM may cancel this call while it runs. Only
-            meaningful on an async call (``cancel_on_interruption=False``), since
+            meaningful on a background call (``run_in_background=True``), since
             a synchronous one holds the LLM until it returns.
         auto_registered: True only for a direct function that was auto-registered
             from an advertised tool set (listed in an ``LLMContext`` or
             ``LLMSetToolsFrame``). False for every explicitly registered handler —
             direct or non-direct — and for the catch-all and built-in handlers.
+        run_in_background: Whether the conversation continues while the call
+            runs (asynchronous execution with the async-tool context protocol).
+            When ``False``, the call blocks inference and settles in place.
+            Defaults to ``None``, which resolves to
+            ``not cancel_on_interruption``.
     """
 
     function_name: str | None
@@ -222,6 +224,11 @@ class FunctionCallRegistryItem:
     timeout_secs: float | None = None
     cancellable_by_llm: bool = False
     auto_registered: bool = False
+    run_in_background: bool | None = None
+
+    def __post_init__(self):
+        if self.run_in_background is None:
+            self.run_in_background = not self.cancel_on_interruption
 
 
 @dataclass
@@ -1415,6 +1422,7 @@ class LLMService(AIService, Generic[TAdapter]):
         cancel_on_interruption: bool | None = None,
         timeout_secs: float | None = None,
         cancellable_by_llm: bool | None = None,
+        run_in_background: bool | None = None,
     ):
         """Register a function handler for LLM function calls.
 
@@ -1429,16 +1437,12 @@ class LLMService(AIService, Generic[TAdapter]):
             handler: The function handler. Should accept a single FunctionCallParams
                 parameter.
             cancel_on_interruption: Whether to cancel this function call when an
-                interruption occurs. When ``False`` the call is treated as
-                asynchronous: the LLM continues the conversation immediately
-                without waiting for the result, and the result is injected later
-                via a developer message. Defaults to ``None`` (fall back to the
-                ``@tool_options`` decorator value, then to True). A speech-to-speech
-                service takes intermediate results (reported via
-                ``FunctionCallResultProperties(is_final=False)``) on whatever
-                second channel its provider offers; one that can't says so with
-                ``accepts_intermediate_function_call_results`` and drops them
-                with a warning.
+                interruption occurs. Defaults to ``None`` (fall back to the
+                ``@tool_options`` decorator value, then to True). When
+                ``run_in_background`` is omitted, ``cancel_on_interruption=False``
+                also makes the call run in the background; pass
+                ``run_in_background=False`` explicitly to survive interruptions
+                without asynchronous context rendering.
             timeout_secs: Optional per-tool timeout in seconds, overriding the
                 global ``function_call_timeout_secs``. A call that runs past it is
                 cancelled: the handler is thrown an ``asyncio.CancelledError``, the
@@ -1448,11 +1452,24 @@ class LLMService(AIService, Generic[TAdapter]):
                 clears it nor restarts it. Defaults to ``None`` (fall back to
                 the ``@tool_options`` decorator value, then to the global timeout).
             cancellable_by_llm: Whether the LLM may cancel this call while it runs,
-                through the ``cancel_<name>`` tool advertised alongside it. Pair it with
-                ``cancel_on_interruption=False``; a synchronous call holds the LLM
-                until it returns, so there is no moment at which it could ask for
-                the call to stop. Defaults to ``None`` (fall back to the
+                through the ``cancel_<name>`` tool advertised alongside it. Pair it
+                with ``run_in_background=True`` (or ``cancel_on_interruption=False``
+                when ``run_in_background`` is omitted); a synchronous call holds the
+                LLM until it returns, so there is no moment at which it could ask
+                for the call to stop. Defaults to ``None`` (fall back to the
                 ``@tool_options`` decorator value, then to False).
+            run_in_background: Whether the conversation continues while this call
+                runs (asynchronous execution with the async-tool context protocol).
+                When ``True``, the LLM continues immediately and results arriving
+                after the conversation moves on are injected via developer messages;
+                intermediate updates (``FunctionCallResultProperties(is_final=False)``)
+                are allowed (a speech-to-speech service that cannot deliver them
+                advertises ``accepts_intermediate_function_call_results=False`` and
+                drops them with a warning). When ``False``, the call blocks
+                inference and settles in place without async-tool envelopes or
+                system-prompt instructions. Defaults to ``None`` (fall back to the
+                ``@tool_options`` decorator value, then to
+                ``not cancel_on_interruption``).
         """
         if function_name in self._extension_tool_names:
             raise ValueError(
@@ -1464,12 +1481,25 @@ class LLMService(AIService, Generic[TAdapter]):
         self._explicitly_unregistered_function_names.discard(function_name)
         # Registering a function with the function_name set to None will run
         # that handler for all functions
-        resolved_cancel_on_interruption = self._resolve_tool_option(
-            function_name,
-            cancel_on_interruption,
-            handler,
-            "_pipecat_cancel_on_interruption",
-            default=True,
+        resolved_cancel_on_interruption = cast(
+            bool,
+            self._resolve_tool_option(
+                function_name,
+                cancel_on_interruption,
+                handler,
+                "_pipecat_cancel_on_interruption",
+                default=True,
+            ),
+        )
+        resolved_run_in_background = cast(
+            bool,
+            self._resolve_tool_option(
+                function_name,
+                run_in_background,
+                handler,
+                "_pipecat_run_in_background",
+                default=not resolved_cancel_on_interruption,
+            ),
         )
         self._functions[function_name] = FunctionCallRegistryItem(
             function_name=function_name,
@@ -1479,8 +1509,9 @@ class LLMService(AIService, Generic[TAdapter]):
                 function_name, timeout_secs, handler, "_pipecat_timeout_secs", default=None
             ),
             cancellable_by_llm=self._resolve_cancellable_by_llm(
-                function_name, cancellable_by_llm, handler, resolved_cancel_on_interruption
+                function_name, cancellable_by_llm, handler, resolved_run_in_background
             ),
+            run_in_background=resolved_run_in_background,
         )
         self._record_tool_cleanup(handler)
 
@@ -1575,6 +1606,7 @@ class LLMService(AIService, Generic[TAdapter]):
         cancel_on_interruption: bool | None = None,
         timeout_secs: float | None = None,
         cancellable_by_llm: bool | None = None,
+        run_in_background: bool | None = None,
     ):
         """Register a direct function handler.
 
@@ -1590,6 +1622,8 @@ class LLMService(AIService, Generic[TAdapter]):
                 value (then the None default, i.e. the global timeout).
             cancellable_by_llm: Explicit override, or ``None`` to use the decorator
                 value (then the False default).
+            run_in_background: Explicit override, or ``None`` to use the decorator
+                value (then ``not cancel_on_interruption``).
         """
         wrapper = DirectFunctionWrapper(handler)
         if wrapper.name in self._extension_tool_names:
@@ -1605,6 +1639,16 @@ class LLMService(AIService, Generic[TAdapter]):
                 handler,
                 "_pipecat_cancel_on_interruption",
                 default=True,
+            ),
+        )
+        resolved_run_in_background = cast(
+            bool,
+            self._resolve_tool_option(
+                wrapper.name,
+                run_in_background,
+                handler,
+                "_pipecat_run_in_background",
+                default=not cancel_on_interruption,
             ),
         )
         timeout_secs = self._resolve_tool_option(
@@ -1626,8 +1670,9 @@ class LLMService(AIService, Generic[TAdapter]):
             cancel_on_interruption=cancel_on_interruption,
             timeout_secs=timeout_secs,
             cancellable_by_llm=self._resolve_cancellable_by_llm(
-                wrapper.name, cancellable_by_llm, handler, cancel_on_interruption
+                wrapper.name, cancellable_by_llm, handler, resolved_run_in_background
             ),
+            run_in_background=resolved_run_in_background,
         )
 
     def _resolve_cancellable_by_llm(
@@ -1635,7 +1680,7 @@ class LLMService(AIService, Generic[TAdapter]):
         function_name: str | None,
         explicit: bool | None,
         handler: Any,
-        cancel_on_interruption: bool,
+        run_in_background: bool,
     ) -> bool:
         """Resolve whether the LLM may cancel a tool's calls.
 
@@ -1643,7 +1688,7 @@ class LLMService(AIService, Generic[TAdapter]):
             function_name: The tool's name, for the warning below.
             explicit: The value passed to the register call, or None if omitted.
             handler: The handler, which may carry a ``@tool_options`` value.
-            cancel_on_interruption: The tool's interruption behaviour, already
+            run_in_background: Whether the tool runs in the background, already
                 resolved by the caller — resolving it again here would read past
                 whatever the caller was told explicitly.
 
@@ -1653,17 +1698,15 @@ class LLMService(AIService, Generic[TAdapter]):
         resolved = self._resolve_tool_option(
             function_name, explicit, handler, "_pipecat_cancellable_by_llm", default=False
         )
-        if not resolved and not (
-            self._enable_async_tool_cancellation and not cancel_on_interruption
-        ):
+        if not resolved and not (self._enable_async_tool_cancellation and run_in_background):
             return False
-        if cancel_on_interruption:
+        if not run_in_background:
             # A synchronous call holds the LLM until it returns, so it is never
             # running at a moment the LLM could ask to cancel it.
             logger.warning(
-                f"{self}: '{function_name}' sets cancellable_by_llm=True with "
-                "cancel_on_interruption=True. The LLM cannot cancel a synchronous "
-                "call; pair it with cancel_on_interruption=False."
+                f"{self}: '{function_name}' sets cancellable_by_llm=True on a "
+                "synchronous tool (run_in_background=False). The LLM cannot cancel "
+                "a synchronous call; pair it with run_in_background=True."
             )
             return False
         return True
@@ -2019,7 +2062,7 @@ class LLMService(AIService, Generic[TAdapter]):
         return function_name in self._functions.keys()
 
     def _function_is_async(self, function_name: str) -> bool:
-        """Whether the named function was registered with cancel_on_interruption=False.
+        """Whether the named function runs in the background (asynchronous execution).
 
         Mirrors the registry-lookup pattern in :meth:`run_function_calls`:
         a name-specific entry takes precedence; if there isn't one, fall
@@ -2029,7 +2072,7 @@ class LLMService(AIService, Generic[TAdapter]):
         item = self._functions.get(function_name)
         if item is None:
             item = self._functions.get(None)
-        return item is not None and not item.cancel_on_interruption
+        return item is not None and bool(item.run_in_background)
 
     async def run_function_calls(self, function_calls: Sequence[FunctionCallFromLLM]):
         """Execute a sequence of function calls from the LLM.
@@ -2212,10 +2255,11 @@ class LLMService(AIService, Generic[TAdapter]):
             arguments=runner_item.arguments,
             cancel_on_interruption=item.cancel_on_interruption,
             group_id=runner_item.group_id,
+            run_in_background=item.run_in_background,
         )
-        # An async call is background work: the pipeline is told when it
+        # A background call is background work: the pipeline is told when it
         # starts and when it settles.
-        async_call = not item.cancel_on_interruption
+        async_call = bool(item.run_in_background)
         if async_call:
             await self.broadcast_frame(BackgroundWorkStartedFrame, work_id=runner_item.tool_call_id)
 
@@ -2232,12 +2276,12 @@ class LLMService(AIService, Generic[TAdapter]):
             nonlocal timeout_task
 
             is_final = properties.is_final if properties else True
-            if not is_final and item.cancel_on_interruption:
+            if not is_final and not item.run_in_background:
                 logger.warning(
                     f"{self} result_callback called with is_final=False on sync function call"
                     f" [{runner_item.function_name}:{runner_item.tool_call_id}]."
-                    " Intermediate updates are only valid for async function calls"
-                    " (cancel_on_interruption=False)."
+                    " Intermediate updates are only valid for background function calls"
+                    " (run_in_background=True)."
                 )
                 return
 
@@ -2434,6 +2478,7 @@ class LLMService(AIService, Generic[TAdapter]):
                 function_name=name,
                 handler=tool.schema.handler,
                 cancel_on_interruption=tool.cancel_on_interruption,
+                run_in_background=tool.run_in_background,
             )
             self._extension_tool_names.add(name)
             if tool.announce_call_start:
@@ -2522,7 +2567,7 @@ class LLMService(AIService, Generic[TAdapter]):
             tool_call_id=runner_item.tool_call_id,
             run_llm=run_llm,
         )
-        if not runner_item.registry_item.cancel_on_interruption:
+        if runner_item.registry_item.run_in_background:
             await self.broadcast_frame(
                 BackgroundWorkFinishedFrame, work_id=runner_item.tool_call_id
             )

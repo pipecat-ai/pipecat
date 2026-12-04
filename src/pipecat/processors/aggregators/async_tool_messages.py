@@ -6,7 +6,8 @@
 
 """Helpers for the async-tool message protocol used in LLM contexts.
 
-When a function is registered with ``cancel_on_interruption=False``, the
+When a function is registered with ``run_in_background=True`` (which is also the
+default when ``cancel_on_interruption=False``), the
 ``LLMUserContextAggregator`` / ``LLMAssistantContextAggregator`` pair appends
 async-tool messages to the conversation context as the underlying task
 progresses:
@@ -204,7 +205,7 @@ def build_started_message(tool_call_id: str) -> LLMStandardMessage:
     """Build a ``started`` async-tool message for an LLM context.
 
     Append the returned message to the LLM context immediately when an async
-    function call (registered with ``cancel_on_interruption=False``) starts
+    function call (``run_in_background=True``) starts
     running. The message lets the model know a task is in flight and that its
     results will arrive later in subsequent ``developer``-role messages.
 

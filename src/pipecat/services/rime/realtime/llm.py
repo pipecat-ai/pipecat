@@ -1294,7 +1294,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         if frame.properties and frame.properties.run_llm is not None:
             run_llm = frame.properties.run_llm
         entry = self._functions.get(tool.event.name) or self._functions.get(None)
-        if run_llm is False or entry is None or entry.cancel_on_interruption:
+        if run_llm is False or entry is None or not entry.run_in_background:
             return False
         response = self._responses.get(tool.event.call.response_id)
         return tool.superseded or response is None or response.stopped

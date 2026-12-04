@@ -397,6 +397,12 @@ class FlowsFunctionSchema:
             function. Flows never acts on it and never sends it to the LLM. An
             RTVI client receives it when the function's call enters a node, so
             keep anything the end user should not see out of it.
+        run_in_background: Whether the conversation continues while this call
+            runs (asynchronous execution). Set ``False`` alongside
+            ``cancel_on_interruption=False`` for instant transitions or state
+            updates that must survive interruptions without async-tool context
+            envelopes. Defaults to ``None`` (derived as
+            ``not cancel_on_interruption``).
     """
 
     name: str
@@ -407,6 +413,7 @@ class FlowsFunctionSchema:
     cancel_on_interruption: bool = False
     timeout_secs: float | None = None
     metadata: dict[str, Any] | None = None
+    run_in_background: bool | None = None
 
     def to_function_schema(self) -> FunctionSchema:
         """Convert to a standard FunctionSchema for use with LLMs.
@@ -447,7 +454,10 @@ class NodeEntered:
 
 
 def flows_tool_options(
-    *, cancel_on_interruption: bool = False, timeout_secs: float | None = None
+    *,
+    cancel_on_interruption: bool = False,
+    timeout_secs: float | None = None,
+    run_in_background: bool | None = None,
 ) -> Callable[[Callable], Callable]:
     """Configure a Flows direct function's call options.
 
@@ -459,6 +469,10 @@ def flows_tool_options(
             interrupts. Defaults to False.
         timeout_secs: Optional per-tool timeout in seconds, overriding the global
             ``function_call_timeout_secs``. Defaults to None (use global timeout).
+        run_in_background: Whether the conversation continues while this call
+            runs (asynchronous execution). Set ``False`` for instant transitions
+            that must survive interruptions without async-tool context envelopes.
+            Defaults to ``None`` (derived as ``not cancel_on_interruption``).
 
     Returns:
         A decorator that attaches the metadata to the function.
@@ -471,7 +485,11 @@ def flows_tool_options(
             # ... implementation
             return {"status": "complete"}, None
     """
-    return tool_options(cancel_on_interruption=cancel_on_interruption, timeout_secs=timeout_secs)
+    return tool_options(
+        cancel_on_interruption=cancel_on_interruption,
+        timeout_secs=timeout_secs,
+        run_in_background=run_in_background,
+    )
 
 
 @deprecated(
@@ -546,6 +564,7 @@ class FlowsDirectFunctionWrapper(BaseDirectFunctionWrapper):
             self.function, "_pipecat_cancel_on_interruption", False
         )
         self.timeout_secs = getattr(self.function, "_pipecat_timeout_secs", None)
+        self.run_in_background = getattr(self.function, "_pipecat_run_in_background", None)
 
     async def invoke(self, args: Mapping[str, Any], flow_manager: "FlowManager"):
         """Invoke the wrapped function with the provided arguments.

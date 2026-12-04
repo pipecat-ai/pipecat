@@ -317,6 +317,7 @@ class LLMWorker(PipelineWorker):
                 tracked,
                 cancel_on_interruption=method._pipecat_cancel_on_interruption,
                 timeout_secs=method._pipecat_timeout_secs,
+                run_in_background=getattr(method, "_pipecat_run_in_background", None),
             )
 
     async def _after_tool_calls(self, handover: Callable[[], Awaitable[None]]) -> None:
