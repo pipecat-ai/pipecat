@@ -173,6 +173,29 @@ def repeat_channels(audio: bytes, num_channels: int) -> bytes:
     return np.repeat(samples, num_channels).tobytes()
 
 
+def convert_channels(audio: bytes, num_channels: int, target_channels: int) -> bytes:
+    """Convert interleaved audio to another channel count.
+
+    The audio is assumed to be 16-bit signed integer PCM data with
+    ``num_channels`` interleaved channels. Audio that already has
+    ``target_channels`` channels is returned unchanged. Any other audio is
+    mixed down to mono with :func:`mix_channels`, then repeated across the
+    target channels with :func:`repeat_channels`.
+
+    Args:
+        audio: Interleaved audio as raw bytes (16-bit signed integers).
+        num_channels: Number of interleaved channels in the audio.
+        target_channels: Number of interleaved channels to produce.
+
+    Returns:
+        Audio data with ``target_channels`` interleaved channels as raw bytes.
+    """
+    if num_channels == target_channels:
+        return audio
+
+    return repeat_channels(mix_channels(audio, num_channels), target_channels)
+
+
 def pcm_to_wav(
     pcm: bytes | bytearray | memoryview, sample_rate: int, num_channels: int = 1
 ) -> bytes:

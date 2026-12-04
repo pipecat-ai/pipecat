@@ -20,7 +20,7 @@ from loguru import logger
 from pydantic.main import BaseModel
 from websockets.asyncio.client import connect as websocket_connect
 
-from pipecat.audio.utils import pcm_to_wav
+from pipecat.audio.utils import convert_channels, pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -353,10 +353,9 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
 
         # write_audio_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
-        # would be sending it to quickly. Instead, we want to block to emulate
-        # an audio device, this is what the send interval is. It will be
-        # computed during setup.
-        self._send_interval = 0
+        # would be sending it too quickly. Instead, we want to block to emulate
+        # an audio device, so each write waits until the frame before it has
+        # played.
         self._next_send_time = 0
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -366,9 +365,6 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
             setup: The frame processor setup configuration.
         """
         await super().setup(setup)
-
-        bytes_per_second = self.sample_rate * self._params.audio_out_channels * 2
-        self._send_interval = self.audio_chunk_size / bytes_per_second
 
         await self._session.setup(setup.task_manager)
 
@@ -433,11 +429,13 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         if self._session.is_closing or not self._session.is_connected:
             return False
 
+        num_channels = self._params.audio_out_channels
         frame = OutputAudioRawFrame(
-            audio=frame.audio,
+            audio=convert_channels(frame.audio, frame.num_channels, num_channels),
             sample_rate=self.sample_rate,
-            num_channels=self._params.audio_out_channels,
+            num_channels=num_channels,
         )
+        duration = len(frame.audio) / (frame.sample_rate * num_channels * 2)
 
         if self._params.add_wav_header:
             frame = OutputAudioRawFrame(
@@ -450,7 +448,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
             return False
 
         # Simulate audio playback with a sleep.
-        await self._write_audio_sleep()
+        await self._write_audio_sleep(duration)
 
         return True
 
@@ -473,16 +471,20 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_audio_sleep(self):
-        """Simulate audio playback timing with sleep delays."""
+    async def _write_audio_sleep(self, duration: float):
+        """Simulate audio playback timing with sleep delays.
+
+        Args:
+            duration: Playback time of the frame just written, in seconds.
+        """
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)
         await asyncio.sleep(sleep_duration)
         if sleep_duration == 0:
-            self._next_send_time = time.monotonic() + self._send_interval
+            self._next_send_time = time.monotonic() + duration
         else:
-            self._next_send_time += self._send_interval
+            self._next_send_time += duration
 
 
 class WebsocketClientTransport(BaseTransport):

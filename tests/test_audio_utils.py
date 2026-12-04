@@ -9,7 +9,7 @@ import struct
 import unittest
 import wave
 
-from pipecat.audio.utils import mix_channels, pcm_to_wav, repeat_channels
+from pipecat.audio.utils import convert_channels, mix_channels, pcm_to_wav, repeat_channels
 
 
 class TestMixChannels(unittest.TestCase):
@@ -56,6 +56,33 @@ class TestRepeatChannels(unittest.TestCase):
         self.assertEqual(repeat_channels(mono, 2), struct.pack("<2h", 1000, 1000))
         self.assertEqual(repeat_channels(b"\x01", 1), b"")
         self.assertEqual(repeat_channels(b"", 2), b"")
+
+
+class TestConvertChannels(unittest.TestCase):
+    def test_same_channel_count_is_unchanged(self):
+        stereo = struct.pack("<4h", 1000, 3000, -1000, 1000)
+        self.assertEqual(convert_channels(stereo, 2, 2), stereo)
+
+    def test_mono_is_copied_to_every_channel(self):
+        mono = struct.pack("<2h", 100, -200)
+        self.assertEqual(convert_channels(mono, 1, 2), struct.pack("<4h", 100, 100, -200, -200))
+        self.assertEqual(
+            convert_channels(mono, 1, 3), struct.pack("<6h", 100, 100, 100, -200, -200, -200)
+        )
+
+    def test_channels_are_mixed_down_to_mono(self):
+        stereo = struct.pack("<4h", 1000, 3000, -1000, 1000)
+        self.assertEqual(convert_channels(stereo, 2, 1), struct.pack("<2h", 2000, 0))
+
+    def test_other_counts_carry_the_mono_mix_on_every_channel(self):
+        stereo = struct.pack("<4h", 1000, 3000, -1000, 1000)
+        self.assertEqual(
+            convert_channels(stereo, 2, 3), struct.pack("<6h", 2000, 2000, 2000, 0, 0, 0)
+        )
+
+    def test_drops_partial_trailing_frame(self):
+        mono = struct.pack("<h", 100) + b""
+        self.assertEqual(convert_channels(mono, 1, 2), struct.pack("<2h", 100, 100))
 
 
 class TestPcmToWav(unittest.TestCase):
