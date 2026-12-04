@@ -11,7 +11,7 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._amount import minus_before, say_minus
+from pipecat.utils.text.transforms._amount import GROUPED_DIGITS, minus_before, say_minus
 
 # Maps currency symbol to (singular, plural, cents_singular, cents_plural)
 _CURRENCY_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
@@ -70,7 +70,7 @@ _CURRENCY_START = rf"(?:[€£¥₹\$]|(?<!\w)(?-i:{'|'.join(_CURRENCY_CODES)})\
 # thousands grouping ("$1,000,000"), and may be left out before a fraction ("$.99");
 # the lookbehind after the fraction keeps a bare symbol from matching.
 _CURRENCY_RE = re.compile(
-    rf"({_CURRENCY_START})\s*(\d{{1,2}}(?:,\d{{2}})+,\d{{3}}|\d{{1,3}}(?:,\d{{3}})*|\d+|(?=\.\d))(?!\d)"
+    rf"({_CURRENCY_START})\s*({GROUPED_DIGITS}|(?=\.\d))(?!\d)"
     r"(?:\.(\d+))?(?<=\d)(?!\.\d)"
     rf"(?:\s+({_SCALE_WORD}(?:\s+{_SCALE_WORD})*)\b|(k|mn|m|bn|b|tn|t|cr)\b)?(?!\w)",
     re.IGNORECASE,

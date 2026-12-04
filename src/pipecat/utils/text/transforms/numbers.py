@@ -11,16 +11,19 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._amount import minus_before, missing_zero, say_minus
+from pipecat.utils.text.transforms._amount import (
+    GROUPED_DIGITS,
+    minus_before,
+    missing_zero,
+    say_minus,
+)
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # Matches integers and decimals, accepting both thousands grouping ("1,000,000")
 # and Indian lakh/crore grouping ("1,00,000"). A dotted sequence such as a version
 # ("1.2.3") or an IP address is not a decimal, and a clock time ("9:05") or ratio
 # ("3:1") is not two numbers, so no part of either matches.
-_NUMBER_RE = re.compile(
-    r"(?<!\d[.:])\b(\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\b(?![.:]\d)"
-)
+_NUMBER_RE = re.compile(rf"(?<!\d[.:])\b({GROUPED_DIGITS})(?:\.(\d+))?\b(?![.:]\d)")
 
 _MISSING_ZERO_RE = missing_zero(r"\b(?![.:]\d)")
 
