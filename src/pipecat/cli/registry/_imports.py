@@ -164,7 +164,7 @@ IMPORTS = {
     "nvidia_sagemaker_tts": [
         "from pipecat.services.nvidia.sagemaker.tts import NvidiaSageMakerTTSService"
     ],
-    "openai_tts": ["from pipecat.services.openai.tts import OpenAITTSService"],
+    "openai_tts": ["from pipecat.services.openai.tts import OpenAIRealtimeTTSService"],
     "piper_tts": ["from pipecat.services.piper.tts import PiperTTSService"],
     "plivo_tts": ["from pipecat.services.plivo.tts import PlivoTTSService"],
     "pockettts_tts": ["from pipecat.services.pocket_tts.tts import PocketTTSService"],
