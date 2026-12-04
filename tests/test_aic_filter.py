@@ -425,7 +425,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         self.assertIn("model_download_dir", str(ctx2.exception))
 
     async def test_start_processor_init_failure(self):
-        """Test start() when ProcessorAsync raises: exception logged, _aic_ready False."""
+        """Test start() when ProcessorAsync raises: the error is raised, _aic_ready False."""
         filter_instance = self._create_filter_with_mocks()
 
         with (
@@ -439,10 +439,14 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
             mock_manager_cls.acquire = AsyncMock(return_value=(self.mock_model, "test-key"))
             mock_config_cls.optimal.return_value = MagicMock()
 
-            await filter_instance.start(16000)
+            with self.assertRaises(RuntimeError):
+                await filter_instance.start(16000)
 
         self.assertIsNone(filter_instance._processor)
         self.assertFalse(filter_instance._aic_ready)
+
+        audio = np.random.randint(-32768, 32767, size=160, dtype=np.int16).tobytes()
+        self.assertEqual(await filter_instance.filter(audio), audio)
 
     async def test_start_skips_unsupported_enhancement_level_after_first_attempt(self):
         """Test unsupported enhancement_level is attempted once and then skipped."""
@@ -600,8 +604,8 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await filter_instance.filter(input_audio), input_audio)
 
-    async def test_filter_passes_audio_through_after_processing_error(self):
-        """Test a processing error returns the held audio and later audio passes through."""
+    async def test_filter_raises_processing_error_then_passes_audio_through(self):
+        """Test a processing error is raised and later audio passes through."""
         filter_instance = self._create_filter_with_mocks()
         await self._start_filter_with_mocks(filter_instance)
 
@@ -620,10 +624,9 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         samples = np.random.randint(-32768, 32767, size=530, dtype=np.int16)
         input_audio = samples.tobytes()
 
-        output_audio = await filter_instance.filter(input_audio)
+        with self.assertRaises(aic_sdk.ProcessingNotAllowedError):
+            await filter_instance.filter(input_audio)
 
-        # The mock processor is an identity transform, so no audio is lost.
-        self.assertEqual(output_audio, input_audio)
         self.assertEqual(len(filter_instance._audio_buffer), 0)
         self.assertFalse(filter_instance._aic_ready)
 
@@ -648,7 +651,8 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         self.mock_processor.process_async = failing_process_async
         block = np.random.randint(-32768, 32767, size=160, dtype=np.int16).tobytes()
-        await filter_instance.filter(block)
+        with self.assertRaises(aic_sdk.ProcessingNotAllowedError):
+            await filter_instance.filter(block)
         self.assertFalse(filter_instance._aic_ready)
 
         # Passing through: neither the SDK nor the tap sees audio.
