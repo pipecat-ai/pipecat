@@ -49,6 +49,9 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
     """Build the patterns for numbers written with these separators."""
     d, g = re.escape(decimal), re.escape(group)
     number = rf"\d(?:[\d{g}]*\d)?(?:{d}\d+)?"
+    # A range bound may carry a minus sign; "+/-5-10%" and "5%-3-5%" do not.
+    low = rf"(?:(?<![/+%])[-−])?(?:{number}|{d}\d+)"
+    high = rf"[-−]?{number}"
     # A percentage written with its sign first. The number must not go on after it, so
     # one with the other language's separators ("%12.5" in Turkish) is left whole.
     first = rf"%{SPACES}?({grouped_digits(group, lakh=False)})(?:{d}(\d+))?(?!\d|[{d}{g}]\d)"
@@ -64,11 +67,11 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         # A percentage written with its sign first ("%18", "% 18").
         percent_first=re.compile(rf"(?<![\w%]){first}"),
         missing_zero=missing_zero(r"\s*%", decimal),
-        # A range such as "5-10%" or "5 – 10%", the sign written after either number
-        # or both. The first number must not be glued to a word or another dash
+        # A range such as "5-10%", "-10–-5%" or ".5 – 1%", the sign written after either
+        # number or both. The first number must not be glued to a word or another dash
         # ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or neither, so
         # "5% -2%" keeps its minus sign.
-        range=re.compile(rf"(?<![\w.,\-–])({number})(\s*%)?(?:[-–]|\s[-–]\s)({number})(\s*%)"),
+        range=re.compile(rf"(?<![\w.,\-–−])({low})(\s*%)?(?:[-–]|\s[-–]\s)({high})(\s*%)"),
         # A range written with the sign first ("%5-10", "% 5-10", "%5-%10").
         range_first=re.compile(
             rf"(?<![\w%])%{SPACES}?({number})[-–]%?({number})(?![\d%]|[{d}{g}]\d)"
@@ -186,11 +189,18 @@ def _percent_transform(
             is_range=True,
         )
 
+        def bound(number: str) -> str:
+            sign = f"{spoken.minus} " if number[0] in "-−" else ""
+            digits = number.lstrip("-−")
+            zero = "0" if digits.startswith(spoken.decimal) else ""
+            return f"{sign}{zero}{digits}"
+
         def dash(m: re.Match) -> str:
             if not _sure(spoken, m):
                 return m.group(0)
             word = spoken.range_word(word_after(m.string, m.end()))
-            return f"{(m[1] + (m[2] or '')).rstrip()} {word} {m[3]}{m[4]}"
+            first = (m[1] + (m[2] or "")).rstrip()
+            return f"{bound(first)} {word} {bound(m[3])}{m[4]}"
 
         def dash_first(m: re.Match) -> str:
             if not _sure(spoken, m):
