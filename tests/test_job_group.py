@@ -200,6 +200,34 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertIn("manual cancel", str(ctx.exception))
 
+    async def test_cancel_that_overtakes_the_request_does_not_start_the_job(self):
+        """A cancel that arrives before its request keeps the job from starting.
+
+        The cancel is a system message, so it can reach the worker before the
+        request it belongs to. The worker used to drop it and run the job anyway.
+        """
+        seen = []
+
+        class Receiver(BaseWorker):
+            async def on_job_request(self, message):
+                seen.append("request handler started")
+
+            async def on_job_cancelled(self, message):
+                seen.append("cancelled")
+
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, Receiver("receiver"))
+
+        with self.assertRaises(JobGroupError):
+            async with parent.job_group("receiver") as tg:
+                await parent.cancel_job_group(tg.job_id, reason="please stop")
+
+        # Let the bus deliver the request that is already cancelled.
+        await asyncio.sleep(0.1)
+
+        self.assertEqual(seen, ["cancelled"])
+
     async def test_job_group_raises_on_timeout(self):
         """job_group() raises JobGroupError on timeout."""
         parent = StubTask("parent")
