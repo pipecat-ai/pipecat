@@ -908,6 +908,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
             tool_call_id="call_1",
             arguments={},
             context=LLMContext(),
+            in_progress_sent=True,
         )
 
         # No task is tracked for this call, exactly as when the handler beat
@@ -945,6 +946,26 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(rolled_back, ["call_1"])
         self.assertFalse(any(isinstance(frame, FunctionCallResultFrame) for frame in frames))
+
+    async def test_a_call_cancelled_before_it_starts_still_sends_its_in_progress_frame(self):
+        """The aggregator settles a cancel against the call's in-progress frame."""
+        service, frames = self._service()
+        ran = []
+
+        async def tool(params: FunctionCallParams):
+            ran.append(params.tool_call_id)
+
+        service.register_function("tool", tool)
+        await self._run_call(service, "tool")
+        # Cancel before the call's task gets its first step.
+        await service.cancel_function_calls()
+        await asyncio.sleep(self.TIMEOUT)
+
+        self.assertEqual(ran, [])
+        self.assertEqual(
+            [type(frame) for frame in frames],
+            [FunctionCallsStartedFrame, FunctionCallInProgressFrame, FunctionCallCancelFrame],
+        )
 
     async def test_per_tool_timeout_overrides_the_global_one(self):
         service, frames = self._service(function_call_timeout_secs=10.0)

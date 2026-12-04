@@ -283,6 +283,9 @@ class FunctionCallRunnerItem:
             final result, a timeout, or a cancellation. Results reported after
             that are rejected, since the rest of the pipeline has stopped
             tracking the call.
+        in_progress_sent: Whether the call's in-progress frame has been
+            broadcast. A call cancelled before then has it broadcast ahead of
+            the cancel, so the aggregator always has a call to settle.
     """
 
     registry_item: FunctionCallRegistryItem
@@ -293,6 +296,7 @@ class FunctionCallRunnerItem:
     run_llm: bool | None = None
     group_id: str | None = None
     settled: bool = False
+    in_progress_sent: bool = False
 
 
 # `default=BaseLLMAdapter` (PEP 696) so that unparameterized subclasses
@@ -2180,6 +2184,31 @@ class LLMService(AIService, Generic[TAdapter]):
         for runner_item in runner_items:
             await self._sequential_runner_queue.put(runner_item)
 
+    async def _broadcast_function_call_in_progress(
+        self, runner_item: FunctionCallRunnerItem, item: FunctionCallRegistryItem
+    ):
+        """Tell the pipeline a function call is running.
+
+        The in-progress frame lets the assistant aggregator add the call to the
+        context. An async call is also background work: the pipeline is told
+        when it starts and when it settles.
+
+        Args:
+            runner_item: The function call that is running.
+            item: The registry item the call runs with.
+        """
+        runner_item.in_progress_sent = True
+        await self.broadcast_frame(
+            FunctionCallInProgressFrame,
+            function_name=runner_item.function_name,
+            tool_call_id=runner_item.tool_call_id,
+            arguments=runner_item.arguments,
+            cancel_on_interruption=item.cancel_on_interruption,
+            group_id=runner_item.group_id,
+        )
+        if not item.cancel_on_interruption:
+            await self.broadcast_frame(BackgroundWorkStartedFrame, work_id=runner_item.tool_call_id)
+
     async def _run_function_call(self, runner_item: FunctionCallRunnerItem):
         # Re-resolve the registry item at execution time. The function may have
         # been unregistered between queuing and execution, in which case we
@@ -2205,23 +2234,8 @@ class LLMService(AIService, Generic[TAdapter]):
             f"{self} Calling function [{runner_item.function_name}:{runner_item.tool_call_id}] with arguments {runner_item.arguments}"
         )
 
-        # Broadcast function call in-progress. This frame will let our assistant
-        # context aggregator know that we are in the middle of a function
-        # call. Some contexts/aggregators may not need this. But some definitely
-        # do (Anthropic, for example).
-        await self.broadcast_frame(
-            FunctionCallInProgressFrame,
-            function_name=runner_item.function_name,
-            tool_call_id=runner_item.tool_call_id,
-            arguments=runner_item.arguments,
-            cancel_on_interruption=item.cancel_on_interruption,
-            group_id=runner_item.group_id,
-        )
-        # An async call is background work: the pipeline is told when it
-        # starts and when it settles.
+        await self._broadcast_function_call_in_progress(runner_item, item)
         async_call = not item.cancel_on_interruption
-        if async_call:
-            await self.broadcast_frame(BackgroundWorkStartedFrame, work_id=runner_item.tool_call_id)
 
         timeout_task: asyncio.Task | None = None
         # Set when the handler raises, so the result settling the call on its
@@ -2520,6 +2534,11 @@ class LLMService(AIService, Generic[TAdapter]):
         Returns:
             The cancelled call, described for ``on_function_calls_cancelled``.
         """
+        # A call cancelled before it started still announces itself, so the
+        # aggregator, which settles a cancel against the call's in-progress
+        # frame, isn't left waiting for one that never comes.
+        if not runner_item.in_progress_sent:
+            await self._broadcast_function_call_in_progress(runner_item, runner_item.registry_item)
         await self.broadcast_frame(
             FunctionCallCancelFrame,
             function_name=runner_item.function_name,

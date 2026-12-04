@@ -41,8 +41,9 @@ class _CallToolFrame(DataFrame):
 class _ToolCallingLLM(LLMService):
     """An LLM whose response, when asked, is one call to ``slow_tool``."""
 
-    def __init__(self):
+    def __init__(self, **kwargs):
         super().__init__(
+            **kwargs,
             settings=LLMSettings(
                 model="test-model",
                 system_instruction=None,
@@ -55,7 +56,7 @@ class _ToolCallingLLM(LLMService):
                 seed=None,
                 filter_incomplete_user_turns=None,
                 user_turn_completion_config=None,
-            )
+            ),
         )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -100,6 +101,25 @@ class _ArrivalRecorder(LLMAssistantAggregator):
         await super().process_frame(frame, direction)
 
 
+def _speech(seconds: float = 1.0) -> list[OutputAudioRawFrame]:
+    """Bot speech, in 100 ms chunks, for the output transport to play."""
+    chunk = b"\x00" * (SAMPLE_RATE * 2 // 10)
+    return [
+        OutputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1)
+        for _ in range(round(seconds * 10))
+    ]
+
+
+def _transport() -> _PacedOutputTransport:
+    return _PacedOutputTransport(
+        TransportParams(audio_out_enabled=True, audio_out_sample_rate=SAMPLE_RATE)
+    )
+
+
+def _tool_results(context: LLMContext) -> dict[str, str]:
+    return {m["tool_call_id"]: m["content"] for m in context.messages if m.get("role") == "tool"}
+
+
 class TestFunctionCallCancelPipeline(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_overtaking_in_progress_frame_does_not_leave_call_in_progress(self):
         """The user interrupts while the speech before a tool call still plays.
@@ -117,33 +137,51 @@ class TestFunctionCallCancelPipeline(unittest.IsolatedAsyncioTestCase):
 
         llm.register_function("slow_tool", slow_tool)
 
-        transport = _PacedOutputTransport(
-            TransportParams(audio_out_enabled=True, audio_out_sample_rate=SAMPLE_RATE)
-        )
         context = LLMContext()
         aggregator = _ArrivalRecorder(context)
 
         # One second of speech, then the tool call, interrupted while it plays.
-        chunk = b"\x00" * (SAMPLE_RATE * 2 // 10)
-        speech = [
-            OutputAudioRawFrame(audio=chunk, sample_rate=SAMPLE_RATE, num_channels=1)
-            for _ in range(10)
-        ]
         frames_to_send = [
-            *speech,
+            *_speech(),
             _CallToolFrame(),
             SleepFrame(sleep=0.3),
             InterruptionFrame(),
             SleepFrame(sleep=0.5),
         ]
 
-        await run_test(Pipeline([llm, transport, aggregator]), frames_to_send=frames_to_send)
+        await run_test(Pipeline([llm, _transport(), aggregator]), frames_to_send=frames_to_send)
 
         self.assertEqual(
             aggregator.arrivals, [FunctionCallCancelFrame, FunctionCallInProgressFrame]
         )
         assert not aggregator.has_function_calls_in_progress
-        self.assertEqual([m for m in context.messages if m.get("role") == "tool"], [])
+        self.assertEqual(_tool_results(context), {"call_1": "CANCELLED"})
+
+    async def test_timeout_during_the_speech_before_a_call_is_recorded(self):
+        """A call that times out while the speech before it plays is recorded as cancelled.
+
+        Its cancel overtakes its in-progress frame, so the call is settled once
+        that frame lands, and the LLM sees that it timed out.
+        """
+        llm = _ToolCallingLLM(function_call_timeout_secs=0.2)
+
+        async def slow_tool(params: FunctionCallParams):
+            await asyncio.sleep(10)
+            await params.result_callback({"ok": True})
+
+        llm.register_function("slow_tool", slow_tool)
+
+        context = LLMContext()
+        aggregator = _ArrivalRecorder(context)
+        frames_to_send = [*_speech(), _CallToolFrame(), SleepFrame(sleep=1.5)]
+
+        await run_test(Pipeline([llm, _transport(), aggregator]), frames_to_send=frames_to_send)
+
+        self.assertEqual(
+            aggregator.arrivals, [FunctionCallCancelFrame, FunctionCallInProgressFrame]
+        )
+        assert not aggregator.has_function_calls_in_progress
+        self.assertEqual(_tool_results(context), {"call_1": "CANCELLED"})
 
 
 if __name__ == "__main__":

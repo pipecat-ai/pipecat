@@ -2503,8 +2503,8 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert not aggregator.has_function_calls_in_progress
 
-    async def test_function_call_cancelled_before_in_progress_releases_group(self):
-        """A call cancelled before it started doesn't hold its group's inference."""
+    async def test_function_call_cancel_overtaking_in_progress_settles_when_it_lands(self):
+        """A cancel that overtakes its in-progress frame settles the call when it lands."""
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)
         frames_to_send = [
@@ -2519,9 +2519,16 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
                 ],
                 group_id="group-1",
             ),
-            # Call 1 is cancelled before it ran, so no in-progress frame follows.
+            # Call 1 is interrupted, and its cancel overtakes its in-progress frame.
             FunctionCallCancelFrame(function_name="get_weather", tool_call_id="1"),
             SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
             FunctionCallInProgressFrame(
                 function_name="get_restaurant",
                 tool_call_id="2",
@@ -2543,12 +2550,59 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
         assert not aggregator.has_function_calls_in_progress
+        tool_results = {
+            m["tool_call_id"]: m["content"] for m in context.messages if m.get("role") == "tool"
+        }
+        self.assertEqual(tool_results, {"1": "CANCELLED", "2": '{"name": "Pasta Place"}'})
+
+    async def test_cancel_overtaking_in_progress_holds_the_group_until_it_lands(self):
+        """A cancelled call whose in-progress frame hasn't landed still holds its group."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "sunny"},
+            ),
+            # FunctionCallCancelFrame is a SystemFrame: let the result land first.
+            SleepFrame(),
+            # Call 2 times out, and its in-progress frame is still on its way.
+            FunctionCallCancelFrame(function_name="get_restaurant", tool_call_id="2", run_llm=True),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[],
+        )
+        assert aggregator.has_function_calls_in_progress
 
     async def test_last_sibling_cancelled_before_in_progress_runs_inference(self):
         """A timeout cancel that overtakes its in-progress frame settles the call.
 
-        The cancel, the group's last word, runs inference. The in-progress frame
-        that lands after it is dropped, so the call doesn't come back.
+        Once that frame lands the call is recorded as cancelled and, being the
+        group's last word, runs inference.
         """
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)
@@ -2598,8 +2652,10 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
         assert not aggregator.has_function_calls_in_progress
-        tool_call_ids = [m["tool_call_id"] for m in context.messages if m.get("role") == "tool"]
-        self.assertEqual(tool_call_ids, ["1"])
+        tool_results = {
+            m["tool_call_id"]: m["content"] for m in context.messages if m.get("role") == "tool"
+        }
+        self.assertEqual(tool_results, {"1": '{"conditions": "sunny"}', "2": "CANCELLED"})
 
     async def test_ungrouped_function_call_results_run_inference_each(self):
         """Without a group, each result runs inference even if others are announced."""
