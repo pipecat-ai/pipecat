@@ -7,15 +7,17 @@
 """AssemblyAI speech-to-text service implementation.
 
 This module provides integration with AssemblyAI's real-time speech-to-text
-WebSocket API for streaming audio transcription.
+WebSocket API for streaming audio transcription, the protocol base that its
+other streaming transports share, and the Sync API for transcribing segments.
 """
 
 import asyncio
 import io
 import json
+from abc import abstractmethod
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import urlencode
 
 import aiohttp
@@ -41,7 +43,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import ASSEMBLYAI_SYNC_TTFS_P99, ASSEMBLYAI_TTFS_P99
-from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
+from pipecat.services.stt_service import SegmentedSTTService, STTService, WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
@@ -52,10 +54,12 @@ from .models import (
     AssemblyAIConnectionParams,
     BaseMessage,
     BeginMessage,
+    ErrorMessage,
     SpeakerRevisionMessage,
     SpeechStartedMessage,
     TerminationMessage,
     TurnMessage,
+    WarningMessage,
 )
 
 # Maximum length of an ``agent_context`` value (context carryover). AssemblyAI
@@ -416,99 +420,235 @@ class AssemblyAISTTSettings(STTSettings):
     )
 
 
-class AssemblyAISTTService(WebsocketSTTService):
-    """AssemblyAI real-time speech-to-text service.
+class AssemblyAIStreamingSTTBase(STTService):
+    """Base class for AssemblyAI streaming STT services, whatever the transport.
 
-    Provides real-time speech transcription using AssemblyAI's WebSocket API.
-    Supports both interim and final transcriptions with configurable parameters
-    for audio processing and connection management.
+    Holds the v3 streaming protocol: settings and their validation, the two turn
+    detection modes, audio chunking, ``ForceEndpoint`` and ``UpdateConfiguration``
+    messages, and the handling of AssemblyAI's messages. A subclass carries the
+    messages over its transport by implementing ``_transport_is_open``,
+    ``_transport_send_audio``, ``_transport_send_text``, ``_connect`` and
+    ``_disconnect``, and passes every message it receives to ``_handle_message``.
 
-    Event handlers available (in addition to WebsocketSTTService events):
+    Event handlers available:
 
-    - on_end_of_turn(service, transcript): Called when AssemblyAI detects end of turn.
-
-    Example::
-
-        @service.event_handler("on_end_of_turn")
-        async def on_end_of_turn(service, transcript):
-            ...
+    - on_end_of_turn(service, transcript): Called when AssemblyAI ends a turn.
     """
 
     Settings = AssemblyAISTTSettings
     _settings: Settings
 
+    # Most audio kept while the transport is closed, in milliseconds, or None to
+    # keep it all. The oldest audio is dropped first.
+    _max_buffered_audio_ms: int | None = None
+
+    if TYPE_CHECKING:
+        # Implemented by each transport. Declared for type checking only, so a
+        # subclass's super() call still reaches the transport base's version.
+        async def _connect(self) -> None: ...
+
+        async def _disconnect(self) -> None: ...
+
     def __init__(
         self,
         *,
-        api_key: str,
-        language: Language | None = None,
-        api_endpoint_base_url: str = "wss://streaming.assemblyai.com/v3/ws",
-        sample_rate: int | None = None,
-        encoding: str = "pcm_s16le",
-        connection_params: AssemblyAIConnectionParams | None = None,
-        vad_force_turn_endpoint: bool = True,
-        should_interrupt: bool = True,
-        speaker_format: str | None = None,
-        settings: Settings | None = None,
-        ttfs_p99_latency: float | None = ASSEMBLYAI_TTFS_P99,
+        settings: AssemblyAISTTSettings,
+        vad_force_turn_endpoint: bool,
+        should_interrupt: bool,
+        encoding: str,
+        sample_rate: int | None,
+        ttfs_p99_latency: float | None,
         **kwargs,
     ):
-        """Initialize the AssemblyAI STT service.
+        """Validate the settings and initialize the protocol state.
 
         Args:
-            api_key: AssemblyAI API key for authentication.
-            language: Language code for transcription. Defaults to English (Language.EN).
+            settings: The complete settings, defaults included. Pipecat mode
+                adjusts the turn silences in place.
+            vad_force_turn_endpoint: Whether Pipecat's VAD ends each turn with a
+                ``ForceEndpoint``.
+            should_interrupt: Whether to interrupt the bot when AssemblyAI detects
+                speech in AssemblyAI turn detection mode.
+            encoding: Audio encoding sent to AssemblyAI.
+            sample_rate: Audio sample rate in Hz, or None for the pipeline's.
+            ttfs_p99_latency: P99 latency from speech end to final transcript in
+                seconds.
+            **kwargs: Additional arguments passed to the parent service.
 
-                .. deprecated:: 0.0.105
-                    Use ``settings=AssemblyAISTTService.Settings(language=...)`` instead.
-                    Will be removed in 2.0.0.
-
-            api_endpoint_base_url: WebSocket endpoint URL. Defaults to AssemblyAI's streaming endpoint.
-            sample_rate: Audio sample rate in Hz. If None, uses the input sample
-                rate from the start frame.
-            encoding: Audio encoding format. Defaults to "pcm_s16le".
-            connection_params: Connection configuration parameters.
-
-                .. deprecated:: 0.0.105
-                    Use ``settings=AssemblyAISTTService.Settings(...)`` instead.
-                    Will be removed in 2.0.0.
-
-            vad_force_turn_endpoint: Controls turn detection mode.
-                When True (Pipecat mode, default): Pipecat's turn detection (e.g., Smart
-                Turn) decides when the user is done, and each VAD stop sends a
-                ForceEndpoint. No UserStarted/StoppedSpeakingFrame is emitted from STT.
-                - On assemblyai-stt-3-7-realtime-agent with ``mode`` unset, the session
-                  uses ``mode="manual"``: AssemblyAI ends no turns on its own, each VAD
-                  stop's ForceEndpoint ends the turn, and the turn silence values are
-                  left to the server.
-                - Otherwise AssemblyAI returns finals ASAP and the ForceEndpoint is the
-                  ceiling: min_turn_silence defaults to 100ms (user can override) and
-                  max_turn_silence is ALWAYS set equal to it.
-                When False (AssemblyAI turn detection mode, U3 Pro models only): AssemblyAI's model
-                controls turn endings using built-in turn detection.
-                - Uses AssemblyAI API defaults for all parameters (unless user explicitly sets them)
-                - Emits UserStarted/StoppedSpeakingFrame from STT
-                - No ForceEndpoint on VAD stop
-            should_interrupt: Whether to interrupt the bot when the user starts speaking
-                in AssemblyAI turn detection mode (vad_force_turn_endpoint=False). Only applies
-                when using AssemblyAI's built-in turn detection. Passed along to the
-                user turn strategies this service recommends, which own the
-                interruption; a user-supplied ``user_turn_strategies`` overrides the
-                recommendation and this setting with it. Defaults to True.
-            speaker_format: Optional format string for speaker labels when diarization is enabled.
-
-                .. deprecated:: 1.16.0
-                    Use ``settings=AssemblyAISTTService.Settings(speaker_format=...)``
-                    instead. Will be removed in 2.0.0.
-
-            settings: Runtime-updatable settings. When provided alongside deprecated
-                parameters, ``settings`` values take precedence.
-            ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
-                Override for your deployment. See https://github.com/pipecat-ai/stt-benchmark
-            **kwargs: Additional arguments passed to parent STTService class.
+        Raises:
+            ValueError: If the settings can't be served.
         """
-        # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(
+        is_u3_pro = is_u3_pro_model(settings.model)
+        if not vad_force_turn_endpoint and not is_u3_pro:
+            raise ValueError(
+                f"AssemblyAI turn detection mode (vad_force_turn_endpoint=False) requires "
+                f"a U3 Pro model for SpeechStarted support. Either set "
+                f"vad_force_turn_endpoint=True for {settings.model}, "
+                f"or use model='assemblyai-stt-3-7-realtime-agent'."
+            )
+
+        if not is_u3_pro and settings.prompt is not None:
+            raise ValueError(
+                f"prompt is only supported by U3 Pro models and will be rejected by the server "
+                f"for model {settings.model}. Use keyterms_prompt instead, or switch to "
+                "a U3 Pro model to use prompt (optionally combined with keyterms_prompt). "
+                "For more info go to: https://www.assemblyai.com/docs/streaming/universal-3-pro"
+            )
+
+        # continuous_partials and interruption_delay are U3 Pro-only.
+        # isinstance(int) narrows away None/NOT_GIVEN so the range check is type-safe.
+        interruption_delay = settings.interruption_delay
+        if isinstance(interruption_delay, int) and not (0 <= interruption_delay <= 1000):
+            raise ValueError("interruption_delay must be between 0 and 1000 ms")
+
+        if not is_u3_pro and isinstance(interruption_delay, int):
+            logger.warning(
+                "interruption_delay is only supported by U3 Pro models and will be ignored "
+                f"for model '{settings.model}'."
+            )
+
+        # previous_context_n_turns is U3 Pro-only (context carryover). Valid
+        # range is [0, 100] (0 disables carryover entirely), matching the server.
+        previous_context_n_turns = settings.previous_context_n_turns
+        if isinstance(previous_context_n_turns, int) and not (0 <= previous_context_n_turns <= 100):
+            raise ValueError("previous_context_n_turns must be between 0 and 100")
+
+        if not is_u3_pro and isinstance(previous_context_n_turns, int):
+            logger.warning(
+                "previous_context_n_turns is only supported by U3 Pro models and will be ignored "
+                f"for model '{settings.model}'."
+            )
+
+        # voice_focus / voice_focus_threshold are U3 Pro-only. The threshold is
+        # a float in [0, 1]; isinstance narrows away None/NOT_GIVEN. bool is a
+        # subclass of int and is intentionally excluded.
+        voice_focus = settings.voice_focus
+        voice_focus_threshold = settings.voice_focus_threshold
+        if isinstance(voice_focus_threshold, (int, float)) and not isinstance(
+            voice_focus_threshold, bool
+        ):
+            if not (0.0 <= voice_focus_threshold <= 1.0):
+                raise ValueError("voice_focus_threshold must be between 0.0 and 1.0")
+
+        if not is_u3_pro and (voice_focus is not None or voice_focus_threshold is not None):
+            logger.warning(
+                "voice_focus and voice_focus_threshold are only supported by U3 Pro models "
+                f"and will be ignored for model '{settings.model}'."
+            )
+
+        if voice_focus_threshold is not None and voice_focus is None:
+            logger.warning(
+                "voice_focus_threshold has no effect unless voice_focus is set "
+                "(to 'near-field' or 'far-field')."
+            )
+
+        if settings.mode == "manual":
+            if not is_manual_mode_model(settings.model):
+                raise ValueError(
+                    f"mode='manual' is only supported with the "
+                    f"{', '.join(MANUAL_MODE_MODEL_PREFIXES)} model, not "
+                    f"'{settings.model}'."
+                )
+            if not vad_force_turn_endpoint:
+                # Nothing would send ForceEndpoint, so turns would only end after
+                # max_turn_silence.
+                raise ValueError(
+                    "mode='manual' requires vad_force_turn_endpoint=True: Pipecat's VAD "
+                    "ends each turn with a ForceEndpoint."
+                )
+            if settings.speaker_labels:
+                # The server applies its speaker-label turn defaults instead of
+                # manual mode.
+                raise ValueError("mode='manual' can't be combined with speaker_labels yet.")
+
+        # mode (latency/accuracy preset) is U3 Pro-only; the server rejects it
+        # for other models.
+        if not is_u3_pro and settings.mode is not None:
+            logger.warning(
+                "mode is only supported by U3 Pro models and will be ignored "
+                f"for model '{settings.model}'."
+            )
+
+        # AssemblyAI rejects an over-long declared-language list at connect time,
+        # so fail where it was set. Counted after resolution, since that is the
+        # list the server sees.
+        if isinstance(settings.language_codes, list):
+            _prepare_language_codes(settings.language_codes)
+
+        # Language steering is prompt-based and therefore U3 Pro-only. Other
+        # models — including universal-streaming-multilingual, which transcribes
+        # multilingual audio without steering — don't accept it, so it isn't sent.
+        if not is_u3_pro and isinstance(settings.language_codes, list):
+            logger.warning(
+                "language_codes is only supported by U3 Pro models and will be ignored "
+                f"for model '{settings.model}'."
+            )
+
+        declared_language_fields = [
+            name
+            for name in ("language_code", "language_codes")
+            if getattr(settings, name) is not None
+        ]
+        # Declaring a language and detecting one are independent server-side, and
+        # setting both is usually a mistake about which one is in effect.
+        if declared_language_fields and settings.language_detection:
+            logger.warning(
+                f"{' and '.join(declared_language_fields)} and language_detection are set "
+                "together. These are independent: the declared codes steer transcription, "
+                "while language_detection reports a detected language on each turn. Both "
+                "will be sent to AssemblyAI as-is."
+            )
+
+        if len(declared_language_fields) == 2:
+            logger.warning(
+                "language_code and language_codes are both set. AssemblyAI treats them as "
+                "aliases for a single parameter and binds language_codes, ignoring "
+                "language_code entirely. Set only language_codes (a single-element list "
+                "such as [Language.ES] declares one language)."
+            )
+
+        # Manual mode leaves the turn silences to the server: max_turn_silence is
+        # its only turn end, a fallback for when no ForceEndpoint arrives.
+        manual_mode = _uses_manual_mode(settings, vad_force_turn_endpoint)
+        if vad_force_turn_endpoint and not manual_mode:
+            self._configure_pipecat_turn_mode(settings, is_u3_pro)
+
+        super().__init__(
+            sample_rate=sample_rate,
+            ttfs_p99_latency=ttfs_p99_latency,
+            settings=settings,
+            **kwargs,
+        )
+
+        self._vad_force_turn_endpoint = vad_force_turn_endpoint
+        self._manual_mode = manual_mode
+        self._should_interrupt = should_interrupt
+
+        # Init-only audio config (not runtime-updatable)
+        self._encoding = encoding
+
+        self._termination_event = asyncio.Event()
+
+        self._audio_buffer = bytearray()
+        self._chunk_size_ms = 50
+        self._chunk_size_bytes = 0
+
+        self._user_speaking = False
+
+        # Warn only once if update_agent_context is called on a non-U3 Pro
+        # model (the observer would otherwise warn on every bot turn).
+        self._agent_context_warned = False
+
+        # Same, for a language re-steer on a model that can't be steered — a
+        # language-switching bot would otherwise warn on every attempt.
+        self._language_codes_warned = False
+
+        self._register_event_handler("on_end_of_turn")
+
+    @classmethod
+    def _default_settings(cls) -> AssemblyAISTTSettings:
+        """Return the settings a service starts from before the caller's."""
+        return cls.Settings(
             model="assemblyai-stt-3-7-realtime-agent",
             language=Language.EN,
             formatted_finals=True,
@@ -536,218 +676,6 @@ class AssemblyAISTTService(WebsocketSTTService):
             voice_focus_threshold=None,
             mode=None,
         )
-
-        # 2. Apply direct init arg overrides (deprecated)
-        if language is not None:
-            self._warn_init_param_moved_to_settings("language", "language")
-            default_settings.language = language
-
-        if speaker_format is not None:
-            self._warn_init_param_moved_to_settings(
-                "speaker_format", "speaker_format", deprecated_since="1.16.0"
-            )
-            default_settings.speaker_format = speaker_format
-
-        # 3. Apply connection_params overrides (deprecated) — only if settings not provided
-        if connection_params is not None:
-            self._warn_init_param_moved_to_settings("connection_params")
-            if not settings:
-                sample_rate = connection_params.sample_rate
-                encoding = connection_params.encoding
-                default_settings.model = connection_params.speech_model
-                # Note: `formatted_finals` and `word_finalization_max_wait_time`
-                # were added to Settings after this deprecated input model
-                # was frozen and have no equivalent on
-                # AssemblyAIConnectionParams; they are only configurable via
-                # the canonical `settings=...` API.
-                default_settings.end_of_turn_confidence_threshold = (
-                    connection_params.end_of_turn_confidence_threshold
-                )
-                default_settings.min_turn_silence = connection_params.min_turn_silence
-                default_settings.max_turn_silence = connection_params.max_turn_silence
-                default_settings.keyterms_prompt = connection_params.keyterms_prompt
-                default_settings.prompt = connection_params.prompt
-                default_settings.language_detection = connection_params.language_detection
-                default_settings.format_turns = connection_params.format_turns
-                default_settings.speaker_labels = connection_params.speaker_labels
-                default_settings.vad_threshold = connection_params.vad_threshold
-
-        # 4. Apply settings delta (canonical API, always wins)
-        if settings is not None:
-            default_settings.apply_update(settings)
-
-        # 5. Validate final settings
-        is_u3_pro = is_u3_pro_model(default_settings.model)
-        if not vad_force_turn_endpoint and not is_u3_pro:
-            raise ValueError(
-                f"AssemblyAI turn detection mode (vad_force_turn_endpoint=False) requires "
-                f"a U3 Pro model for SpeechStarted support. Either set "
-                f"vad_force_turn_endpoint=True for {default_settings.model}, "
-                f"or use model='assemblyai-stt-3-7-realtime-agent'."
-            )
-
-        if not is_u3_pro and default_settings.prompt is not None:
-            raise ValueError(
-                f"prompt is only supported by U3 Pro models and will be rejected by the server "
-                f"for model {default_settings.model}. Use keyterms_prompt instead, or switch to "
-                "a U3 Pro model to use prompt (optionally combined with keyterms_prompt). "
-                "For more info go to: https://www.assemblyai.com/docs/streaming/universal-3-pro"
-            )
-
-        # continuous_partials and interruption_delay are U3 Pro-only.
-        # isinstance(int) narrows away None/NOT_GIVEN so the range check is type-safe.
-        interruption_delay = default_settings.interruption_delay
-        if isinstance(interruption_delay, int) and not (0 <= interruption_delay <= 1000):
-            raise ValueError("interruption_delay must be between 0 and 1000 ms")
-
-        if not is_u3_pro and isinstance(interruption_delay, int):
-            logger.warning(
-                "interruption_delay is only supported by U3 Pro models and will be ignored "
-                f"for model '{default_settings.model}'."
-            )
-
-        # previous_context_n_turns is U3 Pro-only (context carryover). Valid
-        # range is [0, 100] (0 disables carryover entirely), matching the server.
-        previous_context_n_turns = default_settings.previous_context_n_turns
-        if isinstance(previous_context_n_turns, int) and not (0 <= previous_context_n_turns <= 100):
-            raise ValueError("previous_context_n_turns must be between 0 and 100")
-
-        if not is_u3_pro and isinstance(previous_context_n_turns, int):
-            logger.warning(
-                "previous_context_n_turns is only supported by U3 Pro models and will be ignored "
-                f"for model '{default_settings.model}'."
-            )
-
-        # voice_focus / voice_focus_threshold are U3 Pro-only. The threshold is
-        # a float in [0, 1]; isinstance narrows away None/NOT_GIVEN. bool is a
-        # subclass of int and is intentionally excluded.
-        voice_focus = default_settings.voice_focus
-        voice_focus_threshold = default_settings.voice_focus_threshold
-        if isinstance(voice_focus_threshold, (int, float)) and not isinstance(
-            voice_focus_threshold, bool
-        ):
-            if not (0.0 <= voice_focus_threshold <= 1.0):
-                raise ValueError("voice_focus_threshold must be between 0.0 and 1.0")
-
-        if not is_u3_pro and (voice_focus is not None or voice_focus_threshold is not None):
-            logger.warning(
-                "voice_focus and voice_focus_threshold are only supported by U3 Pro models "
-                f"and will be ignored for model '{default_settings.model}'."
-            )
-
-        if voice_focus_threshold is not None and voice_focus is None:
-            logger.warning(
-                "voice_focus_threshold has no effect unless voice_focus is set "
-                "(to 'near-field' or 'far-field')."
-            )
-
-        if default_settings.mode == "manual":
-            if not is_manual_mode_model(default_settings.model):
-                raise ValueError(
-                    f"mode='manual' is only supported with the "
-                    f"{', '.join(MANUAL_MODE_MODEL_PREFIXES)} model, not "
-                    f"'{default_settings.model}'."
-                )
-            if not vad_force_turn_endpoint:
-                # Nothing would send ForceEndpoint, so turns would only end after
-                # max_turn_silence.
-                raise ValueError(
-                    "mode='manual' requires vad_force_turn_endpoint=True: Pipecat's VAD "
-                    "ends each turn with a ForceEndpoint."
-                )
-            if default_settings.speaker_labels:
-                # The server applies its speaker-label turn defaults instead of
-                # manual mode.
-                raise ValueError("mode='manual' can't be combined with speaker_labels yet.")
-
-        # mode (latency/accuracy preset) is U3 Pro-only; the server rejects it
-        # for other models.
-        if not is_u3_pro and default_settings.mode is not None:
-            logger.warning(
-                "mode is only supported by U3 Pro models and will be ignored "
-                f"for model '{default_settings.model}'."
-            )
-
-        # AssemblyAI rejects an over-long declared-language list at connect time,
-        # so fail where it was set. Counted after resolution, since that is the
-        # list the server sees.
-        if isinstance(default_settings.language_codes, list):
-            _prepare_language_codes(default_settings.language_codes)
-
-        # Language steering is prompt-based and therefore U3 Pro-only. Other
-        # models — including universal-streaming-multilingual, which transcribes
-        # multilingual audio without steering — don't accept it, so it isn't sent.
-        if not is_u3_pro and isinstance(default_settings.language_codes, list):
-            logger.warning(
-                "language_codes is only supported by U3 Pro models and will be ignored "
-                f"for model '{default_settings.model}'."
-            )
-
-        declared_language_fields = [
-            name
-            for name in ("language_code", "language_codes")
-            if getattr(default_settings, name) is not None
-        ]
-        # Declaring a language and detecting one are independent server-side, and
-        # setting both is usually a mistake about which one is in effect.
-        if declared_language_fields and default_settings.language_detection:
-            logger.warning(
-                f"{' and '.join(declared_language_fields)} and language_detection are set "
-                "together. These are independent: the declared codes steer transcription, "
-                "while language_detection reports a detected language on each turn. Both "
-                "will be sent to AssemblyAI as-is."
-            )
-
-        if len(declared_language_fields) == 2:
-            logger.warning(
-                "language_code and language_codes are both set. AssemblyAI treats them as "
-                "aliases for a single parameter and binds language_codes, ignoring "
-                "language_code entirely. Set only language_codes (a single-element list "
-                "such as [Language.ES] declares one language)."
-            )
-
-        # 6. Configure pipecat turn mode (mutates default_settings). Manual mode
-        # leaves the turn silences to the server: max_turn_silence is its only
-        # turn end, a fallback for when no ForceEndpoint arrives.
-        manual_mode = _uses_manual_mode(default_settings, vad_force_turn_endpoint)
-        if vad_force_turn_endpoint and not manual_mode:
-            self._configure_pipecat_turn_mode(default_settings, is_u3_pro)
-
-        super().__init__(
-            sample_rate=sample_rate,
-            ttfs_p99_latency=ttfs_p99_latency,
-            settings=default_settings,
-            **kwargs,
-        )
-
-        self._api_key = api_key
-        self._api_endpoint_base_url = api_endpoint_base_url
-        self._vad_force_turn_endpoint = vad_force_turn_endpoint
-        self._manual_mode = manual_mode
-        self._should_interrupt = should_interrupt
-
-        # Init-only audio config (not runtime-updatable)
-        self._encoding = encoding
-
-        self._termination_event = asyncio.Event()
-
-        self._receive_task = None
-
-        self._audio_buffer = bytearray()
-        self._chunk_size_ms = 50
-        self._chunk_size_bytes = 0
-
-        self._user_speaking = False
-
-        # Warn only once if update_agent_context is called on a non-U3 Pro
-        # model (the observer would otherwise warn on every bot turn).
-        self._agent_context_warned = False
-
-        # Same, for a language re-steer on a model that can't be steered — a
-        # language-switching bot would otherwise warn on every attempt.
-        self._language_codes_warned = False
-
-        self._register_event_handler("on_end_of_turn")
 
     def _configure_pipecat_turn_mode(self, settings: Settings, is_u3_pro: bool):
         """Configure settings for Pipecat turn detection mode.
@@ -797,6 +725,21 @@ class AssemblyAISTTService(WebsocketSTTService):
             settings.end_of_turn_confidence_threshold = 1.0
             settings.min_turn_silence = 160
 
+    @abstractmethod
+    def _transport_is_open(self) -> bool:
+        """Return whether messages can be sent to AssemblyAI now."""
+        pass
+
+    @abstractmethod
+    async def _transport_send_audio(self, audio: bytes):
+        """Send an audio chunk to AssemblyAI."""
+        pass
+
+    @abstractmethod
+    async def _transport_send_text(self, text: str):
+        """Send a JSON control message, already serialized, to AssemblyAI."""
+        pass
+
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate metrics.
 
@@ -825,11 +768,11 @@ class AssemblyAISTTService(WebsocketSTTService):
     async def _update_settings(self, delta: Settings) -> dict[str, Any]:
         """Apply a settings delta and apply the changes to the live session.
 
-        Most settings are connection-time WebSocket query parameters, so changing
-        them reconnects. The fields in ``HOT_UPDATABLE_SETTINGS`` are the
-        exception: they are applied live via an ``UpdateConfiguration`` message
-        and do not require a reconnect. ``LOCAL_SETTINGS`` only affect how
-        transcripts are formatted, so they need neither.
+        Most settings are connection-time query parameters, so changing them
+        reconnects. The fields in ``HOT_UPDATABLE_SETTINGS`` are the exception:
+        they are applied live via an ``UpdateConfiguration`` message and do not
+        require a reconnect. ``LOCAL_SETTINGS`` only affect how transcripts are
+        formatted, so they need neither.
 
         Args:
             delta: A settings delta with updated values.
@@ -883,9 +826,9 @@ class AssemblyAISTTService(WebsocketSTTService):
             self._configure_pipecat_turn_mode(self._settings, is_u3_pro_model(self._settings.model))
 
         if set(changed) - HOT_UPDATABLE_SETTINGS - LOCAL_SETTINGS:
-            # A connect-time-only field changed (they become WS query params,
-            # which can only be set when the connection is opened). Reconnect;
-            # the new connection's URL re-seeds the hot-updatable fields too.
+            # A connect-time-only field changed (they become query params, which
+            # can only be set when the connection is opened). Reconnect; the new
+            # connection's query re-seeds the hot-updatable fields too.
             await self._disconnect()
             await self._connect()
             return changed
@@ -958,41 +901,48 @@ class AssemblyAISTTService(WebsocketSTTService):
             audio: Raw audio bytes to process.
 
         Yields:
-            None (processing handled via WebSocket messages).
+            None (transcripts arrive as messages from AssemblyAI).
         """
         self._audio_buffer.extend(audio)
 
-        if self._websocket and self._websocket.state is State.OPEN:
-            while len(self._audio_buffer) >= self._chunk_size_bytes:
-                chunk = bytes(self._audio_buffer[: self._chunk_size_bytes])
-                self._audio_buffer = self._audio_buffer[self._chunk_size_bytes :]
-                try:
-                    await self._websocket.send(chunk)
-                except Exception as e:
-                    logger.warning(f"{self}: send failed: {e}")
-                    break
+        if self._transport_is_open():
+            await self._send_buffered_chunks()
+        elif self._max_buffered_audio_ms is not None:
+            limit = int(self._max_buffered_audio_ms * self.sample_rate * 2 / 1000)
+            excess = len(self._audio_buffer) - limit
+            if excess > 0:
+                # Keep whole 16-bit samples.
+                del self._audio_buffer[: excess + excess % 2]
 
         yield None
+
+    async def _send_buffered_chunks(self):
+        """Send the buffered audio in full chunks, keeping any remainder."""
+        while len(self._audio_buffer) >= self._chunk_size_bytes:
+            chunk = bytes(self._audio_buffer[: self._chunk_size_bytes])
+            self._audio_buffer = self._audio_buffer[self._chunk_size_bytes :]
+            try:
+                await self._transport_send_audio(chunk)
+            except Exception as e:
+                logger.warning(f"{self}: send failed: {e}")
+                break
 
     def _min_audio_chunk_bytes(self) -> int:
         """Return the size of the shortest audio chunk AssemblyAI accepts."""
         return int(MIN_AUDIO_CHUNK_MS * self.sample_rate * 2 / 1000)
 
-    async def _send_audio_tail(self, websocket):
+    async def _send_audio_tail(self):
         """Send the audio buffered since the last full chunk.
 
         A tail shorter than the shortest chunk AssemblyAI accepts stays buffered
         and starts the next chunk. Padding it would insert audio and shift the
         timestamp of every later word.
-
-        Args:
-            websocket: The open websocket to send on.
         """
         if not self._audio_buffer or len(self._audio_buffer) < self._min_audio_chunk_bytes():
             return
         tail = bytes(self._audio_buffer)
         self._audio_buffer.clear()
-        await websocket.send(tail)
+        await self._transport_send_audio(tail)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Forward a Pipecat-detected turn end to AssemblyAI as a ForceEndpoint.
@@ -1002,21 +952,52 @@ class AssemblyAISTTService(WebsocketSTTService):
             direction: Direction of frame processing.
         """
         await super().process_frame(frame, direction)
-        if isinstance(frame, VADUserStoppedSpeakingFrame):
-            websocket = self._websocket
-            if self._vad_force_turn_endpoint and websocket and websocket.state is State.OPEN:
-                self.request_finalize()
-                # The final covers only the audio sent before the ForceEndpoint.
-                await self._send_audio_tail(websocket)
-                await websocket.send(json.dumps({"type": "ForceEndpoint"}))
+        if isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
+            await self._force_endpoint()
+
+    async def _force_endpoint(self):
+        """End the current turn with the audio sent so far."""
+        if not self._transport_is_open():
+            return
+        self.request_finalize()
+        # The final covers only the audio sent before the ForceEndpoint.
+        await self._send_audio_tail()
+        await self._transport_send_text(json.dumps({"type": "ForceEndpoint"}))
+
+    async def _terminate_session(self):
+        """End the session: send the buffered audio and wait for AssemblyAI's Termination.
+
+        Whoever receives the transport's messages must still be running, since it
+        sets the event on the Termination.
+        """
+        try:
+            if self._audio_buffer:
+                # No audio follows the last tail, so a short one is padded
+                # with silence up to the shortest chunk AssemblyAI accepts.
+                silence = b"\xff" if self._encoding == "pcm_mulaw" else b"\x00"
+                tail = bytes(self._audio_buffer).ljust(self._min_audio_chunk_bytes(), silence)
+                await self._transport_send_audio(tail)
+                self._audio_buffer.clear()
+
+            self._termination_event.clear()
+            await self._transport_send_text(json.dumps({"type": "Terminate"}))
+            await asyncio.wait_for(self._termination_event.wait(), timeout=5.0)
+        except TimeoutError:
+            logger.warning(f"{self} timed out waiting for termination message from server")
+        except Exception as e:
+            await self.push_error(error_msg=f"Error terminating session: {e}", exception=e)
 
     @traced_stt
     async def _trace_transcription(self, transcript: str, is_final: bool, language: Language):
         """Record transcription event for tracing."""
         pass
 
-    def _build_ws_url(self) -> str:
-        """Build WebSocket URL with query parameters using urllib.parse.urlencode."""
+    def _query_params(self) -> dict[str, Any]:
+        """Return the session's connection parameters, as AssemblyAI names them.
+
+        Values are ready to URL-encode: booleans lowercased and lists
+        JSON-encoded. Unset parameters are left out.
+        """
         s = self._settings
         params: dict[str, Any] = {}
 
@@ -1073,10 +1054,7 @@ class AssemblyAISTTService(WebsocketSTTService):
         if is_u3_pro_model(s.model) and isinstance(s.language_codes, list):
             params["language_codes"] = json.dumps(_prepare_language_codes(s.language_codes))
 
-        if params:
-            query_string = urlencode(params)
-            return f"{self._api_endpoint_base_url}?{query_string}"
-        return self._api_endpoint_base_url
+        return params
 
     def _clip_agent_context(self, text: str) -> str:
         """Clip an agent_context value to the server-side character limit.
@@ -1101,13 +1079,13 @@ class AssemblyAISTTService(WebsocketSTTService):
     async def _send_update_configuration(self, **fields: Any):
         """Send an UpdateConfiguration message with the given fields.
 
-        Fields whose value is None are omitted. No-op if the websocket is not
+        Fields whose value is None are omitted. No-op if the transport is not
         currently open.
 
         Args:
             **fields: Configuration fields to update (e.g. ``agent_context``).
         """
-        if not (self._websocket and self._websocket.state is State.OPEN):
+        if not self._transport_is_open():
             return
 
         payload = {k: v for k, v in fields.items() if v is not None}
@@ -1115,7 +1093,7 @@ class AssemblyAISTTService(WebsocketSTTService):
             return
 
         try:
-            await self._websocket.send(json.dumps({"type": "UpdateConfiguration", **payload}))
+            await self._transport_send_text(json.dumps({"type": "UpdateConfiguration", **payload}))
         except Exception as e:
             logger.warning(f"{self}: failed to send UpdateConfiguration: {e}")
 
@@ -1143,7 +1121,7 @@ class AssemblyAISTTService(WebsocketSTTService):
             return
 
         text = self._clip_agent_context(text)
-        # Store it so a later reconnect re-seeds the context via the WS URL.
+        # Store it so a later reconnect re-seeds the context.
         self._settings.agent_context = text
         await self._send_update_configuration(agent_context=text)
 
@@ -1167,118 +1145,6 @@ class AssemblyAISTTService(WebsocketSTTService):
             return
         await self.update_agent_context(text)
 
-    async def _connect(self):
-        """Connect to the AssemblyAI service.
-
-        Establishes websocket connection and starts receive task.
-        """
-        await super()._connect()
-
-        await self._connect_websocket()
-
-        # Started even when the connection failed: with no socket the receive
-        # loop goes straight to its reconnect path, which retries the connect.
-        if not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
-
-    async def _disconnect(self):
-        """Disconnect from the AssemblyAI service.
-
-        On an open connection, sends any buffered audio and a termination
-        message and waits for the acknowledgment. Then stops the receive loop,
-        including a reconnect it has in progress, and closes the websocket.
-        """
-        await super()._disconnect()
-
-        if self._websocket and self._websocket.state is State.OPEN:
-            try:
-                if self._audio_buffer:
-                    # No audio follows the last tail, so a short one is padded
-                    # with silence up to the shortest chunk AssemblyAI accepts.
-                    silence = b"\xff" if self._encoding == "pcm_mulaw" else b"\x00"
-                    tail = bytes(self._audio_buffer).ljust(self._min_audio_chunk_bytes(), silence)
-                    await self._websocket.send(tail)
-                    self._audio_buffer.clear()
-
-                # The receive loop sets the event on the acknowledgment, so it
-                # must still be running while we wait.
-                self._termination_event.clear()
-                await self._websocket.send(json.dumps({"type": "Terminate"}))
-                await asyncio.wait_for(self._termination_event.wait(), timeout=5.0)
-            except TimeoutError:
-                logger.warning(f"{self} timed out waiting for termination message from server")
-            except Exception as e:
-                await self.push_error(error_msg=f"Error terminating session: {e}", exception=e)
-
-        if self._receive_task:
-            await self.cancel_task(self._receive_task)
-            self._receive_task = None
-
-        await self._disconnect_websocket()
-
-    async def _connect_websocket(self):
-        """Establish the websocket connection to AssemblyAI."""
-        try:
-            if self._websocket and self._websocket.state is State.OPEN:
-                return
-
-            logger.debug("Connecting to AssemblyAI WebSocket")
-
-            ws_url = self._build_ws_url()
-            headers = {
-                "Authorization": self._api_key,
-                "User-Agent": f"AssemblyAI/1.0 (integration=Pipecat/{pipecat_version()})",
-            }
-            self._websocket = await self._websocket_connect(
-                ws_url,
-                additional_headers=headers,
-            )
-            await self._call_event_handler("on_connected")
-            logger.debug(f"{self} Connected to AssemblyAI WebSocket")
-        except Exception as e:
-            self._websocket = None
-            await self.push_error(error_msg=f"Unable to connect to AssemblyAI: {e}", exception=e)
-
-    async def _disconnect_websocket(self):
-        """Close the websocket connection to AssemblyAI."""
-        try:
-            if self._websocket:
-                logger.debug("Disconnecting from AssemblyAI WebSocket")
-                await self._websocket.close()
-        except Exception as e:
-            await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
-        finally:
-            self._websocket = None
-            await self._call_event_handler("on_disconnected")
-
-    def _get_websocket(self):
-        """Get the current WebSocket connection.
-
-        Returns:
-            The WebSocket connection.
-
-        Raises:
-            Exception: If WebSocket is not connected.
-        """
-        if self._websocket:
-            return self._websocket
-        raise Exception("Websocket not connected")
-
-    async def _receive_messages(self):
-        """Receive and process websocket messages.
-
-        Continuously processes messages from the websocket connection.
-        """
-        async for message in self._get_websocket():
-            try:
-                data = json.loads(message)
-                # Log raw JSON for Turn messages to debug speaker_label
-                if data.get("type") == "Turn":
-                    logger.trace(f"{self} RAW JSON from AssemblyAI: {json.dumps(data, indent=2)}")
-                await self._handle_message(data)
-            except json.JSONDecodeError:
-                logger.warning(f"Received non-JSON message: {message}")
-
     def _parse_message(self, message: dict[str, Any]) -> BaseMessage:
         """Parse a raw message into the appropriate message type."""
         msg_type = message.get("type")
@@ -1293,11 +1159,15 @@ class AssemblyAISTTService(WebsocketSTTService):
             return TerminationMessage.model_validate(message)
         elif msg_type == "SpeakerRevision":
             return SpeakerRevisionMessage.model_validate(message)
+        elif msg_type == "Error":
+            return ErrorMessage.model_validate(message)
+        elif msg_type == "Warning":
+            return WarningMessage.model_validate(message)
         else:
             raise ValueError(f"Unknown message type: {msg_type}")
 
     async def _handle_message(self, message: dict[str, Any]):
-        """Handle AssemblyAI WebSocket messages."""
+        """Handle a message from AssemblyAI."""
         try:
             parsed_message = self._parse_message(message)
 
@@ -1316,8 +1186,19 @@ class AssemblyAISTTService(WebsocketSTTService):
                 # labels they were sent with.
                 turns = [revision.get("turn_order") for revision in parsed_message.revisions]
                 logger.debug(f"{self} speaker labels revised for turns {turns}")
+            elif isinstance(parsed_message, ErrorMessage):
+                await self._handle_error(parsed_message)
+            elif isinstance(parsed_message, WarningMessage):
+                logger.warning(
+                    f"{self} AssemblyAI warning {parsed_message.warning_code}: "
+                    f"{parsed_message.warning}"
+                )
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
+
+    async def _handle_error(self, message: ErrorMessage):
+        """Report an error AssemblyAI sent before closing the session."""
+        await self.push_error(error_msg=f"AssemblyAI error {message.error_code}: {message.error}")
 
     async def _handle_speech_started(self, message: SpeechStartedMessage):
         """Handle SpeechStarted event — fast barge-in for AssemblyAI turn detection.
@@ -1345,6 +1226,12 @@ class AssemblyAISTTService(WebsocketSTTService):
             f"Session Duration={message.session_duration_seconds}s"
         )
 
+    def _is_final_turn(self, message: TurnMessage) -> bool:
+        """Return whether a Turn message carries the turn's final transcript."""
+        return message.end_of_turn and (
+            not self._settings.format_turns or message.turn_is_formatted
+        )
+
     async def _handle_transcription(self, message: TurnMessage):
         """Handle transcription results with two turn detection modes.
 
@@ -1359,10 +1246,7 @@ class AssemblyAISTTService(WebsocketSTTService):
             - end_of_turn → TranscriptionFrame + UserStoppedSpeakingFrame
             - else → InterimTranscriptionFrame
         """
-        # Determine if this is a final turn from AssemblyAI
-        is_final_turn = message.end_of_turn and (
-            not self._settings.format_turns or message.turn_is_formatted
-        )
+        is_final_turn = self._is_final_turn(message)
 
         if not message.transcript:
             # A ForceEndpoint gets a final even when nothing was said since the
@@ -1466,6 +1350,268 @@ class AssemblyAISTTService(WebsocketSTTService):
                 return runs
         speaker = self._speaker(turn_label or None)
         return [(speaker, self._apply_speaker_format(message.transcript, speaker))]
+
+
+class AssemblyAISTTService(AssemblyAIStreamingSTTBase, WebsocketSTTService):
+    """AssemblyAI real-time speech-to-text service.
+
+    Provides real-time speech transcription using AssemblyAI's WebSocket API.
+    Supports both interim and final transcriptions with configurable parameters
+    for audio processing and connection management.
+
+    Event handlers available (in addition to WebsocketSTTService events):
+
+    - on_end_of_turn(service, transcript): Called when AssemblyAI detects end of turn.
+
+    Example::
+
+        @service.event_handler("on_end_of_turn")
+        async def on_end_of_turn(service, transcript):
+            ...
+    """
+
+    Settings = AssemblyAISTTSettings
+    _settings: Settings
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        language: Language | None = None,
+        api_endpoint_base_url: str = "wss://streaming.assemblyai.com/v3/ws",
+        sample_rate: int | None = None,
+        encoding: str = "pcm_s16le",
+        connection_params: AssemblyAIConnectionParams | None = None,
+        vad_force_turn_endpoint: bool = True,
+        should_interrupt: bool = True,
+        speaker_format: str | None = None,
+        settings: Settings | None = None,
+        ttfs_p99_latency: float | None = ASSEMBLYAI_TTFS_P99,
+        **kwargs,
+    ):
+        """Initialize the AssemblyAI STT service.
+
+        Args:
+            api_key: AssemblyAI API key for authentication.
+            language: Language code for transcription. Defaults to English (Language.EN).
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=AssemblyAISTTService.Settings(language=...)`` instead.
+                    Will be removed in 2.0.0.
+
+            api_endpoint_base_url: WebSocket endpoint URL. Defaults to AssemblyAI's streaming endpoint.
+            sample_rate: Audio sample rate in Hz. If None, uses the input sample
+                rate from the start frame.
+            encoding: Audio encoding format. Defaults to "pcm_s16le".
+            connection_params: Connection configuration parameters.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=AssemblyAISTTService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
+
+            vad_force_turn_endpoint: Controls turn detection mode.
+                When True (Pipecat mode, default): Pipecat's turn detection (e.g., Smart
+                Turn) decides when the user is done, and each VAD stop sends a
+                ForceEndpoint. No UserStarted/StoppedSpeakingFrame is emitted from STT.
+                - On assemblyai-stt-3-7-realtime-agent with ``mode`` unset, the session
+                  uses ``mode="manual"``: AssemblyAI ends no turns on its own, each VAD
+                  stop's ForceEndpoint ends the turn, and the turn silence values are
+                  left to the server.
+                - Otherwise AssemblyAI returns finals ASAP and the ForceEndpoint is the
+                  ceiling: min_turn_silence defaults to 100ms (user can override) and
+                  max_turn_silence is ALWAYS set equal to it.
+                When False (AssemblyAI turn detection mode, U3 Pro models only): AssemblyAI's model
+                controls turn endings using built-in turn detection.
+                - Uses AssemblyAI API defaults for all parameters (unless user explicitly sets them)
+                - Emits UserStarted/StoppedSpeakingFrame from STT
+                - No ForceEndpoint on VAD stop
+            should_interrupt: Whether to interrupt the bot when the user starts speaking
+                in AssemblyAI turn detection mode (vad_force_turn_endpoint=False). Only applies
+                when using AssemblyAI's built-in turn detection. Passed along to the
+                user turn strategies this service recommends, which own the
+                interruption; a user-supplied ``user_turn_strategies`` overrides the
+                recommendation and this setting with it. Defaults to True.
+            speaker_format: Optional format string for speaker labels when diarization is enabled.
+
+                .. deprecated:: 1.16.0
+                    Use ``settings=AssemblyAISTTService.Settings(speaker_format=...)``
+                    instead. Will be removed in 2.0.0.
+
+            settings: Runtime-updatable settings. When provided alongside deprecated
+                parameters, ``settings`` values take precedence.
+            ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
+                Override for your deployment. See https://github.com/pipecat-ai/stt-benchmark
+            **kwargs: Additional arguments passed to parent STTService class.
+        """
+        # 1. Initialize default_settings with hardcoded defaults
+        default_settings = self._default_settings()
+
+        # 2. Apply direct init arg overrides (deprecated)
+        if language is not None:
+            self._warn_init_param_moved_to_settings("language", "language")
+            default_settings.language = language
+
+        if speaker_format is not None:
+            self._warn_init_param_moved_to_settings(
+                "speaker_format", "speaker_format", deprecated_since="1.16.0"
+            )
+            default_settings.speaker_format = speaker_format
+
+        # 3. Apply connection_params overrides (deprecated) — only if settings not provided
+        if connection_params is not None:
+            self._warn_init_param_moved_to_settings("connection_params")
+            if not settings:
+                sample_rate = connection_params.sample_rate
+                encoding = connection_params.encoding
+                default_settings.model = connection_params.speech_model
+                # Note: `formatted_finals` and `word_finalization_max_wait_time`
+                # were added to Settings after this deprecated input model
+                # was frozen and have no equivalent on
+                # AssemblyAIConnectionParams; they are only configurable via
+                # the canonical `settings=...` API.
+                default_settings.end_of_turn_confidence_threshold = (
+                    connection_params.end_of_turn_confidence_threshold
+                )
+                default_settings.min_turn_silence = connection_params.min_turn_silence
+                default_settings.max_turn_silence = connection_params.max_turn_silence
+                default_settings.keyterms_prompt = connection_params.keyterms_prompt
+                default_settings.prompt = connection_params.prompt
+                default_settings.language_detection = connection_params.language_detection
+                default_settings.format_turns = connection_params.format_turns
+                default_settings.speaker_labels = connection_params.speaker_labels
+                default_settings.vad_threshold = connection_params.vad_threshold
+
+        # 4. Apply settings delta (canonical API, always wins)
+        if settings is not None:
+            default_settings.apply_update(settings)
+
+        super().__init__(
+            settings=default_settings,
+            vad_force_turn_endpoint=vad_force_turn_endpoint,
+            should_interrupt=should_interrupt,
+            encoding=encoding,
+            sample_rate=sample_rate,
+            ttfs_p99_latency=ttfs_p99_latency,
+            **kwargs,
+        )
+
+        self._api_key = api_key
+        self._api_endpoint_base_url = api_endpoint_base_url
+
+        self._receive_task = None
+
+    def _transport_is_open(self) -> bool:
+        return self._websocket is not None and self._websocket.state is State.OPEN
+
+    async def _transport_send_audio(self, audio: bytes):
+        await self._get_websocket().send(audio)
+
+    async def _transport_send_text(self, text: str):
+        await self._get_websocket().send(text)
+
+    def _build_ws_url(self) -> str:
+        """Build the WebSocket URL with the session's query parameters."""
+        params = self._query_params()
+        if params:
+            return f"{self._api_endpoint_base_url}?{urlencode(params)}"
+        return self._api_endpoint_base_url
+
+    async def _connect(self):
+        """Connect to the AssemblyAI service.
+
+        Establishes websocket connection and starts receive task.
+        """
+        await super()._connect()
+
+        await self._connect_websocket()
+
+        # Started even when the connection failed: with no socket the receive
+        # loop goes straight to its reconnect path, which retries the connect.
+        if not self._receive_task:
+            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+
+    async def _disconnect(self):
+        """Disconnect from the AssemblyAI service.
+
+        On an open connection, sends any buffered audio and a termination
+        message and waits for the acknowledgment. Then stops the receive loop,
+        including a reconnect it has in progress, and closes the websocket.
+        """
+        await super()._disconnect()
+
+        if self._transport_is_open():
+            # The receive loop sets the event on the acknowledgment, so it
+            # must still be running while we wait.
+            await self._terminate_session()
+
+        if self._receive_task:
+            await self.cancel_task(self._receive_task)
+            self._receive_task = None
+
+        await self._disconnect_websocket()
+
+    async def _connect_websocket(self):
+        """Establish the websocket connection to AssemblyAI."""
+        try:
+            if self._websocket and self._websocket.state is State.OPEN:
+                return
+
+            logger.debug("Connecting to AssemblyAI WebSocket")
+
+            ws_url = self._build_ws_url()
+            headers = {
+                "Authorization": self._api_key,
+                "User-Agent": f"AssemblyAI/1.0 (integration=Pipecat/{pipecat_version()})",
+            }
+            self._websocket = await self._websocket_connect(
+                ws_url,
+                additional_headers=headers,
+            )
+            await self._call_event_handler("on_connected")
+            logger.debug(f"{self} Connected to AssemblyAI WebSocket")
+        except Exception as e:
+            self._websocket = None
+            await self.push_error(error_msg=f"Unable to connect to AssemblyAI: {e}", exception=e)
+
+    async def _disconnect_websocket(self):
+        """Close the websocket connection to AssemblyAI."""
+        try:
+            if self._websocket:
+                logger.debug("Disconnecting from AssemblyAI WebSocket")
+                await self._websocket.close()
+        except Exception as e:
+            await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
+        finally:
+            self._websocket = None
+            await self._call_event_handler("on_disconnected")
+
+    def _get_websocket(self):
+        """Get the current WebSocket connection.
+
+        Returns:
+            The WebSocket connection.
+
+        Raises:
+            Exception: If WebSocket is not connected.
+        """
+        if self._websocket:
+            return self._websocket
+        raise Exception("Websocket not connected")
+
+    async def _receive_messages(self):
+        """Receive and process websocket messages.
+
+        Continuously processes messages from the websocket connection.
+        """
+        async for message in self._get_websocket():
+            try:
+                data = json.loads(message)
+                # Log raw JSON for Turn messages to debug speaker_label
+                if data.get("type") == "Turn":
+                    logger.trace(f"{self} RAW JSON from AssemblyAI: {json.dumps(data, indent=2)}")
+                await self._handle_message(data)
+            except json.JSONDecodeError:
+                logger.warning(f"Received non-JSON message: {message}")
 
 
 # Default host for the Sync speech-to-text API.
