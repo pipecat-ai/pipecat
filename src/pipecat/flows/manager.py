@@ -554,6 +554,20 @@ class FlowManager(BaseObject):
         return self._flow
 
     @property
+    def settling(self) -> bool:
+        """Whether a function call is in progress, or a node change waits for one.
+
+        Meanwhile, a message appended without running the LLM is heard in the
+        run the results or the node change bring; one that runs the LLM runs
+        it before the results are in.
+
+        Returns:
+            True while a function call is in progress or a node change waits
+            for one.
+        """
+        return self._function_calls_in_progress() or self._pending_transition is not None
+
+    @property
     def initialized(self) -> bool:
         """Whether :meth:`initialize` has been called.
 
