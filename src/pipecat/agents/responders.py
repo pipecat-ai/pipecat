@@ -346,7 +346,7 @@ class CascadeResponder(Responder):
         )
 
     def _resolve_voicemail(self, agent: "VoiceAgent"):
-        voicemail = agent._features.voicemail
+        voicemail = agent._features.phone.voicemail
         if not voicemail:
             return
         from pipecat.extensions.voicemail.voicemail_detector import VoicemailDetector
@@ -462,7 +462,7 @@ class AgentsResponder(Responder):
             )
         if agent._initial_tools:
             raise ValueError("Each agent has its own tools; give them to the agents.")
-        if agent._features.voicemail:
+        if agent._features.phone.voicemail:
             raise ValueError(
                 "Voicemail detection gates the TTS, which runs in each agent; it isn't "
                 "available with agents."

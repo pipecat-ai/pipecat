@@ -114,7 +114,7 @@ class VoiceAgent(PipelineWorker):
     - on_recording(agent, audio, sample_rate, num_channels): The call's audio.
       With ``features.recording``.
     - on_voicemail_detected(agent) / on_conversation_detected(agent): The
-      voicemail check decided. With ``features.voicemail``.
+      voicemail check decided. With ``features.phone.voicemail``.
     - on_agent_activated(agent, name): An agent took over. With ``agents``.
 
     Example::
