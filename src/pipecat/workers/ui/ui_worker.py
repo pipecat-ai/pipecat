@@ -622,7 +622,7 @@ class UIWorker(LLMContextWorker):
         target = self._text(message, "target")
         value = payload.get("value")
         try:
-            answer = await self._screen(action, target, str(value) if value else None)
+            answer = await self._screen(action, target, None if value is None else str(value))
         except (ClassifierError, ValueError) as e:
             logger.warning(f"{self.name}: screen {action!r} failed: {e}")
             await self.send_job_response(message.job_id, {"error": str(e)}, status=JobStatus.ERROR)
@@ -1090,6 +1090,8 @@ class UIWorker(LLMContextWorker):
         if action == "selection":
             return {"text": self.selection.text if self.selection else None}
         command = "set_input_value" if action == "fill" else action
+        if command == "set_input_value" and value is None:
+            raise ValueError(f"{action} needs a value to write")
         ref = await self.act(command, target, value=value)
         label = next((e.name for e in self._named_elements() if e.ref == ref), None)
         return {"done": ref is not None, "label": label}
