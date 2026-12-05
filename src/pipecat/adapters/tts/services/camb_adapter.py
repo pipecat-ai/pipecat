@@ -9,6 +9,7 @@
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter, delivery_tags
 from pipecat.expressive.expression import (
     ExpressionCapabilities,
+    ExpressionDelivery,
     ExpressionSound,
     ExpressionTerm,
 )
@@ -48,8 +49,11 @@ class CambExpressionAdapter(BaseExpressionAdapter):
         return ExpressionCapabilities(
             sounds=list(_SOUNDS),
             delivery=list(_DELIVERY),
+            # Pipecat clamps a requested pause into this range. Camb documents no
+            # bounds, so it matches Inworld's, the other service taking <break> tags.
             pause_range_ms=(100, 10000),
             service_vocabulary={
+                ExpressionDelivery.SYMPATHETIC: ["empathetic"],
                 ExpressionSound.LAUGH: ["laughing"],
                 ExpressionSound.SIGH: ["sighing"],
             },

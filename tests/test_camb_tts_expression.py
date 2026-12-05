@@ -38,6 +38,7 @@ class TestCambExpressionAdapter:
         assert capabilities.sound_name("laugh") == "laughing"
         assert capabilities.sound_name("sigh") == "sighing"
         assert capabilities.delivery_name("warm") == "warm"
+        assert capabilities.delivery_name("sympathetic") == "empathetic"
         # Its vocabulary is fixed, so a name outside it isn't performed.
         assert capabilities.sound_name("beatbox") is None
         assert capabilities.delivery_name("british accent") is None
