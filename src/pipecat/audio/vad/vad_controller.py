@@ -217,6 +217,9 @@ class VADController(BaseObject):
             if self._vad_state == VADState.SPEAKING:
                 logger.warning(f"{self}: no audio received while speaking, forcing speech stop")
                 self._vad_state = VADState.QUIET
+                # The analyzer still holds the speech from before the gap, so
+                # the first audio after it would report speech again.
+                self._vad_analyzer.reset()
                 await self._call_event_handler("on_speech_stopped")
 
             # Wait for the next potential idle window.
