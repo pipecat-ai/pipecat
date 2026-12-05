@@ -12,6 +12,7 @@ This package provides command-line tools for:
   coding-agent guide, then helps you build with a coding agent or scaffolds a runnable
   bot — interactively or non-interactively from flags or a config file)
 - Running behavioral evals against a bot with ``pipecat eval``
+- Checking flows drawn as graphs, and writing their node catalog, with ``pipecat flows``
 
 And allows installing extensions like Pipecat Cloud:
 
