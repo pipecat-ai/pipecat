@@ -190,6 +190,9 @@ class EvalEventStream:
         # When either side last did anything: an event, or a frame that only
         # buffers toward one (a bot token, a persona sentence).
         self.last_activity = self._t0
+        # When the persona's LLM was asked for a reply it has not finished
+        # (simulations): waiting on it is the harness's wait, not a lull.
+        self.persona_asked_at: float | None = None
         self._llm_text_at: float | None = None
         # The delivery the bot last reported speaking in during the current response,
         # so an ``expression`` event marks only where the delivery changes, and the
@@ -509,6 +512,15 @@ class EvalEventStream:
     def touch(self) -> None:
         """Note activity that makes no event, so a lull is measured from it."""
         self.last_activity = time.monotonic()
+
+    def persona_asked(self) -> None:
+        """Note that the persona's LLM was asked for a reply; an ask still unanswered keeps its time."""
+        if self.persona_asked_at is None:
+            self.persona_asked_at = time.monotonic()
+
+    def persona_answered(self) -> None:
+        """Note that the persona's LLM finished its reply, or the reply was cut off."""
+        self.persona_asked_at = None
 
     def rtvi_message_to_event(self, message: Any) -> dict | None:
         """Translate one of the bot's RTVI messages into the event it maps to, if any.
