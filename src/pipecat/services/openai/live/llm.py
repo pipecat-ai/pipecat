@@ -1241,10 +1241,10 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         The lifecycle snapshot's ``output`` is empty even here, so the calls
         collected from the individual item events are what has to be answered.
         """
-        if evt.inner_type == "response.completed":
-            await self._report_backend_usage(evt.event.get("response") or {})
-        elif evt.inner_type in ("response.failed", "response.incomplete"):
-            response = evt.event.get("response") or {}
+        response = evt.event.get("response") or {}
+        # Tokens are spent however the response ended, so always report them.
+        await self._report_backend_usage(response)
+        if evt.inner_type in ("response.failed", "response.incomplete"):
             error = response.get("error") or response.get("incomplete_details") or {}
             message = (
                 error.get("message") or error.get("reason") if isinstance(error, dict) else None
@@ -1324,7 +1324,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             logger.debug(f"{self}: live audio usage: {usage.seconds:.1f}s (cumulative)")
 
     async def _report_backend_usage(self, response: dict[str, Any]):
-        """Report the backend model's token usage from a completed delegated response."""
+        """Report the backend model's token usage from a finished delegated response."""
         usage = response.get("usage")
         if not isinstance(usage, dict):
             return
