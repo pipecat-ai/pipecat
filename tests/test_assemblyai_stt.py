@@ -1391,6 +1391,36 @@ def test_speaker_revision_is_not_an_error():
     assert errors == []
 
 
+def test_error_message_is_reported_with_its_code():
+    service = AssemblyAISTTService(api_key="test-key")
+    errors = []
+
+    async def fake_push_error(*args, **kwargs):
+        errors.append(kwargs["error_msg"])
+
+    service.push_error = fake_push_error
+    message = {"type": "Error", "error_code": 3006, "error": "Invalid sample_rate"}
+
+    asyncio.run(service._handle_message(message))
+
+    assert errors == ["AssemblyAI error 3006: Invalid sample_rate"]
+
+
+def test_warning_message_is_not_an_error():
+    service = AssemblyAISTTService(api_key="test-key")
+    errors = []
+
+    async def fake_push_error(*args, **kwargs):
+        errors.append((args, kwargs))
+
+    service.push_error = fake_push_error
+    message = {"type": "Warning", "warning_code": 4001, "warning": "Audio is clipping"}
+
+    asyncio.run(service._handle_message(message))
+
+    assert errors == []
+
+
 def test_final_turn_is_split_by_word_speakers():
     """A turn holding two speakers becomes one frame per speaker run."""
     service = AssemblyAISTTService(

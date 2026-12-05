@@ -290,6 +290,14 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="assemblyai_sagemaker_stt",
+            label="AssemblyAI SageMaker",
+            package="pipecat-ai[sagemaker]",
+            class_name=["AssemblyAISageMakerSTTService"],
+            env_prefix="ASSEMBLYAI_SAGEMAKER_STT",
+            include_params=["endpoint_name", "region"],
+        ),
+        ServiceDefinition(
             value="aws_transcribe_stt",
             label="AWS Transcribe",
             package="pipecat-ai[aws]",
