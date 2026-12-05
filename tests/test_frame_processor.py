@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InterruptionFrame,
+    LLMContextFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
     StopFrame,
@@ -24,6 +25,7 @@ from pipecat.frames.frames import (
     UserStartedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import (
     FrameDirection,
@@ -68,6 +70,34 @@ class _CancelInProgressProcessor(FrameProcessor):
 
 
 class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
+    async def test_interruption_drops_older_frames_still_in_the_input_queue(self):
+        """A priority-overtaking interruption supersedes older queued work."""
+        processed_frames: list[Frame] = []
+        interruption_processed = asyncio.Event()
+
+        class RecordingProcessor(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                processed_frames.append(frame)
+                if isinstance(frame, InterruptionFrame):
+                    interruption_processed.set()
+
+        processor = RecordingProcessor()
+        await processor.setup(frame_processor_setup(task_manager=TaskManager()))
+
+        stale_frame = LLMContextFrame(context=LLMContext())
+        interruption = InterruptionFrame()
+        await processor.queue_frame(stale_frame)
+        await processor.queue_frame(interruption)
+        await processor.queue_frame(StartFrame())
+
+        await asyncio.wait_for(interruption_processed.wait(), timeout=1)
+        await asyncio.sleep(0)
+        await processor.cleanup()
+
+        self.assertIn(interruption, processed_frames)
+        self.assertNotIn(stale_frame, processed_frames)
+
     async def test_before_after_events(self):
         identity = IdentityFilter()
 
