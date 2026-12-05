@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     BackgroundWorkStartedFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
@@ -734,6 +735,27 @@ class TestUserWaiting(unittest.IsolatedAsyncioTestCase):
         await self._let_timers_run()
 
         self.assertEqual(self.events, [])
+
+    async def test_synchronous_function_calls_in_progress_leaves_out_async_calls(self):
+        controller = self.controller
+        await controller.process_frame(
+            FunctionCallsStartedFrame(function_calls=[unittest.mock.Mock(tool_call_id="1")])
+        )
+        # Announced, and not yet known to be background work.
+        self.assertTrue(controller.synchronous_function_calls_in_progress)
+
+        await controller.process_frame(BackgroundWorkStartedFrame(work_id="1"))
+        self.assertTrue(controller.function_calls_in_progress)
+        self.assertFalse(controller.synchronous_function_calls_in_progress)
+
+        await controller.process_frame(
+            FunctionCallsStartedFrame(function_calls=[unittest.mock.Mock(tool_call_id="2")])
+        )
+        self.assertTrue(controller.synchronous_function_calls_in_progress)
+
+        await controller.process_frame(FunctionCallCancelFrame(function_name="f", tool_call_id="2"))
+        self.assertFalse(controller.synchronous_function_calls_in_progress)
+        self.assertTrue(controller.function_calls_in_progress)
 
     async def test_work_starting_in_a_quiet_conversation_starts_the_waiting_timer(self):
         await self.controller.process_frame(BotStoppedSpeakingFrame())
