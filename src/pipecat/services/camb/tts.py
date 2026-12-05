@@ -242,7 +242,8 @@ class CambTTSService(TTSService):
 
             timeout: Request timeout in seconds. Defaults to 60.0 (minimum recommended
                 by Camb.ai).
-            sample_rate: Audio sample rate in Hz. If None, uses model-specific default.
+            sample_rate: Audio sample rate in Hz. The model's native-rate audio is
+                resampled to it. If None, uses the model's native rate.
             params: Additional voice parameters. If None, uses defaults.
 
                 .. deprecated:: 0.0.105
@@ -281,14 +282,6 @@ class CambTTSService(TTSService):
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
             default_settings.apply_update(settings)
-
-        # Warn if sample rate doesn't match model's supported rate
-        _model = assert_given(default_settings.model)
-        if sample_rate and _model is not None and sample_rate != MODEL_SAMPLE_RATES.get(_model):
-            logger.warning(
-                f"Camb.ai's {_model} model only supports {MODEL_SAMPLE_RATES.get(_model)}Hz "
-                f"sample rate. Current rate of {sample_rate}Hz may cause issues."
-            )
 
         super().__init__(
             sample_rate=sample_rate,
@@ -334,8 +327,12 @@ class CambTTSService(TTSService):
 
         # Use model-specific sample rate if not explicitly specified
         if not self._init_sample_rate:
-            model = assert_given(self._settings.model)
-            self._sample_rate = MODEL_SAMPLE_RATES.get(model, 22050) if model is not None else 22050
+            self._sample_rate = self._model_sample_rate()
+
+    def _model_sample_rate(self) -> int:
+        """The native rate of the current model's audio."""
+        model = assert_given(self._settings.model)
+        return MODEL_SAMPLE_RATES.get(model, 22050) if model is not None else 22050
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
@@ -371,6 +368,10 @@ class CambTTSService(TTSService):
 
             assert self._client is not None, "Camb.ai TTS service not initialized"
 
+            # The audio comes at the model's native rate, and the base class
+            # resamples it to the service's rate.
+            sample_rate = self._model_sample_rate()
+
             # Buffer for aligning chunks to 2-byte boundaries (16-bit PCM)
             audio_buffer = b""
 
@@ -385,7 +386,7 @@ class CambTTSService(TTSService):
                     if aligned_audio:
                         yield TTSAudioRawFrame(
                             audio=aligned_audio,
-                            sample_rate=self.sample_rate,
+                            sample_rate=sample_rate,
                             num_channels=1,
                             context_id=context_id,
                         )
@@ -396,7 +397,7 @@ class CambTTSService(TTSService):
                 if aligned_audio:
                     yield TTSAudioRawFrame(
                         audio=aligned_audio,
-                        sample_rate=self.sample_rate,
+                        sample_rate=sample_rate,
                         num_channels=1,
                         context_id=context_id,
                     )
