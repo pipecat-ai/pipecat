@@ -219,10 +219,10 @@ suite:
       data: {kwargs: {api_key: $NEBIUS_API_KEY}, model: nvidia/Nemotron-3_5-Lightning, service: pipecat.services.nebius.llm.NebiusLLMService, system_suffix: /no_think}
     scenarios: *all
   - bot: bot.py
-    name: novita/moonshotai/kimi-k2.5
+    name: novita/deepseek/deepseek-v4.1-flash
     runner_body:
-      data: {kwargs: {api_key: $NOVITA_API_KEY}, model: moonshotai/kimi-k2.5, service: pipecat.services.novita.llm.NovitaLLMService, tools: false}
-    scenarios: *no_tools
+      data: {kwargs: {api_key: $NOVITA_API_KEY}, model: deepseek/deepseek-v4.1-flash, service: pipecat.services.novita.llm.NovitaLLMService}
+    scenarios: *all
   - bot: bot.py
     name: novita/qwen/qwen3.8-flash
     runner_body:
@@ -285,11 +285,6 @@ suite:
     name: qwen/qwen-turbo
     runner_body:
       data: {kwargs: {api_key: $QWEN_API_KEY}, model: qwen-turbo, service: pipecat.services.qwen.llm.QwenLLMService}
-    scenarios: *all
-  - bot: bot.py
-    name: sambanova/Meta-Llama-3.3-70B-Instruct
-    runner_body:
-      data: {kwargs: {api_key: $SAMBANOVA_API_KEY}, model: Meta-Llama-3.3-70B-Instruct, service: pipecat.services.sambanova.llm.SambaNovaLLMService}
     scenarios: *all
   - bot: bot.py
     name: sambanova/gemma-4-31B-it
