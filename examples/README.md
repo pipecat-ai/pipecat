@@ -69,6 +69,10 @@ Structured conversations with [Pipecat Flows](../src/pipecat/flows): predefined 
 
 Full STT + LLM + TTS voice agent pipelines showcasing different speech service providers (Deepgram, ElevenLabs, Cartesia, etc.)
 
+### [`voice-agent/`](./voice-agent/)
+
+Voice bots built with `VoiceAgent`: describe the agent and it builds the pipeline, filling in what isn't given with the settings Pipecat recommends (VAD, turn detection, noise reduction). The examples show it on its own, with a backend for slow work, with several agents handing the conversation between them, and with recording, a transcript and a tool to end the call.
+
 ### [`function-calling/`](./function-calling/)
 
 Function calling with different LLM providers (OpenAI, Anthropic, Google, etc.)
