@@ -243,6 +243,44 @@ class TestScenarioGroups(unittest.TestCase):
             )
         self.assertIn("duplicate scenario names: g/a", str(cm.exception))
 
+    def test_unknown_file_key_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            EvalScenarioFile.load(
+                _write("name: g\nstop_on_failures: false\nscenarios: [{name: a, turns: []}]\n")
+            )
+        message = str(cm.exception)
+        self.assertIn("unknown key 'stop_on_failures'", message)
+        self.assertIn("stop_on_failure", message)
+
+    def test_unknown_entry_key_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            EvalScenarioFile.load(_write("name: g\nscenarios: [{name: a, turn: []}]\n"))
+        self.assertIn("scenario #0: unknown key 'turn'", str(cm.exception))
+
+    def test_checks_anchor_holder_is_a_file_key(self):
+        # rcs scenario files keep top-level `checks:` as YAML anchor holders.
+        scenarios = EvalScenarioFile.load(
+            _write("name: g\nchecks: {a: 1}\nscenarios: [{name: a, turns: []}]\n")
+        )
+        self.assertEqual([s.name for s in scenarios], ["g/a"])
+
+    def test_every_file_in_the_repo_still_loads(self):
+        # The allowlists have to cover the shape the repo's own scenarios use.
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1] / "evals"
+        files = sorted(root.rglob("*.yaml"))
+        self.assertTrue(files)
+        for path in files:
+            with self.subTest(path=str(path)):
+                try:
+                    data = _load_mapping(path)
+                except ValueError:
+                    continue  # a fragment, not a scenario file
+                if not isinstance(data, dict) or "name" not in data:
+                    continue
+                EvalScenarioFile.load(path)
+
     def test_entry_errors_name_the_file(self):
         path = _write("name: g\nscenarios: [{name: a, turns: [{user: hi, expect: nope}]}]\n")
         with self.assertRaises(ValueError) as cm:
@@ -879,7 +917,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             _script(
                 _write(
-                    "name: bad\njudge: not_a_mapping\nturns: [{user: hi, expect: [{event: x}]}]\n"
+                    "name: bad\njudge: not_a_mapping\nturns: [{user: hi, expect: [{event: llm_started}]}]\n"
                 )
             )
         self.assertIn("'judge:'", str(cm.exception))
@@ -897,7 +935,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
                     name: bad
                     turns:
                       - send_after: {event: x, delay_ms: 100}
-                        expect: [{event: y}]
+                        expect: [{event: llm_started}]
                     """
                 )
             )
@@ -913,7 +951,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
                     turns:
                       - send_after: {event: x, delay_ms: -1}
                         user: "y"
-                        expect: [{event: z}]
+                        expect: [{event: llm_started}]
                     """
                 )
             )
@@ -942,7 +980,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
             _script(
                 _write(
                     "name: bad\n"
-                    "turns: [{user: hi, send_after: {delay_ms: 0}, expect: [{event: x}]}]\n"
+                    "turns: [{user: hi, send_after: {delay_ms: 0}, expect: [{event: llm_started}]}]\n"
                 )
             )
         self.assertIn("positive 'delay_ms:'", str(cm.exception))
@@ -961,6 +999,37 @@ class TestEvalsScenarioParser(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             _script(_write("name: bad\nturns: [{user: hi, expect: [{within_ms: 100}]}]\n"))
         self.assertIn("event", str(cm.exception))
+
+    def test_unknown_event_name_rejected(self):
+        # A name nothing emits would be waited out and reported as a timeout,
+        # naming the wrong thing, so it is refused at load with the accepted set.
+        with self.assertRaises(ValueError) as cm:
+            _script(_write("name: bad\nturns: [{user: hi, expect: [{event: respons}]}]\n"))
+        message = str(cm.exception)
+        self.assertIn("turn #0 expectation #0: unknown event 'respons'", message)
+        self.assertIn("accepted: ", message)
+        self.assertIn("llm_response", message)
+
+    def test_unknown_event_name_under_absent_rejected(self):
+        # An absent: expectation for an unknown name passes without ever
+        # looking for the event, so the typo is a check that never ran.
+        with self.assertRaises(ValueError) as cm:
+            _script(
+                _write("name: bad\nturns: [{user: hi, expect: [{event: respons, absent: true}]}]\n")
+            )
+        self.assertIn("unknown event 'respons'", str(cm.exception))
+
+    def test_each_accepted_event_name_parses(self):
+        from pipecat.evals.script import EVENT_NAMES
+
+        # `response` and `tts_response` resolve against the scenario's modality,
+        # which the resolution tests cover.
+        for name in sorted(EVENT_NAMES - {"response", "tts_response"}):
+            with self.subTest(event=name):
+                scenario = _script(
+                    _write(f"name: t\nturns: [{{user: hi, expect: [{{event: {name}}}]}}]\n")
+                )
+                self.assertEqual(scenario.turns[0].expect[0].event, name)
 
     def test_expectation_dataclass_defaults(self):
         """Construct EvalExpectation directly to lock its defaults."""
@@ -1049,7 +1118,9 @@ class TestEvalsScenarioParser(unittest.TestCase):
 
     def test_turn_image_non_string_rejected(self):
         with self.assertRaises(ValueError) as cm:
-            _script(_write("name: t\nturns: [{user: hi, image: 5, expect: [{event: x}]}]\n"))
+            _script(
+                _write("name: t\nturns: [{user: hi, image: 5, expect: [{event: llm_started}]}]\n")
+            )
         self.assertIn("image", str(cm.exception))
 
     def test_context_defaults_to_empty(self):
@@ -1080,7 +1151,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             _script(
                 _write(
-                    "name: bad\ncontext: not_a_list\nturns: [{user: hi, expect: [{event: x}]}]\n"
+                    "name: bad\ncontext: not_a_list\nturns: [{user: hi, expect: [{event: llm_started}]}]\n"
                 )
             )
         self.assertIn("'context:'", str(cm.exception))
