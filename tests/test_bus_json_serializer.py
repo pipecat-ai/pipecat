@@ -10,12 +10,14 @@ import json
 import unittest
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from pydantic import BaseModel
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
 from pipecat.audio.dtmf.types import KeypadEntry
+from pipecat.bus.adapters.base import DeserializeFunc, SerializeFunc, TypeAdapter
 from pipecat.bus.messages import BusDataMessage, BusFrameMessage
 from pipecat.bus.serializers.json import JSONMessageSerializer
 from pipecat.frames.frames import (
@@ -51,6 +53,39 @@ class UnsetModel(BaseModel):
     """Metadata model with a nullable field that defaults to null."""
 
     value: str | None = None
+
+
+class NullableModelAdapter(TypeAdapter):
+    """Use a dedicated wire field for metadata that needs a custom format."""
+
+    def serialize(self, obj: NullableModel, serialize_value: SerializeFunc) -> dict[str, Any]:
+        return {"wire_value": serialize_value(obj.value)}
+
+    def deserialize(
+        self,
+        data: dict[str, Any],
+        deserialize_value: DeserializeFunc,
+        target_type: type | None = None,
+    ) -> NullableModel:
+        return NullableModel(value=deserialize_value(data["wire_value"]))
+
+
+class TestRegisteredPydanticAdapter(unittest.TestCase):
+    def test_registered_adapter_handles_both_directions(self) -> None:
+        sender = JSONMessageSerializer()
+        receiver = JSONMessageSerializer()
+        sender.register_adapter(NullableModel, NullableModelAdapter())
+        receiver.register_adapter(NullableModel, NullableModelAdapter())
+        model = NullableModel(value="metadata")
+        frame = TextFrame(text="hello")
+        frame.metadata["config"] = model
+        message = BusFrameMessage(
+            source="controller", frame=frame, direction=FrameDirection.DOWNSTREAM
+        )
+
+        restored = receiver.deserialize(sender.serialize(message))
+
+        self.assertEqual(restored.frame.metadata["config"], model)
 
 
 class TestExplicitNullRoundTrip(unittest.TestCase):

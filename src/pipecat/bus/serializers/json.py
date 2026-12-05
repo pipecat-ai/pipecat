@@ -101,6 +101,14 @@ class JSONMessageSerializer(MessageSerializer):
             return [self._serialize_value(v) for v in value]
         if isinstance(value, bytes):
             return {"__type__": "bytes", "__data__": base64.b64encode(value).decode("ascii")}
+        if callable(value) and not isinstance(value, BaseModel):
+            return None
+        adapter = self._find_adapter(type(value))
+        if adapter is not None:
+            return {
+                "__type__": f"{type(value).__module__}.{type(value).__name__}",
+                "__data__": adapter.serialize(value, self._serialize_value),
+            }
         if isinstance(value, BaseModel):
             return {
                 "__type__": f"{type(value).__module__}.{type(value).__name__}",
@@ -110,14 +118,6 @@ class JSONMessageSerializer(MessageSerializer):
                     for k, v in value.__dict__.items()
                     if v is not None or k in value.model_fields_set
                 },
-            }
-        if callable(value):
-            return None
-        adapter = self._find_adapter(type(value))
-        if adapter is not None:
-            return {
-                "__type__": f"{type(value).__module__}.{type(value).__name__}",
-                "__data__": adapter.serialize(value, self._serialize_value),
             }
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             fields = {}
