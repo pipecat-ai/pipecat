@@ -338,6 +338,7 @@ suite:
       - scripted/function_call_timeout
   # Only the weather tool: no cancellation or timeout tools to exercise.
   - bot: realtime/realtime-rime-async-tool.py
+    concurrency: 1
     scenarios: [scripted/async_tool]
 
   #
