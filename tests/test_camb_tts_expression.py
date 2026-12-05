@@ -51,6 +51,7 @@ class TestCambExpressionAdapter:
 
     def test_several_deliveries_are_one_comma_separated_tag(self):
         adapter = CambExpressionAdapter()
+        # Camb's guide combines deliveries as "[happy, excited] We're going to Paris!".
         assert adapter.format_text("Hi.", ["happy", "excited"], None) == "[happy, excited] Hi."
         assert adapter.format_text("Hi.", ["happy", "excited"], ["happy"]) == (
             "[happy, excited] Hi."
@@ -65,7 +66,8 @@ class TestCambExpressionAdapter:
     def test_sounds_and_pauses(self):
         adapter = CambExpressionAdapter()
         assert adapter.format_sound("laughing") == " [laughing] "
-        assert adapter.format_pause(600) == ' <break time="600ms"/> '
+        # The break as Camb's emotional voice control guide writes it, spaced apart.
+        assert adapter.format_pause(600) == " <break time='600ms'/> "
 
 
 @pytest.mark.parametrize(
@@ -91,7 +93,18 @@ async def test_a_delivery_is_written_as_camb_tags_it_performs():
 
     formatted = await expression.format(segments, TextType.SENTENCE, same, lambda w: w)
 
-    assert formatted.text == '[warm] It\'s [laughing] back. <break time="600ms"/>'
+    assert formatted.text == "[warm] It's [laughing] back. <break time='600ms'/>"
+
+
+@pytest.mark.asyncio
+async def test_a_pause_is_clamped_into_the_range_pipecat_offers():
+    for written, sent in ((5, 100), (600, 600), (20000, 10000)):
+        expression = formatter()
+        segments = expression.parse(f"Hi. [[pause {written}]]", whole=True)
+
+        formatted = await expression.format(segments, TextType.SENTENCE, same, lambda w: w)
+
+        assert formatted.text == f"Hi. <break time='{sent}ms'/>"
 
 
 @pytest.mark.asyncio

@@ -73,5 +73,5 @@ class CambExpressionAdapter(BaseExpressionAdapter):
         return f" [{name}] "
 
     def format_pause(self, duration_ms: int) -> str:
-        """Format a break, set apart from the words."""
-        return f' <break time="{duration_ms}ms"/> '
+        """Format a break as Camb's guide writes it, set apart from the words."""
+        return f" <break time='{duration_ms}ms'/> "
