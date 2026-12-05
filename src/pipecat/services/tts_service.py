@@ -58,6 +58,7 @@ from pipecat.frames.frames import (
     TTSTextFrame,
     TTSUpdateSettingsFrame,
 )
+from pipecat.grant_affect import request_affect_state
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import TTSSettings
@@ -1713,6 +1714,14 @@ class TTSService(AIService):
         )
         return AggregatedTextFrame(aggregation.text, aggregation.type, raw_text=raw_text)
 
+    async def _grant_allow_speech(self, text: str) -> bool:
+        """Gate spoken text through Grant's affect anti-manipulation service."""
+        decision = await request_affect_state(text)
+        if decision is None or decision.allow_speech:
+            return True
+        logger.warning("Grant affect checkpoint required before speech: %s", decision.approval_url)
+        return False
+
     async def _handle_aggregated_text(
         self, src_frame: AggregatedTextFrame, context_id: str | None = None
     ):
@@ -1720,6 +1729,8 @@ class TTSService(AIService):
         context_id = context_id or self.create_context_id()
         if src_frame.text_type in self._skip_text_types:
             await self._push_skipped_text(src_frame, context_id)
+        elif not await self._grant_allow_speech(src_frame.text):
+            return
         elif self._expression_formatter and src_frame.text_type in _EXPRESSIVE_TEXT_TYPES:
             await self._speak_expression(src_frame, context_id)
         elif (text := self._trim_text(src_frame.text)) is not None:
