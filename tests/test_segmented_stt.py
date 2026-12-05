@@ -15,6 +15,7 @@ from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     MetricsFrame,
+    STTMuteFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -35,7 +36,10 @@ DEFAULT_SILENCE = bytes(int(SAMPLE_RATE * 0.5) * 2)
 
 
 def _make_capturing_service(
-    wants_wav: bool | None = None, transcribe_secs: float = 0.0, **kwargs
+    wants_wav: bool | None = None,
+    segment_sample_rate: int | None = None,
+    transcribe_secs: float = 0.0,
+    **kwargs,
 ) -> SegmentedSTTService:
     """Build a SegmentedSTTService that captures the bytes handed to run_stt().
 
@@ -46,6 +50,8 @@ def _make_capturing_service(
     Args:
         wants_wav: If None, inherit the base default; otherwise force the
             ``wants_wav_segments`` contract to this value.
+        segment_sample_rate: If None, inherit the base default; otherwise force
+            ``segment_sample_rate`` to this value.
         transcribe_secs: When set, ``run_stt`` takes this long and then yields
             a ``TranscriptionFrame`` naming the segment ("segment 1", ...).
         **kwargs: Passed to the service constructor.
@@ -69,6 +75,10 @@ def _make_capturing_service(
 
     if wants_wav is not None:
         _CapturingSegmentedSTTService.wants_wav_segments = property(lambda self: wants_wav)
+    if segment_sample_rate is not None:
+        _CapturingSegmentedSTTService.segment_sample_rate = property(
+            lambda self: segment_sample_rate
+        )
 
     return _CapturingSegmentedSTTService(**kwargs)
 
@@ -227,6 +237,57 @@ async def test_passthrough_mode_preserves_exact_pcm():
 
 
 @pytest.mark.asyncio
+async def test_segment_is_resampled_to_the_segment_sample_rate():
+    service = _make_capturing_service(
+        wants_wav=False, segment_sample_rate=SAMPLE_RATE // 2, trailing_silence_secs=0
+    )
+
+    await _drive_one_segment(service)
+
+    # The same duration at half the rate.
+    assert len(service.captured) == 1
+    assert len(service.captured[0]) == len(PCM) // 2
+
+
+@pytest.mark.asyncio
+async def test_wav_segment_is_labeled_with_the_segment_sample_rate():
+    service = _make_capturing_service(segment_sample_rate=SAMPLE_RATE // 2, trailing_silence_secs=0)
+
+    await _drive_one_segment(service)
+
+    with wave.open(io.BytesIO(service.captured[0]), "rb") as wav:
+        assert wav.getframerate() == SAMPLE_RATE // 2
+        assert wav.getnframes() == len(PCM) // 4
+
+
+@pytest.mark.asyncio
+async def test_usage_measures_the_input_audio_of_a_resampled_segment():
+    service = _make_capturing_service(segment_sample_rate=SAMPLE_RATE // 2, trailing_silence_secs=0)
+
+    audio_seconds = await _drive_one_segment_with_usage(service)
+
+    assert audio_seconds == pytest.approx(len(PCM) / (SAMPLE_RATE * 2))
+
+
+@pytest.mark.asyncio
+async def test_a_segment_starts_with_the_last_second_before_speech():
+    service = _make_capturing_service(wants_wav=False, trailing_silence_secs=0)
+    earlier = bytes([1]) * (SAMPLE_RATE * 2 * 2)
+    last_second = bytes([2]) * (SAMPLE_RATE * 2)
+
+    await run_test(
+        service,
+        frames_to_send=[
+            InputAudioRawFrame(audio=earlier, sample_rate=SAMPLE_RATE, num_channels=1),
+            InputAudioRawFrame(audio=last_second, sample_rate=SAMPLE_RATE, num_channels=1),
+            *_segment_frames(),
+        ],
+    )
+
+    assert service.captured == [last_second + PCM]
+
+
+@pytest.mark.asyncio
 async def test_segment_emits_usage_for_raw_buffer_duration():
     # WAV mode: usage must measure the PCM audio, not the WAV container.
     service = _make_capturing_service(trailing_silence_secs=0)
@@ -271,3 +332,88 @@ async def test_usage_includes_trailing_silence():
     audio_seconds = await _drive_one_segment_with_usage(service)
 
     assert audio_seconds == pytest.approx((len(PCM) + len(DEFAULT_SILENCE)) / (SAMPLE_RATE * 2))
+
+
+def _marked_audio(sample: int) -> InputAudioRawFrame:
+    """Audio whose every 16-bit sample is ``sample``, to tell the phases apart."""
+    return InputAudioRawFrame(
+        audio=bytes([sample, 0]) * 160, sample_rate=SAMPLE_RATE, num_channels=1
+    )
+
+
+def _muted_turn() -> list[Frame]:
+    return [
+        STTMuteFrame(mute=True),
+        VADUserStartedSpeakingFrame(),
+        _marked_audio(3),
+        VADUserStoppedSpeakingFrame(),
+    ]
+
+
+def _mute_mid_segment() -> list[Frame]:
+    return [
+        VADUserStartedSpeakingFrame(),
+        _marked_audio(2),
+        STTMuteFrame(mute=True),
+        _marked_audio(3),
+        STTMuteFrame(mute=False),
+        _marked_audio(4),
+        VADUserStoppedSpeakingFrame(),
+    ]
+
+
+def _audio_before_a_muted_turn() -> list[Frame]:
+    return [_marked_audio(1), *_muted_turn()]
+
+
+def _unmuted_before_speech() -> list[Frame]:
+    return [
+        _marked_audio(1),
+        STTMuteFrame(mute=True),
+        _marked_audio(3),
+        STTMuteFrame(mute=False),
+        _marked_audio(4),
+        VADUserStartedSpeakingFrame(),
+        _marked_audio(2),
+        VADUserStoppedSpeakingFrame(),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames, expected",
+    [
+        pytest.param(_muted_turn, [], id="turn spoken while muted"),
+        pytest.param(_mute_mid_segment, [(2, 4)], id="mute in the middle of a segment"),
+        pytest.param(_audio_before_a_muted_turn, [], id="audio before a muted turn"),
+        pytest.param(_unmuted_before_speech, [(4, 2)], id="unmuted before speech"),
+    ],
+)
+async def test_audio_received_while_muted_is_not_transcribed(frames, expected):
+    service = _make_capturing_service(wants_wav=False, trailing_silence_secs=0)
+
+    await run_test(service, frames_to_send=frames())
+
+    assert service.captured == [
+        b"".join(_marked_audio(sample).audio for sample in segment) for segment in expected
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_muted_turn_is_not_sent_as_trailing_silence():
+    service = _make_capturing_service()
+
+    await run_test(service, frames_to_send=_muted_turn())
+
+    assert service.captured == []
+
+
+@pytest.mark.asyncio
+async def test_a_muted_turn_leaves_the_transcript_before_it_finalized():
+    # The earlier segment is still being transcribed when the muted turn ends.
+    service = _make_capturing_service(transcribe_secs=0.2, trailing_silence_secs=0)
+
+    received_down, _ = await run_test(service, frames_to_send=_segment_frames() + _muted_turn())
+
+    finalized = [f.finalized for f in received_down if isinstance(f, TranscriptionFrame)]
+    assert finalized == [True]

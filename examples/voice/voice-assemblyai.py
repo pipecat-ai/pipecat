@@ -65,9 +65,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     stt = AssemblyAISTTService(
         api_key=os.environ["ASSEMBLYAI_API_KEY"],
-        settings=AssemblyAISTTService.Settings(
-            prompt="Transcribe this.",
-        ),
+        # Pipecat's VAD ends each turn. On the default model AssemblyAI runs in
+        # manual mode, returning one final transcript per turn.
+        vad_force_turn_endpoint=True,
     )
 
     tts = AssemblyAITTSService(

@@ -16,6 +16,7 @@ frames the service pushes downstream.
 import asyncio
 import io
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from loguru import logger
@@ -100,7 +101,13 @@ def _make_service(
 
 
 async def _setup_service(service: GeminiLiveLLMService) -> None:
-    """Give the service a task manager so it can start the deferral watchdog."""
+    """Give the service a task manager so it can start the deferral watchdog.
+
+    ``setup`` also opens the Live session, so ``_connect`` is stubbed to keep
+    these tests off the network. A real connect with the fake key fails and the
+    reconnect it triggers would discard the held turn under test.
+    """
+    service._connect = AsyncMock()  # type: ignore[method-assign]
     await service.setup(
         FrameProcessorSetup(
             clock=SystemClock(),
@@ -578,7 +585,14 @@ async def test_constructor_tool_with_an_async_handler_is_non_blocking_on_first_c
         configs.append(config)
 
     monkeypatch.setattr(service, "_connection_task_handler", _capture)
-    await _setup_service(service)
+    # Not _setup_service: it stubs the connect this test captures.
+    await service.setup(
+        FrameProcessorSetup(
+            clock=SystemClock(),
+            task_manager=TaskManager(),
+            pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
+        )
+    )
     await asyncio.sleep(0)
 
     declarations = [d for tool in configs[0].tools for d in tool.get("function_declarations", [])]
