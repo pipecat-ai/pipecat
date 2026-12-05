@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from pipecat.audio.utils import pcm_to_wav
+from pipecat.audio.utils import interleave_stereo_audio, pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
@@ -550,10 +550,16 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         if self._client.is_closing or not self._client.is_connected:
             return False
 
+        audio = frame.audio
+        num_channels = frame.num_channels
+        if num_channels == 1 and self._params.audio_out_channels == 2:
+            audio = interleave_stereo_audio(audio, audio)
+            num_channels = 2
+
         frame = OutputAudioRawFrame(
-            audio=frame.audio,
+            audio=audio,
             sample_rate=self.sample_rate,
-            num_channels=self._params.audio_out_channels,
+            num_channels=num_channels,
         )
 
         if self._params.add_wav_header:
