@@ -287,11 +287,6 @@ suite:
       data: {kwargs: {api_key: $QWEN_API_KEY}, model: qwen-turbo, service: pipecat.services.qwen.llm.QwenLLMService}
     scenarios: *all
   - bot: bot.py
-    name: sambanova/Meta-Llama-3.3-70B-Instruct
-    runner_body:
-      data: {kwargs: {api_key: $SAMBANOVA_API_KEY}, model: Meta-Llama-3.3-70B-Instruct, service: pipecat.services.sambanova.llm.SambaNovaLLMService}
-    scenarios: *all
-  - bot: bot.py
     name: sambanova/gemma-4-31B-it
     runner_body:
       data: {kwargs: {api_key: $SAMBANOVA_API_KEY}, model: gemma-4-31B-it, service: pipecat.services.sambanova.llm.SambaNovaLLMService}
