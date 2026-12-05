@@ -1252,12 +1252,13 @@ def _turn(
     transcript: str,
     *,
     end_of_turn: bool,
+    turn_is_formatted: bool | None = None,
     speaker: str | None = None,
     words: list[tuple[str, str | None]] | None = None,
 ) -> TurnMessage:
     return TurnMessage(
         turn_order=0,
-        turn_is_formatted=end_of_turn,
+        turn_is_formatted=end_of_turn if turn_is_formatted is None else turn_is_formatted,
         end_of_turn=end_of_turn,
         transcript=transcript,
         end_of_turn_confidence=1.0,
@@ -1914,3 +1915,68 @@ def test_empty_final_in_assemblyai_turn_detection_mode_pushes_nothing():
     service.request_finalize()
 
     assert _handled_frames(service, _empty_final()) == []
+
+
+def test_final_turn_with_format_turns_disabled_confirms_finalize():
+    """With format_turns=False, AssemblyAI sends end_of_turn=True with turn_is_formatted=False.
+    That final turn must still confirm a pending ForceEndpoint finalize."""
+    service = _manual_service(format_turns=False)
+    service.request_finalize()
+
+    frames = _handled_frames(
+        service,
+        _turn("Hello world", end_of_turn=True, turn_is_formatted=False),
+    )
+
+    assert len(frames) == 1
+    assert isinstance(frames[0], TranscriptionFrame)
+    assert frames[0].text == "Hello world"
+    assert frames[0].finalized is True
+    assert not service._finalize_requested
+    assert not service._finalize_pending
+
+
+def test_final_turn_with_format_turns_disabled_and_speaker_labels_finalizes_last_run():
+    service = AssemblyAISTTService(
+        api_key="test-key",
+        settings=AssemblyAISTTService.Settings(format_turns=False, speaker_labels=True),
+    )
+    service.request_finalize()
+    message = _turn(
+        "Hello there. General Kenobi.",
+        end_of_turn=True,
+        turn_is_formatted=False,
+        speaker="A",
+        words=[
+            ("Hello", "A"),
+            ("there.", "A"),
+            ("General", "B"),
+            ("Kenobi.", "B"),
+        ],
+    )
+
+    frames = _transcription_frames(service, message)
+
+    assert [(f.speaker, f.text, f.finalized) for f in frames] == [
+        (TranscriptionSpeaker("A", 1), "Hello there.", False),
+        (TranscriptionSpeaker("B", 2), "General Kenobi.", True),
+    ]
+    assert not service._finalize_requested
+    assert not service._finalize_pending
+
+
+def test_unformatted_end_of_turn_with_format_turns_enabled_stays_interim():
+    """With format_turns=True, an unformatted end_of_turn waits for the formatted final."""
+    service = _manual_service(format_turns=True)
+    service.request_finalize()
+
+    frames = _handled_frames(
+        service,
+        _turn("hello world", end_of_turn=True, turn_is_formatted=False),
+    )
+
+    assert len(frames) == 1
+    assert isinstance(frames[0], InterimTranscriptionFrame)
+    assert frames[0].text == "hello world"
+    assert service._finalize_requested
+    assert not service._finalize_pending
