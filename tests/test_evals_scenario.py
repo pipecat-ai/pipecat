@@ -1253,3 +1253,34 @@ class TestCheckFrom(unittest.TestCase):
                 _write(self._turns("{event: response, absent: true, check_from: turn_start}"))
             )
         self.assertIn("cannot be combined with 'check_from'", str(cm.exception))
+
+
+class TestUnknownKeys(unittest.TestCase):
+    def test_typo_in_expectation_is_rejected(self):
+        path = _write(
+            "name: t\nturns:\n  - user: hi\n    expect:\n      - {event: response, text_contain: hi}\n"
+        )
+        with self.assertRaises(ValueError) as cm:
+            _script(path)
+        message = str(cm.exception)
+        self.assertIn("turn #0 expectation #0: unknown key 'text_contain'", message)
+        self.assertIn("text_contains", message)
+
+    def test_typo_in_turn_is_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            _script(_write("name: t\nturns:\n  - user: hi\n    waits: 500\n"))
+        self.assertIn("turn #0: unknown key 'waits'", str(cm.exception))
+        self.assertIn("send_after", str(cm.exception))
+
+    def test_every_accepted_key_still_loads(self):
+        s = _script(
+            _write(
+                "name: t\nturns:\n"
+                "  - user: hi\n"
+                "    send_after: {delay_ms: 10}\n"
+                "    expect:\n"
+                "      - {event: response, text_contains: hi, text_excludes: no, within_ms: 500,"
+                " check_from: turn_start}\n"
+            )
+        )
+        self.assertEqual(s.turns[0].expect[0].text_contains, "hi")
