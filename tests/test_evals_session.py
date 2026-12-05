@@ -2054,6 +2054,12 @@ class TestBotFrameSink(unittest.IsolatedAsyncioTestCase):
         await self._push(sink, interruption, run)
         self.assertEqual(nxt.frames, [interruption, run])
 
+    async def test_handing_the_persona_a_turn_notes_the_reply_it_owes(self):
+        persona = _persona()
+        sink, _ = await self._sink(persona=persona)
+        await self._push(sink, LLMContextFrame(persona.context))
+        self.assertIsNotNone(sink._stream.persona_asked_at)
+
     async def test_hang_up_silences_the_persona(self):
         persona = _persona()
         context = persona.context
@@ -2180,6 +2186,17 @@ class TestPersonaTurnRelay(unittest.IsolatedAsyncioTestCase):
             await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
         self.assertEqual(relay._stream.events_seen, [])
 
+    async def test_a_finished_or_cut_off_response_is_no_longer_owed(self):
+        relay, _, _ = await self._relay()
+        relay._stream.persona_asked()
+        for frame in _persona_response("Hi.", skip_tts=True):
+            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
+        self.assertIsNone(relay._stream.persona_asked_at)
+        relay._stream.persona_asked()
+        for frame in (LLMFullResponseStartFrame(), InterruptionFrame()):
+            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
+        self.assertIsNone(relay._stream.persona_asked_at)
+
     async def test_an_end_call_made_while_the_response_is_spoken_follows_its_turn(self):
         # In audio mode the persona calls end_call before the TTS has spoken
         # the response it came with.
@@ -2241,6 +2258,32 @@ class TestPersonaTurnRelay(unittest.IsolatedAsyncioTestCase):
                 {"type": "end_call", "text": "done"},
             ],
         )
+
+
+class TestCutOffPersona(unittest.IsolatedAsyncioTestCase):
+    """The end of a simulation cancels a reply the persona's LLM still owes, and nothing else."""
+
+    async def _cut_off(self, *, owed: bool) -> list:
+        """What cutting off the persona pushes past the sink."""
+        stream = _stream()
+        client = EvalClient("ws://localhost:0", stream=stream, trace=EvalTrace())
+        sink = _BotFrameSink(stream, persona=_persona())
+        await sink.setup(frame_processor_setup(TaskManager()))
+        self.addAsyncCleanup(sink.cleanup)
+        nxt = _Collector()
+        sink.link(nxt)
+        client._sink = sink
+        if owed:
+            stream.persona_asked()
+        await client.cut_off_persona()
+        return nxt.frames
+
+    async def test_a_reply_still_owed_is_interrupted(self):
+        frames = await self._cut_off(owed=True)
+        self.assertEqual([type(f) for f in frames], [InterruptionFrame])
+
+    async def test_no_reply_owed_pushes_nothing(self):
+        self.assertEqual(await self._cut_off(owed=False), [])
 
 
 class TestAudioSender(unittest.IsolatedAsyncioTestCase):
