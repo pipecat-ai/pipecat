@@ -5745,6 +5745,28 @@
       "location": "pipecat/utils/text/transforms/percentages.py"
     },
     {
+      "subject": "expand_units.text",
+      "module": "pipecat.utils.text.transforms.units",
+      "kind": "parameter",
+      "deprecated_in": "1.18.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "expand_units()",
+      "message": "Use ``expand_units()`` instead, which returns the transform. Will be removed in 2.0.0.",
+      "location": "pipecat/utils/text/transforms/units.py"
+    },
+    {
+      "subject": "expand_units.text_type",
+      "module": "pipecat.utils.text.transforms.units",
+      "kind": "parameter",
+      "deprecated_in": "1.18.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "expand_units()",
+      "message": "Use ``expand_units()`` instead, which returns the transform. Will be removed in 2.0.0.",
+      "location": "pipecat/utils/text/transforms/units.py"
+    },
+    {
       "subject": "BaseUIWorker",
       "module": "pipecat.workers.base_ui_worker",
       "kind": "class",
