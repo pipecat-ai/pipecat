@@ -4,18 +4,17 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Google Cloud Speech-to-Text V2 service implementation for Pipecat.
+"""Google speech-to-text service implementations for Pipecat.
 
-This module provides a Google Cloud Speech-to-Text V2 service with streaming
-support, enabling real-time speech recognition with features like automatic
-punctuation, voice activity detection, and multi-language support.
+``GoogleSTTService`` provides Google Cloud Speech-to-Text V2, with features
+like automatic punctuation, voice activity detection, and multi-language
+support.
 """
 
 import asyncio
 import json
 import os
 import time
-import warnings
 from dataclasses import dataclass, field
 
 from pipecat.utils.tracing.service_decorators import traced_stt
@@ -24,24 +23,26 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
 
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, cast
 
 from loguru import logger
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
     InterimTranscriptionFrame,
-    StartFrame,
     TranscriptionFrame,
 )
-from pipecat.services.settings import NOT_GIVEN, STTSettings, _NotGiven, assert_given
+from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import GOOGLE_TTFS_P99
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.time import time_now_iso8601
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 try:
     from google.api_core.client_options import ClientOptions
@@ -55,9 +56,9 @@ try:
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error(
-        "In order to use Google AI, you need to `pip install pipecat-ai[google]`. Also, set `GOOGLE_APPLICATION_CREDENTIALS` environment variable."
+        'In order to use Google AI, you need to `uv add "pipecat-ai[google]"`. Also, set `GOOGLE_APPLICATION_CREDENTIALS` environment variable.'
     )
-    raise Exception(f"Missing module: {e}")
+    raise ImportError(f"Missing module: {e}") from e
 
 
 def language_to_google_stt_language(language: Language) -> str:
@@ -362,6 +363,69 @@ def language_to_google_stt_language(language: Language) -> str:
     return resolve_language(language, LANGUAGE_MAP, use_base_code=False)
 
 
+def _model_supports_adaptation(model: str | None) -> bool:
+    """Return whether a Google STT v2 model accepts a SpeechAdaptation config.
+
+    The telephony model rejects it with ``Recognizer does not support feature:
+    speech_adaptation_boost``. Support elsewhere is a per-model, per-language
+    matrix that Google validates on its own, so every other model is passed
+    through and left to report its own errors.
+    """
+    return (model or "").lower() != "telephony"
+
+
+def _normalize_speech_adaptation(
+    adaptation: dict[str, Any] | cloud_speech.SpeechAdaptation,
+) -> cloud_speech.SpeechAdaptation:
+    """Normalize adaptation input to a SpeechAdaptation message.
+
+    A ``phrase_sets`` entry may be a resource name string, an
+    ``AdaptationPhraseSet`` object, or a bare inline phrase set; a single
+    entry may be given in place of a list.
+
+    Args:
+        adaptation: A ``SpeechAdaptation`` message, or a dict payload to convert.
+
+    Returns:
+        The equivalent ``SpeechAdaptation`` message.
+
+    Raises:
+        ValueError: If the payload has a shape Google's API can't represent.
+    """
+    if isinstance(adaptation, cloud_speech.SpeechAdaptation):
+        return adaptation
+
+    normalized = dict(adaptation)
+
+    raw_phrase_sets = normalized.get("phrase_sets", [])
+    if isinstance(raw_phrase_sets, (str, dict)):
+        raw_phrase_sets = [raw_phrase_sets]
+    phrase_sets = list(raw_phrase_sets)
+
+    converted_phrase_sets: list[dict[str, Any]] = []
+    for phrase_set in phrase_sets:
+        if isinstance(phrase_set, str):
+            converted_phrase_sets.append({"phrase_set": phrase_set})
+            continue
+
+        if not isinstance(phrase_set, dict):
+            raise ValueError(
+                "Invalid Google SpeechAdaptation phrase_set entry: expected string or object, "
+                f"got {type(phrase_set).__name__}."
+            )
+
+        if "phrase_set" in phrase_set or "inline_phrase_set" in phrase_set:
+            converted_phrase_sets.append(phrase_set)
+            continue
+
+        converted_phrase_sets.append({"inline_phrase_set": phrase_set})
+
+    if converted_phrase_sets:
+        normalized["phrase_sets"] = converted_phrase_sets
+
+    return cloud_speech.SpeechAdaptation(normalized)
+
+
 @dataclass
 class GoogleSTTSettings(STTSettings):
     """Settings for GoogleSTTService.
@@ -376,6 +440,8 @@ class GoogleSTTSettings(STTSettings):
                 Use ``languages`` instead. If both are provided, ``languages``
                 takes precedence. This field is here just for backward
                 compatibility with dict-based settings updates.
+                Will be removed in 2.0.0.
+
         use_separate_recognition_per_channel: Process each audio channel separately.
         enable_automatic_punctuation: Add punctuation to transcripts.
         enable_spoken_punctuation: Include spoken punctuation in transcript.
@@ -385,21 +451,49 @@ class GoogleSTTSettings(STTSettings):
         enable_word_confidence: Include confidence scores for each word.
         enable_interim_results: Stream partial recognition results.
         enable_voice_activity_events: Detect voice activity in audio.
+        adaptation: Phrase sets biasing recognition toward specific words, as a
+            ``SpeechAdaptation`` message or an equivalent dict. Each
+            ``phrase_sets`` entry is either the resource name of a phrase set or
+            an inline one::
+
+                adaptation={
+                    "phrase_sets": [
+                        "projects/my-project/locations/global/phraseSets/catalog",
+                        {"phrases": [{"value": "pipecat", "boost": 15.0}]},
+                    ]
+                }
+
+            Referenced phrase sets must live in the same location as the
+            service. The telephony model rejects adaptation and transcribes
+            without it; support otherwise varies by model and language — see
+            https://cloud.google.com/speech-to-text/v2/docs/speech-to-text-supported-languages
+
+        denoiser_config: Background-noise removal, as a ``DenoiserConfig``
+            message or an equivalent dict::
+
+                denoiser_config={"denoise_audio": True}
+
+            Only the Chirp 3 models denoise; see
+            https://cloud.google.com/speech-to-text/docs/models/chirp-3
     """
 
-    languages: list[Language] | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    language_codes: list[str] | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    use_separate_recognition_per_channel: bool | _NotGiven = field(
+    languages: list[Language] | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    language_codes: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    use_separate_recognition_per_channel: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_automatic_punctuation: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_spoken_punctuation: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_spoken_emojis: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    profanity_filter: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_word_time_offsets: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_word_confidence: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_interim_results: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_voice_activity_events: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    adaptation: dict[str, Any] | cloud_speech.SpeechAdaptation | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
-    enable_automatic_punctuation: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_spoken_punctuation: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_spoken_emojis: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    profanity_filter: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_word_time_offsets: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_word_confidence: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_interim_results: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_voice_activity_events: bool | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    denoiser_config: dict[str, Any] | cloud_speech.DenoiserConfig | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
 
 
 class GoogleSTTService(STTService):
@@ -427,11 +521,16 @@ class GoogleSTTService(STTService):
 
     STREAMING_LIMIT = 240000  # 4 minutes in milliseconds
 
+    @deprecated(
+        "`GoogleSTTService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
+        "Use `GoogleSTTService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Configuration parameters for Google Speech-to-Text.
 
         .. deprecated:: 0.0.105
             Use ``settings=GoogleSTTService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             languages: Single language or list of recognition languages. First language is primary.
@@ -445,7 +544,10 @@ class GoogleSTTService(STTService):
             enable_word_confidence: Include confidence scores for each word.
             enable_interim_results: Stream partial recognition results.
             enable_voice_activity_events: Detect voice activity in audio.
+            adaptation: Optional Google SpeechAdaptation payload.
         """
+
+        model_config = ConfigDict(arbitrary_types_allowed=True)
 
         languages: Language | list[Language] = Field(default_factory=lambda: [Language.EN_US])
         model: str | None = "latest_long"
@@ -458,6 +560,7 @@ class GoogleSTTService(STTService):
         enable_word_confidence: bool | None = False
         enable_interim_results: bool | None = True
         enable_voice_activity_events: bool | None = False
+        adaptation: dict[str, Any] | cloud_speech.SpeechAdaptation | None = None
 
         @field_validator("languages", mode="before")
         @classmethod
@@ -507,6 +610,7 @@ class GoogleSTTService(STTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GoogleSTTService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 ``params``, ``settings`` values take precedence.
@@ -529,6 +633,8 @@ class GoogleSTTService(STTService):
             enable_word_confidence=False,
             enable_interim_results=True,
             enable_voice_activity_events=False,
+            adaptation=None,
+            denoiser_config=None,
         )
 
         # 2. No direct init arg overrides
@@ -539,21 +645,31 @@ class GoogleSTTService(STTService):
             if not settings:
                 default_settings.languages = list(params.language_list)
                 default_settings.model = params.model
-                default_settings.use_separate_recognition_per_channel = (
+                # The deprecated params type their flags as optional, and Google
+                # reads an unset flag as False, so that is what None becomes.
+                default_settings.use_separate_recognition_per_channel = bool(
                     params.use_separate_recognition_per_channel
                 )
-                default_settings.enable_automatic_punctuation = params.enable_automatic_punctuation
-                default_settings.enable_spoken_punctuation = params.enable_spoken_punctuation
-                default_settings.enable_spoken_emojis = params.enable_spoken_emojis
-                default_settings.profanity_filter = params.profanity_filter
-                default_settings.enable_word_time_offsets = params.enable_word_time_offsets
-                default_settings.enable_word_confidence = params.enable_word_confidence
-                default_settings.enable_interim_results = params.enable_interim_results
-                default_settings.enable_voice_activity_events = params.enable_voice_activity_events
+                default_settings.enable_automatic_punctuation = bool(
+                    params.enable_automatic_punctuation
+                )
+                default_settings.enable_spoken_punctuation = bool(params.enable_spoken_punctuation)
+                default_settings.enable_spoken_emojis = bool(params.enable_spoken_emojis)
+                default_settings.profanity_filter = bool(params.profanity_filter)
+                default_settings.enable_word_time_offsets = bool(params.enable_word_time_offsets)
+                default_settings.enable_word_confidence = bool(params.enable_word_confidence)
+                default_settings.enable_interim_results = bool(params.enable_interim_results)
+                default_settings.enable_voice_activity_events = bool(
+                    params.enable_voice_activity_events
+                )
+                default_settings.adaptation = params.adaptation
 
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
             default_settings.apply_update(settings)
+
+        if is_given(default_settings.adaptation) and default_settings.adaptation is not None:
+            default_settings.adaptation = _normalize_speech_adaptation(default_settings.adaptation)
 
         super().__init__(
             sample_rate=sample_rate,
@@ -591,7 +707,7 @@ class GoogleSTTService(STTService):
             self._project_id = json_account_info.get("project_id")
             creds = service_account.Credentials.from_service_account_info(json_account_info)
         elif credentials_path:
-            with open(credentials_path) as f:
+            with open(credentials_path, encoding="utf-8") as f:
                 json_account_info = json.load(f)
                 self._project_id = json_account_info.get("project_id")
             creds = service_account.Credentials.from_service_account_file(credentials_path)
@@ -653,40 +769,60 @@ class GoogleSTTService(STTService):
             return list(language_codes)
         return ["en-US"]
 
-    async def _reconnect_if_needed(self):
-        """Reconnect the stream if it's currently active."""
-        if self._streaming_task:
-            logger.debug("Reconnecting stream due to configuration changes")
-            await self._disconnect()
-            await self._connect()
+    def _get_speech_adaptation(self) -> cloud_speech.SpeechAdaptation | None:
+        """Build the SpeechAdaptation message from settings."""
+        adaptation = self._settings.adaptation
+        if not is_given(adaptation) or adaptation is None:
+            return None
+        # Already a message: normalizing on the way in leaves nothing to convert.
+        return _normalize_speech_adaptation(adaptation)
 
+    def _get_denoiser_config(self) -> cloud_speech.DenoiserConfig | None:
+        """Build the DenoiserConfig message from settings."""
+        denoiser_config = self._settings.denoiser_config
+        if not is_given(denoiser_config) or denoiser_config is None:
+            return None
+        if isinstance(denoiser_config, cloud_speech.DenoiserConfig):
+            return denoiser_config
+        return cloud_speech.DenoiserConfig(denoiser_config)
+
+    async def _do_reconnect(self):
+        """Disconnect and reconnect the recognition stream.
+
+        Called by ``STTService._reconnect()`` inside the reconnecting guard.
+        Reconnecting a stream that is already gone would leave a streaming task
+        running past teardown.
+        """
+        if not self._streaming_task:
+            return
+        await self._disconnect()
+        await self._connect()
+
+    @deprecated(
+        "`GoogleSTTService.set_languages` is deprecated since 0.0.104 and will be removed in "
+        "2.0.0. Use `STTUpdateSettingsFrame` instead."
+    )
     async def set_languages(self, languages: list[Language]):
         """Update the service's recognition languages.
 
         .. deprecated:: 0.0.104
-            Use ``STTUpdateSettingsFrame`` with ``GoogleSTTService.Settings(languages=...)``
-            instead.
+            Use :class:`STTUpdateSettingsFrame` with ``GoogleSTTService.Settings(languages=...)``
+            instead. Will be removed in 2.0.0.
 
         Args:
             languages: List of languages for recognition. First language is primary.
         """
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "set_languages() is deprecated. Use STTUpdateSettingsFrame with "
-                "self.Settings(languages=...) instead.",
-                DeprecationWarning,
-            )
         logger.debug(f"Switching STT languages to: {languages}")
         await self._update_settings(self.Settings(languages=list(languages)))
 
-    async def _update_settings(self, delta: Settings) -> dict[str, Any]:
+    async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply settings delta and reconnect if anything changed.
 
         Handles ``language`` from base ``set_language`` by converting it to
         ``languages``. Emits a deprecation warning if ``language_codes`` is
         used. All other fields (model, boolean flags) are applied directly.
-        Reconnects the stream on any change.
+        Any change reconnects the stream, waiting for the end of the user's
+        turn if one is in progress.
 
         Args:
             delta: A settings delta.
@@ -694,40 +830,47 @@ class GoogleSTTService(STTService):
         Returns:
             Dict mapping changed field names to their previous values.
         """
-        from pipecat.services.settings import is_given
+        if not isinstance(delta, self.Settings):
+            delta = self.Settings.from_mapping(delta.given_fields())
 
         # If base set_language sent a Language value, convert to languages list
-        if is_given(delta.language):
-            delta.languages = [delta.language]
+        if is_given(delta.language) and delta.language is not None:
+            delta.languages = [cast(Language, delta.language)]
             # Clear language so the base class doesn't try to store it
             delta.language = NOT_GIVEN
 
         # Warn on deprecated language_codes usage
         if is_given(delta.language_codes):
-            with warnings.catch_warnings():
-                warnings.simplefilter("always")
-                warnings.warn(
-                    "self.Settings.language_codes is deprecated. "
-                    "Use self.Settings.languages (List[Language]) instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
+            warn_deprecated(
+                "`GoogleSTTService.Settings.language_codes` is deprecated since 0.0.104 and "
+                "will be removed in 2.0.0. Use `GoogleSTTService.Settings.languages` "
+                "(`list[Language]`) instead.",
+                stacklevel=2,
+            )
+
+        if is_given(delta.adaptation) and delta.adaptation is not None:
+            delta.adaptation = _normalize_speech_adaptation(delta.adaptation)
 
         changed = await super()._update_settings(delta)
 
         if changed:
-            await self._reconnect_if_needed()
+            await self._request_reconnect()
 
         return changed
 
-    async def start(self, frame: StartFrame):
-        """Start the STT service and establish connection.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: The start frame triggering the service start.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         await self._connect()
+
+    async def cleanup(self):
+        """Release streaming resources."""
+        await super().cleanup()
+        await self._disconnect()
 
     async def stop(self, frame: EndFrame):
         """Stop the STT service and clean up resources.
@@ -747,6 +890,10 @@ class GoogleSTTService(STTService):
         await super().cancel(frame)
         await self._disconnect()
 
+    @deprecated(
+        "`GoogleSTTService.update_options` is deprecated since 0.0.104 and will be removed in "
+        "2.0.0. Use `STTUpdateSettingsFrame` instead."
+    )
     async def update_options(
         self,
         *,
@@ -760,13 +907,14 @@ class GoogleSTTService(STTService):
         enable_word_confidence: bool | None = None,
         enable_interim_results: bool | None = None,
         enable_voice_activity_events: bool | None = None,
+        adaptation: dict[str, Any] | cloud_speech.SpeechAdaptation | None | NotGiven = NOT_GIVEN,
         location: str | None = None,
     ) -> None:
         """Update service options dynamically.
 
         .. deprecated:: 0.0.104
-            Use ``STTUpdateSettingsFrame`` with ``GoogleSTTService.Settings(...)``
-            instead.
+            Use :class:`STTUpdateSettingsFrame` with ``GoogleSTTService.Settings(...)``
+            instead. Will be removed in 2.0.0.
 
         Args:
             languages: New list of recognition languages.
@@ -779,19 +927,13 @@ class GoogleSTTService(STTService):
             enable_word_confidence: Enable/disable word confidence scores.
             enable_interim_results: Enable/disable interim results.
             enable_voice_activity_events: Enable/disable voice activity detection.
+            adaptation: New Google SpeechAdaptation payload.
             location: New Google Cloud location.
 
         Note:
             Changes that affect the streaming configuration will cause
             the stream to be reconnected.
         """
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "update_options() is deprecated. Use STTUpdateSettingsFrame with "
-                "self.Settings(...) instead.",
-                DeprecationWarning,
-            )
         # Build a settings delta from the provided options
         delta = self.Settings()
 
@@ -815,6 +957,8 @@ class GoogleSTTService(STTService):
             delta.enable_interim_results = enable_interim_results
         if enable_voice_activity_events is not None:
             delta.enable_voice_activity_events = enable_voice_activity_events
+        if is_given(adaptation):
+            delta.adaptation = adaptation
 
         if location is not None:
             logger.debug(f"Updating location to: {location}")
@@ -830,24 +974,44 @@ class GoogleSTTService(STTService):
         self._stream_start_time = int(time.time() * 1000)
         self._new_stream = True
 
-        self._config = cloud_speech.StreamingRecognitionConfig(
-            config=cloud_speech.RecognitionConfig(
-                explicit_decoding_config=cloud_speech.ExplicitDecodingConfig(
-                    encoding=cloud_speech.ExplicitDecodingConfig.AudioEncoding.LINEAR16,
-                    sample_rate_hertz=self.sample_rate,
-                    audio_channel_count=1,
-                ),
-                language_codes=self._get_language_codes(),
-                model=self._settings.model,
-                features=cloud_speech.RecognitionFeatures(
-                    enable_automatic_punctuation=self._settings.enable_automatic_punctuation,
-                    enable_spoken_punctuation=self._settings.enable_spoken_punctuation,
-                    enable_spoken_emojis=self._settings.enable_spoken_emojis,
-                    profanity_filter=self._settings.profanity_filter,
-                    enable_word_time_offsets=self._settings.enable_word_time_offsets,
-                    enable_word_confidence=self._settings.enable_word_confidence,
-                ),
+        # A settings change applies before the reconnect that carries it, so
+        # results still arriving from this stream are labelled with its own codes.
+        self._stream_language_codes = self._get_language_codes()
+
+        recognition_config = cloud_speech.RecognitionConfig(
+            explicit_decoding_config=cloud_speech.ExplicitDecodingConfig(
+                encoding=cloud_speech.ExplicitDecodingConfig.AudioEncoding.LINEAR16,
+                sample_rate_hertz=self.sample_rate,
+                audio_channel_count=1,
             ),
+            language_codes=self._stream_language_codes,
+            model=self._settings.model,
+            features=cloud_speech.RecognitionFeatures(
+                enable_automatic_punctuation=self._settings.enable_automatic_punctuation,
+                enable_spoken_punctuation=self._settings.enable_spoken_punctuation,
+                enable_spoken_emojis=self._settings.enable_spoken_emojis,
+                profanity_filter=self._settings.profanity_filter,
+                enable_word_time_offsets=self._settings.enable_word_time_offsets,
+                enable_word_confidence=self._settings.enable_word_confidence,
+            ),
+        )
+
+        denoiser_config = self._get_denoiser_config()
+        if denoiser_config is not None:
+            recognition_config.denoiser_config = denoiser_config
+
+        speech_adaptation = self._get_speech_adaptation()
+        if speech_adaptation is not None:
+            if _model_supports_adaptation(assert_given(self._settings.model)):
+                recognition_config.adaptation = speech_adaptation
+            else:
+                logger.warning(
+                    "Google STT model '{}' rejects adaptation; transcribing without it.",
+                    self._settings.model,
+                )
+
+        self._config = cloud_speech.StreamingRecognitionConfig(
+            config=recognition_config,
             streaming_features=cloud_speech.StreamingRecognitionFeatures(
                 enable_voice_activity_events=self._settings.enable_voice_activity_events,
                 interim_results=self._settings.enable_interim_results,
@@ -950,7 +1114,6 @@ class GoogleSTTService(STTService):
         """
         if self._streaming_task:
             # Queue the audio data
-            await self.start_processing_metrics()
             await self._request_queue.put(audio)
         yield None
 
@@ -964,11 +1127,6 @@ class GoogleSTTService(STTService):
         """Process streaming recognition responses."""
         try:
             async for response in streaming_recognize:
-                # Check streaming limit
-                if (int(time.time() * 1000) - self._stream_start_time) > self.STREAMING_LIMIT:
-                    logger.debug("Stream timeout reached in response processing")
-                    break
-
                 if not response.results:
                     continue
 
@@ -980,10 +1138,15 @@ class GoogleSTTService(STTService):
                     if not transcript:
                         continue
 
-                    primary_language = self._get_language_codes()[0]
+                    # Google's language codes are the values Language is built from.
+                    primary_language = cast(Language, self._stream_language_codes[0])
 
                     if result.is_final:
                         self._last_transcript_was_final = True
+                        # Report usage before the transcription frame so
+                        # tracing can attach it to the STT span the frame
+                        # closes.
+                        await self.emit_stt_usage_metrics()
                         await self.push_frame(
                             TranscriptionFrame(
                                 transcript,
@@ -991,9 +1154,9 @@ class GoogleSTTService(STTService):
                                 time_now_iso8601(),
                                 primary_language,
                                 result=result,
+                                finalized=True,
                             )
                         )
-                        await self.stop_processing_metrics()
                         await self._handle_transcription(
                             transcript,
                             is_final=True,
@@ -1010,7 +1173,7 @@ class GoogleSTTService(STTService):
                                 result=result,
                             )
                         )
-        except Aborted as e:
+        except Aborted:
             # Handle stream abort due to inactivity (409 error).
             # This occurs when no audio is sent to the stream for 10+ seconds,
             # which can happen when InputAudioRawFrames are blocked.

@@ -17,21 +17,25 @@ from dataclasses import dataclass
 
 from loguru import logger
 
+from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
+from pipecat.adapters.tts.services.mistral_adapter import MistralExpressionAdapter
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     TTSAudioRawFrame,
 )
-from pipecat.services.settings import TTSSettings, assert_given
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import assert_given
 
 try:
     from mistralai.client import Mistral
+    from mistralai.client.models import SpeechStreamAudioDelta, SpeechStreamDone
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error("In order to use Mistral TTS, you need to `pip install pipecat-ai[mistral]`.")
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use Mistral TTS, you need to `uv add "pipecat-ai[mistral]"`.')
+    raise ImportError(f"Missing module: {e}") from e
 
 
 @dataclass
@@ -97,6 +101,18 @@ class MistralTTSService(TTSService):
         )
 
         self._client = Mistral(api_key=api_key)
+        self._voxtral_3_expression_adapter = MistralExpressionAdapter()
+
+    def get_expression_adapter(self) -> BaseExpressionAdapter:
+        """The adapter for the model: emotion tags on Voxtral 3 models, otherwise none.
+
+        Returns:
+            The expression adapter for the current model.
+        """
+        model = self._settings.model
+        if isinstance(model, str) and model.startswith("voxtral-mini-tts-3"):
+            return self._voxtral_3_expression_adapter
+        return super().get_expression_adapter()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -131,7 +147,6 @@ class MistralTTSService(TTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech data.
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
         try:
             await self.start_tts_usage_metrics(text)
 
@@ -143,19 +158,15 @@ class MistralTTSService(TTSService):
                 stream=True,
             ) as event_stream:
                 async for event in event_stream:
-                    if event.event == "speech.audio.delta":
+                    if isinstance(event.data, SpeechStreamAudioDelta):
                         audio_bytes = base64.b64decode(event.data.audio_data)
                         audio_int16 = self._float32_to_int16(audio_bytes)
-                        audio_data = await self._resampler.resample(
-                            audio_int16, self.MISTRAL_SAMPLE_RATE, self.sample_rate
-                        )
                         await self.stop_ttfb_metrics()
                         yield TTSAudioRawFrame(
-                            audio_data, self.sample_rate, 1, context_id=context_id
+                            audio_int16, self.MISTRAL_SAMPLE_RATE, 1, context_id=context_id
                         )
-                    elif event.event == "speech.audio.done":
-                        if hasattr(event.data, "usage") and event.data.usage:
-                            logger.debug(f"{self}: Usage info: {event.data.usage}")
+                    elif isinstance(event.data, SpeechStreamDone):
+                        logger.debug(f"{self}: Usage info: {event.data.usage}")
         except Exception as e:
             logger.error(f"{self} error generating TTS: {e}")
             yield ErrorFrame(error=f"Error generating TTS: {e}")

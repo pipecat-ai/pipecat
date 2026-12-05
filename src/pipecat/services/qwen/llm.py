@@ -34,6 +34,7 @@ class QwenLLMService(OpenAILLMService):
 
     Settings = QwenLLMSettings
     _settings: Settings
+    _requires_api_key = True
 
     def __init__(
         self,
@@ -53,6 +54,7 @@ class QwenLLMService(OpenAILLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=QwenLLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.

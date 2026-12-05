@@ -10,6 +10,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from pipecat.utils.deprecation import deprecated
+
 
 class LanguageConfig(BaseModel):
     """Configuration for language detection and handling.
@@ -78,7 +80,7 @@ class TranslationConfig(BaseModel):
 
     Parameters:
         target_languages: List of target language codes for translation
-        model: Translation model to use ("base" or "enhanced")
+        model: Translation model to use ("base", "batch" or "enhanced"). Gladia defaults to "batch"
         match_original_utterances: Whether to align translations with original utterances
         lipsync: Whether to enable lip-sync optimization for translations
         context_adaptation: Whether to enable context-aware translation adaptation
@@ -147,12 +149,17 @@ class MessagesConfig(BaseModel):
     receive_lifecycle_events: bool | None = None
 
 
+@deprecated(
+    "`GladiaInputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use "
+    "`GladiaSTTService.Settings` instead."
+)
 class GladiaInputParams(BaseModel):
     """Configuration parameters for the Gladia STT service.
 
     .. deprecated:: 0.0.105
         Use ``settings=GladiaSTTService.Settings(...)`` for runtime-updatable
         fields and direct init parameters for encoding/bit_depth/channels.
+        Will be removed in 2.0.0.
 
     Parameters:
         encoding: Audio encoding format

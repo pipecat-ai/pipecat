@@ -27,6 +27,9 @@ mock_krisp_audio.FrameDuration.Fd15ms = "15ms"
 mock_krisp_audio.FrameDuration.Fd20ms = "20ms"
 mock_krisp_audio.FrameDuration.Fd30ms = "30ms"
 mock_krisp_audio.FrameDuration.Fd32ms = "32ms"
+mock_krisp_audio.getVersion.return_value.major = 1
+mock_krisp_audio.getVersion.return_value.minor = 12
+mock_krisp_audio.getVersion.return_value.patch = 0
 
 # Install the mock in sys.modules before importing
 sys.modules["krisp_audio"] = mock_krisp_audio
@@ -84,6 +87,13 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
         )
         self.sample_rates_patch.start()
 
+        # krisp_instance keeps the krisp_audio module from whichever test file
+        # imported it first, which may be another file's mock without a version.
+        self.krisp_instance_patch = patch(
+            "pipecat.audio.krisp_instance.krisp_audio", self.mock_krisp_audio
+        )
+        self.krisp_instance_patch.start()
+
         # Patch KrispVivaSDKManager
         self.sdk_manager_patcher = patch(
             "pipecat.audio.filters.krisp_viva_filter.KrispVivaSDKManager"
@@ -96,6 +106,7 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
         """Clean up test fixtures after each test method."""
         # Stop all patchers
         self.sample_rates_patch.stop()
+        self.krisp_instance_patch.stop()
         self.sdk_manager_patcher.stop()
 
         # Remove temporary model file
@@ -124,6 +135,14 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
             self.mock_sdk_manager.acquire.assert_not_called()
             self.assertEqual(filter_instance._model_path, self.model_path)
 
+    async def test_initialization_with_deprecated_env_variable(self):
+        """Test that the KRISP_VIVA_MODEL_PATH fallback works and warns."""
+        with patch.dict(os.environ, {"KRISP_VIVA_MODEL_PATH": self.model_path}, clear=True):
+            with self.assertWarnsRegex(DeprecationWarning, "KRISP_VIVA_MODEL_PATH"):
+                filter_instance = KrispVivaFilter()
+
+            self.assertEqual(filter_instance._model_path, self.model_path)
+
     async def test_initialization_without_model_path(self):
         """Test filter initialization fails without model path."""
         with patch.dict(os.environ, {}, clear=True):
@@ -131,10 +150,10 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
                 KrispVivaFilter()
 
             self.assertIn("Model path", str(context.exception))
-            # SDK acquire not called during initialization (happens in start())
-            # But release() is called in exception handler even though acquire() wasn't called
+            # The SDK is acquired in start(), so a failed constructor neither
+            # acquires nor releases a reference.
             self.mock_sdk_manager.acquire.assert_not_called()
-            self.mock_sdk_manager.release.assert_called_once()
+            self.mock_sdk_manager.release.assert_not_called()
 
     async def test_initialization_with_invalid_extension(self):
         """Test filter initialization fails with non-.kef file."""
@@ -147,10 +166,10 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
                 KrispVivaFilter(model_path=tmp_path)
 
             self.assertIn(".kef extension", str(context.exception))
-            # SDK acquire not called during initialization (happens in start())
-            # But release() is called in exception handler even though acquire() wasn't called
+            # The SDK is acquired in start(), so a failed constructor neither
+            # acquires nor releases a reference.
             self.mock_sdk_manager.acquire.assert_not_called()
-            self.mock_sdk_manager.release.assert_called_once()
+            self.mock_sdk_manager.release.assert_not_called()
         finally:
             os.unlink(tmp_path)
 
@@ -159,10 +178,10 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FileNotFoundError):
             KrispVivaFilter(model_path="/nonexistent/path/model.kef")
 
-        # SDK acquire not called during initialization (happens in start())
-        # But release() is called in exception handler even though acquire() wasn't called
+        # The SDK is acquired in start(), so a failed constructor neither
+        # acquires nor releases a reference.
         self.mock_sdk_manager.acquire.assert_not_called()
-        self.mock_sdk_manager.release.assert_called_once()
+        self.mock_sdk_manager.release.assert_not_called()
 
     async def test_initialization_with_custom_noise_level(self):
         """Test filter initialization with custom noise suppression level."""
@@ -368,21 +387,20 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
 
         self.mock_session.process.assert_called_once()
 
-    async def test_filter_error_handling(self):
-        """Test that filter handles processing errors gracefully."""
+    async def test_filter_raises_processing_errors(self):
+        """Test that a processing error is raised for the transport to report."""
         filter_instance = KrispVivaFilter(model_path=self.model_path)
         await filter_instance.start(16000)
 
         # Make session.process raise an exception
-        self.mock_session.process.side_effect = Exception("Processing error")
+        self.mock_session.process.side_effect = RuntimeError("Processing error")
 
         # Create audio data for one complete frame
         samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
         input_audio = samples.tobytes()
 
-        # Should return original audio on error
-        output_audio = await filter_instance.filter(input_audio)
-        self.assertEqual(output_audio, input_audio)
+        with self.assertRaises(RuntimeError):
+            await filter_instance.filter(input_audio)
 
     async def test_filter_different_sample_rates(self):
         """Test filtering with different sample rates."""
@@ -765,6 +783,9 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
 
         # Verify session is None
         self.assertIsNone(filter_instance._session)
+
+        # The SDK is acquired in start(), so there is nothing to release
+        self.mock_sdk_manager.release.assert_not_called()
 
         # Should be able to start after stop without start
         await filter_instance.start(16000)

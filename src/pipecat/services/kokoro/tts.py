@@ -8,33 +8,34 @@
 
 import os
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 from loguru import logger
 from pydantic import BaseModel
 
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     TTSAudioRawFrame,
 )
-from pipecat.services.settings import TTSSettings, assert_given
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, require_given
 
 try:
     import requests
     from kokoro_onnx import Kokoro
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error("In order to use Kokoro, you need to `pip install pipecat-ai[kokoro]`.")
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use Kokoro, you need to `uv add "pipecat-ai[kokoro]"`.')
+    raise ImportError(f"Missing module: {e}") from e
 
-KOKORO_CACHE_DIR = Path(os.path.expanduser("~/.cache/kokoro-onnx"))
+KOKORO_CACHE_DIR = Path(os.path.expanduser("~/.cache/pipecat/kokoro-onnx"))
 KOKORO_MODEL_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
 KOKORO_VOICES_URL = (
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
@@ -64,6 +65,11 @@ def _ensure_model_files(model_path: Path, voices_path: Path):
 def language_to_kokoro_language(language: Language) -> str:
     """Convert a Language enum to kokoro-onnx language code.
 
+    kokoro-onnx phonemizes through espeak-ng, so these are espeak-ng voice names
+    rather than ISO codes. They differ for Mandarin (``cmn``, not ``zh``) and
+    French, which espeak-ng only offers per-region (``fr-fr``, no bare ``fr``);
+    an unsupported name fails at synthesis time.
+
     Args:
         language: The Language enum value to convert.
 
@@ -76,12 +82,22 @@ def language_to_kokoro_language(language: Language) -> str:
         Language.EN_US: "en-us",
         Language.EN_GB: "en-gb",
         Language.ES: "es",
-        Language.FR: "fr",
+        Language.FR: "fr-fr",
+        Language.FR_BE: "fr-be",
+        Language.FR_CA: "fr-fr",
+        Language.FR_CH: "fr-ch",
+        Language.FR_FR: "fr-fr",
         Language.HI: "hi",
         Language.IT: "it",
         Language.JA: "ja",
         Language.PT: "pt",
-        Language.ZH: "zh",
+        Language.PT_BR: "pt-br",
+        Language.CMN: "cmn",
+        Language.YUE: "yue",
+        Language.ZH: "cmn",
+        Language.ZH_CN: "cmn",
+        Language.ZH_HK: "cmn",
+        Language.ZH_TW: "cmn",
     }
 
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
@@ -89,9 +105,13 @@ def language_to_kokoro_language(language: Language) -> str:
 
 @dataclass
 class KokoroTTSSettings(TTSSettings):
-    """Settings for KokoroTTSService."""
+    """Settings for KokoroTTSService.
 
-    pass
+    Parameters:
+        speed: Speech rate multiplier (0.5-2.0). Defaults to 1.0.
+    """
+
+    speed: float | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class KokoroTTSService(TTSService):
@@ -104,11 +124,16 @@ class KokoroTTSService(TTSService):
     Settings = KokoroTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`KokoroTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
+        "Use `KokoroTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for Kokoro TTS configuration.
 
         .. deprecated:: 0.0.105
             Use ``KokoroTTSService.Settings`` directly via the ``settings`` parameter instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Language to use for synthesis.
@@ -133,6 +158,7 @@ class KokoroTTSService(TTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=KokoroTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             model_path: Path to the kokoro ONNX model file. Defaults to auto-downloaded file.
             voices_path: Path to the voices binary file. Defaults to auto-downloaded file.
@@ -140,6 +166,7 @@ class KokoroTTSService(TTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=KokoroTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -151,6 +178,7 @@ class KokoroTTSService(TTSService):
             model=None,
             voice=None,
             language=Language.EN,
+            speed=1.0,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -182,7 +210,9 @@ class KokoroTTSService(TTSService):
 
         self._kokoro = Kokoro(str(model_file), str(voices))
 
-        self._resampler = create_stream_resampler()
+        voice = require_given(self._settings.voice, "Kokoro TTS voice")
+        if voice not in self._kokoro.voices:
+            raise ValueError(f"Kokoro TTS voice '{voice}' is not in the voices file")
 
     def can_generate_metrics(self) -> bool:
         """Indicate that this service supports TTFB and usage metrics."""
@@ -210,30 +240,22 @@ class KokoroTTSService(TTSService):
             context_id: Unique identifier for this TTS context.
 
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
-
         try:
             await self.start_tts_usage_metrics(text)
 
-            voice = assert_given(self._settings.voice)
-            if voice is None:
-                raise ValueError("Kokoro TTS voice must be specified")
-            lang = assert_given(self._settings.language)
-            if lang is None:
-                raise ValueError("Kokoro TTS language must be specified")
-            stream = self._kokoro.create_stream(text, voice=voice, lang=lang, speed=1.0)
+            voice = require_given(self._settings.voice, "Kokoro TTS voice")
+            lang = require_given(self._settings.language, "Kokoro TTS language")
+            speed = assert_given(self._settings.speed)
+            stream = self._kokoro.create_stream(text, voice=voice, lang=lang, speed=speed)
 
             async for samples, sample_rate in stream:
                 await self.stop_ttfb_metrics()
 
                 audio_int16 = (samples * 32767).astype(np.int16).tobytes()
-                audio_data = await self._resampler.resample(
-                    audio_int16, sample_rate, self.sample_rate
-                )
 
                 yield TTSAudioRawFrame(
-                    audio=audio_data,
-                    sample_rate=self.sample_rate,
+                    audio=audio_int16,
+                    sample_rate=sample_rate,
                     num_channels=1,
                     context_id=context_id,
                 )

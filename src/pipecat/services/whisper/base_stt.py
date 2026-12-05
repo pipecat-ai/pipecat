@@ -12,18 +12,21 @@ interface, including language mapping, metrics generation, and error handling.
 
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from typing import Any
 
 from loguru import logger
 from openai import AsyncOpenAI
 from openai.types.audio import Transcription
 
 from pipecat.frames.frames import ErrorFrame, Frame, TranscriptionFrame
-from pipecat.services.settings import NOT_GIVEN, STTSettings, _NotGiven
+from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import WHISPER_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.http import AsyncHTTPClient
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 
 @dataclass
@@ -36,8 +39,8 @@ class BaseWhisperSTTSettings(STTSettings):
         temperature: Sampling temperature between 0 and 1.
     """
 
-    prompt: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    temperature: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    prompt: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    temperature: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 def language_to_whisper_language(language: Language) -> str:
@@ -128,12 +131,17 @@ class BaseWhisperSTTService(SegmentedSTTService):
     Settings = BaseWhisperSTTSettings
     _settings: Settings
 
+    # Set by services for providers other than OpenAI. Without a key the OpenAI
+    # client falls back to OPENAI_API_KEY and would send it to that provider.
+    _requires_api_key = False
+
     def __init__(
         self,
         *,
         model: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
+        http_client: AsyncHTTPClient | None = None,
         language: Language | None = None,
         prompt: str | None = None,
         temperature: float | None = None,
@@ -150,23 +158,34 @@ class BaseWhisperSTTService(SegmentedSTTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=BaseWhisperSTTService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             api_key: Service API key. Defaults to None.
             base_url: Service API base URL. Defaults to None.
+            http_client: Custom async HTTP client for API requests, e.g. one with a
+                longer request timeout. Prefer ``openai.DefaultAsyncHttpxClient``, which
+                keeps the SDK's connection limits and redirect handling; a bare client
+                uses its own defaults instead. The SDK's HTTP client family follows the
+                installed ``openai`` version, so build any ``Timeout`` you pass it from
+                that same family. Defaults to None, which lets the SDK build its own
+                client.
             language: Language of the audio input.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=BaseWhisperSTTService.Settings(language=...)`` instead.
+                    Will be removed in 2.0.0.
 
             prompt: Optional text to guide the model's style or continue a previous segment.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=BaseWhisperSTTService.Settings(prompt=...)`` instead.
+                    Will be removed in 2.0.0.
 
             temperature: Sampling temperature between 0 and 1.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=BaseWhisperSTTService.Settings(temperature=...)`` instead.
+                    Will be removed in 2.0.0.
 
             include_prob_metrics: If True, enables probability metrics in API response.
                 Each service implements this differently (see child classes).
@@ -182,7 +201,14 @@ class BaseWhisperSTTService(SegmentedSTTService):
             ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
                 Override for your deployment. See https://github.com/pipecat-ai/stt-benchmark
             **kwargs: Additional arguments passed to SegmentedSTTService.
+
+        Raises:
+            ValueError: If the service is for a provider other than OpenAI and
+                ``api_key`` is empty.
         """
+        if self._requires_api_key and not api_key:
+            raise ValueError(f"{type(self).__name__} requires an api_key.")
+
         # --- 1. Hardcoded defaults ---
         default_settings = self.Settings(
             model=None,
@@ -216,12 +242,9 @@ class BaseWhisperSTTService(SegmentedSTTService):
             settings=default_settings,
             **kwargs,
         )
-        self._client = self._create_client(api_key, base_url)
+        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
         self._include_prob_metrics = include_prob_metrics
         self._push_empty_transcripts = push_empty_transcripts
-
-    def _create_client(self, api_key: str | None, base_url: str | None):
-        return AsyncOpenAI(api_key=api_key, base_url=base_url)
 
     def can_generate_metrics(self) -> bool:
         """Whether this service can generate processing metrics.
@@ -249,7 +272,7 @@ class BaseWhisperSTTService(SegmentedSTTService):
         """Handle a transcription result with tracing."""
         pass
 
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribe audio data to text.
 
         Args:
@@ -274,15 +297,31 @@ class BaseWhisperSTTService(SegmentedSTTService):
             if text or self._push_empty_transcripts:
                 await self._handle_transcription(text, True, self._settings.language)
                 logger.debug(f"Transcription: [{text}]")
-                yield TranscriptionFrame(
-                    text,
-                    self._user_id,
-                    time_now_iso8601(),
-                    result=response,
-                )
+                timestamp = time_now_iso8601()
+                runs = self._diarized_runs(text, self._speaker_words(response))
+                for speaker, run_text in runs:
+                    yield TranscriptionFrame(
+                        run_text,
+                        self._user_id,
+                        timestamp,
+                        result=response,
+                        speaker=speaker,
+                    )
 
         except Exception as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
+
+    def _speaker_words(self, response: Transcription) -> list[tuple[str, Any]] | None:
+        """Return a diarized response's ``(text, speaker)`` pairs in transcript order.
+
+        Args:
+            response: The transcription returned by :meth:`_transcribe`.
+
+        Returns:
+            The pairs to split the transcript by speaker, or ``None`` when the
+            response carries no speakers.
+        """
+        return None
 
     async def _transcribe(self, audio: bytes) -> Transcription:
         """Transcribe audio data to text.

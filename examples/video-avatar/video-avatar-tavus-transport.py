@@ -13,19 +13,21 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.expressive.expression import CORE_DELIVERY, ExpressionDelivery
+from pipecat.expressive.policy import ExpressionPolicy
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.runner import PipelineRunner
-from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
-from pipecat.services.google.llm import GoogleLLMService
+from pipecat.services.elevenlabs.dialogue.tts import ElevenLabsDialogueTTSService
+from pipecat.services.openai.responses.llm import OpenAIResponsesLLMService
 from pipecat.transports.tavus.transport import TavusParams, TavusTransport
+from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
 
@@ -44,21 +46,24 @@ async def main():
                 audio_in_enabled=True,
                 audio_out_enabled=True,
                 microphone_out_enabled=False,
+                audio_out_faster_than_realtime=True,
             ),
         )
 
         stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
 
-        tts = CartesiaTTSService(
-            api_key=os.environ["CARTESIA_API_KEY"],
-            settings=CartesiaTTSService.Settings(
-                voice="a167e0f3-df7e-4d52-a9c3-f949145efdab",
+        tts = ElevenLabsDialogueTTSService(
+            api_key=os.environ["ELEVENLABS_API_KEY"],
+            settings=ElevenLabsDialogueTTSService.Settings(
+                voice=os.environ["ELEVENLABS_VOICE_ID"],
+                model="eleven_v4_turbo",
             ),
         )
 
-        llm = GoogleLLMService(
-            api_key=os.environ["GOOGLE_API_KEY"],
-            settings=GoogleLLMService.Settings(
+        llm = OpenAIResponsesLLMService(
+            api_key=os.environ["OPENAI_API_KEY"],
+            settings=OpenAIResponsesLLMService.Settings(
+                model="gpt-5.6-luna",
                 system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Respond to what the user said in a creative, helpful, and brief way.",
             ),
         )
@@ -81,15 +86,34 @@ async def main():
             ]
         )
 
-        task = PipelineTask(
+        worker = PipelineWorker(
             pipeline,
             params=PipelineParams(
                 audio_in_sample_rate=16000,
                 audio_out_sample_rate=24000,
                 enable_metrics=True,
                 enable_usage_metrics=True,
+                # The LLM writes expression tags into its responses, the TTS
+                # performs them, and the replica's face follows their emotion.
+                # It's offered the core deliveries, plus one for each emotion the
+                # replica shows that the core has none for.
+                enable_expressive_conversation=True,
+                expression_policy=ExpressionPolicy(
+                    delivery=[
+                        *CORE_DELIVERY,
+                        ExpressionDelivery.ANGRY,
+                        ExpressionDelivery.SCARED,
+                        ExpressionDelivery.DISGUSTED,
+                        ExpressionDelivery.CONTEMPTUOUS,
+                    ]
+                ),
             ),
+            processor_unusable_policy=ProcessorUnusablePolicy.END,
         )
+
+        runner = WorkerRunner()
+
+        await runner.add_workers(worker)
 
         @transport.event_handler("on_connected")
         async def on_connected(transport, data):
@@ -101,7 +125,7 @@ async def main():
 
         @transport.event_handler("on_client_connected")
         async def on_client_connected(transport, participant):
-            logger.info(f"Client connected")
+            logger.info("Client connected")
             # Kick off the conversation.
             context.add_message(
                 {
@@ -109,16 +133,14 @@ async def main():
                     "content": "Start by greeting the user and ask how you can help.",
                 }
             )
-            await task.queue_frames([LLMRunFrame()])
+            await worker.queue_frames([LLMRunFrame()])
 
         @transport.event_handler("on_client_disconnected")
         async def on_client_disconnected(transport, participant):
-            logger.info(f"Client disconnected")
-            await task.cancel()
+            logger.info("Client disconnected")
+            await runner.cancel()
 
-        runner = PipelineRunner()
-
-        await runner.run(task)
+        await runner.run()
 
 
 if __name__ == "__main__":

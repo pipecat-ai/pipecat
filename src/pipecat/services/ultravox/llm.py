@@ -21,22 +21,29 @@ from typing import Any, Literal
 import aiohttp
 from loguru import logger
 from pydantic import BaseModel, Field
+from typing_extensions import override
+from websockets.asyncio import client as websocket_client
+from websockets.exceptions import ConnectionClosed
 
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.schemas.direct_function import DirectFunction
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
-    AggregationType,
     CancelFrame,
     EndFrame,
     Frame,
+    FunctionCallResultFrame,
     InputAudioRawFrame,
     InputTextRawFrame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMServiceMetadataFrame,
     LLMTextFrame,
     StartFrame,
+    TextType,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -45,18 +52,37 @@ from pipecat.frames.frames import (
     UserAudioRawFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators import async_tool_messages
+from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
-from pipecat.services.settings import NOT_GIVEN, LLMSettings, _NotGiven, assert_given
+from pipecat.services.llm_service import FunctionCallFromLLM, LLMService, LLMWithBackendRole
+from pipecat.services.settings import LLMSettings
 from pipecat.utils.time import time_now_iso8601
+from pipecat.utils.tracing.service_decorators import traced_realtime_llm
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
-try:
-    from websockets.asyncio import client as websocket_client
-except ModuleNotFoundError as e:
-    logger.error(f"Exception: {e}")
-    logger.error("In order to use Ultravox, you need to `pip install pipecat-ai[ultravox]`.")
-    raise Exception(f"Missing module: {e}")
+# Result shipped as the client_tool_result when we see an async-tool
+# "started" message — i.e. when an async-registered function call
+# (cancel_on_interruption=False) is invoked. Sending it immediately
+# unfreezes the conversation so the model can keep talking while the
+# real tool runs; the actual result is injected later as user-side text
+# once the tool finishes.
+_ASYNC_TOOL_STARTED_RESULT = (
+    "The actual result for this tool call is not yet ready. A follow-up "
+    "message will arrive shortly with the actual result. In the meantime, "
+    "keep the conversation going naturally."
+)
+
+# Template for the user-side text we inject when the async-tool "final"
+# message arrives. Bracketed framing helps the model treat this as a
+# tool-result update rather than fresh user input.
+_ASYNC_TOOL_FINAL_RESULT_TEMPLATE = "[Async tool result for tool_call_id={tool_call_id}] {result}"
+
+# Template for the user-side text we inject when an intermediate result
+# arrives: the same framing as the final one, saying the task is still running.
+_ASYNC_TOOL_PROGRESS_TEMPLATE = (
+    "[Async tool progress for tool_call_id={tool_call_id}, still running] {result}"
+)
 
 
 @dataclass
@@ -67,7 +93,7 @@ class UltravoxRealtimeLLMSettings(LLMSettings):
         output_medium: The output medium for the model ("voice" or "text").
     """
 
-    output_medium: str | None | _NotGiven = field(default=NOT_GIVEN)
+    output_medium: str | None | NotGiven = field(default=NOT_GIVEN)
 
 
 class AgentInputParams(BaseModel):
@@ -110,7 +136,8 @@ class OneShotInputParams(BaseModel):
         api_key: Ultravox API key for authentication.
         system_prompt: System prompt to guide the model's behavior. Defaults to None.
         temperature: Sampling temperature for response generation. Defaults to 0.
-        model: Model identifier to use. Defaults to "fixie-ai/ultravox".
+        model: Model identifier to use, e.g. "ultravox-v0.7". Defaults to None,
+            which lets Ultravox pick its current default model.
         voice: Voice identifier for speech generation. Defaults to None.
         metadata: Metadata to attach to the call. Default to an empty dict.
         output_medium: The initial output medium for the agent. Use "text" for text
@@ -146,6 +173,7 @@ class JoinUrlInputParams(BaseModel):
     join_url: str
 
 
+@traced_realtime_llm
 class UltravoxRealtimeLLMService(LLMService):
     """Provides access to the Ultravox Realtime API.
 
@@ -155,17 +183,33 @@ class UltravoxRealtimeLLMService(LLMService):
 
     Note: Ultravox is an audio-native model, so voice transcriptions are not used
     by the model and may not always align with its understanding of user input.
+
+    Does NOT emit ``UserStartedSpeakingFrame`` / ``UserStoppedSpeakingFrame``,
+    so pipeline processors that depend on those frames — RTVI client
+    speech events, ``TurnTrackingObserver``, ``AudioBufferProcessor`` turn
+    recording, ``UserIdleController``, user mute strategies, voicemail
+    detector — won't activate with the default server-VAD-only setup.
+    ``LLMContextAggregatorPair`` auto-detects this realtime service so context
+    writes are correct anyway. To produce the turn frames
+    locally, wire ``vad_analyzer=SileroVADAnalyzer()`` (or similar) into
+    ``LLMUserAggregatorParams``; locally-generated turn boundaries are a
+    heuristic and may not match Ultravox's server-side turn decisions.
     """
 
     Settings = UltravoxRealtimeLLMSettings
     _settings: Settings
+
+    def service_metadata_frame(self) -> LLMServiceMetadataFrame:
+        """Realtime service; emits no server-side turn frames, so recommends no external strategies."""
+        self._warn_if_realtime_service_emits_no_turn_frames(emits_turn_frames=False)
+        return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
 
     def __init__(
         self,
         *,
         params: AgentInputParams | OneShotInputParams | JoinUrlInputParams,
         settings: Settings | None = None,
-        one_shot_selected_tools: ToolsSchema | None = None,
+        one_shot_selected_tools: ToolsSchema | list[FunctionSchema | DirectFunction] | None = None,
         **kwargs,
     ):
         """Initialize the Ultravox Realtime LLM service.
@@ -174,7 +218,9 @@ class UltravoxRealtimeLLMService(LLMService):
             params: Configuration parameters for the model.
             settings: Ultravox Realtime LLM settings. If provided, the ``settings``
                 values take precedence over default values.
-            one_shot_selected_tools: ToolsSchema for tools to use with this call.
+            one_shot_selected_tools: Tools to use with this call: a ``ToolsSchema``
+                or a plain list of direct functions and/or ``FunctionSchema``
+                objects (handlers auto-register).
                 May only be set with OneShotInputParams.
             **kwargs: Additional arguments passed to parent LLMService.
         """
@@ -205,6 +251,12 @@ class UltravoxRealtimeLLMService(LLMService):
             **kwargs,
         )
         self._params = params
+        # Accept a plain list of standard tools as a convenience; normalize it to a
+        # ToolsSchema so the rest of the service has a single form to handle.
+        if isinstance(one_shot_selected_tools, list):
+            normalized = LLMContext._normalize_and_validate_tools(one_shot_selected_tools)
+            one_shot_selected_tools = normalized if isinstance(normalized, ToolsSchema) else None
+        self._selected_tools: ToolsSchema | None = None
         if one_shot_selected_tools:
             if not isinstance(self._params, OneShotInputParams):
                 logger.warning(
@@ -218,6 +270,11 @@ class UltravoxRealtimeLLMService(LLMService):
         self._disconnecting = False
         self._bot_responding: Literal[None, "text", "voice"] = None
         self._last_user_id: str | None = None
+        self._completed_tool_calls: set[str] = set()
+        # Tracks tool_call_ids for which we've already shipped the
+        # async-tool placeholder client_tool_result that unfreezes the
+        # conversation while the real tool runs. See _handle_tool_invocation.
+        self._started_placeholder_sent: set[str] = set()
 
         self._sample_rate = 48000
         self._resampler = create_stream_resampler()
@@ -255,7 +312,7 @@ class UltravoxRealtimeLLMService(LLMService):
             self._socket = await websocket_client.connect(join_url)
             self._receive_task = self.create_task(self._receive_messages())
         except Exception as e:
-            await self.push_error("Failed to connect to Ultravox", e, fatal=True)
+            await self.push_error("Failed to connect to Ultravox", e, force_treat_as_permanent=True)
 
     @staticmethod
     def _output_medium_to_api(medium: Literal["text", "voice"] | None) -> str | None:
@@ -365,6 +422,11 @@ class UltravoxRealtimeLLMService(LLMService):
         await super().cancel(frame)
         await self._disconnect()
 
+    async def cleanup(self):
+        """Release resources held by the service."""
+        await super().cleanup()
+        await self._disconnect()
+
     async def _disconnect(self):
         self._disconnecting = True
         if self._socket:
@@ -373,6 +435,8 @@ class UltravoxRealtimeLLMService(LLMService):
         if self._receive_task:
             await self.cancel_task(self._receive_task, timeout=1.0)
             self._receive_task = None
+        self._completed_tool_calls = set()
+        self._started_placeholder_sent = set()
 
     async def _update_settings(self, delta: Settings):
         changed = await super()._update_settings(delta)
@@ -385,6 +449,81 @@ class UltravoxRealtimeLLMService(LLMService):
     # frame processing
     # StartFrame, StopFrame, CancelFrame implemented in base class
     #
+
+    @override
+    def _service_tools(self) -> "ToolsSchema | None":
+        """Return the ``one_shot_selected_tools`` configured at construction, if any."""
+        return self._selected_tools
+
+    def llm_with_backend_role_objection(self, role: LLMWithBackendRole) -> str | None:
+        """Decline the frontend role: built-in tools never reach an Ultravox session."""
+        if role == "frontend":
+            return (
+                "UltravoxRealtimeLLMService cannot be an LLMWithBackend frontend: built-in "
+                "tools do not reach its session, so its model never sees the delegate tool"
+            )
+        return None
+
+    @property
+    def accepts_intermediate_function_call_results(self) -> bool:
+        """Intermediate results reach the model as user-side text.
+
+        A client tool takes one result, which Ultravox is given as soon as an
+        async call starts so the conversation isn't frozen; what the call
+        produces after that goes in as text (see :meth:`push_frame`).
+        """
+        return True
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Push a frame, sending function call results to Ultravox on the way.
+
+        Results are broadcast by the base service; the downstream copy is
+        observed here and sent as it is produced, so a tool that reports
+        progress reaches the model while it is still working.
+
+        Args:
+            frame: The frame to push.
+            direction: The direction of frame pushing.
+        """
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, FunctionCallResultFrame):
+            await self._handle_function_call_result(frame)
+        await super().push_frame(frame, direction)
+
+    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
+        """Send one result to Ultravox as it is produced.
+
+        An intermediate result goes in as user-side text, urgent enough to
+        speak about when the result asks the model to run, and as context to
+        draw on otherwise. A final result settles the call — through the tool
+        channel, or as text when the call was already settled with the
+        placeholder that unfreezes an async one.
+        """
+        result = (
+            json.dumps(frame.result, ensure_ascii=False)
+            if frame.result is not None
+            else "COMPLETED"
+        )
+        is_final = frame.properties.is_final if frame.properties else True
+
+        if not is_final:
+            run_llm = frame.properties.run_llm if frame.properties else None
+            if run_llm is None:
+                run_llm = frame.run_llm if frame.run_llm is not None else True
+            await self._send_user_text(
+                _ASYNC_TOOL_PROGRESS_TEMPLATE.format(
+                    tool_call_id=frame.tool_call_id, result=result
+                ),
+                urgency="soon" if run_llm else "later",
+            )
+            return
+
+        if frame.tool_call_id in self._completed_tool_calls:
+            return
+        if frame.tool_call_id in self._started_placeholder_sent:
+            await self._send_async_tool_result(frame.tool_call_id, result)
+        else:
+            await self._send_tool_result(frame.tool_call_id, result)
+            self._completed_tool_calls.add(frame.tool_call_id)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames for the Ultravox Realtime service.
@@ -413,20 +552,83 @@ class UltravoxRealtimeLLMService(LLMService):
             await self.push_frame(frame, direction)
 
     async def _handle_context(self, context: LLMContext):
-        # Ultravox handles all context server-side, so the only context we may
-        # need to handle here is new function call results.
-        for message in reversed(context.messages):
-            if message.get("role") != "tool":
-                break
-            content = message.get("content")
-            socket_message = {
+        # Ultravox handles all context server-side, so the only context we
+        # need to handle here is function-call results.
+        for message in context.get_messages():
+            # LLMSpecificMessages are opaque provider-specific payloads, not
+            # standard tool-result messages — skip them.
+            if isinstance(message, LLMSpecificMessage):
+                continue
+
+            # Async-tool messages live alongside regular tool messages in the
+            # context; detect and route them before the regular logic so we
+            # don't try to send the async-tool envelope JSON as a tool result.
+            async_payload = async_tool_messages.parse_message(message)
+            if async_payload is not None:
+                if async_payload.kind == "started":
+                    # The placeholder client_tool_result that unfreezes the
+                    # conversation was already shipped from
+                    # _handle_tool_invocation when the model issued the
+                    # call. Nothing more to do here.
+                    continue
+                if async_payload.kind == "intermediate":
+                    # Sent as text when it was produced.
+                    continue
+                if async_payload.kind == "final":
+                    if async_payload.tool_call_id in self._completed_tool_calls:
+                        continue
+                    await self._send_async_tool_result(
+                        async_payload.tool_call_id, async_payload.result or ""
+                    )
+                    continue
+                # Defensive: any async-tool message must not fall through
+                # to the regular tool-result block below, even if it
+                # carries a kind we don't recognize.
+                continue
+
+            # Look for newly-completed "regular" (as opposed to async-tool) results
+            if message.get("role") == "tool" and message.get("content") != "IN_PROGRESS":
+                tool_call_id = message.get("tool_call_id")
+                if tool_call_id and tool_call_id not in self._completed_tool_calls:
+                    content = message.get("content")
+                    result = (
+                        content
+                        if isinstance(content, str)
+                        else "".join(t.get("text", "") for t in content or [])
+                    )
+                    if tool_call_id in self._started_placeholder_sent:
+                        # An async call whose result arrived before the
+                        # conversation moved on settles in the context as an
+                        # ordinary tool result, but Ultravox has already been
+                        # given the placeholder for it and ignores a second
+                        # client_tool_result, so the result still has to go
+                        # in as user-side text.
+                        await self._send_async_tool_result(tool_call_id, result)
+                    else:
+                        await self._send_tool_result(tool_call_id, result)
+                        self._completed_tool_calls.add(tool_call_id)
+
+    async def _send_async_tool_result(self, tool_call_id: str, result: str):
+        """Deliver an async tool's actual result as user-side text.
+
+        The placeholder client_tool_result has already completed the call from
+        Ultravox's perspective (see ``_ASYNC_TOOL_FINAL_RESULT_TEMPLATE``).
+        """
+        await self._send_user_text(
+            _ASYNC_TOOL_FINAL_RESULT_TEMPLATE.format(tool_call_id=tool_call_id, result=result)
+        )
+        self._completed_tool_calls.add(tool_call_id)
+
+    async def _send_tool_result(self, tool_call_id: str, result: str):
+        """Send a tool call result to Ultravox."""
+        logger.debug(f"Sending tool result to Ultravox for tool_call_id={tool_call_id}")
+        await self._send(
+            {
                 "type": "client_tool_result",
-                "invocationId": message.get("tool_call_id"),
-                "result": content
-                if isinstance(content, str)
-                else "".join(t.get("text") for t in content),
+                "invocationId": tool_call_id,
+                "result": result,
             }
-            await self._send(socket_message)
+        )
 
     async def _handle_vad_user_stopped_speaking(self, frame: VADUserStoppedSpeakingFrame):
         """Handle VAD user stopped speaking frame.
@@ -457,24 +659,33 @@ class UltravoxRealtimeLLMService(LLMService):
             audio = await self._resampler.resample(audio, frame.sample_rate, self._sample_rate)
         await self._send(audio)
 
-    async def _send_user_text(self, text: str):
+    async def _send_user_text(self, text: str, *, urgency: str | None = None):
         """Send user text via Ultravox Realtime.
 
         Args:
             text: The text to send as user input.
+            urgency: When the agent should act on it — ``"soon"`` at the next
+                opportunity, ``"later"`` on a reply it makes anyway, so the
+                text is context rather than something to answer. Ultravox's own
+                default applies when omitted.
         """
         if not self._socket:
             return
-        await self._send({"type": "user_text_message", "text": text})
+        message: dict[str, Any] = {"type": "user_text_message", "text": text}
+        if urgency:
+            message["urgency"] = urgency
+        await self._send(message)
 
-    async def _update_output_medium(self, output_medium: str):
-        output_medium = output_medium.lower()
-        if output_medium == "audio":
-            output_medium = "voice"
-        if output_medium.lower() not in {"voice", "text"}:
+    async def _update_output_medium(self, output_medium: str | None):
+        # Known quirk: None is the default but setting it back to None
+        # doesn't actually take effect
+        medium = (output_medium or "").lower()
+        if medium == "audio":
+            medium = "voice"
+        if medium not in {"voice", "text"}:
             logger.warning(f"Unsupported Ultravox output medium: {output_medium}")
             return
-        await self._send({"type": "set_output_medium", "medium": output_medium})
+        await self._send({"type": "set_output_medium", "medium": medium})
 
     async def _send(self, content: bytes | dict[str, Any]):
         """Send content via the WebSocket connection.
@@ -493,7 +704,7 @@ class UltravoxRealtimeLLMService(LLMService):
         except Exception as e:
             if self._disconnecting or not self._socket:
                 return
-            await self.push_error("Ultravox websocket send error", e, fatal=True)
+            await self.push_error("Ultravox websocket send error", e, force_treat_as_permanent=True)
 
     #
     # response handling
@@ -503,47 +714,68 @@ class UltravoxRealtimeLLMService(LLMService):
         """Receive messages from the Ultravox Realtime WebSocket."""
         if not self._socket:
             return
-        async for message in self._socket:
-            try:
-                if isinstance(message, bytes):
-                    await self._handle_audio(message)
-                    continue
+        try:
+            async for message in self._socket:
+                try:
+                    if isinstance(message, bytes):
+                        await self._handle_audio(message)
+                        continue
 
-                data = json.loads(message)
-                match data.get("type"):
-                    case "state":
-                        if self._bot_responding and data.get("state") != "speaking":
-                            await self._handle_response_end()
-                    case "client_tool_invocation":
-                        await self._handle_tool_invocation(
-                            data.get("toolName"), data.get("invocationId"), data.get("parameters")
-                        )
-                    case "transcript":
-                        match data.get("role"):
-                            case "user":
-                                if not data.get("final"):
-                                    logger.warning(
-                                        "Unexpected non-final user transcript from Ultravox Realtime; ignoring."
+                    data = json.loads(message)
+                    match data.get("type"):
+                        case "state":
+                            if self._bot_responding and data.get("state") != "speaking":
+                                await self._handle_response_end()
+                        case "playback_clear_buffer":
+                            # Server signals that the user interrupted the bot
+                            # mid-speech and any buffered output audio should be
+                            # dropped. Broadcast InterruptionFrame so the assistant
+                            # aggregator records the message interrupted=True
+                            # (upstream) and BaseOutputTransport clears its audio
+                            # buffer (downstream). The subsequent "state" message
+                            # transitioning off "speaking" is what closes the
+                            # response via _handle_response_end; firing the
+                            # interruption first ensures the aggregator handles
+                            # InterruptionFrame before LLMFullResponseEndFrame.
+                            await self.broadcast_interruption()
+                        case "client_tool_invocation":
+                            await self._handle_tool_invocation(
+                                data.get("toolName"),
+                                data.get("invocationId"),
+                                data.get("parameters"),
+                            )
+                        case "transcript":
+                            match data.get("role"):
+                                case "user":
+                                    if not data.get("final"):
+                                        logger.warning(
+                                            "Unexpected non-final user transcript from Ultravox Realtime; ignoring."
+                                        )
+                                    else:
+                                        await self._handle_user_transcript(data.get("text"))
+                                case "agent":
+                                    await self._handle_agent_transcript(
+                                        data.get("medium"),
+                                        data.get("text"),
+                                        data.get("delta"),
+                                        data.get("final", False),
                                     )
-                                else:
-                                    await self._handle_user_transcript(data.get("text"))
-                            case "agent":
-                                await self._handle_agent_transcript(
-                                    data.get("medium"),
-                                    data.get("text"),
-                                    data.get("delta"),
-                                    data.get("final", False),
-                                )
-                            case _:
-                                logger.debug(
-                                    f"Received transcript with unknown role from Ultravox Realtime: {data}"
-                                )
-                    case _:
-                        logger.debug(f"Received unhandled Ultravox message: {data}")
-            except Exception as e:
-                if self._disconnecting or not self._socket:
-                    return
-                await self.push_error("Ultravox websocket receive error", e, fatal=True)
+                                case _:
+                                    logger.debug(
+                                        f"Received transcript with unknown role from Ultravox Realtime: {data}"
+                                    )
+                        case _:
+                            logger.debug(f"Received unhandled Ultravox message: {data}")
+                except Exception as e:
+                    if self._disconnecting or not self._socket:
+                        return
+                    await self.push_error(
+                        "Ultravox websocket receive error", e, force_treat_as_permanent=True
+                    )
+        except ConnectionClosed:
+            if self._disconnecting or not self._socket:
+                return
+            raise
 
     async def _handle_audio(self, audio: bytes):
         """Handle incoming audio bytes from Ultravox Realtime."""
@@ -567,6 +799,19 @@ class UltravoxRealtimeLLMService(LLMService):
     async def _handle_tool_invocation(
         self, tool_name: str, invocation_id: str, parameters: dict[str, Any]
     ):
+        # Ultravox freezes the conversation between client_tool_invocation
+        # and the matching client_tool_result. For functions registered
+        # with cancel_on_interruption=False the actual result won't be
+        # available for some time, so ship a placeholder result now to
+        # unfreeze the conversation. The real result will be injected
+        # later as user-side text from _handle_context.
+        if (
+            self._function_is_async(tool_name)
+            and invocation_id not in self._started_placeholder_sent
+        ):
+            await self._send_tool_result(invocation_id, _ASYNC_TOOL_STARTED_RESULT)
+            self._started_placeholder_sent.add(invocation_id)
+
         await self.run_function_calls(
             [
                 FunctionCallFromLLM(
@@ -592,15 +837,16 @@ class UltravoxRealtimeLLMService(LLMService):
     async def _handle_agent_transcript(
         self, medium: str, text: str | None, delta: str | None, final: bool
     ):
+        transcript = text or delta
         if medium == "voice":
             # In voice mode, audio is handled by _handle_audio(). Here we push
             # text transcripts of the audio for downstream consumers.
-            if (text or delta) and not final:
-                frame = LLMTextFrame(text=text or delta)
+            if transcript and not final:
+                frame = LLMTextFrame(text=transcript)
                 frame.append_to_context = False
                 await self.push_frame(frame)
             if delta:
-                tts_frame = TTSTextFrame(text=delta, aggregated_by=AggregationType.WORD)
+                tts_frame = TTSTextFrame(text=delta, text_type=TextType.WORD)
                 tts_frame.includes_inter_frame_spaces = True
                 await self.push_frame(tts_frame)
         elif medium == "text":
@@ -608,10 +854,10 @@ class UltravoxRealtimeLLMService(LLMService):
                 await self.stop_processing_metrics()
                 await self.push_frame(LLMFullResponseEndFrame())
                 self._bot_responding = None
-            elif text or delta:
+            elif transcript:
                 if not self._bot_responding:
                     await self.start_processing_metrics()
                     await self.stop_ttfb_metrics()
                     await self.push_frame(LLMFullResponseStartFrame())
                     self._bot_responding = "text"
-                await self.push_frame(LLMTextFrame(text=text or delta))
+                await self.push_frame(LLMTextFrame(text=transcript))

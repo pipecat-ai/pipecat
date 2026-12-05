@@ -10,8 +10,9 @@ This module provides reusable functionality for automatically compressing conver
 context when token limits are reached, enabling efficient long-running conversations.
 """
 
+import base64
 import json
-import warnings
+import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -25,6 +26,7 @@ from pipecat.processors.aggregators.llm_context import (
     LLMContextMessage,
     LLMSpecificMessage,
 )
+from pipecat.utils.deprecation import deprecated
 
 # Fallback timeout (seconds) used when summarization_timeout is None.
 DEFAULT_SUMMARIZATION_TIMEOUT = 120.0
@@ -33,6 +35,8 @@ DEFAULT_SUMMARIZATION_TIMEOUT = 120.0
 CHARS_PER_TOKEN = 4  # Industry-standard heuristic: 1 token ≈ 4 characters
 TOKEN_OVERHEAD_PER_MESSAGE = 10  # Estimated structural overhead per message
 IMAGE_TOKEN_ESTIMATE = 500  # Rough estimate for image content
+AUDIO_TOKENS_PER_SECOND = 32  # Gemini's rate for audio; OpenAI's is 10/s, so this errs high
+WAV_HEADER_BASE64_CHARS = 1024  # Base64 prefix decoded to read a WAV header
 SUMMARY_TOKEN_BUFFER = 0.8  # Keep summary at 80% of available space for safety
 MIN_SUMMARY_TOKENS = 100  # Minimum tokens to allocate for summary
 
@@ -131,8 +135,11 @@ class LLMAutoContextSummarizationConfig:
         max_context_tokens: Maximum allowed context size in tokens. When this
             limit is reached, summarization is triggered to compress the context.
             The tokens are calculated using the industry-standard approximation
-            of 1 token ≈ 4 characters. Set to ``None`` to disable token-based
-            triggering.
+            of 1 token ≈ 4 characters. This measures the context messages only:
+            the LLM service's ``system_instruction`` is sent on every inference
+            but is not part of the context, and summarization cannot compress
+            it. Size this limit against the model's window minus the
+            instruction. Set to ``None`` to disable token-based triggering.
         max_unsummarized_messages: Maximum number of new messages that can
             accumulate since the last summary before triggering a new
             summarization. This ensures regular compression even if token
@@ -164,9 +171,15 @@ class LLMAutoContextSummarizationConfig:
             and self.summary_config.target_context_tokens > self.max_context_tokens
         ):
             # Use 80% of max_context_tokens as a reasonable default
-            self.summary_config.target_context_tokens = int(self.max_context_tokens * 0.8)
+            self.summary_config.target_context_tokens = int(
+                self.max_context_tokens * SUMMARY_TOKEN_BUFFER
+            )
 
 
+@deprecated(
+    "`LLMContextSummarizationConfig` is deprecated since 0.0.104 and will be removed in 2.0.0. "
+    "Use `LLMAutoContextSummarizationConfig` instead."
+)
 @dataclass
 class LLMContextSummarizationConfig:
     """Configuration for context summarization behavior.
@@ -174,6 +187,7 @@ class LLMContextSummarizationConfig:
     .. deprecated:: 0.0.104
         Use :class:`LLMAutoContextSummarizationConfig` with a nested
         :class:`LLMContextSummaryConfig` instead.
+        Will be removed in 2.0.0.
 
         Example::
 
@@ -207,12 +221,6 @@ class LLMContextSummarizationConfig:
 
     def __post_init__(self):
         """Validate configuration parameters."""
-        warnings.warn(
-            "LLMContextSummarizationConfig is deprecated. "
-            "Use LLMAutoContextSummarizationConfig with a nested LLMContextSummaryConfig instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
         if self.max_context_tokens is None and self.max_unsummarized_messages is None:
             raise ValueError(
                 "At least one of max_context_tokens and max_unsummarized_messages must be set"
@@ -228,7 +236,7 @@ class LLMContextSummarizationConfig:
             and self.target_context_tokens > self.max_context_tokens
         ):
             # Use 80% of max_context_tokens as a reasonable default
-            self.target_context_tokens = int(self.max_context_tokens * 0.8)
+            self.target_context_tokens = int(self.max_context_tokens * SUMMARY_TOKEN_BUFFER)
 
         if self.max_unsummarized_messages is not None and self.max_unsummarized_messages < 1:
             raise ValueError("max_unsummarized_messages must be at least 1")
@@ -335,11 +343,9 @@ class LLMContextSummarizationUtil:
             context: LLM context to estimate.
 
         Returns:
-            Estimated total token count including:
-            - Message content (text, images)
-            - Tool calls and their arguments
-            - Tool results
-            - Structural overhead (TOKEN_OVERHEAD_PER_MESSAGE per message)
+            The estimated total token count, covering message content (text,
+            images and audio), tool calls and their arguments, tool results, and
+            ``TOKEN_OVERHEAD_PER_MESSAGE`` of structural overhead per message.
         """
         total = 0
 
@@ -369,6 +375,11 @@ class LLMContextSummarizationUtil:
                         elif item_type in ("image_url", "image"):
                             # Images are expensive, rough estimate
                             total += IMAGE_TOKEN_ESTIMATE
+                        # Audio content
+                        elif item_type == "input_audio":
+                            total += LLMContextSummarizationUtil._estimate_audio_tokens(
+                                item.get("input_audio")
+                            )
 
             # Tool calls
             if "tool_calls" in message:
@@ -387,6 +398,48 @@ class LLMContextSummarizationUtil:
                 total += TOKEN_OVERHEAD_PER_MESSAGE
 
         return total
+
+    @staticmethod
+    def _estimate_audio_tokens(input_audio: object) -> int:
+        """Estimate token count for an ``input_audio`` part from the audio's duration.
+
+        The duration is the payload's decoded size over the byte rate in its
+        WAV header. Only the header is decoded, since this runs over the whole
+        context on every LLM response. A part that isn't a readable WAV,
+        whatever its ``format`` says, counts as 0.
+
+        Args:
+            input_audio: The ``input_audio`` value of the content part.
+
+        Returns:
+            Estimated token count, ``AUDIO_TOKENS_PER_SECOND`` per second of audio.
+        """
+        data = input_audio.get("data") if isinstance(input_audio, dict) else None
+        if not isinstance(data, str):
+            return 0
+
+        try:
+            header = base64.b64decode(data[:WAV_HEADER_BASE64_CHARS])
+        except ValueError:
+            return 0
+
+        if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            return 0
+
+        offset = 12
+        while offset + 20 <= len(header):
+            chunk_id, chunk_size = struct.unpack_from("<4sI", header, offset)
+            if chunk_id == b"fmt ":
+                # Average bytes per second, 8 bytes into the chunk's data
+                (byte_rate,) = struct.unpack_from("<I", header, offset + 16)
+                if not byte_rate:
+                    return 0
+                # Size of the decoded payload, computed without decoding it
+                num_bytes = len(data) * 3 // 4 - data[-2:].count("=")
+                return num_bytes * AUDIO_TOKENS_PER_SECOND // byte_rate
+            offset += 8 + chunk_size + (chunk_size & 1)
+
+        return 0
 
     @staticmethod
     def _is_tool_message_pending(content: str) -> bool:
@@ -582,7 +635,7 @@ class LLMContextSummarizationUtil:
         )
 
     @staticmethod
-    def format_messages_for_summary(messages: list[dict]) -> str:
+    def format_messages_for_summary(messages: list[LLMContextMessage]) -> str:
         """Format messages as a transcript for summarization.
 
         Args:
@@ -617,7 +670,8 @@ class LLMContextSummarizationUtil:
             else:
                 text = str(content)
 
-            if text:
+            # A tool message's text is written once, as its TOOL_RESULT line below.
+            if text and role != "tool":
                 # Capitalize role for readability
                 formatted_role = role.upper()
                 transcript_parts.append(f"{formatted_role}: {text}")

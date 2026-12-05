@@ -11,6 +11,7 @@ import aiohttp
 from dotenv import load_dotenv
 from loguru import logger
 
+from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import (
     DataFrame,
     Frame,
@@ -20,9 +21,8 @@ from pipecat.frames.frames import (
     TextFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.sync_parallel_pipeline import FrameOrder, SyncParallelPipeline
-from pipecat.pipeline.task import PipelineTask
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.sentence import SentenceAggregator
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -34,6 +34,8 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
+from pipecat.transports.livekit.transport import LiveKitParams
+from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
 
@@ -82,7 +84,17 @@ class MonthPrepender(FrameProcessor):
 # We use lambdas to defer transport parameter creation until the transport
 # type is selected at runtime.
 transport_params = {
+    "eval": lambda: EvalTransportParams(
+        audio_in_enabled=True,
+        audio_out_enabled=True,
+    ),
     "daily": lambda: DailyParams(
+        audio_out_enabled=True,
+        video_out_enabled=True,
+        video_out_width=1024,
+        video_out_height=1024,
+    ),
+    "livekit": lambda: LiveKitParams(
         audio_out_enabled=True,
         video_out_enabled=True,
         video_out_width=1024,
@@ -101,10 +113,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     """Run the Calendar Month Narration bot using WebRTC transport.
 
     Args:
-        webrtc_connection: The WebRTC connection to use
-        room_name: Optional room name for display purposes
+        transport: The transport instance carrying the session.
+        runner_args: Arguments controlling how the runner starts the bot.
     """
-    logger.info(f"Starting bot")
+    logger.info("Starting bot")
 
     # Create an HTTP session for API calls
     async with aiohttp.ClientSession() as session:
@@ -113,7 +125,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         tts = CartesiaHttpTTSService(
             api_key=os.environ["CARTESIA_API_KEY"],
             settings=CartesiaHttpTTSService.Settings(
-                voice="71a7ad14-091c-4e8e-a314-022ece01c121",  # British Reading Lady
+                voice="86e30c1d-714b-4074-a1f2-1cb6b552fb49",
             ),
             # No need to aggregate by sentences (the default), as we already know we're getting full sentences
             # (Otherwise the service will unnecessarily wait for follow-up input to confirm the sentence is complete,
@@ -186,26 +198,29 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             frames.append(MonthFrame(month=month))
             frames.append(LLMContextFrame(LLMContext(messages)))
 
-        task = PipelineTask(
+        worker = PipelineWorker(
             pipeline,
             idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+            processor_unusable_policy=ProcessorUnusablePolicy.END,
         )
+
+        runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+
+        await runner.add_workers(worker)
 
         # Set up transport event handlers
         @transport.event_handler("on_client_connected")
         async def on_client_connected(transport, client):
-            logger.info(f"Client connected")
+            logger.info("Client connected")
             # Start the month narration once connected
-            await task.queue_frames(frames)
+            await worker.queue_frames(frames)
 
         @transport.event_handler("on_client_disconnected")
         async def on_client_disconnected(transport, client):
-            logger.info(f"Client disconnected")
-            await task.cancel()
+            logger.info("Client disconnected")
+            await runner.cancel()
 
-        # Run the pipeline
-        runner = PipelineRunner(handle_sigint=runner_args.handle_sigint)
-        await runner.run(task)
+        await runner.run()
 
 
 async def bot(runner_args: RunnerArguments):

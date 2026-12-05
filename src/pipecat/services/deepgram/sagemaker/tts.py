@@ -20,17 +20,34 @@ from typing import Any
 
 from loguru import logger
 
+from pipecat.processors.frame_processor import FrameProcessorSetup
+
+try:
+    from aws_sdk_sagemaker_runtime_http2.models import ResponseStreamEventPayloadPart
+except ModuleNotFoundError as e:
+    logger.error(f"Exception: {e}")
+    logger.error(
+        'In order to use Deepgram on SageMaker, you need to `uv add "pipecat-ai[sagemaker]"`.'
+    )
+    raise ImportError(f"Missing module: {e}") from e
+
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
-    StartFrame,
     TTSAudioRawFrame,
+    TTSStoppedFrame,
 )
-from pipecat.services.aws.sagemaker.bidi_client import SageMakerBidiClient
+from pipecat.services.aws.sagemaker.bidi_client import (
+    SageMakerBidiClient,
+    SageMakerBidiSessionError,
+    classify_sagemaker_bidi_error,
+)
+from pipecat.services.deepgram.tts import format_deepgram_pronunciation
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
 
 
@@ -89,6 +106,7 @@ class DeepgramSageMakerTTSService(TTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=DeepgramSageMakerTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             sample_rate: Audio sample rate in Hz. If None, uses the value from StartFrame.
             encoding: Audio encoding format. Defaults to "linear16".
@@ -112,7 +130,7 @@ class DeepgramSageMakerTTSService(TTSService):
         super().__init__(
             sample_rate=sample_rate,
             push_start_frame=True,
-            push_stop_frames=True,
+            push_stop_frames=False,
             pause_frame_processing=True,
             append_trailing_space=True,
             settings=default_settings,
@@ -126,6 +144,21 @@ class DeepgramSageMakerTTSService(TTSService):
         self._client: SageMakerBidiClient | None = None
         self._response_task: asyncio.Task | None = None
 
+    @classmethod
+    def format_pronunciation(cls, word: str, ipa: str) -> str | None:
+        """Render a pronunciation as a Deepgram inline pronunciation object.
+
+        See :func:`~pipecat.services.deepgram.tts.format_deepgram_pronunciation`.
+
+        Args:
+            word: The word being pronounced.
+            ipa: The pronunciation, in IPA.
+
+        Returns:
+            The inline object, or None when the pronunciation cannot be used.
+        """
+        return format_deepgram_pronunciation(word, ipa)
+
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
@@ -134,14 +167,30 @@ class DeepgramSageMakerTTSService(TTSService):
         """
         return True
 
-    async def start(self, frame: StartFrame):
-        """Start the Deepgram SageMaker TTS service.
+    @property
+    def supports_processing_metrics(self) -> bool:
+        """Whether this service has a meaningful processing-time metric.
+
+        False: the SageMaker endpoint is driven over a bidirectional HTTP/2
+        stream, so ``run_tts`` sends the text and returns while audio arrives
+        on the receive task — the same handoff the websocket services make,
+        over a different transport.
+        """
+        return False
+
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: The start frame containing initialization parameters.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         await self._connect()
+
+    async def cleanup(self):
+        """Clean up the Deepgram SageMaker TTS service."""
+        await super().cleanup()
+        await self._disconnect()
 
     async def stop(self, frame: EndFrame):
         """Stop the Deepgram SageMaker TTS service.
@@ -160,6 +209,10 @@ class DeepgramSageMakerTTSService(TTSService):
         """
         await super().cancel(frame)
         await self._disconnect()
+
+    def _classify_error(self, exception: Exception) -> ErrorCategory | None:
+        """Classify SageMaker session failures, which carry no HTTP status attribute."""
+        return classify_sagemaker_bidi_error(exception)
 
     async def _connect(self):
         """Connect to the SageMaker endpoint and start the BiDi session.
@@ -190,7 +243,13 @@ class DeepgramSageMakerTTSService(TTSService):
             await self._call_event_handler("on_connected")
 
         except Exception as e:
-            await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
+            # Nothing reconnects after a failed session start, so the service
+            # can't do any more work in this session.
+            await self.push_error(
+                error_msg=f"Unknown error occurred: {e}",
+                exception=e,
+                force_treat_as_permanent=isinstance(e, SageMakerBidiSessionError),
+            )
             await self._call_event_handler("on_connection_error", str(e))
 
     async def _disconnect(self):
@@ -200,7 +259,7 @@ class DeepgramSageMakerTTSService(TTSService):
         and closes the BiDi session. Safe to call multiple times.
         """
         if self._client and self._client.is_active:
-            logger.debug("Disconnecting from Deepgram TTS on SageMaker...")
+            logger.debug(f"{self}: Disconnecting from Deepgram TTS on SageMaker...")
 
             try:
                 await self._client.send_json({"type": "Close"})
@@ -255,7 +314,7 @@ class DeepgramSageMakerTTSService(TTSService):
                 if result is None:
                     break
 
-                if hasattr(result, "value") and hasattr(result.value, "bytes_"):
+                if isinstance(result, ResponseStreamEventPayloadPart):
                     if result.value.bytes_:
                         payload = result.value.bytes_
 
@@ -269,6 +328,11 @@ class DeepgramSageMakerTTSService(TTSService):
                                 logger.trace(f"Received metadata: {parsed}")
                             elif msg_type == "Flushed":
                                 logger.trace(f"Received Flushed: {parsed}")
+                                ctx_id = self.get_active_audio_context_id()
+                                await self.append_to_audio_context(
+                                    ctx_id, TTSStoppedFrame(context_id=ctx_id)
+                                )
+                                await self.remove_audio_context(ctx_id)
                             elif msg_type == "Cleared":
                                 logger.trace(f"Received Cleared: {parsed}")
                             elif msg_type == "Warning":
@@ -336,7 +400,6 @@ class DeepgramSageMakerTTSService(TTSService):
             Frame: TTSStartedFrame, then None (audio comes asynchronously via
             the response processor).
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
         if self._client is None:
             logger.warning(f"{self}: client unavailable, skipping TTS")
             yield ErrorFrame(error="client unavailable")

@@ -10,6 +10,7 @@ This module provides a real-time STT service that integrates with Mistral's
 Voxtral Realtime transcription API using the Mistral SDK's RealtimeConnection.
 """
 
+import inspect
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any, cast
@@ -21,18 +22,18 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InterimTranscriptionFrame,
-    StartFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.settings import STTSettings, assert_given
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import MISTRAL_TTFS_P99
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
+from pipecat.utils.types import assert_given
 
 try:
     from mistralai.client import Mistral
@@ -47,8 +48,12 @@ try:
     from mistralai.extra.realtime import RealtimeConnection, UnknownRealtimeEvent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error("In order to use Mistral STT, you need to `pip install pipecat-ai[mistral]`.")
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use Mistral STT, you need to `uv add "pipecat-ai[mistral]"`.')
+    raise ImportError(f"Missing module: {e}") from e
+
+# Voxtral realtime models that do not accept a session-level language hint.
+# voxtral-mini-transcribe-realtime-3 and later document `language` support.
+_MODELS_WITHOUT_LANGUAGE_SUPPORT = frozenset({"voxtral-mini-transcribe-realtime-2602"})
 
 
 @dataclass
@@ -57,7 +62,9 @@ class MistralSTTSettings(STTSettings):
 
     Parameters:
         model: STT model identifier.
-        language: Language hint for transcription.
+        language: Language hint for transcription. Requires a model that
+            supports language hints (e.g. voxtral-mini-transcribe-realtime-3)
+            and mistralai>=3.7.0.
     """
 
     pass
@@ -143,13 +150,13 @@ class MistralSTTService(STTService):
         """
         return True
 
-    async def start(self, frame: StartFrame):
-        """Start the STT service and establish connection.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: Frame indicating service should start.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         await self._connect()
 
     async def stop(self, frame: EndFrame):
@@ -170,6 +177,11 @@ class MistralSTTService(STTService):
         await super().cancel(frame)
         await self._disconnect()
 
+    async def cleanup(self):
+        """Clean up resources, closing the connection and cancelling tasks."""
+        await super().cleanup()
+        await self._disconnect()
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames and handle speech events.
 
@@ -181,7 +193,6 @@ class MistralSTTService(STTService):
 
         if isinstance(frame, VADUserStartedSpeakingFrame):
             self._accumulated_text = ""
-            await self._start_metrics()
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             if self._connection and not self._connection.is_closed:
                 await self._connection.flush_audio()
@@ -208,10 +219,6 @@ class MistralSTTService(STTService):
         await self._connection.send_audio(audio)
         yield None
 
-    async def _start_metrics(self):
-        """Start performance metrics collection for transcription processing."""
-        await self.start_processing_metrics()
-
     async def _connect(self):
         """Establish a connection to the Mistral Realtime API."""
         try:
@@ -225,11 +232,30 @@ class MistralSTTService(STTService):
             model = assert_given(self._settings.model)
             if model is None:
                 raise ValueError("Mistral STT model must be specified")
-            self._connection = await self._client.audio.realtime.connect(
-                model=model,
-                audio_format=audio_format,
-                target_streaming_delay_ms=self._target_streaming_delay_ms,
-            )
+
+            connect_kwargs: dict[str, Any] = {
+                "model": model,
+                "audio_format": audio_format,
+                "target_streaming_delay_ms": self._target_streaming_delay_ms,
+            }
+
+            if self._settings.language:
+                if model in _MODELS_WITHOUT_LANGUAGE_SUPPORT:
+                    logger.warning(
+                        f"{self}: model {model} does not support a language hint; "
+                        "ignoring the language setting"
+                    )
+                elif (
+                    "language" in inspect.signature(self._client.audio.realtime.connect).parameters
+                ):
+                    connect_kwargs["language"] = str(self._settings.language).split("-")[0].lower()
+                else:
+                    logger.warning(
+                        f"{self}: language hint requires mistralai>=3.7.0; "
+                        "the installed SDK does not support it"
+                    )
+
+            self._connection = await self._client.audio.realtime.connect(**connect_kwargs)
 
             self._receive_task = self.create_task(
                 self._receive_events(), name="mistral_stt_receive"
@@ -278,6 +304,10 @@ class MistralSTTService(STTService):
 
                 elif isinstance(event, TranscriptionStreamDone):
                     if event.text:
+                        # Report usage before the transcription frame so
+                        # tracing can attach it to the STT span the frame
+                        # closes.
+                        await self.emit_stt_usage_metrics()
                         await self.push_frame(
                             TranscriptionFrame(
                                 event.text,
@@ -287,7 +317,6 @@ class MistralSTTService(STTService):
                             )
                         )
                         await self._handle_transcription(event.text, True, self._detected_language)
-                    await self.stop_processing_metrics()
                     self._accumulated_text = ""
 
                 elif isinstance(event, TranscriptionStreamLanguage):

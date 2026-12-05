@@ -34,40 +34,13 @@ def _model_manager_ref_count(manager, key: str) -> int:
         return entry[1] if entry else 0
 
 
-class MockProcessor:
-    """A lightweight mock for AIC ProcessorAsync that mimics real behavior."""
-
-    def __init__(self):
-        self.processor_ctx = MockProcessorContext()
-        self.vad_ctx = MockVadContext()
-
-    def get_processor_context(self):
-        return self.processor_ctx
-
-    def get_vad_context(self):
-        return self.vad_ctx
-
-    async def process_async(self, audio_array):
-        # Return a copy of the input (simulating passthrough)
-        return audio_array.copy()
-
-
-class MockProcessorContext:
-    """A lightweight mock for AIC ProcessorContext."""
-
-    def __init__(self):
-        self.parameters_set: list[tuple] = []
-        self.reset_called = False
-        self._output_delay = 0
-
-    def get_output_delay(self):
-        return self._output_delay
-
-    def set_parameter(self, param, value):
-        self.parameters_set.append((param, value))
-
-    def reset(self):
-        self.reset_called = True
+from tests.aic_mocks import (  # noqa: E402
+    MockModel,
+    MockProcessorContext,
+)
+from tests.aic_mocks import (
+    MockProcessorAsync as MockProcessor,
+)
 
 
 class UnsupportedEnhancementProcessorContext(MockProcessorContext):
@@ -84,39 +57,6 @@ class UnsupportedEnhancementProcessorContext(MockProcessorContext):
             self.enhancement_attempts += 1
             raise self._error_type("EnhancementLevel out of range")
         super().set_parameter(param, value)
-
-
-class MockVadContext:
-    """A lightweight mock for AIC VadContext."""
-
-    def __init__(self, speech_detected: bool = False):
-        self.speech_detected = speech_detected
-        self.parameters_set: list[tuple] = []
-
-    def is_speech_detected(self) -> bool:
-        return self.speech_detected
-
-    def set_parameter(self, param, value):
-        self.parameters_set.append((param, value))
-
-
-class MockModel:
-    """A lightweight mock for AIC Model."""
-
-    def __init__(self, model_id: str = "test-model"):
-        self._model_id = model_id
-        self._optimal_num_frames = 160
-        self._optimal_sample_rate = 16000
-
-    def get_optimal_num_frames(self, sample_rate: int):
-        """Return optimal number of frames for the given sample rate."""
-        return self._optimal_num_frames
-
-    def get_id(self):
-        return self._model_id
-
-    def get_optimal_sample_rate(self):
-        return self._optimal_sample_rate
 
 
 @unittest.skipUnless(HAS_AIC_SDK, "aic-sdk not installed")
@@ -282,7 +222,6 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
             mock_config_cls.optimal.assert_called_once()
             mock_processor_cls.assert_called_once()
             self.assertIsNotNone(filter_instance._processor_ctx)
-            self.assertIsNotNone(filter_instance._vad_ctx)
 
     async def test_start_applies_initial_bypass_parameter(self):
         """Test that start applies bypass parameter."""
@@ -351,10 +290,9 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
             await filter_instance.stop()
 
         mock_release.assert_called_once_with(cache_key)
-        self.assertTrue(self.mock_processor.processor_ctx.reset_called)
+        self.assertTrue(self.mock_processor.terminated)
         self.assertIsNone(filter_instance._processor)
         self.assertIsNone(filter_instance._processor_ctx)
-        self.assertIsNone(filter_instance._vad_ctx)
         self.assertIsNone(filter_instance._model)
         self.assertIsNone(filter_instance._model_cache_key)
         self.assertFalse(filter_instance._aic_ready)
@@ -487,7 +425,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         self.assertIn("model_download_dir", str(ctx2.exception))
 
     async def test_start_processor_init_failure(self):
-        """Test start() when ProcessorAsync raises: exception logged, _aic_ready False."""
+        """Test start() when ProcessorAsync raises: the error is raised, _aic_ready False."""
         filter_instance = self._create_filter_with_mocks()
 
         with (
@@ -501,10 +439,14 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
             mock_manager_cls.acquire = AsyncMock(return_value=(self.mock_model, "test-key"))
             mock_config_cls.optimal.return_value = MagicMock()
 
-            await filter_instance.start(16000)
+            with self.assertRaises(RuntimeError):
+                await filter_instance.start(16000)
 
         self.assertIsNone(filter_instance._processor)
         self.assertFalse(filter_instance._aic_ready)
+
+        audio = np.random.randint(-32768, 32767, size=160, dtype=np.int16).tobytes()
+        self.assertEqual(await filter_instance.filter(audio), audio)
 
     async def test_start_skips_unsupported_enhancement_level_after_first_attempt(self):
         """Test unsupported enhancement_level is attempted once and then skipped."""
@@ -651,47 +593,82 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(output_audio), 320)  # 1 frame
         self.assertEqual(len(filter_instance._audio_buffer), 180)  # 90 samples * 2 bytes
 
-    async def test_get_vad_context_before_start(self):
-        """Test that get_vad_context raises before start."""
+    async def test_filter_passes_audio_through_after_stop(self):
+        """Test a late chunk after stop is passed through instead of erroring."""
         filter_instance = self._create_filter_with_mocks()
+        await self._start_filter_with_mocks(filter_instance)
+        await filter_instance.stop()
 
-        with self.assertRaises(RuntimeError) as context:
-            filter_instance.get_vad_context()
+        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
+        input_audio = samples.tobytes()
 
-        self.assertIn("not initialized", str(context.exception))
+        self.assertEqual(await filter_instance.filter(input_audio), input_audio)
 
-    async def test_get_vad_context_after_start(self):
-        """Test that get_vad_context returns context after start."""
+    async def test_filter_raises_processing_error_then_passes_audio_through(self):
+        """Test a processing error is raised and later audio passes through."""
         filter_instance = self._create_filter_with_mocks()
         await self._start_filter_with_mocks(filter_instance)
 
-        vad_ctx = filter_instance.get_vad_context()
+        calls = 0
 
-        self.assertEqual(vad_ctx, self.mock_processor.vad_ctx)
+        async def failing_process_async(audio_array):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise aic_sdk.ProcessingNotAllowedError("license rejected")
+            return audio_array.copy()
 
-    async def test_create_vad_analyzer(self):
-        """Test create_vad_analyzer returns analyzer with factory."""
+        self.mock_processor.process_async = failing_process_async
+
+        # 3 complete blocks + 50 samples: block 1 is enhanced, block 2 fails.
+        samples = np.random.randint(-32768, 32767, size=530, dtype=np.int16)
+        input_audio = samples.tobytes()
+
+        with self.assertRaises(aic_sdk.ProcessingNotAllowedError):
+            await filter_instance.filter(input_audio)
+
+        self.assertEqual(len(filter_instance._audio_buffer), 0)
+        self.assertFalse(filter_instance._aic_ready)
+
+        later_audio = np.random.randint(-32768, 32767, size=100, dtype=np.int16).tobytes()
+        self.assertEqual(await filter_instance.filter(later_audio), later_audio)
+        self.assertEqual(calls, 2)
+
+    async def test_restart_after_processing_error_reenables_enhancement(self):
+        """Test stop() then start() turns enhancement back on after a processing error."""
         filter_instance = self._create_filter_with_mocks()
+        tap_calls = 0
 
-        analyzer = filter_instance.create_vad_analyzer()
+        def tap(block, sample_rate):
+            nonlocal tap_calls
+            tap_calls += 1
 
-        self.assertIsNotNone(analyzer)
-        # Factory should be set
-        self.assertIsNotNone(analyzer._vad_context_factory)
+        filter_instance.set_pre_process_tap(tap)
+        await self._start_filter_with_mocks(filter_instance)
 
-    async def test_create_vad_analyzer_with_params(self):
-        """Test create_vad_analyzer with custom parameters."""
-        filter_instance = self._create_filter_with_mocks()
+        async def failing_process_async(audio_array):
+            raise aic_sdk.ProcessingNotAllowedError("license rejected")
 
-        analyzer = filter_instance.create_vad_analyzer(
-            speech_hold_duration=0.1,
-            minimum_speech_duration=0.05,
-            sensitivity=8.0,
-        )
+        self.mock_processor.process_async = failing_process_async
+        block = np.random.randint(-32768, 32767, size=160, dtype=np.int16).tobytes()
+        with self.assertRaises(aic_sdk.ProcessingNotAllowedError):
+            await filter_instance.filter(block)
+        self.assertFalse(filter_instance._aic_ready)
 
-        self.assertEqual(analyzer._pending_speech_hold_duration, 0.1)
-        self.assertEqual(analyzer._pending_minimum_speech_duration, 0.05)
-        self.assertEqual(analyzer._pending_sensitivity, 8.0)
+        # Passing through: neither the SDK nor the tap sees audio.
+        tap_calls = 0
+        self.assertEqual(await filter_instance.filter(block), block)
+        self.assertEqual(tap_calls, 0)
+
+        await filter_instance.stop()
+        self.mock_processor = MockProcessor()
+        await self._start_filter_with_mocks(filter_instance)
+        self.assertTrue(filter_instance._aic_ready)
+
+        output = await filter_instance.filter(block)
+        self.assertEqual(len(output), len(block))
+        self.assertEqual(len(self.mock_processor.process_calls), 1)
+        self.assertEqual(tap_calls, 1)
 
     async def test_multiple_start_stop_cycles(self):
         """Test multiple start/stop cycles."""
@@ -825,6 +802,70 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
             self.AICFilter(license_key="test-key", model_id="test-model")
 
             mock_set_sdk_id.assert_called_once_with(6)
+
+    async def test_apply_bypass_noop_without_processor_ctx(self):
+        """_apply_bypass returns early when the processor context isn't initialized."""
+        filter_instance = self._create_filter_with_mocks()
+        self.assertIsNone(filter_instance._processor_ctx)
+        # Must not raise.
+        filter_instance._apply_bypass()
+
+    async def test_filter_enable_frame_swallows_set_parameter_exception(self):
+        """process_frame logs and continues if _apply_bypass / _apply_enhancement_level raises."""
+        filter_instance = self._create_filter_with_mocks(enhancement_level=0.5)
+        await self._start_filter_with_mocks(filter_instance)
+        # Force the bypass path to raise; process_frame must swallow it.
+        with patch.object(filter_instance, "_apply_bypass", side_effect=RuntimeError("boom")):
+            await filter_instance.process_frame(self.FilterEnableFrame(enable=True))
+        # Filter state still updated to reflect the requested enable.
+        self.assertFalse(filter_instance._bypass)
+
+    async def test_tap_receives_blocks_before_enhancement(self):
+        """The tap gets each normalized block and the sample rate before process_async."""
+        filter_instance = self._create_filter_with_mocks()
+
+        async def enhancing_process_async(audio_array):
+            return audio_array * 0.5
+
+        self.mock_processor.process_async = enhancing_process_async
+        calls = []
+        filter_instance.set_pre_process_tap(lambda block, rate: calls.append((block.copy(), rate)))
+        await self._start_filter_with_mocks(filter_instance)
+
+        samples = np.random.randint(-32768, 32767, size=320, dtype=np.int16)
+        await filter_instance.filter(samples.tobytes())
+
+        self.assertEqual([rate for _, rate in calls], [16000, 16000])
+        expected = samples.astype(np.float32) / 32768.0
+        np.testing.assert_allclose(np.concatenate([block for block, _ in calls]), expected)
+
+    async def test_tap_removed_with_none(self):
+        """Setting the tap to None stops the calls."""
+        filter_instance = self._create_filter_with_mocks()
+        calls = []
+        filter_instance.set_pre_process_tap(lambda block, rate: calls.append(rate))
+        await self._start_filter_with_mocks(filter_instance)
+
+        filter_instance.set_pre_process_tap(None)
+        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
+        await filter_instance.filter(samples.tobytes())
+
+        self.assertEqual(calls, [])
+
+    async def test_tap_kept_across_stop_and_start(self):
+        """stop() keeps the tap, because the caller that sets it also removes it."""
+        filter_instance = self._create_filter_with_mocks()
+        calls = []
+        filter_instance.set_pre_process_tap(lambda block, rate: calls.append(rate))
+        await self._start_filter_with_mocks(filter_instance)
+        await filter_instance.stop()
+
+        self.mock_processor = MockProcessor()
+        await self._start_filter_with_mocks(filter_instance)
+        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
+        await filter_instance.filter(samples.tobytes())
+
+        self.assertEqual(calls, [16000])
 
 
 if __name__ == "__main__":

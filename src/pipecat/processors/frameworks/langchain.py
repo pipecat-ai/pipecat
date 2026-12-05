@@ -21,8 +21,8 @@ try:
     from langchain_core.messages import AIMessageChunk
     from langchain_core.runnables import Runnable
 except ModuleNotFoundError as e:
-    logger.error("In order to use Langchain, you need to `pip install pipecat-ai[langchain]`. ")
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use Langchain, you need to `uv add "pipecat-ai[langchain]"`. ')
+    raise ImportError(f"Missing module: {e}") from e
 
 
 class LangchainProcessor(FrameProcessor):
@@ -98,10 +98,7 @@ class LangchainProcessor(FrameProcessor):
             case str():
                 return text
             case AIMessageChunk():
-                # `content` is `str | list[...]` (multi-modal); stringify if
-                # it's a list, since downstream consumers want plain text.
-                content = text.content
-                return content if isinstance(content, str) else str(content)
+                return text.text
             case _:
                 return ""
 

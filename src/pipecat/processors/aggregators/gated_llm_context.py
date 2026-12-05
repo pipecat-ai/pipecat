@@ -45,7 +45,7 @@ class GatedLLMContextAggregator(FrameProcessor):
         if isinstance(frame, StartFrame):
             await self.push_frame(frame)
             await self._start()
-        if isinstance(frame, (EndFrame, CancelFrame)):
+        elif isinstance(frame, (EndFrame, CancelFrame)):
             await self._stop()
             await self.push_frame(frame)
         elif isinstance(frame, LLMContextFrame):
@@ -56,6 +56,11 @@ class GatedLLMContextAggregator(FrameProcessor):
                 self._last_context_frame = frame
         else:
             await self.push_frame(frame, direction)
+
+    async def cleanup(self):
+        """Release resources held by the aggregator."""
+        await super().cleanup()
+        await self._stop()
 
     async def _start(self):
         """Start the gate task handler."""

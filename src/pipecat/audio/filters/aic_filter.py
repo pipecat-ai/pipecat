@@ -16,6 +16,7 @@ Classes:
 """
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
 
@@ -26,13 +27,18 @@ from aic_sdk import (
     ProcessorAsync,
     ProcessorConfig,
     ProcessorParameter,
-    set_sdk_id,
+    # Exported at runtime but absent from aic-sdk's type stub.
+    set_sdk_id,  # type: ignore[attr-defined]
 )
 from loguru import logger
 
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
-from pipecat.audio.vad.aic_vad import AICVADAnalyzer
 from pipecat.frames.frames import FilterControlFrame, FilterEnableFrame
+
+# Telemetry identifier registered with the AIC SDK; identifies pipecat to the
+# vendor's usage pipeline. Kept private (leading underscore) to avoid making it
+# accidental public API.
+_AIC_SDK_PIPECAT_ID = 6
 
 
 class AICModelManager:
@@ -239,8 +245,8 @@ class AICFilter(BaseAudioFilter):
             ValueError: If neither model_id nor model_path is provided, or if
                 enhancement_level is out of range.
         """
-        # Set SDK ID for telemetry identification (6 = pipecat)
-        set_sdk_id(6)
+        # Set SDK ID for telemetry identification.
+        set_sdk_id(_AIC_SDK_PIPECAT_ID)
 
         if model_id is None and model_path is None:
             raise ValueError(
@@ -272,66 +278,16 @@ class AICFilter(BaseAudioFilter):
             32768.0  # 2^15, for normalizing int16 (-32768 to 32767) to float32 (-1.0 to 1.0)
         )
 
-        # AIC SDK objects; model is shared via AICModelManager
+        # AIC SDK objects; models are shared via AICModelManager
         self._model_cache_key: str | None = None
         self._model = None
         self._processor = None
         self._processor_ctx = None
-        self._vad_ctx = None
+        self._pre_process_tap: Callable[[np.ndarray, int], None] | None = None
 
         # Pre-allocated buffers (resized in start() once frames_per_block is known)
-        self._in_f32 = None
-        self._out_i16 = None
-
-    def get_vad_context(self):
-        """Return the VAD context once the processor exists.
-
-        Returns:
-            The VadContext instance bound to the underlying processor.
-            Raises RuntimeError if the processor has not been initialized.
-        """
-        if self._vad_ctx is None:
-            raise RuntimeError("AIC processor not initialized yet. Call start(sample_rate) first.")
-        return self._vad_ctx
-
-    def create_vad_analyzer(
-        self,
-        *,
-        speech_hold_duration: float | None = None,
-        minimum_speech_duration: float | None = None,
-        sensitivity: float | None = None,
-    ):
-        """Return an analyzer that will lazily instantiate the AIC VAD when ready.
-
-        AIC VAD parameters:
-          - speech_hold_duration:
-              How long VAD continues detecting after speech ends (in seconds).
-              Range: 0.0 to 100x model window length, Default (SDK): 0.05s
-          - minimum_speech_duration:
-              Minimum duration of speech required before VAD reports speech detected
-              (in seconds). Range: 0.0 to 1.0, Default (SDK): 0.0s
-          - sensitivity:
-              Energy threshold sensitivity. Energy threshold = 10 ** (-sensitivity).
-              Range: 1.0 to 15.0, Default (SDK): 6.0
-
-        Args:
-            speech_hold_duration: Optional speech hold duration to configure on the VAD.
-                If None, SDK default (0.05s) is used.
-            minimum_speech_duration: Optional minimum speech duration before VAD reports
-                speech detected. If None, SDK default (0.0s) is used.
-            sensitivity: Optional sensitivity (energy threshold) to configure on the VAD.
-                Range: 1.0 to 15.0. If None, SDK default (6.0) is used.
-
-        Returns:
-            A lazily-initialized AICVADAnalyzer that will bind to the VAD context
-            once the filter's processor has been created (after start(sample_rate)).
-        """
-        return AICVADAnalyzer(
-            vad_context_factory=lambda: self.get_vad_context(),
-            speech_hold_duration=speech_hold_duration,
-            minimum_speech_duration=minimum_speech_duration,
-            sensitivity=sensitivity,
-        )
+        self._in_f32: np.ndarray | None = None
+        self._out_i16: np.ndarray | None = None
 
     def _apply_enhancement_level(self):
         """Apply enhancement_level if configured and supported by the active model."""
@@ -353,8 +309,30 @@ class AICFilter(BaseAudioFilter):
 
         self._processor_ctx.set_parameter(ProcessorParameter.Bypass, 1.0 if self._bypass else 0.0)
 
+    def set_pre_process_tap(self, tap: Callable[[np.ndarray, int], None] | None):
+        """Set a callable that receives the input audio before enhancement.
+
+        The filter calls ``tap(block, sample_rate)`` with each float32 block,
+        normalized to the range -1 to +1, before it enhances the block. The
+        filter writes each new block into the same buffer, so the tap must copy
+        the data that it keeps. The filter does not remove the tap when it
+        stops. The caller that sets the tap must also remove it.
+
+        The tap gets no audio when the enhancement processor fails to
+        initialize, or after it fails while processing, because the filter then
+        passes audio through unchanged until it is started again.
+
+        Args:
+            tap: The callable to call for each block, or None to remove the tap.
+        """
+        self._pre_process_tap = tap
+
     async def start(self, sample_rate: int):
         """Initialize the filter with the transport's sample rate.
+
+        If the enhancement processor can't be created (for example, a rejected
+        license key), the error is raised and :meth:`filter` passes audio
+        through unchanged until the filter is started again.
 
         Args:
             sample_rate: The sample rate of the input transport in Hz.
@@ -371,11 +349,11 @@ class AICFilter(BaseAudioFilter):
             model_download_dir=self._model_download_dir,
         )
 
-        # Get optimal frames for this sample rate
-        self._frames_per_block = self._model.get_optimal_num_frames(self._sample_rate)
+        # Get optimal block size for this sample rate
+        self._frames_per_block = self._model.get_optimal_block_size(self._sample_rate)
 
         # Allocate processing buffers now that we know the block size
-        self._in_f32 = np.zeros((1, self._frames_per_block), dtype=np.float32)
+        self._in_f32 = np.zeros(self._frames_per_block, dtype=np.float32)
         self._out_i16 = np.zeros(self._frames_per_block, dtype=np.int16)
 
         # Create configuration
@@ -384,29 +362,20 @@ class AICFilter(BaseAudioFilter):
             sample_rate=self._sample_rate,
         )
 
-        # Create async processor
-        try:
-            self._processor = ProcessorAsync(self._model, self._license_key, config)
-        except Exception as e:  # noqa: BLE001 - surfacing SDK initialization errors
-            logger.error(f"AIC model initialization failed: {e}")
-            self._processor = None
+        # Create async processor. If this raises, _aic_ready stays False and
+        # filter() passes audio through.
+        self._processor = ProcessorAsync(self._model, self._license_key, config)
+        self._aic_ready = True
 
-        self._aic_ready = self._processor is not None
-
-        if not self._aic_ready:
-            logger.debug(f"ai-coustics filter is not ready.")
-            return
-
-        # Get contexts for parameter control and VAD
-        self._processor_ctx = self._processor.get_processor_context()
-        self._vad_ctx = self._processor.get_vad_context()
+        # Get context for parameter control
+        self._processor_ctx = self._processor.get_context()
 
         # Apply initial control parameters
         self._apply_bypass()
         self._apply_enhancement_level()
 
         # Log processor information
-        logger.debug(f"ai-coustics filter started:")
+        logger.debug("ai-coustics filter started:")
         logger.debug(f"  Model ID: {self._model.get_id()}")
         logger.debug(f"  Sample rate: {self._sample_rate} Hz")
         logger.debug(f"  Frames per chunk: {self._frames_per_block}")
@@ -416,34 +385,36 @@ class AICFilter(BaseAudioFilter):
             logger.debug("  Enhancement level not configured; using the model's default behavior.")
         logger.debug(f"  Optimal sample rate: {self._model.get_optimal_sample_rate()} Hz")
         logger.debug(
-            f"  Optimal number of frames for {self._sample_rate} Hz: "
-            f"{self._model.get_optimal_num_frames(self._sample_rate)}"
+            f"  Optimal block size for {self._sample_rate} Hz: "
+            f"{self._model.get_optimal_block_size(self._sample_rate)}"
         )
         logger.debug(
-            f"  Output delay: {self._processor_ctx.get_output_delay()} samples "
-            f"({self._processor_ctx.get_output_delay() / self._sample_rate * 1000:.2f}ms)"
+            f"  Audio delay: {self._processor_ctx.get_audio_delay()} samples "
+            f"({self._processor_ctx.get_audio_delay() / self._sample_rate * 1000:.2f}ms)"
         )
 
     async def stop(self):
-        """Clean up the AIC processor when stopping.
+        """Terminate the AIC sessions and release the models when stopping.
 
         Returns:
             None
         """
-        try:
-            if self._processor_ctx is not None:
-                self._processor_ctx.reset()
-        finally:
-            self._processor = None
-            self._processor_ctx = None
-            self._vad_ctx = None
-            self._model = None
-            self._aic_ready = False
-            self._audio_buffer.clear()
+        # Terminate independently so one failure doesn't strand the other session.
+        if self._processor is not None:
+            try:
+                await self._processor.terminate_session_async()
+            except Exception as e:  # noqa: BLE001 - teardown is best-effort
+                logger.debug(f"AIC processor session termination failed: {e}")
 
-            if self._model_cache_key is not None:
-                AICModelManager.release(self._model_cache_key)
-                self._model_cache_key = None
+        self._processor = None
+        self._processor_ctx = None
+        self._model = None
+        self._aic_ready = False
+        self._audio_buffer.clear()
+
+        if self._model_cache_key is not None:
+            AICModelManager.release(self._model_cache_key)
+            self._model_cache_key = None
 
     async def process_frame(self, frame: FilterControlFrame):
         """Process control frames to enable/disable filtering.
@@ -467,7 +438,10 @@ class AICFilter(BaseAudioFilter):
         """Apply AIC enhancement to audio data.
 
         Buffers incoming audio and processes it in chunks that match the AIC
-        model's required block length. Returns enhanced audio data.
+        model's required block length. Returns enhanced audio data. If the SDK
+        fails while processing (for example, a rejected license), the error is
+        raised and later audio passes through unchanged until the filter is
+        started again.
 
         Args:
             audio: Raw audio data as bytes (int16 PCM).
@@ -475,8 +449,13 @@ class AICFilter(BaseAudioFilter):
         Returns:
             Enhanced audio data as bytes (int16 PCM).
         """
-        if not self._aic_ready or self._processor is None:
+        if not self._aic_ready:
             return audio
+
+        # _aic_ready is only set once start() has set all three
+        assert self._processor is not None
+        assert self._in_f32 is not None
+        assert self._out_i16 is not None
 
         self._audio_buffer.extend(audio)
         available_frames = len(self._audio_buffer) // self._bytes_per_sample
@@ -497,15 +476,25 @@ class AICFilter(BaseAudioFilter):
             block_i16 = np.frombuffer(blocks_data[start : start + block_size], dtype=self._dtype)
 
             # Reuse input buffer, in-place divide
-            np.copyto(self._in_f32[0], block_i16)
+            np.copyto(self._in_f32, block_i16)
             self._in_f32 /= self._scale
 
-            out_f32 = await self._processor.process_async(self._in_f32)
+            if self._pre_process_tap is not None:
+                self._pre_process_tap(self._in_f32, self._sample_rate)
+
+            try:
+                out_f32 = await self._processor.process_async(self._in_f32)
+            except Exception:
+                # e.g. ProcessingNotAllowedError on a license check. The caller
+                # reports the error; later audio passes through.
+                self._aic_ready = False
+                self._audio_buffer.clear()
+                raise
 
             # Convert float32 output back to int16
             np.multiply(out_f32, self._scale, out=self._in_f32)  # reuse in_f32 as temp
             np.clip(self._in_f32, -self._scale, self._scale - 1, out=self._in_f32)
-            np.copyto(self._out_i16, self._in_f32[0].astype(self._dtype))
+            np.copyto(self._out_i16, self._in_f32.astype(self._dtype))
 
             filtered_chunks.append(self._out_i16.tobytes())
 

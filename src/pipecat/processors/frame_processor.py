@@ -16,14 +16,12 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import traceback
-import warnings
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
-    Optional,
 )
 
 from loguru import logger
@@ -40,17 +38,22 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     StartFrame,
     SystemFrame,
-    UninterruptibleFrame,
+    TTSAudioRawFrame,
 )
-from pipecat.metrics.metrics import LLMTokenUsage, MetricsData
+from pipecat.metrics.metrics import LLMTokenUsage, MetricsData, STTUsage
 from pipecat.observers.base_observer import BaseObserver, FrameProcessed, FramePushed
 from pipecat.processors.metrics.frame_processor_metrics import FrameProcessorMetrics
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
 from pipecat.utils.base_object import BaseObject
+from pipecat.utils.deprecation import deprecated, warn_deprecated
+from pipecat.utils.errors import ErrorCategory, classify_http_exception
 from pipecat.utils.frame_queue import FrameQueue
 
 if TYPE_CHECKING:
-    from pipecat.pipeline.task import PipelineTask
+    from pipecat.expressive.policy import ExpressionPolicy
+    from pipecat.pipeline.worker import PipelineWorker
+    from pipecat.utils.tracing.tracing_context import TracingContext
+    from pipecat.workers.runner import WorkerRunner
 
 
 class FrameDirection(Enum):
@@ -73,99 +76,124 @@ class FrameProcessorSetup:
     """Configuration parameters for frame processor initialization.
 
     Parameters:
+        audio_in_sample_rate: Input audio sample rate in Hz.
+        audio_out_sample_rate: Output audio sample rate in Hz.
         clock: The clock instance for timing operations.
-        task_manager: The task manager for handling async operations.
+        enable_expressive_conversation: Whether the agent takes part in an
+            expressive conversation (alpha). See
+            :attr:`~pipecat.pipeline.worker.PipelineParams.enable_expressive_conversation`.
+        enable_metrics: Whether to enable performance metrics collection.
+        enable_tracing: Whether to enable OpenTelemetry tracing.
+        enable_usage_metrics: Whether to enable usage metrics collection.
+        expression_policy: Which expression tags the LLMs are offered and when
+            to use them (alpha). See
+            :attr:`~pipecat.pipeline.worker.PipelineParams.expression_policy`.
+        pipeline_worker: The :class:`~pipecat.pipeline.worker.PipelineWorker` running this pipeline. Stored
+            on each processor as ``self.pipeline_worker`` so processors can
+            reach task-scoped state (e.g. ``self.pipeline_worker.app_resources``).
         observer: Optional observer for monitoring frame processing events.
-        pipeline_task: The :class:`PipelineTask` running this pipeline. Stored
-            on each processor as ``self.pipeline_task`` so processors can
-            reach task-scoped state (e.g. ``self.pipeline_task.app_resources``).
-        tool_resources: Deprecated. :class:`PipelineTask` continues to populate
+        task_manager: The task manager for handling async operations.
+        tool_resources: Deprecated. :class:`~pipecat.pipeline.worker.PipelineWorker` continues to populate
             this with ``app_resources`` so that custom :class:`FrameProcessor`
             subclasses whose ``setup()`` overrides read ``setup.tool_resources``
             keep working. New code should read
-            ``setup.pipeline_task.app_resources`` instead.
+            ``setup.pipeline_worker.app_resources`` instead.
 
             .. deprecated:: 1.2.0
-                Reading this attribute emits a ``DeprecationWarning``. Read
-                ``setup.pipeline_task.app_resources`` instead.
-                ``tool_resources`` will be removed in a future version.
+                Read ``setup.pipeline_worker.app_resources`` instead. Will be
+                removed in 2.0.0.
+        tracing_context: Pipeline-scoped tracing context for span hierarchy.
     """
 
     clock: BaseClock
     task_manager: BaseTaskManager
+    pipeline_worker: PipelineWorker
+    audio_in_sample_rate: int = 16000
+    audio_out_sample_rate: int = 24000
+    enable_expressive_conversation: bool = False
+    enable_metrics: bool = False
+    enable_tracing: bool = False
+    enable_usage_metrics: bool = False
+    expression_policy: ExpressionPolicy | None = None
     observer: BaseObserver | None = None
-    pipeline_task: PipelineTask | None = None
+    report_only_initial_ttfb: bool = False
+    tracing_context: TracingContext | None = None
+    # Deprecated fields
     tool_resources: Any = None
 
     def __getattribute__(self, name: str) -> Any:
         # Warn when user code reads the deprecated ``tool_resources`` field.
-        # Set is unaffected (goes through ``__setattr__``), so PipelineTask can
+        # Set is unaffected (goes through ``__setattr__``), so PipelineWorker can
         # populate it for backwards compat without tripping the warning.
         if name == "tool_resources":
             value = object.__getattribute__(self, "tool_resources")
             if value is not None:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("always")
-                    warnings.warn(
-                        "`FrameProcessorSetup.tool_resources` is deprecated since 1.2.0; "
-                        "read `setup.pipeline_task.app_resources` instead.",
-                        DeprecationWarning,
-                        stacklevel=2,
-                    )
+                warn_deprecated(
+                    "`FrameProcessorSetup.tool_resources` is deprecated since 1.2.0 and will "
+                    "be removed in 2.0.0. Use `setup.pipeline_worker.app_resources` instead.",
+                    stacklevel=2,
+                )
             return value
         return object.__getattribute__(self, name)
 
 
 class FrameProcessorQueue(asyncio.PriorityQueue):
-    """A priority queue for systems frames and other frames.
+    """A priority queue for the frames arriving at a frame processor.
 
-    This is a specialized queue for frame processors that separates and
-    prioritizes system frames over other frames. It ensures that `SystemFrame`
-    objects are processed before any other frames by using a priority queue.
+    Frames are dequeued in three tiers: the `StartFrame` first, then
+    `SystemFrame`, then data and control frames. Frames of the same tier keep
+    their arrival order.
 
     """
 
-    HIGH_PRIORITY = 1
-    LOW_PRIORITY = 2
+    START_PRIORITY = 1
+    SYSTEM_PRIORITY = 10
+    DEFAULT_PRIORITY = 20
 
     def __init__(self):
         """Initialize the FrameProcessorQueue."""
         super().__init__()
-        self.__high_counter = 0
-        self.__low_counter = 0
+        # Counts every frame enqueued, which keeps frames of the same tier in
+        # arrival order and stops the queue from ever having to compare frames.
+        self.__counter = 0
 
-    async def put(self, item: tuple[Frame, FrameDirection, FrameCallback]):
+    async def put(self, item: tuple[Frame, FrameDirection, FrameCallback | None]):
         """Put an item into the priority queue.
 
-        System frames (`SystemFrame`) have higher priority than any other
-        frames. If a non-frame item (e.g. a watchdog cancellation sentinel) is
-        provided it will have the highest priority.
+        The `StartFrame` outranks every other frame and `SystemFrame` frames
+        outrank data and control frames.
 
         Args:
-            item (Any): The item to enqueue.
+            item: The frame to enqueue, with its direction and callback.
 
         """
         frame, _, _ = item
-        if isinstance(frame, SystemFrame):
-            self.__high_counter += 1
-            await super().put((self.HIGH_PRIORITY, self.__high_counter, item))
+        if isinstance(frame, StartFrame):
+            priority = self.START_PRIORITY
+        elif isinstance(frame, SystemFrame):
+            priority = self.SYSTEM_PRIORITY
         else:
-            self.__low_counter += 1
-            await super().put((self.LOW_PRIORITY, self.__low_counter, item))
+            priority = self.DEFAULT_PRIORITY
+
+        self.__counter += 1
+        await super().put((priority, self.__counter, item))
 
     async def get(self) -> Any:
         """Retrieve the next item from the queue.
 
-        System frames are prioritized. If both queues are empty, this method
-        waits until an item is available.
+        Waits until an item is available.
 
         Returns:
-            Any: The next item from the system or main queue.
+            Any: The highest priority item in the queue.
 
         """
         _, _, item = await super().get()
         return item
 
+
+# How long a processor holds frames waiting for a readiness condition before
+# giving up and resuming. See pause_processing_all_frames_until().
+PAUSE_UNTIL_READY_TIMEOUT_SECS = 5.0
 
 # Timeout in seconds for cancelling the input frame processing task.
 # This prevents hanging if a library swallows asyncio.CancelledError.
@@ -189,6 +217,14 @@ class FrameProcessor(BaseObject):
     - on_before_push_frame: Called before a frame is pushed
     - on_after_push_frame: Called after a frame is pushed
     - on_error: Called when an error is raised in the frame processing.
+    - on_usable_changed: Called with the new value of `is_usable` when the
+      processor stops or starts being able to do its job.
+
+    Example::
+
+        @processor.event_handler("on_usable_changed")
+        async def on_usable_changed(processor, is_usable):
+            ...
     """
 
     def __init__(
@@ -214,25 +250,8 @@ class FrameProcessor(BaseObject):
         # Enable direct mode to skip queues and process frames right away.
         self._enable_direct_mode = enable_direct_mode
 
-        # Clock
-        self._clock: BaseClock | None = None
-
-        # Task Manager
-        self._task_manager: BaseTaskManager | None = None
-
-        # Observer
-        self._observer: BaseObserver | None = None
-
-        # Pipeline Task
-        self._pipeline_task: PipelineTask | None = None
-
-        # Other properties
-        self._enable_metrics = False
-        self._enable_usage_metrics = False
-        self._report_only_initial_ttfb = False
-
-        # Indicates whether we have received the StartFrame.
-        self.__started = False
+        # Processor setup
+        self._setup: FrameProcessorSetup | None = None
 
         # Cancellation is done through CancelFrame (a system frame). This could
         # cause other events being triggered (e.g. closing a transport) which
@@ -260,6 +279,15 @@ class FrameProcessor(BaseObject):
         self.__input_queue = FrameProcessorQueue()
         self.__input_event: asyncio.Event | None = None
         self.__input_frame_task: asyncio.Task | None = None
+        # Watches the readiness condition passed to
+        # pause_processing_all_frames_until() and lifts the pause it took.
+        self.__pause_watcher_task: asyncio.Task | None = None
+        # Clear while a pipeline is setting this processor up. The StartFrame
+        # is held until it is set, so a processor never starts before its own
+        # setup is done, while the ones ahead of it in the pipeline can.
+        self.__setup_done = asyncio.Event()
+        self.__setup_done.set()
+        self.__start_received = False
 
         # The process task processes non-system frames.  Non-system frames will
         # be processed as soon as they are received by the processing task
@@ -272,12 +300,17 @@ class FrameProcessor(BaseObject):
         self.__process_frame_task: asyncio.Task | None = None
         self.__process_current_frame: Frame | None = None
 
+        # Whether this processor can still do its job. Flipped by the errors it
+        # reports, so it is already up to date by the time an error travels.
+        self._is_usable = True
+
         # Frame processor events.
         self._register_event_handler("on_before_process_frame", sync=True)
         self._register_event_handler("on_after_process_frame", sync=True)
         self._register_event_handler("on_before_push_frame", sync=True)
         self._register_event_handler("on_after_push_frame", sync=True)
         self._register_event_handler("on_error", sync=True)
+        self._register_event_handler("on_usable_changed")
 
     @property
     def id(self) -> int:
@@ -296,6 +329,44 @@ class FrameProcessor(BaseObject):
             The name of this processor instance.
         """
         return self._name
+
+    @property
+    def is_usable(self) -> bool:
+        """Whether this processor can still do its job.
+
+        A processor stays usable through failures it might recover from, and
+        becomes unusable once its work can no longer succeed: a provider has
+        rejected its API key, model or voice, or it has failed enough times to
+        stop trying. Sending it more work would only produce more of the same
+        error, so services stop accepting work and stop reconnecting once this
+        is False.
+
+        Errors set this as they are reported, so an error handler reading
+        ``frame.processor.is_usable`` sees the verdict that came with the error
+        it is handling.
+
+        Returns:
+            True while the processor can still be given work.
+        """
+        return self._is_usable
+
+    async def set_usable(self, is_usable: bool):
+        """Set whether this processor can be given work.
+
+        Call this to bring back a processor that became unusable, once
+        whatever stopped it working has been dealt with — new credentials, or
+        a provider that has come back up. Services also do this for themselves
+        when their settings change, since new settings may be the fix.
+
+        Args:
+            is_usable: Whether the processor can be given work.
+        """
+        if is_usable == self._is_usable:
+            return
+
+        self._is_usable = is_usable
+        logger.debug(f"{self}: {'usable' if is_usable else 'no longer usable'}")
+        await self._call_event_handler("on_usable_changed", is_usable)
 
     @property
     def processors(self) -> list[FrameProcessor]:
@@ -342,61 +413,80 @@ class FrameProcessor(BaseObject):
         return self._prev
 
     @property
-    def metrics_enabled(self):
+    def processor_setup(self) -> FrameProcessorSetup:
+        """Get the configuration this processor was set up with.
+
+        Returns:
+            The :class:`FrameProcessorSetup` given to :meth:`setup`.
+        """
+        if not self._setup:
+            raise Exception(f"{self} is still not set up.")
+        return self._setup
+
+    @property
+    def metrics_enabled(self) -> bool:
         """Check if metrics collection is enabled.
 
         Returns:
             True if metrics collection is enabled.
         """
-        return self._enable_metrics
+        return bool(self._setup and self._setup.enable_metrics)
 
     @property
-    def usage_metrics_enabled(self):
+    def usage_metrics_enabled(self) -> bool:
         """Check if usage metrics collection is enabled.
 
         Returns:
             True if usage metrics collection is enabled.
         """
-        return self._enable_usage_metrics
+        return bool(self._setup and self._setup.enable_usage_metrics)
 
     @property
-    def report_only_initial_ttfb(self):
+    def report_only_initial_ttfb(self) -> bool:
         """Check if only initial TTFB should be reported.
 
         Returns:
             True if only initial time-to-first-byte should be reported.
         """
-        return self._report_only_initial_ttfb
+        return bool(self._setup and self._setup.report_only_initial_ttfb)
 
     @property
-    def task_manager(self) -> BaseTaskManager:
-        """Get the task manager for this processor.
+    def pipeline_worker(self) -> PipelineWorker:
+        """Get the :class:`~pipecat.pipeline.worker.PipelineWorker` this processor is running in.
 
-        Returns:
-            The task manager instance.
-
-        Raises:
-            Exception: If the task manager is not initialized.
-        """
-        if not self._task_manager:
-            raise Exception(f"{self} TaskManager is still not initialized.")
-        return self._task_manager
-
-    @property
-    def pipeline_task(self) -> PipelineTask | None:
-        """Get the :class:`PipelineTask` this processor is running in.
-
-        Provides access to task-scoped state from inside a processor — most
-        notably ``self.pipeline_task.app_resources`` for the application's
+        Provides access to worker-scoped state from inside a processor — most
+        notably ``self.pipeline_worker.app_resources`` for the application's
         shared bag of resources (DB handles, clients, feature flags, etc.).
 
         Returns:
-            The :class:`PipelineTask` instance that set up this processor,
-            or ``None`` if the processor has not yet been set up by one
-            (for example, before the task has started, or when the processor
-            was instantiated in isolation).
+            The :class:`~pipecat.pipeline.worker.PipelineWorker` instance that set up this processor.
         """
-        return self._pipeline_task
+        return self.processor_setup.pipeline_worker
+
+    @property
+    def worker_runner(self) -> WorkerRunner:
+        """Get the :class:`~pipecat.workers.runner.WorkerRunner` hosting this processor's worker.
+
+        Use it to reach another worker on the runner by name, e.g.
+        ``self.worker_runner.get_worker("ui-jobs")``.
+
+        Returns:
+            The runner this processor's :class:`~pipecat.pipeline.worker.PipelineWorker` is attached to.
+        """
+        return self.pipeline_worker.worker_runner
+
+    @property
+    @deprecated(
+        "`FrameProcessor.pipeline_task` is deprecated since 1.3.0 and will be removed in 2.0.0. "
+        "Use `pipeline_worker` instead."
+    )
+    def pipeline_task(self) -> PipelineWorker:
+        """Deprecated alias for :attr:`pipeline_worker`.
+
+        .. deprecated:: 1.3.0
+            Use :attr:`pipeline_worker` instead. Will be removed in 2.0.0.
+        """
+        return self.processor_setup.pipeline_worker
 
     def processors_with_metrics(self):
         """Return processors that can generate metrics.
@@ -434,8 +524,13 @@ class FrameProcessor(BaseObject):
         """
         if self.can_generate_metrics() and self.metrics_enabled:
             await self._metrics.start_ttfb_metrics(
-                start_time=start_time, report_only_initial_ttfb=self._report_only_initial_ttfb
+                start_time=start_time, report_only_initial_ttfb=self.report_only_initial_ttfb
             )
+
+    async def cancel_ttfb_metrics(self):
+        """Abandon the current time-to-first-byte measurement without reporting it."""
+        if self.can_generate_metrics() and self.metrics_enabled:
+            await self._metrics.cancel_ttfb_metrics()
 
     async def stop_ttfb_metrics(self, *, end_time: float | None = None):
         """Stop time-to-first-byte metrics collection and push results.
@@ -446,6 +541,36 @@ class FrameProcessor(BaseObject):
         """
         if self.can_generate_metrics() and self.metrics_enabled:
             frame = await self._metrics.stop_ttfb_metrics(end_time=end_time)
+            if frame:
+                await self.push_frame(frame)
+
+    async def process_ttfa_metrics(self, frame: TTSAudioRawFrame):
+        """Scan a TTS audio frame for the first audible sample and push TTFA.
+
+        Should be called for every audio frame until a measurement is produced;
+        the metrics collector tracks leading silence across chunks internally.
+
+        Args:
+            frame: The TTS audio frame to inspect.
+        """
+        if self.can_generate_metrics() and self.metrics_enabled:
+            metrics_frame = await self._metrics.process_ttfa_metrics(
+                audio=frame.audio,
+                sample_rate=frame.sample_rate,
+                num_channels=frame.num_channels,
+            )
+            if metrics_frame:
+                await self.push_frame(metrics_frame)
+
+    async def stop_ttfat_metrics(self, *, end_time: float | None = None):
+        """Stop time-to-first-answer-token metrics collection and push results.
+
+        Args:
+            end_time: Optional timestamp to use as the end time. If None, uses
+                the current time.
+        """
+        if self.can_generate_metrics() and self.metrics_enabled:
+            frame = await self._metrics.stop_ttfat_metrics(end_time=end_time)
             if frame:
                 await self.push_frame(frame)
 
@@ -482,6 +607,17 @@ class FrameProcessor(BaseObject):
             if frame:
                 await self.push_frame(frame)
 
+    async def start_stt_usage_metrics(self, usage: STTUsage):
+        """Start STT usage metrics collection.
+
+        Args:
+            usage: Usage information for the STT operation.
+        """
+        if self.can_generate_metrics() and self.usage_metrics_enabled:
+            frame = await self._metrics.start_stt_usage_metrics(usage)
+            if frame:
+                await self.push_frame(frame)
+
     async def start_tts_usage_metrics(self, text: str):
         """Start TTS usage metrics collection.
 
@@ -511,55 +647,48 @@ class FrameProcessor(BaseObject):
         await self.stop_processing_metrics()
         await self.stop_text_aggregation_metrics()
 
-    def create_task(self, coroutine: Coroutine, name: str | None = None) -> asyncio.Task:
-        """Create a new task managed by this processor.
-
-        Args:
-            coroutine: The coroutine to run in the task.
-            name: Optional name for the task.
-
-        Returns:
-            The created asyncio task.
-        """
-        if name:
-            name = f"{self}::{name}"
-        else:
-            name = f"{self}::{coroutine.cr_code.co_name}"
-        return self.task_manager.create_task(coroutine, name)
-
-    async def cancel_task(self, task: asyncio.Task, timeout: float | None = 1.0):
-        """Cancel a task managed by this processor.
-
-        A default timeout if 1 second is used in order to avoid potential
-        freezes caused by certain libraries that swallow
-        `asyncio.CancelledError`.
-
-        Args:
-            task: The task to cancel.
-            timeout: Optional timeout for task cancellation.
-        """
-        await self.task_manager.cancel_task(task, timeout)
-
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the processor with required components.
+
+        This is where a processor connects and does its other slow start-up
+        work, so that the pipeline pays for the slowest processor rather than
+        all of them: a pipeline sets its processors up concurrently, so this
+        runs alongside every other processor's. A resource shared with another
+        processor therefore needs guarding, which
+        :func:`~pipecat.utils.shared.acquires` does.
 
         Args:
             setup: Configuration object containing setup parameters.
         """
-        self._clock = setup.clock
-        self._task_manager = setup.task_manager
-        self._observer = setup.observer
-        self._pipeline_task = setup.pipeline_task
-
-        # Create processing tasks.
-        self.__create_input_task()
+        await super().setup(setup.task_manager)
+        self._setup = setup
 
         if self._metrics is not None:
-            await self._metrics.setup(self._task_manager)
+            await self._metrics.setup(self.task_manager)
+
+    def _setup_started(self):
+        """Hold the StartFrame until :meth:`_setup_finished` is called.
+
+        Called by the pipeline before setting this processor up.
+        """
+        self.__setup_done.clear()
+
+    def _setup_finished(self):
+        """Let this processor start, once its own setup() has returned."""
+        self.__setup_done.set()
+        self.__maybe_create_input_task()
 
     async def cleanup(self):
-        """Clean up processor resources."""
+        """Release this processor's resources at teardown.
+
+        This base implementation cancels only the processor's internal
+        input/process tasks; tasks created via :meth:`create_task` are released
+        by an override. Like :meth:`setup`, this runs concurrently with every
+        other processor's, so a resource shared with another processor is
+        released with :func:`~pipecat.utils.shared.releases`.
+        """
         await super().cleanup()
+        await self.__cancel_pause_watcher()
         await self.__cancel_input_task()
         await self.__cancel_process_task()
         if self._metrics is not None:
@@ -584,9 +713,7 @@ class FrameProcessor(BaseObject):
         Raises:
             Exception: If the clock is not initialized.
         """
-        if not self._clock:
-            raise Exception(f"{self} Clock is still not initialized.")
-        return self._clock
+        return self.processor_setup.clock
 
     def get_event_loop(self) -> asyncio.AbstractEventLoop:
         """Get the event loop used by this processor.
@@ -614,9 +741,20 @@ class FrameProcessor(BaseObject):
             return
 
         if self._enable_direct_mode:
+            if isinstance(frame, StartFrame):
+                await self.__setup_done.wait()
             await self.__process_frame(frame, direction, callback)
-        else:
-            await self.__input_queue.put((frame, direction, callback))
+            return
+
+        await self.__input_queue.put((frame, direction, callback))
+
+        # Nothing drains the queue until the StartFrame arrives and this
+        # processor is set up, so a processor never acts on a frame before it
+        # has been started. Frames pushed before that simply wait, and the
+        # StartFrame is dequeued ahead of them.
+        if isinstance(frame, StartFrame):
+            self.__start_received = True
+            self.__maybe_create_input_task()
 
     async def pause_processing_frames(self):
         """Pause processing of queued frames."""
@@ -644,6 +782,70 @@ class FrameProcessor(BaseObject):
         if self.__input_event:
             self.__input_event.set()
 
+    async def pause_processing_all_frames_until(
+        self,
+        ready: Callable[[], Awaitable[Any]],
+        *,
+        timeout: float = PAUSE_UNTIL_READY_TIMEOUT_SECS,
+    ):
+        """Hold frames arriving at this processor until ``ready`` resolves.
+
+        Useful for a processor that cannot act on frames until some condition
+        holds, such as one that establishes a connection in the background.
+        Frames wait in the processor's queues and are delivered in order once
+        the condition resolves, so nothing is lost.
+
+        The frame being processed when this is called is unaffected: the pause
+        takes hold from the next frame onwards. A processor pausing while it
+        handles its ``StartFrame``, for instance, still passes that frame on
+        downstream, so pipeline startup is not delayed.
+
+        Both queues are held, so a processor left paused could not process the
+        frames that shut it down. The pause is therefore always lifted: when
+        ``ready`` resolves, when ``timeout`` elapses, or at teardown, whichever
+        comes first.
+
+        Args:
+            ready: Awaited to learn when frames can be acted on, e.g.
+                ``some_event.wait``.
+            timeout: Seconds to hold frames before giving up and resuming.
+        """
+        if self._enable_direct_mode:
+            logger.warning(f"{self}: cannot hold frames, this processor runs in direct mode")
+            return
+
+        await self.__cancel_pause_watcher()
+        await self.pause_processing_system_frames()
+        await self.pause_processing_frames()
+        self.__pause_watcher_task = self.create_task(
+            self.__pause_watcher_handler(ready, timeout), name=f"{self}::pause_watcher"
+        )
+
+    async def __pause_watcher_handler(self, ready: Callable[[], Awaitable[Any]], timeout: float):
+        """Lift the pause taken by pause_processing_all_frames_until()."""
+        try:
+            await asyncio.wait_for(ready(), timeout=timeout)
+        except TimeoutError:
+            logger.warning(
+                f"{self}: still not ready after {timeout}s, resuming frame processing anyway"
+            )
+        await self.__resume_processing_all_frames()
+
+    async def __cancel_pause_watcher(self):
+        """Stop watching, and lift the pause the watcher was going to lift."""
+        if not self.__pause_watcher_task:
+            return
+
+        task = self.__pause_watcher_task
+        self.__pause_watcher_task = None
+        await self.cancel_task(task)
+        await self.__resume_processing_all_frames()
+
+    async def __resume_processing_all_frames(self):
+        """Resume both queues held by pause_processing_all_frames_until()."""
+        await self.resume_processing_system_frames()
+        await self.resume_processing_frames()
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process a frame.
 
@@ -651,15 +853,15 @@ class FrameProcessor(BaseObject):
             frame: The frame to process.
             direction: The direction of frame flow.
         """
-        if self._observer:
-            timestamp = self._clock.get_time() if self._clock else 0
+        observer = self._setup.observer if self._setup else None
+        if observer:
             data = FrameProcessed(
                 processor=self,
                 frame=frame,
                 direction=direction,
-                timestamp=timestamp,
+                timestamp=self.get_clock().get_time(),
             )
-            await self._observer.on_process_frame(data)
+            await observer.on_process_frame(data)
 
         if isinstance(frame, StartFrame):
             await self.__start(frame)
@@ -673,11 +875,28 @@ class FrameProcessor(BaseObject):
         elif isinstance(frame, (FrameProcessorResumeFrame, FrameProcessorResumeUrgentFrame)):
             await self.__resume(frame)
 
+    def _classify_error(self, exception: Exception) -> ErrorCategory | None:
+        """Classify an exception this processor knows the shape of.
+
+        Override for providers that signal failures through SDK-specific
+        exceptions rather than an HTTP status code, or whose credentials can be
+        rejected for reasons a reconnection would clear.
+
+        Args:
+            exception: The exception to classify.
+
+        Returns:
+            The category, or None to fall back to :func:`classify_http_exception`.
+        """
+        return None
+
     async def push_error(
         self,
         error_msg: str,
         exception: Exception | None = None,
         fatal: bool = False,
+        category: ErrorCategory | None = None,
+        force_treat_as_permanent: bool = False,
     ):
         """Creates and pushes an ErrorFrame upstream.
 
@@ -693,34 +912,116 @@ class FrameProcessor(BaseObject):
                 Fatal errors typically cause the entire pipeline to stop processing.
                 Defaults to False for non-fatal errors.
 
+                .. deprecated:: 1.8.0
+                    Use ``force_treat_as_permanent=True`` instead, when the
+                    error leaves its originating processor unable to do its
+                    job: the pipeline worker then applies its
+                    :class:`ProcessorUnusablePolicy`, of which ``CANCEL``
+                    matches what ``fatal=True`` did. For an error that isn't
+                    about that processor's state, push an
+                    :class:`EndWorkerFrame` after the error to end the pipeline.
+                    Will be removed in 2.0.0.
+
+            category: Why the error occurred, when the caller knows. Leave it
+                unset to let the category be worked out from the exception, or
+                pass `ErrorCategory.UNKNOWN` to report an error whose cause
+                can't be attributed — an unexpected one caught by a broad
+                ``except``, say, which may not have come from this processor at
+                all.
+            force_treat_as_permanent: Whether to treat this error as one that will
+                keep recurring, leaving the processor unable to do any more
+                work — having failed too many times to keep trying, say. Only
+                needed for a failure the category doesn't already convey:
+                leaving it False doesn't keep the processor usable, since a
+                permanent category costs it its usability on its own. Either way
+                the processor stops being given work, and the pipeline worker
+                decides what to do about it through its
+                :class:`ProcessorUnusablePolicy`: report the error and keep
+                running (the default), end the pipeline, or cancel it.
+
         Example::
 
             ```python
-            # Non-fatal error
+            # An error this processor can recover from
             await self.push_error("Failed to process audio chunk, skipping")
 
-            # Fatal error with exception context
+            # An error that leaves this processor unable to do any more work
             try:
                 result = some_critical_operation()
             except Exception as e:
-                await self.push_error("Critical operation failed", exception=e, fatal=True)
+                await self.push_error(
+                    "Critical operation failed", exception=e, force_treat_as_permanent=True
+                )
             ```
         """
-        error_frame = ErrorFrame(error=error_msg, fatal=fatal, exception=exception, processor=self)
-        await self.push_error_frame(error=error_frame)
+        if fatal:
+            warn_deprecated(
+                "`push_error(fatal=True)` is deprecated since 1.8.0 and will be removed "
+                "in 2.0.0. Use `force_treat_as_permanent=True` or an `EndWorkerFrame` "
+                "instead. If the error leaves its originating processor unable to do its "
+                "job, `force_treat_as_permanent=True` marks the processor unusable, and the "
+                "PipelineWorker acts on it according to its "
+                "`processor_unusable_policy` (`ProcessorUnusablePolicy.CANCEL` does what "
+                "`fatal=True` did). Otherwise, drop `fatal` and push an "
+                "`EndWorkerFrame` after the error to end the pipeline.",
+                stacklevel=2,
+            )
 
-    async def push_error_frame(self, error: ErrorFrame):
+        error_frame = ErrorFrame(
+            error=error_msg,
+            exception=exception,
+            processor=self,
+            category=category,
+        )
+        # Set after construction so the frame doesn't warn about the deprecated
+        # flag on top of the warning already reported above.
+        error_frame.fatal = fatal
+
+        # Subclasses may override `push_error_frame` with its original
+        # one-argument signature, so only pass the flag when it is set.
+        if force_treat_as_permanent:
+            await self.push_error_frame(error=error_frame, force_treat_as_permanent=True)
+        else:
+            await self.push_error_frame(error=error_frame)
+
+    async def push_error_frame(
+        self,
+        error: ErrorFrame,
+        force_treat_as_permanent: bool = False,
+    ):
         """Push an error frame upstream.
 
         Args:
-            error: The error frame to push.
+            error: The error frame to push. Its deprecated ``fatal`` flag still
+                cancels the pipeline; ``force_treat_as_permanent`` is the replacement.
+            force_treat_as_permanent: Whether to treat this error as one that will
+                keep recurring, leaving the processor unable to do any more
+                work. Leaving it False doesn't keep the processor usable — a
+                permanent category costs it its usability either way. See
+                :meth:`push_error`.
         """
         if not error.processor:
             error.processor = self
+        # Anything still unset by now is going to stay that way, so settle it
+        # here and let handlers read a category off every error they receive.
+        if error.category is None and error.exception:
+            error.category = self._classify_error(error.exception) or classify_http_exception(
+                error.exception
+            )
+        if error.category is None:
+            error.category = ErrorCategory.UNKNOWN
+
+        # Before anything sees the error, so that handlers reading
+        # `frame.processor.is_usable` get the verdict that came with it.
+        if force_treat_as_permanent or error.category.is_permanent:
+            await self.set_usable(False)
+
         await self._call_event_handler("on_error", error)
 
-        if error.exception:
-            tb = traceback.extract_tb(error.exception.__traceback__)
+        # An exception carries a traceback only once it has been raised, so fall
+        # back to the plain message rather than losing the error entirely.
+        tb = traceback.extract_tb(error.exception.__traceback__) if error.exception else []
+        if tb:
             last = tb[-1]
             error_message = (
                 f"{error.processor} exception ({last.filename}:{last.lineno}): {error.error}"
@@ -738,9 +1039,6 @@ class FrameProcessor(BaseObject):
             frame: The frame to push.
             direction: The direction to push the frame.
         """
-        if not self._check_started(frame):
-            return
-
         await self._call_event_handler("on_before_push_frame", frame)
 
         await self.__internal_push_frame(frame, direction)
@@ -754,24 +1052,18 @@ class FrameProcessor(BaseObject):
         await self.stop_all_metrics()
         await self.broadcast_frame(InterruptionFrame)
 
+    @deprecated(
+        "`FrameProcessor.push_interruption_task_frame_and_wait` is deprecated since 0.0.104 "
+        "and will be removed in 2.0.0. Use `broadcast_interruption` instead."
+    )
     async def push_interruption_task_frame_and_wait(self, *, timeout: float = 5.0):
         """Push an interruption task frame upstream and wait for the interruption.
 
         .. deprecated:: 0.0.104
             Use :meth:`broadcast_interruption` instead. This method now
             delegates to ``broadcast_interruption()`` and ignores *timeout*.
+            Will be removed in 2.0.0.
         """
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "`FrameProcessor.push_interruption_task_frame_and_wait()` is deprecated. "
-                "Use `FrameProcessor.broadcast_interruption()` instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-
         await self.broadcast_interruption()
 
     async def broadcast_frame(self, frame_cls: type[Frame], **kwargs):
@@ -833,11 +1125,6 @@ class FrameProcessor(BaseObject):
         Args:
             frame: The start frame containing initialization parameters.
         """
-        self.__started = True
-        self._enable_metrics = frame.enable_metrics
-        self._enable_usage_metrics = frame.enable_usage_metrics
-        self._report_only_initial_ttfb = frame.report_only_initial_ttfb
-
         self.__create_process_task()
 
     async def __cancel(self, frame: CancelFrame):
@@ -874,24 +1161,62 @@ class FrameProcessor(BaseObject):
     async def _start_interruption(self):
         """Start handling an interruption by cancelling current tasks."""
         try:
-            current_is_uninterruptible = isinstance(
-                self.__process_current_frame, UninterruptibleFrame
-            )
-            if current_is_uninterruptible or self.__process_queue.has_uninterruptible:
-                # We don't want to cancel an UninterruptibleFrame (either the
-                # one currently being processed or one waiting in the queue),
-                # so we simply cleanup the queue keeping only
-                # UninterruptibleFrames.
+            current = self.__process_current_frame
+            current_is_uninterruptible = current is not None and not current.interruptible
+            if current_is_uninterruptible:
+                # The frame currently being processed is uninterruptible, so we
+                # must not cancel it. Just flush non-uninterruptible frames from
+                # the queue; any uninterruptible ones will be kept and processed
+                # after the current frame finishes.
                 self.__reset_process_queue()
             else:
-                # Cancel and re-create the process task.
+                # Cancel and re-create the process task. Previously this branch
+                # was skipped when the queue contained an uninterruptible frame,
+                # which caused slow non-uninterruptible frames to block
+                # interruptions. Uninterruptible queued frames are safe here
+                # because __create_process_task calls __reset_process_queue
+                # internally, which always preserves them.
                 await self.__cancel_process_task()
                 self.__create_process_task()
         except Exception as e:
             await self.push_error(
                 error_msg=f"Uncaught exception handling _start_interruption: {e}",
                 exception=e,
+                # A broad catch: this may not have come from this processor at
+                # all, so its cause can't be attributed.
+                category=ErrorCategory.UNKNOWN,
             )
+
+    async def _cancel_frame_in_progress(self, frame: Frame) -> bool:
+        """Stop processing a frame if it is the one in progress, leaving the queue as it is.
+
+        Unlike :meth:`_start_interruption`, this drops nothing else: the frames
+        queued behind the cancelled one, interruptible or not, are processed
+        next. The cancelled frame's callback, if any, is not called.
+
+        Call it from a system frame's processing, as interruptions are, so it
+        runs on the input task and never overlaps an interruption.
+
+        Args:
+            frame: The frame to stop processing.
+
+        Returns:
+            Whether ``frame`` was in progress and its processing was cancelled.
+
+        Raises:
+            RuntimeError: If called from the processing of ``frame`` itself,
+                which can't cancel itself.
+        """
+        if self.__process_current_frame is not frame or not self.__process_frame_task:
+            return False
+        if asyncio.current_task() is self.__process_frame_task:
+            raise RuntimeError(
+                f"{self}: {frame} can't be cancelled from its own processing; cancel it "
+                "while processing a system frame"
+            )
+        await self.__cancel_process_task()
+        self.__process_frame_task = self.create_task(self.__process_frame_task_handler())
+        return True
 
     async def __internal_push_frame(self, frame: Frame, direction: FrameDirection):
         """Internal method to push frames to adjacent processors.
@@ -900,12 +1225,13 @@ class FrameProcessor(BaseObject):
             frame: The frame to push.
             direction: The direction to push the frame.
         """
+        observer = self._setup.observer if self._setup else None
         try:
-            timestamp = self._clock.get_time() if self._clock else 0
+            timestamp = self.get_clock().get_time() if self._setup else 0
             if direction == FrameDirection.DOWNSTREAM and self._next:
-                logger.trace(f"Pushing {frame} downstream from {self} to {self._next}")
+                logger.trace("Pushing {} downstream from {} to {}", frame, self, self._next)
 
-                if self._observer:
+                if observer:
                     data = FramePushed(
                         source=self,
                         destination=self._next,
@@ -913,11 +1239,11 @@ class FrameProcessor(BaseObject):
                         direction=direction,
                         timestamp=timestamp,
                     )
-                    await self._observer.on_push_frame(data)
+                    await observer.on_push_frame(data)
                 await self._next.queue_frame(frame, direction)
             elif direction == FrameDirection.UPSTREAM and self._prev:
-                logger.trace(f"Pushing {frame} upstream from {self} to {self._prev}")
-                if self._observer:
+                logger.trace("Pushing {} upstream from {} to {}", frame, self, self._prev)
+                if observer:
                     data = FramePushed(
                         source=self,
                         destination=self._prev,
@@ -925,23 +1251,30 @@ class FrameProcessor(BaseObject):
                         direction=direction,
                         timestamp=timestamp,
                     )
-                    await self._observer.on_push_frame(data)
+                    await observer.on_push_frame(data)
                 await self._prev.queue_frame(frame, direction)
         except Exception as e:
-            await self.push_error(error_msg=f"Uncaught exception: {e}", exception=e)
+            # Observers and the downstream processor run inside this
+            # block, so the cause of an unexpected failure can't be attributed.
+            await self.push_error(
+                error_msg=f"Uncaught exception: {e}",
+                exception=e,
+                category=ErrorCategory.UNKNOWN,
+            )
 
-    def _check_started(self, frame: Frame):
-        """Check if the processor has been started.
-
-        Args:
-            frame: The frame being processed.
-
-        Returns:
-            True if the processor has been started.
-        """
-        if not self.__started:
-            logger.error(f"{self} Trying to process {frame} but StartFrame not received yet")
-        return self.__started
+    def __maybe_create_input_task(self):
+        """Create the input task once the StartFrame is here and setup is done."""
+        if not self.__start_received or not self.__setup_done.is_set():
+            return
+        if not self._task_manager:
+            # Setting up was cut short before FrameProcessor.setup() ran, so
+            # there is no task manager to start processing frames with.
+            logger.error(
+                f"{self}: can't start, setup ended before FrameProcessor.setup() was "
+                "called (call super().setup() before anything that can block)"
+            )
+            return
+        self.__create_input_task()
 
     def __create_input_task(self):
         """Create the frame input processing task."""
@@ -983,15 +1316,14 @@ class FrameProcessor(BaseObject):
         """Reset non-system frame processing queue."""
         self.__process_queue.reset()
 
-    def has_queued_frame(self, frame_type: type[Frame] | type[UninterruptibleFrame]) -> bool:
+    def has_queued_frame(self, frame_type: type[Frame]) -> bool:
         """Return True if a frame of the given type is waiting in the processing queue.
 
         Delegates to :meth:`FrameQueue.has_frame` so the check is O(distinct
-        enqueued types) with no queue scanning.  ``frame_type`` may be any
-        ``Frame`` subclass or ``UninterruptibleFrame`` (a mixin).
+        enqueued types) with no queue scanning.
 
         Args:
-            frame_type: The frame class (or mixin) to look for.
+            frame_type: The frame class to look for.
 
         Returns:
             True if at least one matching frame is queued.
@@ -1018,7 +1350,13 @@ class FrameProcessor(BaseObject):
 
             await self._call_event_handler("on_after_process_frame", frame)
         except Exception as e:
-            await self.push_error(error_msg=f"Error processing frame: {e}", exception=e)
+            # The frame callback runs inside this block, so the cause of an
+            # unexpected failure can't be attributed.
+            await self.push_error(
+                error_msg=f"Error processing frame: {e}",
+                exception=e,
+                category=ErrorCategory.UNKNOWN,
+            )
 
     async def __input_frame_task_handler(self):
         """Handle frames from the input queue.

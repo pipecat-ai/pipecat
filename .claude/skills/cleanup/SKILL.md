@@ -1,3 +1,8 @@
+---
+name: cleanup
+description: Review, refactor, document, and validate code changes in the current branch
+---
+
 # Code Cleanup Skill
 
 The **Code Cleanup Skill** reviews, refactors, and documents code changes in your current branch, ensuring alignment with **Pipecat's architecture, coding standards, and example patterns**.
@@ -138,13 +143,13 @@ class InputParams(BaseModel):
 - Frame emission patterns
 - Metrics support:
   - `can_generate_metrics()`
-  - TTFB metrics
+  - TTFB and TTFA metrics
   - Usage metrics
 - Alignment with similar existing services
 
 #### Examples
 
-Validated against `examples/07-interruptible.py`:
+Validated against `examples/getting-started/06-voice-agent.py`:
 
 - Proper `create_transport()` usage
 - Correct pipeline structure
@@ -160,7 +165,6 @@ Validated against `examples/07-interruptible.py`:
 
 ```python
 class ExampleTTSService(TTSService):
-
     def __init__(self, *, api_key: Optional[str] = None, **kwargs):
         super().__init__(**kwargs)
         self._api_key = api_key or os.getenv("SERVICE_API_KEY")
@@ -173,7 +177,9 @@ class ExampleTTSService(TTSService):
             await self.start_ttfb_metrics()
             yield TTSStartedFrame()
             # ... processing ...
-            yield TTSAudioRawFrame(...)
+            frame = TTSAudioRawFrame(...)
+            await self.process_ttfa_metrics(frame)
+            yield frame
         finally:
             await self.stop_ttfb_metrics()
 ```
@@ -189,6 +195,7 @@ transport_params = {
     "webrtc": lambda: TransportParams(...),
 }
 
+
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     stt = DeepgramSTTService(...)
     tts = SomeTTSService(...)
@@ -198,14 +205,22 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(...)
 
     pipeline = Pipeline([...])
-    task = PipelineTask(pipeline, params=..., observers=[...])
+    worker = PipelineWorker(pipeline, params=..., observers=[...])
+
+    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+
+    await runner.add_workers(worker)
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
-        await task.queue_frames([LLMRunFrame()])
+        await worker.queue_frames([LLMRunFrame()])
 
-    runner = PipelineRunner(handle_sigint=runner_args.handle_sigint)
-    await runner.run(task)
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        await runner.cancel()
+
+    await runner.run()
+
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
@@ -226,6 +241,8 @@ async def bot(runner_args: RunnerArguments):
    - Pattern consistency
 4. Generate actionable recommendations
 5. Apply Pipecat standards
+6. Run `/prose-review branch` over the comments and docstrings written above, and fix
+   anything it flags
 
 ---
 
@@ -251,6 +268,7 @@ class AudioInfo:
 
     sample_rate: int
     num_channels: int
+
 
 def get_audio_info(self) -> AudioInfo:
     return AudioInfo(sample_rate=48000, num_channels=1)
@@ -280,7 +298,7 @@ class NewTTSService(TTSService):
     - Text-to-speech synthesis
     - Streaming PCM audio
     - Voice customization
-    - TTFB metrics
+    - TTFB and TTFA metrics
     """
 
     def __init__(self, *, api_key: str, voice: str, **kwargs):

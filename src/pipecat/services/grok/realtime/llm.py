@@ -7,19 +7,15 @@
 """Grok Realtime LLM service.
 
 .. deprecated:: 0.0.108
-    This module is deprecated. Please use GrokRealtimeLLMService from
-    pipecat.services.xai.realtime.llm instead.
+    Use :mod:`pipecat.services.xai.realtime.llm` instead.
+    Will be removed in 2.0.0.
 """
 
-import warnings
-
 from pipecat.services.xai.realtime.llm import *  # noqa: F401,F403
+from pipecat.utils.deprecation import warn_deprecated
 
-with warnings.catch_warnings():
-    warnings.simplefilter("always")
-    warnings.warn(
-        "pipecat.services.grok.realtime.llm is deprecated. "
-        "Please use pipecat.services.xai.realtime.llm instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
+warn_deprecated(
+    "`pipecat.services.grok.realtime.llm` is deprecated since 0.0.108 and will be removed in "
+    "2.0.0. Use `pipecat.services.xai.realtime.llm` instead.",
+    stacklevel=2,
+)

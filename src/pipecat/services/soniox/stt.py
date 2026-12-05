@@ -6,48 +6,61 @@
 
 """Soniox speech-to-text service implementation."""
 
+import asyncio
 import json
+import re
 import time
+from collections import Counter
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, ClassVar
 
 from loguru import logger
 from pydantic import BaseModel
+from websockets.asyncio.client import ClientConnection
+from websockets.protocol import State
 
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
     InterimTranscriptionFrame,
-    StartFrame,
-    TranscriptionFrame,
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
+    STTMetadataFrame,
+    TTSTextFrame,
+    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.settings import NOT_GIVEN, STTSettings, _NotGiven, assert_given
+from pipecat.observers.bot_speech_observer import BotSpeechObserver
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.settings import STTSettings
+from pipecat.services.soniox.errors import classify_error_code
+from pipecat.services.soniox.stream_reconnect import SonioxWebSocket
 from pipecat.services.stt_latency import SONIOX_TTFS_P99
 from pipecat.services.stt_service import WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
-from pipecat.utils.time import time_now_iso8601
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.utils.deprecation import deprecated
+from pipecat.utils.time import nanoseconds_to_seconds, time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
-
-try:
-    from websockets.asyncio.client import connect as websocket_connect
-    from websockets.protocol import State
-except ModuleNotFoundError as e:
-    logger.error(f"Exception: {e}")
-    logger.error("In order to use Soniox, you need to `pip install pipecat-ai[soniox]`.")
-    raise Exception(f"Missing module: {e}")
-
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 KEEPALIVE_MESSAGE = '{"type": "keepalive"}'
 
 FINALIZE_MESSAGE = '{"type": "finalize"}'
 
+DEFAULT_AGENT_TEXT_LEAD_MS = 700
+
 END_TOKEN = "<end>"
 
 FINALIZED_TOKEN = "<fin>"
+
+# The versioned real-time model names, e.g. "stt-rt-v6".
+_VERSIONED_MODEL = re.compile(r"stt-rt-v(\d+)")
+
+# The first real-time model version that accepts agent text input.
+_AGENT_TEXT_INPUT_MIN_VERSION = 6
 
 
 class SonioxContextGeneralItem(BaseModel):
@@ -65,7 +78,10 @@ class SonioxContextTranslationTerm(BaseModel):
 
 
 class SonioxContextObject(BaseModel):
-    """Context object for models with context_version 2, for Soniox stt-rt-v3-preview and higher.
+    """Structured context that steers transcription and translation.
+
+    Every section is optional; supply only the ones that are relevant. Soniox
+    caps the whole object at 8k tokens.
 
     Learn more about context in the documentation:
     https://soniox.com/docs/stt/concepts/context
@@ -77,11 +93,16 @@ class SonioxContextObject(BaseModel):
     translation_terms: list[SonioxContextTranslationTerm] | None = None
 
 
+@deprecated(
+    "`SonioxInputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use "
+    "`SonioxSTTService.Settings` instead."
+)
 class SonioxInputParams(BaseModel):
     """Real-time transcription settings.
 
     .. deprecated:: 0.0.105
         Use ``settings=SonioxSTTService.Settings(...)`` instead.
+        Will be removed in 2.0.0.
 
     See Soniox WebSocket API documentation for more details:
     https://soniox.com/docs/speech-to-text/api-reference/websocket-api#configuration-parameters
@@ -98,7 +119,7 @@ class SonioxInputParams(BaseModel):
         client_reference_id: Client reference ID to use for transcription.
     """
 
-    model: str = "stt-rt-v4"
+    model: str = "stt-rt-v6"
 
     audio_format: str | None = "pcm_s16le"
     num_channels: int | None = 1
@@ -154,7 +175,6 @@ def language_to_soniox_language(language: Language) -> str:
         Language.ID: "id",
         Language.IT: "it",
         Language.JA: "ja",
-        Language.KA: "ka",
         Language.KK: "kk",
         Language.KN: "kn",
         Language.KO: "ko",
@@ -164,6 +184,7 @@ def language_to_soniox_language(language: Language) -> str:
         Language.ML: "ml",
         Language.MR: "mr",
         Language.MS: "ms",
+        Language.NB: "no",
         Language.NL: "nl",
         Language.NO: "no",
         Language.PA: "pa",
@@ -201,6 +222,24 @@ def _prepare_language_hints(
     return list(set(prepared_languages))
 
 
+def _language_from_tokens(tokens: list[dict]) -> Language | None:
+    language_counts: Counter[Language] = Counter()
+
+    for token in tokens:
+        language = token.get("language")
+        if not language:
+            continue
+        try:
+            language_counts[Language(language)] += 1
+        except ValueError:
+            pass
+
+    if not language_counts:
+        return None
+
+    return language_counts.most_common(1)[0][0]
+
+
 @dataclass
 class SonioxSTTSettings(STTSettings):
     """Settings for SonioxSTTService.
@@ -208,22 +247,91 @@ class SonioxSTTSettings(STTSettings):
     Parameters:
         language_hints: List of language hints to use for transcription.
         language_hints_strict: If true, strictly enforce language hints.
-        context: Customization for transcription. String for models with
-            context_version 1 and SonioxContextObject for models with
-            context_version 2.
-        enable_speaker_diarization: Whether to enable speaker diarization.
+        context: Customization for transcription. Either a
+            :class:`SonioxContextObject` or a plain string of background text.
+        enable_speaker_diarization: Whether to enable speaker diarization. Each
+            contiguous speaker run of a final transcript is emitted as its own frame
+            with Soniox's speaker label as ``speaker.label``. Interim transcripts
+            are not labelled.
         enable_language_identification: Whether to enable language identification.
+        max_endpoint_delay_ms: Max ms after speech ends before endpoint detection returns
+            an endpoint (500-3000).
+        endpoint_sensitivity: Endpoint detection sensitivity (-1.0 to 1.0); higher finalizes sooner.
+        endpoint_latency_adjustment_level: Reduces endpoint latency vs. the default (0-3); higher
+            finalizes sooner but may reduce accuracy.
         client_reference_id: Client reference ID to use for transcription.
+        enable_agent_text_input: Whether to send each completed bot reply to
+            Soniox as agent text, so words the bot said (e.g. a product name)
+            are recognized when the user says them. Defaults to True. Only
+            takes effect on models that support agent text input
+            (``stt-rt-v6`` and later); it stays off for older models. Agent
+            text is billed as input text tokens.
+        enable_echo_cancellation: Whether to send the bot's speech to Soniox as
+            agent text while it plays, which also lets Soniox cancel the bot's
+            echo in the user's audio. Implies ``enable_agent_text_input``, and
+            likewise only takes effect on models that support it. Needs a TTS
+            service that reports word timestamps.
+        agent_text_lead_ms: How far ahead of playback each of the bot's words is
+            sent, in milliseconds. Soniox places agent text where it sits among
+            the audio frames and wants it a little before the caller hears it;
+            500 to 1000 is the documented range. 0 sends each word as it starts
+            playing. Only used with ``enable_echo_cancellation``, and only for a
+            TTS service that reports word timestamps.
+        enable_reconnect: Whether to reconnect a dropped connection to the same
+            Soniox stream, keeping the transcript and the audio sent around the
+            drop. Soniox bills the up to 20 s a dropped stream waits for the
+            reconnect. Defaults to False.
+        speaker_format: Optional format string for diarized speaker runs. Use ``{speaker}`` for the
+            speaker label, ``{text}`` for the transcript text, and ``{speaker_number}`` for the
+            speaker's order of first appearance in the session (``1``, ``2``, ...), e.g.
+            ``"{speaker}: {text}"``. If ``None``, transcript text is not modified. Applied locally,
+            so changing it does not reconnect.
+
+    Endpoint detection runs in both turn detection modes. With
+    ``vad_force_turn_endpoint=True`` it only ends transcripts, so
+    ``max_endpoint_delay_ms`` bounds how long the transcript of speech the
+    local VAD missed waits.
     """
 
-    language_hints: list[Language] | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    language_hints_strict: bool | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    context: SonioxContextObject | str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_speaker_diarization: bool | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    enable_language_identification: bool | None | _NotGiven = field(
+    language_hints: list[Language] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    language_hints_strict: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    context: SonioxContextObject | str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_speaker_diarization: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_language_identification: bool | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
-    client_reference_id: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    max_endpoint_delay_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    endpoint_sensitivity: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    endpoint_latency_adjustment_level: int | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    client_reference_id: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_agent_text_input: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_echo_cancellation: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    agent_text_lead_ms: int | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enable_reconnect: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+
+    #: Fields applied locally to transcripts — changing them needs no reconnect.
+    LOCAL_FIELDS: ClassVar[frozenset[str]] = frozenset({"speaker_format"})
+
+
+def _move_language_to_hints(delta: SonioxSTTSettings) -> None:
+    """Replace ``language_hints`` with ``delta.language``, the field Soniox reads on connect.
+
+    Hints given in the same delta win. A string outside :class:`Language` stays in
+    ``language`` for the base class to handle.
+    """
+    if not is_given(delta.language) or delta.language is None:
+        return
+    if is_given(getattr(delta, "language_hints", NOT_GIVEN)):
+        return
+    try:
+        language = Language(delta.language)
+    except ValueError:
+        return
+    delta.language_hints = [language]
+    delta.language = NOT_GIVEN
 
 
 class SonioxSTTService(WebsocketSTTService):
@@ -250,6 +358,7 @@ class SonioxSTTService(WebsocketSTTService):
         num_channels: int = 1,
         params: SonioxInputParams | None = None,
         vad_force_turn_endpoint: bool = True,
+        should_interrupt: bool = True,
         settings: Settings | None = None,
         ttfs_p99_latency: float | None = SONIOX_TTFS_P99,
         **kwargs,
@@ -264,6 +373,7 @@ class SonioxSTTService(WebsocketSTTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=SonioxSTTService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             audio_format: Audio format for transcription. Defaults to ``"pcm_s16le"``.
             num_channels: Number of audio channels. Defaults to 1.
@@ -272,9 +382,24 @@ class SonioxSTTService(WebsocketSTTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=SonioxSTTService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
-            vad_force_turn_endpoint: Listen to `VADUserStoppedSpeakingFrame` to send finalize message to Soniox.
-                If disabled, Soniox will detect the end of the speech. Defaults to True.
+            vad_force_turn_endpoint: Controls turn detection mode.
+                When True (Pipecat mode, default): Pipecat's user turn strategies
+                decide turn endings, and a `VADUserStoppedSpeakingFrame` sends a
+                finalize message to Soniox so the transcript arrives sooner. Soniox
+                endpoint detection still ends the transcript when the VAD misses
+                speech, but never the turn. When False (Soniox turn detection mode):
+                Soniox endpoint detection controls turn endings. Proposes a
+                turn start on the local VAD signal when a VAD analyzer is
+                configured (most responsive) or on the first transcript token
+                otherwise, and a turn stop when the endpoint is detected.
+            should_interrupt: Whether to interrupt the bot when the user starts speaking
+                in Soniox turn detection mode (vad_force_turn_endpoint=False). Only applies
+                when using Soniox's built-in endpoint detection. Passed along to the
+                user turn strategies this service recommends, which own the
+                interruption; a user-supplied ``user_turn_strategies`` overrides the
+                recommendation and this setting with it. Defaults to True.
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
             ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
@@ -283,14 +408,22 @@ class SonioxSTTService(WebsocketSTTService):
         """
         # --- 1. Hardcoded defaults ---
         default_settings = self.Settings(
-            model="stt-rt-v4",
+            model="stt-rt-v6",
             language=None,
             language_hints=None,
             language_hints_strict=None,
             context=None,
             enable_speaker_diarization=False,
             enable_language_identification=False,
+            max_endpoint_delay_ms=None,
+            endpoint_sensitivity=None,
+            endpoint_latency_adjustment_level=None,
             client_reference_id=None,
+            enable_agent_text_input=True,
+            enable_echo_cancellation=False,
+            agent_text_lead_ms=DEFAULT_AGENT_TEXT_LEAD_MS,
+            enable_reconnect=False,
+            speaker_format=None,
         )
 
         # --- 2. Deprecated direct-arg overrides ---
@@ -318,6 +451,8 @@ class SonioxSTTService(WebsocketSTTService):
 
         # --- 4. Settings delta (canonical API, always wins) ---
         if settings is not None:
+            settings = replace(settings)
+            _move_language_to_hints(settings)
             default_settings.apply_update(settings)
 
         super().__init__(
@@ -332,6 +467,7 @@ class SonioxSTTService(WebsocketSTTService):
         self._api_key = api_key
         self._url = url
         self._vad_force_turn_endpoint = vad_force_turn_endpoint
+        self._should_interrupt = should_interrupt
 
         # Init-only audio config
         self._audio_format = audio_format
@@ -340,7 +476,25 @@ class SonioxSTTService(WebsocketSTTService):
         self._final_transcription_buffer = []
         self._last_tokens_received: float | None = None
 
+        # Turn tracking for Soniox turn-detection mode.
+        self._user_turn_open = False
+
         self._receive_task = None
+        if is_given(lead := default_settings.agent_text_lead_ms) and lead < 0:
+            raise ValueError(f"agent_text_lead_ms cannot be negative, but got {lead}")
+
+        # Present while echo cancellation is on, reporting the bot's words.
+        self._agent_text_observer: BotSpeechObserver | None = None
+        # Whether agent text was sent since the last segment was closed.
+        self._agent_text_segment_open = False
+        self._warned_untimed_text = False
+        # Timed words waiting for their moment, each with the turn it belongs to.
+        self._agent_text_words: asyncio.Queue[tuple[TTSTextFrame, asyncio.Event]] = asyncio.Queue()
+        self._agent_text_sender: asyncio.Task | None = None
+        self._agent_text_last_pts = 0
+        # Set when the turn is interrupted. A word decides whether it is still
+        # wanted when its turn to be sent comes round.
+        self._agent_text_turn = asyncio.Event()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -350,17 +504,52 @@ class SonioxSTTService(WebsocketSTTService):
         """
         return True
 
-    async def start(self, frame: StartFrame):
-        """Start the Soniox STT websocket connection.
+    def service_metadata_frame(self) -> STTMetadataFrame:
+        """Request external turn strategies in Soniox's turn-detection mode.
 
-        Args:
-            frame: The start frame containing initialization parameters.
+        With ``vad_force_turn_endpoint=False`` Soniox's endpoint detection decides
+        turn endings and this service proposes turn boundaries, so the user
+        aggregator resolves those rather than running local VAD/smart-turn. In the
+        default Pipecat mode (``vad_force_turn_endpoint=True``) the STT proposes
+        no turns, so the defaults are left in place. Applied unless the user
+        passed their own ``user_turn_strategies``.
         """
-        await super().start(frame)
-        await self._connect()
+        frame = super().service_metadata_frame()
+        if not self._vad_force_turn_endpoint:
+            frame.user_turn_strategies = ExternalUserTurnStrategies(
+                enable_interruptions=self._should_interrupt,
+            )
+        return frame
+
+    async def _user_turn_started(self):
+        """Propose a turn start — Soniox turn-detection mode only.
+
+        Soniox has no speech-started event, so the turn opens on the local VAD
+        signal when available (fast path) or on the first transcript token
+        otherwise; whichever arrives first wins, the other is a no-op. The
+        proposal goes out before any transcription frames for the turn are
+        pushed.
+        """
+        if self._vad_force_turn_endpoint or self._user_turn_open:
+            return
+        self._user_turn_open = True
+        await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
+
+    async def _user_turn_stopped(self):
+        """Propose a turn stop — Soniox turn-detection mode only.
+
+        Broadcast right after the endpoint's finalized TranscriptionFrame (same
+        downstream queue, so ordering is preserved).
+        """
+        if self._vad_force_turn_endpoint or not self._user_turn_open:
+            return
+        self._user_turn_open = False
+        await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
 
     async def _update_settings(self, delta: Settings) -> dict[str, Any]:
         """Apply settings delta and reconnect if anything changed.
+
+        A ``language`` replaces ``language_hints``, the field Soniox reads on connect.
 
         Args:
             delta: A settings delta.
@@ -368,33 +557,49 @@ class SonioxSTTService(WebsocketSTTService):
         Returns:
             Dict mapping changed field names to their previous values.
         """
+        delta = replace(delta)
+        _move_language_to_hints(delta)
         changed = await super()._update_settings(delta)
 
         if changed:
-            await self._disconnect()
-            await self._connect()
+            await self._update_agent_text_observer()
+        if changed.keys() - self.Settings.LOCAL_FIELDS:
+            await self._request_reconnect()
 
         return changed
+
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
+
+        Args:
+            setup: Configuration object containing setup parameters.
+        """
+        await super().setup(setup)
+        await self._update_agent_text_observer()
+        await self._connect()
+
+    async def cleanup(self):
+        """Stop observing the bot's speech and release the service's resources."""
+        await self._stop_agent_text_observer()
+        await super().cleanup()
 
     async def stop(self, frame: EndFrame):
         """Stop the Soniox STT websocket connection.
 
-        Stopping waits for the server to close the connection as we might receive
-        additional final tokens after sending the stop recording message.
-
         Args:
             frame: The end frame.
         """
-        await super().stop(frame)
+        # The end-of-audio frame has to reach the socket before teardown closes
+        # it. Trailing final tokens are not waited for: that would hold shutdown
+        # open for a transcript that generates no further turn.
         await self._send_stop_recording()
-        await self._disconnect()
+        await super().stop(frame)
 
     async def cancel(self, frame: CancelFrame):
         """Cancel the Soniox STT websocket connection.
 
-        Compared to stop, this method closes the connection immediately without waiting
-        for the server to close it. This is useful when we want to stop the connection
-        immediately without waiting for the server to send any final tokens.
+        Compared to stop, this closes the connection without sending the
+        end-of-audio frame.
 
         Args:
             frame: The cancel frame.
@@ -435,17 +640,185 @@ class SonioxSTTService(WebsocketSTTService):
         """
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
+        if isinstance(frame, VADUserStartedSpeakingFrame):
+            # In Soniox turn-detection mode the local VAD signal is the fast
+            # path for opening the turn — the first transcript token arrives a
+            # full network round-trip plus model TTFB later and remains the
+            # fallback when no VAD analyzer is configured. No-op in Pipecat
+            # mode or mid-turn.
+            await self._user_turn_started()
+        elif isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
             # Send finalize message to Soniox so we get the final tokens asap.
             if self._websocket and self._websocket.state is State.OPEN:
                 await self._websocket.send(FINALIZE_MESSAGE)
                 logger.debug(f"Triggered finalize event on: {frame.name=}, {direction=}")
 
-    async def _send_stop_recording(self):
-        """Send stop recording message to Soniox."""
+    async def _process_assistant_turn(self, text: str):
+        """Send the bot's completed reply to Soniox as agent text.
+
+        The text arrives without turn completion markers or expression tags, and
+        goes out as one segment. With echo cancellation enabled the reply was
+        already sent while it played.
+
+        Args:
+            text: The assistant's aggregated spoken text for this turn.
+        """
+        if self._agent_text_observer is None and text.strip():
+            await self._send_agent_text(text)
+
+    def _agent_text_input_enabled(self) -> bool:
+        """Whether this session takes agent text: enabled, on a model that supports it.
+
+        Echo cancellation enables it too. Soniox ends the stream on an
+        ``agent_text`` message to a session that did not enable it, and on
+        enabling it for a model without support.
+        """
+        s = self._settings
+        enabled = bool(s.enable_agent_text_input or s.enable_echo_cancellation)
+        return enabled and _supports_agent_text_input(s.model)
+
+    async def _send_agent_text(self, text: str, end_of_segment: bool = True):
+        """Send text the bot is speaking, which Soniox places by its position in the audio."""
+        if not self._agent_text_input_enabled():
+            return
         if self._websocket and self._websocket.state is State.OPEN:
-            # Send stop recording message
-            await self._websocket.send("")
+            message = {"type": "agent_text", "text": text, "end_of_segment": end_of_segment}
+            try:
+                await self._websocket.send(json.dumps(message))
+            except Exception as e:
+                logger.warning(f"{self}: agent text send failed: {e}")
+
+    async def _update_agent_text_observer(self):
+        """Observe the bot's speech while echo cancellation is on."""
+        if not self._setup:
+            return
+        if self._settings.enable_echo_cancellation and self._agent_text_input_enabled():
+            if not self._agent_text_observer:
+                observer = BotSpeechObserver()
+                observer.add_event_handler("on_bot_text", self._on_bot_text)
+                observer.add_event_handler("on_bot_speech_ended", self._on_bot_speech_ended)
+                self.pipeline_worker.add_observer(observer)
+                self._agent_text_observer = observer
+        else:
+            await self._stop_agent_text_observer()
+
+    async def _stop_agent_text_observer(self):
+        observer, self._agent_text_observer = self._agent_text_observer, None
+        if observer:
+            await self.pipeline_worker.remove_observer(observer)
+        if self._agent_text_sender:
+            await self.cancel_task(self._agent_text_sender)
+            self._agent_text_sender = None
+        self._drop_agent_text_words()
+
+    async def _on_bot_text(self, observer: BotSpeechObserver, frame: TTSTextFrame):
+        """Time a word the bot will say against its playback, or send untimed text now."""
+        if frame.pts:
+            self._queue_agent_text(frame)
+            return
+        if not self._warned_untimed_text:
+            self._warned_untimed_text = True
+            logger.warning(
+                f"{self}: the TTS service does not report word timestamps; "
+                "agent text is sent untimed, so echo cancellation will not work"
+            )
+        await self._send_bot_text(frame)
+
+    async def _on_bot_speech_ended(self, observer: BotSpeechObserver, interrupted: bool):
+        """Close the turn's segment, and on an interruption drop the words not yet sent.
+
+        Each word still queued is dropped as the sender reaches it, because the
+        transport drops its audio too.
+        """
+        if interrupted:
+            self._agent_text_turn.set()
+            self._agent_text_turn = asyncio.Event()
+        await self._close_agent_text_segment()
+
+    def _queue_agent_text(self, frame: TTSTextFrame):
+        """Queue a timed word behind the words reported before it."""
+        assert frame.pts
+        if frame.pts < self._agent_text_last_pts:
+            logger.warning(
+                f"{self}: the TTS service reported a word timestamp earlier than "
+                f"the previous one; agent text keeps the order the words arrived in"
+            )
+        self._agent_text_last_pts = frame.pts
+        self._agent_text_words.put_nowait((frame, self._agent_text_turn))
+        # `done()` as well as None: a sender that raised is finished, and
+        # without this the words after it would wait on a task that is over.
+        if self._agent_text_sender is None or self._agent_text_sender.done():
+            self._agent_text_sender = self.create_task(
+                self._send_agent_text_words(), name="soniox-agent-text"
+            )
+
+    async def _send_agent_text_words(self):
+        """Send the queued words one after another, each when its moment comes."""
+        while True:
+            frame, interrupted = await self._agent_text_words.get()
+            await self._send_bot_word_at(frame, interrupted)
+            self._agent_text_words.task_done()
+
+    async def _send_bot_word_at(self, frame: TTSTextFrame, interrupted: asyncio.Event):
+        """Send a word ``agent_text_lead_ms`` before it is played.
+
+        Soniox places agent text where it sits among the audio frames, and
+        recognizes the caller's reply better when the words arrive a little
+        before the caller hears them. The pts is when the audio reaches the
+        transport, so the caller hears it that much later again.
+        """
+        assert frame.pts
+        # Read the clock here, not at push time: whatever the frame waited in
+        # the queue is time the lead would otherwise have lost.
+        delay = nanoseconds_to_seconds(frame.pts - self.get_clock().get_time())
+        delay -= assert_given(self._settings.agent_text_lead_ms) / 1000
+        if not frame.interruptible:
+            # Uninterruptible speech plays on through an interruption.
+            if delay > 0:
+                await asyncio.sleep(delay)
+        else:
+            # An interruption ends the wait: the transport drops this word's
+            # audio, so the caller never hears it.
+            try:
+                await asyncio.wait_for(interrupted.wait(), max(delay, 0))
+            except TimeoutError:
+                pass
+            if interrupted.is_set():
+                return
+        await self._send_bot_text(frame)
+
+    async def _send_bot_text(self, frame: TTSTextFrame):
+        """Send one piece of the bot's text, restoring the space the aggregator stripped."""
+        text = frame.text
+        if self._agent_text_segment_open and not frame.includes_inter_frame_spaces:
+            text = f" {text}"
+        self._agent_text_segment_open = True
+        await self._send_agent_text(text, end_of_segment=False)
+
+    async def _close_agent_text_segment(self):
+        """Close the open segment, if there is one. Closing it twice would open another."""
+        if not self._agent_text_segment_open:
+            return
+        self._agent_text_segment_open = False
+        await self._send_agent_text("", end_of_segment=True)
+
+    def _drop_agent_text_words(self):
+        """Drop the words waiting on the clock, uninterruptible ones too."""
+        self._agent_text_turn.set()
+        self._agent_text_turn = asyncio.Event()
+        # The event alone leaves uninterruptible speech, which ignores it, so
+        # the queue itself goes too.
+        while not self._agent_text_words.empty():
+            self._agent_text_words.get_nowait()
+            self._agent_text_words.task_done()
+
+    async def _send_stop_recording(self):
+        """Send the end-of-audio frame, an empty message that ends the session."""
+        if self._websocket and self._websocket.state is State.OPEN:
+            try:
+                await self._websocket.send("")
+            except Exception as e:
+                logger.warning(f"{self}: end-of-audio send failed: {e}")
 
     async def _connect(self):
         """Connect to the Soniox service.
@@ -456,7 +829,9 @@ class SonioxSTTService(WebsocketSTTService):
 
         await super()._connect()
 
-        if self._websocket and not self._receive_task:
+        # Started even when the connection failed: with no socket the receive
+        # loop goes straight to its reconnect path, which retries the connect.
+        if not self._receive_task:
             self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
     async def _disconnect(self):
@@ -472,23 +847,33 @@ class SonioxSTTService(WebsocketSTTService):
 
         await self._disconnect_websocket()
 
+    async def _connect_to(self, url: str) -> ClientConnection:
+        """Open a connection to a Soniox URL, authenticated with the API key.
+
+        Args:
+            url: The URL to connect to.
+
+        Returns:
+            The connection.
+        """
+        return await self._websocket_connect(
+            url, additional_headers={"Authorization": f"Bearer {self._api_key}"}
+        )
+
     async def _connect_websocket(self):
         """Establish the websocket connection to Soniox."""
+        websocket = None
         try:
             if self._websocket and self._websocket.state is State.OPEN:
                 return
 
             logger.debug("Connecting to Soniox STT")
 
-            self._websocket = await websocket_connect(self._url)
+            websocket = await self._connect_to(self._url)
 
-            if not self._websocket:
+            if not websocket:
                 await self.push_error(error_msg=f"Unable to connect to Soniox API at {self._url}")
                 raise Exception(f"Unable to connect to Soniox API at {self._url}")
-
-            # If vad_force_turn_endpoint is not enabled, we need to enable endpoint detection.
-            # Either one or the other is required.
-            enable_endpoint_detection = not self._vad_force_turn_endpoint
 
             s = self._settings
 
@@ -498,11 +883,16 @@ class SonioxSTTService(WebsocketSTTService):
 
             # Send the initial configuration message.
             config = {
-                "api_key": self._api_key,
                 "model": s.model,
                 "audio_format": self._audio_format,
                 "num_channels": self._num_channels,
-                "enable_endpoint_detection": enable_endpoint_detection,
+                # On in both modes. In Pipecat mode a VAD stop finalizes sooner,
+                # and the endpoint still ends the transcript of speech the VAD
+                # missed; it never ends the turn.
+                "enable_endpoint_detection": True,
+                "max_endpoint_delay_ms": s.max_endpoint_delay_ms,
+                "endpoint_sensitivity": s.endpoint_sensitivity,
+                "endpoint_latency_adjustment_level": s.endpoint_latency_adjustment_level,
                 "sample_rate": self.sample_rate,
                 "language_hints": _prepare_language_hints(assert_given(s.language_hints)),
                 "language_hints_strict": s.language_hints_strict,
@@ -511,15 +901,33 @@ class SonioxSTTService(WebsocketSTTService):
                 "enable_language_identification": s.enable_language_identification,
                 "client_reference_id": s.client_reference_id,
             }
+            # Left out unless enabled: older models reject the field.
+            if self._agent_text_input_enabled():
+                config["enable_agent_text_input"] = True
+            if s.enable_reconnect:
+                config["enable_reconnect"] = True
 
             # Send the configuration message.
-            await self._websocket.send(json.dumps(config))
+            await websocket.send(json.dumps(config))
+            # Wrapped after the config, which Soniox leaves out of the client
+            # messages it counts.
+            self._websocket = (
+                SonioxWebSocket(websocket, self._connect_to) if s.enable_reconnect else websocket
+            )
+            # The new session has no open segment, and words timed against the
+            # old one's audio would be placed where the bot's voice is not,
+            # where they can cancel the caller's own speech.
+            self._agent_text_segment_open = False
+            self._drop_agent_text_words()
 
             await self._call_event_handler("on_connected")
             logger.debug("Connected to Soniox STT")
         except Exception as e:
+            self._websocket = None
+            if websocket:
+                # Clearing `_websocket` aborts only a connection stored unwrapped.
+                websocket.transport.abort()
             await self.push_error(error_msg=f"Unable to connect to Soniox: {e}", exception=e)
-            raise
 
     async def _disconnect_websocket(self):
         """Close the websocket connection to Soniox."""
@@ -531,6 +939,7 @@ class SonioxSTTService(WebsocketSTTService):
             await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
         finally:
             self._websocket = None
+            self._drop_agent_text_words()
             await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
@@ -556,21 +965,27 @@ class SonioxSTTService(WebsocketSTTService):
 
         async def send_endpoint_transcript():
             if self._final_transcription_buffer:
-                text = "".join(map(lambda token: token["text"], self._final_transcription_buffer))
+                tokens = self._final_transcription_buffer
+                text = "".join(map(lambda token: token["text"], tokens))
+                language = _language_from_tokens(tokens)
+                words = None
+                if self._settings.enable_speaker_diarization:
+                    words = [(token["text"], token.get("speaker")) for token in tokens]
+                runs = self._diarized_runs(text, words)
+                # Report usage before the transcription frame so tracing can
+                # attach it to the STT span the frame closes.
+                await self.emit_stt_usage_metrics()
                 # Soniox only pushes TranscriptionFrame when an end token is received,
                 # so every TranscriptionFrame is inherently finalized
-                await self.push_frame(
-                    TranscriptionFrame(
-                        text=text,
-                        user_id=self._user_id,
-                        timestamp=time_now_iso8601(),
-                        result=self._final_transcription_buffer,
-                        finalized=True,
-                    )
+                await self._push_transcription_runs(
+                    runs, language=language, result=tokens, finalized=True
                 )
-                await self._handle_transcription(text, is_final=True)
-                await self.stop_processing_metrics()
+                await self._handle_transcription(text, is_final=True, language=language)
                 self._final_transcription_buffer = []
+
+        async def finalize_turn():
+            await send_endpoint_transcript()
+            await self._user_turn_stopped()
 
         async for message in self._get_websocket():
             try:
@@ -590,14 +1005,17 @@ class SonioxSTTService(WebsocketSTTService):
                 non_final_transcription = []
 
                 for token in tokens:
+                    if not is_end_token(token):
+                        # In Soniox turn-detection mode, the first token of a new
+                        # turn opens it (no-op in Pipecat mode or when a VAD
+                        # signal already opened the turn).
+                        await self._user_turn_started()
                     if token["is_final"]:
                         if is_end_token(token):
                             # Found an endpoint, tokens until here will be sent as transcript,
                             # the rest will be sent as interim tokens (even final tokens).
-                            await send_endpoint_transcript()
+                            await finalize_turn()
                         else:
-                            if not self._final_transcription_buffer:
-                                await self.start_processing_metrics()
                             self._final_transcription_buffer.append(token)
                     else:
                         non_final_transcription.append(token)
@@ -624,16 +1042,19 @@ class SonioxSTTService(WebsocketSTTService):
                 error_code = content.get("error_code")
                 error_message = content.get("error_message")
                 if error_code or error_message:
-                    # In case of error, still send the final transcript (if any remaining in the buffer).
-                    await send_endpoint_transcript()
+                    # In case of error, still send the final transcript (if any remaining
+                    # in the buffer) and close any open user turn.
+                    await finalize_turn()
                     await self.push_error(
-                        error_msg=f"Error: {error_code} (_receive_messages) - {error_message}"
+                        error_msg=f"Error: {error_code} (_receive_messages) - {error_message}",
+                        category=classify_error_code(error_code),
                     )
 
                 finished = content.get("finished")
                 if finished:
-                    # When finished, still send the final transcript (if any remaining in the buffer).
-                    await send_endpoint_transcript()
+                    # When finished, still send the final transcript (if any remaining
+                    # in the buffer) and close any open user turn.
+                    await finalize_turn()
                     logger.debug("Transcription finished.")
                     return
 
@@ -652,3 +1073,12 @@ class SonioxSTTService(WebsocketSTTService):
             logger.warning(f"{self}: websocket unavailable, skipping keepalive")
             return
         await self._websocket.send(KEEPALIVE_MESSAGE)
+
+
+def _supports_agent_text_input(model: str | None | NotGiven) -> bool:
+    """Whether a Soniox model accepts agent text input.
+
+    Versioned models before ``stt-rt-v6`` do not. Any other name is assumed to.
+    """
+    match = _VERSIONED_MODEL.fullmatch(model) if isinstance(model, str) else None
+    return not match or int(match.group(1)) >= _AGENT_TEXT_INPUT_MIN_VERSION

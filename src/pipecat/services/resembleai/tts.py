@@ -1,5 +1,5 @@
 #
-# Copyright (c) 2024–2025, Daily
+# Copyright (c) 2024–2026, Daily
 #
 # SPDX-License-Identifier: BSD 2-Clause License
 #
@@ -9,38 +9,44 @@
 import base64
 import json
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from loguru import logger
+from websockets.protocol import State
 
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
-    StartFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
 )
+from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import WebsocketTTSService
 from pipecat.utils.tracing.service_decorators import traced_tts
-
-try:
-    from websockets.asyncio.client import connect as websocket_connect
-    from websockets.protocol import State
-except ModuleNotFoundError as e:
-    logger.error(f"Exception: {e}")
-    logger.error("In order to use Resemble AI, you need to `pip install pipecat-ai[resembleai]`.")
-    raise Exception(f"Missing module: {e}")
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 
 @dataclass
 class ResembleAITTSSettings(TTSSettings):
-    """Settings for ResembleAITTSService."""
+    """Settings for ResembleAITTSService.
 
-    pass
+    Parameters:
+        apply_custom_pronunciations: Whether Resemble AI applies the team's
+            custom pronunciations to matching words in the input text.
+
+            Another way to guide pronunciation is to pass
+            :func:`~pipecat.utils.text.transforms.replace_text` find-and-replace rules
+            through the ``text_transforms`` parameter. Pipecat applies them before the
+            text reaches the provider, so the same rules can work across TTS services
+            and depend less on what each provider supports. They're worth trying if this
+            setting isn't giving you the results you want.
+    """
+
+    apply_custom_pronunciations: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class ResembleAITTSService(WebsocketTTSService):
@@ -74,6 +80,7 @@ class ResembleAITTSService(WebsocketTTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=ResembleAITTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             url: WebSocket URL for Resemble AI TTS API.
             precision: PCM bit depth (PCM_32, PCM_24, PCM_16, or MULAW).
@@ -88,6 +95,7 @@ class ResembleAITTSService(WebsocketTTSService):
             model=None,
             voice=None,
             language=None,
+            apply_custom_pronunciations=False,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -161,18 +169,19 @@ class ResembleAITTSService(WebsocketTTSService):
             "sample_rate": self._resemble_sample_rate,
             "precision": self._precision,
             "no_audio_header": True,
+            "apply_custom_pronunciations": self._settings.apply_custom_pronunciations,
         }
 
         self._request_id_counter += 1
         return json.dumps(msg)
 
-    async def start(self, frame: StartFrame):
-        """Start the Resemble AI TTS service.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: The start frame containing initialization parameters.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         self._resemble_sample_rate = self.sample_rate
         await self._connect()
 
@@ -203,6 +212,8 @@ class ResembleAITTSService(WebsocketTTSService):
 
     async def _disconnect(self):
         """Disconnect from the Resemble AI WebSocket."""
+        await super()._disconnect()
+
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
@@ -216,7 +227,11 @@ class ResembleAITTSService(WebsocketTTSService):
                 return
             logger.debug("Connecting to Resemble AI TTS")
             headers = {"Authorization": f"Bearer {self._api_key}"}
-            self._websocket = await websocket_connect(self._url, additional_headers=headers)
+            # Resemble AI doesn't acknowledge the closing handshake, so don't
+            # wait for one.
+            self._websocket = await self._websocket_connect(
+                self._url, additional_headers=headers, close_timeout=0
+            )
             await self._call_event_handler("on_connected")
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
@@ -230,8 +245,6 @@ class ResembleAITTSService(WebsocketTTSService):
 
             if self._websocket:
                 logger.debug("Disconnecting from Resemble AI")
-                # ResembleAI doesn't send disconnect acknowledgement, set close_timeout to 0
-                self._websocket.close_timeout = 0
                 await self._websocket.close()
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
@@ -264,7 +277,7 @@ class ResembleAITTSService(WebsocketTTSService):
         """Stop metrics after the Resemble AI context finishes playing.
 
         No close message is needed: Resemble AI signals completion with an
-        ``audio_end`` message (handled in ``_process_messages``), after which
+        ``audio_end`` message (handled in ``_receive_messages``), after which
         the server-side context is already closed.
         """
         await super().on_audio_context_completed(context_id)
@@ -273,9 +286,9 @@ class ResembleAITTSService(WebsocketTTSService):
         """Flush any pending audio and finalize the current context."""
         logger.trace(f"{self}: flushing audio")
         # For Resemble AI, we just wait for the audio_end message
-        # which is handled in _process_messages
+        # which is handled in _receive_messages
 
-    async def _process_messages(self):
+    async def _receive_messages(self):
         """Process incoming WebSocket messages from Resemble AI."""
         async for message in self._get_websocket():
             try:
@@ -421,17 +434,6 @@ class ResembleAITTSService(WebsocketTTSService):
             else:
                 logger.warning(f"{self} unknown message type: {msg_type}")
 
-    async def _receive_messages(self):
-        """Main loop for receiving messages from Resemble AI."""
-        while True:
-            try:
-                await self._process_messages()
-            except Exception as e:
-                await self.push_error(error_msg=f"Error in receive loop: {e}", exception=e)
-                # Try to reconnect
-                logger.debug(f"{self} Resemble AI connection lost, reconnecting")
-                await self._connect_websocket()
-
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
         """Generate speech from text using Resemble AI's streaming API.
@@ -443,8 +445,6 @@ class ResembleAITTSService(WebsocketTTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech.
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
-
         try:
             if not self._websocket or self._websocket.state is State.CLOSED:
                 await self._connect()

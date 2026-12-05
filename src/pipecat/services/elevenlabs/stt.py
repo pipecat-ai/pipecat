@@ -11,7 +11,6 @@ using segmented audio processing. The service uploads audio files and receives
 transcription results directly.
 """
 
-import asyncio
 import base64
 import io
 import json
@@ -19,39 +18,29 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlencode
 
 import aiohttp
 from loguru import logger
 from pydantic import BaseModel
+from websockets.protocol import State
 
 from pipecat.frames.frames import (
-    CancelFrame,
-    EndFrame,
     ErrorFrame,
     Frame,
     InterimTranscriptionFrame,
-    StartFrame,
     TranscriptionFrame,
-    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.settings import NOT_GIVEN, STTSettings, _NotGiven
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import ELEVENLABS_REALTIME_TTFS_P99, ELEVENLABS_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
-
-try:
-    from websockets.asyncio.client import connect as websocket_connect
-    from websockets.protocol import State
-except ModuleNotFoundError as e:
-    logger.error(f"Exception: {e}")
-    logger.error(
-        "In order to use ElevenLabs Realtime STT, you need to `pip install pipecat-ai[elevenlabs]`."
-    )
-    raise Exception(f"Missing module: {e}")
+from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 
 
 def language_to_elevenlabs_language(language: Language) -> str:
@@ -65,8 +54,9 @@ def language_to_elevenlabs_language(language: Language) -> str:
 
     Returns:
         The corresponding service language code. If ``language`` is not in
-        the verified mapping, falls back to the full language code string and
-        logs a warning (via ``resolve_language(..., use_base_code=False)``).
+        the verified mapping, falls back to its base language's code (``en-US``
+        becomes ``eng``) and logs a warning (via
+        ``resolve_language(..., use_base_code=True)``).
     """
     LANGUAGE_MAP = {
         Language.AF: "afr",  # Afrikaans
@@ -170,7 +160,7 @@ def language_to_elevenlabs_language(language: Language) -> str:
         Language.ZU: "zul",  # Zulu
     }
 
-    return resolve_language(language, LANGUAGE_MAP, use_base_code=False)
+    return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
 
 
 class CommitStrategy(StrEnum):
@@ -187,9 +177,24 @@ class ElevenLabsSTTSettings(STTSettings):
     Parameters:
         tag_audio_events: Whether to include audio events like (laughter),
             (coughing) in the transcription.
+        keyterms: List of key terms or phrases to bias transcription towards.
+        no_verbatim: Whether to drop filler words, false starts and non-speech
+            sounds from the transcript. Supported by ``scribe_v2``,
+            ``scribe_v2_medical`` and ``scribe_v3``.
+        diarize: Whether to annotate which speaker is talking. Each contiguous
+            speaker run of a segment is emitted as its own frame with ElevenLabs'
+            speaker id (e.g. ``"speaker_0"``) as ``speaker.label``.
+        speaker_format: Optional format string for diarized speaker runs. Use ``{speaker}`` for the
+            speaker label, ``{text}`` for the transcript text, and ``{speaker_number}`` for the
+            speaker's order of first appearance in the session (``1``, ``2``, ...), e.g.
+            ``"{speaker}: {text}"``. If ``None``, transcript text is not modified.
     """
 
-    tag_audio_events: bool | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    tag_audio_events: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    no_verbatim: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    diarize: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 @dataclass
@@ -199,16 +204,25 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
     See ``ElevenLabsRealtimeSTTService.InputParams`` for detailed descriptions.
 
     Parameters:
-        vad_silence_threshold_secs: Seconds of silence before VAD commits (0.3-3.0).
+        keyterms: List of key terms or phrases to bias transcription towards.
+        no_verbatim: Whether to drop filler words, false starts and non-speech
+            sounds from the transcript.
+        vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
         vad_threshold: VAD sensitivity (0.1-0.9, lower is more sensitive).
         min_speech_duration_ms: Minimum speech duration for VAD (50-2000ms).
         min_silence_duration_ms: Minimum silence duration for VAD (50-2000ms).
+        secondary_languages: ISO-639-1 or ISO-639-3 language codes to consider.
+        filter_background_audio: Whether ElevenLabs filters out background audio before transcription.
     """
 
-    vad_silence_threshold_secs: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    vad_threshold: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    min_speech_duration_ms: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    min_silence_duration_ms: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    no_verbatim: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    vad_silence_threshold_secs: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    min_speech_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    min_silence_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    secondary_languages: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    filter_background_audio: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class ElevenLabsSTTService(SegmentedSTTService):
@@ -222,11 +236,16 @@ class ElevenLabsSTTService(SegmentedSTTService):
     Settings = ElevenLabsSTTSettings
     _settings: Settings
 
+    @deprecated(
+        "`ElevenLabsSTTService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `ElevenLabsSTTService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Configuration parameters for ElevenLabs STT API.
 
         .. deprecated:: 0.0.105
             Use ``settings=ElevenLabsSTTService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Target language for transcription.
@@ -259,12 +278,14 @@ class ElevenLabsSTTService(SegmentedSTTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=ElevenLabsSTTService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             sample_rate: Audio sample rate in Hz. If not provided, uses the pipeline's rate.
             params: Configuration parameters for the STT service.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=ElevenLabsSTTService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -277,6 +298,10 @@ class ElevenLabsSTTService(SegmentedSTTService):
             model="scribe_v2",
             language=Language.EN,
             tag_audio_events=None,
+            keyterms=None,
+            no_verbatim=None,
+            diarize=None,
+            speaker_format=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -352,9 +377,20 @@ class ElevenLabsSTTService(SegmentedSTTService):
 
         # Add required model_id and language_code
         data.add_field("model_id", self._settings.model)
-        data.add_field("language_code", self._settings.language)
+        if self._settings.language:
+            data.add_field("language_code", self._settings.language)
         if self._settings.tag_audio_events is not None:
             data.add_field("tag_audio_events", str(self._settings.tag_audio_events).lower())
+        keyterms = self._settings.keyterms
+        if is_given(keyterms) and keyterms is not None:
+            for keyterm in keyterms:
+                data.add_field("keyterms", keyterm)
+        no_verbatim = self._settings.no_verbatim
+        if is_given(no_verbatim) and no_verbatim is not None:
+            data.add_field("no_verbatim", str(no_verbatim).lower())
+        diarize = self._settings.diarize
+        if is_given(diarize) and diarize is not None:
+            data.add_field("diarize", str(diarize).lower())
 
         async with self._session.post(url, data=data, headers=headers) as response:
             if response.status != 200:
@@ -400,16 +436,31 @@ class ElevenLabsSTTService(SegmentedSTTService):
                 await self._handle_transcription(text, True, detected_language)
                 logger.debug(f"Transcription: [{text}]")
 
-                yield TranscriptionFrame(
-                    text,
-                    self._user_id,
-                    time_now_iso8601(),
-                    detected_language,
-                    result=result,
-                )
+                words = None
+                if self._settings.diarize:
+                    # Spacing and audio events carry no speaker of their own.
+                    words = [
+                        (word.get("text", ""), word.get("speaker_id"))
+                        for word in result.get("words") or []
+                        if word.get("type") == "word"
+                    ]
+                timestamp = time_now_iso8601()
+                for speaker, run_text in self._diarized_runs(text, words):
+                    yield TranscriptionFrame(
+                        run_text,
+                        self._user_id,
+                        timestamp,
+                        detected_language,
+                        result=result,
+                        speaker=speaker,
+                    )
 
         except Exception as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
+
+
+# PCM sample rates the Realtime API takes.
+_PCM_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
 
 
 def audio_format_from_sample_rate(sample_rate: int) -> str:
@@ -421,19 +472,8 @@ def audio_format_from_sample_rate(sample_rate: int) -> str:
     Returns:
         The ElevenLabs audio format string.
     """
-    match sample_rate:
-        case 8000:
-            return "pcm_8000"
-        case 16000:
-            return "pcm_16000"
-        case 22050:
-            return "pcm_22050"
-        case 24000:
-            return "pcm_24000"
-        case 44100:
-            return "pcm_44100"
-        case 48000:
-            return "pcm_48000"
+    if sample_rate in _PCM_SAMPLE_RATES:
+        return f"pcm_{sample_rate}"
     logger.warning(
         f"ElevenLabsRealtimeSTTService: No audio format available for {sample_rate} sample rate, using pcm_16000"
     )
@@ -455,16 +495,21 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
     Settings = ElevenLabsRealtimeSTTSettings
     _settings: Settings
 
+    @deprecated(
+        "`ElevenLabsRealtimeSTTService.InputParams` is deprecated since 0.0.105 and will be "
+        "removed in 2.0.0. Use `ElevenLabsRealtimeSTTService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Configuration parameters for ElevenLabs Realtime STT API.
 
         .. deprecated:: 0.0.105
             Use ``settings=ElevenLabsRealtimeSTTService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language_code: ISO-639-1 or ISO-639-3 language code. Leave None for auto-detection.
             commit_strategy: How to segment speech - manual (Pipecat VAD) or vad (ElevenLabs VAD).
-            vad_silence_threshold_secs: Seconds of silence before VAD commits (0.3-3.0).
+            vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
                 Only used when commit_strategy is VAD. None uses ElevenLabs default.
             vad_threshold: VAD sensitivity (0.1-0.9, lower is more sensitive).
                 Only used when commit_strategy is VAD. None uses ElevenLabs default.
@@ -515,6 +560,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=ElevenLabsRealtimeSTTService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             sample_rate: Audio sample rate in Hz. If not provided, uses the pipeline's rate.
             include_timestamps: Whether to include word-level timestamps in transcripts.
@@ -524,6 +570,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=ElevenLabsRealtimeSTTService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -539,6 +586,10 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             vad_threshold=None,
             min_speech_duration_ms=None,
             min_silence_duration_ms=None,
+            keyterms=None,
+            no_verbatim=None,
+            secondary_languages=None,
+            filter_background_audio=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -585,9 +636,6 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         self._enable_logging = enable_logging
         self._include_language_detection = include_language_detection
 
-        self._connected_event = asyncio.Event()
-        self._connected_event.set()
-
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate processing metrics.
 
@@ -595,6 +643,28 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             True, as ElevenLabs Realtime STT service supports metrics generation.
         """
         return True
+
+    def language_to_service_language(self, language: Language) -> str | None:
+        """Convert a Language enum to ElevenLabs service-specific language code.
+
+        Args:
+            language: The language to convert.
+
+        Returns:
+            The ElevenLabs-specific language code, or None if not supported.
+        """
+        return language_to_elevenlabs_language(language)
+
+    @property
+    def send_sample_rate(self) -> int:
+        """Get the rate audio is sent at: the input rate, or 16 kHz if ElevenLabs doesn't take it.
+
+        Returns:
+            The sample rate in Hz.
+        """
+        if self.sample_rate in _PCM_SAMPLE_RATES:
+            return self.sample_rate
+        return 16000
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta and reconnect if anything changed.
@@ -616,37 +686,15 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
         return changed
 
-    async def start(self, frame: StartFrame):
-        """Start the STT service and establish WebSocket connection.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: Frame indicating service should start.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
-        self._audio_format = audio_format_from_sample_rate(self.sample_rate)
+        await super().setup(setup)
+        self._audio_format = audio_format_from_sample_rate(self.send_sample_rate)
         await self._connect()
-
-    async def stop(self, frame: EndFrame):
-        """Stop the STT service and close WebSocket connection.
-
-        Args:
-            frame: Frame indicating service should stop.
-        """
-        await super().stop(frame)
-        await self._disconnect()
-
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the STT service and close WebSocket connection.
-
-        Args:
-            frame: Frame indicating service should be cancelled.
-        """
-        await super().cancel(frame)
-        await self._disconnect()
-
-    async def _start_metrics(self):
-        """Start performance metrics collection for transcription processing."""
-        await self.start_processing_metrics()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames and handle speech events.
@@ -657,10 +705,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         """
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, VADUserStartedSpeakingFrame):
-            # Start metrics when user starts speaking
-            await self._start_metrics()
-        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
             # Send commit when user stops speaking (manual commit mode)
             if self._commit_strategy == CommitStrategy.MANUAL:
                 if self._websocket and self._websocket.state is State.OPEN:
@@ -669,7 +714,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                             "message_type": "input_audio_chunk",
                             "audio_base_64": "",
                             "commit": True,
-                            "sample_rate": self.sample_rate,
+                            "sample_rate": self.send_sample_rate,
                         }
                         await self._websocket.send(json.dumps(commit_message))
                         logger.trace("Sent manual commit to ElevenLabs")
@@ -685,13 +730,8 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         Yields:
             None - transcription results are handled via WebSocket responses.
         """
-        # Wait for any in-flight _connect() to finish before checking state
-        await self._connected_event.wait()
-
-        # Reconnect if connection is closed
-        if not self._websocket or self._websocket.state is State.CLOSED:
-            await self._connect()
-
+        # The receive loop reconnects a dropped socket; audio arriving
+        # meanwhile is dropped.
         if self._websocket and self._websocket.state is State.OPEN:
             try:
                 # Encode audio as base64
@@ -702,7 +742,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                     "message_type": "input_audio_chunk",
                     "audio_base_64": audio_base64,
                     "commit": False,
-                    "sample_rate": self.sample_rate,
+                    "sample_rate": self.send_sample_rate,
                 }
                 await self._websocket.send(json.dumps(message))
             except Exception as e:
@@ -712,18 +752,14 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
     async def _connect(self):
         """Establish WebSocket connection to ElevenLabs Realtime STT."""
-        self._connected_event.clear()
-        try:
-            await self._connect_websocket()
+        await self._connect_websocket()
 
-            await super()._connect()
+        await super()._connect()
 
-            if self._websocket and not self._receive_task:
-                self._receive_task = self.create_task(
-                    self._receive_task_handler(self._report_error)
-                )
-        finally:
-            self._connected_event.set()
+        # Started even when the connection failed: with no socket the receive
+        # loop goes straight to its reconnect path, which retries the connect.
+        if not self._receive_task:
+            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
     async def _disconnect(self):
         """Close WebSocket connection and cleanup tasks."""
@@ -750,7 +786,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             "message_type": "input_audio_chunk",
             "audio_base_64": audio_base64,
             "commit": False,
-            "sample_rate": self.sample_rate,
+            "sample_rate": self.send_sample_rate,
         }
         await self._websocket.send(json.dumps(message))
 
@@ -768,8 +804,22 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             if self._settings.language:
                 params.append(f"language_code={self._settings.language}")
 
+            secondary_languages = self._settings.secondary_languages
+            if is_given(secondary_languages) and secondary_languages is not None:
+                for language in secondary_languages:
+                    params.append(urlencode({"secondary_languages": language}))
+
             params.append(f"audio_format={self._audio_format}")
             params.append(f"commit_strategy={self._commit_strategy.value}")
+
+            keyterms = self._settings.keyterms
+            if is_given(keyterms) and keyterms is not None:
+                for keyterm in keyterms:
+                    params.append(urlencode({"keyterms": keyterm}))
+
+            no_verbatim = self._settings.no_verbatim
+            if is_given(no_verbatim) and no_verbatim is not None:
+                params.append(f"no_verbatim={str(no_verbatim).lower()}")
 
             # Add optional parameters
             if self._include_timestamps:
@@ -798,14 +848,19 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                         f"min_silence_duration_ms={self._settings.min_silence_duration_ms}"
                     )
 
+            filter_background_audio = self._settings.filter_background_audio
+            if is_given(filter_background_audio) and filter_background_audio is not None:
+                params.append(f"filter_background_audio={str(filter_background_audio).lower()}")
+
             ws_url = f"wss://{self._base_url}/v1/speech-to-text/realtime?{'&'.join(params)}"
 
             headers = {"xi-api-key": self._api_key}
 
-            self._websocket = await websocket_connect(ws_url, additional_headers=headers)
+            self._websocket = await self._websocket_connect(ws_url, additional_headers=headers)
             await self._call_event_handler("on_connected")
             logger.debug("Connected to ElevenLabs Realtime STT")
         except Exception as e:
+            self._websocket = None
             await self.push_error(
                 error_msg=f"Unable to connect to ElevenLabs Realtime STT: {e}", exception=e
             )
@@ -870,12 +925,12 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         elif message_type in (
             "error",
             "auth_error",
-            "quota_exceeded_error",
+            "quota_exceeded",
             "transcriber_error",
             "input_error",
+            "invalid_request",
             "commit_throttled",
-            "transcriber_error",
-            "unaccepted_terms_error",
+            "unaccepted_terms",
             "rate_limited",
             "queue_overflow",
             "resource_exhausted",
@@ -926,16 +981,15 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         Args:
             data: Committed transcript data.
         """
-        # If timestamps are enabled, skip this message and wait for the
-        # committed_transcript_with_timestamps message which contains all the data
-        if self._include_timestamps:
+        # The server pairs every commit with a committed_transcript_with_timestamps
+        # message whenever timestamps or language detection is enabled, and only that
+        # message carries language_code. Skip this one so each commit is emitted once.
+        if self._include_timestamps or self._include_language_detection:
             return
 
         text = data.get("text", "").strip()
         if not text:
             return
-
-        await self.stop_processing_metrics()
 
         # Get language if provided
         language = data.get("language_code")
@@ -946,6 +1000,9 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
         finalized = self._commit_strategy == CommitStrategy.MANUAL
 
+        # Report usage before the transcription frame so tracing can attach
+        # it to the STT span the frame closes.
+        await self.emit_stt_usage_metrics()
         await self.push_frame(
             TranscriptionFrame(
                 text,
@@ -960,10 +1017,12 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
     async def _on_committed_transcript_with_timestamps(self, data: dict):
         """Handle committed transcript with word-level timestamps.
 
-        This message is sent when include_timestamps=true. The result data includes:
+        This message is sent when include_timestamps=true or
+        include_language_detection=true. The result data includes:
         - text: The transcribed text
         - language_code: Detected language (if available)
-        - words: Array of word objects with timing information:
+        - words: Array of word objects with timing information, null when only
+          language detection was requested:
             - text: The word text
             - start: Start time in seconds
             - end: End time in seconds
@@ -979,8 +1038,6 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         if not text:
             return
 
-        await self.stop_processing_metrics()
-
         # Get language if provided
         language = data.get("language_code")
 
@@ -990,8 +1047,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
         finalized = self._commit_strategy == CommitStrategy.MANUAL
 
-        # This message is sent after committed_transcript when include_timestamps=true.
-        # It contains the full transcript data including text and word-level timestamps.
+        await self.emit_stt_usage_metrics()
         await self.push_frame(
             TranscriptionFrame(
                 text,

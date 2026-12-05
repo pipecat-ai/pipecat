@@ -10,7 +10,6 @@ This module provides integration with Google's AI models via Vertex AI,
 extending the GoogleLLMService with Vertex AI authentication.
 """
 
-import json
 import os
 from dataclasses import dataclass
 
@@ -20,22 +19,20 @@ os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
 
 from loguru import logger
 
+from pipecat.adapters.llm.services.gemini_adapter import GeminiVertexLLMAdapter
 from pipecat.services.google.llm import GoogleLLMService
+from pipecat.services.google.utils import _vertex_credentials
 
 try:
-    from google.auth import default
-    from google.auth.exceptions import GoogleAuthError
-    from google.auth.transport.requests import Request
     from google.genai import Client
     from google.genai.types import HttpOptions
-    from google.oauth2 import service_account
 
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error(
-        "In order to use Google AI, you need to `pip install pipecat-ai[google]`. Also, set `GOOGLE_APPLICATION_CREDENTIALS` environment variable."
+        'In order to use Google AI, you need to `uv add "pipecat-ai[google]"`. Also, set `GOOGLE_APPLICATION_CREDENTIALS` environment variable.'
     )
-    raise Exception(f"Missing module: {e}")
+    raise ImportError(f"Missing module: {e}") from e
 
 
 @dataclass
@@ -57,6 +54,8 @@ class GoogleVertexLLMService(GoogleLLMService):
         https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference
     """
 
+    adapter_class = GeminiVertexLLMAdapter
+
     Settings = GoogleVertexLLMSettings
     _settings: Settings
 
@@ -66,7 +65,7 @@ class GoogleVertexLLMService(GoogleLLMService):
         credentials: str | None = None,
         credentials_path: str | None = None,
         model: str | None = None,
-        location: str = "us-east4",
+        location: str = "global",
         project_id: str,
         params: GoogleLLMService.InputParams | None = None,
         settings: Settings | None = None,
@@ -81,17 +80,21 @@ class GoogleVertexLLMService(GoogleLLMService):
         Args:
             credentials: JSON string of service account credentials.
             credentials_path: Path to the service account JSON file.
-            model: Model identifier (e.g., "gemini-2.5-flash").
+            model: Model identifier (e.g., "gemini-3.8-flash").
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GoogleVertexLLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
-            location: GCP region for Vertex AI endpoint. Defaults to "us-east4".
+            location: Location for the Vertex AI endpoint. Defaults to "global",
+                the only location that serves the Gemini 3 series; the regional
+                endpoints serve the 2.5 series.
             project_id: Google Cloud project ID.
             params: Input parameters for the model.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GoogleVertexLLMService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings for this service.  When both
                 deprecated parameters and *settings* are provided, *settings*
@@ -100,6 +103,8 @@ class GoogleVertexLLMService(GoogleLLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GoogleVertexLLMService.Settings(system_instruction=...)`` instead.
+                    Will be removed in 2.0.0.
+
             tools: List of available tools/functions.
             tool_config: Configuration for tool usage.
             http_options: HTTP options for the client.
@@ -124,7 +129,7 @@ class GoogleVertexLLMService(GoogleLLMService):
 
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="gemini-2.5-flash",
+            model="gemini-3.8-flash",
             system_instruction=None,
             max_tokens=4096,
             temperature=None,
@@ -136,6 +141,7 @@ class GoogleVertexLLMService(GoogleLLMService):
             filter_incomplete_user_turns=False,
             user_turn_completion_config=None,
             thinking=None,
+            safety_settings=None,
             extra={},
         )
 
@@ -203,31 +209,4 @@ class GoogleVertexLLMService(GoogleLLMService):
         Raises:
             ValueError: If no valid credentials are provided or found.
         """
-        creds: service_account.Credentials | None = None
-
-        if credentials:
-            # Parse and load credentials from JSON string
-            creds = service_account.Credentials.from_service_account_info(
-                json.loads(credentials),
-                scopes=["https://www.googleapis.com/auth/cloud-platform"],
-            )
-        elif credentials_path:
-            # Load credentials from JSON file
-            creds = service_account.Credentials.from_service_account_file(
-                credentials_path,
-                scopes=["https://www.googleapis.com/auth/cloud-platform"],
-            )
-        else:
-            try:
-                creds, project_id = default(
-                    scopes=["https://www.googleapis.com/auth/cloud-platform"]
-                )
-            except GoogleAuthError:
-                pass
-
-        if not creds:
-            raise ValueError("No valid credentials provided.")
-
-        creds.refresh(Request())  # Ensure token is up-to-date, lifetime is 1 hour.
-
-        return creds
+        return _vertex_credentials(credentials, credentials_path)

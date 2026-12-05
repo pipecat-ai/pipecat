@@ -10,14 +10,14 @@ This module provides a smart turn analyzer that uses an ONNX model for
 local end-of-turn detection without requiring network connectivity.
 """
 
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import onnxruntime as ort
-import soxr
 from loguru import logger
-from transformers import WhisperFeatureExtractor
+from pipecat_resampler import Resampler
 
+from pipecat.audio.turn.smart_turn._whisper_features import compute_whisper_log_mel_features
 from pipecat.audio.turn.smart_turn.base_smart_turn import BaseSmartTurn
 from pipecat.utils.env import env_truthy
 
@@ -44,6 +44,7 @@ class LocalSmartTurnAnalyzerV3(BaseSmartTurn):
         super().__init__(**kwargs)
 
         self._log_data = env_truthy("PIPECAT_SMART_TURN_LOG_DATA", default=False)
+        self._resampler: Resampler | None = None
 
         if not smart_turn_model_path:
             # Load bundled model
@@ -59,7 +60,7 @@ class LocalSmartTurnAnalyzerV3(BaseSmartTurn):
 
                 try:
                     with impresources.path(package_path, model_name) as f:
-                        smart_turn_model_path = f
+                        smart_turn_model_path = str(f)
                 except BaseException:
                     smart_turn_model_path = str(
                         impresources.files(package_path).joinpath(model_name)
@@ -73,7 +74,6 @@ class LocalSmartTurnAnalyzerV3(BaseSmartTurn):
         so.intra_op_num_threads = cpu_count
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        self._feature_extractor = WhisperFeatureExtractor(chunk_length=8)
         self._session = ort.InferenceSession(smart_turn_model_path, sess_options=so)
 
         logger.debug("Loaded Local Smart Turn v3.x")
@@ -125,7 +125,7 @@ class LocalSmartTurnAnalyzerV3(BaseSmartTurn):
         """Resample audio to the model's expected sample rate (16 kHz).
 
         Args:
-            audio_array: Audio data as a float32 numpy array.
+            audio_array: Audio data as a float32 numpy array, normalized to [-1, 1].
 
         Returns:
             Resampled audio array at 16 kHz.
@@ -134,7 +134,13 @@ class LocalSmartTurnAnalyzerV3(BaseSmartTurn):
         if actual_rate == _MODEL_SAMPLE_RATE:
             return audio_array
 
-        return soxr.resample(audio_array, actual_rate, _MODEL_SAMPLE_RATE, quality="VHQ")
+        resampler = self._resampler
+        if not resampler or resampler.in_rate != actual_rate:
+            resampler = self._resampler = Resampler(actual_rate, _MODEL_SAMPLE_RATE)
+        # The audio comes from int16 samples, so it converts back to them exactly.
+        audio_int16 = np.clip(np.rint(audio_array * 32768), -32768, 32767).astype(np.int16)
+        resampled = np.frombuffer(resampler.resample(audio_int16), dtype=np.int16)
+        return resampled.astype(np.float32) / 32768.0
 
     def _predict_endpoint(self, audio_array: np.ndarray) -> dict[str, Any]:
         """Predict end-of-turn using local ONNX model."""
@@ -161,26 +167,15 @@ class LocalSmartTurnAnalyzerV3(BaseSmartTurn):
         # Truncate to 8 seconds (keeping the end) or pad to 8 seconds
         audio_array = truncate_audio_to_last_n_seconds(audio_array, n_seconds=8)
 
-        # Process audio using Whisper's feature extractor
-        inputs = self._feature_extractor(
-            audio_array,
-            sampling_rate=_MODEL_SAMPLE_RATE,
-            return_tensors="np",
-            padding="max_length",
-            max_length=8 * _MODEL_SAMPLE_RATE,
-            truncation=True,
-            do_normalize=True,
-        )
-
-        # Extract features and ensure correct shape for ONNX
-        input_features = inputs.input_features.squeeze(0).astype(np.float32)
-        input_features = np.expand_dims(input_features, axis=0)  # Add batch dimension
+        # Compute Whisper-style log-mel features (vendored numpy implementation).
+        log_mel = compute_whisper_log_mel_features(audio_array, do_normalize=True)
+        input_features = np.expand_dims(log_mel, axis=0)  # Add batch dimension
 
         # Run ONNX inference
         outputs = self._session.run(None, {"input_features": input_features})
 
         # Extract probability (ONNX model returns sigmoid probabilities)
-        probability = outputs[0][0].item()
+        probability = cast(np.ndarray, outputs[0])[0].item()
 
         # Make prediction (1 for Complete, 0 for Incomplete)
         prediction = 1 if probability > 0.5 else 0

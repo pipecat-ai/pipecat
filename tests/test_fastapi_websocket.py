@@ -5,14 +5,23 @@
 #
 
 import asyncio
+import contextlib
+import io
+import time
 import unittest
 from unittest.mock import AsyncMock, PropertyMock
 
-from starlette.websockets import WebSocketState
+from loguru import logger
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
+from pipecat.frames.frames import Frame, OutputAudioRawFrame, TextFrame
+from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketCallbacks,
     FastAPIWebsocketClient,
+    FastAPIWebsocketParams,
+    FastAPIWebsocketTransport,
     _WebSocketMessageIterator,
 )
 
@@ -71,6 +80,34 @@ class TestWebSocketMessageIterator(unittest.IsolatedAsyncioTestCase):
         messages = [msg async for msg in iterator]
 
         self.assertEqual(len(messages), 0)
+
+
+class TestProtobufReceive(unittest.IsolatedAsyncioTestCase):
+    async def test_continues_after_malformed_protobuf(self):
+        serializer = ProtobufFrameSerializer()
+        text = TextFrame(text="Still connected")
+        audio = OutputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+        mock_ws = AsyncMock()
+        mock_ws.receive.side_effect = [
+            {"type": "websocket.receive", "bytes": b"\x80"},
+            {"type": "websocket.receive", "bytes": await serializer.serialize(text)},
+            {"type": "websocket.receive", "bytes": await serializer.serialize(audio)},
+            {"type": "websocket.disconnect"},
+        ]
+        transport = FastAPIWebsocketTransport(
+            mock_ws, FastAPIWebsocketParams(serializer=serializer)
+        )
+        input_transport = transport.input()
+        input_transport.push_frame = AsyncMock()
+        input_transport.push_audio_frame = AsyncMock()
+
+        await input_transport._receive_messages()
+
+        input_transport.push_frame.assert_awaited_once()
+        self.assertEqual(input_transport.push_frame.call_args.args[0].text, text.text)
+        input_transport.push_audio_frame.assert_awaited_once()
+        self.assertEqual(input_transport.push_audio_frame.call_args.args[0].audio, audio.audio)
+        self.assertEqual(mock_ws.receive.await_count, 4)
 
 
 class TestSendDisconnectRace(unittest.IsolatedAsyncioTestCase):
@@ -200,6 +237,260 @@ class TestSendDisconnectRace(unittest.IsolatedAsyncioTestCase):
         await client.send("text data")
 
         self.assertFalse(client.is_closing)
+
+    async def test_disconnect_skips_close_after_send_disconnect(self):
+        """disconnect() does not close a socket Starlette already marked DISCONNECTED.
+
+        When the input transport stops first, the receive loop never reads the
+        peer's disconnect, so client_state stays CONNECTED while a failed send has
+        already set application_state to DISCONNECTED. Starlette refuses a close
+        in that state with "Cannot call "send" once a close message has been sent".
+        """
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        type(mock_ws).application_state = PropertyMock(return_value=WebSocketState.DISCONNECTED)
+        mock_ws.close = AsyncMock()
+
+        client, _ = self._make_client(mock_ws)
+        client._leave_counter = 1
+
+        await client.disconnect()
+
+        mock_ws.close.assert_not_called()
+
+
+class TestDisconnectCloseTimeout(unittest.IsolatedAsyncioTestCase):
+    """Tests for issue #4528.
+
+    ``disconnect()`` must not block indefinitely on a half-closed peer that
+    never acknowledges the WebSocket close handshake (e.g. a telephony call
+    already torn down on the provider's side). The close should be bounded by
+    ``ws_close_timeout`` so pipeline shutdown can proceed.
+    """
+
+    def _make_client(self, mock_ws, ws_close_timeout=0.5):
+        callbacks = FastAPIWebsocketCallbacks(
+            on_client_connected=AsyncMock(),
+            on_client_disconnected=AsyncMock(),
+            on_session_timeout=AsyncMock(),
+        )
+        client = FastAPIWebsocketClient(mock_ws, callbacks, ws_close_timeout=ws_close_timeout)
+        # setup() bumps the leave counter to 1; disconnect() decrements to 0
+        # and then performs the close.
+        client._leave_counter = 1
+        return client, callbacks
+
+    @contextlib.contextmanager
+    def _capture_logs(self, level):
+        """Capture loguru output (pipecat uses loguru, not stdlib logging)."""
+        sink = io.StringIO()
+        handler_id = logger.add(sink, level=level, format="{message}")
+        try:
+            yield sink
+        finally:
+            logger.remove(handler_id)
+
+    async def test_disconnect_bounded_when_close_hangs(self):
+        """disconnect() returns within ws_close_timeout if close() never completes."""
+        never = asyncio.Event()
+
+        async def hanging_close():
+            await never.wait()  # peer never ACKs the close handshake
+
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.close = hanging_close
+
+        client, _ = self._make_client(mock_ws, ws_close_timeout=0.1)
+
+        start = time.monotonic()
+        with self._capture_logs("DEBUG") as logs:
+            # wait_for is the regression guard: against the old unbounded code
+            # disconnect() never returns, so this fails fast with TimeoutError
+            # instead of hanging CI on the ~10s ASGI close-handshake timeout.
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        elapsed = time.monotonic() - start
+
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(client.is_closing)
+        self.assertIn("WebSocket close exceeded", logs.getvalue())
+
+        # The close task outlives the timeout; cancel it to clean up.
+        client._close_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await client._close_task
+
+    async def test_disconnect_completes_when_close_succeeds(self):
+        """Happy path: a peer that ACKs the close lets disconnect() finish fast."""
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.close = AsyncMock()
+
+        client, _ = self._make_client(mock_ws, ws_close_timeout=5.0)
+
+        await client.disconnect()
+        await asyncio.sleep(0)  # let the done callback run
+
+        mock_ws.close.assert_awaited_once()
+        self.assertTrue(client.is_closing)
+        self.assertTrue(client._close_task.done())
+
+    async def test_disconnect_noop_when_other_holders_remain(self):
+        """disconnect() only closes once the last holder leaves."""
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.close = AsyncMock()
+
+        client, _ = self._make_client(mock_ws)
+        client._leave_counter = 2  # input + output both hold the client
+
+        await client.disconnect()  # one leaves; one holder remains
+
+        mock_ws.close.assert_not_called()
+        self.assertFalse(client.is_closing)
+
+    async def test_close_error_is_logged_not_raised(self):
+        """An exception from close() is swallowed (logged), not propagated."""
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.close = AsyncMock(side_effect=RuntimeError("already closed"))
+
+        client, _ = self._make_client(mock_ws, ws_close_timeout=5.0)
+
+        with self._capture_logs("ERROR") as logs:
+            await client.disconnect()  # must not raise
+            # The done callback runs via call_soon (not synchronously), so yield
+            # once to let it consume and log the exception before we assert.
+            await asyncio.sleep(0)
+
+        self.assertTrue(client._close_task.done())
+        self.assertIsInstance(client._close_task.exception(), RuntimeError)
+        self.assertIn("exception while closing the websocket", logs.getvalue())
+
+    async def test_close_after_peer_gone_logs_debug_not_error(self):
+        """A WebSocketDisconnect from close() (peer already gone) is logged at DEBUG."""
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.close = AsyncMock(side_effect=WebSocketDisconnect(code=1006))
+
+        client, _ = self._make_client(mock_ws, ws_close_timeout=5.0)
+
+        errors = io.StringIO()
+        error_id = logger.add(errors, level="ERROR", format="{message}")
+        try:
+            with self._capture_logs("DEBUG") as logs:
+                await client.disconnect()  # must not raise
+                await asyncio.sleep(0)  # let the done callback run
+        finally:
+            logger.remove(error_id)
+
+        self.assertEqual(errors.getvalue(), "")
+        self.assertIn("peer already disconnected", logs.getvalue())
+        self.assertIn("WebSocketDisconnect (code=1006)", logs.getvalue())
+
+    async def test_close_error_message_includes_exception_class(self):
+        """Any other close() exception stays at ERROR, with its class name and text."""
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.close = AsyncMock(side_effect=RuntimeError("boom"))
+
+        client, _ = self._make_client(mock_ws, ws_close_timeout=5.0)
+
+        with self._capture_logs("ERROR") as logs:
+            await client.disconnect()
+            await asyncio.sleep(0)
+
+        self.assertIn("exception while closing the websocket", logs.getvalue())
+        self.assertIn("RuntimeError (boom)", logs.getvalue())
+
+    async def test_close_success_logs_no_error(self):
+        """A close that succeeds logs nothing at ERROR."""
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.close = AsyncMock()
+
+        client, _ = self._make_client(mock_ws, ws_close_timeout=5.0)
+
+        with self._capture_logs("ERROR") as logs:
+            await client.disconnect()
+            await asyncio.sleep(0)
+
+        self.assertEqual(logs.getvalue(), "")
+
+    async def test_transport_passes_ws_close_timeout_to_client(self):
+        """The transport wires params.ws_close_timeout through to its client."""
+        mock_ws = AsyncMock()
+        params = FastAPIWebsocketParams(ws_close_timeout=1.25)
+
+        transport = FastAPIWebsocketTransport(mock_ws, params)
+
+        self.assertEqual(transport._client._ws_close_timeout, 1.25)
+
+
+class _CoalescingSerializer(FrameSerializer):
+    """Emits one coalesced payload every third frame, buffering the two before it."""
+
+    def __init__(self):
+        super().__init__()
+        self._seen = 0
+
+    async def serialize(self, frame: Frame) -> str | bytes | None:
+        """Emit the accumulated block on every third frame."""
+        self._seen += 1
+        if self._seen % 3:
+            return None
+        return b"\x00" * 960
+
+    async def deserialize(self, data: str | bytes) -> Frame | None:
+        """Unused; only the output transport is exercised here."""
+        return None
+
+
+class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
+    """Tests for issue #5592.
+
+    The telephony serializers resample through a stream resampler, which buffers
+    audio across calls: most calls emit no payload and a later one emits a larger
+    block. Those frames have still been written, so pacing follows the frames
+    taken rather than the payloads that go out, and the frames have to keep
+    reaching downstream consumers.
+    """
+
+    def _make_output(self, serializer):
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        type(mock_ws).application_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+
+        params = FastAPIWebsocketParams(audio_out_enabled=True, serializer=serializer)
+        output = FastAPIWebsocketTransport(mock_ws, params).output()
+        output._sample_rate = 8000
+        output._write_audio_sleep = AsyncMock()
+        return output, mock_ws
+
+    @staticmethod
+    def _audio_frame():
+        return OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=8000, num_channels=1)
+
+    async def test_every_frame_is_paced_when_payloads_are_coalesced(self):
+        """Pacing follows the frames taken, not the payloads that go out."""
+        output, mock_ws = self._make_output(_CoalescingSerializer())
+
+        written = [await output.write_audio_frame(self._audio_frame()) for _ in range(9)]
+
+        self.assertEqual(written, [True] * 9)
+        self.assertEqual(output._write_audio_sleep.await_count, 9)
+        self.assertEqual(mock_ws.send_bytes.await_count, 3)
+
+    async def test_frame_is_not_written_when_serializing_fails(self):
+        """A serializer that raises leaves the frame unwritten, and unpaced."""
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(side_effect=RuntimeError("cannot serialize"))
+        output, _ = self._make_output(serializer)
+
+        written = await output.write_audio_frame(self._audio_frame())
+
+        self.assertFalse(written)
+        output._write_audio_sleep.assert_not_awaited()
 
 
 if __name__ == "__main__":

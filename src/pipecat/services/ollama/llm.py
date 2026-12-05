@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from loguru import logger
 
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
 
@@ -41,6 +42,7 @@ class OLLamaLLMService(OpenAILLMService):
         *,
         model: str | None = None,
         base_url: str = "http://localhost:11434/v1",
+        api_key: str = "ollama",
         settings: Settings | None = None,
         **kwargs,
     ):
@@ -51,9 +53,12 @@ class OLLamaLLMService(OpenAILLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=OLLamaLLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             base_url: The base URL for the OLLama API endpoint.
                     Defaults to "http://localhost:11434/v1".
+            api_key: API key for an Ollama server that requires one, such as
+                one behind an authenticating proxy. A local Ollama ignores it.
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
@@ -72,7 +77,7 @@ class OLLamaLLMService(OpenAILLMService):
         if settings is not None:
             default_settings.apply_update(settings)
 
-        super().__init__(base_url=base_url, api_key="ollama", settings=default_settings, **kwargs)
+        super().__init__(base_url=base_url, api_key=api_key, settings=default_settings, **kwargs)
 
     def create_client(self, base_url=None, **kwargs):
         """Create OpenAI-compatible client for Ollama.
@@ -86,3 +91,22 @@ class OLLamaLLMService(OpenAILLMService):
         """
         logger.debug(f"Creating Ollama client with api {base_url}")
         return super().create_client(base_url=base_url, **kwargs)
+
+    def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
+        """Build parameters for an Ollama chat completion request.
+
+        Ollama caps a reply only with ``max_tokens`` and ignores
+        ``max_completion_tokens``, so the request leaves the latter out and
+        ``run_inference(max_tokens=...)`` sets ``max_tokens``.
+
+        Args:
+            params_from_context: Parameters, derived from the LLM context, to
+                use for the chat completion. Contains messages, tools, and tool
+                choice.
+
+        Returns:
+            Dictionary of parameters for the chat completion request.
+        """
+        params = super().build_chat_completion_params(params_from_context)
+        params.pop("max_completion_tokens", None)
+        return params
