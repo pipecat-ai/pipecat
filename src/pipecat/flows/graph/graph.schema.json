@@ -1,0 +1,539 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "pipecat.flows.graph formats",
+  "description": "A Pipecat Flows graph's document (GraphDocument), a registry's catalog of node types (NodeCatalog) and an issue found in a document (GraphIssue).",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/GraphDocument"
+    },
+    {
+      "$ref": "#/$defs/NodeCatalog"
+    },
+    {
+      "$ref": "#/$defs/GraphIssue"
+    }
+  ],
+  "$defs": {
+    "Action": {
+      "description": "An action handler.\n\nParameters:\n    name: The name an action's ``handler`` gives.\n    description: What it does.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Action",
+      "type": "object"
+    },
+    "Exit": {
+      "description": "One of a node's exits.\n\nParameters:\n    id: The ``exit`` a wire from it names.\n    label: Its label, for people.\n    function: The function it belongs to.\n    case: For a branch function, its case.\n    required: Whether it must be wired.\n    later: Whether the node's code can take it once the flow has left the node.\n    save: For an outcome, result fields kept in state under their own names.\n    save_as: For an outcome, the state key the whole result is kept under.",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Label"
+        },
+        "function": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Function"
+        },
+        "case": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Case"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        },
+        "later": {
+          "default": false,
+          "title": "Later",
+          "type": "boolean"
+        },
+        "save": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Save",
+          "type": "array"
+        },
+        "save_as": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Save As"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "Exit",
+      "type": "object"
+    },
+    "Function": {
+      "description": "A function a node offers.\n\nParameters:\n    name: The function's name, as the LLM sees it.\n    kind: ``node`` (stays at the node), ``edge`` (one exit),\n        ``branch`` (an exit per case) or ``transition_only`` (a\n        transition with no code).\n    description: What the LLM is told it is for. A transition's may\n        name its node's settings as ``{{ settings.name }}``.\n    parameters: What the LLM gives it, as JSON Schema.\n    save: Result fields kept in state under their own names.\n    save_as: The state key the whole result is kept under.\n    exits: For one of the catalog's ``functions``, the exits it gives\n        a node whose settings name it; empty elsewhere.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "node",
+            "edge",
+            "branch",
+            "transition_only"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "parameters": {
+          "additionalProperties": true,
+          "title": "Parameters",
+          "type": "object"
+        },
+        "save": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Save",
+          "type": "array"
+        },
+        "save_as": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Save As"
+        },
+        "exits": {
+          "items": {
+            "$ref": "#/$defs/Exit"
+          },
+          "title": "Exits",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "description",
+        "parameters"
+      ],
+      "title": "Function",
+      "type": "object"
+    },
+    "Graph": {
+      "additionalProperties": true,
+      "description": "One graph: the flow's own, or a subflow's.\n\nParameters:\n    id: For the flow's own graph, the flow's id, which the\n        ``FlowConfig`` it is exported to carries.\n    nodes: Its nodes.\n    wires: Its wires.",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Id"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/Node"
+          },
+          "title": "Nodes",
+          "type": "array"
+        },
+        "wires": {
+          "items": {
+            "$ref": "#/$defs/Wire"
+          },
+          "title": "Wires",
+          "type": "array"
+        }
+      },
+      "title": "Graph",
+      "type": "object"
+    },
+    "GraphDocument": {
+      "additionalProperties": true,
+      "description": "A flow drawn as a graph, and the graphs of the subflows its nodes run.\n\nA graph is nodes, each of a node type in a\n:class:`~pipecat.flows.graph.NodeRegistry` with the settings it gives,\nand wires, each from one of a node's exits to the node it leads to::\n\n    {\n      \"format\": \"1\",\n      \"flow\": {\n        \"id\": \"bike_repair\",\n        \"nodes\": [\n          {\"id\": \"start\", \"type\": \"start\"},\n          {\"id\": \"hello\", \"type\": \"task\", \"settings\": {\"task\": \"Greet the caller.\"}}\n        ],\n        \"wires\": [{\"source\": \"start\", \"exit\": \"next\", \"target\": \"hello\"}]\n      },\n      \"subflows\": {}\n    }\n\nIt holds only what Pipecat reads. Anything else a document carries, such\nas where an editor draws a node, is kept as it is, at every level, so a\ndocument read and written again keeps it.\n\nParameters:\n    format: The document's format.\n    flow: The flow's own graph.\n    subflows: The graphs of the subflows a ``subflow`` node can run, by\n        the key it names one by.",
+      "properties": {
+        "format": {
+          "const": "1",
+          "default": "1",
+          "title": "Format",
+          "type": "string"
+        },
+        "flow": {
+          "$ref": "#/$defs/Graph"
+        },
+        "subflows": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Graph"
+          },
+          "title": "Subflows",
+          "type": "object"
+        }
+      },
+      "required": [
+        "flow"
+      ],
+      "title": "GraphDocument",
+      "type": "object"
+    },
+    "GraphIssue": {
+      "description": "Something wrong with a graph's document, and where.\n\n``code`` says what kind of issue it is, one of::\n\n    invalid_document    the document doesn't parse as a GraphDocument\n    invalid_id          a node id or subflow key isn't lower case letters,\n                        digits and underscores, starting with a letter\n    reserved_id         a node is called \"return\"\n    duplicate_id        two nodes, or two wires, of a graph have one id\n    unknown_type        a node's type isn't in the registry\n    invalid_settings    a node's settings don't fit its type\n    unknown_function    a node's settings name a function the registry lacks\n    unknown_action      a node's actions name a handler the registry lacks,\n                        or are of a custom type that names none\n    duplicate_function  two of a node's functions or exits have one name, or\n                        a function has a global function's\n    entry_count         a graph doesn't have exactly one start\n    misplaced_node      a \"return\" node in the flow's graph, or a node that\n                        runs a subflow in a subflow's\n    missing_subflow     a node runs a subflow the document doesn't have\n    unknown_node        a wire's source or target isn't a node of its graph\n    unknown_exit        a wire leaves by an exit its source doesn't have\n    exit_already_wired  a second wire leaves by the same exit\n    no_entrance         a wire leads into a start\n    not_started         a start's \"next\" isn't wired\n    initial_node        a start leads straight to a \"return\" node\n    unwired_exit        an exit that has to be wired isn't\n    not_runnable        Flows refuses what the graph exports to\n\nEvery issue blocks exporting the graph.\n\nParameters:\n    code: What kind of issue it is.\n    message: What is wrong, for people.\n    subflow: The key of the subflow whose graph the issue is in, or None\n        for the flow's own graph or the document as a whole.\n    node_id: The node the issue is about. For a wire, its source.\n    exit: The exit the issue is about. For a wire, the exit it leaves by.\n    wire_id: The id of the wire the issue is about, if it has one.",
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "subflow": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Subflow"
+        },
+        "node_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Node Id"
+        },
+        "exit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Exit"
+        },
+        "wire_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Wire Id"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "title": "GraphIssue",
+      "type": "object"
+    },
+    "Node": {
+      "additionalProperties": true,
+      "description": "A node of a graph.\n\nParameters:\n    id: The node's id in its graph: lower case letters, digits and\n        underscores, starting with a letter. It is also the Flows\n        node's name.\n    type: Its node type's ``type``.\n    settings: The settings it gives its node type, as JSON.",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "title": "Type",
+          "type": "string"
+        },
+        "settings": {
+          "additionalProperties": true,
+          "title": "Settings",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "Node",
+      "type": "object"
+    },
+    "NodeCatalog": {
+      "description": "A registry's node types, for an editor or a coding agent to draw graphs with.\n\n:meth:`NodeRegistry.catalog` writes it as a bot is built. It holds no\ncode: a graph drawn from it is checked and run where the registry is.\n\nA node's exits, each the ``exit`` a wire from it names, are its type's\n``exits``, then, for each setting in ``exit_settings`` in property order,\nthose its items add: for ``transitions``, a required exit named as each\nitem; for ``functions``, the same for each ``transition_only`` item, and\nthe ``exits`` of the function each other item names in ``functions``.\n\nA ``required`` exit must be wired, and so must a ``subflow`` node's\n``return`` when its subflow's graph has a ``boundary`` node. An unwired\n``edge`` exit keeps the call at its node, an unwired ``later`` outcome\nleads nowhere, and an unwired ``branch`` case goes the way of\n``default``, or stays at the node when that isn't wired either.\n\nParameters:\n    format: The catalog's format.\n    node_types: The node types, the core ones first.\n    functions: The functions a node type declares by name alone, and\n        that a ``functions`` setting's items can name.\n    global_functions: The functions offered at every node.\n    actions: The handlers a node's actions can name.\n    inputs: State keys the bot's code sets before a flow starts, each\n        with its description. A graph's prompts can name them.",
+      "properties": {
+        "format": {
+          "const": "1",
+          "default": "1",
+          "title": "Format",
+          "type": "string"
+        },
+        "node_types": {
+          "items": {
+            "$ref": "#/$defs/NodeType"
+          },
+          "title": "Node Types",
+          "type": "array"
+        },
+        "functions": {
+          "items": {
+            "$ref": "#/$defs/Function"
+          },
+          "title": "Functions",
+          "type": "array"
+        },
+        "global_functions": {
+          "items": {
+            "$ref": "#/$defs/Function"
+          },
+          "title": "Global Functions",
+          "type": "array"
+        },
+        "actions": {
+          "items": {
+            "$ref": "#/$defs/Action"
+          },
+          "title": "Actions",
+          "type": "array"
+        },
+        "inputs": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Inputs",
+          "type": "object"
+        }
+      },
+      "required": [
+        "node_types"
+      ],
+      "title": "NodeCatalog",
+      "type": "object"
+    },
+    "NodeDisplay": {
+      "additionalProperties": false,
+      "description": "How a node type would like an editor to offer and draw it.\n\nCarried as it is into the catalog; nothing in Pipecat reads it. What a\nsubclass's display leaves out is its base's.\n\nParameters:\n    title: The node type's name for people.\n    category: The group to offer it in.\n    icon: The name of an icon, in whatever set the editor uses.\n    color: A color, as the editor takes one.",
+      "properties": {
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "category": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Category"
+        },
+        "icon": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Icon"
+        },
+        "color": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Color"
+        }
+      },
+      "title": "NodeDisplay",
+      "type": "object"
+    },
+    "NodeType": {
+      "description": "A node type.\n\nParameters:\n    type: What a graph's node calls the node type.\n    kind: ``node`` (a Flows node), ``entry`` (where a graph starts),\n        ``subflow`` (runs a subflow) or ``boundary`` (the way back\n        out of one).\n    description: What the node type is, from its docstring.\n    display: How it would like an editor to offer and draw it.\n    settings: Its nodes' settings, as JSON Schema.\n    exits: The exits every node of the type has, in order.\n    exit_settings: The settings whose items add exits, each with what\n        its items are: ``transitions`` or ``functions``.\n    functions: The functions every node of the type offers.",
+      "properties": {
+        "type": {
+          "title": "Type",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "entry",
+            "node",
+            "subflow",
+            "boundary"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "display": {
+          "$ref": "#/$defs/NodeDisplay"
+        },
+        "settings": {
+          "additionalProperties": true,
+          "title": "Settings",
+          "type": "object"
+        },
+        "exits": {
+          "items": {
+            "$ref": "#/$defs/Exit"
+          },
+          "title": "Exits",
+          "type": "array"
+        },
+        "exit_settings": {
+          "additionalProperties": {
+            "enum": [
+              "transitions",
+              "functions"
+            ],
+            "type": "string"
+          },
+          "title": "Exit Settings",
+          "type": "object"
+        },
+        "functions": {
+          "items": {
+            "$ref": "#/$defs/Function"
+          },
+          "title": "Functions",
+          "type": "array"
+        }
+      },
+      "required": [
+        "type",
+        "kind",
+        "description",
+        "settings"
+      ],
+      "title": "NodeType",
+      "type": "object"
+    },
+    "Wire": {
+      "additionalProperties": true,
+      "description": "A wire from one of a node's exits to the node it leads to.\n\nParameters:\n    source: The id of the node it leaves.\n    exit: The id of the exit it leaves by. An exit has one wire at\n        most, so ``source`` and ``exit`` name a wire.\n    target: The id of the node it leads to.\n    id: An id for the wire, which issues about it carry.",
+      "properties": {
+        "source": {
+          "title": "Source",
+          "type": "string"
+        },
+        "exit": {
+          "title": "Exit",
+          "type": "string"
+        },
+        "target": {
+          "title": "Target",
+          "type": "string"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Id"
+        }
+      },
+      "required": [
+        "source",
+        "exit",
+        "target"
+      ],
+      "title": "Wire",
+      "type": "object"
+    }
+  }
+}
