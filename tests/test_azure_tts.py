@@ -22,15 +22,23 @@ in ~ms; without it the loop stays blocked in ``select()`` until the ``wait_for``
 import asyncio
 import threading
 import time
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 pytest.importorskip("azure.cognitiveservices.speech")
 
-from azure.cognitiveservices.speech import CancellationReason  # noqa: E402
+from azure.cognitiveservices.speech import (  # noqa: E402
+    CancellationReason,
+    ResultReason,
+    SpeechSynthesisOutputFormat,
+)
 
+from pipecat.frames.frames import TTSAudioRawFrame  # noqa: E402
 from pipecat.services.azure.tts import AzureHttpTTSService, AzureTTSService  # noqa: E402
+from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
+from tests.frame_processor_helpers import frame_processor_setup  # noqa: E402
 
 SSML_SERVICE_CLASSES = (AzureTTSService, AzureHttpTTSService)
 
@@ -209,3 +217,83 @@ def test_construct_ssml_force_locale_wraps_nested_style_and_prosody(service_clas
         "</lang>"
         "</voice></speak>"
     )
+
+
+async def _run_tts_with_fake_sdk(service_class, pipeline_rate: int):
+    """Drive ``run_tts`` against a fake Speech SDK that returns one PCM chunk.
+
+    Returns the output format Azure was asked for and the audio frames ``run_tts``
+    labeled, before the base TTS service resamples them.
+    """
+    config = MagicMock()
+    synth = MagicMock()
+    pcm = b"\x01\x00" * 240
+    with (
+        patch("pipecat.services.azure.tts.SpeechConfig", return_value=config),
+        patch("pipecat.services.azure.tts.SpeechSynthesizer", return_value=synth),
+    ):
+        service = service_class(api_key="test-key", region="eastus")
+        if service_class is AzureHttpTTSService:
+            synth.speak_ssml.return_value = SimpleNamespace(
+                reason=ResultReason.SynthesizingAudioCompleted,
+                audio_data=b"\x00" * 44 + pcm,
+            )
+        else:
+
+            def _speak(_ssml):
+                service._audio_queue.put_nowait(pcm)
+                service._audio_queue.put_nowait(None)
+
+            synth.speak_ssml_async.side_effect = _speak
+
+        await service.setup(
+            frame_processor_setup(
+                task_manager=TaskManager(),
+                audio_out_sample_rate=pipeline_rate,
+            )
+        )
+        frames = [frame async for frame in service.run_tts("Hello there.", "ctx-1")]
+
+    audio_frames = [frame for frame in frames if isinstance(frame, TTSAudioRawFrame)]
+    requested_format = config.set_speech_synthesis_output_format.call_args.args[0]
+    return requested_format, audio_frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_class", SSML_SERVICE_CLASSES)
+@pytest.mark.parametrize("pipeline_rate", [32000, 12000])
+async def test_audio_at_unsupported_rate_is_labeled_with_the_synthesis_rate(
+    service_class, pipeline_rate
+):
+    """Azure has no PCM format for 32 kHz or 12 kHz, so it synthesizes at 24 kHz.
+
+    Frames must carry 24000 so the base class resamples them. Labeling them with
+    the pipeline rate plays 24 kHz audio as 32 kHz (too fast) or 12 kHz (too slow).
+    """
+    requested_format, audio_frames = await _run_tts_with_fake_sdk(service_class, pipeline_rate)
+
+    assert requested_format == SpeechSynthesisOutputFormat.Raw24Khz16BitMonoPcm
+    assert audio_frames
+    assert [frame.sample_rate for frame in audio_frames] == [24000]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("service_class", SSML_SERVICE_CLASSES)
+@pytest.mark.parametrize(
+    "pipeline_rate, expected_format",
+    [
+        (8000, SpeechSynthesisOutputFormat.Raw8Khz16BitMonoPcm),
+        (16000, SpeechSynthesisOutputFormat.Raw16Khz16BitMonoPcm),
+        (24000, SpeechSynthesisOutputFormat.Raw24Khz16BitMonoPcm),
+        (48000, SpeechSynthesisOutputFormat.Raw48Khz16BitMonoPcm),
+    ],
+)
+async def test_audio_at_supported_rate_keeps_that_rate(
+    service_class, pipeline_rate, expected_format
+):
+    """A rate Azure offers is requested as that format and labeled as that rate."""
+    requested_format, audio_frames = await _run_tts_with_fake_sdk(service_class, pipeline_rate)
+
+    assert requested_format == expected_format
+    assert audio_frames
+    assert [frame.sample_rate for frame in audio_frames] == [pipeline_rate]
