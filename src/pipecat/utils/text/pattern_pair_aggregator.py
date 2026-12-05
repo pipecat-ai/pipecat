@@ -367,7 +367,8 @@ class PatternPairAggregator(SimpleTextAggregator):
                     if self._aggregation_type == TextType.TOKEN
                     else TextType.SENTENCE
                 )
-                yield PatternMatch(content=result.strip(), type=agg_type, full_match=result)
+                content = result if agg_type == TextType.TOKEN else result.strip()
+                yield PatternMatch(content=content, type=agg_type, full_match=result)
                 continue
 
             if self._aggregation_type != TextType.TOKEN:
