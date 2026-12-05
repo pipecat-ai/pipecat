@@ -1505,7 +1505,6 @@ MANUAL_SERVICE_CONFIGS = {
         '            voice=os.getenv("GOOGLE_VOICE_ID"),\n'
         f'            system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "        ),\n"
-        "    ),\n"
         ")"
     ),
     "xai_realtime": (
