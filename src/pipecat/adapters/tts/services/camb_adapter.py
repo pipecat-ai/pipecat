@@ -13,8 +13,9 @@ from pipecat.expressive.expression import (
     ExpressionTerm,
 )
 
-# The inline tags mars-instruct performs that Pipecat has a universal name for. Its
-# gradation guide lists further shades of these that no universal name covers.
+# The inline tags mars-instruct performs that Pipecat has a universal name for, from
+# Camb's emotional voice control guide. Its gradation ladders list further shades
+# of these that no universal name covers.
 _DELIVERY = [
     ExpressionTerm(name)
     for name in (
@@ -37,9 +38,9 @@ class CambExpressionAdapter(BaseExpressionAdapter):
     in the text, such as ``[happy]`` or ``[laughing]``, which guide the words after
     them, so a delivery can change anywhere. Several deliveries at once are written
     as one comma-separated tag, ``[happy, excited]``. Its vocabulary is fixed: a
-    name outside it isn't performed. Pauses are ``<break>`` tags. It has no tag for
-    the voice's baseline, so a return to it writes none, and it doesn't stress
-    words.
+    name outside it isn't performed. Pauses are ``<break>`` tags. There is no tag
+    for the voice's baseline, so a return to it writes none and the delivery before
+    it continues to the end of the request. It doesn't stress words.
     """
 
     def capabilities(self) -> ExpressionCapabilities:
