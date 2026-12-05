@@ -687,6 +687,7 @@ class GoogleSTTService(STTService):
         self._stream_start_time = 0
         self._last_audio_input = []
         self._audio_input = []
+        self._pending_audio: bytes | None = None
         self._result_end_time = 0
         self._is_final_end_time = 0
         self._final_request_end_time = 0
@@ -973,6 +974,10 @@ class GoogleSTTService(STTService):
         # Set stream start time
         self._stream_start_time = int(time.time() * 1000)
         self._new_stream = True
+        self._audio_input = []
+        self._last_audio_input = []
+        self._pending_audio = None
+        self._last_transcript_was_final = False
 
         # A settings change applies before the reconnect that carries it, so
         # results still arriving from this stream are labelled with its own codes.
@@ -1044,6 +1049,19 @@ class GoogleSTTService(STTService):
                 streaming_config=self._config,
             )
 
+            # Replay unfinalized audio from the previous stream if it closed mid-utterance
+            if not self._last_transcript_was_final and self._last_audio_input:
+                for buffered_audio in self._last_audio_input:
+                    self._audio_input.append(buffered_audio)
+                    yield cloud_speech.StreamingRecognizeRequest(audio=buffered_audio)
+            self._last_audio_input = []
+
+            if self._pending_audio is not None:
+                pending_audio = self._pending_audio
+                self._pending_audio = None
+                self._audio_input.append(pending_audio)
+                yield cloud_speech.StreamingRecognizeRequest(audio=pending_audio)
+
             while True:
                 audio_data = await self._request_queue.get()
 
@@ -1056,8 +1074,8 @@ class GoogleSTTService(STTService):
                     self._last_audio_input = self._audio_input
                     self._audio_input = []
                     self._restart_counter += 1
-                    # Put the current audio chunk back in the queue
-                    await self._request_queue.put(audio_data)
+                    # Preserve the boundary chunk ahead of anything already queued
+                    self._pending_audio = audio_data
                     break
 
                 self._audio_input.append(audio_data)
@@ -1072,7 +1090,11 @@ class GoogleSTTService(STTService):
         try:
             while True:
                 try:
-                    if self._request_queue.empty():
+                    if (
+                        self._request_queue.empty()
+                        and self._pending_audio is None
+                        and (self._last_transcript_was_final or not self._last_audio_input)
+                    ):
                         # wait for 10ms in case we don't have audio
                         await asyncio.sleep(0.01)
                         continue
@@ -1143,6 +1165,8 @@ class GoogleSTTService(STTService):
 
                     if result.is_final:
                         self._last_transcript_was_final = True
+                        if hasattr(self, "_audio_input"):
+                            self._audio_input.clear()
                         # Report usage before the transcription frame so
                         # tracing can attach it to the STT span the frame
                         # closes.
