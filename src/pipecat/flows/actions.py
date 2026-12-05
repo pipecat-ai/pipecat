@@ -26,7 +26,7 @@ Actions are used to perform side effects during conversations, such as:
 import asyncio
 import inspect
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -50,10 +50,16 @@ if TYPE_CHECKING:
 class FunctionActionFrame(ControlFrame):
     """Frame containing a function action to be executed.
 
+    This is an uninterruptible frame: the action runs, and its ongoing action
+    ends, when the frame reaches the end of the pipeline, so an interruption
+    must not drop it.
+
     Parameters:
         action: Action configuration dictionary.
         function: Function handler to execute.
     """
+
+    interruptible: bool = field(default=False, init=False)
 
     action: dict
     function: FlowActionHandler
@@ -61,9 +67,13 @@ class FunctionActionFrame(ControlFrame):
 
 @dataclass
 class ActionFinishedFrame(ControlFrame):
-    """Frame indicating that an action has completed execution."""
+    """Frame indicating that an action has completed execution.
 
-    pass
+    This is an uninterruptible frame: the ongoing action it marks ends when the
+    frame reaches the end of the pipeline, so an interruption must not drop it.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 class ActionManager:
@@ -113,9 +123,11 @@ class ActionManager:
         @worker.event_handler("on_frame_reached_downstream")
         async def on_frame_reached_downstream(worker, frame):
             if isinstance(frame, FunctionActionFrame):
-                # Run function action
-                await frame.function(frame.action, flow_manager)
-                self._decrement_ongoing_actions_count()
+                # Run function action. The action ends even if the function raises.
+                try:
+                    await frame.function(frame.action, flow_manager)
+                finally:
+                    self._decrement_ongoing_actions_count()
             elif isinstance(frame, BotStoppedSpeakingFrame):
                 # Execute deferred post-actions if the bot's turn is over.
                 # A BotStoppedSpeakingFrame only indicates that the bot's turn is over if there are
@@ -187,12 +199,14 @@ class ActionManager:
                     )
                     can_handle_flow_manager_arg = False
 
-                # Invoke handler appropriately, with async and flow_manager arg as needed
+                # Invoke handler appropriately, with async and flow_manager arg as needed.
+                # Awaiting the result rather than testing the handler covers a handler that
+                # is an object with an async __call__, or a sync wrapper that returns a
+                # coroutine: testing the handler alone leaves its coroutine unawaited.
                 if can_handle_flow_manager_arg:
-                    if asyncio.iscoroutinefunction(handler):
-                        await handler(action, self._flow_manager)
-                    else:
-                        handler(action, self._flow_manager)
+                    result = handler(action, self._flow_manager)
+                    if inspect.isawaitable(result):
+                        await result
                 else:
                     if not self._showed_deprecation_warning_for_legacy_action_handler:
                         self._showed_deprecation_warning_for_legacy_action_handler = True
@@ -202,10 +216,9 @@ class ActionManager:
                             "dict, flow_manager: FlowManager)` instead.",
                             stacklevel=2,
                         )
-                    if asyncio.iscoroutinefunction(handler):
-                        await handler(action)
-                    else:
-                        handler(action)
+                    result = handler(action)
+                    if inspect.isawaitable(result):
+                        await result
 
                 # Record the type of the action we just executed
                 previous_action_type = action_type
@@ -298,7 +311,7 @@ class ActionManager:
         if needs_wait:
             await self._ongoing_actions_finished_event.wait()
 
-    async def _handle_tts_action(self, action: dict) -> None:
+    async def _handle_tts_action(self, action: dict, flow_manager: "FlowManager") -> None:
         """Built-in handler for TTS actions.
 
         Args:
@@ -306,6 +319,7 @@ class ActionManager:
                 the text to speak. Optional 'append_text_to_context' key (bool)
                 controlling whether the spoken text is appended to the LLM
                 context. Defaults to True.
+            flow_manager: Reference to the FlowManager instance.
         """
         text = action.get("text")
         if not text:
@@ -330,7 +344,7 @@ class ActionManager:
             self._decrement_ongoing_actions_count()
             logger.error(f"TTS error: {e}")
 
-    async def _handle_end_action(self, action: dict) -> None:
+    async def _handle_end_action(self, action: dict, flow_manager: "FlowManager") -> None:
         """Built-in handler for ending the conversation.
 
         This handler queues an EndFrame to terminate the conversation. If the action
@@ -341,6 +355,7 @@ class ActionManager:
                 goodbye message. Optional 'append_text_to_context' key (bool)
                 controlling whether that goodbye text is appended to the LLM
                 context. Defaults to True.
+            flow_manager: Reference to the FlowManager instance.
         """
         # Mark that we're starting the action
         self._increment_ongoing_actions_count()
@@ -360,7 +375,7 @@ class ActionManager:
         # NOTE: there's no point queueing an ActionFinishedFrame here, since the previously-queued
         # EndFrame ensures that it'll never get delivered to our observer
 
-    async def _handle_function_action(self, action: dict) -> None:
+    async def _handle_function_action(self, action: dict, flow_manager: "FlowManager") -> None:
         """Built-in handler for queuing functions to run inline in the pipeline.
 
         This handler queues a FunctionActionFrame to be executed when the pipeline
@@ -370,6 +385,7 @@ class ActionManager:
         Args:
             action: Action configuration dictionary. Required 'handler' key
                 containing the function to execute.
+            flow_manager: Reference to the FlowManager instance.
         """
         handler = action.get("handler")
         if not handler:

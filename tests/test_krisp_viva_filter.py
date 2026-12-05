@@ -387,21 +387,20 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
 
         self.mock_session.process.assert_called_once()
 
-    async def test_filter_error_handling(self):
-        """Test that filter handles processing errors gracefully."""
+    async def test_filter_raises_processing_errors(self):
+        """Test that a processing error is raised for the transport to report."""
         filter_instance = KrispVivaFilter(model_path=self.model_path)
         await filter_instance.start(16000)
 
         # Make session.process raise an exception
-        self.mock_session.process.side_effect = Exception("Processing error")
+        self.mock_session.process.side_effect = RuntimeError("Processing error")
 
         # Create audio data for one complete frame
         samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
         input_audio = samples.tobytes()
 
-        # Should return original audio on error
-        output_audio = await filter_instance.filter(input_audio)
-        self.assertEqual(output_audio, input_audio)
+        with self.assertRaises(RuntimeError):
+            await filter_instance.filter(input_audio)
 
     async def test_filter_different_sample_rates(self):
         """Test filtering with different sample rates."""

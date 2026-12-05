@@ -5,7 +5,7 @@
 #
 
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 
@@ -143,6 +143,31 @@ class TestRNNoiseFilter(unittest.IsolatedAsyncioTestCase):
         )
 
         await filter.stop()
+
+
+class TestRNNoiseFilterStartFailure(unittest.IsolatedAsyncioTestCase):
+    """A start failure is raised and the filter passes audio through."""
+
+    async def test_missing_pyrnnoise_is_raised_and_audio_passes_through(self):
+        filter = RNNoiseFilter()
+        with patch("pipecat.audio.filters.rnnoise_filter.RNNoise", None):
+            with self.assertRaises(ImportError):
+                await filter.start(sample_rate=48000)
+
+        audio = b"\x01\x00" * 480
+        self.assertEqual(await filter.filter(audio), audio)
+
+    async def test_initialization_error_is_raised_and_audio_passes_through(self):
+        filter = RNNoiseFilter()
+        with patch(
+            "pipecat.audio.filters.rnnoise_filter.RNNoise",
+            side_effect=RuntimeError("init failed"),
+        ):
+            with self.assertRaises(RuntimeError):
+                await filter.start(sample_rate=48000)
+
+        audio = b"\x01\x00" * 480
+        self.assertEqual(await filter.filter(audio), audio)
 
 
 if __name__ == "__main__":

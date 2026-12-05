@@ -422,7 +422,7 @@ class DailyCallbacks(BaseModel):
     on_client_connected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_client_disconnected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_dialin_connected: Callable[[Any], Awaitable[None]]
-    on_dialin_ready: Callable[[str], Awaitable[None]]
+    on_dialin_ready: Callable[[Mapping[str, Any] | str], Awaitable[None]]
     on_dialin_stopped: Callable[[Any], Awaitable[None]]
     on_dialin_error: Callable[[Any], Awaitable[None]]
     on_dialin_warning: Callable[[Any], Awaitable[None]]
@@ -1088,8 +1088,7 @@ class DailyTransportClient(EventHandler):
         if not session_id:
             return "Can't send DTMF if 'sessionId' is not set"
 
-        # Update 'sessionId' field.
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.send_dtmf(settings, completion=completion_callback(future))
@@ -1110,8 +1109,7 @@ class DailyTransportClient(EventHandler):
         if not session_id:
             return "Can't transfer SIP call if 'sessionId' is not set"
 
-        # Update 'sessionId' field.
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.sip_call_transfer(settings, completion=completion_callback(future))
@@ -1132,7 +1130,7 @@ class DailyTransportClient(EventHandler):
         if not session_id:
             return "Can't perform SIP REFER if 'sessionId' is not set"
 
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.sip_refer(settings, completion=completion_callback(future))
@@ -1613,13 +1611,15 @@ class DailyTransportClient(EventHandler):
         self._dial_in_session_id = data["sessionId"] if "sessionId" in data else ""
         self._call_event_callback(self._callbacks.on_dialin_connected, data)
 
-    def on_dialin_ready(self, sip_endpoint: str):
+    def on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events.
 
         Args:
-            sip_endpoint: The SIP endpoint for dial-in.
+            data: The dial-in ready data. Newer `daily-python` versions send a
+                mapping with a `sipEndpoint` key, older ones send the SIP
+                endpoint string.
         """
-        self._call_event_callback(self._callbacks.on_dialin_ready, sip_endpoint)
+        self._call_event_callback(self._callbacks.on_dialin_ready, data)
 
     def on_dialin_stopped(self, data: Any):
         """Handle dial-in stopped events.
@@ -2364,9 +2364,6 @@ class DailyOutputTransport(BaseOutputTransport):
 
         Args:
             destination: The destination identifier to register.
-
-        Returns:
-            True if the audio frame was written successfully, False otherwise.
         """
         await self._client.register_audio_destination(destination)
 
@@ -3138,9 +3135,15 @@ class DailyTransport(BaseTransport):
         logger.debug(f"{self} dial-in connected: {data}")
         await self._call_event_handler("on_dialin_connected", data)
 
-    async def _on_dialin_ready(self, sip_endpoint):
+    async def _on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events."""
-        logger.debug(f"{self} dial-in ready: {sip_endpoint}")
+        logger.debug(f"{self} dial-in ready: {data}")
+        # Newer `daily-python` versions send a mapping with the SIP endpoint,
+        # older ones send the SIP endpoint string.
+        sip_endpoint = data.get("sipEndpoint", "") if isinstance(data, Mapping) else data
+        if not sip_endpoint:
+            await self._on_error(f"Dial-in ready event has no SIP endpoint: {data}")
+            return
         if self._params.dialin_settings:
             await self._handle_dialin_ready(sip_endpoint)
         await self._call_event_handler("on_dialin_ready", sip_endpoint)

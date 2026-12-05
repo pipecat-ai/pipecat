@@ -488,6 +488,29 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         tts_frames = [f for f in result if isinstance(f, TTSTextFrame)]
         self.assertEqual(tts_frames[0].segment_id, segment.id)
 
+    async def test_remaining_text_keeps_its_space_when_words_carry_spacing(self):
+        seq = _seq()
+        sentence = "สวัสดีค่ะ คุณต้องการอะไรคะ"
+        await seq.register_spoken(
+            _spoken_frame(sentence), "ctx1", sentence, True, includes_inter_frame_spaces=True
+        )
+        frames = seq.process_word(
+            "สวัสดีค่ะ", pts=10, context_id="ctx1", includes_inter_frame_spaces=True
+        )
+        frames += seq.force_complete("ctx1", last_word_pts=50)  # the rest never arrives
+
+        words = [f for f in frames if isinstance(f, TTSTextFrame)]
+        self.assertEqual([f.text for f in words], ["สวัสดีค่ะ", " คุณต้องการอะไรคะ"])
+        context = concatenate_aggregated_text(
+            [
+                TextPartForConcatenation(
+                    f.raw_text or f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces
+                )
+                for f in words
+            ]
+        )
+        self.assertEqual(context, sentence)
+
     async def test_emits_full_text_when_no_words_arrived(self):
         seq = _seq()
         await seq.register_spoken(_spoken_frame("hello world"), "ctx1", "hello world", True)
@@ -496,6 +519,25 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         tts_frames = [f for f in result if isinstance(f, TTSTextFrame)]
         self.assertEqual(len(tts_frames), 1)
         self.assertEqual(tts_frames[0].text, "hello world")
+
+    async def test_drops_remaining_text_without_audio(self):
+        seq = _seq()
+        await seq.register_spoken(_spoken_frame("hello world"), "ctx1", "hello world", True)
+
+        result = seq.force_complete("ctx1", last_word_pts=0, emit_remaining=False)
+        self.assertEqual(result, [])
+        # The slot is complete, so a word arriving afterwards emits nothing.
+        self.assertEqual(seq.process_word("hello", pts=10, context_id="ctx1"), [])
+
+    async def test_flushes_skipped_frames_without_audio(self):
+        seq = _seq()
+        await seq.register_spoken(_spoken_frame("hello"), "ctx1", "hello", True)
+        skipped = _skipped_frame("code")
+        await seq.register_skipped(skipped, "ctx2", None)
+
+        result = seq.force_complete("ctx1", last_word_pts=20, emit_remaining=False)
+        self.assertEqual(result, [skipped])
+        self.assertTrue(skipped.append_to_context)
 
     async def test_already_complete_slot_emits_nothing(self):
         seq = _seq()
@@ -2004,6 +2046,13 @@ class TestParallelSentenceAggregator(unittest.IsolatedAsyncioTestCase):
         f = await agg.flush()
         self.assertIsNotNone(f)
         self.assertEqual(f.tts_text, " How are you?")
+
+    async def test_numbered_list_marker_stays_with_item(self):
+        agg = _ParallelSentenceAggregator()
+        out = await _agg_feed(agg, "1", ".", " Take", " a", " walk", ".", "\n", "2", ".", " Read")
+        self.assertEqual([e[0] for e in out], ["1. Take a walk."])
+        f = await agg.flush()
+        self.assertEqual(f.tts_text, "\n2. Read")
 
     async def test_flush_emits_trailing_partial_sentence(self):
         agg = _ParallelSentenceAggregator()

@@ -417,3 +417,44 @@ class TestEnvExampleCoverage:
 
         missing = env_vars - present
         assert not missing, f"{service.value} reads {sorted(missing)} but .env.example lacks them"
+
+
+class TestGeneratedServiceCode:
+    """Every offered service's generated bot.py must assign a call to the service's class."""
+
+    _SLOTS = [
+        ("stt_service", "stt", ServiceRegistry.STT_SERVICES),
+        ("llm_service", "llm", ServiceRegistry.LLM_SERVICES),
+        ("tts_service", "tts", ServiceRegistry.TTS_SERVICES),
+        ("realtime_service", "llm", ServiceRegistry.REALTIME_SERVICES),
+        ("video_service", "video", ServiceRegistry.VIDEO_SERVICES),
+    ]
+
+    @pytest.mark.parametrize(
+        "slot,var,service",
+        [(slot, var, service) for slot, var, services in _SLOTS for service in services],
+        ids=lambda x: x if isinstance(x, str) else x.value,
+    )
+    def test_bot_assigns_service_instance(self, slot, var, service, tmp_path):
+        import ast
+
+        from pipecat.cli.generators.project import ProjectGenerator
+        from pipecat.cli.prompts.questions import ProjectConfig
+
+        mode = "realtime" if slot == "realtime_service" else "cascade"
+        config = ProjectConfig(
+            project_name="test", bot_type="web", mode=mode, **{slot: service.value}
+        )
+        ProjectGenerator(config)._generate_bot_file(tmp_path)
+        tree = ast.parse((tmp_path / "bot.py").read_text())
+
+        values = [
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and [ast.unparse(t) for t in node.targets] == [var]
+        ]
+        assert len(values) == 1, f"expected one `{var} = ...`, found {len(values)}"
+        call = values[0]
+        assert isinstance(call, ast.Call) and ast.unparse(call.func) in service.class_name, (
+            f"`{var}` is not assigned a call to {service.class_name}"
+        )

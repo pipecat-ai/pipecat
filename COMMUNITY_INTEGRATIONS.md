@@ -184,7 +184,7 @@ Keep your service page lightweight: it should point readers to your repository a
 **Examples:**
 
 - [GoogleHttpTTSService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/google/tts.py)
-- [OpenAITTSService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/openai/tts.py)
+- [DeepgramHttpTTSService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/deepgram/tts.py)
 
 #### Key requirements:
 
