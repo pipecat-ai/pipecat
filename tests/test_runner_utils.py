@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import base64
 import json
 import os
 import unittest
@@ -25,6 +26,7 @@ from pipecat.runner.utils import (
     maybe_capture_participant_screen,
     parse_telephony_websocket,
 )
+from tests.frame_processor_helpers import frame_processor_setup
 
 try:
     import daily  # noqa: F401
@@ -246,6 +248,43 @@ class TestParseTelephonyWebSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call_data["stream_id"], "stream_exo_123")
         self.assertEqual(call_data["call_id"], "call_exo_123")
         self.assertEqual(call_data["account_sid"], "acc_123")
+        self.assertIsNone(call_data.sample_rate)
+
+    async def _parse_exotel_rate(self, media_format):
+        start = {
+            "stream_sid": "stream_exo_123",
+            "call_sid": "call_exo_123",
+            "account_sid": "acc_123",
+        }
+        if media_format is not None:
+            start["media_format"] = media_format
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator(
+            [json.dumps({"event": "start", "start": start})]
+        )
+        _, call_data = await parse_telephony_websocket(ws)
+        return call_data.sample_rate
+
+    async def test_exotel_sample_rate(self):
+        """Exotel announces its stream rate as a string in media_format."""
+        for rate in ("8000", "16000", "24000"):
+            media_format = {"encoding": "audio/x-raw", "sample_rate": rate, "bit_rate": "16"}
+            self.assertEqual(await self._parse_exotel_rate(media_format), int(rate))
+
+    async def test_exotel_numeric_sample_rate(self):
+        self.assertEqual(await self._parse_exotel_rate({"sample_rate": 16000}), 16000)
+
+    async def test_exotel_invalid_sample_rate_is_ignored(self):
+        """Values that aren't a positive rate fall back to the 8000 Hz default."""
+        for media_format in (
+            {"sample_rate": "high"},
+            {"sample_rate": ""},
+            {"sample_rate": "0"},
+            {"sample_rate": -8000},
+            {"sample_rate": True},
+            "audio/x-raw",
+        ):
+            self.assertIsNone(await self._parse_exotel_rate(media_format), media_format)
 
 
 class TestParseTelephonyIdempotent(unittest.IsolatedAsyncioTestCase):
@@ -375,6 +414,62 @@ class TestTwilioSerializerFromEnv(unittest.IsolatedAsyncioTestCase):
                     "TWILIO_API_SECRET": "secret",
                 }
             )
+
+
+class TestExotelSerializerSampleRate(unittest.IsolatedAsyncioTestCase):
+    """The Exotel serializer uses the rate Exotel announced in its start message."""
+
+    async def _serializer(self, start: dict):
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator(
+            [json.dumps({"event": "start", "start": start})]
+        )
+        transport_type, call_data = await parse_telephony_websocket(ws)
+        transport = await _create_telephony_transport(
+            ws, FastAPIWebsocketParams(), transport_type, call_data
+        )
+        return transport._params.serializer
+
+    async def test_announced_rate(self):
+        serializer = await self._serializer(
+            {
+                "stream_sid": "MZ1",
+                "call_sid": "CA1",
+                "account_sid": "AC1",
+                "media_format": {"encoding": "audio/x-raw", "sample_rate": "16000"},
+            }
+        )
+        self.assertEqual(serializer.audio_in_sample_rate, 16000)
+        self.assertEqual(serializer.audio_out_sample_rate, 16000)
+
+    async def test_announced_rate_decodes_media(self):
+        """A 20 ms packet of 16 kHz PCM16 (640 bytes) stays 20 ms of audio."""
+        serializer = await self._serializer(
+            {
+                "stream_sid": "MZ1",
+                "call_sid": "CA1",
+                "account_sid": "AC1",
+                "media_format": {"encoding": "audio/x-raw", "sample_rate": "16000"},
+            }
+        )
+        await serializer.setup(
+            frame_processor_setup(audio_in_sample_rate=16000, audio_out_sample_rate=16000)
+        )
+        payload = base64.b64encode(b"\x01\x02" * 320).decode()
+        frame = await serializer.deserialize(
+            json.dumps({"event": "media", "media": {"payload": payload}})
+        )
+        self.assertEqual(frame.sample_rate, 16000)
+        self.assertEqual(len(frame.audio), 640)
+
+    async def test_defaults_to_8000_without_media_format(self):
+        serializer = await self._serializer(
+            {"stream_sid": "MZ1", "call_sid": "CA1", "account_sid": "AC1"}
+        )
+        self.assertEqual(serializer.audio_in_sample_rate, 8000)
+        self.assertEqual(serializer.audio_out_sample_rate, 8000)
 
 
 class TestCreateTransportEval(unittest.IsolatedAsyncioTestCase):

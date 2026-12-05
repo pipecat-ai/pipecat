@@ -122,6 +122,25 @@ def _parse_eval_connect(message: dict):
     return parse_eval_connect(message)
 
 
+def _parse_exotel_sample_rate(start_data: dict) -> int | None:
+    """Return the rate Exotel announced in ``start.media_format``, if any.
+
+    Exotel sends it as a string, e.g. ``"16000"``.
+    """
+    media_format = start_data.get("media_format")
+    value = media_format.get("sample_rate") if isinstance(media_format, dict) else None
+    if value is None:
+        return None
+    try:
+        rate = int(value) if not isinstance(value, bool) else 0
+    except (TypeError, ValueError):
+        rate = 0
+    if rate <= 0:
+        logger.warning(f"Ignoring invalid Exotel sample_rate {value!r}; using 8000 Hz")
+        return None
+    return rate
+
+
 async def parse_telephony_websocket(websocket: "WebSocket"):
     """Parse telephony WebSocket messages and return transport type and call data.
 
@@ -169,6 +188,7 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
                 "account_sid": str,
                 "from": str,
                 "to": str,
+                "sample_rate": int | None,  # 8000, 16000 or 24000
             }
 
         - Eval (the harness's ``eval-connect`` message, sent first)::
@@ -298,6 +318,7 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
                 "from": start_data.get("from", ""),
                 "to": start_data.get("to", ""),
                 "custom_parameters": start_data.get("custom_parameters", ""),
+                "sample_rate": _parse_exotel_sample_rate(start_data),
             }
 
         else:
@@ -628,9 +649,15 @@ async def _create_telephony_transport(
     elif transport_type == "exotel":
         from pipecat.serializers.exotel import ExotelFrameSerializer
 
+        # Exotel streams at the rate set on the applet URL (?sample-rate=...).
+        sample_rate = call_data.get("sample_rate", 8000)
         params.serializer = ExotelFrameSerializer(
             stream_sid=call_data["stream_id"],
             call_sid=call_data["call_id"],
+            params=ExotelFrameSerializer.InputParams(
+                audio_in_sample_rate=sample_rate,
+                audio_out_sample_rate=sample_rate,
+            ),
         )
     else:
         raise ValueError(

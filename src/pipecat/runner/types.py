@@ -134,10 +134,13 @@ class ExotelCallData(CallData):
     Parameters:
         account_sid: Exotel account sid.
         custom_parameters: Exotel custom parameters.
+        sample_rate: Stream sample rate in Hz from the start message's
+            ``media_format`` (8000, 16000 or 24000), or None if not sent.
     """
 
     account_sid: str | None = None
     custom_parameters: str | dict | None = None
+    sample_rate: int | None = None
 
 
 @dataclass
