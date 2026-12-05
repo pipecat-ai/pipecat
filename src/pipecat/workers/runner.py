@@ -390,7 +390,11 @@ class WorkerRunner(BaseObject, BusSubscriber):
         # starts gets it started right away through add_workers().
         self._running = True
 
-        for entry in list(self._entries.values()):
+        entries = list(self._entries.values())
+        # A worker can finish during startup, before its peers get new tasks.
+        for entry in entries:
+            entry.runner_task = None
+        for entry in entries:
             await self._start_worker(entry)
 
     async def _cancel_spawned_workers(self) -> None:
@@ -477,12 +481,12 @@ class WorkerRunner(BaseObject, BusSubscriber):
             # current worker's task is still "running" (we're inside its
             # body), so exclude it from the check.
             if self._auto_end and worker.parent is None:
-                others_running = any(
-                    e.runner_task is not None and not e.runner_task.done()
+                others_pending = any(
+                    e.runner_task is None or not e.runner_task.done()
                     for e in self._entries.values()
                     if e.worker.parent is None and e.worker is not worker
                 )
-                if not others_running:
+                if not others_pending:
                     self._shutdown_event.set()
 
     async def _on_local_worker_ready(self, data: WorkerReadyData) -> None:
