@@ -79,6 +79,7 @@ class BaseObject(ABC):
         # automatically removed from the set. When we cleanup we wait for all
         # event tasks still being executed.
         self._event_tasks = set()
+        self._event_cleanup_waiters = set()
 
     @property
     def id(self) -> int:
@@ -169,15 +170,26 @@ class BaseObject(ABC):
 
         This method should be called when the object is no longer needed.
         It waits for all currently executing event handler tasks to finish
-        before returning, except the one it is called from, since a task
-        can't wait for itself.
+        before returning, except the one it is called from and event handlers
+        already waiting in cleanup. Those handlers cannot wait for each other.
         """
         current = asyncio.current_task()
-        event_tasks = [(name, task) for name, task in self._event_tasks if task is not current]
-        if event_tasks:
-            event_names, tasks = zip(*event_tasks)
-            logger.debug(f"{self}: waiting on event handlers to finish {list(event_names)}...")
-            await asyncio.wait(tasks)
+        is_event_handler = any(task is current for _, task in self._event_tasks)
+        if is_event_handler:
+            self._event_cleanup_waiters.add(current)
+        try:
+            event_tasks = [
+                (name, task)
+                for name, task in self._event_tasks
+                if task is not current
+                and (not is_event_handler or task not in self._event_cleanup_waiters)
+            ]
+            if event_tasks:
+                event_names, tasks = zip(*event_tasks)
+                logger.debug(f"{self}: waiting on event handlers to finish {list(event_names)}...")
+                await asyncio.wait(tasks)
+        finally:
+            self._event_cleanup_waiters.discard(current)
 
     def event_handler(self, event_name: str):
         """Decorator for registering event handlers.
