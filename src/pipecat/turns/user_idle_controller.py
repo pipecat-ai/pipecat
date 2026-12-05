@@ -242,7 +242,9 @@ class UserIdleController(BaseObject):
                 await self._cancel_timer()
                 await self._start_waiting_timer()
         elif isinstance(frame, BackgroundWorkFinishedFrame):
-            self._background_work.discard(frame.work_id)
+            if frame.work_id not in self._background_work:
+                return
+            self._background_work.remove(frame.work_id)
             if not self._background_work and self._quiet:
                 # Nothing left to wait on: the user is idle from here.
                 if not self._function_calls_in_progress:
