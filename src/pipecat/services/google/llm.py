@@ -426,13 +426,16 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
         if response.candidates and response.candidates[0].finish_reason:
             self._handle_finish_reason(response.candidates[0].finish_reason)
 
-        # Extract text from response
+        # Extract the answer text, leaving out thought summaries, which come
+        # back as parts with `thought` set when `include_thoughts` is on.
+        text = ""
         if response.candidates and response.candidates[0].content:
-            for part in response.candidates[0].content.parts or []:
-                if part.text:
-                    return part.text
-
-        return None
+            text = "".join(
+                part.text
+                for part in response.candidates[0].content.parts or []
+                if part.text and not part.thought
+            )
+        return text or None
 
     def _build_generation_params(
         self,
