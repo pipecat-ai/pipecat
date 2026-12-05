@@ -142,6 +142,7 @@ rnnoise = [
   "av<17.1.0; platform_system == 'Darwin'",
 ]
 openrouter = []
+orpheus = ["snac","torch>=2.5.0,<3"]
 perplexity = []
 pgmq = ["pgmq>=1.0.6,<1.1", "asyncpg>=0.30.0"]
 piper = [ "piper-tts>=1.3.0,<2", "requests>=2.32.5,<3" ]
