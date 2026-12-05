@@ -489,6 +489,12 @@ class BaseOutputTransport(FrameProcessor):
             # audio first arrives at another rate.
             self._resampler: BaseAudioResampler | None = None
 
+            # Whether the audio the resampler was last fed is uninterruptible.
+            # On an interruption that decides whether the filter's held tail is
+            # discarded (interruptible speech is unwanted) or kept to be
+            # flushed with the surviving audio (uninterruptible audio is not).
+            self._resampler_holds_uninterruptible = False
+
             # The user can provide a single mixer, to be used by the default
             # destination, or a destination/mixer mapping.
             self._mixer: BaseAudioMixer | None = None
@@ -638,6 +644,18 @@ class BaseOutputTransport(FrameProcessor):
             # The same goes for the audio still waiting to fill a chunk.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
 
+            # The resampler can hold audio that never filled a chunk — e.g. a
+            # short reply interrupted before any playback started. When no
+            # uninterruptible audio survives the reset, that leftover is
+            # unwanted too: reset the filter now so it doesn't bleed into the
+            # next speech. When uninterruptible audio survives, the filter
+            # state is kept and flushed with it at the end of the run, the
+            # same way the buffered audio above is. The uninterruptible audio
+            # may already have left for the queue as whole chunks, so go by
+            # what the filter was last fed, not by what is still in the runs.
+            if self._resampler and not self._resampler_holds_uninterruptible:
+                await self._resampler.reset()
+
             # Likewise, keep the clock task running but drain its interruptible
             # frames, and cancel it if it's waiting to push one.
             self._clock_queue.reset()
@@ -670,6 +688,7 @@ class BaseOutputTransport(FrameProcessor):
             resampled = frame.audio
             if frame.sample_rate != self._sample_rate:
                 resampled = await self._resample(frame)
+                self._resampler_holds_uninterruptible = not frame.interruptible
 
             cls = type(frame)
             self._audio_buffer_cls = cls
