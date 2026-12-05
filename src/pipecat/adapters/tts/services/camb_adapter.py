@@ -38,8 +38,8 @@ class CambExpressionAdapter(BaseExpressionAdapter):
     Part of expressive conversation (alpha). Delivery and sounds are inline tags
     in the text, such as ``[happy]`` or ``[laughing]``, which guide the words after
     them, so a delivery can change anywhere. Several deliveries at once are written
-    as one comma-separated tag, ``[happy, excited]``. Its vocabulary is fixed: a
-    name outside it isn't performed. Pauses are ``<break>`` tags. There is no tag
+    as one comma-separated tag, ``[happy, excited]``. Its tags are the ones Camb
+    documents for ``mars-instruct``. Pauses are ``<break>`` tags. There is no tag
     for the voice's baseline, so a return to it writes none and the delivery before
     it continues to the end of the request. It doesn't stress words.
     """
