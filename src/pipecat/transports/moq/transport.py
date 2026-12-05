@@ -1074,6 +1074,36 @@ class MOQTransportClient:
         logger.debug(f"MOQ: draining {drain:.2f}s of buffered outbound audio before shutdown")
         await asyncio.sleep(drain)
 
+    async def wait_for_audio_subscriber(self, timeout: float | None = None) -> bool:
+        """Block until a subscriber is attached to the bot's audio track.
+
+        Published audio is live media with no replay: whatever goes out before
+        anyone subscribes is lost. RTVI ``client-ready`` can arrive before the
+        peer has subscribed to the bot's audio, so a bot that speaks as soon as
+        the client is ready waits here first.
+
+        Args:
+            timeout: Seconds to wait, or ``None`` to wait indefinitely.
+
+        Returns:
+            True when it is safe to speak: a subscriber is attached, or there
+            is no audio track to wait on (audio output disabled, or the track
+            not open yet). False when ``timeout`` passed with nobody
+            subscribed.
+        """
+        producer = self._audio_out
+        if producer is None:
+            return True
+        started = asyncio.get_running_loop().time()
+        try:
+            await asyncio.wait_for(producer.used(), timeout=timeout)
+        except TimeoutError:
+            logger.warning(f"MOQ: no subscriber on the bot audio track after {timeout:.0f}s")
+            return False
+        waited_ms = (asyncio.get_running_loop().time() - started) * 1000
+        logger.debug(f"MOQ: audio subscriber attached after {waited_ms:.0f}ms")
+        return True
+
     def publish_transcript(self, message: dict):
         """Append an RTVI message to the transcript JSON stream.
 
@@ -2424,6 +2454,20 @@ class MOQTransport(BaseTransport):
         See :meth:`MOQTransportClient.disconnect` for details.
         """
         await self._client.disconnect()
+
+    async def wait_for_audio_subscriber(self, timeout: float | None = None) -> bool:
+        """Block until a subscriber is attached to the bot's audio track.
+
+        See :meth:`MOQTransportClient.wait_for_audio_subscriber` for details.
+
+        Args:
+            timeout: Seconds to wait, or ``None`` to wait indefinitely.
+
+        Returns:
+            True when it is safe to speak; False when ``timeout`` passed with
+            nobody subscribed.
+        """
+        return await self._client.wait_for_audio_subscriber(timeout)
 
     def add_event_handler(self, event_name: str, handler):
         """Add an event handler for the specified event.

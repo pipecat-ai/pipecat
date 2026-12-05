@@ -975,6 +975,40 @@ def _client_with_fake_moq(params: MOQParams | None = None, url: str = "https://r
     return client, stream
 
 
+class TestWaitForAudioSubscriber(unittest.IsolatedAsyncioTestCase):
+    """The public wait for a subscriber on the bot's audio track."""
+
+    async def test_no_audio_track_is_nothing_to_wait_for(self):
+        client, _ = _client_with_fake_moq()
+        self.assertIsNone(client._audio_out)
+        self.assertTrue(await client.wait_for_audio_subscriber(timeout=0.1))
+
+    async def test_true_once_a_subscriber_attaches(self):
+        client, _ = _client_with_fake_moq()
+        attached = asyncio.Event()
+        producer = MagicMock()
+        producer.used = attached.wait
+        client._audio_out = producer
+        waiter = asyncio.create_task(client.wait_for_audio_subscriber(timeout=2))
+        await asyncio.sleep(0)
+        attached.set()
+        self.assertTrue(await asyncio.wait_for(waiter, timeout=1))
+
+    async def test_false_when_the_timeout_passes_unsubscribed(self):
+        client, _ = _client_with_fake_moq()
+        producer = MagicMock()
+        producer.used = asyncio.Event().wait
+        client._audio_out = producer
+        self.assertFalse(await client.wait_for_audio_subscriber(timeout=0.05))
+
+    async def test_transport_delegates_to_its_client(self):
+        transport = MOQTransport.__new__(MOQTransport)
+        transport._client = MagicMock()
+        transport._client.wait_for_audio_subscriber = AsyncMock(return_value=False)
+        self.assertFalse(await MOQTransport.wait_for_audio_subscriber(transport, 1.5))
+        transport._client.wait_for_audio_subscriber.assert_awaited_once_with(1.5)
+
+
 class TestTranscriptRecords(unittest.TestCase):
     """Every published record carries ``seq`` and ``epoch``; a subscriber
     uses them to drop the replay it gets on every (re)subscribe."""
