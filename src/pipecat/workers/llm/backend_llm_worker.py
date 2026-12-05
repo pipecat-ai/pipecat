@@ -1000,7 +1000,7 @@ class _BackendSession:
                         # the requester's worker stopped.
                         self.detached = True
                         raise StopAsyncIteration
-                    raise JobError(_with_reason(str(e), response)) from e
+                    raise JobError(_with_reason(str(e), response), kind=e.kind) from e
                 raise StopAsyncIteration
             if event.type != JobEvent.UPDATE or not event.data:
                 continue
@@ -1040,7 +1040,7 @@ class _BackendSession:
             async with self._worker.job(self._backend_name, params=params) as short_job:
                 pass
         except JobError as e:
-            raise JobError(_with_reason(str(e), short_job.response)) from e
+            raise JobError(_with_reason(str(e), short_job.response), kind=e.kind) from e
         return short_job.response
 
 
