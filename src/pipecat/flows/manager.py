@@ -943,8 +943,9 @@ class FlowManager(BaseObject):
                 messages.extend(role_messages)
 
             update_config = strategy or self._context_strategy
+            effective_strategy = update_config.strategy
 
-            if update_config.strategy == ContextStrategy.RESET_WITH_SUMMARY:
+            if effective_strategy == ContextStrategy.RESET_WITH_SUMMARY:
                 if not self._showed_deprecation_warning_for_reset_with_summary:
                     self._showed_deprecation_warning_for_reset_with_summary = True
                     warn_deprecated(
@@ -957,7 +958,7 @@ class FlowManager(BaseObject):
                     )
 
             if (
-                update_config.strategy == ContextStrategy.RESET_WITH_SUMMARY
+                effective_strategy == ContextStrategy.RESET_WITH_SUMMARY
                 and self._context_aggregator
                 and self._context_aggregator.user()._context
             ):
@@ -982,11 +983,11 @@ class FlowManager(BaseObject):
                         logger.warning(
                             "Failed to generate summary, falling back to APPEND strategy"
                         )
-                        update_config.strategy = ContextStrategy.APPEND
+                        effective_strategy = ContextStrategy.APPEND
 
                 except TimeoutError:
                     logger.warning("Summary generation timed out, falling back to APPEND strategy")
-                    update_config.strategy = ContextStrategy.APPEND
+                    effective_strategy = ContextStrategy.APPEND
 
             # Add task messages
             messages.extend(task_messages)
@@ -997,8 +998,7 @@ class FlowManager(BaseObject):
             # such as by tts_say pre-actions, is preserved rather than replaced).
             frame_type = (
                 LLMMessagesUpdateFrame
-                if update_config.strategy
-                in [ContextStrategy.RESET, ContextStrategy.RESET_WITH_SUMMARY]
+                if effective_strategy in [ContextStrategy.RESET, ContextStrategy.RESET_WITH_SUMMARY]
                 else LLMMessagesAppendFrame
             )
 
@@ -1013,7 +1013,7 @@ class FlowManager(BaseObject):
             await self._worker.queue_frames(frames)
 
             logger.debug(
-                f"Updated LLM context using {frame_type.__name__} with strategy {update_config.strategy}"
+                f"Updated LLM context using {frame_type.__name__} with strategy {effective_strategy}"
             )
 
         except Exception as e:

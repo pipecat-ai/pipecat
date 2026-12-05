@@ -248,6 +248,43 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         second_frames = second_call[0][0]
         self.assertTrue(any(isinstance(f, LLMMessagesAppendFrame) for f in second_frames))
 
+    async def test_reset_with_summary_retries_after_one_failed_transition(self):
+        """A missing summary only falls back to append for the current node."""
+        for first_result in (TimeoutError(), None):
+            with self.subTest(first_result=type(first_result).__name__):
+                strategy = ContextStrategyConfig(
+                    strategy=ContextStrategy.RESET_WITH_SUMMARY,
+                    summary_prompt="Summarize the conversation",
+                )
+                manager = FlowManager(
+                    worker=self.mock_worker,
+                    llm=self.mock_llm,
+                    context_aggregator=self.mock_context_aggregator,
+                    context_strategy=strategy,
+                )
+                self.mock_llm.run_inference.reset_mock()
+                self.mock_llm.run_inference.side_effect = [first_result, "Recovered summary"]
+                self.mock_worker.queue_frames.reset_mock()
+
+                await manager.initialize(self.sample_node)
+                first_frames = self.mock_worker.queue_frames.await_args_list[0].args[0]
+                self.assertTrue(
+                    any(isinstance(frame, LLMMessagesAppendFrame) for frame in first_frames)
+                )
+                self.mock_worker.queue_frames.reset_mock()
+
+                await manager.set_node_from_config(self.sample_node)
+
+                self.assertEqual(self.mock_llm.run_inference.await_count, 2)
+                second_frames = self.mock_worker.queue_frames.await_args_list[0].args[0]
+                update = next(
+                    frame for frame in second_frames if isinstance(frame, LLMMessagesUpdateFrame)
+                )
+                self.assertTrue(
+                    any("Recovered summary" in str(message) for message in update.messages)
+                )
+                self.assertEqual(strategy.strategy, ContextStrategy.RESET_WITH_SUMMARY)
+
     async def test_provider_specific_summary_formatting(self):
         """Test summary formatting for different LLM providers."""
         summary = "Test summary"
