@@ -69,6 +69,12 @@ EVAL_CONFIGURE_MESSAGE_TYPE = "eval-configure"
 # having to kill the process.
 EVAL_CANCEL_MESSAGE_TYPE = "eval-cancel"
 
+# A ``client-message`` with this ``t`` carries a scenario's ``bot_data:`` and
+# name, sent right after the handshake. The serializer passes it through like any
+# message of the bot's own, so it reaches the bot's RTVI ``on_client_message``
+# handler; what the data means is up to the bot.
+EVAL_SCENARIO_MESSAGE_TYPE = "eval-scenario"
+
 # A ``client-message`` with this ``t`` registers an image (base64-encoded
 # PNG/JPEG/... bytes plus its MIME ``format``) on the serializer. The eval input
 # transport hands it back as a ``UserImageRawFrame`` when the bot asks for a user

@@ -13,8 +13,11 @@ that module. Mounted as the ``eval`` subcommand of the ``pipecat`` CLI (see
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import math
+import os
+import re
 import shutil
 import sys
 import time
@@ -23,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 
 import typer
+import yaml
 from dotenv import find_dotenv, load_dotenv
 from loguru import logger
 from rich.console import Console, ConsoleOptions, Group, RenderResult
@@ -31,6 +35,18 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from pipecat.evals import services as eval_services
+from pipecat.evals.authoring import (
+    KINDS,
+    DraftError,
+    conversation_turns,
+    draft_scenario_file,
+    drafting_llm,
+    is_conversation_file,
+    load_conversation,
+    repro_path,
+)
+from pipecat.evals.discovery import DiscoveredScenario, discover, discovery_roots, resolve
 from pipecat.evals.results import (
     EvalProgress,
     EvalScriptResult,
@@ -39,23 +55,35 @@ from pipecat.evals.results import (
     EvalSimulationResult,
 )
 from pipecat.evals.scenario import (
+    INCLUDE_PATH_ENV,
     EvalKind,
     EvalRubric,
     EvalScenarioFile,
+    EvalScriptScenario,
     EvalSimulationScenario,
     describe_config,
     describe_simulation,
     is_scenario_file,
+    jury_search_paths,
+    load_jury,
+    with_jury,
 )
+from pipecat.evals.script import FUNCTION_CALL_EVENTS
 from pipecat.evals.session import DEFAULT_BOT_READY_TIMEOUT_S, EvalSession, EvalSessionParams
 from pipecat.evals.simulation_judge import EvalSimulationJudge
 from pipecat.evals.suite import (
+    DEFAULT_BASE_PORT,
+    DEFAULT_SPAWN,
     SCENARIO_SUFFIXES,
     EvalManifest,
     EvalRun,
     EvalSuite,
     capture_pipeline_logs,
+    is_manifest_file,
+    spawn_bot,
+    stop_bot,
 )
+from pipecat.utils.deprecation import warn_deprecated
 
 _console = Console()
 
@@ -88,11 +116,16 @@ def _format_detail(p: EvalScriptTurnProgress) -> str:
 
     Matched prose (the bot's output) is quoted to set it apart from failure
     reasons; a matched ``function_call`` signature and failure reasons are left
-    as-is.
+    as-is. A failure the judge decided leads with the rejected reply, quoted.
     """
-    if p.status == "matched" and p.event_name != "function_call":
-        return f'"{p.detail}"'
-    return p.detail
+    if p.status == "matched":
+        return p.detail if p.event_name == "function_call" else f'"{p.detail}"'
+    return _with_said(p.detail, p.said)
+
+
+def _with_said(reason: str, said: str) -> str:
+    """``reason``, led by the quoted reply the judge rejected when there is one."""
+    return f'"{said}" — {reason}' if said else reason
 
 
 eval_app = typer.Typer(
@@ -104,18 +137,31 @@ eval_app = typer.Typer(
 
 @eval_app.callback()
 def _eval_callback() -> None:
-    """Load the nearest ``.env`` before any eval subcommand runs.
+    """Prepare the process before any eval subcommand runs.
 
-    The harness's own services (a simulation's persona LLM, a hosted judge)
-    read their credentials from the environment, so the ``.env`` the bots load
-    for themselves is loaded here too: the first one found walking up from the
-    working directory. Variables already set in the shell win.
+    Loads the nearest ``.env``: the harness's own services (a simulation's
+    persona LLM, a hosted judge) read their credentials from the environment,
+    so the ``.env`` the bots load for themselves is loaded here too — the
+    first one found walking up from the working directory. Variables already
+    set in the shell win.
+
+    Puts the working directory on ``sys.path``, so a scenario's ``factory:``
+    dotted path (a module kept beside the scenarios) imports under the
+    ``pipecat`` console script exactly as under ``python -m pipecat.evals``.
+
+    Turns on Ollama auto-start: building an Ollama judge or persona starts a
+    local server that is not running and verifies the model is pulled (see
+    :func:`pipecat.evals.services.ensure_ollama`).
 
     Also anchors the subcommand structure: typer treats ``run`` and ``suite``
     as explicit subcommands rather than collapsing a single command into a
     flat app.
     """
     load_dotenv(find_dotenv(usecwd=True))
+    cwd = os.getcwd()
+    if cwd not in sys.path and "" not in sys.path:
+        sys.path.insert(0, cwd)
+    eval_services.AUTO_START_OLLAMA = True
 
 
 def _supports_color() -> bool:
@@ -175,6 +221,11 @@ def _print_progress(session: EvalSession, p: EvalProgress) -> None:
             used = 8 + 2 + len(p.event_name) + 3  # indent + badge + name + " — "
             line += f" {_dim(f'— {_fit_detail(detail, used)}')}"
         print(line)
+        for ear in p.ears:
+            ear_badge = _green("✓") if ear.passed else _red("✗")
+            detail = _with_said(ear.reason, ear.said or "(nothing)")
+            used = 10 + 2 + len(ear.ear) + 2  # indent + badge + ear + ": "
+            print(f"          {ear_badge} {ear.ear}: {_dim(_fit_detail(detail, used))}")
 
 
 def _print_simulation_detail(result: EvalSimulationResult) -> None:
@@ -224,7 +275,7 @@ def _record_path(record_dir: str | None, scenario_name: str) -> str | None:
     return str(Path(record_dir) / f"{scenario_name}.wav")
 
 
-def _expand_scenario_paths(paths: list[Path]) -> list[Path]:
+def _expand_scenario_paths(paths: list[Path], include_dirs: list[Path] = ()) -> list[Path]:
     """Expand directory arguments into sorted YAML scenario paths.
 
     Both YAML suffixes are taken, matching the scenario names a manifest
@@ -243,7 +294,7 @@ def _expand_scenario_paths(paths: list[Path]) -> list[Path]:
             for scenario_path in path.iterdir()
             if scenario_path.suffix in SCENARIO_SUFFIXES
             and scenario_path.is_file()
-            and is_scenario_file(scenario_path)
+            and is_scenario_file(scenario_path, include_dirs)
         )
         if not scenario_paths:
             raise typer.BadParameter(f"No .yaml or .yml scenario files found in {path}")
@@ -251,18 +302,26 @@ def _expand_scenario_paths(paths: list[Path]) -> list[Path]:
     return expanded
 
 
-def _build_scenario_runs(paths: list[Path], bot_url: str) -> list[EvalRun]:
+def _build_scenario_runs(
+    paths: list[Path], bot_url: str, name: str | None = None, include_dirs: list[Path] = ()
+) -> list[EvalRun]:
     """Build an EvalRun per scenario in each file, scripted or a simulation, run against ``bot_url``.
+
+    ``name`` labels every run in place of ``bot_url``. ``include_dirs`` is the
+    include search path the files load with (``--include-dir``).
 
     A file that fails to load becomes an EvalRun already marked done with an
     error, so it shows in the dashboard and the final tally like any other failure.
     """
     runs: list[EvalRun] = []
+    include_dirs = tuple(include_dirs)
     for path in paths:
         try:
-            file = EvalScenarioFile.load(path)
+            file = EvalScenarioFile.load(path, include_dirs)
         except (ValueError, FileNotFoundError) as e:
-            run = EvalRun(bot=bot_url, scenario=path.stem, scenario_path=path, bot_url=bot_url)
+            run = EvalRun(
+                bot=bot_url, name=name, scenario=path.stem, scenario_path=path, bot_url=bot_url
+            )
             run.status = "done"
             run.error = f"failed to load: {e}"
             runs.append(run)
@@ -279,29 +338,59 @@ def _build_scenario_runs(paths: list[Path], bot_url: str) -> list[EvalRun]:
             runs.append(
                 EvalRun(
                     bot=bot_url,
+                    name=name,
                     scenario=loaded.name,
                     loaded=loaded,
                     scenario_path=path,
                     bot_url=bot_url,
                     kind=kind,
+                    include_dirs=include_dirs,
                 )
             )
     return runs
 
 
+def _repeat_runs(runs: list[EvalRun], repeat: int | None) -> list[EvalRun]:
+    """Expand runs into ``repeat`` attempts each, attempt-major, as a suite sweep does.
+
+    A simulation runs ``repeat`` times in place of its own ``runs``. A file that
+    failed to load stays one failing run. ``None`` returns ``runs`` unchanged.
+    """
+    if repeat is None:
+        return runs
+    loaded = [
+        dataclasses.replace(r, attempts=repeat, sweep=True) for r in runs if r.status != "done"
+    ]
+    failed = [r for r in runs if r.status == "done"]
+    return failed + [
+        dataclasses.replace(r, attempt=n) for n in range(1, repeat + 1) for r in loaded
+    ]
+
+
+def _log_stem(run: EvalRun, *, label_files: bool = False) -> str:
+    """Run's log and recording stem: scenario stem, plus ``__NNN`` when it repeats.
+
+    ``label_files`` appends ``.<label>``, keeping variants' files apart.
+    """
+    stem = f"{run.stem}__{run.attempt:03d}" if run.attempts > 1 else run.stem
+    return f"{stem}.{run.label}" if label_files else stem
+
+
 async def _execute_scenario(
     run: EvalRun,
     *,
-    audio: bool,
+    record: bool,
     record_dir: str,
     params: EvalSessionParams,
     logs_dir: str,
     debug: bool,
     verbose: bool,
+    label_files: bool = False,
 ) -> None:
     """Run one scenario, scripted or a simulation, against its ``bot_url``.
 
-    Updates ``run`` in place.
+    Updates ``run`` in place. ``label_files`` adds the run's label to its file
+    names (see :func:`_log_stem`).
 
     The ``eval run`` counterpart to the suite's _run_one: it connects to a fixed
     URL instead of spawning, always writes the decision trace (``<scenario>.eval.log``),
@@ -314,8 +403,9 @@ async def _execute_scenario(
     assert url is not None  # always set by _build_scenario_runs
     try:
         loaded = run.load()
-        record_path = _record_path(record_dir, run.stem) if audio else None
-        with capture_pipeline_logs(Path(logs_dir), run.stem, name=run.scenario, enabled=debug):
+        stem = _log_stem(run, label_files=label_files)
+        record_path = _record_path(record_dir, stem) if record else None
+        with capture_pipeline_logs(Path(logs_dir), stem, name=run.scenario, enabled=debug):
             session = EvalSession.from_scenario(
                 loaded, url, params=params.model_copy(update={"record_path": record_path})
             )
@@ -326,12 +416,12 @@ async def _execute_scenario(
             run.result = await session.run()
         Path(logs_dir).mkdir(parents=True, exist_ok=True)
         if run.result.debug_log:
-            (Path(logs_dir) / f"{run.stem}.eval.log").write_text(
+            (Path(logs_dir) / f"{stem}.eval.log").write_text(
                 "\n".join(run.result.debug_log) + "\n",
                 encoding="utf-8",
             )
         if isinstance(run.result, EvalSimulationResult):
-            (Path(logs_dir) / f"{run.stem}.conversation.json").write_text(
+            (Path(logs_dir) / f"{stem}.conversation.json").write_text(
                 json.dumps(run.result.conversation, indent=2) + "\n",
                 encoding="utf-8",
             )
@@ -343,7 +433,7 @@ async def _execute_scenario(
         run.error = f"error: {type(e).__name__}: {e}"
         with contextlib.suppress(OSError):
             Path(logs_dir).mkdir(parents=True, exist_ok=True)
-            (Path(logs_dir) / f"{run.stem}.eval.log").write_text(
+            (Path(logs_dir) / f"{_log_stem(run, label_files=label_files)}.eval.log").write_text(
                 traceback.format_exc(), encoding="utf-8"
             )
     finally:
@@ -355,13 +445,14 @@ async def _execute_scenario(
 async def _run_scenarios_all(
     runs: list[EvalRun],
     *,
-    audio: bool,
+    record: bool,
     record_dir: str,
     params: EvalSessionParams,
     logs_dir: str,
     verbose: bool,
     debug: bool,
     started: float,
+    label_files: bool = False,
 ) -> None:
     """Run scenarios sequentially against a fixed bot, with the suite's display.
 
@@ -373,16 +464,19 @@ async def _run_scenarios_all(
     async def go(run: EvalRun, verbose: bool) -> None:
         await _execute_scenario(
             run,
-            audio=audio,
+            record=record,
             record_dir=record_dir,
             params=params,
             logs_dir=logs_dir,
             debug=debug,
             verbose=verbose,
+            label_files=label_files,
         )
 
+    grouped = any(r.attempts > 1 for r in runs)
     if _console.is_terminal and not verbose:
-        with Live(_EvalDashboard(runs, started), console=_console, refresh_per_second=12.5):
+        dashboard = _EvalDashboard(runs, started, grouped=grouped)
+        with Live(dashboard, console=_console, refresh_per_second=12.5):
             for run in runs:
                 if run.status != "done":  # skip a build-time load error
                     await go(run, False)
@@ -394,19 +488,292 @@ async def _run_scenarios_all(
             # line comes last, as a scripted scenario's does after its turns.
             if verbose and isinstance(run.result, EvalSimulationResult):
                 _print_simulation_detail(run.result)
-            _print_eval_line(run)
+            _print_eval_line(run, show_attempt=grouped)
+
+
+async def _run_scenarios_with_bot(
+    runs: list[EvalRun],
+    *,
+    bot: Path,
+    port: int,
+    runner_body: Path | None,
+    logs_dir: str,
+    **kwargs,
+) -> None:
+    """Spawn ``bot`` on ``port``, run scenarios against it, then stop it.
+
+    Bot output goes to ``<logs-dir>/<bot stem>.log``. Harness's connect retry and
+    ``--bot-ready-timeout`` cover bot startup.
+    """
+    Path(logs_dir).mkdir(parents=True, exist_ok=True)
+    proc = await spawn_bot(
+        spawn_template=DEFAULT_SPAWN,
+        python=sys.executable,
+        bot_path=bot,
+        port=port,
+        log_path=Path(logs_dir) / f"{bot.stem}.log",
+        runner_body_path=runner_body,
+    )
+    try:
+        await _run_scenarios_all(runs, logs_dir=logs_dir, **kwargs)
+    finally:
+        await stop_bot(proc)
+
+
+# `--include-dir`, shared by the commands that load scenario files.
+_INCLUDE_DIR_OPTION = typer.Option(
+    None,
+    "--include-dir",
+    help="Directory to look for an !include in when it is not beside the including file; "
+    "repeatable, searched in order, before a manifest's include_dirs and "
+    f"${INCLUDE_PATH_ENV}.",
+)
+
+
+def _resolved_include_dirs(include_dir: list[Path] | None) -> list[Path]:
+    """``--include-dir`` values, resolved against the working directory."""
+    return [d.resolve() for d in include_dir or []]
+
+
+# Options that apply only to a manifest, by parameter name.
+_MANIFEST_OPTIONS = {
+    "pattern": "--pattern",
+    "scenario": "--scenario",
+    "kind": "--kind",
+    "bots_dir": "--bots-dir",
+    "scenarios_dir": "--scenarios-dir",
+    "concurrency": "--concurrency",
+    "base_port": "--base-port",
+    "spawn": "--spawn",
+    "python": "--python",
+}
+
+# Options that apply only to scenarios run against a fixed bot, by parameter name.
+_SCENARIO_OPTIONS = {
+    "jury": "--jury",
+    "bot_url": "--bot-url",
+    "bot_key": "--bot-key",
+    "bot_token": "--bot-token",
+    "bot": "--bot",
+    "port": "--port",
+    "runner_body": "--runner-body",
+    "record_dir": "--record-dir",
+    "logs_dir": "--logs-dir",
+    "stop_bot": "--stop-bot",
+    "trigger_disconnect": "--trigger-disconnect",
+    "bot_ready_timeout": "--bot-ready-timeout",
+}
+
+
+def _given_options(ctx: typer.Context, options: dict[str, str]) -> list[str]:
+    """Flags in ``options`` set on the command line."""
+    sources = {param: ctx.get_parameter_source(param) for param in options}
+    return [
+        flag
+        for param, flag in options.items()
+        if getattr(sources[param], "name", None) == "COMMANDLINE"
+    ]
+
+
+def _select_scenarios(
+    args: list[Path], include_dirs: list[Path] = ()
+) -> list[tuple[Path, str | None]]:
+    """Scenario files to run, each with the one scenario selected from it or ``None`` for all.
+
+    An existing path, or one ending in ``.yaml``/``.yml``, is taken as a path;
+    any other argument is a scenario name, resolved under ``./evals`` and
+    ``./scenarios``.
+    """
+    selected: list[tuple[Path, str | None]] = []
+    for arg in args:
+        if arg.exists() or arg.suffix in SCENARIO_SUFFIXES:
+            selected.extend((path, None) for path in _expand_scenario_paths([arg], include_dirs))
+            continue
+        try:
+            selected.append(resolve(str(arg), discovery_roots(None, None)))
+        except ValueError as e:
+            raise typer.BadParameter(str(e), param_hint="SCENARIOS")
+    return selected
+
+
+def _apply_jury(runs: list[EvalRun], *, report: bool = True) -> list[EvalRun]:
+    """Judge each audio scripted run with the nearest jury file's ``judge:`` block (``--jury``).
+
+    A run with no jury file found, or one that judges text or is a
+    simulation, keeps its own judge, and ``report`` prints one line saying why
+    for each such scenario.
+
+    Raises:
+        typer.BadParameter: If a jury file found is not an audio judge block.
+    """
+    reported: set[str] = set()
+
+    def skip(run: EvalRun, why: str) -> None:
+        if report and run.scenario not in reported:
+            reported.add(run.scenario)
+            print(f"--jury: {why}; running {run.scenario} with its own judge.")
+
+    for run in runs:
+        loaded = run.loaded
+        if loaded is None:
+            continue
+        if not isinstance(loaded, EvalScriptScenario):
+            skip(run, f"{run.scenario} is a simulation, which listens with one ear")
+            continue
+        if not loaded.bot_audio:
+            skip(run, f"{run.scenario} judges the bot's text, not its audio")
+            continue
+        searched = jury_search_paths(run.scenario_path)
+        found = next((path for path in searched if path.is_file()), None)
+        if found is None:
+            names = ", ".join(str(path) for path in searched)
+            skip(run, f"no jury file found (searched {names})")
+            continue
+        try:
+            transcriber, judge = load_jury(found)
+        except (ValueError, OSError, yaml.YAMLError) as e:
+            raise typer.BadParameter(str(e), param_hint="--jury")
+        run.loaded = with_jury(loaded, transcriber, judge)
+    return runs
+
+
+def _expected_call_names(scenario: EvalScriptScenario) -> list[str]:
+    """The function names the scenario's ``function_call`` expectations assert, in order, deduped."""
+    names = [
+        spec.name
+        for turn in scenario.turns
+        for exp in turn.expect
+        if exp.event in FUNCTION_CALL_EVENTS
+        for spec in exp.calls or []
+        if spec.name
+    ]
+    return list(dict.fromkeys(names))
+
+
+def _nearest_manifest(scenario_path: Path) -> Path | None:
+    """The closest ``manifest.yaml`` to the scenario: its directory, then parents up to the working directory."""
+    cwd = Path.cwd().resolve()
+    directory = scenario_path.resolve().parent
+    directories = [directory]
+    while directory.is_relative_to(cwd) and directory != cwd:
+        directory = directory.parent
+        directories.append(directory)
+    for candidate in (d / "manifest.yaml" for d in directories):
+        if candidate.is_file() and is_manifest_file(candidate):
+            return candidate
+    return None
+
+
+def _warn_unregistered_tools(runs: list[EvalRun], bot: Path) -> None:
+    """Warn when a scenario asserting function calls is paired with other bots, not ``bot``.
+
+    The nearest manifest to each scenario is the curated bot pairing: a
+    scenario it lists, but never with this bot file, likely expects tools the
+    bot does not register. One line per scenario file; the run proceeds, and
+    a manifest that cannot be read warns about nothing.
+    """
+    warned: set[Path] = set()
+    for run in runs:
+        scenario_file = run.scenario_path.resolve()
+        if scenario_file in warned or not isinstance(run.loaded, EvalScriptScenario):
+            continue
+        names = _expected_call_names(run.loaded)
+        if not names:
+            continue
+        manifest_path = _nearest_manifest(scenario_file)
+        if manifest_path is None:
+            continue
+        try:
+            manifest = EvalManifest.load(manifest_path)
+        except Exception:  # noqa: BLE001
+            continue
+        paired = {
+            r.bot_path.name
+            for r in manifest.runs
+            if r.bot_path is not None and r.scenario_path.resolve() == scenario_file
+        }
+        if paired and bot.name not in paired:
+            warned.add(scenario_file)
+            print(
+                f"the scenario expects function calls ({', '.join(names)}) "
+                f"that this bot ({bot.name}) may not register"
+            )
+
+
+def _build_selected_runs(
+    selected: list[tuple[Path, str | None]],
+    bot_url: str,
+    name: str | None = None,
+    include_dirs: list[Path] = (),
+) -> list[EvalRun]:
+    """Build runs for each selected file, keeping only the selected scenario when one is named."""
+    runs: list[EvalRun] = []
+    for path, scenario in selected:
+        built = _build_scenario_runs([path], bot_url, name=name, include_dirs=include_dirs)
+        runs.extend(run for run in built if scenario is None or run.scenario == scenario)
+    return runs
+
+
+def _run_output_dirs(
+    runs_dir: Path | None, name: str | None, logs_dir: str | None, record_dir: str | None
+) -> tuple[str, str]:
+    """Logs and recordings dirs for a single-bot run or a compare.
+
+    Both default under ``<runs-dir>/<name>/`` — ``eval-runs/`` and a timestamp
+    when unset — so each invocation's output is grouped the way a suite's is. An
+    explicit ``--logs-dir`` or ``--record-dir`` overrides its own path.
+    """
+    run_dir = (runs_dir or Path("eval-runs")) / (name or datetime.now().strftime("%Y%m%d_%H%M%S"))
+    logs = logs_dir if logs_dir is not None else str(run_dir / "logs")
+    recordings = record_dir if record_dir is not None else str(run_dir / "recordings")
+    return logs, recordings
 
 
 @eval_app.command("run")
 def run(
+    ctx: typer.Context,
     scenarios: list[Path] = typer.Argument(
         ...,
-        help="One or more scenario YAML files (scripted, or simulations), or directories of them.",
+        help="One or more scenario YAML files (scripted, or simulations), directories of "
+        "them, or scenario names (`<file>` or `<file>/<scenario>`, see `pipecat eval list`); "
+        "or a single manifest YAML listing bots and their scenarios; or a single conversation "
+        "recording to draft a scenario from.",
     ),
     bot_url: str = typer.Option(
         "ws://localhost:7860/ws",
         "--bot-url",
-        help="WebSocket URL of the bot: the dev runner's /ws route, or a Pipecat Cloud session's.",
+        help="WebSocket URL of the bot (the dev runner's /ws route, or a Pipecat Cloud "
+        "session's), or an https:// session-start URL such as a Pipecat Cloud agent's "
+        "/start route: the harness then starts a fresh session per scenario with --bot-key "
+        "and connects to the wsUrl it returns, sending its token.",
+    ),
+    bot_key: str = typer.Option(
+        None,
+        "--bot-key",
+        help="API key a session-start --bot-url is called with "
+        "(default $PIPECAT_PUBLIC_KEY). One key covers the whole run.",
+    ),
+    bot_token: str = typer.Option(
+        None,
+        "--bot-token",
+        help="Bearer token sent as the Authorization header on each scenario's connection "
+        "to a WebSocket --bot-url. A one-time-use token covers a single scenario; a "
+        "session-start --bot-url mints its own token instead.",
+    ),
+    bot: Path = typer.Option(
+        None,
+        "--bot",
+        help="Bot file to spawn for the scenarios (`python <bot> --port <port>`), "
+        "in place of connecting to --bot-url; its output goes to <logs-dir>/<bot>.log.",
+    ),
+    port: int = typer.Option(
+        DEFAULT_BASE_PORT, "--port", help="With --bot: port the spawned bot listens on."
+    ),
+    runner_body: Path = typer.Option(
+        None,
+        "--runner-body",
+        help="With --bot: body file passed to the bot as --runner-body; its directory "
+        "is the bot's working directory.",
     ),
     verbose: bool = typer.Option(
         False,
@@ -415,16 +782,29 @@ def run(
         help="Print a line for each turn and expectation as it resolves; for a "
         "simulation, the conversation as it happens and the judge's reasons at the end.",
     ),
+    record: bool = typer.Option(
+        False,
+        "--record",
+        help="Record each scenario's conversation audio (audio-mode scenarios).",
+    ),
     audio: bool = typer.Option(
         False,
         "-a",
         "--audio",
-        help="Record each scenario's conversation audio (audio-mode scenarios).",
+        help="Deprecated: use --record.",
+    ),
+    jury: bool = typer.Option(
+        False,
+        "--jury",
+        help="Judge each audio scenario with the nearest jury_audio.yaml (the scenario's "
+        "directory up to the working directory): several STTs transcribe the bot, and an "
+        "expectation passes when any one's transcript passes.",
     ),
     record_dir: str = typer.Option(
-        "recordings",
+        None,
         "--record-dir",
-        help="Directory for --audio recordings: <record-dir>/<scenario>.wav.",
+        help="Directory for --record recordings (default <runs-dir>/<name>/recordings): "
+        "<record-dir>/<scenario>.wav.",
     ),
     cache_dir: str = typer.Option(
         None,
@@ -444,10 +824,11 @@ def run(
         "within_ms).",
     ),
     logs_dir: str = typer.Option(
-        ".",
+        None,
         "--logs-dir",
-        help="Directory for each scenario's logs: <logs-dir>/<scenario>.eval.log (+ .debug.log, "
-        "and a simulation's .conversation.json).",
+        help="Directory for each scenario's logs (default <runs-dir>/<name>/logs): "
+        "<logs-dir>/<scenario>.eval.log (+ .debug.log, and a simulation's "
+        ".conversation.json). Created if missing.",
     ),
     debug: bool = typer.Option(
         False,
@@ -472,31 +853,200 @@ def run(
         help="Seconds to wait, once connected, for the bot's RTVI bot-ready, which "
         "covers the bot's startup.",
     ),
+    repeat: int = typer.Option(
+        None,
+        "-r",
+        "--repeat",
+        help="Run each scenario this many times, to measure flakiness, and each "
+        "simulation this many times instead of its own runs (1 included); a repeated "
+        "sweep reports rates and exits 0. Attempts run attempt-major and each writes "
+        "its own logs.",
+    ),
+    pattern: str = typer.Option(
+        None,
+        "-p",
+        "--pattern",
+        help="Manifest only: entries whose name or bot path contains this.",
+    ),
+    scenario: str = typer.Option(
+        None, "-s", "--scenario", help="Manifest only: only this scenario name."
+    ),
+    kind: EvalKind = typer.Option(
+        None, "-k", "--kind", help="Manifest only: only scenarios of this kind."
+    ),
+    name: str = typer.Option(
+        None,
+        "-n",
+        "--name",
+        help="Run subdir name under runs_dir, holding logs/ and recordings/ (default a "
+        "timestamp). For a manifest, the suite's run subdir.",
+    ),
+    runs_dir: Path = typer.Option(
+        None,
+        "--runs-dir",
+        help="Output base: a <name>/ subdir with logs/ and recordings/ is created under it "
+        "(default eval-runs). For a manifest, overrides its runs_dir.",
+    ),
+    bots_dir: Path = typer.Option(
+        None, "--bots-dir", help="Manifest only: override manifest bots_dir."
+    ),
+    scenarios_dir: Path = typer.Option(
+        None, "--scenarios-dir", help="Manifest only: override manifest scenarios_dir."
+    ),
+    concurrency: int = typer.Option(
+        None, "-c", "--concurrency", help="Manifest only: override manifest concurrency."
+    ),
+    base_port: int = typer.Option(
+        None, "--base-port", help="Manifest only: override manifest base_port."
+    ),
+    spawn: str = typer.Option(
+        None, "--spawn", help="Manifest only: override manifest spawn template."
+    ),
+    python: str = typer.Option(
+        None, "--python", help="Manifest only: override manifest python interpreter."
+    ),
+    include_dir: list[Path] = _INCLUDE_DIR_OPTION,
 ) -> None:
-    """Run one or more scenarios, scripted or simulations, against an already-running bot.
+    """Run scenarios against one bot, or a manifest's bots.
 
-    A list of scenarios is treated as a one-bot suite: configs are printed up
-    front, then a live dashboard (or streamed lines when piped / ``--verbose``)
-    shows each scenario's status and timing, the running tally, and the total
-    time, sharing the display with ``pipecat eval suite``. A simulation runs once
-    here: a success rate over several runs is the suite's job, since each run
-    needs a fresh bot.
-    """
+    Scenario files (scripted or simulations) run as a one-bot suite against
+    ``--bot-url``, or against ``--bot``, a bot file spawned for the run: configs
+    are printed up front, then a live dashboard (or streamed lines when piped /
+    ``--verbose``) shows each scenario's status and timing, the running tally,
+    and the total time. A simulation runs once unless
+    ``-r`` repeats it. An argument that is not a path names a scenario file, or
+    one of its scenarios as ``<file>/<scenario>``, found under ``./evals`` or
+    ``./scenarios`` (``pipecat eval list`` shows the names).
+
+    A single manifest argument (a YAML file with a top-level ``suite:`` list)
+    spawns its bots and runs their scenarios concurrently; everything except the
+    ``suite:`` list can be set in the manifest or overridden here.
+
+    A single conversation recording (``<stem>.conversation.json``) is converted
+    to a scripted draft, ``<stem>.repro.yaml`` beside it, and nothing runs:
+    review the draft, then run it. ``pipecat eval convert`` controls the kind,
+    focus, judge and output path.
+    \f
+
+    Deprecated options:
+
+        audio: Record each scenario's conversation audio.
+
+            .. deprecated:: 1.18.0
+                Use ``record`` (``--record``) instead. Will be removed in 2.0.0.
+    """  # noqa: D301
+    if audio:
+        warn_deprecated(
+            "`--audio` is deprecated since 1.18.0 and will be removed in 2.0.0. "
+            "Use `--record` instead."
+        )
+        record = True
+    conversations = [path for path in scenarios if path.is_file() and is_conversation_file(path)]
+    if conversations:
+        if len(scenarios) > 1:
+            raise typer.BadParameter(
+                f"{conversations[0]} is a conversation recording, which `run` converts on its "
+                "own; pass it without other paths.",
+                param_hint="SCENARIOS",
+            )
+        logger.remove()
+        _draft_from_conversation_json(conversations[0], bot)
+        return
+
+    manifests = [path for path in scenarios if is_manifest_file(path)]
+    if manifests:
+        if len(scenarios) > 1:
+            raise typer.BadParameter(
+                f"{manifests[0]} is a manifest, which runs on its own; pass it without "
+                "other scenario or manifest paths.",
+                param_hint="SCENARIOS",
+            )
+        given = _given_options(ctx, _SCENARIO_OPTIONS)
+        if given:
+            raise typer.BadParameter(
+                f"{', '.join(given)} applies to scenario files, not a manifest.",
+                param_hint=given[0],
+            )
+        exit_code = _run_manifest(
+            manifests[0],
+            pattern=pattern,
+            scenario=scenario,
+            kind=kind,
+            name=name,
+            runs_dir=runs_dir,
+            bots_dir=bots_dir,
+            scenarios_dir=scenarios_dir,
+            concurrency=concurrency,
+            repeat=repeat,
+            base_port=base_port,
+            cache_dir=cache_dir,
+            no_cache=no_cache,
+            timeout=timeout,
+            spawn=spawn,
+            python=python,
+            record=record,
+            debug=debug,
+            verbose=verbose,
+            include_dirs=_resolved_include_dirs(include_dir),
+        )
+        raise typer.Exit(code=exit_code)
+
+    given = _given_options(ctx, _MANIFEST_OPTIONS)
+    if given:
+        raise typer.BadParameter(
+            f"{', '.join(given)} applies only to a manifest.", param_hint=given[0]
+        )
+
+    given = _given_options(ctx, {"port": "--port", "runner_body": "--runner-body"})
+    if bot is None and given:
+        raise typer.BadParameter(f"{given[0]} applies only with --bot.", param_hint=given[0])
+    if bot is not None:
+        if _given_options(ctx, {"bot_url": "--bot-url"}):
+            raise typer.BadParameter("pass --bot or --bot-url, not both.", param_hint="--bot-url")
+        given = _given_options(ctx, {"bot_token": "--bot-token", "bot_key": "--bot-key"})
+        if given:
+            raise typer.BadParameter(
+                f"{given[0]} applies only with --bot-url.", param_hint=given[0]
+            )
+        if not bot.is_file():
+            raise typer.BadParameter(f"bot not found: {bot}", param_hint="--bot")
+        bot = bot.resolve()
+        if runner_body is not None:
+            if not runner_body.is_file():
+                raise typer.BadParameter(
+                    f"body not found: {runner_body}", param_hint="--runner-body"
+                )
+            runner_body = runner_body.resolve()
+        bot_url = f"ws://localhost:{port}/ws"
+
+    # Group this run's logs and recordings under <runs-dir>/<name>/, a timestamped
+    # subdir by default, the way a suite's output is grouped.
+    logs_dir, record_dir = _run_output_dirs(runs_dir, name, logs_dir, record_dir)
+
     # pipecat's own logs are captured to <scenario>.debug.log under --debug; either
     # way, silence the console sink so it can't corrupt the live display.
     logger.remove()
 
-    runs = _build_scenario_runs(_expand_scenario_paths(scenarios), bot_url)
+    include_dirs = _resolved_include_dirs(include_dir)
+    built = _build_selected_runs(
+        _select_scenarios(scenarios, include_dirs),
+        bot_url,
+        name=bot.stem if bot else None,
+        include_dirs=include_dirs,
+    )
+    runs = _repeat_runs(_apply_jury(built) if jury else built, repeat)
     if not runs:
         print(
             "Nothing to run: the given paths hold no scripted scenario or simulation "
             "(a rubric is judged with `pipecat eval judge`)."
         )
         raise typer.Exit(code=1)
+    if bot is not None:
+        _warn_unregistered_tools(runs, bot)
     _print_scenario_configs(runs)
-    # Printed only under -a, to say which of the runs will actually record.
-    if audio:
-        _print_run_settings(runs, None, audio)
+    # Printed only under --record, to say which of the runs will actually record.
+    if record:
+        _print_run_settings(runs, None, record)
 
     if stop_bot:
         _console.print(
@@ -515,25 +1065,645 @@ def run(
         use_cache=not no_cache,
         trigger_disconnect=trigger_disconnect,
         bot_ready_timeout_s=bot_ready_timeout,
+        bot_headers={"Authorization": f"Bearer {bot_token}"} if bot_token else None,
+        bot_start_key=bot_key,
     )
     started = time.monotonic()
-    asyncio.run(
-        _run_scenarios_all(
-            runs,
-            audio=audio,
-            record_dir=record_dir,
-            params=params,
-            logs_dir=logs_dir,
-            verbose=verbose,
-            debug=debug,
-            started=started,
-        )
+    run_kwargs = dict(
+        record=record,
+        record_dir=record_dir,
+        params=params,
+        logs_dir=logs_dir,
+        verbose=verbose,
+        debug=debug,
+        started=started,
     )
+    if bot is not None:
+        asyncio.run(
+            _run_scenarios_with_bot(runs, bot=bot, port=port, runner_body=runner_body, **run_kwargs)
+        )
+    else:
+        asyncio.run(_run_scenarios_all(runs, **run_kwargs))
     dashboard_shown = _console.is_terminal and not verbose
     exit_code = _finalize_evals(
-        runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown
+        runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown, results=False
     )
     raise typer.Exit(code=exit_code)
+
+
+#
+# `pipecat eval compare` — run the same scenarios against several bot variants.
+#
+
+# Environment variable carrying a spawned variant's label.
+_VARIANT_ENV = "PIPECAT_EVAL_VARIANT"
+
+# Characters a variant label may hold; it lands in file names.
+_VARIANT_LABEL = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+@dataclasses.dataclass
+class _CompareVariant:
+    """One bot variant under comparison.
+
+    Parameters:
+        label: Name shown in output and added to file names.
+        bot: Bot file to spawn, or ``None`` for a deployed bot.
+        port: Port the spawned bot listens on; unused for a deployed bot.
+        bot_url: WebSocket or session-start URL of a deployed bot
+            (``--bot-url``), or ``None`` for a spawned one.
+        token: Bearer token sent as the Authorization header on a deployed
+            variant's connections (``--bot-token``), or ``None``.
+        key: API key a deployed variant's session-start URL is called with
+            (``--bot-key``), or ``None``.
+    """
+
+    label: str
+    bot: Path | None = None
+    port: int = 0
+    bot_url: str | None = None
+    token: str | None = None
+    key: str | None = None
+
+    @property
+    def url(self) -> str:
+        """URL the variant's scenarios connect to."""
+        return self.bot_url or f"ws://localhost:{self.port}/ws"
+
+    def session_params(self, base: EvalSessionParams) -> EvalSessionParams:
+        """``base``, with this variant's token header and session-start key when it has them."""
+        update: dict = {}
+        if self.token:
+            update["bot_headers"] = {"Authorization": f"Bearer {self.token}"}
+        if self.key:
+            update["bot_start_key"] = self.key
+        return base.model_copy(update=update) if update else base
+
+
+def _check_variant_label(label: str, variants: list[_CompareVariant], hint: str) -> None:
+    """Reject a malformed or already-used variant label."""
+    if not _VARIANT_LABEL.fullmatch(label):
+        raise typer.BadParameter(
+            f"invalid variant label {label!r}: use letters, digits, '_', '-' or '.'.",
+            param_hint=hint,
+        )
+    if any(v.label == label for v in variants):
+        raise typer.BadParameter(
+            f"variant label {label!r} is used twice; label each variant with :label.",
+            param_hint=hint,
+        )
+
+
+def _parse_variants(
+    bots: list[str],
+    bot_urls: list[str],
+    base_port: int,
+    tokens: list[str] | None = None,
+    keys: list[str] | None = None,
+) -> list[_CompareVariant]:
+    """Variants from ``--bot-url`` values (``url:label``, deployed, first), then ``--bot`` files.
+
+    A ``--bot`` is ``path`` or ``path:label`` (label defaults to the file's
+    stem), spawned on ``base_port`` up. A ``--bot-url`` needs an explicit
+    label; a trailing ``:<digits>`` is a port, part of the URL. A ``--bot-token``
+    is ``label:token`` and names a WebSocket variant; a ``--bot-key`` is
+    ``label:key`` and names a session-start (``http(s)://``) variant.
+    """
+    variants: list[_CompareVariant] = []
+    for value in bot_urls:
+        url, _, label = value.rpartition(":")
+        if not url or "/" in label or label.isdigit():
+            raise typer.BadParameter(
+                f"give the deployed variant a label: --bot-url <url>:<label> (got {value!r}).",
+                param_hint="--bot-url",
+            )
+        if not url.startswith(("ws://", "wss://", "http://", "https://")):
+            raise typer.BadParameter(
+                f"a bot URL starts with ws:// or wss://, or a session-start URL with "
+                f"http:// or https://: {url!r}.",
+                param_hint="--bot-url",
+            )
+        _check_variant_label(label, variants, "--bot-url")
+        variants.append(_CompareVariant(label=label, bot_url=url))
+    for i, value in enumerate(bots):
+        path, label = Path(value), None
+        if not path.is_file() and ":" in value:
+            raw, label = value.rsplit(":", 1)
+            path = Path(raw)
+        if not path.is_file():
+            raise typer.BadParameter(f"bot not found: {path}", param_hint="--bot")
+        label = label or path.stem
+        _check_variant_label(label, variants, "--bot")
+        variants.append(_CompareVariant(label=label, bot=path.resolve(), port=base_port + i))
+    if len(variants) < 2:
+        raise typer.BadParameter(
+            "compare needs at least two variants (--bot and/or --bot-url).", param_hint="--bot"
+        )
+    _assign_variant_credentials(variants, tokens or [], "--bot-token", "token", ("ws://", "wss://"))
+    _assign_variant_credentials(variants, keys or [], "--bot-key", "key", ("http://", "https://"))
+    return variants
+
+
+def _assign_variant_credentials(
+    variants: list[_CompareVariant],
+    values: list[str],
+    flag: str,
+    attr: str,
+    schemes: tuple[str, ...],
+) -> None:
+    """Attach ``label:value`` credentials to the deployed variants they name.
+
+    ``attr`` is the :class:`_CompareVariant` field set; the named variant's URL
+    must start with one of ``schemes``.
+    """
+    kind = "session-start" if schemes[0].startswith("http") else "WebSocket"
+    for value in values:
+        label, sep, secret = value.partition(":")
+        if not sep or not label or not secret:
+            raise typer.BadParameter(
+                f"name the variant: {flag} <label>:<value> (got {value!r}).", param_hint=flag
+            )
+        variant = next((v for v in variants if v.label == label), None)
+        if variant is None or variant.bot_url is None or not variant.bot_url.startswith(schemes):
+            raise typer.BadParameter(
+                f"{flag} {label!r} names no {kind} --bot-url variant.", param_hint=flag
+            )
+        if getattr(variant, attr) is not None:
+            raise typer.BadParameter(f"variant {label!r} is given two {attr}s.", param_hint=flag)
+        setattr(variant, attr, secret)
+
+
+def _by_scenario(variant_runs: list[tuple[_CompareVariant, list[EvalRun]]]) -> list[EvalRun]:
+    """Every variant's runs, ordered by scenario so variants of one scenario sit together."""
+    return [run for group in zip(*(runs for _, runs in variant_runs), strict=True) for run in group]
+
+
+async def _spawn_variant(
+    variant: _CompareVariant, runs: list[EvalRun], *, logs_dir: str
+) -> asyncio.subprocess.Process | None:
+    """Spawn ``variant`` with its label in ``PIPECAT_EVAL_VARIANT``.
+
+    Bot output goes to ``<logs-dir>/<label>.log``. A bot that fails to start
+    marks its pending runs done with the error and returns None.
+    """
+    assert variant.bot is not None  # deployed variants are never spawned
+    Path(logs_dir).mkdir(parents=True, exist_ok=True)
+    try:
+        return await spawn_bot(
+            spawn_template=DEFAULT_SPAWN,
+            python=sys.executable,
+            bot_path=variant.bot,
+            port=variant.port,
+            log_path=Path(logs_dir) / f"{variant.label}.log",
+            env={_VARIANT_ENV: variant.label},
+        )
+    except Exception as e:  # noqa: BLE001
+        for run in runs:
+            if run.status != "done":
+                run.error = f"bot failed to start: {type(e).__name__}: {e}"
+                run.status = "done"
+        return None
+
+
+def _print_variant_banner(label: str) -> None:
+    """Print ``══ variant: <label> ══…`` rule opening a variant's output."""
+    head = f"══ variant: {label} "
+    print()
+    print(_bold(head + "═" * max(3, min(_terminal_width(), 80) - len(head))), flush=True)
+
+
+async def _run_compare_sequential(
+    variant_runs: list[tuple[_CompareVariant, list[EvalRun]]],
+    *,
+    logs_dir: str,
+    params: EvalSessionParams,
+    **kwargs,
+) -> None:
+    """Run each variant in turn: spawn it (a deployed one is already up), stream its scenarios, stop it."""
+    for variant, runs in variant_runs:
+        _print_variant_banner(variant.label)
+        proc = None
+        if variant.bot is not None:
+            proc = await _spawn_variant(variant, runs, logs_dir=logs_dir)
+            if proc is None:
+                for run in runs:
+                    _print_eval_line(run)
+                continue
+        try:
+            await _run_scenarios_all(
+                runs,
+                logs_dir=logs_dir,
+                params=variant.session_params(params),
+                verbose=True,
+                label_files=True,
+                **kwargs,
+            )
+        finally:
+            if proc is not None:
+                await stop_bot(proc)
+
+
+async def _run_compare_parallel(
+    variant_runs: list[tuple[_CompareVariant, list[EvalRun]]],
+    *,
+    record: bool,
+    record_dir: str,
+    params: EvalSessionParams,
+    logs_dir: str,
+    debug: bool,
+    started: float,
+) -> None:
+    """Spawn every variant at once and run their scenarios concurrently.
+
+    Each variant runs its scenarios in order. Live dashboard in an interactive
+    terminal; streamed result lines otherwise.
+    """
+
+    async def up(variant: _CompareVariant, runs: list[EvalRun]):
+        if variant.bot is None:
+            return None  # a deployed bot is already up
+        return await _spawn_variant(variant, runs, logs_dir=logs_dir)
+
+    procs = await asyncio.gather(*(up(variant, runs) for variant, runs in variant_runs))
+    dashboard = _console.is_terminal
+
+    async def go(variant: _CompareVariant, runs: list[EvalRun]) -> None:
+        for run in runs:
+            if run.status != "done":
+                await _execute_scenario(
+                    run,
+                    record=record,
+                    record_dir=record_dir,
+                    params=variant.session_params(params),
+                    logs_dir=logs_dir,
+                    debug=debug,
+                    verbose=False,
+                    label_files=True,
+                )
+            if not dashboard:
+                _print_eval_line(run)
+
+    try:
+        if dashboard:
+            view = _EvalDashboard(_by_scenario(variant_runs), started)
+            with Live(view, console=_console, refresh_per_second=12.5):
+                await asyncio.gather(*(go(variant, runs) for variant, runs in variant_runs))
+        else:
+            await asyncio.gather(*(go(variant, runs) for variant, runs in variant_runs))
+    finally:
+        await asyncio.gather(*(stop_bot(proc) for proc in procs if proc is not None))
+
+
+@eval_app.command("compare")
+def compare(
+    scenarios: list[Path] = typer.Argument(
+        ...,
+        help="Scenario YAML files, directories of them, or scenario names "
+        "(see `pipecat eval list`) to run against every variant.",
+    ),
+    bots: list[str] = typer.Option(
+        None,
+        "--bot",
+        help="Bot variant file to spawn, as `path` or `path:label` (label defaults to "
+        "the file's stem); give two or more. Each runs with PIPECAT_EVAL_VARIANT=<label>.",
+    ),
+    bot_urls: list[str] = typer.Option(
+        None,
+        "--bot-url",
+        help="Deployed bot variant, as `url:label`: a WebSocket URL (wss://host/ws:baseline) "
+        "or an https:// session-start URL such as a Pipecat Cloud agent's /start route, "
+        "which the harness calls per scenario with --bot-key, connecting to the wsUrl it "
+        "returns with its token. Mixable with --bot; deployed variants run first. Latency "
+        "expectations compare unfairly against localhost variants.",
+    ),
+    bot_keys: list[str] = typer.Option(
+        None,
+        "--bot-key",
+        help="API key a session-start --bot-url variant is called with, as `label:key` "
+        "(default $PIPECAT_PUBLIC_KEY). One key covers the whole run.",
+    ),
+    bot_tokens: list[str] = typer.Option(
+        None,
+        "--bot-token",
+        help="Bearer token for a WebSocket --bot-url variant, as `label:token`; sent as "
+        "the Authorization header on that variant's connections. A one-time-use token "
+        "covers a single scenario; a session-start --bot-url mints its own token instead.",
+    ),
+    parallel: bool = typer.Option(
+        False,
+        "--parallel",
+        help="Spawn every variant at once and run them concurrently, with a live "
+        "dashboard; variants otherwise run one after another, conversations streamed.",
+    ),
+    base_port: int = typer.Option(
+        DEFAULT_BASE_PORT,
+        "--base-port",
+        help="Port of the first variant; each next variant takes the next port.",
+    ),
+    name: str = typer.Option(
+        None,
+        "-n",
+        "--name",
+        help="Run subdir name under runs_dir, holding logs/ and recordings/ (default a timestamp).",
+    ),
+    runs_dir: Path = typer.Option(
+        None,
+        "--runs-dir",
+        help="Output base: a <name>/ subdir with logs/ and recordings/ is created under it "
+        "(default eval-runs).",
+    ),
+    record: bool = typer.Option(
+        False,
+        "--record",
+        help="Record each scenario's conversation audio (audio-mode scenarios).",
+    ),
+    record_dir: str = typer.Option(
+        None,
+        "--record-dir",
+        help="Directory for --record recordings (default <runs-dir>/<name>/recordings): "
+        "<record-dir>/<scenario>.<label>.wav.",
+    ),
+    jury: bool = typer.Option(
+        False,
+        "--jury",
+        help="Judge each audio scenario with the nearest jury_audio.yaml (the scenario's "
+        "directory up to the working directory): several STTs transcribe the bot, and an "
+        "expectation passes when any one's transcript passes.",
+    ),
+    cache_dir: str = typer.Option(
+        None,
+        "--cache-dir",
+        help="Directory for cached synthesized user audio (default <user-cache-dir>/pipecat/tts).",
+    ),
+    no_cache: bool = typer.Option(
+        False,
+        "--no-cache",
+        help="Disable the user-audio cache: re-synthesize every turn (no reads or writes).",
+    ),
+    timeout: int = typer.Option(
+        60,
+        "-t",
+        "--timeout",
+        help="Default per-expectation timeout in seconds (for expectations without their own "
+        "within_ms).",
+    ),
+    logs_dir: str = typer.Option(
+        None,
+        "--logs-dir",
+        help="Directory for logs (default <runs-dir>/<name>/logs): "
+        "<logs-dir>/<scenario>.<label>.eval.log (+ .debug.log, and a simulation's "
+        ".conversation.json), and each bot's <logs-dir>/<label>.log. Created if missing.",
+    ),
+    debug: bool = typer.Option(
+        False,
+        "-d",
+        "--debug",
+        help="Also save <scenario>.<label>.debug.log with the harness's full per-pipeline logs.",
+    ),
+    bot_ready_timeout: float = typer.Option(
+        DEFAULT_BOT_READY_TIMEOUT_S,
+        "--bot-ready-timeout",
+        help="Seconds to wait, once connected, for the bot's RTVI bot-ready, which "
+        "covers the bot's startup.",
+    ),
+    include_dir: list[Path] = _INCLUDE_DIR_OPTION,
+) -> None:
+    """Run the same scenarios against two or more bot variants.
+
+    A variant is a file to spawn (``--bot``) or a deployed bot's URL
+    (``--bot-url url:label``, e.g. a deployed baseline against a local
+    candidate): a WebSocket URL, authenticated with ``--bot-token label:token``
+    when needed, or a session-start URL, called with ``--bot-key label:key``.
+    Each spawned variant runs with ``PIPECAT_EVAL_VARIANT`` set to its label,
+    and every output line, log and recording carries the label.
+    Variants run one after another by default; ``--parallel`` runs them at
+    once. The summary puts each scenario's variants side by side. Exits 1 when
+    any variant fails.
+    """
+    variants = _parse_variants(
+        bots or [], bot_urls or [], base_port, bot_tokens or [], bot_keys or []
+    )
+    # Group this run's logs and recordings under <runs-dir>/<name>/, a timestamped
+    # subdir by default, the way a suite's output is grouped.
+    logs_dir, record_dir = _run_output_dirs(runs_dir, name, logs_dir, record_dir)
+    include_dirs = _resolved_include_dirs(include_dir)
+    selected = _select_scenarios(scenarios, include_dirs)
+
+    # pipecat's own logs are captured to <scenario>.<label>.debug.log under --debug;
+    # either way, silence the console sink so it can't corrupt the output.
+    logger.remove()
+
+    variant_runs = [
+        (
+            variant,
+            _build_selected_runs(
+                selected, variant.url, name=variant.label, include_dirs=include_dirs
+            ),
+        )
+        for variant in variants
+    ]
+    if jury:
+        for i, (_, runs) in enumerate(variant_runs):
+            _apply_jury(runs, report=i == 0)
+    if not variant_runs[0][1]:
+        print(
+            "Nothing to run: the given paths hold no scripted scenario or simulation "
+            "(a rubric is judged with `pipecat eval judge`)."
+        )
+        raise typer.Exit(code=1)
+    _print_scenario_configs(variant_runs[0][1])
+    if record:
+        _print_run_settings([run for _, runs in variant_runs for run in runs], None, record)
+
+    params = EvalSessionParams(
+        default_timeout_ms=timeout * 1000,
+        cache_dir=cache_dir,
+        use_cache=not no_cache,
+        bot_ready_timeout_s=bot_ready_timeout,
+    )
+    started = time.monotonic()
+    run_kwargs = dict(
+        record=record,
+        record_dir=record_dir,
+        params=params,
+        logs_dir=logs_dir,
+        debug=debug,
+        started=started,
+    )
+    if parallel:
+        asyncio.run(_run_compare_parallel(variant_runs, **run_kwargs))
+    else:
+        asyncio.run(_run_compare_sequential(variant_runs, **run_kwargs))
+
+    ordered = _by_scenario(variant_runs)
+    dashboard_shown = parallel and _console.is_terminal
+    if not dashboard_shown:
+        print()
+        print(f"  {_bold('Summary')}")
+        _print_compare_summary(variant_runs)
+    exit_code = _finalize_evals(
+        ordered,
+        Path(logs_dir).resolve(),
+        time.monotonic() - started,
+        dashboard_shown,
+        results=False,
+    )
+    raise typer.Exit(code=exit_code)
+
+
+#
+# `pipecat eval list` — show the scenarios under the discovery roots.
+#
+
+
+@eval_app.command("list")
+def list_scenarios(
+    directory: Path = typer.Argument(
+        None,
+        help="Directory to search (default ./evals and ./scenarios, when they exist).",
+    ),
+) -> None:
+    """List the scenario files ``pipecat eval run`` accepts.
+
+    Prints one line per file: the kinds it holds (``scripted``, ``simulation``,
+    or ``rubric``, which only ``pipecat eval judge`` uses) and its path. A file
+    that fails to load is listed with its error.
+    """
+    if directory is not None and not directory.is_dir():
+        raise typer.BadParameter(f"not a directory: {directory}", param_hint="DIRECTORY")
+    roots = discovery_roots(directory, None)
+    if not roots:
+        print(
+            "No scenario directories: create evals/ or scenarios/, or pass a directory "
+            "(`pipecat eval list <dir>`)."
+        )
+        raise typer.Exit(code=1)
+    found = discover(roots)
+    if not found:
+        print(f"No scenarios found under {', '.join(str(root) for root in roots)}.")
+        raise typer.Exit(code=1)
+
+    files: dict[Path, list[DiscoveredScenario]] = {}
+    for entry in found:
+        files.setdefault(entry.path, []).append(entry)
+    kinds = {
+        path: ",".join(dict.fromkeys(entry.kind for entry in entries))
+        for path, entries in files.items()
+    }
+    kind_width = max(len(kind) for kind in kinds.values())
+    for path, entries in files.items():
+        line = f"{kinds[path]:<{kind_width}}  {path}"
+        if all(entry.kind == "rubric" for entry in entries):
+            line += "  (judge only)"
+        elif entries[0].error:
+            line += f"  ({entries[0].error})"
+        print(line)
+
+
+#
+# `pipecat eval convert` — draft a scenario file from a conversation recording.
+#
+
+
+def _convert_conversation_json(
+    conversation: Path,
+    output: Path,
+    *,
+    kind: str = "scripted",
+    focus: str | None = None,
+    judge_config: Path | None = None,
+    bot: str | None = "<your_bot>.py",
+    conversation_hint: str = "CONVERSATION",
+) -> None:
+    """Draft ``output`` from a conversation recording, validate it, and print follow-up commands.
+
+    The follow-up run command carries ``--bot <bot>`` unless ``bot`` is ``None``.
+    Exits 1 when drafting fails or the draft does not load; drafting failure writes no file.
+    """
+    if kind not in KINDS:
+        raise typer.BadParameter(f"must be one of {', '.join(KINDS)}", param_hint="--kind")
+    try:
+        conversation_turns(load_conversation(conversation))
+    except (ValueError, OSError) as e:
+        raise typer.BadParameter(str(e), param_hint=conversation_hint)
+    try:
+        llm = drafting_llm(judge_config)
+    except (ValueError, OSError, ImportError, AttributeError) as e:
+        raise typer.BadParameter(str(e), param_hint="--judge-config")
+
+    try:
+        written = asyncio.run(
+            draft_scenario_file(conversation, output, kind=kind, focus=focus, llm=llm)
+        )
+    except DraftError as e:
+        print(f"Drafting failed, no file written: {e}")
+        raise typer.Exit(code=1)
+
+    try:
+        loaded = EvalScenarioFile.load(written)
+    except ValueError as e:
+        print(f"Wrote {written}, but it does not load: {e}")
+        raise typer.Exit(code=1)
+    print(f"Wrote {written}: {', '.join(scenario.name for scenario in loaded)}")
+    print()
+    print("Review every drafted assertion, then run it:")
+    print(f"  $EDITOR {written}")
+    print(f"  pipecat eval run {written}" + (f" --bot {bot}" if bot else ""))
+
+
+def _draft_from_conversation_json(conversation: Path, bot: Path | None) -> None:
+    """Draft a scripted replay beside ``conversation`` for review; never runs it.
+
+    An existing draft is kept; ``pipecat eval convert -o`` writes elsewhere.
+    """
+    output = repro_path(conversation)
+    if output.exists():
+        raise typer.BadParameter(
+            f"{output} already exists; draft to another path with "
+            f"`pipecat eval convert {conversation} -o <path>`.",
+            param_hint="SCENARIOS",
+        )
+    _convert_conversation_json(
+        conversation, output, bot=str(bot) if bot else None, conversation_hint="SCENARIOS"
+    )
+
+
+@eval_app.command("convert")
+def convert_cmd(
+    conversation: Path = typer.Argument(
+        ...,
+        help="Conversation recording to draft from: a run's <stem>.conversation.json, or the "
+        "same format saved from a real call.",
+    ),
+    output: Path = typer.Option(..., "-o", "--output", help="Scenario YAML file to write."),
+    kind: str = typer.Option(
+        "scripted",
+        "--kind",
+        help="What to draft: scripted (replay the user's turns), simulation (persona, goal, "
+        "success), or both (two scenarios in one file).",
+    ),
+    focus: str = typer.Option(
+        None, "--focus", help="What went wrong in the conversation; steers the drafted assertions."
+    ),
+    judge_config: Path = typer.Option(
+        None,
+        "--judge-config",
+        help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
+        "assertions (default: the default judge's local Ollama model).",
+    ),
+) -> None:
+    """Convert a conversation recording into a scenario file.
+
+    A scripted draft replays the user's turns verbatim, expects each call the
+    bot made, and carries an LLM-drafted ``eval:`` criterion per bot reply. A
+    simulation draft gets an LLM-drafted persona, goal, success and metrics.
+    Review every drafted assertion before first run. Exits 1 when drafting fails,
+    writing no file.
+    """
+    logger.remove()
+    _convert_conversation_json(
+        conversation, output, kind=kind, focus=focus, judge_config=judge_config
+    )
 
 
 #
@@ -541,10 +1711,12 @@ def run(
 #
 
 
-def _judged_scenario(path: Path, name: str | None) -> EvalSimulationScenario | EvalRubric:
+def _judged_scenario(
+    path: Path, name: str | None, include_dirs: list[Path] = ()
+) -> EvalSimulationScenario | EvalRubric:
     """The simulation or rubric in ``path`` to judge with: the one called ``name``, or the file's only one."""
     try:
-        file = EvalScenarioFile.load(path)
+        file = EvalScenarioFile.load(path, include_dirs)
     except (ValueError, FileNotFoundError) as e:
         raise typer.BadParameter(str(e), param_hint="SCENARIO_PATH")
     judging = [s for s in file if isinstance(s, (EvalSimulationScenario, EvalRubric))]
@@ -700,6 +1872,7 @@ def judge(
     verbose: bool = typer.Option(
         False, "-v", "--verbose", help="Print the judge's reason and each metric's score."
     ),
+    include_dir: list[Path] = _INCLUDE_DIR_OPTION,
 ) -> None:
     """Judge saved conversations against a simulation's or a rubric's success and criterion metrics.
 
@@ -709,7 +1882,7 @@ def judge(
     they come from a live run. Exits non-zero when a conversation did not pass.
     """
     logger.remove()
-    simulation = _judged_scenario(scenario_path, scenario)
+    simulation = _judged_scenario(scenario_path, scenario, _resolved_include_dirs(include_dir))
     results = asyncio.run(_judge_all(simulation, conversations, output, concurrency, verbose))
     passed = sum(1 for r in results if r.passed)
     print()
@@ -1072,17 +2245,40 @@ class _EvalDashboard:
         return self._framed(self._table(cells, 6, width), start, end, n)
 
 
-def _print_eval_line(r: EvalRun, *, show_attempt: bool = False) -> None:
-    """Print a single result line (non-TTY fallback, streamed as each finishes)."""
-    if r.status != "done":
-        return
+def _eval_line(r: EvalRun, *, show_attempt: bool = False) -> tuple[str, int]:
+    """One result line: its colored text and its visible width."""
     glyph, _, code = _EVAL_GLYPH[_eval_verdict(r)]
     extra = f"({r.duration_ms}ms)" if r.duration_ms is not None and not r.error else (r.error or "")
     tally = _turn_tally(r)
     if tally:
         extra = f"{tally} {extra}"
     scenario = f"{r.scenario} #{r.attempt}" if show_attempt else r.scenario
-    print(f"  {_color(glyph, code)} {r.label} {_color(scenario, '36')} {_dim(extra)}", flush=True)
+    text = f"{_color(glyph, code)} {r.label} {_color(scenario, '36')} {_dim(extra)}"
+    return text, len(f"{glyph} {r.label} {scenario} {extra}")
+
+
+def _print_eval_line(r: EvalRun, *, show_attempt: bool = False) -> None:
+    """Print a single result line (non-TTY fallback, streamed as each finishes)."""
+    if r.status != "done":
+        return
+    text, _ = _eval_line(r, show_attempt=show_attempt)
+    print(f"  {text}", flush=True)
+
+
+def _print_compare_summary(variant_runs: list[tuple["_CompareVariant", list[EvalRun]]]) -> None:
+    """Print each scenario's variants side by side, one aligned column per variant."""
+    rows = [
+        [_eval_line(run) for run in group if run.status == "done"]
+        for group in zip(*(runs for _, runs in variant_runs), strict=True)
+    ]
+    rows = [row for row in rows if row]
+    if not rows:
+        return
+    columns = max(len(row) for row in rows)
+    widths = [max(row[i][1] for row in rows if len(row) > i) for i in range(columns)]
+    for row in rows:
+        cells = [text + " " * (widths[i] - width) for i, (text, width) in enumerate(row)]
+        print(f"  {' | '.join(cells).rstrip()}", flush=True)
 
 
 def _plural(count: int, noun: str) -> str:
@@ -1229,7 +2425,8 @@ def _print_failures(failed: list[EvalRun], total: int, *, show_attempt: bool) ->
             for f in r.result.failures:
                 turn = f"turn {f.turn_index}" if f.turn_index >= 0 else "run"
                 print(
-                    f"      {_red('•')} {turn} {f.event_name} {_color(f.kind, '31')} — {f.reason}"
+                    f"      {_red('•')} {turn} {f.event_name} {_color(f.kind, '31')} — "
+                    f"{_with_said(f.reason, f.said)}"
                 )
 
 
@@ -1290,8 +2487,14 @@ def _finalize_evals(
     runs_dir: Path,
     elapsed_s: float,
     dashboard_shown: bool,
+    *,
+    results: bool = True,
 ) -> int:
-    """Print the failed set + final tally; return the process exit code."""
+    """Print the failed set + final tally; return the process exit code.
+
+    ``results`` prints the ``results.jsonl`` path after a repeated run; a run
+    against a fixed bot writes none.
+    """
     failed = [r for r in runs if _eval_verdict(r) in ("failed", "error")]
     passed = sum(1 for r in runs if _eval_verdict(r) == "passed")
     skipped = sum(1 for r in runs if _eval_verdict(r) == "skipped")
@@ -1302,7 +2505,8 @@ def _finalize_evals(
             summary = f"{passed}/{len(runs)} passed  ·  {_fmt_duration(elapsed_s)}"
             print(f"  {_color(summary, '31' if failed else '32')}")
         print(f"  logs: {runs_dir}")
-        print(f"  results: {runs_dir / 'results.jsonl'}")
+        if results:
+            print(f"  results: {runs_dir / 'results.jsonl'}")
         print()
         # A repeated sweep measures a pass rate; what counts as acceptable is the
         # caller's policy, so failures there are data rather than a build break.
@@ -1335,10 +2539,11 @@ async def _run_suite_all(
     started: float,
     debug: bool,
     params: EvalSessionParams,
+    verbose: bool = False,
 ) -> None:
-    """Run the suite with a live dashboard (TTY) or streamed lines (piped)."""
+    """Run the suite with a live dashboard (TTY) or streamed lines (piped or ``verbose``)."""
     grouped = any(r.attempts > 1 for r in suite.runs)
-    if _console.is_terminal:
+    if _console.is_terminal and not verbose:
         dashboard = _EvalDashboard(suite.runs, started, grouped=grouped)
         with Live(dashboard, console=_console, refresh_per_second=12.5):
             await suite.run(
@@ -1361,7 +2566,87 @@ async def _run_suite_all(
         )
 
 
-@eval_app.command("suite")
+def _run_manifest(
+    manifest_path: Path,
+    *,
+    pattern: str | None = None,
+    scenario: str | None = None,
+    kind: EvalKind | None = None,
+    name: str | None = None,
+    runs_dir: Path | None = None,
+    bots_dir: Path | None = None,
+    scenarios_dir: Path | None = None,
+    concurrency: int | None = None,
+    repeat: int | None = None,
+    base_port: int | None = None,
+    cache_dir: str | None = None,
+    no_cache: bool = False,
+    timeout: int = 60,
+    spawn: str | None = None,
+    python: str | None = None,
+    record: bool = False,
+    debug: bool = False,
+    verbose: bool = False,
+    include_dirs: list[Path] = (),
+) -> int:
+    """Spawn the bots in a manifest, run their scenarios, and return the exit code.
+
+    Everything except the ``suite:`` list can be set in the manifest or
+    overridden here (arguments win). ``verbose`` streams result lines in place
+    of the live dashboard.
+    """
+    manifest = EvalManifest.load(
+        manifest_path,
+        bots_dir=bots_dir,
+        scenarios_dir=scenarios_dir,
+        runs_dir=runs_dir,
+        spawn=spawn,
+        python=python,
+        concurrency=concurrency,
+        repeat=repeat,
+        base_port=base_port,
+        record=record or None,
+        cache_dir=cache_dir,
+        include_dirs=list(include_dirs),
+    )
+
+    suite = EvalSuite(manifest)
+    runs = suite.filter(pattern=pattern, scenario=scenario, kind=kind)
+    if not runs:
+        print("No runs match.")
+        return 1
+
+    # Per-run subdir named by --name (default timestamp) holds logs and recordings.
+    base = manifest.runs_dir or Path("eval-runs")
+    run_dir = base / (name or datetime.now().strftime("%Y%m%d_%H%M%S"))
+    logs_dir = run_dir / "logs"
+    record_dir = (run_dir / "recordings") if manifest.record else None
+
+    _print_scenario_configs(runs)
+    _print_run_settings(runs, manifest.concurrency, manifest.record)
+
+    started = time.monotonic()
+    asyncio.run(
+        _run_suite_all(
+            suite,
+            logs_dir,
+            record_dir,
+            run_dir / "results.jsonl",
+            started,
+            debug,
+            EvalSessionParams(default_timeout_ms=timeout * 1000, use_cache=not no_cache),
+            verbose=verbose,
+        )
+    )
+    return _finalize_evals(
+        runs,
+        run_dir,
+        time.monotonic() - started,
+        dashboard_shown=_console.is_terminal and not verbose,
+    )
+
+
+@eval_app.command("suite", deprecated=True)
 def suite(
     manifest_path: Path = typer.Argument(
         ..., help="Manifest YAML listing bots + their scenarios (scripted, or simulations)."
@@ -1412,7 +2697,8 @@ def suite(
     ),
     spawn: str = typer.Option(None, "--spawn", help="Override manifest spawn template."),
     python: str = typer.Option(None, "--python", help="Override manifest python interpreter."),
-    audio: bool = typer.Option(False, "-a", "--audio", help="Record conversation audio."),
+    record: bool = typer.Option(False, "--record", help="Record conversation audio."),
+    audio: bool = typer.Option(False, "-a", "--audio", help="Deprecated: use --record."),
     debug: bool = typer.Option(
         False,
         "-d",
@@ -1422,55 +2708,45 @@ def suite(
 ) -> None:
     """Spawn the bots in a manifest and run their scenarios concurrently.
 
-    Everything except the ``suite:`` list can be set in the manifest or overridden
-    here (the command line wins), so a manifest can be just a ``suite:`` list. A
-    scenario file is scripted or a simulation, and the file says which; a
-    simulation runs as many times as its file says and passes if its success
-    rate meets its threshold.
-    """
-    manifest = EvalManifest.load(
+    .. deprecated:: 1.18.0
+        Use ``pipecat eval run <manifest>`` instead. Will be removed in 2.0.0.
+    \f
+
+    Deprecated options:
+
+        audio: Record conversation audio.
+
+            .. deprecated:: 1.18.0
+                Use ``record`` (``--record``) instead. Will be removed in 2.0.0.
+    """  # noqa: D301
+    if audio:
+        warn_deprecated(
+            "`--audio` is deprecated since 1.18.0 and will be removed in 2.0.0. "
+            "Use `--record` instead."
+        )
+        record = True
+    warn_deprecated(
+        "`pipecat eval suite` is deprecated since 1.18.0 and will be removed in 2.0.0. "
+        "Use `pipecat eval run` instead."
+    )
+    exit_code = _run_manifest(
         manifest_path,
+        pattern=pattern,
+        scenario=scenario,
+        kind=kind,
+        name=name,
+        runs_dir=runs_dir,
         bots_dir=bots_dir,
         scenarios_dir=scenarios_dir,
-        runs_dir=runs_dir,
-        spawn=spawn,
-        python=python,
         concurrency=concurrency,
         repeat=repeat,
         base_port=base_port,
-        record=audio or None,
         cache_dir=cache_dir,
-    )
-
-    suite = EvalSuite(manifest)
-    runs = suite.filter(pattern=pattern, scenario=scenario, kind=kind)
-    if not runs:
-        print("No runs match.")
-        raise typer.Exit(code=1)
-
-    # A per-run subdir named by --name (default a timestamp) holds this run's logs
-    # and recordings, under the (resolved) runs_dir.
-    base = manifest.runs_dir or Path("eval-runs")
-    run_dir = base / (name or datetime.now().strftime("%Y%m%d_%H%M%S"))
-    logs_dir = run_dir / "logs"
-    record_dir = (run_dir / "recordings") if manifest.record else None
-
-    _print_scenario_configs(runs)
-    _print_run_settings(runs, manifest.concurrency, manifest.record)
-
-    started = time.monotonic()
-    asyncio.run(
-        _run_suite_all(
-            suite,
-            logs_dir,
-            record_dir,
-            run_dir / "results.jsonl",
-            started,
-            debug,
-            EvalSessionParams(default_timeout_ms=timeout * 1000, use_cache=not no_cache),
-        )
-    )
-    exit_code = _finalize_evals(
-        runs, run_dir, time.monotonic() - started, dashboard_shown=_console.is_terminal
+        no_cache=no_cache,
+        timeout=timeout,
+        spawn=spawn,
+        python=python,
+        record=record,
+        debug=debug,
     )
     raise typer.Exit(code=exit_code)

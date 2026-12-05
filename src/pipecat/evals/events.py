@@ -89,9 +89,12 @@ rest depends on the type:
 ``user_transcription``          ``transcript``
 ``function_call``               ``name``, the function's name as the bot
                                 reports it, or ``None``; ``args``, its
-                                arguments as reported, or ``{}``
+                                arguments as reported, or ``{}``;
+                                ``tool_call_id``
 ``function_call_stopped``       ``name``, as above; ``args``, holding
-                                ``tool_call_id`` and ``cancelled``
+                                ``tool_call_id`` and ``cancelled``;
+                                ``result``, what the call returned, or
+                                ``None`` below the ``full`` report level
 ``llm_marker``                  ``text``, the marker's text, which may be empty;
                                 ``kind``, as the bot reports it, or ``None``;
                                 ``raw``, the response's raw text; and
@@ -116,7 +119,10 @@ error, when the harness's pipeline reports one; and in a simulation
 ``persona_turn``, with ``text``, the words sent to the bot, and ``end_call``,
 with ``text``, ``success`` and ``reason``, when the persona hangs up. A run's
 result keeps them all, in arrival order, as ``events_seen``, apart from
-``metrics``: those are in ``bot_metrics``, each as ``at`` and ``data``.
+``metrics``: those are in ``bot_metrics``, each as ``at`` and ``data``. A
+result also lists the bot's calls, each with how it ended, as
+``function_calls``, and its ``server_message`` data as ``bot_messages``
+(:class:`~pipecat.evals.results.EvalScriptResult`).
 """
 
 import asyncio
@@ -237,6 +243,10 @@ class EvalEventStream:
         # The harness's first pipeline error, kept apart from its queued
         # harness_error event for the same reason.
         self._harness_error: str | None = None
+        # A transcription jury's ear labels, the first timing the bot's turns,
+        # and what each other ear heard of the open spoken turn.
+        self._jury: list[str] = []
+        self._jury_heard: dict[str, list[str]] = {}
 
     @property
     def bot_speaking(self) -> bool:
@@ -556,6 +566,26 @@ class EvalEventStream:
         """Monotonic time of the user's latest send; bot speech from before it is not the reply."""
         return self._input_sent_at
 
+    def configure_jury(self, labels: list[str]) -> None:
+        """Have each spoken ``response`` carry every jury ear's transcript, under ``ears``.
+
+        Args:
+            labels: The ears' labels; the first is the ear whose transcript is
+                the response's ``text``.
+        """
+        self._jury = list(labels)
+        self._jury_heard = {label: [] for label in self._jury[1:]}
+
+    def jury_heard(self, texts: dict[str, str]) -> None:
+        """Add the other ears' transcripts of one segment of the bot's open spoken turn.
+
+        Args:
+            texts: Each ear's transcript of the segment, by label.
+        """
+        for label, text in texts.items():
+            if text and label in self._jury_heard:
+                self._jury_heard[label].append(text)
+
     async def bot_turn_stopped(self, text: str) -> None:
         """Append the bot's finished spoken turn as a ``response``.
 
@@ -571,12 +601,18 @@ class EvalEventStream:
         """
         self._bot_turn_open = False
         self._update_bot_transcribed()
+        heard = {label: " ".join(texts) for label, texts in self._jury_heard.items()}
+        for texts in self._jury_heard.values():
+            texts.clear()
         if not text:
             return
         event: dict[str, Any] = {"type": "response", "text": text}
         if self._awaiting_reply:
             self._trace.log(f"stale: bot turn from before the reply {text!r}")
             event["stale"] = True
+        if self._jury:
+            event["ears"] = {self._jury[0]: text, **heard}
+            self._trace.log(f"jury: {event['ears']!r}")
         await self.append(event)
 
     def input_sent(self) -> None:
@@ -651,6 +687,7 @@ class EvalEventStream:
                 "type": "function_call",
                 "name": data.get("function_name") or None,
                 "args": dict(data.get("arguments") or {}),
+                "tool_call_id": data.get("tool_call_id", ""),
             }
         elif msg_type == "llm-function-call-stopped":
             # How the call ended is the assertable part, so `cancelled` sits in
@@ -663,6 +700,7 @@ class EvalEventStream:
                     "tool_call_id": data.get("tool_call_id", ""),
                     "cancelled": bool(data.get("cancelled")),
                 },
+                "result": data.get("result"),
             }
         elif msg_type == "user-started-speaking":
             return {"type": "user_started_speaking"}

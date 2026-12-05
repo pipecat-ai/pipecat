@@ -24,6 +24,7 @@ from pipecat.evals.suite import (
     EvalRun,
     EvalSuite,
     capture_pipeline_logs,
+    is_manifest_file,
 )
 
 MANIFEST = """
@@ -74,6 +75,36 @@ class TestEvalManifestLoad(unittest.TestCase):
         self.assertEqual(special.scenario_path, self.base / "other" / "special.yaml")
         self.assertEqual(special.runner_body_path, self.base / "bodies" / "cat.yaml")
         self.assertIsNone(special.runner_body)
+
+    def test_include_dirs_load_scenarios_that_include_shared_blocks(self):
+        (self.base / "shared").mkdir()
+        (self.base / "shared" / "judge_text.yaml").write_text(
+            "modality: text\neval: {service: ollama, model: shared-judge}\n"
+        )
+        (self.base / "my-scenarios").mkdir()
+        (self.base / "my-scenarios" / "greet.yaml").write_text(
+            "name: greet\njudge: !include judge_text.yaml\n"
+            "scenarios:\n  - name: hello\n    turns: [{user: hi}]\n"
+        )
+        self.manifest_path.write_text(
+            "scenarios_dir: my-scenarios\ninclude_dirs: [shared]\n"
+            "suite:\n  - bot: a.py\n    scenarios: [greet]\n"
+        )
+        cli_dir = self.base / "first"
+        run = EvalManifest.load(self.manifest_path, include_dirs=[cli_dir]).runs[0]
+        self.assertEqual(run.scenario, "greet/hello")
+        self.assertEqual(run.loaded.judge["model"], "shared-judge")
+        # The command line's directories come first, then the manifest's.
+        self.assertEqual(run.include_dirs, (cli_dir.resolve(), self.base / "shared"))
+        # A run that reads its file again (as the harness worker does) finds the block too.
+        self.assertEqual(
+            dataclasses.replace(run, loaded=None).load().judge["model"], "shared-judge"
+        )
+
+    def test_include_dirs_must_be_a_list(self):
+        self.manifest_path.write_text("include_dirs: shared\nsuite:\n  - bot: a.py\n")
+        with self.assertRaisesRegex(ValueError, "'include_dirs:' must be a list"):
+            EvalManifest.load(self.manifest_path)
 
     def test_runner_body_given_inline(self):
         self.manifest_path.write_text(
@@ -149,6 +180,48 @@ class TestEvalManifestLoad(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad) as ctx:
                 EvalManifest.load(self.manifest_path)
             self.assertIn("'concurrency:'", str(ctx.exception))
+
+
+class TestManifestDetection(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write(self, name: str, text: str) -> Path:
+        path = self.base / name
+        path.write_text(text)
+        return path
+
+    def test_a_suite_list_is_a_manifest(self):
+        self.assertTrue(is_manifest_file(self._write("m.yaml", MANIFEST)))
+        self.assertTrue(is_manifest_file(self._write("empty.yaml", "suite: []\n")))
+
+    def test_a_scenario_file_is_not_a_manifest(self):
+        for text in (
+            "name: g\nscenarios:\n  - name: a\n    turns: []\n",
+            "name: s\nturns: []\n",
+            "name: sim\npersona: a caller\ngoal: book\nsuccess: booked\n",
+        ):
+            self.assertFalse(is_manifest_file(self._write("s.yaml", text)), text)
+
+    def test_an_include_fragment_is_not_a_manifest(self):
+        self.assertFalse(is_manifest_file(self._write("judge.yaml", "model: gemma4:12b\n")))
+
+    def test_an_unreadable_file_is_not_a_manifest(self):
+        self.assertFalse(is_manifest_file(self.base / "missing.yaml"))
+        self.assertFalse(is_manifest_file(self._write("bad.yaml", "suite: [\n")))
+        self.assertFalse(is_manifest_file(self._write("list.yaml", "- a\n- b\n")))
+
+    def test_loading_a_file_without_a_suite_list_is_an_error(self):
+        for text in ("name: s\nturns: []\n", "bots_dir: bots\n", "", "suite: x\n"):
+            path = self._write("not-a-manifest.yaml", text)
+            with self.assertRaises(ValueError, msg=text) as ctx:
+                EvalManifest.load(path)
+            self.assertIn("'suite:'", str(ctx.exception))
+            self.assertIn("scenario", str(ctx.exception))
 
 
 class TestCapturePipelineLogs(unittest.TestCase):
@@ -577,6 +650,103 @@ class TestStopBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0)
 
 
+class TestSpawnBotHelper(unittest.IsolatedAsyncioTestCase):
+    """Module-level ``spawn_bot`` / ``stop_bot`` start and stop one bot outside a suite."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name).resolve()
+        (self.base / "bodies").mkdir()
+        # The "bot" records its argv, working directory, and variant env var, then exits.
+        self.bot = self.base / "my bot.py"
+        self.bot.write_text(
+            "import json, os, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:], 'cwd': os.getcwd(),"
+            " 'variant': os.environ.get('PIPECAT_EVAL_VARIANT'),"
+            " 'path': os.environ.get('PATH')}))\n"
+        )
+        self.log = self.base / "bot.log"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    async def _spawn(self, **kwargs) -> dict:
+        from pipecat.evals.suite import spawn_bot
+
+        proc = await spawn_bot(
+            spawn_template=kwargs.pop("spawn_template", DEFAULT_SPAWN),
+            python=sys.executable,
+            bot_path=self.bot,
+            port=kwargs.pop("port", 7911),
+            log_path=self.log,
+            **kwargs,
+        )
+        await proc.wait()
+        return json.loads(self.log.read_text())
+
+    async def test_argv_from_template_keeps_spaced_path_whole(self):
+        seen = await self._spawn()
+        self.assertEqual(seen["argv"], ["--port", "7911"])
+        self.assertEqual(seen["cwd"], os.getcwd())
+
+    async def test_custom_template_tokens_substituted(self):
+        seen = await self._spawn(spawn_template="{python} {bot} --port {port} --extra x{port}")
+        self.assertEqual(seen["argv"], ["--port", "7911", "--extra", "x7911"])
+
+    async def test_inline_body_written_to_body_path(self):
+        body_path = self.base / "run.body.json"
+        seen = await self._spawn(runner_body={"model": "m"}, body_path=body_path)
+        self.assertEqual(seen["argv"][2:], ["--runner-body", str(body_path)])
+        self.assertEqual(json.loads(body_path.read_text()), {"model": "m"})
+        self.assertEqual(seen["cwd"], os.getcwd())
+
+    async def test_body_file_sets_cwd(self):
+        body = self.base / "bodies" / "cat.yaml"
+        body.write_text("image_path: cat.jpg\n")
+        seen = await self._spawn(runner_body_path=body)
+        self.assertEqual(seen["argv"][2:], ["--runner-body", str(body)])
+        self.assertEqual(Path(seen["cwd"]).resolve(), body.parent)
+
+    async def test_env_overlays_parent_environment(self):
+        seen = await self._spawn(env={"PIPECAT_EVAL_VARIANT": "b"})
+        self.assertEqual(seen["variant"], "b")
+        self.assertEqual(seen["path"], os.environ.get("PATH"))
+
+    async def test_stop_bot_terminates_running_bot(self):
+        from pipecat.evals.suite import stop_bot
+
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "import time; time.sleep(60)"
+        )
+        await stop_bot(proc)
+        self.assertIsNotNone(proc.returncode)
+
+    async def test_stop_bot_kills_after_timeout(self):
+        from pipecat.evals.suite import stop_bot
+
+        # Ignores SIGTERM, so only the kill after the timeout ends it.
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+            " print('ready', flush=True); time.sleep(60)",
+            stdout=asyncio.subprocess.PIPE,
+        )
+        await proc.stdout.readline()
+        started = asyncio.get_running_loop().time()
+        await stop_bot(proc, timeout_s=0.5)
+        self.assertEqual(proc.returncode, -9)
+        self.assertLess(asyncio.get_running_loop().time() - started, 5)
+
+    async def test_stop_bot_leaves_exited_bot_alone(self):
+        from pipecat.evals.suite import stop_bot
+
+        proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
+        await proc.wait()
+        await stop_bot(proc)
+        self.assertEqual(proc.returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -822,6 +992,17 @@ class TestScenarioRecords(unittest.TestCase):
             bot_metrics=[
                 {"at": 1.2, "data": {"ttfb": [{"processor": "STT#0", "value": 0.31}]}},
             ],
+            function_calls=[
+                {
+                    "name": "cancel_appointment",
+                    "args": {"appointment_id": "APT_0000"},
+                    "tool_call_id": "call_1",
+                    "at": 0.9,
+                    "cancelled": False,
+                    "result": {"status": "cancelled"},
+                }
+            ],
+            bot_messages=[{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
         )
 
     def test_result_roundtrips_through_the_worker_json(self):
@@ -881,6 +1062,25 @@ class TestScenarioRecords(unittest.TestCase):
                 [{"at": 1.2, "data": {"ttfb": [{"processor": "STT#0", "value": 0.31}]}}],
             )
 
+    def test_results_jsonl_record_keeps_the_bots_calls_and_messages_of_a_passed_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            run = EvalRun(
+                bot="voice/x.py",
+                scenario="greet",
+                scenario_path=base / "greet.yaml",
+                status="done",
+                result=self._result(),
+            )
+            _append_result(base / "results.jsonl", run, "voice_x.py__greet", base, None)
+            record = json.loads((base / "results.jsonl").read_text())
+            self.assertTrue(record["passed"])
+            self.assertEqual(record["function_calls"][0]["result"], {"status": "cancelled"})
+            self.assertEqual(
+                record["bot_messages"],
+                [{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
+            )
+
 
 class TestSimulationRecords(unittest.TestCase):
     def test_result_roundtrips_through_the_worker_json(self):
@@ -917,6 +1117,17 @@ class TestSimulationRecords(unittest.TestCase):
             probabilities={"yes": 0.8, "no": 0.2},
             success="the bot booked a table",
             bot_metrics=[{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}],
+            function_calls=[
+                {
+                    "name": "cancel_appointment",
+                    "args": {"appointment_id": "APT_0000"},
+                    "tool_call_id": "call_1",
+                    "at": 0.9,
+                    "cancelled": False,
+                    "result": {"status": "cancelled"},
+                }
+            ],
+            bot_messages=[{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
         )
         rebuilt = _simulation_result_from_dict(json.loads(json.dumps(dataclasses.asdict(result))))
         self.assertEqual(rebuilt, result)

@@ -22,6 +22,7 @@ from pipecat.evals.judge import EvalJudge
 from pipecat.evals.persona import EvalPersona
 from pipecat.evals.results import EvalSimulationResult
 from pipecat.evals.scenario import EvalKind
+from pipecat.evals.scenario_config import transcription_ears
 from pipecat.evals.services import (
     llm_service_from_config,
     stt_service_from_config,
@@ -84,6 +85,8 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
                 # The bot's function calls, with their arguments, are the judge's
                 # evidence of what the bot actually did.
                 report_level="full",
+                scenario=scenario.name,
+                bot_data=scenario.bot_data,
                 trigger_disconnect=scenario.trigger_disconnect,
             ),
             session_params=self._params,
@@ -148,7 +151,9 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
                 )
         if bot_stt is None and scenario.bot_audio:
             with logger.contextualize(eval_pipeline="transcription"):
-                bot_stt = stt_service_from_config(scenario.transcriber)
+                # A simulation listens with one ear: a jury's first.
+                ears = transcription_ears(scenario.transcriber)
+                bot_stt = stt_service_from_config(ears[0] if ears else None)
         return cls(
             scenario,
             bot_url,

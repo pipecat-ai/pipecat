@@ -275,7 +275,7 @@ metrics:
     max_value: 60
 runs: 3                     # every run must pass; one run proves little
 ```
-`uv run pipecat eval run book_table.yaml -v` streams the conversation and the judge's per-turn reasons; `run` plays the file once, and `pipecat eval suite` honors `runs:`. When writing one:
+`uv run pipecat eval run book_table.yaml -v` streams the conversation and the judge's per-turn reasons; `run` plays the file once, and a manifest run (`pipecat eval run manifest.yaml`) honors `runs:`. When writing one:
 - **Give the persona the facts the bot will ask for** (name, number, party size). Without them it invents or stalls, and the run fails for a reason that isn't the bot's.
 - **`success:` is the bot's side of the goal** and may name tool calls. Anything the bot must do *once* (read the order back, call `complete_order`) belongs here, not in a metric.
 - **A judged metric is scored per reply**: the judge answers yes or no for each reply, never a partial score, and the metric's score is the share of replies that got a yes. Phrase it as a condition plus what a reply outside it does ("when the reply turns down a time, it offers alternatives; a reply that turns down no time passes"), or the judge may read a bare "never" as "always".
@@ -285,7 +285,7 @@ runs: 3                     # every run must pass; one run proves little
 
 **Switching to audio.** Either kind switches the same way: `user: {modality: audio, speech: {service: kokoro, voice: af_heart}}` synthesizes the user's speech so the bot's real VAD + STT run, and `judge: {modality: audio}` (with a `transcription:` block) makes the bot speak and transcribes that audio into `response`. Kokoro and Moonshine run **locally with no API key**, slower than text but free. Add `-a` to save `<record-dir>/<scenario>.wav` for a human to listen back. A **speech-to-speech bot** has no text LLM step to assert on, so for it both blocks are required; scenarios, judge, and assertions are otherwise the same as for a cascade bot.
 
-**Running many scenarios.** Each scenario gets a fresh bot session, so nothing carries over between runs; give a scripted scenario a top-level `context:` (a list of LLM messages) to start from a known state. `pipecat eval suite` runs many at once from a manifest listing both kinds (`-k script` / `-k simulation` selects one). The bot's `on_client_disconnected` handler fires when each scenario's connection ends, and the harness then ends the session. Route output with `--logs-dir eval-runs` (and `--record-dir eval-runs` for `-a` recordings); the suite writes to `eval-runs/<timestamp>/`.
+**Running many scenarios.** Each scenario gets a fresh bot session, so nothing carries over between runs; give a scripted scenario a top-level `context:` (a list of LLM messages) to start from a known state. `pipecat eval run manifest.yaml` runs many at once from a manifest listing both kinds (`-k script` / `-k simulation` selects one). The bot's `on_client_disconnected` handler fires when each scenario's connection ends, and the harness then ends the session. A manifest run writes logs and recordings to `eval-runs/<timestamp>/` (`--runs-dir` changes the base). `uv run pipecat eval list` prints the scenarios under `evals/` and `scenarios/` by the names `run` accepts, `uv run pipecat eval compare <scenario> --bot a.py --bot b.py` A/B-tests bot variant files, and `uv run pipecat eval import <stem>.conversation.json -o <file>.yaml` drafts a scenario from a saved conversation (review it before the first run).
 
 ## 7. Deploying (optional — Pipecat Cloud)
 

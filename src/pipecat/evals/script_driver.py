@@ -133,6 +133,8 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
             debug_log=debug_log,
             skipped=skipped,
             bot_metrics=self.bot_metrics(),
+            function_calls=self.bot_function_calls(),
+            bot_messages=self.bot_messages(),
         )
 
     def record_failure(self, failure: EvalAssertionFailure) -> None:
@@ -341,7 +343,13 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
                 self._trace.log(f"FAIL: {expectation.event}: {failure.reason}")
                 await self._progress(
                     EvalScriptTurnProgress(
-                        turn_idx, exp_idx, expectation.event, "failed", failure.reason
+                        turn_idx,
+                        exp_idx,
+                        expectation.event,
+                        "failed",
+                        failure.reason,
+                        said=failure.said,
+                        ears=self._matcher.last_ear_verdicts,
                     )
                 )
             else:
@@ -350,7 +358,14 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
                     EvalExpectationResult(exp_idx, expectation.event, passed=True, matched=matched)
                 )
                 await self._progress(
-                    EvalScriptTurnProgress(turn_idx, exp_idx, expectation.event, "matched", matched)
+                    EvalScriptTurnProgress(
+                        turn_idx,
+                        exp_idx,
+                        expectation.event,
+                        "matched",
+                        matched,
+                        ears=self._matcher.last_ear_verdicts,
+                    )
                 )
         return failures
 

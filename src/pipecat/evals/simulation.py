@@ -112,6 +112,10 @@ Fields:
     how many times the suite runs the simulation (default 1). Every run must
     pass: a persona does not say the same thing twice, so one run is an
     anecdote and three are a check.
+
+``bot_data``
+    a mapping the harness sends the bot when the run starts, as an
+    ``eval-scenario`` message; see :mod:`pipecat.evals.scenario`.
 """
 
 import math
@@ -127,6 +131,7 @@ from pipecat.evals.scenario_config import (
     _ConfigLine,
     _judge_segments,
     _llm_identity,
+    _parse_bot_data,
     _parse_judge_block,
     _parse_trigger_disconnect,
     _parse_user_block,
@@ -257,7 +262,8 @@ class EvalSimulationScenario:
         metrics: The judged quality criteria.
         judge: Judge LLM config, as for a scenario.
         bot_audio: Whether the bot speaks (``judge.modality: audio``).
-        transcriber: STT config for the bot's audio in audio modality, else None.
+        transcriber: STT config for the bot's audio in audio modality, else None;
+            of a jury list, only the first ear transcribes a simulation.
         user_audio: Whether the persona's turns reach the bot as speech
             (``user.modality: audio``).
         user_speech: TTS config the persona's turns are synthesized with in
@@ -274,6 +280,8 @@ class EvalSimulationScenario:
                 No replacement. A bot fires ``on_client_disconnected`` whenever
                 the harness disconnects. Will be removed in 2.0.0.
         source_path: Path the simulation was loaded from, for error messages.
+        bot_data: A mapping the harness sends the bot when the run starts, or
+            ``None`` to send nothing (see :mod:`pipecat.evals.scenario`).
     """
 
     name: str
@@ -284,7 +292,7 @@ class EvalSimulationScenario:
     metrics: list[EvalSimulationMetric] = field(default_factory=list)
     judge: dict = field(default_factory=lambda: dict(_DEFAULT_JUDGE))
     bot_audio: bool = False
-    transcriber: dict | None = None
+    transcriber: dict | list[dict] | None = None
     user_audio: bool = False
     user_speech: dict | None = None
     max_turns: int = DEFAULT_MAX_TURNS
@@ -293,6 +301,7 @@ class EvalSimulationScenario:
     runs: int = 1
     trigger_disconnect: bool = False
     source_path: Path | None = None
+    bot_data: dict | None = None
 
     @classmethod
     @deprecated(
@@ -368,6 +377,7 @@ def _parse_simulation(data: dict, path: Path) -> EvalSimulationScenario:
         runs=_positive_int(data, "runs", 1, path),
         trigger_disconnect=_parse_trigger_disconnect(data, path),
         source_path=path,
+        bot_data=_parse_bot_data(data, path),
     )
 
 
