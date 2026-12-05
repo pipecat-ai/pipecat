@@ -57,6 +57,16 @@ class TestSentenceAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert received_down[-1].text == "Okay."
 
+    async def test_text_after_sentence_end_starts_next_sentence(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[TextFrame(text="Hello. How are"), TextFrame(text=" you? I am fine.")],
+            expected_down_frames=[TextFrame, TextFrame, TextFrame],
+        )
+        assert [frame.text for frame in received_down] == ["Hello. ", "How are you? ", "I am fine."]
+
 
 class TestGatedAggregator(unittest.IsolatedAsyncioTestCase):
     async def test_gated_aggregator(self):
