@@ -168,6 +168,11 @@ suite:
       data: {kwargs: {api_key: $CRUSOE_API_KEY}, model: openai/gpt-oss-120b, service: pipecat.services.crusoe.llm.CrusoeLLMService}
     scenarios: *all
   - bot: bot.py
+    name: deepgram/think-fast
+    runner_body:
+      data: {kwargs: {api_key: $DEEPGRAM_API_KEY}, model: think-fast, service: pipecat.services.deepgram.llm.DeepgramLLMService}
+    scenarios: *all
+  - bot: bot.py
     name: deepseek/deepseek-flash
     runner_body:
       data: {kwargs: {api_key: $DEEPSEEK_API_KEY}, model: deepseek-flash, service: pipecat.services.deepseek.llm.DeepSeekLLMService}
