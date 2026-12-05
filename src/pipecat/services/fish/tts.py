@@ -104,8 +104,8 @@ class FishAudioTTSService(InterruptibleTTSService):
     Supports various audio formats, customizable prosody controls, and streaming
     audio generation with interruption handling.
 
-    Uses the ``s2.1-pro`` model by default. Set ``Settings(model=...)`` to use
-    another Fish Audio model, such as ``s2-pro`` or ``drama-3``.
+    Uses the ``s3-pro`` model by default. Set ``Settings(model=...)`` to use
+    another Fish Audio model, such as ``s2.1-pro`` or ``drama-3``.
     """
 
     Settings = FishAudioTTSSettings
@@ -158,7 +158,7 @@ class FishAudioTTSService(InterruptibleTTSService):
                     Use ``settings=FishAudioTTSService.Settings(voice=...)`` instead.
                     Will be removed in 2.0.0.
 
-            model_id: Specify which Fish Audio TTS model to use (e.g. "s2.1-pro" or "drama-3").
+            model_id: Specify which Fish Audio TTS model to use (e.g. "s3-pro" or "drama-3").
 
                 .. deprecated:: 0.0.105
                     Use ``settings=FishAudioTTSService.Settings(model=...)`` instead.
@@ -178,7 +178,7 @@ class FishAudioTTSService(InterruptibleTTSService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="s2.1-pro",
+            model="s3-pro",
             voice=None,
             language=None,
             latency="balanced",
@@ -246,13 +246,13 @@ class FishAudioTTSService(InterruptibleTTSService):
         return True
 
     def get_expression_adapter(self) -> BaseExpressionAdapter:
-        """The adapter for the model: S2 tags on S2 models, otherwise none.
+        """The adapter for the model: bracket tags on S2 and S3 models, otherwise none.
 
         Returns:
             The expression adapter for the current model.
         """
         model = self._settings.model
-        if isinstance(model, str) and model.startswith("s2"):
+        if isinstance(model, str) and model.startswith(("s2", "s3")):
             return self._s2_expression_adapter
         return super().get_expression_adapter()
 
