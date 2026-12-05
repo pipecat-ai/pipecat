@@ -12,7 +12,6 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol
 
-import websockets
 from loguru import logger
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as websocket_connect
@@ -22,6 +21,43 @@ from websockets.protocol import State
 from pipecat.frames.frames import ErrorFrame
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.network import QuickFailureTracker, exponential_backoff_time
+
+
+class WebsocketConnection(Protocol):
+    """The websocket connection API a websocket service uses.
+
+    A ``websockets`` client connection provides it. A service can store anything
+    else that does, such as a connection that reconnects on its own.
+    """
+
+    @property
+    def state(self) -> State:
+        """The connection's state."""
+        ...
+
+    async def send(self, message: str | bytes) -> None:
+        """Send a message."""
+        ...
+
+    async def recv(self) -> str | bytes:
+        """Receive the next message."""
+        ...
+
+    async def ping(self) -> Awaitable[float]:
+        """Send a protocol ping, returning a future for its pong."""
+        ...
+
+    async def close(self) -> None:
+        """Close the connection."""
+        ...
+
+    async def wait_closed(self) -> None:
+        """Wait until the connection is closed."""
+        ...
+
+    def __aiter__(self) -> AsyncIterator[str | bytes]:
+        """Iterate over received messages until the connection closes normally."""
+        ...
 
 
 class ReportErrorCallback(Protocol):
@@ -181,7 +217,6 @@ class WebsocketService(ABC):
                 ``None`` to wait indefinitely.
             **kwargs: Additional arguments (unused, for compatibility).
         """
-        self._websocket: websockets.WebSocketClientProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
         self._reconnect_backoff_min_wait = reconnect_backoff_min_wait
         self._reconnect_backoff_max_wait = reconnect_backoff_max_wait
         self._reconnect_on_error = reconnect_on_error
@@ -196,6 +231,35 @@ class WebsocketService(ABC):
         # survives after being established.
         self._quick_failure_tracker = QuickFailureTracker()
         self._last_connect_time: float = 0.0
+
+    # Class-level default so `_websocket` reads None before `__init__` runs:
+    # some subclasses initialize their other bases first.
+    __websocket_connection: WebsocketConnection | None = None
+
+    @property
+    def _websocket(self) -> WebsocketConnection | None:
+        """The connection the service is using, if any.
+
+        Replacing or clearing it aborts a ``websockets`` client connection it
+        held unless that connection is already closed, so the service never
+        loses track of an open connection. The abort is synchronous: a
+        disconnect cancelled before its close completes still ends the
+        connection when it clears the reference. Any other
+        :class:`WebsocketConnection` is left for its owner to close.
+        """
+        return self.__websocket_connection
+
+    @_websocket.setter
+    def _websocket(self, websocket: WebsocketConnection | None):
+        previous = self.__websocket_connection
+        if (
+            previous is not websocket
+            and isinstance(previous, ClientConnection)
+            and previous.state is not State.CLOSED
+        ):
+            logger.debug(f"{self}: dropping a websocket connection that is still open, aborting it")
+            previous.transport.abort()
+        self.__websocket_connection = websocket
 
     @property
     def _is_service_usable(self) -> bool:

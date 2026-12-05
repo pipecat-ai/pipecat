@@ -11,6 +11,7 @@ from pipecat.services.rime.tts import (
     RimeNonJsonTTSService,
     RimeTTSService,
 )
+from pipecat.transcriptions.language import Language
 
 
 def test_coda_sampling_params_are_included_in_websocket_params():
@@ -34,6 +35,22 @@ def test_coda_sampling_params_are_included_in_websocket_params():
     assert params["temperature"] == 0.5
     assert params["top_p"] == 0.9
     assert params["timeScaleFactor"] == 1.2
+
+
+def test_mist_v3_receives_the_time_scale_factor():
+    service = RimeTTSService(
+        api_key="test-api-key",
+        settings=RimeTTSService.Settings(
+            model="mistv3",
+            voice="luna",
+            timeScaleFactor=0.8,
+        ),
+    )
+
+    params = service._build_ws_params()
+
+    assert params["modelId"] == "mistv3"
+    assert params["timeScaleFactor"] == 0.8
 
 
 def test_inline_speed_lists_one_speed_per_bracketed_span():
@@ -136,3 +153,12 @@ async def test_mist_text_settings_are_included_in_http_payload():
     assert session.payload["pauseBetweenBrackets"] is True
     assert session.payload["phonemizeBetweenBrackets"] is True
     assert session.payload["noTextNormalization"] is True
+
+
+def test_spell_tag_aggregator_keeps_the_settings_language():
+    service = RimeTTSService(
+        api_key="test-api-key",
+        settings=RimeTTSService.Settings(voice="voice", language=Language.FR),
+    )
+
+    assert service._text_aggregator.language == "fr"

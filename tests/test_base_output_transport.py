@@ -8,11 +8,13 @@
 
 import asyncio
 import hashlib
+import io
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import numpy as np
+from loguru import logger
 
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
@@ -22,6 +24,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
+    ErrorFrame,
     FilterControlFrame,
     FilterEnableFrame,
     FilterUpdateSettingsFrame,
@@ -31,6 +34,7 @@ from pipecat.frames.frames import (
     OutputAudioRawFrame,
     StartFrame,
     TTSAudioRawFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
     VolumeFrame,
@@ -100,9 +104,11 @@ async def _make_transport(
     audio_out_sample_rate: int | None = None,
     audio_filter: BaseAudioFilter | None = None,
     audio_out_volume: float = 1.0,
+    audio_out_channels: int = 1,
 ) -> BaseOutputTransport:
     params = TransportParams(
         audio_out_enabled=True,
+        audio_out_channels=audio_out_channels,
         audio_out_mixer=mixer,
         audio_out_filter=audio_filter,
         audio_out_sample_rate=audio_out_sample_rate,
@@ -439,6 +445,32 @@ class TestBaseOutputTransportAudioBuffering(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_flushed_partial_chunk_keeps_the_channel_count_of_its_audio(self):
+        transport = await _make_transport(audio_out_channels=2)
+        try:
+            sender = transport._media_senders[None]
+            chunk_size = sender.audio_chunk_size
+
+            # Mono audio, one and a half chunks long: one whole chunk and a
+            # leftover that the end of the turn pads.
+            audio = b"\x01\x02" * (chunk_size * 3 // 4)
+            await transport.process_frame(
+                TTSAudioRawFrame(
+                    audio=audio, sample_rate=sender.sample_rate, num_channels=1, context_id="ctx1"
+                ),
+                FrameDirection.DOWNSTREAM,
+            )
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.1)
+
+            written = [call.args[0] for call in transport.write_audio_frame.call_args_list]
+            self.assertEqual([len(frame.audio) for frame in written], [chunk_size, chunk_size])
+            self.assertEqual([frame.num_channels for frame in written], [1, 1])
+        finally:
+            await transport.cancel(CancelFrame())
+
     async def test_tts_stopped_frame_for_short_turn_signals_bot_speaking(self):
         """A turn whose entire audio never fills one chunk must still flush
         as the frame type it was buffered from (e.g. `TTSAudioRawFrame`), so
@@ -647,12 +679,13 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.sleep(0.2)
 
-            # Every input sample reaches the transport, give or take the
-            # silence the last partial chunk is padded with.
+            # Every input sample reaches the transport, followed by the few
+            # milliseconds the resampler's filter delays the audio by, and the
+            # silence the last partial chunk is padded with: at most one chunk.
             expected = in_samples * self.OUT_RATE // self.TTS_RATE
             written = len(self._written(transport)) // 2
             self.assertGreaterEqual(written, expected)
-            self.assertLess(written, expected + sender.audio_chunk_size // 2)
+            self.assertLessEqual(written, expected + sender.audio_chunk_size // 2)
         finally:
             await transport.cancel(CancelFrame())
 
@@ -671,8 +704,9 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             already_written = len(transport.write_audio_frame.call_args_list)
 
-            # The next turn is entirely negative, so anything positive in it is
-            # left over from the turn that was cut short.
+            # The next turn is entirely negative. The resampler's filter rings
+            # by up to about a tenth of a sudden step, while audio left over
+            # from the turn that was cut short would come back near +8000.
             for frame in self._constant_frames(-8000, 8000):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
             await transport.process_frame(
@@ -686,9 +720,78 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             )
             samples = np.frombuffer(after, dtype=np.int16)
             self.assertGreater(len(samples), 0)
-            self.assertLessEqual(int(samples.max()), 0)
+            self.assertLess(int(samples.max()), 8000 // 4)
         finally:
             await transport.cancel(CancelFrame())
+
+    async def test_a_turn_without_audio_writes_nothing(self):
+        """A TTS turn that produced no audio writes nothing and starts no bot turn.
+
+        The end of every TTS turn flushes the resampler, which has to give back
+        nothing when no audio went in since the last flush.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            for frame in self._tts_frames(sample_count=3200):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.8)
+            written = len(transport.write_audio_frame.call_args_list)
+            pushed = len(transport.push_frame.call_args_list)
+
+            await transport.process_frame(
+                TTSStartedFrame(context_id="ctx2"), FrameDirection.DOWNSTREAM
+            )
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx2"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.8)
+
+            self.assertEqual(len(transport.write_audio_frame.call_args_list), written)
+            bot_frames = [
+                call.args[0]
+                for call in transport.push_frame.call_args_list[pushed:]
+                if isinstance(call.args[0], (BotStartedSpeakingFrame, BotStoppedSpeakingFrame))
+            ]
+            self.assertEqual(bot_frames, [])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_resampling_is_logged_once(self):
+        """The resample log line shows up once, never for a match."""
+        sink = io.StringIO()
+        handler_id = logger.add(sink, level="DEBUG", format="{message}")
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            frames = self._tts_frames(sample_count=3200)
+            matching = [
+                TTSAudioRawFrame(
+                    audio=frame.audio,
+                    sample_rate=self.OUT_RATE,
+                    num_channels=1,
+                    context_id="ctx1",
+                )
+                for frame in frames
+            ]
+            for frame in frames + matching + frames:
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+            output = sink.getvalue()
+            self.assertEqual(
+                output.count(
+                    f"resampling output audio from {self.TTS_RATE} Hz to {self.OUT_RATE} Hz"
+                ),
+                1,
+            )
+            self.assertNotIn(f"resampling output audio from {self.OUT_RATE} Hz", output)
+            self.assertIn(
+                f"output audio sample rate {self.OUT_RATE} Hz (from transport params)", output
+            )
+        finally:
+            await transport.cancel(CancelFrame())
+            logger.remove(handler_id)
 
 
 class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
@@ -781,6 +884,53 @@ class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(audio_filter.calls, [audio[0], audio[1], *controls, audio[2]])
         finally:
             await transport.cancel(CancelFrame())
+
+    def _errors(self, transport: BaseOutputTransport) -> list[ErrorFrame]:
+        return [
+            call.args[0]
+            for call in transport.push_frame.call_args_list
+            if isinstance(call.args[0], ErrorFrame) and call.args[1] == FrameDirection.UPSTREAM
+        ]
+
+    async def test_failing_filter_is_reported_and_audio_passes_through(self):
+        audio_filter = _InvertingFilter()
+        audio_filter.filter = AsyncMock(side_effect=RuntimeError("license rejected"))
+        transport = await _make_transport(audio_filter=audio_filter)
+        try:
+            first, second = self._audio(transport, 1), self._audio(transport, 2)
+            audio = [_fingerprint(frame.audio) for frame in (first, second)]
+            for frame in (first, second):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(audio_filter.filter.call_count, 1)
+            self.assertEqual(self._written(transport), audio)
+            errors = self._errors(transport)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0].exception, RuntimeError)
+            self.assertTrue(transport.is_usable)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_filter_that_fails_to_start_is_reported_and_never_used(self):
+        audio_filter = _InvertingFilter()
+        audio_filter.start = AsyncMock(side_effect=RuntimeError("license rejected"))
+        audio_filter.filter = AsyncMock(side_effect=AssertionError("filter called"))
+        transport = await _make_transport(audio_filter=audio_filter)
+        try:
+            frame = self._audio(transport)
+            audio = frame.audio
+            await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            audio_filter.filter.assert_not_called()
+            self.assertEqual(self._written(transport), [_fingerprint(audio)])
+            self.assertEqual(len(self._errors(transport)), 1)
+            self.assertTrue(transport.is_usable)
+        finally:
+            await transport.cleanup()
+        # Stopped anyway, to release whatever start() acquired before failing.
+        self.assertEqual(audio_filter.stops, 1)
 
 
 class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):

@@ -53,6 +53,7 @@ class RecordingTTS(TTSService):
         ("de-DE", "de"),
         ("de_AT", "de"),
         ("pt-BR", "pt"),
+        (Language.TR_TR, "tr"),
         ("nb-NO", "nb"),
         ("nn", "nn"),
         ("sl", "sl"),

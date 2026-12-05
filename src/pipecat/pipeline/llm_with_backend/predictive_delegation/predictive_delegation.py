@@ -1,0 +1,250 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""The processor that runs predictive delegation in front of an ``LLMWithBackend`` frontend."""
+
+import asyncio
+import uuid
+from typing import Any
+
+from loguru import logger
+
+from pipecat.classifiers.base_classifier import BaseClassifier, YesNoQuestion
+from pipecat.frames.frames import (
+    Frame,
+    FunctionCallFromLLM,
+    InterruptionFrame,
+    LLMContextFrame,
+    MetricsFrame,
+    UserStartedSpeakingFrame,
+)
+from pipecat.metrics.metrics import MetricsData
+from pipecat.pipeline.llm_with_backend.connector import DELEGATE_TOOL_NAME, BackendConnector
+from pipecat.pipeline.llm_with_backend.predictive_delegation.llm_extension import (
+    PredictiveDelegationRaceLLMExtension,
+    _EarlyDelegationFrame,
+)
+from pipecat.pipeline.llm_with_backend.prompts import (
+    BACKEND_MESSAGE_RELAY_INSTRUCTION,
+    _is_backend_message,
+)
+from pipecat.processors.aggregators.llm_context import LLMContextMessage
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
+from pipecat.services.llm_service import LLMService
+from pipecat.services.settings import LLMSettings
+from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
+from pipecat.utils.types import assert_given
+
+#: How likely a classifier "yes" must be for a turn to be delegated early.
+_DELEGATION_PREDICTION_THRESHOLD = 0.6
+
+#: How many of the conversation's latest messages the classifier sees.
+_DELEGATION_PREDICTION_HISTORY_LENGTH = 12
+
+
+class PredictiveDelegation(FrameProcessor):
+    """An optimization that can speed up responses that need backend involvement.
+
+    **Alpha.** It uses a fast yes/no classifier to determine, after each user
+    request, whether it needs to wait for the frontend's inference or can go
+    ahead and trigger an early backend delegation. See
+    :mod:`pipecat.pipeline.llm_with_backend.predictive_delegation` for how it
+    works. Pass one to
+    ``LLMWithBackend(predictive_delegation=...)``, which puts it just in front
+    of the frontend; it needs a text frontend and a request strategy whose
+    ``delegate`` call needs no arguments, such as the default
+    :class:`TranscriptBackendRequestStrategy`.
+
+    It races every turn that ends with a new user message, spoken or typed,
+    and so also a user-role message the app appends and runs the frontend on.
+    The classifier is asked whether that message needs the backend, given
+    the frontend's system instruction (where the app says what the backend
+    is for, and the pairing instruction when to delegate), the ``delegate``
+    tool's description, and the latest messages of the conversation, the
+    backend's included. A turn the frontend sees as speculative (eager end of
+    turn), or with incomplete-turn filtering on, is left to the frontend.
+
+    Example::
+
+        llm = LLMWithBackend(
+            frontend=OpenAILLMService(...),
+            backend=BackendLLMWorker(...),
+            predictive_delegation=PredictiveDelegation(JevClassifier(api_key=...)),
+        )
+    """
+
+    def __init__(self, classifier: BaseClassifier, **kwargs):
+        """Initialize predictive delegation.
+
+        Args:
+            classifier: The yes/no classifier to ask. It answers within a bound
+                of its own; an answer that comes after the frontend's first
+                output is ignored.
+            **kwargs: Additional arguments passed to the parent class.
+        """
+        super().__init__(**kwargs)
+        self._classifier = classifier
+        self._race = PredictiveDelegationRaceLLMExtension()
+        self._frontend: LLMService[Any] | None = None
+        self._question: YesNoQuestion | None = None
+        self._last_raced: LLMContextMessage | None = None
+        self._classify_task: asyncio.Task | None = None
+        self._warned: set[str] = set()
+
+    def _bind(self, frontend: LLMService[Any], connector: BackendConnector) -> None:
+        """Install the race on the frontend and build the classifier's question."""
+        self._frontend = frontend
+        frontend.add_extension(self._race)
+        self._question = YesNoQuestion(
+            instructions=(
+                "Does the user's latest message need to be handed to the assistant's backend "
+                "now? The handoff works like this: " + connector.request_strategy.tool_description
+            ),
+            no="The assistant's instructions say not to hand this message to the backend.",
+        )
+
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the classifier, reporting its metrics in the pipeline."""
+        await super().setup(setup)
+        await self._classifier.setup(self.task_manager)
+        self._classifier.add_event_handler("on_metrics", self._on_classifier_metrics)
+
+    async def cleanup(self):
+        """Stop any classification in progress and clean up the classifier."""
+        await self._cancel_classification()
+        await self._classifier.cleanup()
+        await super().cleanup()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Race each new user turn; pass every frame on.
+
+        Args:
+            frame: The frame to process.
+            direction: The direction of frame processing.
+        """
+        await super().process_frame(frame, direction)
+        if isinstance(frame, (InterruptionFrame, UserStartedSpeakingFrame)):
+            await self._cancel_classification()
+        if (
+            direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, LLMContextFrame)
+            and self._should_start_race(frame)
+        ):
+            await self._cancel_classification()
+            self._race.start_race(frame)
+            state = self._classifier_state(frame)
+            await self.push_frame(frame, direction)
+            self._classify_task = self.create_task(
+                self._classify(frame, state), f"{self}::classify"
+            )
+            return
+        await self.push_frame(frame, direction)
+
+    def _should_start_race(self, frame: LLMContextFrame) -> bool:
+        """Whether a context frame should start a race.
+
+        It should when it asks for a reply to a user message that hasn't been
+        raced yet, unless the turn is speculative (eager end of turn) or the
+        frontend filters incomplete user turns.
+        """
+        assert self._frontend is not None, "predictive delegation not bound"
+        if frame.speculation:
+            self._warn_once(
+                "speculation",
+                "Predictive delegation: speculative turns (eager end of turn) are left to the "
+                "frontend",
+            )
+            return False
+        if self._frontend.get_extension(LLMTurnCompletionLLMExtension):
+            self._warn_once(
+                "filtering",
+                "Predictive delegation: turns are left to the frontend while it filters "
+                "incomplete user turns",
+            )
+            return False
+        messages = frame.context.get_messages()
+        last = messages[-1] if messages else None
+        if not isinstance(last, dict) or last.get("role") != "user":
+            return False
+        if last is self._last_raced:
+            return False
+        self._last_raced = last
+        return True
+
+    def _classifier_state(self, frame: LLMContextFrame) -> dict[str, Any]:
+        """What the classifier is told about the turn."""
+        # The instruction the frontend's model reads, the pairing instruction
+        # included, so the classifier follows the same rules for delegating.
+        return {
+            "assistant": str(self._frontend_settings().system_instruction or ""),
+            "conversation": _render_for_classifier(frame.context.get_messages()),
+        }
+
+    async def _classify(self, frame: LLMContextFrame, state: dict[str, Any]) -> None:
+        """Ask the classifier about a turn; on a "yes", ask the frontend to delegate it early."""
+        assert self._question is not None
+        try:
+            answers = await self._classifier.yes_no(state, {"needs_backend": self._question})
+        except Exception as e:
+            logger.warning(f"Predictive delegation: the classifier failed: {e}")
+            return
+        probability = answers["needs_backend"].probability
+        logger.debug(f"Predictive delegation: classifier says {probability:.2f}")
+        if probability < _DELEGATION_PREDICTION_THRESHOLD:
+            return
+        call = FunctionCallFromLLM(
+            function_name=DELEGATE_TOOL_NAME,
+            tool_call_id=f"early_delegation_{uuid.uuid4().hex[:16]}",
+            arguments={},
+            context=frame.context,
+        )
+        await self.push_frame(_EarlyDelegationFrame(turn=frame, function_calls=[call]))
+
+    def _frontend_settings(self) -> LLMSettings:
+        assert self._frontend is not None, "predictive delegation not bound"
+        settings = self._frontend.settings
+        assert isinstance(settings, LLMSettings)
+        return settings
+
+    async def _cancel_classification(self) -> None:
+        if self._classify_task is not None:
+            await self.cancel_task(self._classify_task)
+            self._classify_task = None
+
+    async def _on_classifier_metrics(self, classifier: BaseClassifier, data: list[MetricsData]):
+        await self.push_frame(MetricsFrame(data=data))
+
+    def _warn_once(self, key: str, message: str) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            logger.warning(message)
+
+
+def _render_for_classifier(messages: list[LLMContextMessage]) -> list[dict[str, str]]:
+    """The conversation's latest messages, as speaker and text, for the classifier."""
+    rendered: list[dict[str, str]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role, content = message.get("role"), message.get("content")
+        if role == "user" and isinstance(content, str):
+            rendered.append({"speaker": "user", "text": content})
+        elif role == "assistant":
+            if isinstance(content, str) and content:
+                rendered.append({"speaker": "assistant", "text": content})
+            for call in message.get("tool_calls") or []:
+                if call.get("function", {}).get("name") == DELEGATE_TOOL_NAME:
+                    rendered.append(
+                        {"speaker": "assistant", "action": "handed the request to the backend"}
+                    )
+        elif _is_backend_message(message) and isinstance(content, str):
+            rendered.append(
+                {
+                    "speaker": "backend",
+                    "text": content.removesuffix(f"\n\n{BACKEND_MESSAGE_RELAY_INSTRUCTION}"),
+                }
+            )
+    return rendered[-_DELEGATION_PREDICTION_HISTORY_LENGTH:]

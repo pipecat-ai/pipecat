@@ -27,10 +27,13 @@ A sweep over the open provider-watch PRs then renames every ``+slug``
 changelog fragment to its PR's number — the PRs this pass opened, plus any
 left misnamed from a previous killed run.
 
-Then commit and push ``_reports``. With ``--finalize`` it also publishes the
+Then commit and push ``_reports``, pulling and retrying when another research
+group's push lands first. With ``--finalize`` it also publishes the
 digest — the ``digests/<date>.md`` that ``/provider-research-digest`` rendered,
 or a highlights-less render made here when none exists — and opens (or
 updates) the digest issue on the reports repo when there is anything to show.
+The issue carries the digest with only its high-priority changes to consider
+listed and links the full digest for the rest (see ``digest.render_issue``).
 Run::
 
     uv run python scripts/provider-watch/publish.py --date 2026-08-20
@@ -59,6 +62,11 @@ REPO_ROOT = HERE.parents[1]
 DEFAULT_REPORTS = REPO_ROOT / "_reports"
 PR_LABEL = "provider-watch"
 
+# Research groups push their reports to the same branch, so a push can lose to
+# another group's. Each lost attempt means another group's push landed, so a
+# few attempts are plenty.
+PUSH_ATTEMPTS = 5
+
 # The line a researcher writes under "## PRs" for a local branch; rewritten to
 # the PR URL once the PR exists.
 BRANCH_LINE = re.compile(
@@ -71,7 +79,7 @@ class Shell:
     """Runs git and gh; tests swap in a fake."""
 
     def run(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
-        result = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+        result = subprocess.run(args, cwd=cwd, capture_output=True, encoding="utf-8")
         if check and result.returncode != 0:
             raise RuntimeError(
                 f"{' '.join(args)}: {result.stderr.strip() or result.stdout.strip()}"
@@ -90,7 +98,7 @@ class Report:
 
     @classmethod
     def load(cls, path: Path) -> Report:
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         meta = digest.parse_frontmatter(text)
         end = text.find("\n---", 3)
         body = text[end + 4 :] if text.startswith("---") and end != -1 else text
@@ -99,7 +107,7 @@ class Report:
     def save(self) -> None:
         front = yaml.safe_dump(self.meta, sort_keys=False, allow_unicode=True, width=1000).rstrip()
         body = self.body if self.body.startswith("\n") else "\n" + self.body
-        self.path.write_text(f"---\n{front}\n---{body}")
+        self.path.write_text(f"---\n{front}\n---{body}", encoding="utf-8")
 
 
 @dataclass
@@ -353,11 +361,13 @@ def push_reports(sh: Shell, reports_dir: Path, date: str) -> bool:
     if sh.ok("git", "diff", "--cached", "--quiet", cwd=reports_dir):
         return False
     sh.run("git", "commit", "-q", "-m", f"provider-watch: {date}", cwd=reports_dir)
-    try:
-        sh.run("git", "push", cwd=reports_dir)
-    except RuntimeError:
-        sh.run("git", "pull", "--rebase", "--quiet", cwd=reports_dir)
-        sh.run("git", "push", cwd=reports_dir)
+    for _ in range(PUSH_ATTEMPTS - 1):
+        try:
+            sh.run("git", "push", cwd=reports_dir)
+            return True
+        except RuntimeError:
+            sh.run("git", "pull", "--rebase", "--quiet", cwd=reports_dir)
+    sh.run("git", "push", cwd=reports_dir)
     return True
 
 
@@ -374,7 +384,7 @@ def ensure_digest(reports_dir: Path, date: str, reports_repo: str) -> Path:
         highlights=None,
         repo_url=f"https://github.com/{reports_repo}",
     )
-    out.write_text(text)
+    out.write_text(text, encoding="utf-8")
     return out
 
 
@@ -390,8 +400,22 @@ def worth_an_issue(reports: list[Report]) -> bool:
     )
 
 
-def open_or_update_issue(sh: Shell, reports_repo: str, date: str, body_file: Path) -> str:
+def issue_body(reports_dir: Path, date: str, reports_repo: str, digest_file: Path) -> str:
+    """The digest issue's body: ``digest.render_issue`` with the published digest's highlights."""
+    repo_url = f"https://github.com/{reports_repo}"
+    return digest.render_issue(
+        digest.load_reports(reports_dir, date),
+        date=date,
+        highlights=digest.highlights_of(digest_file.read_text(encoding="utf-8")),
+        repo_url=repo_url,
+        digest_url=f"{repo_url}/blob/main/{digest_file.relative_to(reports_dir).as_posix()}",
+    )
+
+
+def open_or_update_issue(sh: Shell, reports_repo: str, date: str, body: str) -> str:
     title = f"Provider watch {date}"
+    body_file = Path(tempfile.mkdtemp(prefix="pw-issue-")) / "body.md"
+    body_file.write_text(body, encoding="utf-8")
     existing = json.loads(
         sh.run(
             "gh",
@@ -471,7 +495,12 @@ def main(argv: list[str] | None = None) -> int:
         digest_file = ensure_digest(args.reports, args.date, args.reports_repo)
     outcome.reports_pushed = push_reports(sh, args.reports, args.date)
     if args.finalize and worth_an_issue(reports):
-        outcome.issue_url = open_or_update_issue(sh, args.reports_repo, args.date, digest_file)
+        outcome.issue_url = open_or_update_issue(
+            sh,
+            args.reports_repo,
+            args.date,
+            issue_body(args.reports, args.date, args.reports_repo, digest_file),
+        )
 
     print(json.dumps(outcome.__dict__, indent=2))
     return 0
