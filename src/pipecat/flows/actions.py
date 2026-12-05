@@ -131,6 +131,8 @@ class ActionManager:
             flow_manager: FlowManager instance that this ActionManager is part of.
         """
         self._action_handlers: dict[str, Callable] = {}
+        # Types whose handler a node's config gave, rather than code.
+        self._config_action_types: set[str] = set()
         self._worker = worker
         self._flow_manager = flow_manager
         self._ongoing_actions_count = 0
@@ -206,7 +208,24 @@ class ActionManager:
         if not callable(handler):
             raise ValueError("Action handler must be callable")
         self._action_handlers[action_type] = handler
+        self._config_action_types.discard(action_type)
         logger.debug(f"Registered handler for action type: {action_type}")
+
+    def _handler(self, action: ActionConfig, *, flow: bool) -> Callable | None:
+        """The handler that runs ``action``, or None if it has none.
+
+        With ``flow``, for a manager running a :class:`~pipecat.flows.Flow`,
+        that is a handler registered in code for the action's type, or else the
+        one the action's own config gives. Otherwise it is the handler first
+        registered for the type, from code or from any node's config.
+        """
+        action_type = action.get("type")
+        if not flow:
+            return self._action_handlers.get(action_type)
+        if action_type in self._action_handlers and action_type not in self._config_action_types:
+            return self._action_handlers[action_type]
+        handler = action.get("handler")
+        return handler if callable(handler) else None
 
     async def execute_actions(self, actions: list[ActionConfig] | None) -> None:
         """Execute a list of actions.
@@ -223,13 +242,15 @@ class ActionManager:
         if not actions:
             return
 
+        # Decided once, so a list a move to another flow interrupts keeps its rule.
+        flow = self._flow_manager._flow is not None
         previous_action_type = None
         for action in actions:
             action_type = action.get("type")
             if not action_type:
                 raise ActionError("Action missing required 'type' field")
 
-            handler = self._action_handlers.get(action_type)
+            handler = self._handler(action, flow=flow)
             if not handler:
                 raise ActionError(f"No handler registered for action type: {action_type}")
 

@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import yaml
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 import pipecat.flows
@@ -331,6 +332,17 @@ class TestFlowConfigValidation(unittest.TestCase):
             }
         ]
         self.assert_invalid(data, "must name the node it transitions to")
+
+    def test_transition_only_function_has_no_result_to_save(self):
+        schema = FlowConfig.model_json_schema()
+        for extra in ({"save": ["x"]}, {"save_as": "x"}):
+            data = _minimal()
+            data["nodes"]["a"]["functions"] = [
+                {"name": "f", "transition_only": True, "description": "d", "transition_to": "a"}
+                | extra
+            ]
+            self.assert_invalid(data, "function 'f' is transition_only, so it has no result")
+            self.assertFalse(Draft202012Validator(schema).is_valid(data), extra)
 
     def test_metadata_on_node_and_function(self):
         data = _minimal()
