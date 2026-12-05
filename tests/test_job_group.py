@@ -215,6 +215,79 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("timeout", str(ctx.exception))
 
+    async def test_cancel_publish_error_releases_waiter_before_notifying_remaining_worker(self):
+        parent = StubTask("parent")
+        first, second = StubTask("first"), SlowWorkerTask("second")
+        for worker in (parent, first, second):
+            await setup_task(self.bus, self.registry, worker)
+
+        publish = self.bus.publish
+        failure = ConnectionError("cancel publish failed")
+        sending_second = asyncio.Event()
+        allow_second = asyncio.Event()
+        received_second = asyncio.Event()
+
+        async def publish_cancel(message):
+            if isinstance(message, BusJobCancelMessage):
+                if message.target == first.name:
+                    raise failure
+                sending_second.set()
+                await allow_second.wait()
+            await publish(message)
+
+        @second.event_handler("on_job_cancelled")
+        async def cancelled(worker, message):
+            received_second.set()
+
+        self.bus.publish = publish_cancel
+        cancel = None
+        try:
+            async with asyncio.timeout(2):
+                with self.assertRaisesRegex(JobGroupError, "operator cancelled"):
+                    async with parent.job_group(first.name, second.name) as group:
+                        await second.started.wait()
+                        cancel = asyncio.create_task(
+                            parent.cancel_job_group(group.job_id, reason="operator cancelled")
+                        )
+                        await sending_second.wait()
+                        self.assertNotIn(group.job_id, parent.job_groups)
+                        self.assertEqual([event async for event in group], [])
+                self.assertFalse(cancel.done())
+                allow_second.set()
+                with self.assertRaises(ConnectionError) as raised:
+                    await cancel
+                self.assertIs(raised.exception, failure)
+                await received_second.wait()
+                self.assertTrue(second.was_cancelled)
+        finally:
+            allow_second.set()
+            if cancel is not None:
+                await asyncio.gather(cancel, return_exceptions=True)
+            await second.stop()
+
+    async def test_cancelling_the_publish_releases_single_job_waiter(self):
+        parent, worker = StubTask("parent"), StubTask("worker")
+        for task in (parent, worker):
+            await setup_task(self.bus, self.registry, task)
+        publish = self.bus.publish
+        sending = asyncio.Event()
+
+        async def hold_cancel(message):
+            if isinstance(message, BusJobCancelMessage):
+                sending.set()
+                await asyncio.Event().wait()
+            await publish(message)
+
+        self.bus.publish = hold_cancel
+        async with asyncio.timeout(2):
+            with self.assertRaisesRegex(JobError, "cancellation interrupted"):
+                async with parent.job(worker.name) as job:
+                    cancel = asyncio.create_task(parent.cancel_job_group(job.job_id))
+                    await sending.wait()
+                    cancel.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await cancel
+
     async def test_job_group_raises_on_ready_timeout(self):
         """job_group() raises JobGroupError when tasks aren't ready in time."""
         parent = StubTask("parent")
