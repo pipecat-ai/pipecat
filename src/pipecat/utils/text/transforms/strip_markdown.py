@@ -13,6 +13,10 @@ from pipecat.frames.frames import TextType
 # Stands in for an asterisk that is content rather than emphasis while the
 # emphasis rules run. A private-use character, so it cannot occur in the text.
 _STAR = ""
+# Bracket the index of an inline code span held aside while the other rules
+# run, so Markdown-like text inside backticks (``__init__``) is kept verbatim.
+_CODE_OPEN = "\ue001"
+_CODE_CLOSE = "\ue002"
 
 
 class StripMarkdown:
@@ -25,7 +29,9 @@ class StripMarkdown:
     the URL is not read out, unless ``strip_urls`` is off.
 
     An asterisk that is content stays: one between digits (``2*3``), one escaped
-    as ``\*``, or one standing alone between spaces (``Press * then #``).
+    as ``\*``, or one standing alone between spaces (``Press * then #``). Any
+    backslash-escaped character (``\_``, ``\#``, ``\[``) is likewise kept as text,
+    without its backslash.
 
     Outside of fenced code, struck-through text and link URLs, this transformer
     is alphanumeric-preserving: the normalized alnum sequence of the output is
@@ -64,11 +70,39 @@ class StripMarkdown:
         # Fenced code blocks (``` or ~~~)
         text = re.sub(r"```[\s\S]*?```", "", text)
         text = re.sub(r"~~~[\s\S]*?~~~", "", text)
-        # Images and links, keeping the alt text or label
+        # Inline code: hold the payload aside so later rules can't rewrite it
+        codes: list[str] = []
+
+        def _hold(m: re.Match) -> str:
+            codes.append(m.group(2))
+            return f"{_CODE_OPEN}{len(codes) - 1}{_CODE_CLOSE}"
+
+        # Match whole runs of one or two backticks, with an equally long closer.
+        # A different-length run inside the span is literal code content.
+        text = re.sub(r"(?<!`)(`{1,2})(?!`)(.+?)(?<!`)\1(?!`)", _hold, text, flags=re.DOTALL)
+        # Backslash escapes (\_, \#, \[): the character is text, not markup, so hold
+        # it aside like code and drop the backslash
+        text = re.sub(r"(\\)([!-/:-@\[-`{-~])", _hold, text)
+        # Blockquote markers, nested ones included, before the line-start rules
+        # below so a bullet, header or rule inside a quote is still recognized
+        text = re.sub(r"^(?:>[ \t]?)+", "", text, flags=re.MULTILINE)
+        # ATX headers (# ## ### etc.) with any closing run of hashes, before the rules
+        # that rewrite the heading text so a closing run is still at the end of the line
+        text = re.sub(
+            r"^#{1,6}(?:[ \t]+(.*?))??(?:[ \t]+#+)?[ \t]*(?=\r?$)",
+            r"\1",
+            text,
+            flags=re.MULTILINE,
+        )
+        # Images and links, keeping the alt text or label. The label may hold one
+        # level of brackets and the URL one of parentheses (``wiki/Python_(language)``);
+        # a URL with an unbalanced parenthesis ends at the first ``)``.
         if self._strip_urls:
-            text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
-        # Inline code
-        text = re.sub(r"`([^`]+)`", r"\1", text)
+            text = re.sub(
+                r"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\](?:\((?:[^()]|\([^()]*\))*\)|\([^)]*\))",
+                r"\1",
+                text,
+            )
         # Strikethrough, with the space before it so the words around it still join
         text = re.sub(r"[ \t]?~~(?=\S).+?(?<=\S)~~", "", text)
         # Horizontal rules (---, ***, * * *), before list bullets so a spaced one
@@ -76,8 +110,8 @@ class StripMarkdown:
         text = re.sub(r"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$\n?", "", text, flags=re.MULTILINE)
         # List bullets (-, +, *) at any indent, since nested items are indented
         text = re.sub(r"^([ \t]*)[-+*][ \t]+(?=\S)", r"\1", text, flags=re.MULTILINE)
-        # Content asterisks: escaped (\*) or between digits (2*3, 2**3)
-        text = re.sub(r"\\\*|(?<=\d)\*+(?=\d)", lambda m: _STAR * m.group(0).count("*"), text)
+        # Content asterisks between digits (2*3, 2**3)
+        text = re.sub(r"(?<=\d)\*+(?=\d)", lambda m: _STAR * len(m[0]), text)
         # Bold+italic ***text*** or ___text___
         text = re.sub(r"\*{3}(.+?)\*{3}", r"\1", text)
         text = re.sub(r"_{3}(.+?)_{3}", r"\1", text)
@@ -88,11 +122,8 @@ class StripMarkdown:
         # asterisk ("Press * then #") is not an opener or a closer.
         text = re.sub(r"\*(?=\S)(.+?)(?<=\S)\*", r"\1", text)
         text = re.sub(r"\b_(.+?)_\b", r"\1", text)
-        # ATX headers (# ## ### etc.)
-        text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
-        # Blockquotes
-        text = re.sub(r"^>\s?", "", text, flags=re.MULTILINE)
-        return text.replace(_STAR, "*")
+        text = text.replace(_STAR, "*")
+        return re.sub(rf"{_CODE_OPEN}(\d+){_CODE_CLOSE}", lambda m: codes[int(m.group(1))], text)
 
 
 strip_markdown = StripMarkdown()

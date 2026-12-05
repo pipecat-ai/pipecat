@@ -1,8 +1,7 @@
 name: Update Documentation on PR Merge
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
     # Everything shipped in the package is in scope, named as exclusions so a new
     # directory is covered the day it appears rather than when someone remembers
@@ -18,10 +17,37 @@ on:
         type: string
 
 jobs:
+  # claude-code-action rejects push events, so a push only finds the PR that
+  # produced the commit and dispatches this workflow with its number; the
+  # update itself always runs as workflow_dispatch. Direct pushes to main with
+  # no PR resolve to nothing and dispatch nothing. A workflow_dispatch started
+  # with GITHUB_TOKEN still triggers a run.
+  dispatch:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    steps:
+      - name: Dispatch update for the merged PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          NUMBER=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null)][0].number // empty')
+          if [ -z "$NUMBER" ]; then
+            echo "No merged PR produced $SHA; nothing to document."
+            exit 0
+          fi
+          echo "Dispatching the docs update for PR #$NUMBER."
+          gh workflow run update-docs.yml --repo "$REPO" --ref main -f pr_number="$NUMBER"
+
   update-docs:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event.pull_request.merged == true
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -34,7 +60,7 @@ jobs:
     steps:
       - name: Generate app token
         id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.DOCS_BOT_APP_ID }}
           private-key: ${{ secrets.DOCS_BOT_PRIVATE_KEY }}
@@ -65,11 +91,7 @@ jobs:
       - name: Resolve PR number
         id: pr
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "number=${{ inputs.pr_number }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "number=${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
-          fi
+          echo "number=${{ inputs.pr_number }}" >> "$GITHUB_OUTPUT"
 
       - name: Determine assignee
         id: assignee
@@ -97,12 +119,15 @@ jobs:
           fi
 
       - name: Update documentation
-        uses: anthropics/claude-code-action@aa8a7738e48bf30a40ee499ce818bef081c5ab5e # v1.0.257
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         env:
           DOCS_TOKEN: ${{ steps.app-token.outputs.token }}
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # The dispatch job starts this run with GITHUB_TOKEN, so the action
+          # sees github-actions[bot] as the actor and refuses it unless allowed.
+          allowed_bots: "github-actions"
           prompt: |
             You are updating documentation for the pipecat-ai/docs repository based on
             changes merged in PR #${{ steps.pr.outputs.number }} of pipecat-ai/pipecat.
@@ -265,10 +290,13 @@ jobs:
         id: review
         if: steps.draft.outputs.changed == 'true'
         continue-on-error: true
-        uses: anthropics/claude-code-action@aa8a7738e48bf30a40ee499ce818bef081c5ab5e # v1.0.257
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          # The dispatch job starts this run with GITHUB_TOKEN, so the action
+          # sees github-actions[bot] as the actor and refuses it unless allowed.
+          allowed_bots: "github-actions"
           prompt: |
             Review the docs update written for PR #${{ steps.pr.outputs.number }} of
             pipecat-ai/pipecat. Read `.claude/skills/update-docs/REVIEW.md` and follow it,

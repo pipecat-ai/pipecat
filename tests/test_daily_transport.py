@@ -143,6 +143,41 @@ async def test_on_dialin_ready_reports_http_error_and_ready_event():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        "sip:test@example.com",
+        {"provider": "signalwire", "sipEndpoint": "sip:test@example.com"},
+    ],
+)
+async def test_on_dialin_ready_accepts_string_and_mapping(data):
+    transport = _make_dialin_transport()
+    transport._handle_dialin_ready = AsyncMock()
+    transport._call_event_handler = AsyncMock()
+
+    await transport._on_dialin_ready(data)
+
+    transport._handle_dialin_ready.assert_awaited_once_with("sip:test@example.com")
+    transport._call_event_handler.assert_awaited_once_with(
+        "on_dialin_ready", "sip:test@example.com"
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_dialin_ready_reports_missing_sip_endpoint():
+    transport = _make_dialin_transport()
+    transport._handle_dialin_ready = AsyncMock()
+    transport._call_event_handler = AsyncMock()
+    transport._on_error = AsyncMock()
+
+    await transport._on_dialin_ready({"provider": "signalwire"})
+
+    transport._handle_dialin_ready.assert_not_awaited()
+    transport._call_event_handler.assert_not_awaited()
+    transport._on_error.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_on_dialin_ready_reports_timeout():
     transport = _make_dialin_transport()
     transport._on_error = AsyncMock()
@@ -197,6 +232,7 @@ def _make_session_client(*, dial_out: str = "", dial_in: str = ""):
 
     client._client.send_dtmf = MagicMock(side_effect=_complete)
     client._client.sip_refer = MagicMock(side_effect=_complete)
+    client._client.sip_call_transfer = MagicMock(side_effect=_complete)
     return client
 
 
@@ -331,6 +367,28 @@ async def test_failing_callback_keeps_daily_events_flowing():
     next_event.assert_awaited_once_with({"id": "caller"})
     assert not task.done()
     task.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, settings",
+    [
+        ("send_dtmf", {"tones": "1"}),
+        ("sip_refer", {"toEndPoint": "sip:agent@example.com"}),
+        ("sip_call_transfer", {"toEndPoint": "+15551234567"}),
+    ],
+)
+async def test_reused_settings_follow_the_current_session(method, settings):
+    client = _make_session_client(dial_in="first-session")
+
+    assert await getattr(client, method)(settings) is None
+    client._dial_in_session_id = "second-session"
+    assert await getattr(client, method)(settings) is None
+
+    assert "sessionId" not in settings
+    first, second = getattr(client._client, method).call_args_list
+    assert first.args[0]["sessionId"] == "first-session"
+    assert second.args[0]["sessionId"] == "second-session"
 
 
 @pytest.mark.asyncio

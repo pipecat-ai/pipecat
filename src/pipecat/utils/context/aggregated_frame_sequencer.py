@@ -564,8 +564,11 @@ class AggregatedFrameSequencer:
             active.includes_inter_frame_spaces if active else False
         )
 
-        frame_text = active.tracker.get_word_for_frame() if (active and active.tracker) else word
-        raw_text = active.tracker.get_llm_consumed() if (active and active.tracker) else None
+        strip = not slot_ifs
+        frame_text = (
+            active.tracker.get_word_for_frame(strip) if (active and active.tracker) else word
+        )
+        raw_text = active.tracker.get_llm_consumed(strip) if (active and active.tracker) else None
         suppress = active.tracker.suppress_in_context() if (active and active.tracker) else False
         emit_context_id = active.context_id if active else context_id
 
@@ -647,7 +650,9 @@ class AggregatedFrameSequencer:
                 break  # spoken but not yet complete — wait
         return frames
 
-    def force_complete(self, context_id: str, last_word_pts: int) -> list[Frame]:
+    def force_complete(
+        self, context_id: str, last_word_pts: int, *, emit_remaining: bool = True
+    ) -> list[Frame]:
         """Force-complete a context's incomplete spoken slots and flush skipped frames.
 
         Called at the end of an audio context to handle TTS providers that silently drop
@@ -668,6 +673,9 @@ class AggregatedFrameSequencer:
             context_id: The audio context that has ended.
             last_word_pts: PTS of the last received word frame, used as the PTS for
                 force-completed frames and forwarded to :meth:`flush`.
+            emit_remaining: Whether to emit the remaining unspoken text. False when
+                the context produced no audio, so none of its text was spoken: the
+                slots are completed without emitting their text.
 
         Returns:
             Combined list of TTSTextFrames (for incomplete spoken slots),
@@ -680,8 +688,15 @@ class AggregatedFrameSequencer:
         for slot in self._slots:
             if slot.spoken and not slot.complete and slot.context_id == context_id:
                 if slot.tracker:
-                    remaining_text = slot.tracker.get_remaining_tts_text()
-                    raw_remaining = slot.tracker.get_remaining_llm_text()
+                    # Words that carry their own spacing get no space put before
+                    # them, so the rest of the text brings the one it starts with.
+                    strip = not slot.includes_inter_frame_spaces
+                    remaining_text = slot.tracker.get_remaining_tts_text(strip=strip).rstrip()
+                    raw_remaining = slot.tracker.get_remaining_llm_text(strip=strip)
+                    if raw_remaining is not None:
+                        raw_remaining = raw_remaining.rstrip()
+                    if not remaining_text.strip():
+                        remaining_text = ""
                     # The words left, not the markup the service was sent for its
                     # tags, are what the LLM's text has to hold, read without its
                     # own tags.
@@ -696,9 +711,14 @@ class AggregatedFrameSequencer:
                             f"does not contain remaining_text {repr(remaining_text)}, discarding"
                         )
                         raw_remaining = None
+                    if remaining_text and not emit_remaining:
+                        logger.warning(
+                            f"{self._name} context {context_id} produced no audio, "
+                            f"dropping unspoken text {repr(remaining_text)}"
+                        )
                     # A slot that is only tags, such as a sound, has LLM text and
                     # nothing left to say.
-                    if remaining_text or raw_remaining:
+                    elif remaining_text or raw_remaining:
                         logger.debug(
                             f"{self._name} force-completing slot with remaining text "
                             f"{repr(remaining_text)}"

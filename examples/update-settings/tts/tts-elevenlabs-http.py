@@ -71,7 +71,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             settings=ElevenLabsHttpTTSService.Settings(
                 voice=os.getenv(
                     "ELEVENLABS_VOICE_ID",
-                    "Xb7hH8MSUJpSbSDYk0k2",
+                    "BFd5oBc2DDna33pSi4Gf",
                 )
             ),
             aiohttp_session=session,

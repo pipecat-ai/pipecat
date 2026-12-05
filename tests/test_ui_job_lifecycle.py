@@ -21,6 +21,7 @@ import warnings
 from unittest.mock import AsyncMock, MagicMock
 
 from pipecat.bus.messages import (
+    BusJobRequestMessage,
     BusJobResponseMessage,
     BusJobStreamEndMessage,
     BusJobUpdateMessage,
@@ -707,6 +708,63 @@ class TestBaseUIWorkerJobGroups(unittest.IsolatedAsyncioTestCase):
                 "BusUIJobGroupCompletedMessage",
             ],
         )
+
+
+class TestJobGroupCancelledWhileDispatching(unittest.IsolatedAsyncioTestCase):
+    """A requester cancelled while its group is being dispatched leaves the client consistent."""
+
+    async def _cancel_while_sending(self, worker, blocked_type) -> list[type]:
+        """Cancel a job group's requester while a ``blocked_type`` message is being sent.
+
+        Returns the types of the messages the worker sent.
+        """
+        sent: list[type] = []
+        sending = asyncio.Event()
+
+        async def _ready(names):
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(True)
+            return fut
+
+        async def _send(message):
+            sent.append(type(message))
+            if isinstance(message, blocked_type):
+                sending.set()
+                await asyncio.Event().wait()
+
+        worker._wait_workers_ready = _ready  # type: ignore[method-assign]
+        worker.send_bus_message = _send  # type: ignore[method-assign]
+
+        async def ask():
+            async with worker.job_group("w1"):
+                pass
+
+        task = asyncio.create_task(ask())
+        await asyncio.wait_for(sending.wait(), timeout=2.0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+        return sent
+
+    async def test_cancelled_while_requesting_completes_an_announced_group(self):
+        for make in (_make_solo_worker, _make_solo_base_worker):
+            with self.subTest(worker=make.__name__):
+                worker = await make()
+                sent = await self._cancel_while_sending(worker, BusJobRequestMessage)
+
+                self.assertEqual(worker.job_groups, {})
+                group_messages = [t for t in sent if t.__name__.startswith("BusUIJobGroup")]
+                self.assertEqual(
+                    group_messages, [BusUIJobGroupStartedMessage, BusUIJobGroupCompletedMessage]
+                )
+
+    async def test_cancelled_while_announcing_leaves_no_group(self):
+        for make in (_make_solo_worker, _make_solo_base_worker):
+            with self.subTest(worker=make.__name__):
+                worker = await make()
+                await self._cancel_while_sending(worker, BusUIJobGroupStartedMessage)
+
+                self.assertEqual(worker.job_groups, {})
 
 
 if __name__ == "__main__":

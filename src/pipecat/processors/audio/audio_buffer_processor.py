@@ -16,7 +16,12 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-from pipecat.audio.utils import create_stream_resampler, interleave_stereo_audio, mix_audio
+from pipecat.audio.utils import (
+    create_stream_resampler,
+    interleave_stereo_audio,
+    mix_audio,
+    mix_channels,
+)
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
     AudioBufferStopRecordingFrame,
@@ -28,6 +33,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     OutputAudioRawFrame,
     StartFrame,
+    UserMuteStoppedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -241,6 +247,8 @@ class AudioBufferProcessor(FrameProcessor):
             return
         self._recording = True
         self._reset_recording()
+        await self._input_resampler.reset()
+        await self._output_resampler.reset()
         await self._call_event_handler("on_recording_started")
 
     async def stop_recording(self):
@@ -299,8 +307,14 @@ class AudioBufferProcessor(FrameProcessor):
             self._user_speaking = False
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
+            # No bot audio arrives between replies, so each reply starts the
+            # resampler clean instead of with the end of the previous one.
+            await self._output_resampler.reset()
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
+        elif isinstance(frame, UserMuteStoppedFrame):
+            # Likewise for user audio, which doesn't arrive while the user is muted.
+            await self._input_resampler.reset()
 
         resampled = None
         if isinstance(frame, InputAudioRawFrame):
@@ -590,13 +604,11 @@ class AudioBufferProcessor(FrameProcessor):
             self._sync_buffer_to_position(self._bot_audio_buffer, target_len)
 
     async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        return await self._input_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._input_resampler.resample(audio, frame.sample_rate, self._sample_rate)
 
     async def _resample_output_audio(self, frame: OutputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        return await self._output_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._output_resampler.resample(audio, frame.sample_rate, self._sample_rate)

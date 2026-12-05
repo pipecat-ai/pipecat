@@ -17,7 +17,7 @@ from pipecat.pipeline.worker_observer import WorkerObserver
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import SleepFrame, run_test
-from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.utils.asyncio.task_manager import BaseTaskManager, TaskManager
 
 
 class RecordingObserver(BaseObserver):
@@ -122,6 +122,122 @@ class TestWorkerObserverMemory(unittest.IsolatedAsyncioTestCase):
         await worker_observer.cleanup()
 
 
+class SetupRecordingObserver(BaseObserver):
+    """Records its setups, and whether it was set up when each text frame arrived."""
+
+    def __init__(self, *, hold_setup: bool = False, fail_setup: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.fail_setup = fail_setup
+        self.setup_calls = 0
+        self.setup_started = asyncio.Event()
+        self.finish_setup = asyncio.Event()
+        if not hold_setup:
+            self.finish_setup.set()
+        self.is_set_up = False
+        self.set_up_when_pushed: list[bool] = []
+
+    async def setup(self, task_manager: BaseTaskManager):
+        await super().setup(task_manager)
+        self.setup_calls += 1
+        self.setup_started.set()
+        await self.finish_setup.wait()
+        if self.fail_setup:
+            raise RuntimeError("setup failed")
+        self.is_set_up = True
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, TextFrame):
+            self.set_up_when_pushed.append(self.is_set_up)
+
+
+class TestWorkerObserverRuntimeSetup(unittest.IsolatedAsyncioTestCase):
+    """An observer added after setup is set up on its own proxy task."""
+
+    async def asyncSetUp(self):
+        self.task_manager = TaskManager()
+        self.worker_observer = WorkerObserver()
+        await self.worker_observer.setup(self.task_manager)
+        self.addAsyncCleanup(self.worker_observer.cleanup)
+
+    async def _push_text(self):
+        source = IdentityFilter()
+        await self.worker_observer.on_push_frame(
+            FramePushed(
+                source=source,
+                destination=source,
+                frame=TextFrame("hello"),
+                direction=FrameDirection.DOWNSTREAM,
+                timestamp=0,
+            )
+        )
+
+    async def _wait_for_proxies(self):
+        queues = (proxy.queue.join() for proxy in self.worker_observer._proxies.values())
+        await asyncio.wait_for(asyncio.gather(*queues), timeout=1.0)
+
+    async def test_an_observer_is_set_up_before_its_events(self):
+        observer = SetupRecordingObserver(hold_setup=True)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await asyncio.wait_for(observer.setup_started.wait(), timeout=1.0)
+        self.assertEqual(observer.set_up_when_pushed, [])
+
+        observer.finish_setup.set()
+        await self._wait_for_proxies()
+        self.assertEqual(observer.set_up_when_pushed, [True])
+        self.assertIs(observer.task_manager, self.task_manager)
+
+    async def test_an_observer_that_fails_setup_keeps_receiving_frames(self):
+        observer = SetupRecordingObserver(fail_setup=True)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await self._wait_for_proxies()
+        self.assertEqual(observer.set_up_when_pushed, [False])
+
+    async def test_removing_an_observer_cancels_its_setup(self):
+        observer = SetupRecordingObserver(hold_setup=True)
+        self.worker_observer.add_observer(observer)
+        await asyncio.wait_for(observer.setup_started.wait(), timeout=1.0)
+        await self.worker_observer.remove_observer(observer)
+        self.assertFalse(observer.is_set_up)
+        self.assertFalse(self.task_manager.current_tasks())
+
+    async def test_an_observer_added_twice_is_set_up_once(self):
+        observer = SetupRecordingObserver()
+        self.worker_observer.add_observer(observer)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await self._wait_for_proxies()
+        self.assertEqual(observer.setup_calls, 1)
+        self.assertEqual(observer.set_up_when_pushed, [True])
+        self.assertEqual(len(self.task_manager.current_tasks()), 1)
+
+    async def test_an_observer_added_again_after_removal_is_set_up_again(self):
+        observer = SetupRecordingObserver()
+        self.worker_observer.add_observer(observer)
+        await self._wait_for_proxies()
+        await self.worker_observer.remove_observer(observer)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await self._wait_for_proxies()
+        self.assertEqual(observer.setup_calls, 2)
+        self.assertEqual(observer.set_up_when_pushed, [True])
+
+    async def test_an_observer_listed_twice_is_set_up_once(self):
+        observer = SetupRecordingObserver()
+        observers = [observer, observer]
+        task_manager = TaskManager()
+        worker_observer = WorkerObserver(observers=observers)
+        await worker_observer.setup(task_manager)
+        self.addAsyncCleanup(worker_observer.cleanup)
+        worker_observer.add_observer(SetupRecordingObserver())
+
+        self.assertEqual(observer.setup_calls, 1)
+        self.assertEqual(len(task_manager.current_tasks()), 2)
+        # The list passed in is the caller's, so it is left as it was.
+        self.assertEqual(observers, [observer, observer])
+
+
 class CleanupRecordingObserver(BaseObserver):
     """Records its cleanup and fires an event for every text frame."""
 
@@ -190,6 +306,30 @@ class TestWorkerObserverShutdown(unittest.IsolatedAsyncioTestCase):
         await worker_observer.cleanup()
 
         self.assertTrue(later.cleaned_up)
+
+
+class RaisingObserver(BaseObserver):
+    def __init__(self):
+        super().__init__(observe_every_push=False)
+        self.texts: list[str] = []
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, TextFrame):
+            self.texts.append(data.frame.text)
+            if len(self.texts) == 1:
+                raise RuntimeError("observer failed")
+
+
+class TestWorkerObserverErrors(unittest.IsolatedAsyncioTestCase):
+    async def test_an_observer_that_raises_keeps_receiving_frames(self):
+        observer = RaisingObserver()
+        await run_test(
+            IdentityFilter(),
+            frames_to_send=[TextFrame("one"), TextFrame("two"), SleepFrame(sleep=0.1)],
+            expected_down_frames=[TextFrame, TextFrame],
+            observers=[observer],
+        )
+        self.assertEqual(observer.texts, ["one", "two"])
 
 
 if __name__ == "__main__":

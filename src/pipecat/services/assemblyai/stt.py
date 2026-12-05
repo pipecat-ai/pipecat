@@ -34,6 +34,7 @@ from pipecat.frames.frames import (
     StartFrame,
     STTMetadataFrame,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -51,6 +52,7 @@ from .models import (
     AssemblyAIConnectionParams,
     BaseMessage,
     BeginMessage,
+    SpeakerRevisionMessage,
     SpeechStartedMessage,
     TerminationMessage,
     TurnMessage,
@@ -64,17 +66,39 @@ MAX_AGENT_CONTEXT_CHARS = 1500
 # Model-name prefixes shared by every Universal-3 Pro streaming variant, all of
 # which expose the full U3 Pro feature set: built-in turn detection, prompting,
 # continuous partials, interruption_delay, context carryover, and voice focus.
-# universal-3-6-pro and universal-3-5-pro share that feature set; 3.6 covers 32
-# declared languages against 3.5's 19.
-U3_PRO_MODEL_PREFIXES = ("u3-rt-pro", "universal-3-5-pro", "universal-3-6-pro")
+# universal-3-5-pro, universal-3-6-pro and assemblyai-stt-3-7-realtime-agent share
+# that feature set; 3.6 and 3.7 cover 32 declared languages against 3.5's 19.
+U3_PRO_MODEL_PREFIXES = (
+    "u3-rt-pro",
+    "universal-3-5-pro",
+    "universal-3-6-pro",
+    "assemblyai-stt-3-7-realtime-agent",
+)
+
+# Model-name prefixes of the speech models that accept ``mode="manual"``, where
+# the client ends every turn with ForceEndpoint. The server rejects manual mode
+# for any other model with error 3006.
+MANUAL_MODE_MODEL_PREFIXES = ("assemblyai-stt-3-7-realtime-agent",)
+
+# Shortest audio chunk AssemblyAI accepts. A shorter one closes the session with
+# error 3007.
+MIN_AUDIO_CHUNK_MS = 20
 
 # Settings AssemblyAI accepts in an ``UpdateConfiguration`` message, so changing
 # them applies to the live session. Every other setting is a connect-time query
 # parameter and only takes effect on a new connection.
 HOT_UPDATABLE_SETTINGS = frozenset({"agent_context", "language_codes"})
 
-# Longest declared-language list the streaming API accepts. The Sync API sets no
-# such limit, so it prepares its codes without a cap.
+# Settings applied locally to the transcripts AssemblyAI returns; never sent.
+LOCAL_SETTINGS = frozenset({"speaker_format"})
+
+# Labels AssemblyAI gives a turn whose speaker is not assigned yet.
+UNASSIGNED_SPEAKER_LABELS = frozenset({"PENDING", "UNKNOWN"})
+
+# Longest declared-language list the streaming API accepts, on every U3 Pro model
+# including Universal-3.6 Pro. AssemblyAI's docs don't state it, but the server
+# rejects a longer list with error 3006 and closes the session. The Sync API sets
+# no such limit, so it prepares its codes without a cap.
 MAX_LANGUAGE_CODES = 10
 
 
@@ -82,10 +106,11 @@ def is_u3_pro_model(model: str | None | NotGiven) -> bool:
     """Return whether a model name is a Universal-3 Pro streaming variant.
 
     Matches the ``u3-rt-pro`` family (``u3-rt-pro``, ``u3-rt-pro-beta-1``, and
-    any ``u3-rt-pro-*`` variant) and the ``universal-3-5-pro`` /
+    any ``u3-rt-pro-*`` variant), the ``universal-3-5-pro`` /
     ``universal-3-6-pro`` releases (and any ``universal-3-5-pro-*`` /
-    ``universal-3-6-pro-*`` variant) so U3 Pro-only features are gated on the
-    whole family rather than a single exact string.
+    ``universal-3-6-pro-*`` variant), and ``assemblyai-stt-3-7-realtime-agent``,
+    so U3 Pro-only features are gated on the whole family rather than a single
+    exact string.
 
     Args:
         model: The model identifier. Accepts the ``Settings.model`` union
@@ -96,6 +121,43 @@ def is_u3_pro_model(model: str | None | NotGiven) -> bool:
         True if ``model`` is a U3 Pro family model.
     """
     return isinstance(model, str) and model.startswith(U3_PRO_MODEL_PREFIXES)
+
+
+def is_manual_mode_model(model: str | None | NotGiven) -> bool:
+    """Return whether a model name accepts ``mode="manual"``.
+
+    Args:
+        model: The model identifier. Anything that is not a matching string
+            returns False.
+
+    Returns:
+        True if ``model`` supports manual turn detection.
+    """
+    return isinstance(model, str) and model.startswith(MANUAL_MODE_MODEL_PREFIXES)
+
+
+def _uses_manual_mode(settings: "AssemblyAISTTSettings", vad_force_turn_endpoint: bool) -> bool:
+    """Return whether a session with these settings runs in manual mode.
+
+    An explicit ``mode="manual"`` always does. With ``mode`` unset, Pipecat mode
+    uses manual mode on a model that supports it, except with speaker labels,
+    where the server keeps its own turn detection.
+
+    Args:
+        settings: The service settings.
+        vad_force_turn_endpoint: Whether Pipecat's VAD ends turns.
+
+    Returns:
+        True if the session should be opened with ``mode="manual"``.
+    """
+    if settings.mode == "manual":
+        return True
+    return bool(
+        vad_force_turn_endpoint
+        and settings.mode is None
+        and is_manual_mode_model(settings.model)
+        and not settings.speaker_labels
+    )
 
 
 def map_language_from_assemblyai(language_code: str) -> Language:
@@ -240,7 +302,24 @@ class AssemblyAISTTSettings(STTSettings):
             without reconnecting; pass an empty list to clear steering back to the
             model default. Defaults to None (not sent; no steering).
         format_turns: Whether to format transcript turns.
-        speaker_labels: Enable speaker diarization.
+        speaker_labels: Enable speaker diarization. Final transcripts carry
+            AssemblyAI's speaker label (e.g. ``"A"``, ``"B"``) as ``speaker.label``;
+            interim transcripts, and turns whose speaker is not assigned yet, have
+            none. Labels AssemblyAI later revises are not applied to frames
+            already sent.
+        max_speakers: Hard cap on the number of speaker labels, an integer in
+            [1, 10]. Once the cap is reached, further speakers are merged into
+            the closest existing label rather than given a new one, so leave a
+            little headroom above the number of speakers expected; a cap set too
+            high can over-split a single speaker. Only used when
+            ``speaker_labels`` is enabled. Defaults to None (not sent).
+        speaker_format: Optional format string for diarized transcripts. Use ``{speaker}`` for the
+            speaker label, ``{text}`` for the transcript text, and ``{speaker_number}`` for the
+            speaker's order of first appearance in the session (``1``, ``2``, ...), e.g.
+            ``"{speaker}: {text}"``. If None, transcript text is not modified. Applied locally, so
+            changing it does not reconnect.
+        filter_profanity: Replace profanity in transcribed text with asterisks.
+            Defaults to None (not sent; the server leaves text unfiltered).
         vad_threshold: VAD confidence threshold (0.0–1.0) for classifying
             audio frames as silence. Only applicable to U3 Pro models.
         domain: Optional domain for specialized recognition modes. For example,
@@ -279,7 +358,28 @@ class AssemblyAISTTSettings(STTSettings):
             turn-finalization latency. One of "min_latency", "balanced", or
             "max_accuracy". Only applicable to U3 Pro models; the server defaults
             to "balanced" and rejects this parameter for other models. Defaults
-            to None (not sent).
+            to None (not sent, unless Pipecat mode picks "manual" as below).
+
+            "manual" turns AssemblyAI's turn detection off so Pipecat decides
+            where each turn ends: at every VAD stop the service sends its buffered
+            audio and a ``ForceEndpoint``, and AssemblyAI answers with exactly one
+            final for the turn, empty when nothing was said since the last one.
+            Pauses shorter than the VAD's ``stop_secs`` don't end the turn,
+            so entities such as phone numbers stay in one final. Without a
+            ``ForceEndpoint``, the server ends a turn only after
+            ``max_turn_silence`` of silence (10000 ms by default in this mode) or
+            60 seconds of speech; ``min_turn_silence`` ends no turns, so leave it
+            unset. See
+            https://www.assemblyai.com/docs/streaming/turn-detection#manual-mode.
+
+            With ``vad_force_turn_endpoint=True`` and ``mode`` unset, the service
+            uses "manual" on its own with the assemblyai-stt-3-7-realtime-agent
+            model, unless ``speaker_labels`` is on. Set a preset to keep
+            AssemblyAI's turn detection running under the VAD's ``ForceEndpoint``.
+            Setting "manual" explicitly requires ``vad_force_turn_endpoint=True``
+            and that model, and doesn't support ``speaker_labels`` yet. Manual
+            mode is decided at construction: an update can leave it (a preset, a
+            model without it, or ``speaker_labels``), but not enter it.
     """
 
     formatted_finals: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -298,6 +398,9 @@ class AssemblyAISTTSettings(STTSettings):
     language_codes: list[Language] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     format_turns: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     speaker_labels: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    max_speakers: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    filter_profanity: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     domain: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     continuous_partials: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -308,7 +411,7 @@ class AssemblyAISTTSettings(STTSettings):
         default_factory=lambda: NOT_GIVEN
     )
     voice_focus_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    mode: Literal["min_latency", "balanced", "max_accuracy"] | None | NotGiven = field(
+    mode: Literal["min_latency", "balanced", "max_accuracy", "manual"] | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
 
@@ -371,12 +474,16 @@ class AssemblyAISTTService(WebsocketSTTService):
                     Will be removed in 2.0.0.
 
             vad_force_turn_endpoint: Controls turn detection mode.
-                When True (Pipecat mode, default): Forces AssemblyAI to return finals ASAP
-                so Pipecat's turn detection (e.g., Smart Turn) decides when the user is done.
-                - min_turn_silence defaults to 100ms (user can override)
-                - max_turn_silence is ALWAYS set equal to min_turn_silence
-                - VAD stop sends ForceEndpoint as ceiling
-                - No UserStarted/StoppedSpeakingFrame emitted from STT
+                When True (Pipecat mode, default): Pipecat's turn detection (e.g., Smart
+                Turn) decides when the user is done, and each VAD stop sends a
+                ForceEndpoint. No UserStarted/StoppedSpeakingFrame is emitted from STT.
+                - On assemblyai-stt-3-7-realtime-agent with ``mode`` unset, the session
+                  uses ``mode="manual"``: AssemblyAI ends no turns on its own, each VAD
+                  stop's ForceEndpoint ends the turn, and the turn silence values are
+                  left to the server.
+                - Otherwise AssemblyAI returns finals ASAP and the ForceEndpoint is the
+                  ceiling: min_turn_silence defaults to 100ms (user can override) and
+                  max_turn_silence is ALWAYS set equal to it.
                 When False (AssemblyAI turn detection mode, U3 Pro models only): AssemblyAI's model
                 controls turn endings using built-in turn detection.
                 - Uses AssemblyAI API defaults for all parameters (unless user explicitly sets them)
@@ -389,9 +496,11 @@ class AssemblyAISTTService(WebsocketSTTService):
                 interruption; a user-supplied ``user_turn_strategies`` overrides the
                 recommendation and this setting with it. Defaults to True.
             speaker_format: Optional format string for speaker labels when diarization is enabled.
-                Use {speaker} for speaker label and {text} for transcript text.
-                Example: "<{speaker}>{text}</{speaker}>" or "{speaker}: {text}"
-                If None, transcript text is not modified. Defaults to None.
+
+                .. deprecated:: 1.16.0
+                    Use ``settings=AssemblyAISTTService.Settings(speaker_format=...)``
+                    instead. Will be removed in 2.0.0.
+
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
             ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
@@ -400,7 +509,7 @@ class AssemblyAISTTService(WebsocketSTTService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="universal-3-6-pro",
+            model="assemblyai-stt-3-7-realtime-agent",
             language=Language.EN,
             formatted_finals=True,
             word_finalization_max_wait_time=None,
@@ -414,6 +523,9 @@ class AssemblyAISTTService(WebsocketSTTService):
             language_codes=None,
             format_turns=True,
             speaker_labels=None,
+            max_speakers=None,
+            speaker_format=None,
+            filter_profanity=None,
             vad_threshold=None,
             domain=None,
             continuous_partials=True,
@@ -429,6 +541,12 @@ class AssemblyAISTTService(WebsocketSTTService):
         if language is not None:
             self._warn_init_param_moved_to_settings("language", "language")
             default_settings.language = language
+
+        if speaker_format is not None:
+            self._warn_init_param_moved_to_settings(
+                "speaker_format", "speaker_format", deprecated_since="1.16.0"
+            )
+            default_settings.speaker_format = speaker_format
 
         # 3. Apply connection_params overrides (deprecated) — only if settings not provided
         if connection_params is not None:
@@ -465,7 +583,7 @@ class AssemblyAISTTService(WebsocketSTTService):
                 f"AssemblyAI turn detection mode (vad_force_turn_endpoint=False) requires "
                 f"a U3 Pro model for SpeechStarted support. Either set "
                 f"vad_force_turn_endpoint=True for {default_settings.model}, "
-                f"or use model='universal-3-6-pro'."
+                f"or use model='assemblyai-stt-3-7-realtime-agent'."
             )
 
         if not is_u3_pro and default_settings.prompt is not None:
@@ -523,6 +641,25 @@ class AssemblyAISTTService(WebsocketSTTService):
                 "(to 'near-field' or 'far-field')."
             )
 
+        if default_settings.mode == "manual":
+            if not is_manual_mode_model(default_settings.model):
+                raise ValueError(
+                    f"mode='manual' is only supported with the "
+                    f"{', '.join(MANUAL_MODE_MODEL_PREFIXES)} model, not "
+                    f"'{default_settings.model}'."
+                )
+            if not vad_force_turn_endpoint:
+                # Nothing would send ForceEndpoint, so turns would only end after
+                # max_turn_silence.
+                raise ValueError(
+                    "mode='manual' requires vad_force_turn_endpoint=True: Pipecat's VAD "
+                    "ends each turn with a ForceEndpoint."
+                )
+            if default_settings.speaker_labels:
+                # The server applies its speaker-label turn defaults instead of
+                # manual mode.
+                raise ValueError("mode='manual' can't be combined with speaker_labels yet.")
+
         # mode (latency/accuracy preset) is U3 Pro-only; the server rejects it
         # for other models.
         if not is_u3_pro and default_settings.mode is not None:
@@ -569,8 +706,11 @@ class AssemblyAISTTService(WebsocketSTTService):
                 "such as [Language.ES] declares one language)."
             )
 
-        # 6. Configure pipecat turn mode (mutates default_settings)
-        if vad_force_turn_endpoint:
+        # 6. Configure pipecat turn mode (mutates default_settings). Manual mode
+        # leaves the turn silences to the server: max_turn_silence is its only
+        # turn end, a fallback for when no ForceEndpoint arrives.
+        manual_mode = _uses_manual_mode(default_settings, vad_force_turn_endpoint)
+        if vad_force_turn_endpoint and not manual_mode:
             self._configure_pipecat_turn_mode(default_settings, is_u3_pro)
 
         super().__init__(
@@ -583,14 +723,13 @@ class AssemblyAISTTService(WebsocketSTTService):
         self._api_key = api_key
         self._api_endpoint_base_url = api_endpoint_base_url
         self._vad_force_turn_endpoint = vad_force_turn_endpoint
+        self._manual_mode = manual_mode
         self._should_interrupt = should_interrupt
-        self._speaker_format = speaker_format
 
         # Init-only audio config (not runtime-updatable)
         self._encoding = encoding
 
         self._termination_event = asyncio.Event()
-        self._connected = False
 
         self._receive_task = None
 
@@ -625,9 +764,11 @@ class AssemblyAISTTService(WebsocketSTTService):
         - end_of_turn_confidence_threshold: not set (API default)
 
         universal-streaming-*:
-        - end_of_turn_confidence_threshold=0.0 (disable semantic turn detection)
+        - end_of_turn_confidence_threshold=1.0 (a turn ends on silence alone)
         - min_turn_silence=160
         - max_turn_silence: not set (API default)
+
+        Not called in manual mode, which leaves the settings as given.
 
         Args:
             settings: The settings to configure in place.
@@ -687,7 +828,8 @@ class AssemblyAISTTService(WebsocketSTTService):
         Most settings are connection-time WebSocket query parameters, so changing
         them reconnects. The fields in ``HOT_UPDATABLE_SETTINGS`` are the
         exception: they are applied live via an ``UpdateConfiguration`` message
-        and do not require a reconnect.
+        and do not require a reconnect. ``LOCAL_SETTINGS`` only affect how
+        transcripts are formatted, so they need neither.
 
         Args:
             delta: A settings delta with updated values.
@@ -705,12 +847,42 @@ class AssemblyAISTTService(WebsocketSTTService):
                 logger.warning(f"{self} ignoring language_codes update: {e}")
                 delta = replace(delta, language_codes=NOT_GIVEN)
 
+        # Outside manual mode, the turn silences Pipecat mode configured would
+        # end turns on every short pause, so a session can't enter it here.
+        if delta.mode == "manual" and not self._manual_mode:
+            logger.warning(
+                f"{self} ignoring mode update: switching into 'manual' is only supported "
+                "at construction."
+            )
+            delta = replace(delta, mode=NOT_GIVEN)
+        # An explicit mode="manual" stays, so drop what it can't run with.
+        if self._settings.mode == "manual" and delta.mode in (NOT_GIVEN, "manual"):
+            if delta.speaker_labels:
+                logger.warning(
+                    f"{self} ignoring speaker_labels update: mode='manual' doesn't support it yet."
+                )
+                delta = replace(delta, speaker_labels=NOT_GIVEN)
+            if is_given(delta.model) and not is_manual_mode_model(delta.model):
+                logger.warning(
+                    f"{self} ignoring model update: mode='manual' isn't supported with "
+                    f"'{delta.model}'."
+                )
+                delta = replace(delta, model=NOT_GIVEN)
+
         changed = await super()._update_settings(delta)
 
         if not changed:
             return changed
 
-        if set(changed) - HOT_UPDATABLE_SETTINGS:
+        if self._manual_mode and not _uses_manual_mode(
+            self._settings, self._vad_force_turn_endpoint
+        ):
+            # A preset, a model without manual mode, or speaker labels left it.
+            # Each is a connect-time field, so the reconnect below applies this.
+            self._manual_mode = False
+            self._configure_pipecat_turn_mode(self._settings, is_u3_pro_model(self._settings.model))
+
+        if set(changed) - HOT_UPDATABLE_SETTINGS - LOCAL_SETTINGS:
             # A connect-time-only field changed (they become WS query params,
             # which can only be set when the connection is opened). Reconnect;
             # the new connection's URL re-seeds the hot-updatable fields too.
@@ -802,6 +974,26 @@ class AssemblyAISTTService(WebsocketSTTService):
 
         yield None
 
+    def _min_audio_chunk_bytes(self) -> int:
+        """Return the size of the shortest audio chunk AssemblyAI accepts."""
+        return int(MIN_AUDIO_CHUNK_MS * self.sample_rate * 2 / 1000)
+
+    async def _send_audio_tail(self, websocket):
+        """Send the audio buffered since the last full chunk.
+
+        A tail shorter than the shortest chunk AssemblyAI accepts stays buffered
+        and starts the next chunk. Padding it would insert audio and shift the
+        timestamp of every later word.
+
+        Args:
+            websocket: The open websocket to send on.
+        """
+        if not self._audio_buffer or len(self._audio_buffer) < self._min_audio_chunk_bytes():
+            return
+        tail = bytes(self._audio_buffer)
+        self._audio_buffer.clear()
+        await websocket.send(tail)
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Forward a Pipecat-detected turn end to AssemblyAI as a ForceEndpoint.
 
@@ -811,13 +1003,12 @@ class AssemblyAISTTService(WebsocketSTTService):
         """
         await super().process_frame(frame, direction)
         if isinstance(frame, VADUserStoppedSpeakingFrame):
-            if (
-                self._vad_force_turn_endpoint
-                and self._websocket
-                and self._websocket.state is State.OPEN
-            ):
+            websocket = self._websocket
+            if self._vad_force_turn_endpoint and websocket and websocket.state is State.OPEN:
                 self.request_finalize()
-                await self._websocket.send(json.dumps({"type": "ForceEndpoint"}))
+                # The final covers only the audio sent before the ForceEndpoint.
+                await self._send_audio_tail(websocket)
+                await websocket.send(json.dumps({"type": "ForceEndpoint"}))
 
     @traced_stt
     async def _trace_transcription(self, transcript: str, is_final: bool, language: Language):
@@ -849,6 +1040,8 @@ class AssemblyAISTTService(WebsocketSTTService):
             "language_code": s.language_code,
             "format_turns": s.format_turns,
             "speaker_labels": s.speaker_labels,
+            "max_speakers": s.max_speakers,
+            "filter_profanity": s.filter_profanity,
             "vad_threshold": s.vad_threshold,
             "domain": s.domain,
         }
@@ -862,7 +1055,7 @@ class AssemblyAISTTService(WebsocketSTTService):
             optional_fields["previous_context_n_turns"] = s.previous_context_n_turns
             optional_fields["voice_focus"] = s.voice_focus
             optional_fields["voice_focus_threshold"] = s.voice_focus_threshold
-            optional_fields["mode"] = s.mode
+            optional_fields["mode"] = "manual" if self._manual_mode else s.mode
             # isinstance narrows away None/NOT_GIVEN for the typed clip call.
             if isinstance(s.agent_context, str):
                 optional_fields["agent_context"] = self._clip_agent_context(s.agent_context)
@@ -991,43 +1184,37 @@ class AssemblyAISTTService(WebsocketSTTService):
     async def _disconnect(self):
         """Disconnect from the AssemblyAI service.
 
-        Sends termination message, waits for acknowledgment, and cleans up.
+        On an open connection, sends any buffered audio and a termination
+        message and waits for the acknowledgment. Then stops the receive loop,
+        including a reconnect it has in progress, and closes the websocket.
         """
         await super()._disconnect()
 
-        if not self._connected or not self._websocket:
-            return
-
-        try:
-            self._termination_event.clear()
-
-            if self._websocket.state is State.OPEN:
-                # Send any remaining audio
-                if len(self._audio_buffer) > 0:
-                    await self._websocket.send(bytes(self._audio_buffer))
+        if self._websocket and self._websocket.state is State.OPEN:
+            try:
+                if self._audio_buffer:
+                    # No audio follows the last tail, so a short one is padded
+                    # with silence up to the shortest chunk AssemblyAI accepts.
+                    silence = b"\xff" if self._encoding == "pcm_mulaw" else b"\x00"
+                    tail = bytes(self._audio_buffer).ljust(self._min_audio_chunk_bytes(), silence)
+                    await self._websocket.send(tail)
                     self._audio_buffer.clear()
 
-                # Send termination message and wait for acknowledgment
-                try:
-                    await self._websocket.send(json.dumps({"type": "Terminate"}))
+                # The receive loop sets the event on the acknowledgment, so it
+                # must still be running while we wait.
+                self._termination_event.clear()
+                await self._websocket.send(json.dumps({"type": "Terminate"}))
+                await asyncio.wait_for(self._termination_event.wait(), timeout=5.0)
+            except TimeoutError:
+                logger.warning(f"{self} timed out waiting for termination message from server")
+            except Exception as e:
+                await self.push_error(error_msg=f"Error terminating session: {e}", exception=e)
 
-                    try:
-                        await asyncio.wait_for(self._termination_event.wait(), timeout=5.0)
-                    except TimeoutError:
-                        logger.warning("Timed out waiting for termination message from server")
+        if self._receive_task:
+            await self.cancel_task(self._receive_task)
+            self._receive_task = None
 
-                except Exception as e:
-                    await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
-
-        except Exception as e:
-            await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
-        finally:
-            # Clean up tasks and connection
-            if self._receive_task:
-                await self.cancel_task(self._receive_task)
-                self._receive_task = None
-
-            await self._disconnect_websocket()
+        await self._disconnect_websocket()
 
     async def _connect_websocket(self):
         """Establish the websocket connection to AssemblyAI."""
@@ -1046,12 +1233,10 @@ class AssemblyAISTTService(WebsocketSTTService):
                 ws_url,
                 additional_headers=headers,
             )
-            self._connected = True
             await self._call_event_handler("on_connected")
             logger.debug(f"{self} Connected to AssemblyAI WebSocket")
         except Exception as e:
             self._websocket = None
-            self._connected = False
             await self.push_error(error_msg=f"Unable to connect to AssemblyAI: {e}", exception=e)
 
     async def _disconnect_websocket(self):
@@ -1064,7 +1249,6 @@ class AssemblyAISTTService(WebsocketSTTService):
             await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
         finally:
             self._websocket = None
-            self._connected = False
             await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
@@ -1107,6 +1291,8 @@ class AssemblyAISTTService(WebsocketSTTService):
             return SpeechStartedMessage.model_validate(message)
         elif msg_type == "Termination":
             return TerminationMessage.model_validate(message)
+        elif msg_type == "SpeakerRevision":
+            return SpeakerRevisionMessage.model_validate(message)
         else:
             raise ValueError(f"Unknown message type: {msg_type}")
 
@@ -1125,6 +1311,11 @@ class AssemblyAISTTService(WebsocketSTTService):
                 await self._handle_speech_started(parsed_message)
             elif isinstance(parsed_message, TerminationMessage):
                 await self._handle_termination(parsed_message)
+            elif isinstance(parsed_message, SpeakerRevisionMessage):
+                # The revised turns were already pushed, so their frames keep the
+                # labels they were sent with.
+                turns = [revision.get("turn_order") for revision in parsed_message.revisions]
+                logger.debug(f"{self} speaker labels revised for turns {turns}")
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
@@ -1168,7 +1359,18 @@ class AssemblyAISTTService(WebsocketSTTService):
             - end_of_turn → TranscriptionFrame + UserStoppedSpeakingFrame
             - else → InterimTranscriptionFrame
         """
+        # Determine if this is a final turn from AssemblyAI
+        is_final_turn = message.end_of_turn and (
+            not self._settings.format_turns or message.turn_is_formatted
+        )
+
         if not message.transcript:
+            # A ForceEndpoint gets a final even when nothing was said since the
+            # last one. It still confirms the finalize, so the user turn doesn't
+            # wait out the STT timeout for a transcript that isn't coming.
+            if self._vad_force_turn_endpoint and is_final_turn:
+                self.confirm_finalize()
+                await self._push_transcription_finalized()
             return
 
         # Use detected language if available with sufficient confidence
@@ -1182,22 +1384,9 @@ class AssemblyAISTTService(WebsocketSTTService):
                     f"for language '{message.language_code}', falling back to English"
                 )
 
-        # Handle speaker diarization
-        speaker_id = self._user_id
-        transcript_text = message.transcript
-
-        if message.speaker:
-            speaker_id = message.speaker
-            # Format transcript with speaker labels if format string provided
-            if self._speaker_format:
-                transcript_text = self._speaker_format.format(
-                    speaker=message.speaker, text=message.transcript
-                )
-
-        # Determine if this is a final turn from AssemblyAI
-        is_final_turn = message.end_of_turn and (
-            not self._settings.format_turns or message.turn_is_formatted
-        )
+        # Only final turns carry speakers, so only they are split and formatted.
+        runs = self._turn_runs(message) if is_final_turn else []
+        transcript_text = " ".join(text for _, text in runs) or message.transcript
 
         if self._vad_force_turn_endpoint:
             # --- Pipecat turn detection mode ---
@@ -1210,22 +1399,14 @@ class AssemblyAISTTService(WebsocketSTTService):
                 # Report usage before the transcription frame so tracing can
                 # attach it to the STT span the frame closes.
                 await self.emit_stt_usage_metrics()
-                await self.push_frame(
-                    TranscriptionFrame(
-                        transcript_text,
-                        speaker_id,
-                        time_now_iso8601(),
-                        language,
-                        message,
-                    )
-                )
+                await self._push_transcription_runs(runs, language=language, result=message)
                 await self._trace_transcription(transcript_text, True, language)
                 await self._call_event_handler("on_end_of_turn", transcript_text)
             else:
                 await self.push_frame(
                     InterimTranscriptionFrame(
                         transcript_text,
-                        speaker_id,
+                        self._user_id,
                         time_now_iso8601(),
                         language,
                         message,
@@ -1240,15 +1421,8 @@ class AssemblyAISTTService(WebsocketSTTService):
                 # Report usage before the transcription frame so tracing can
                 # attach it to the STT span the frame closes.
                 await self.emit_stt_usage_metrics()
-                await self.push_frame(
-                    TranscriptionFrame(
-                        transcript_text,
-                        speaker_id,
-                        time_now_iso8601(),
-                        language,
-                        message,
-                        finalized=True,
-                    )
+                await self._push_transcription_runs(
+                    runs, language=language, result=message, finalized=True
                 )
                 await self._trace_transcription(transcript_text, True, language)
                 # Propose the turn stop immediately. broadcast_frame pushes
@@ -1261,12 +1435,37 @@ class AssemblyAISTTService(WebsocketSTTService):
                 await self.push_frame(
                     InterimTranscriptionFrame(
                         transcript_text,
-                        speaker_id,
+                        self._user_id,
                         time_now_iso8601(),
                         language,
                         message,
                     )
                 )
+
+    def _turn_runs(self, message: TurnMessage) -> list[tuple[TranscriptionSpeaker | None, str]]:
+        """Split a turn's transcript into runs by speaker, with formatted text.
+
+        A turn can hold more than one speaker, so it is split by the speaker of
+        each final word. A word whose speaker is not assigned yet takes the
+        turn's label. Without word speakers, or when the words can't be matched
+        to the transcript, the whole turn goes to the turn's label.
+        """
+        turn_label = message.speaker if message.speaker not in UNASSIGNED_SPEAKER_LABELS else None
+        if any(word.speaker for word in message.words):
+            words = [
+                (
+                    word.text,
+                    word.speaker
+                    if word.speaker and word.speaker not in UNASSIGNED_SPEAKER_LABELS
+                    else turn_label,
+                )
+                for word in message.words
+            ]
+            runs = self._diarized_runs(message.transcript, words)
+            if runs[0][0] is not None:
+                return runs
+        speaker = self._speaker(turn_label or None)
+        return [(speaker, self._apply_speaker_format(message.transcript, speaker))]
 
 
 # Default host for the Sync speech-to-text API.
@@ -1327,6 +1526,9 @@ class AssemblyAISyncSTTService(SegmentedSTTService):
     Audio segments must be at most 120 seconds; the API rejects longer ones. This
     suits dictation, scribe, and voice-agent turns where the client detects
     speech locally and transcribes each turn on demand.
+
+    The model is set with ``Settings(model=...)`` and sent as the ``X-AAI-Model``
+    header.
 
     When pre-warming is enabled (the default), the service opens the connection
     as soon as the user starts speaking, so the transcription request skips the
