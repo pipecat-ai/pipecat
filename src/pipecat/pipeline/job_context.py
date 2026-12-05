@@ -125,16 +125,58 @@ class JobStatus(StrEnum):
     ERROR = "error"
 
 
-class JobError(Exception):
-    """Raised when a worker is cancelled due to a worker error or timeout."""
+class JobErrorKind(StrEnum):
+    """Why a job or job group failed.
 
-    pass
+    Parameters:
+        TIMEOUT: The job ran past its timeout.
+        NOT_READY: A worker wasn't ready within the timeout, so nothing was
+            sent. Raised as :class:`JobGroupError`, even by a single-worker job.
+        WORKER_ERROR: A worker answered ``error`` or ``failed``, and
+            ``cancel_on_error`` is set.
+        CANCELLED: The requester cancelled it.
+        STOPPED: The requester's worker stopped.
+    """
+
+    TIMEOUT = "timeout"
+    NOT_READY = "not_ready"
+    WORKER_ERROR = "worker_error"
+    CANCELLED = "cancelled"
+    STOPPED = "stopped"
+
+
+class JobError(Exception):
+    """Raised when a worker is cancelled due to a worker error or timeout.
+
+    Its ``kind`` says why.
+    """
+
+    def __init__(self, *args: object, kind: JobErrorKind | None = None):
+        """Initialize the error.
+
+        Args:
+            *args: The exception's arguments, usually a human-readable reason.
+            kind: Why the job failed, when known.
+        """
+        super().__init__(*args)
+        self.kind = kind
 
 
 class JobGroupError(Exception):
-    """Raised when a worker group is cancelled due to a worker error or timeout."""
+    """Raised when a worker group is cancelled due to a worker error or timeout.
 
-    pass
+    Its ``kind`` says why.
+    """
+
+    def __init__(self, *args: object, kind: JobErrorKind | None = None):
+        """Initialize the error.
+
+        Args:
+            *args: The exception's arguments, usually a human-readable reason.
+            kind: Why the group failed, when known.
+        """
+        super().__init__(*args)
+        self.kind = kind
 
 
 @dataclass
@@ -219,6 +261,9 @@ class JobGroup:
     event_queue: asyncio.Queue | None = field(default=None, repr=False)
     _done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _error: str | None = field(default=None, repr=False)
+    _error_kind: JobErrorKind = field(default=JobErrorKind.CANCELLED, repr=False)
+    # Each worker's terminal status, set by BaseWorker and read by JobContext.status.
+    _statuses: dict[str, JobStatus] = field(default_factory=dict, repr=False)
 
     @property
     def is_done(self) -> bool:
@@ -229,11 +274,11 @@ class JobGroup:
         """Wait for all workers in the group to respond.
 
         Raises:
-            JobGroupError: If the group was cancelled due to error or timeout.
+            JobGroupError: If the group failed with a reason, as on error or timeout.
         """
         await self._done.wait()
         if self._error:
-            raise JobGroupError(self._error)
+            raise JobGroupError(self._error, kind=self._error_kind)
 
     def complete(self) -> None:
         """Signal that all workers have responded."""
@@ -241,13 +286,16 @@ class JobGroup:
         if self.event_queue:
             self.event_queue.put_nowait(None)
 
-    def fail(self, reason: str | None = None) -> None:
+    def fail(self, reason: str | None = None, *, kind: JobErrorKind | None = None) -> None:
         """Signal that the group was cancelled.
 
         Args:
-            reason: Human-readable reason for the failure.
+            reason: Human-readable reason for the failure. Without one,
+                :meth:`wait` returns normally.
+            kind: Why the group failed. Defaults to ``cancelled``.
         """
         self._error = reason
+        self._error_kind = kind or JobErrorKind.CANCELLED
         self._done.set()
         if self.event_queue:
             self.event_queue.put_nowait(None)
@@ -258,12 +306,13 @@ class JobGroupContext:
 
     Sends job requests on enter, waits for all responses on exit.
     Supports ``async for`` to receive intermediate events (updates
-    and streaming data) from workers while waiting for completion.
+    and streaming data) from workers while waiting for completion,
+    and ``send_input()`` to send the workers input while they run.
 
     On normal completion, results are available via ``responses``.
     On worker error (with ``cancel_on_error=True``) or timeout, raises
-    ``JobGroupError``. If the ``async with`` block raises, remaining
-    jobs are cancelled.
+    ``JobGroupError``, whose ``kind`` says which. If the ``async with``
+    block raises, remaining jobs are cancelled.
 
     Example::
 
@@ -311,6 +360,41 @@ class JobGroupContext:
             raise RuntimeError("Job group has not been started")
         return self._group.responses
 
+    async def send_input(self, data: dict | None = None, *, worker_name: str | None = None) -> None:
+        """Send input to the group's workers while they run their jobs.
+
+        Each worker receives it in ``on_job_input`` once its job's handler has
+        started, while the job is active.
+
+        Args:
+            data: Optional input data.
+            worker_name: Send to this worker only. Defaults to every worker.
+
+        Raises:
+            RuntimeError: If the group has not been started.
+            ValueError: If ``worker_name`` is not a worker of the group.
+        """
+        if not self._group:
+            raise RuntimeError("Job group has not been started")
+        if worker_name is not None and worker_name not in self._group.worker_names:
+            raise ValueError(f"Worker '{worker_name}' is not in job group '{self.job_id}'")
+        for name in [worker_name] if worker_name is not None else self._group.worker_names:
+            await self._worker.send_job_input(self.job_id, name, data)
+
+    async def cancel(self, reason: str | None = None) -> None:
+        """Cancel the group's jobs.
+
+        If the group is still running, leaving the ``async with`` block then
+        raises :class:`JobGroupError` with the kind ``cancelled``.
+
+        Args:
+            reason: Why the jobs are cancelled. Defaults to ``"cancelled"``.
+
+        Raises:
+            RuntimeError: If the group has not been started.
+        """
+        await self._worker.cancel_job_group(self.job_id, reason=reason or "cancelled")
+
     def __aiter__(self):
         return self
 
@@ -353,11 +437,12 @@ class JobContext:
 
     Sends a job request on enter, waits for the response on exit.
     Supports ``async for`` to receive intermediate events (updates
-    and streaming data) from the worker while waiting for completion.
+    and streaming data) from the worker while waiting for completion,
+    and ``send_input()`` to send the worker input while it runs.
 
     On normal completion, the result is available via ``response``.
-    On worker error or timeout, raises ``JobError``. If the
-    ``async with`` block raises, the job is cancelled.
+    On worker error or timeout, raises ``JobError``, whose ``kind`` says
+    which. If the ``async with`` block raises, the job is cancelled.
 
     Example::
 
@@ -402,6 +487,47 @@ class JobContext:
             raise RuntimeError("Job has not been started")
         return self._group.responses.get(self._worker_name, {})
 
+    @property
+    def status(self) -> JobStatus | None:
+        """The status the worker answered with, or ``None`` if it hasn't.
+
+        A worker that ends its stream answers ``completed``. A job the
+        requester cancelled, or that timed out, gets no answer, so after a
+        normal exit from the block ``None`` means it was cancelled without a
+        reason, and ``cancelled`` that the worker cancelled it.
+        """
+        if not self._group:
+            raise RuntimeError("Job has not been started")
+        return self._group._statuses.get(self._worker_name)
+
+    async def send_input(self, data: dict | None = None) -> None:
+        """Send input to the worker while it runs the job.
+
+        The worker receives it in ``on_job_input`` once the job's handler has
+        started, while the job is active.
+
+        Args:
+            data: Optional input data.
+
+        Raises:
+            RuntimeError: If the job has not been started.
+        """
+        await self._worker.send_job_input(self.job_id, self._worker_name, data)
+
+    async def cancel(self, reason: str | None = None) -> None:
+        """Cancel the job.
+
+        If the job is still running, leaving the ``async with`` block then
+        raises :class:`JobError` with the kind ``cancelled``.
+
+        Args:
+            reason: Why the job is cancelled. Defaults to ``"cancelled"``.
+
+        Raises:
+            RuntimeError: If the job has not been started.
+        """
+        await self._worker.cancel_job_group(self.job_id, reason=reason or "cancelled")
+
     def __aiter__(self):
         return self
 
@@ -438,5 +564,5 @@ class JobContext:
         try:
             await self._group.wait()
         except JobGroupError as e:
-            raise JobError(str(e)) from e
+            raise JobError(str(e), kind=e.kind) from e
         return False
