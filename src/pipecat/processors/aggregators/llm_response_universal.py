@@ -13,6 +13,7 @@ LLM processing, and text-to-speech components in conversational AI pipelines.
 
 import asyncio
 import json
+import uuid
 from abc import abstractmethod
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
@@ -137,6 +138,10 @@ from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregate
 from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.time import time_now_iso8601
 
+# LLMSetToolsFrame metadata key: marks of the user aggregators that applied the
+# frame. A list, since a frame can pass through several pairs (ParallelPipeline).
+_TOOLS_APPLIED_BY = "llm_user_aggregators_applied"
+
 
 @dataclass
 class LLMUserAggregatorParams:
@@ -252,8 +257,8 @@ class LLMAssistantAggregatorParams:
             summarization. Controls trigger thresholds, message preservation, and
             summarization prompts. If None, uses default
             ``LLMAutoContextSummarizationConfig`` values.
-        add_tool_change_messages: When True, on each ``LLMSetToolsFrame`` the
-            aggregator computes the diff against the currently advertised tools
+        add_tool_change_messages: When True, for each ``LLMSetToolsFrame`` it
+            applies, the aggregator computes the diff against the current tools
             and appends a developer-role message to the context describing
             additions/removals. Helps the LLM stay coherent across
             mid-conversation tool changes, mitigating several flavors of
@@ -495,14 +500,11 @@ class LLMContextAggregator(FrameProcessor):
         and no-op when the diff against the currently advertised tools is empty.
         Custom (LLM-specific) tools are ignored — only standard tools are diffed.
 
-        Both aggregators call this on every ``LLMSetToolsFrame`` they handle.
-        Whichever aggregator handles the frame first computes a real diff
-        against the shared context and adds the announcement; by the time
-        the other aggregator sees it (if at all), the context already
-        reflects the new tools, so its diff is empty and no duplicate
-        message is added. This is order-independent: it works whether the
-        frame flows downstream (user aggregator first) or upstream
-        (assistant aggregator first, and consumed without being forwarded).
+        Called just before an aggregator applies an ``LLMSetToolsFrame``, so the
+        diff is against the tools it replaces. A pair applies each frame once,
+        so each change is announced once: the user aggregator applies frames
+        flowing downstream, the assistant aggregator those flowing upstream or
+        entering between the two.
         """
         if not self._add_tool_change_messages:
             return
@@ -798,6 +800,10 @@ class LLMUserAggregator(LLMContextAggregator):
             )
             self._disable_empty_user_turn_recovery()
 
+        # Left on each LLMSetToolsFrame applied here so the paired assistant
+        # aggregator skips it. Random, since a frame keeps its metadata across a bus.
+        self._tools_mark = uuid.uuid4().hex
+
         self._user_is_muted = False
         self._user_turn_start_timestamp = ""
         # One-shot guard: whether the first realtime LLM service metadata frame
@@ -984,6 +990,7 @@ class LLMUserAggregator(LLMContextAggregator):
             normalized_tools = LLMContext._normalize_and_validate_tools(frame.tools)
             self._maybe_add_tool_change_messages(normalized_tools)
             self.set_tools(normalized_tools)
+            frame.metadata.setdefault(_TOOLS_APPLIED_BY, []).append(self._tools_mark)
             # Push the LLMSetToolsFrame as well, since speech-to-speech LLM
             # services (like OpenAI Realtime) may need to know about tool
             # changes; unlike text-based LLM services they won't just "pick up
@@ -1851,6 +1858,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
     - on_assistant_backchannel: Called when the assistant starts saying text of
       type ``backchannel``, such as a ``BotBackchannelFrame``
     - on_summary_applied: Called when a context summarization is applied
+    - on_function_calls_settled: Called when the last function call in progress
+      ends, with its result in the context or cancelled
 
     Example::
 
@@ -1872,6 +1881,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
         @aggregator.event_handler("on_summary_applied")
         async def on_summary_applied(aggregator, summarizer, event: SummaryAppliedEvent):
+            ...
+
+        @aggregator.event_handler("on_function_calls_settled")
+        async def on_function_calls_settled(aggregator):
             ...
 
     """
@@ -1976,6 +1989,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._register_event_handler("on_assistant_thought")
         self._register_event_handler("on_assistant_backchannel")
         self._register_event_handler("on_summary_applied")
+        self._register_event_handler("on_function_calls_settled")
 
     @property
     def has_function_calls_in_progress(self) -> bool:
@@ -2084,12 +2098,16 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, LLMMessagesTransformFrame):
             await self._handle_llm_messages_transform(frame)
         elif isinstance(frame, LLMSetToolsFrame):
-            # Normalize and validate (a plain list of direct functions / FunctionSchema
-            # objects becomes a ToolsSchema) so the tool-change diff and
-            # set_tools see a consistent type.
-            normalized_tools = LLMContext._normalize_and_validate_tools(frame.tools)
-            self._maybe_add_tool_change_messages(normalized_tools)
-            self.set_tools(normalized_tools)
+            # Skip a frame the paired user aggregator already applied: applying
+            # it again would undo any newer frame it has applied since.
+            user = self._paired_user_aggregator
+            if not (user and user._tools_mark in frame.metadata.get(_TOOLS_APPLIED_BY, ())):
+                # Normalize and validate (a plain list of direct functions /
+                # FunctionSchema objects becomes a ToolsSchema) so the
+                # tool-change diff and set_tools see a consistent type.
+                normalized_tools = LLMContext._normalize_and_validate_tools(frame.tools)
+                self._maybe_add_tool_change_messages(normalized_tools)
+                self.set_tools(normalized_tools)
         elif isinstance(frame, LLMSetToolChoiceFrame):
             self.set_tool_choice(frame.tool_choice)
         elif isinstance(frame, ExpressionMetadataFrame):
@@ -2434,6 +2452,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._context_updated_tasks.add(task)
             task.add_done_callback(self._context_updated_task_finished)
 
+        if not self._function_calls_in_progress:
+            await self._call_event_handler("on_function_calls_settled")
+
     async def _maybe_push_context(self) -> None:
         """Decide whether to push a context frame after a function call settles or a message is appended.
 
@@ -2540,6 +2561,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]
+        if not self._function_calls_in_progress:
+            await self._call_event_handler("on_function_calls_settled")
 
         if not frame.run_llm or self._user_speaking:
             return
@@ -2972,10 +2995,9 @@ class LLMContextAggregatorPair:
                 preferred way to enable tool-change announcements: it ensures
                 both aggregators participate, which makes the feature robust
                 regardless of which aggregator handles a given
-                ``LLMSetToolsFrame``. The shared context guarantees the
-                announcement is added exactly once (the second aggregator's
-                diff is empty by the time it sees the frame). Leave as
-                ``None`` to respect per-params settings.
+                ``LLMSetToolsFrame``. The announcement is added exactly once,
+                since the pair applies each frame to the shared context once.
+                Leave as ``None`` to respect per-params settings.
             realtime_service_mode: Configures the pair for use with a realtime
                 (speech-to-speech) LLM service. When enabled, context writes
                 become trailing — driven by the content stream itself

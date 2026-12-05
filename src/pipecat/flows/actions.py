@@ -24,6 +24,7 @@ Actions are used to perform side effects during conversations, such as:
 """
 
 import asyncio
+import contextvars
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -43,7 +44,7 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.utils.deprecation import warn_deprecated
 
 if TYPE_CHECKING:
-    from pipecat.flows.manager import FlowManager
+    from pipecat.flows.manager import FlowManager, _NodeEntry
 
 
 @dataclass
@@ -74,6 +75,33 @@ class ActionFinishedFrame(ControlFrame):
     """
 
     interruptible: bool = field(default=False, init=False)
+
+
+@dataclass(eq=False)
+class _FunctionActionRun:
+    """One run of a ``function`` action's handler.
+
+    Parameters:
+        after: Called once the handler and its action have ended, even if the
+            handler was cancelled, to start work it asked for that waits for
+            ongoing actions.
+    """
+
+    after: Callable[[], None] | None = None
+
+
+# The ``function`` action run whose handler the current context is in. Tasks inherit
+# it and may outlive the run, so _running_function_action() checks it is still going.
+_FUNCTION_ACTION: contextvars.ContextVar[_FunctionActionRun | None] = contextvars.ContextVar(
+    "pipecat_flows_function_action", default=None
+)
+
+# The node entries the current context is inside, outermost first (code entering one
+# manager's node can enter another's). Tasks inherit them and may outlive an entry,
+# so a manager looks for its own entry in progress among them.
+_ENTERING: contextvars.ContextVar[tuple["_NodeEntry", ...]] = contextvars.ContextVar(
+    "pipecat_flows_entering", default=()
+)
 
 
 class ActionManager:
@@ -109,25 +137,24 @@ class ActionManager:
         self._ongoing_actions_finished_event = asyncio.Event()
         self._deferred_post_actions: list[ActionConfig] = []
         self._showed_deprecation_warning_for_legacy_action_handler = False
+        self._function_action_runs: set[_FunctionActionRun] = set()
+        # The node entries each queued ``function`` action was queued in, by frame id.
+        self._function_action_entries: dict[int, tuple[_NodeEntry, ...]] = {}
 
         # Register built-in actions
         self._register_action("tts_say", self._handle_tts_action)
         self._register_action("end_conversation", self._handle_end_action)
         self._register_action("function", self._handle_function_action)
 
-        # Add pipeline observation
-        worker.set_reached_downstream_filter(
+        # Added to, not replacing, the filters other code sets
+        worker.add_reached_downstream_filter(
             (ActionFinishedFrame, FunctionActionFrame, BotStoppedSpeakingFrame)
         )
 
         @worker.event_handler("on_frame_reached_downstream")
         async def on_frame_reached_downstream(worker, frame):
             if isinstance(frame, FunctionActionFrame):
-                # Run function action. The action ends even if the function raises.
-                try:
-                    await frame.function(frame.action, flow_manager)
-                finally:
-                    self._decrement_ongoing_actions_count()
+                await self._run_function_action(frame)
             elif isinstance(frame, BotStoppedSpeakingFrame):
                 # Execute deferred post-actions if the bot's turn is over.
                 # A BotStoppedSpeakingFrame only indicates that the bot's turn is over if there are
@@ -137,6 +164,34 @@ class ActionManager:
             elif isinstance(frame, ActionFinishedFrame):
                 # Handle action finished
                 self._decrement_ongoing_actions_count()
+
+    async def _run_function_action(self, frame: FunctionActionFrame) -> None:
+        """Run a ``function`` action's handler, then start what it left for after it.
+
+        The handler runs inside the node entries its action was queued in, which
+        wait for it. The action ends when the handler does, even if it raises.
+        """
+        run = _FunctionActionRun()
+        self._function_action_runs.add(run)
+        token = _FUNCTION_ACTION.set(run)
+        entering = _ENTERING.set(self._function_action_entries.pop(frame.id, ()))
+        try:
+            await frame.function(frame.action, self._flow_manager)
+        finally:
+            _ENTERING.reset(entering)
+            _FUNCTION_ACTION.reset(token)
+            self._function_action_runs.discard(run)
+            self._decrement_ongoing_actions_count()
+            if run.after:
+                run.after()
+
+    def _running_function_action(self) -> _FunctionActionRun | None:
+        """The run of this manager's ``function`` action whose handler is calling.
+
+        A task the handler started counts as the handler until the handler ends.
+        """
+        run = _FUNCTION_ACTION.get()
+        return run if run in self._function_action_runs else None
 
     def _register_action(self, action_type: str, handler: Callable) -> None:
         """Register a handler for a specific action type.
@@ -397,7 +452,9 @@ class ActionManager:
 
         # Queue the action frame (we're queueing rather than running it here to ensure it happens
         # at the appropriate time in the pipeline, like when the bot's turn is over, for example).
-        await self._worker.queue_frame(FunctionActionFrame(action=action, function=handler))
+        frame = FunctionActionFrame(action=action, function=handler)
+        self._function_action_entries[frame.id] = _ENTERING.get()
+        await self._worker.queue_frame(frame)
 
         # NOTE: we do NOT queue an ActionFinishedFrame here; instead, we will decrement the ongoing
         # actions count when the function has finished executing (the function may take some time)
