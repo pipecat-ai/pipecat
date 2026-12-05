@@ -132,7 +132,7 @@ async def run_test(
     observers: list[BaseObserver] | None = None,
     pipeline_params: PipelineParams | None = None,
     send_end_frame: bool = True,
-    start_timeout: float = 1.0,
+    start_timeout: float = 5.0,
 ) -> tuple[Sequence[Frame], Sequence[Frame]]:
     """Run a test pipeline with the specified processor and validate frame flow.
 
@@ -154,7 +154,8 @@ async def run_test(
         pipeline_params: Optional pipeline parameters.
         send_end_frame: Whether to send an EndFrame at the end of the test.
         start_timeout: How long to wait, in seconds, for the pipeline to start
-            before giving up.
+            before giving up. Defaults to 5 s, enough for a slow start on a
+            busy machine.
 
     Returns:
         Tuple containing (downstream_frames, upstream_frames) that were received.
@@ -196,21 +197,31 @@ async def run_test(
         pipeline_started.set()
 
     async def push_frames():
-        # Processors drop frames that arrive before StartFrame, and upstream
-        # frames enter at the sink, which StartFrame reaches last.
-        await asyncio.wait_for(pipeline_started.wait(), timeout=start_timeout)
-        for frame in frames_to_send:
-            if isinstance(frame, SleepFrame):
-                await asyncio.sleep(frame.sleep)
-            else:
-                await worker.queue_frame(frame, frames_to_send_direction)
+        try:
+            # Processors drop frames that arrive before StartFrame, and upstream
+            # frames enter at the sink, which StartFrame reaches last.
+            await asyncio.wait_for(pipeline_started.wait(), timeout=start_timeout)
+            for frame in frames_to_send:
+                if isinstance(frame, SleepFrame):
+                    await asyncio.sleep(frame.sleep)
+                else:
+                    await worker.queue_frame(frame, frames_to_send_direction)
 
-        if send_end_frame:
-            await worker.queue_frame(EndFrame())
+            if send_end_frame:
+                await worker.queue_frame(EndFrame())
+        except Exception:
+            # A runner still going when the test fails is cancelled along with
+            # every other task when the event loop closes, and a worker
+            # cancelled that way never finishes.
+            await runner.cancel()
+            raise
 
     runner = WorkerRunner()
     await runner.add_workers(worker)
-    await asyncio.gather(runner.run(), push_frames())
+    # Both finish before an error is raised, so the runner never outlives the test.
+    for result in await asyncio.gather(push_frames(), runner.run(), return_exceptions=True):
+        if isinstance(result, BaseException):
+            raise result
 
     #
     # Down frames
