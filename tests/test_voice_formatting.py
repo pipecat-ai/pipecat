@@ -798,6 +798,20 @@ class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("5 Mins", "*"), "5 minutes")
         self.assertEqual(await expand_units("2.5 hrs", "*"), "2.5 hours")
 
+    async def test_all_caps_time_abbreviations_left_as_acronyms(self):
+        for text in (
+            "Please see the Q3 HR report.",
+            "Call our 24/7 HR helpline.",
+            "Read the 2024 SEC filing.",
+            "the 2025 MIN number",
+            "Open 24 HRS",
+            "Wait 10 MINS",
+            "5 SECS",
+            "30 SEC/MIN",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), text)
+
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
     async def test_simple_email(self):

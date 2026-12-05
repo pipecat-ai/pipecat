@@ -84,17 +84,21 @@ _PER_UNITS = _alternation(_PER_UNIT_MAP)
 _UNAMBIGUOUS_UNITS = _alternation(u for u in _UNIT_MAP if u not in _AMBIGUOUS_UNITS)
 # Liters are also written with a capital "L".
 _AMBIGUOUS_UNIT_ALT = _alternation(_AMBIGUOUS_UNITS | {"L"})
+# Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
+_NOT_ACRONYM_UNIT = r"(?!(?-i:HRS?|MINS?|SECS?)\b)"
 
 # A rate expands whole, so it is matched before single units. The slash marks
 # any unit as one, so even an ambiguous unit may follow a space ("9.8 m/s").
 # Optional spaces around the slash cover the common written form "km / h".
 _RATE_RE = re.compile(
-    rf"(\d+(?:\.\d+)?)\s*({_ALL_UNITS})\s*/\s*({_PER_UNITS})\b",
+    rf"(\d+(?:\.\d+)?)\s*{_NOT_ACRONYM_UNIT}({_ALL_UNITS})\s*/\s*({_PER_UNITS})\b",
     re.IGNORECASE,
 )
 
 # Unambiguous units allow optional whitespace between the number and the unit.
-_UNIT_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*({_UNAMBIGUOUS_UNITS})\b", re.IGNORECASE)
+_UNIT_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*{_NOT_ACRONYM_UNIT}({_UNAMBIGUOUS_UNITS})\b", re.IGNORECASE
+)
 
 # Ambiguous units require the unit to follow the digit with no space, and match
 # case-sensitively: "5M" (million) and "5G" (the network) are not meters or grams.
