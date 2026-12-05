@@ -345,12 +345,9 @@ def build_reservation_worker(
 
     flow_manager.register_action("end_conversation", end_conversation_action)
 
-    initialized = {"done": False}
-
     @worker.event_handler("on_activated")
     async def on_activated(worker, args):
-        if not initialized["done"]:
-            initialized["done"] = True
+        if not flow_manager.initialized:
             await flow_manager.initialize(party_size_node())
         else:
             # Control was handed back to us; restart the reservation flow.

@@ -277,8 +277,10 @@ TRANSITION_IN_YAML = _TransitionInYaml()
 
 Return ``(result, TRANSITION_IN_YAML)`` from a tool that a
 :class:`~pipecat.flows.FlowConfig` names: the config's ``transition_to`` for
-that entry decides the next node. Only a flow built from a config accepts it;
-a node built in Python rejects it, since nothing there can decide.
+that entry decides the next node. Such a tool may return its result alone to
+the same effect; the tuple is needed only for a result that is itself a
+two-item tuple. Only a flow built from a config accepts the sentinel; a node
+built in Python rejects it, since nothing there can decide.
 """
 
 
