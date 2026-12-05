@@ -11,8 +11,27 @@ from collections.abc import Sequence
 
 from pipecat.utils.context.word_timestamp_tracker import WordTime, word_time_end
 
+# A number as it builds up digit by digit, with the separators a number carries
+# inside it. A space merged onto its end means the number is finished.
+_NUMBER = re.compile(r"[\d.,]+")
 
-def merge_punct_tokens(word_times: Sequence[WordTime]) -> list[WordTime]:
+
+def is_number(word: str) -> bool:
+    """Whether a merged token is a number, which may still be building digit by digit.
+
+    Args:
+        word: One merged token, as :func:`merge_punct_tokens` returns it.
+
+    Returns:
+        True when the token is only digits and the separators a number carries
+        inside it, such as ``"250"``, ``"3,"`` or ``"7."``.
+    """
+    return bool(_NUMBER.fullmatch(word))
+
+
+def merge_punct_tokens(
+    word_times: Sequence[WordTime], *, merge_digits: bool = False
+) -> list[WordTime]:
     """Merge punctuation/space-only tokens into the preceding word.
 
     Some TTS services (e.g. Inworld) emit spaces and punctuation as separate
@@ -32,6 +51,11 @@ def merge_punct_tokens(word_times: Sequence[WordTime]) -> list[WordTime]:
     Args:
         word_times: Raw list of ``(word, timestamp)`` pairs, or ``(word, timestamp,
             end)`` triples, from the TTS service.
+        merge_digits: Also join a digit-only token onto the number before it when
+            no space token separates them, so a number the service reports a
+            digit at a time reads as one word (``"2", "5", "0"`` -> ``"250"``).
+            For a service that reports words without their own spacing; one that
+            reports each character separately already spaces its frames itself.
 
     Returns:
         Merged list where every entry contains at least one alphanumeric character
@@ -54,6 +78,13 @@ def merge_punct_tokens(word_times: Sequence[WordTime]) -> list[WordTime]:
                 if end is not None:
                     merged[-1][2:] = [end]
             # else: leading punct/space with no preceding word → discard
+        elif merge_digits and merged and word.isdigit() and _NUMBER.fullmatch(merged[-1][0]):
+            # A space token would have been merged into the number already, so a
+            # number still bare at its end continues into this digit.
+            merged[-1][0] += word
+            end = word_time_end(word_time)
+            if end is not None:
+                merged[-1][2:] = [end]
         else:
             merged.append(list(word_time))
     return [(word.strip(), *rest) for word, *rest in merged]

@@ -84,7 +84,7 @@ from pipecat.utils.text.transforms.pronunciations import (
     pronunciation_transform,
 )
 from pipecat.utils.text.transforms.text_transform import TextTransform
-from pipecat.utils.text.word_timestamp_utils import merge_punct_tokens
+from pipecat.utils.text.word_timestamp_utils import is_number, merge_punct_tokens
 from pipecat.utils.types import is_given
 
 
@@ -418,6 +418,9 @@ class TTSService(AIService):
         # Turns provider word times into the PTS of word frames, and gives
         # TTSStoppedFrame and LLMFullResponseEndFrame the PTS of the last word.
         self._word_timestamp_tracker = WordTimestampTracker()
+        # A number a service reported a digit at a time and has not finished, held
+        # per context so its next message continues it rather than starting a word.
+        self._open_number: dict[str, WordTime] = {}
         self._reuse_context_id_within_turn: bool = reuse_context_id_within_turn
 
         # Shared by the sentences of the current turn, so they form one audio
@@ -994,6 +997,7 @@ class TTSService(AIService):
     async def reset_word_timestamps(self):
         """Reset word timestamp tracking."""
         self._word_timestamp_tracker.reset()
+        self._open_number.clear()
 
     async def add_word_timestamps(
         self,
@@ -1024,12 +1028,32 @@ class TTSService(AIService):
                 the preceding word via ``merge_punct_tokens`` before queuing (e.g. Inworld
                 TTS, which emits spaces and punctuation as separate tokens). After merging
                 the resulting tokens are clean word strings, so ``includes_inter_frame_spaces``
-                should be left False (its default).
+                should be left False (its default). With that left False, a number reported
+                a digit at a time is joined into one word, and one the message ends on is
+                held for the next message to continue, until the audio context is removed.
         """
-        if pre_merge_tokens:
-            word_times = merge_punct_tokens(word_times)
-
         ifs = bool(includes_inter_frame_spaces)
+        if pre_merge_tokens:
+            # A service reporting each character separately spaces its own frames,
+            # so it keeps every token and never holds a number.
+            merge_digits = not ifs
+            if merge_digits and context_id:
+                open_number = self._open_number.pop(context_id, None)
+                if open_number is not None:
+                    word_times = [open_number, *word_times]
+            raw_tail = word_times[-1][0] if word_times else ""
+            merged = merge_punct_tokens(word_times, merge_digits=merge_digits)
+            # A number the message ends on may continue in the next one, so hold it
+            # while no space has closed it.
+            if (
+                merge_digits
+                and context_id
+                and merged
+                and is_number(merged[-1][0])
+                and not any(c.isspace() for c in raw_tail)
+            ):
+                self._open_number[context_id] = merged.pop()
+            word_times = merged
         if context_id and self.audio_context_available(context_id):
             for word_time in word_times:
                 await self.append_to_audio_context(
@@ -1111,7 +1135,20 @@ class TTSService(AIService):
         if not context_id:
             logger.debug(f"{self} unable to remove audio context: no context ID provided")
             return
+        open_number = self._open_number.pop(context_id, None)
         if self.audio_context_available(context_id):
+            # The context is over, so a number still held is complete.
+            if open_number is not None:
+                await self.append_to_audio_context(
+                    context_id,
+                    WordTimestamp(
+                        word=open_number[0],
+                        timestamp=open_number[1],
+                        context_id=context_id,
+                        includes_inter_frame_spaces=False,
+                        end=word_time_end(open_number),
+                    ),
+                )
             # We just mark the audio context for deletion by appending
             # None. Once we reach None while handling audio we know we can
             # safely remove the context.
