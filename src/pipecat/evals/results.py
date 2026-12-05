@@ -62,6 +62,10 @@ class EvalAssertionFailure:
             arrived, a function call was missing, ...), not what it means about
             the bot. ``reason`` is free text and differs on every run — often
             judge prose — so grouping failures across many runs keys on this.
+        confidence: How sure the judge is of its verdict on the expectation, as
+            in :attr:`EvalExpectationResult.confidence`. ``kind`` says whether
+            that verdict is what failed it: a reply judged ``yes`` can still
+            fail ``text_matches``.
     """
 
     turn_index: int
@@ -69,6 +73,7 @@ class EvalAssertionFailure:
     event_name: str
     reason: str
     kind: str
+    confidence: float | None = None
 
     def __str__(self) -> str:
         return (
@@ -89,12 +94,17 @@ class EvalExpectationResult:
             ``llm_marker``, a function call's signature, the text of a reply or
             a transcript. Empty for an event that carries no text, and on a
             failure, whose reason is in the turn's failures.
+        confidence: How sure the judge is of its latest verdict on the
+            expectation, from 0 to 1, for a pass or a failure; the lowest one
+            when several function calls passed. ``None`` when the expectation
+            wasn't judged, or the judge call failed.
     """
 
     expectation_index: int
     event_name: str
     passed: bool
     matched: str = ""
+    confidence: float | None = None
 
 
 @dataclass

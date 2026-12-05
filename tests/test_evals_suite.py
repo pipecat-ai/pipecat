@@ -588,6 +588,7 @@ if __name__ == "__main__":
 import dataclasses  # noqa: E402
 
 from pipecat.evals.results import (  # noqa: E402
+    EvalAssertionFailure,
     EvalExpectationResult,
     EvalScriptResult,
     EvalScriptTurnResult,
@@ -813,7 +814,7 @@ class TestScenarioRecords(unittest.TestCase):
                     status="passed",
                     expectations=[
                         EvalExpectationResult(0, "llm_marker", True, "◐"),
-                        EvalExpectationResult(1, "llm_response", True, "Hi"),
+                        EvalExpectationResult(1, "llm_response", True, "Hi", confidence=0.52),
                     ],
                     duration_ms=50,
                 )
@@ -852,16 +853,41 @@ class TestScenarioRecords(unittest.TestCase):
                         "event_name": "llm_marker",
                         "passed": True,
                         "matched": "◐",
+                        "confidence": None,
                     },
                     {
                         "expectation_index": 1,
                         "event_name": "llm_response",
                         "passed": True,
                         "matched": "Hi",
+                        "confidence": 0.52,
                     },
                 ],
             )
             self.assertNotIn("events_seen", record)
+
+    def test_results_jsonl_record_keeps_the_judges_confidence_in_a_failure(self):
+        result = EvalScriptResult(
+            scenario_name="greet",
+            passed=False,
+            failures=[
+                EvalAssertionFailure(0, 0, "llm_response", "judge said no", "judge_no", 0.97)
+            ],
+        )
+        rebuilt = _result_from_dict(json.loads(json.dumps(dataclasses.asdict(result))))
+        self.assertEqual(rebuilt, result)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            run = EvalRun(
+                bot="voice/x.py",
+                scenario="greet",
+                scenario_path=base / "greet.yaml",
+                status="done",
+                result=rebuilt,
+            )
+            _append_result(base / "results.jsonl", run, "voice_x.py__greet", base, None)
+            record = json.loads((base / "results.jsonl").read_text())
+            self.assertEqual(record["failures"][0]["confidence"], 0.97)
 
     def test_results_jsonl_record_keeps_the_bot_metrics_of_a_passed_run(self):
         with tempfile.TemporaryDirectory() as tmp:

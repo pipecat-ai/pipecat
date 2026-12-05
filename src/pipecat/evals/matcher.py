@@ -65,6 +65,10 @@ class ExpectationMatcher:
         # a user transcript), surfaced to verbose progress. Empty for events with
         # no text (llm_started, function_call, speaking events).
         self.last_match_text: str = ""
+        # The judge's confidence in its latest verdict on the most recent
+        # expectation, pass or fail; None when it wasn't judged, or the judge
+        # call failed. The lowest one when several function calls passed.
+        self.last_match_confidence: float | None = None
         # When the most recent expectation matched, so an absence check can tell
         # a reply that began after it from the rest of the one it matched.
         self._last_match_at: float = 0.0
@@ -106,6 +110,7 @@ class ExpectationMatcher:
         """
         deadline = anchor + (budget_ms / 1000.0)
         self.last_match_text = ""
+        self.last_match_confidence = None
 
         if expectation.absent:
             return await self._match_absent(expectation, deadline, budget_ms, turn_idx, exp_idx)
@@ -218,7 +223,8 @@ class ExpectationMatcher:
             # `aggregate` is kept only for text_contains and the match summary).
             if expectation.eval is not None and self._judge is not None:
                 self._judge.add_assistant_message(delta)
-            status, reason = await self._evaluate_aggregate(aggregate, expectation)
+            status, reason, confidence = await self._evaluate_aggregate(aggregate, expectation)
+            self.last_match_confidence = confidence
             self._trace.log(f"eval: {status} (aggregate={aggregate.strip()!r}) {reason}")
             if status == "no_verdict":
                 return self._failure(expectation, turn_idx, exp_idx, reason, "judge_no_verdict")
@@ -424,7 +430,12 @@ class ExpectationMatcher:
             verdict = await self._judge.evaluate_call(name, args, expectation.eval)
         self._trace.log(f"eval: {verdict.verdict} ({self._match_summary(event)}) {verdict.reason}")
         if verdict.passed:
+            confidences = (self.last_match_confidence, verdict.confidence)
+            self.last_match_confidence = min(
+                (c for c in confidences if c is not None), default=None
+            )
             return None
+        self.last_match_confidence = verdict.confidence
         return self._failure(
             expectation,
             turn_idx,
@@ -436,20 +447,21 @@ class ExpectationMatcher:
 
     async def _evaluate_aggregate(
         self, aggregate: str, expectation: EvalExpectation
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, float | None]:
         """Check the accumulated reply text: ``pass``, ``fail``, or ``continue`` for more text.
 
         A missing substring is ``continue``; only the judge can ``fail``, and a
-        failed judge call is ``no_verdict``.
+        failed judge call is ``no_verdict``. The third element is the judge's
+        confidence, ``None`` when it wasn't asked or its call failed.
         """
         if expectation.text_contains is not None and not self._text_contains(
             aggregate, expectation.text_contains
         ):
-            return ("continue", f"does not contain {expectation.text_contains!r}")
+            return ("continue", f"does not contain {expectation.text_contains!r}", None)
 
         if expectation.eval is not None:
             if not aggregate.strip():
-                return ("continue", "no response text yet")
+                return ("continue", "no response text yet", None)
             # match() guarantees a judge exists before aggregating eval:.
             assert self._judge is not None
             with logger.contextualize(eval_pipeline="judge"):
@@ -459,14 +471,14 @@ class ExpectationMatcher:
                     expectation.eval, allow_continue=expectation.allow_continue
                 )
             if verdict.verdict == "none":
-                return ("no_verdict", f"judge said none: {verdict.reason}")
+                return ("no_verdict", f"judge said none: {verdict.reason}", verdict.confidence)
             if verdict.verdict == "no":
-                return ("fail", f"judge said no: {verdict.reason}")
+                return ("fail", f"judge said no: {verdict.reason}", verdict.confidence)
             if verdict.verdict == "continue":
-                return ("continue", f"judge said continue: {verdict.reason}")
-            return ("pass", f"judge said yes: {verdict.reason}")
+                return ("continue", f"judge said continue: {verdict.reason}", verdict.confidence)
+            return ("pass", f"judge said yes: {verdict.reason}", verdict.confidence)
 
-        return ("pass", "")
+        return ("pass", "", None)
 
     def _check_payload(
         self,
@@ -584,6 +596,7 @@ class ExpectationMatcher:
         verdict = await self._judge.evaluate(
             expectation.eval, allow_continue=expectation.allow_continue
         )
+        self.last_match_confidence = verdict.confidence
         if not verdict.passed:
             return self._failure(
                 expectation,
@@ -600,7 +613,9 @@ class ExpectationMatcher:
         self, expectation: EvalExpectation, turn_idx: int, exp_idx: int, reason: str, kind: str
     ) -> EvalAssertionFailure:
         """Build the failure record for ``expectation``."""
-        return EvalAssertionFailure(turn_idx, exp_idx, expectation.event, reason, kind)
+        return EvalAssertionFailure(
+            turn_idx, exp_idx, expectation.event, reason, kind, self.last_match_confidence
+        )
 
     def _match_summary(self, event: dict) -> str:
         """A short label for a matched event: the call signature, or the event's text."""
