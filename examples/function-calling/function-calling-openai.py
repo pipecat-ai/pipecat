@@ -24,7 +24,7 @@ from pipecat.runner.utils import create_transport
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService
-from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.services.openai.tts import OpenAIRealtimeTTSService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.transports.livekit.transport import LiveKitParams
@@ -84,9 +84,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     stt = OpenAIRealtimeSTTService(api_key=os.environ["OPENAI_API_KEY"])
 
-    tts = OpenAITTSService(
+    tts = OpenAIRealtimeTTSService(
         api_key=os.environ["OPENAI_API_KEY"],
-        settings=OpenAITTSService.Settings(
+        settings=OpenAIRealtimeTTSService.Settings(
             instructions="Please speak clearly and at a moderate pace.",
             voice="ballad",
         ),

@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMarkerFrame,
+    LLMMarkerResponseFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
@@ -2394,6 +2395,316 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert not aggregator.has_function_calls_in_progress
 
+    async def test_function_call_result_waits_for_announced_sibling(self):
+        """Issue #4908: a sibling announced but not yet in progress holds inference.
+
+        A handler that answers without yielding delivers its result before its
+        sibling's in-progress frame. The sibling is already known from
+        FunctionCallsStartedFrame, so inference runs once, after both results.
+        """
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        (_, up_frames) = await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        tool_results = [m["content"] for m in up_frames[0].context.messages if m["role"] == "tool"]
+        self.assertNotIn("IN_PROGRESS", tool_results)
+        assert not aggregator.has_function_calls_in_progress
+
+    async def test_function_call_cancel_waits_for_announced_sibling(self):
+        """A cancelled call doesn't run inference while a sibling is only announced."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            # FunctionCallCancelFrame is a SystemFrame: let the in-progress frame land first.
+            SleepFrame(),
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="1", run_llm=True),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert not aggregator.has_function_calls_in_progress
+
+    async def test_function_call_cancel_overtaking_in_progress_settles_when_it_lands(self):
+        """A cancel that overtakes its in-progress frame settles the call when it lands."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            # Call 1 is interrupted, and its cancel overtakes its in-progress frame.
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="1"),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert not aggregator.has_function_calls_in_progress
+        tool_results = {
+            m["tool_call_id"]: m["content"] for m in context.messages if m.get("role") == "tool"
+        }
+        self.assertEqual(tool_results, {"1": "CANCELLED", "2": '{"name": "Pasta Place"}'})
+
+    async def test_cancel_overtaking_in_progress_holds_the_group_until_it_lands(self):
+        """A cancelled call whose in-progress frame hasn't landed still holds its group."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "sunny"},
+            ),
+            # FunctionCallCancelFrame is a SystemFrame: let the result land first.
+            SleepFrame(),
+            # Call 2 times out, and its in-progress frame is still on its way.
+            FunctionCallCancelFrame(function_name="get_restaurant", tool_call_id="2", run_llm=True),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[],
+        )
+        assert aggregator.has_function_calls_in_progress
+
+    async def test_last_sibling_cancelled_before_in_progress_runs_inference(self):
+        """A timeout cancel that overtakes its in-progress frame settles the call.
+
+        Once that frame lands the call is recorded as cancelled and, being the
+        group's last word, runs inference.
+        """
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "sunny"},
+            ),
+            # FunctionCallCancelFrame is a SystemFrame: let the result land first.
+            SleepFrame(),
+            # Call 2 times out, and its cancel overtakes its in-progress frame.
+            FunctionCallCancelFrame(function_name="get_restaurant", tool_call_id="2", run_llm=True),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert not aggregator.has_function_calls_in_progress
+        tool_results = {
+            m["tool_call_id"]: m["content"] for m in context.messages if m.get("role") == "tool"
+        }
+        self.assertEqual(tool_results, {"1": '{"conditions": "sunny"}', "2": "CANCELLED"})
+
+    async def test_ungrouped_function_call_results_run_inference_each(self):
+        """Without a group, each result runs inference even if others are announced."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame, LLMContextFrame],
+        )
+
     async def test_function_call_on_context_updated(self):
         context_updated = False
 
@@ -2708,9 +3019,28 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(stop_messages), 1)
         self.assertEqual(stop_messages[0].content, "Hello!")
 
+    async def test_a_silent_reply_records_nothing(self):
+        """The service's silent report discards the turn marker it pushed before reading the mark."""
+        from pipecat.turns.user_turn_completion import USER_TURN_COMPLETE_MARKER
+
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+
+        frames_to_send = [
+            LLMFullResponseStartFrame(),
+            LLMMarkerFrame(USER_TURN_COMPLETE_MARKER, append_to_context_immediately=False),
+            LLMMarkerResponseFrame(
+                raw=f"{USER_TURN_COMPLETE_MARKER} ∅", marker="∅", kind="silent", markers=["∅"]
+            ),
+            LLMFullResponseEndFrame(),
+        ]
+        await run_test(aggregator, frames_to_send=frames_to_send)
+
+        self.assertEqual(context.messages, [])
+
     async def test_turn_completion_markers_stripped_from_transcript(self):
         """Turn completion markers should be stripped from assistant transcript."""
-        from pipecat.turns.user_turn_completion_mixin import (
+        from pipecat.turns.user_turn_completion import (
             USER_TURN_COMPLETE_MARKER,
             USER_TURN_INCOMPLETE_SHORT_MARKER,
         )

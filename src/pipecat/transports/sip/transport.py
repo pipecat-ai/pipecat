@@ -33,9 +33,12 @@ errors and warnings carry ``errorMsg``. Daily's ``provider`` and
 ``on_connected``, ``on_left``, ``on_before_leave``, ``on_error``,
 ``on_call_state_updated``. Methods: ``start_dialout``, ``stop_dialout``,
 ``send_dtmf``, ``sip_call_transfer``, ``sip_refer``, and the SIP-only
-``sip_attended_transfer`` — all return ``str | None`` errors and never raise.
+``sip_attended_transfer`` and ``set_hangup_headers`` — all return
+``str | None`` errors and never raise. ``on_sip_info`` is a SIP-only event:
+a SIP INFO request the far end sent on the call.
 
-**Equivalent with deltas:** ``sip_refer`` sends a true SIP REFER;
+**Equivalent with deltas:** ``sip_refer`` sends a true SIP REFER, and
+takes Daily's ``sipHeaders`` to carry call context to the destination;
 ``sip_call_transfer`` is **rejected with an error for now** — Daily's
 version re-anchors the call in its cloud, and substituting a REFER
 would silently change the semantics (mediated transfer, with the bot
@@ -86,8 +89,9 @@ INVITEs from a credential list. Consequences: without a registration
 binding a SIP server cannot route inbound calls to the bot's AOR, so
 dial-in only works when the peer or provider reaches the bot's
 listening socket directly (direct IP dialing, or a trunk origination
-URI with IP-ACL auth) — which requires a stable, reachable address —
-and ``on_dialin_ready`` never fires (it maps from REGISTER OK); treat
+URI with IP-ACL auth) — which requires a stable, reachable address,
+fixed with ``SIPConnection(sip_port=5060)`` since the stack
+otherwise binds an ephemeral port — and ``on_dialin_ready`` never fires (it maps from REGISTER OK); treat
 ``on_connected`` as the ready signal instead. Trunk *mode* is
 independent of :attr:`SIPParams.trunk`, which is only the host used to
 build ``sip:+E164@host`` dial-out URIs from ``phoneNumber`` settings;
@@ -106,7 +110,7 @@ import asyncio
 from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.audio.utils import create_stream_resampler
+from pipecat.audio.utils import create_stream_resampler, mix_channels, repeat_channels
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
@@ -126,7 +130,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, F
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.sip.connection import SIPConnection
+from pipecat.transports.sip.connection import SIPConnection, _validate_headers
 
 # How often the input reader polls the call for received audio, and how
 # much it will pull per poll (catch-up headroom, in multiples of the
@@ -158,6 +162,46 @@ AUDIO_OUT_RETRY_SECS = 0.01
 # Setting the pipeline rates to the call's rates bypasses resampling
 # entirely (equal rates pass audio through untouched).
 _RESAMPLER_QUALITY = "QQ"
+
+
+class _CallResampler:
+    """Stream resampler that follows the call's rate.
+
+    A renegotiation can change the call's rate in place, and a stream
+    resampler serves one pair of rates, so a new pair gets a new one.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Discard the audio held in the filter and accept any pair of rates."""
+        self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._rates: tuple[int, int] | None = None
+
+    async def resample(self, audio: bytes, in_rate: int, out_rate: int) -> bytes:
+        """Resample one chunk, starting over when the pair of rates changes."""
+        if (in_rate, out_rate) != self._rates:
+            self.reset()
+            self._rates = (in_rate, out_rate)
+        return await self._resampler.resample(audio, in_rate, out_rate)
+
+
+async def _convert_audio(
+    resampler, pcm: bytes, in_rate: int, in_channels: int, out_rate: int, out_channels: int
+) -> bytes:
+    """Convert interleaved 16-bit PCM to another rate and channel count.
+
+    The stream resampler is mono-only, so a rate change goes through mono
+    whatever the two channel counts. The result is empty while the
+    resampler is still priming; that audio arrives with a later call.
+    """
+    if in_rate == out_rate and in_channels == out_channels:
+        return pcm
+    pcm = mix_channels(pcm, in_channels)
+    if in_rate != out_rate:
+        pcm = await resampler.resample(pcm, in_rate, out_rate)
+    return repeat_channels(pcm, out_channels)
 
 
 def _get_cv2():
@@ -199,16 +243,29 @@ class SIPParams(TransportParams):
         auto_answer: Answer inbound calls as soon as they arrive. Video
             is accepted when the params enable a video direction. With
             ``auto_answer=False`` the transport leaves the call ringing:
-            answer or decline it on the application's own
-            :class:`~pipecat.transports.sip.connection.SIPConnection`
-            (``connection.answer()`` / ``connection.reject()``) from an
-            ``incoming`` event handler.
+            answer or decline it on :attr:`SIPTransport.connection` from
+            an ``incoming`` event handler::
+
+                @transport.connection.event_handler("incoming")
+                async def on_incoming(connection, call):
+                    if call["sipFrom"] in blocked:
+                        await connection.reject(603)
+                    else:
+                        await connection.answer()
         trunk: Domain (or host:port) that turns a ``phoneNumber``
             dial-out into ``sip:+E164@trunk``. Without it, dial-out
             requires a full ``sipUri``.
         audio_out_10ms_chunks: Overrides the base default of 4 with 2,
             so outbound audio reaches the call in 20 ms buffers matching
             typical RTP packet time.
+
+    ``audio_in_channels`` and ``audio_out_channels`` (1 or 2) are the
+    pipeline's side of the call. The call's own channel count comes from
+    the negotiated codec, and the transport converts between the two:
+    received audio is delivered with ``audio_in_channels`` channels, and
+    each frame to send is converted from its own channel count. A rate
+    change goes through mono, so two channels survive as two only when the
+    pipeline and the call share a sample rate.
     """
 
     auto_answer: bool = True
@@ -232,7 +289,7 @@ class SIPInputTransport(BaseInputTransport):
         self._connection = connection
         self._receive_audio_task: asyncio.Task | None = None
         self._receive_video_task: asyncio.Task | None = None
-        self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._resampler = _CallResampler()
         self._streaming = False
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
@@ -288,7 +345,7 @@ class SIPInputTransport(BaseInputTransport):
 
     async def _on_media_restarted(self, connection, kind: str):
         if kind == "audio":
-            self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+            self._resampler.reset()
 
     async def _receive_video(self):
         # Poll at the configured frame pacing; the call delivers
@@ -321,19 +378,24 @@ class SIPInputTransport(BaseInputTransport):
                 if not self._streaming:
                     continue
                 info = self._connection.audio_info()
-                rx_rate = info.rx_sample_rate if info else 0
-                if not rx_rate:
+                if info is None or not info.rx_sample_rate:
                     continue
-                max_bytes = int(rx_rate * AUDIO_IN_POLL_SECS) * 2 * AUDIO_IN_CATCHUP
+                rx_rate = info.rx_sample_rate
+                rx_channels = info.rx_channels or 1
+                max_bytes = int(rx_rate * AUDIO_IN_POLL_SECS) * 2 * rx_channels * AUDIO_IN_CATCHUP
                 pcm = self._connection.read_audio(max_bytes)
                 if not pcm:
                     continue
-                if rx_rate != self.sample_rate:
-                    pcm = await self._resampler.resample(pcm, rx_rate, self.sample_rate)
-                    if not pcm:
-                        continue
+                in_channels = self._params.audio_in_channels
+                pcm = await _convert_audio(
+                    self._resampler, pcm, rx_rate, rx_channels, self.sample_rate, in_channels
+                )
+                if not pcm:
+                    continue
                 await self.push_audio_frame(
-                    InputAudioRawFrame(audio=pcm, sample_rate=self.sample_rate, num_channels=1)
+                    InputAudioRawFrame(
+                        audio=pcm, sample_rate=self.sample_rate, num_channels=in_channels
+                    )
                 )
         except asyncio.CancelledError:
             raise
@@ -355,7 +417,7 @@ class SIPOutputTransport(BaseOutputTransport):
         super().__init__(params)
         self._transport = transport
         self._connection = connection
-        self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+        self._resampler = _CallResampler()
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -407,28 +469,36 @@ class SIPOutputTransport(BaseOutputTransport):
 
     async def _on_media_restarted(self, connection, kind: str):
         if kind == "audio":
-            self._resampler = create_stream_resampler(quality=_RESAMPLER_QUALITY)
+            self._resampler.reset()
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
-        """Write one audio buffer to the call, resampling to its rate.
+        """Write one audio buffer to the call, at its rate and channel count.
 
         The call's transmit buffer never blocks and rejects what it
         cannot hold, so this paces the pipeline against the transmit
         clock: excess buffer fill is slept off before writing, and a
         rejected remainder is retried until the call takes it.
+
+        The frame is converted from its own rate and channel count, so a
+        mono frame plays correctly whatever ``audio_out_channels`` is.
         """
         info = self._connection.audio_info()
         if info is None or not info.tx_sample_rate:
             return False
         tx_rate = info.tx_sample_rate
-        audio = frame.audio
-        if tx_rate != frame.sample_rate:
-            audio = await self._resampler.resample(audio, frame.sample_rate, tx_rate)
-            if not audio:
-                # The stream resampler is still priming; the frame was
-                # consumed and its audio arrives with a later chunk.
-                return True
-        bytes_per_sec = tx_rate * 2 * (info.tx_channels or 1)
+        tx_channels = info.tx_channels or 1
+        audio = await _convert_audio(
+            self._resampler,
+            frame.audio,
+            frame.sample_rate,
+            frame.num_channels,
+            tx_rate,
+            tx_channels,
+        )
+        if not audio:
+            # The stream resampler is still priming; the frame was consumed.
+            return True
+        bytes_per_sec = tx_rate * 2 * tx_channels
         high_water = int(AUDIO_OUT_BUFFER_SECS * bytes_per_sec)
         if info.tx_buffered > high_water:
             await asyncio.sleep((info.tx_buffered - high_water) / bytes_per_sec)
@@ -522,6 +592,9 @@ class SIPTransport(BaseTransport):
         super().__init__(input_name=input_name, output_name=output_name)
         self._connection = connection
         self._params = params or SIPParams()
+        for name in ("audio_in_channels", "audio_out_channels"):
+            if getattr(self._params, name) not in (1, 2):
+                raise ValueError(f"SIPParams.{name} must be 1 or 2")
         self._input: SIPInputTransport | None = None
         self._output: SIPOutputTransport | None = None
 
@@ -560,6 +633,7 @@ class SIPTransport(BaseTransport):
         self._register_event_handler("on_dialout_error")
         self._register_event_handler("on_dialout_warning")
         self._register_event_handler("on_dtmf_event")
+        self._register_event_handler("on_sip_info")
         self._register_event_handler("on_first_participant_joined")
         self._register_event_handler("on_participant_joined")
         self._register_event_handler("on_participant_left")
@@ -575,9 +649,22 @@ class SIPTransport(BaseTransport):
         connection.add_event_handler("call_closed", self._on_call_closed)
         connection.add_event_handler("call_failed", self._on_call_failed)
         connection.add_event_handler("dtmf", self._on_dtmf)
+        connection.add_event_handler("info", self._on_info)
         connection.add_event_handler("remote_hold", self._on_remote_hold)
         connection.add_event_handler("renegotiated", self._on_renegotiated)
         connection.add_event_handler("audio_warning", self._on_audio_warning)
+
+    @property
+    def connection(self) -> SIPConnection:
+        """The SIP connection the call runs over.
+
+        The same object whether the application built it or
+        :func:`pipecat.runner.utils.create_transport` did. It gives what
+        the transport does not wrap: the ``incoming`` event with
+        ``answer()`` and ``reject()`` for a transport that does not
+        answer by itself, and call facts such as ``media_encrypted``.
+        """
+        return self._connection
 
     def input(self) -> FrameProcessor:
         """The input frame processor, created on first use."""
@@ -649,6 +736,35 @@ class SIPTransport(BaseTransport):
             return "no such dial-out session"
         try:
             await self._connection.hangup()
+        except Exception as e:
+            return str(e)
+        return None
+
+    async def set_hangup_headers(self, headers: dict | None) -> str | None:
+        """Set the custom headers for the BYE that ends the active call.
+
+        A contact-center platform reads from the bot's BYE where to route
+        the caller next. The headers are sent whenever this side ends the
+        call: on an ``EndFrame``, on :meth:`stop_dialout`, or when the
+        pipeline is cancelled. Call it at any time once the call is
+        connected; each call replaces the headers set before, and None
+        clears them. A SIP-only addition; see
+        :meth:`SIPConnection.set_hangup_headers
+        <pipecat.transports.sip.connection.SIPConnection.set_hangup_headers>`.
+
+        Example::
+
+            await transport.set_hangup_headers({"X-RouteType": "queue", "X-RouteValue": "billing"})
+            await task.queue_frames([TTSSpeakFrame("Connecting you now."), EndFrame()])
+
+        Args:
+            headers: Header names to values, or None to send none.
+
+        Returns:
+            An error description, or None on success.
+        """
+        try:
+            self._connection.set_hangup_headers(headers)
         except Exception as e:
             return str(e)
         return None
@@ -730,9 +846,24 @@ class SIPTransport(BaseTransport):
         registrar, not a carrier PSTN trunk. For a transfer that confirms the
         target answered first, see :meth:`sip_attended_transfer`.
 
+        ``sipHeaders`` carries call context to the destination, so the
+        caller does not have to repeat it: a contact center's
+        ``User-to-User`` data, or a case number in an ``X-`` header. The
+        headers travel attached to the destination URI, and the far end
+        sets them on the call it places. Put them all in ``sipHeaders``:
+        a ``toEndPoint`` that already carries headers (after a ``?``) is
+        refused when ``sipHeaders`` is given too.
+
+        Example::
+
+            await transport.sip_refer({
+                "toEndPoint": "sip:agents@pbx.example.com",
+                "sipHeaders": {"User-to-User": "56a390f3;encoding=hex", "X-Case": "1234"},
+            })
+
         Args:
             settings: ``toEndPoint`` (the destination URI); optional
-                ``sessionId``.
+                ``sessionId`` and ``sipHeaders`` (header names to values).
 
         Returns:
             An error description, or None on success.
@@ -758,7 +889,10 @@ class SIPTransport(BaseTransport):
 
         Args:
             settings: ``toEndPoint`` (the target URI); optional ``sessionId``
-                (the leg to transfer; defaults to the active call).
+                (the leg to transfer; defaults to the active call) and
+                ``sipHeaders`` (header names to values), sent on the
+                consultation call so the target has the call's context when
+                it rings.
 
         Returns:
             An error description, or None on success.
@@ -774,13 +908,17 @@ class SIPTransport(BaseTransport):
         to_end_point = settings.get("toEndPoint")
         if not to_end_point:
             return "Can't transfer SIP call if 'toEndPoint' is not set"
+        try:
+            sip_headers = _validate_headers(settings.get("sipHeaders"))
+        except ValueError as e:
+            return str(e)
         # The consult leg is a sibling connection on the same account (a shared,
         # already-registered UA); it is dialed, spliced, and torn down entirely
         # within this call, so the bot never addresses it directly.
         consult = self._connection.consult_connection()
         try:
             await consult.connect()
-            await consult.dial(to_end_point)
+            await consult.dial(to_end_point, headers=sip_headers)
             await consult.wait_established()
         except Exception as e:
             # The splice never started, so the active call is untouched.
@@ -877,7 +1015,16 @@ class SIPTransport(BaseTransport):
         if not to_end_point:
             return "Can't transfer SIP call if 'toEndPoint' is not set"
         try:
-            await self._connection.transfer(to_end_point)
+            sip_headers = _validate_headers(settings.get("sipHeaders"))
+        except ValueError as e:
+            return str(e)
+        if sip_headers and "?" in to_end_point:
+            return (
+                "SIP headers were given in both toEndPoint and sipHeaders: "
+                "put them all in sipHeaders"
+            )
+        try:
+            await self._connection.transfer(to_end_point, headers=sip_headers)
         except Exception as e:
             return str(e)
         return None
@@ -991,6 +1138,12 @@ class SIPTransport(BaseTransport):
             "error": data.get("error"),
         }
         await self._call_event_handler("on_dialout_error", error)
+
+    async def _on_info(self, connection, data: dict):
+        # A received SIP INFO request, passed on as it arrived: sessionId,
+        # contentType and the raw body. DTMF sent as INFO is not one of
+        # these; it arrives through _on_dtmf.
+        await self._call_event_handler("on_sip_info", data)
 
     async def _on_dtmf(self, connection, digit_event, session_id):
         # No "method" key: the binding's DigitEvent does not say how the
