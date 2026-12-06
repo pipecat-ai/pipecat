@@ -16,7 +16,12 @@ from aiohttp import web
 from websockets.protocol import State
 
 from pipecat.audio.utils import create_stream_resampler
-from pipecat.frames.frames import InputAudioRawFrame, TranscriptionFrame, TranscriptionSpeaker
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    TranscriptionFrame,
+    TranscriptionSpeaker,
+    VADUserStoppedSpeakingFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.elevenlabs.stt import (
     CommitStrategy,
@@ -155,7 +160,14 @@ async def test_elevenlabs_stt_diarized_segment_emits_one_frame_per_speaker_run(a
 
 
 @pytest.mark.asyncio
-async def test_elevenlabs_realtime_websocket_url_includes_keyterms(monkeypatch):
+@pytest.mark.parametrize(
+    ("strategy", "model"),
+    [
+        (CommitStrategy.VAD, "scribe_v2_realtime"),
+        (CommitStrategy.TURN_PREDICTION, "scribe_v3_live"),
+    ],
+)
+async def test_elevenlabs_realtime_websocket_url_includes_keyterms(monkeypatch, strategy, model):
     captured = {}
 
     async def fake_websocket_connect(url, *, additional_headers, **kwargs):
@@ -171,10 +183,11 @@ async def test_elevenlabs_realtime_websocket_url_includes_keyterms(monkeypatch):
     service = ElevenLabsRealtimeSTTService(
         api_key="test-key",
         base_url="example.test",
-        commit_strategy=CommitStrategy.VAD,
+        commit_strategy=strategy,
         sample_rate=16000,
         include_timestamps=True,
         settings=ElevenLabsRealtimeSTTService.Settings(
+            model=model,
             language=Language.EN,
             keyterms=["Pipecat", "Scribe V2"],
             vad_threshold=0.7,
@@ -190,15 +203,51 @@ async def test_elevenlabs_realtime_websocket_url_includes_keyterms(monkeypatch):
     assert parsed.scheme == "wss"
     assert parsed.netloc == "example.test"
     assert parsed.path == "/v1/speech-to-text/realtime"
-    assert query["model_id"] == ["scribe_v2_realtime"]
+    assert query["model_id"] == [model]
     assert query["language_code"] == ["eng"]
     assert query["audio_format"] == ["pcm_16000"]
-    assert query["commit_strategy"] == ["vad"]
+    assert query["commit_strategy"] == [strategy.value]
     assert query["include_timestamps"] == ["true"]
     assert query["vad_threshold"] == ["0.7"]
     assert query["keyterms"] == ["Pipecat", "Scribe V2"]
     assert query["secondary_languages"] == ["spa", "fra"]
     assert captured["headers"] == {"xi-api-key": "test-key"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strategy", "sends_commit"),
+    [
+        (CommitStrategy.MANUAL, True),
+        (CommitStrategy.VAD, False),
+        (CommitStrategy.TURN_PREDICTION, True),
+    ],
+)
+async def test_elevenlabs_realtime_vad_stop_commit(monkeypatch, strategy, sends_commit):
+    monkeypatch.setattr(
+        "pipecat.services.stt_service.WebsocketSTTService.process_frame", AsyncMock()
+    )
+    service = ElevenLabsRealtimeSTTService(
+        api_key="test-key",
+        commit_strategy=strategy,
+        sample_rate=16000,
+        settings=ElevenLabsRealtimeSTTService.Settings(model="scribe_v3_live"),
+    )
+    service._websocket = MagicMock(state=State.OPEN, send=AsyncMock())
+
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+    if sends_commit:
+        service._websocket.send.assert_awaited_once()
+        (message,) = service._websocket.send.await_args.args
+        assert json.loads(message) == {
+            "message_type": "input_audio_chunk",
+            "audio_base_64": "",
+            "commit": True,
+            "sample_rate": 16000,
+        }
+    else:
+        service._websocket.send.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
