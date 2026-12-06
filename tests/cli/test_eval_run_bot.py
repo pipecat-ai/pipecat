@@ -21,7 +21,7 @@ from pipecat.evals.suite import DEFAULT_BASE_PORT, DEFAULT_SPAWN
 SCENARIO = "name: s\nscenarios:\n  - name: a\n    turns: []\n"
 
 
-class TestRunBot(unittest.TestCase):
+class _RunBotHarness(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name).resolve()
@@ -51,6 +51,8 @@ class TestRunBot(unittest.TestCase):
         ):
             return CliRunner().invoke(eval_app, ["run", *args, "--logs-dir", str(self.logs)])
 
+
+class TestRunBot(_RunBotHarness):
     def test_bot_and_bot_url_are_exclusive(self):
         result = self.invoke(str(self.scenario), "--bot", str(self.bot), "--bot-url", "ws://x/ws")
         self.assertEqual(result.exit_code, 2, result.output)
@@ -240,6 +242,37 @@ class TestRunBot(unittest.TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.spawn.assert_not_called()
         self.assertEqual(self.seen[0].label, "ws://x/ws")
+
+
+class TestRunSubjectForm(_RunBotHarness):
+    """``run <bot.py | url> --against <scenario>``, the subject-first shape."""
+
+    def test_bot_subject_spawns(self):
+        result = self.invoke(str(self.bot), "--against", str(self.scenario))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.spawn.assert_awaited_once()
+        self.assertEqual([run.scenario for run in self.seen], ["s/a"])
+
+    def test_url_subject_connects(self):
+        url = "ws://localhost:9999/ws"
+        result = self.invoke(url, "--against", str(self.scenario))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.spawn.assert_not_called()
+        self.assertEqual([run.bot_url for run in self.seen], [url])
+
+    def test_subject_requires_against(self):
+        result = self.invoke(str(self.bot))
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("--against", result.output)
+
+    def test_subject_rejects_bot_flag(self):
+        result = self.invoke(str(self.bot), "--against", str(self.scenario), "--bot", str(self.bot))
+        self.assertEqual(result.exit_code, 2, result.output)
+
+    def test_two_subjects_point_at_compare(self):
+        result = self.invoke(str(self.bot), str(self.bot), "--against", str(self.scenario))
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("compare", result.output)
 
 
 if __name__ == "__main__":

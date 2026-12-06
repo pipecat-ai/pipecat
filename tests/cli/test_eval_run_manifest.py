@@ -83,7 +83,6 @@ class TestRunDetectsManifest(_Dir):
     def test_manifest_only_flags_are_rejected_with_scenarios(self):
         for flag, value in (
             ("-p", "x"),
-            ("--scenario", "a"),
             ("--kind", "script"),
             ("-c", "2"),
             ("--spawn", "x {bot}"),
@@ -92,6 +91,11 @@ class TestRunDetectsManifest(_Dir):
             result = self.invoke("run", str(self.scenario), flag, value)
             self.assertEqual(result.exit_code, 2, f"{flag}: {result.output}")
             self.assertIn("manifest", result.output, flag)
+
+    def test_against_is_rejected_with_scenario_paths(self):
+        result = self.invoke("run", str(self.scenario), "--against", "a")
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("subject", result.output)
 
     def test_scenario_only_flags_are_rejected_with_a_manifest(self):
         with mock.patch("pipecat.cli.commands.eval._run_manifest") as run:

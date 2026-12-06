@@ -30,22 +30,24 @@ uv run towncrier build --draft --version Unreleased
 # Check changelog fragment names (CI runs this on every PR)
 uv run python scripts/check-changelog-fragments.py
 
-# Run a behavioral eval scenario against a running bot (started with `python bot.py`)
-pipecat eval run scenarios/<name>.yaml --bot-url ws://localhost:7860/ws
+# Run a behavioral eval: the subject (a bot file to spawn, a running bot's URL, or a
+# conversation recording to judge) against the scenarios in --against (alias --scenario)
+pipecat eval run bot.py --against scenarios/<name>.yaml
+pipecat eval run ws://localhost:7860/ws --against <scenario-name>
+pipecat eval run <call>.conversation.json --against <simulation>
 
 # Run the full release-eval suite (spawns bots from a manifest, runs scenarios in parallel)
 pipecat eval run evals/release/manifest.yaml -p <bot-pattern> -s <scenario>
 
-# Spawn one bot for a scenario (a path, or a name that `pipecat eval list` prints)
-pipecat eval run <scenario> --bot bot.py
+# A/B-test variants: bot files, URLs (`url:label`), or a recorded call as the baseline
+pipecat eval compare old.py bot.py:candidate --against <scenario>
+pipecat eval compare prod.conversation.json:prod bot.py:candidate --against <simulation>
 
-# A/B-test bot variants, or draft a scenario from a conversation recording
-pipecat eval compare <scenario> --bot old.py --bot new.py:candidate
-pipecat eval run <stem>.conversation.json
+# Draft a scenario from a conversation recording
 pipecat eval convert <stem>.conversation.json -o scenarios/<name>.yaml
 
 # Judge saved simulation conversations (<stem>.conversation.json) again, without the bot
-pipecat eval judge scenarios/<name>.yaml -s <scenario> logs/*.conversation.json -o judged.jsonl
+pipecat eval judge logs/*.conversation.json --against scenarios/<name>.yaml -o judged.jsonl
 
 # Lint and format check
 uv run ruff check
@@ -256,11 +258,11 @@ There are two kinds of scenario, told apart by the scenario's keys:
 To confirm a behavior while developing:
 
 1. Run the bot with the dev runner: `python bot.py --port 7860`
-2. Run a scenario of either kind against it: `pipecat eval run scenarios/<name>.yaml --bot-url ws://localhost:7860/ws -v`
+2. Run a scenario of either kind against it: `pipecat eval run ws://localhost:7860/ws --against scenarios/<name>.yaml -v`
 
-`pipecat eval run <scenario> --bot bot.py` does both steps, spawning the bot and stopping it afterwards. `pipecat eval list` prints the scenarios under `./evals` and `./scenarios` by the names `run` accepts. `pipecat eval compare <scenario> --bot a.py --bot b.py` runs the same scenarios against bot variants, labeling all output by variant; a variant may also be an already-running bot (`--bot-url wss://host/ws:baseline`), e.g. a deployed baseline against a local candidate. `pipecat eval run <stem>.conversation.json` drafts a scripted replay of a conversation recording to `<stem>.repro.yaml` and stops; `pipecat eval convert <stem>.conversation.json -o <name>.yaml` does the same with control over the kind (`--kind simulation|both`), `--focus` and output path. Review a draft's assertions before the first run.
+`run` and `compare` put the subject — the system under test — first: a bot file (spawned, then stopped afterwards), a bot URL (connected to), or a conversation recording (judged, so `--against` must select simulations or rubrics; a transcript has no live events to script against). The scenarios go in `--against` (alias `--scenario`): files, directories, or names. `pipecat eval list` prints the scenarios under `./evals` and `./scenarios` by the names `--against` accepts. The scenario-first shape still works: `run <scenario> --bot bot.py`, `run <scenario> --bot-url <url>`. `pipecat eval compare a.py b.py:candidate --against <scenario>` runs the same scenarios against the variants, labeling all output by variant; a variant may also be an already-running bot (`wss://host/ws:baseline`), e.g. a deployed baseline against a local candidate, or a conversation recording (`prod.conversation.json:prod`), judged in place of a live run so a recorded call can be the baseline — with a recording variant, every scenario must be a simulation. `pipecat eval convert <stem>.conversation.json -o <name>.yaml` drafts a scenario from a recording, with control over the kind (`--kind scripted|simulation`, repeatable to draft both into one file), `--focus` and output path. Review a draft's assertions before the first run.
 
-Every simulation run saves its conversation (what each side said and the bot's function calls) to `<stem>.conversation.json`, in the format the `pipecat.evals.conversation` module docstring describes. `pipecat eval judge <scenario.yaml> -s <name> <files...>` judges saved conversations again against a simulation's `success` and judged metrics, or a rubric's (an entry with `success:` and no `persona:` or `turns:`, `EvalRubric`), with a reason for every verdict and without the bot; from Python, `EvalSimulationJudge(simulation).judge(messages)` (`src/pipecat/evals/simulation_judge.py`) does the same. Use it to tune a criterion's wording on runs you already have. `EvalConversationObserver` (`pipecat.evals.conversation_observer`) records the same file from a bot's own pipeline, so a real call is judged the same way.
+Every simulation run saves its conversation (what each side said and the bot's function calls) to `<stem>.conversation.json`, in the format the `pipecat.evals.conversation` module docstring describes. `pipecat eval judge <files...> --against <scenario>` (or the scenario-first shape, `judge <scenario.yaml> -s <name> <files...>`) judges saved conversations again against a simulation's `success` and judged metrics, or a rubric's (an entry with `success:` and no `persona:` or `turns:`, `EvalRubric`), with a reason for every verdict and without the bot; from Python, `EvalSimulationJudge(simulation).judge(messages)` (`src/pipecat/evals/simulation_judge.py`) does the same. Use it to tune a criterion's wording on runs you already have. `EvalConversationObserver` (`pipecat.evals.conversation_observer`) records the same file from a bot's own pipeline, so a real call is judged the same way.
 
 For many bots at once, `pipecat eval run <manifest.yaml>` spawns each bot and runs its scenarios in parallel; a manifest lists both kinds under `scenarios:`, and `-k simulation` runs only the simulations. A manifest entry may also carry a `runner_body:` (the `/start` body the bot would normally get, as a `path:` to a file or inline `data:`), a `concurrency:` cap of its own, and a `name:` that labels its runs when several entries share one bot. A scenario's `bot_data:` reaches the bot as an `eval-scenario` RTVI client message on connect, for state the scenario assumes, and a run's result lists the bot's function calls (with results at the `full` report level) and its server messages. An `!include` not beside its file is looked for on the include search path: `--include-dir`, a manifest's `include_dirs:`, then `$PIPECAT_EVAL_INCLUDE_PATH`. Reusable scenarios and the pre-release validation manifest live in `evals/release/` — see its `README.md` for the full workflow (prerequisites: `TYPESAFE_API_KEY` exported for the Jev judge, a local Ollama `gemma4:12b` for the judge's explainer and the simulated caller, plus Kokoro/Moonshine for audio mode) and the `pipecat.evals.script` and `pipecat.evals.simulation` module docstrings for the two file formats.
 

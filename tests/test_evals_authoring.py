@@ -307,10 +307,13 @@ class TestDraftScenarioFile(_TmpDir, unittest.IsolatedAsyncioTestCase):
         data = yaml.safe_load(out.read_text())
         self.assertEqual(data["scenarios"][0]["turns"][1]["expect"][1]["eval"], "offers a time")
 
-    async def test_both(self):
+    async def test_both_kinds(self):
         llm = FakeLLM(json.dumps({"criteria": ["greets", "a", "b"]}), SIM_DRAFT)
         out = await draft_scenario_file(
-            self.conversation, self.base / "booking.yaml", kind="both", llm=llm
+            self.conversation,
+            self.base / "booking.yaml",
+            kinds=("scripted", "simulation"),
+            llm=llm,
         )
         loaded = EvalScenarioFile.load(out)
         self.assertIsInstance(loaded.scenarios[0], EvalScriptScenario)
@@ -321,13 +324,21 @@ class TestDraftScenarioFile(_TmpDir, unittest.IsolatedAsyncioTestCase):
         out = self.base / "booking.yaml"
         llm = FakeLLM(json.dumps({"criteria": ["a", "b", "c"]}), ConnectionError("refused"))
         with self.assertRaises(DraftError):
-            await draft_scenario_file(self.conversation, out, kind="both", llm=llm)
+            await draft_scenario_file(
+                self.conversation, out, kinds=("scripted", "simulation"), llm=llm
+            )
         self.assertFalse(out.exists())
 
     async def test_unknown_kind(self):
         with self.assertRaises(ValueError):
             await draft_scenario_file(
-                self.conversation, self.base / "x.yaml", kind="x", llm=FakeLLM()
+                self.conversation, self.base / "x.yaml", kinds=("x",), llm=FakeLLM()
+            )
+
+    async def test_no_kinds(self):
+        with self.assertRaises(ValueError):
+            await draft_scenario_file(
+                self.conversation, self.base / "x.yaml", kinds=(), llm=FakeLLM()
             )
 
 
