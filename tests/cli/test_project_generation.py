@@ -1270,6 +1270,52 @@ def test_video_input_without_video_transport(temp_output_dir):
     assert "video_in_sources" not in bot
 
 
+def _video_out_enabled(temp_output_dir, name, video_output):
+    config = ProjectConfig(
+        project_name=name,
+        bot_type="web",
+        transports=["daily", "livekit", "smallwebrtc", "websocket"],
+        mode="cascade",
+        stt_service="deepgram_stt",
+        llm_service="openai_llm",
+        tts_service="cartesia_tts",
+        video_output=video_output,
+    )
+    ProjectGenerator(config).generate(output_dir=temp_output_dir)
+    bot = (temp_output_dir / name / "server" / "bot.py").read_text()
+    transport_params = next(
+        node.value
+        for node in ast.walk(ast.parse(bot))
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None) == "transport_params"
+    )
+    return {
+        key.value: any(
+            kw.arg == "video_out_enabled" and ast.literal_eval(kw.value)
+            for kw in params.body.keywords
+        )
+        for key, params in zip(transport_params.keys, transport_params.values)
+    }
+
+
+def test_video_output_enables_video_out(temp_output_dir):
+    """Video output sets video_out_enabled on each transport that can send video, so the
+    output transport sends the bot's video instead of dropping it. Without video output,
+    no transport enables it."""
+    assert _video_out_enabled(temp_output_dir, "video-out", video_output=True) == {
+        "daily": True,
+        "livekit": True,
+        "webrtc": True,
+        "websocket": False,
+    }
+    assert _video_out_enabled(temp_output_dir, "no-video-out", video_output=False) == {
+        "daily": False,
+        "livekit": False,
+        "webrtc": False,
+        "websocket": False,
+    }
+
+
 def test_env_example_lists_selected_service_keys(temp_output_dir):
     """server/.env.example documents the env vars for exactly the selected services."""
     path = _gen_websocket_bot(temp_output_dir, "wsenv")
