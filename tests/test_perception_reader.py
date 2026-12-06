@@ -1070,6 +1070,106 @@ async def test_no_transcription_is_finalized_when_the_user_speaks_again_before_t
 
 
 @pytest.mark.asyncio
+async def test_speech_that_ends_while_an_earlier_one_waits_keeps_its_reading():
+    down, _ = await run_test(
+        _reader(
+            classifier=FakeAudioClassifier(probabilities=[0.11, 0.93]), questions=AUDIO_QUESTIONS
+        ),
+        frames_to_send=[
+            STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.5),
+            VADUserStartedSpeakingFrame(),
+            _audio(1, 2),
+            VADUserStoppedSpeakingFrame(),
+            _transcription("I need to change my flight."),
+            SleepFrame(sleep=0.2),
+            VADUserStartedSpeakingFrame(),
+            _audio(2, 0.5),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=0.5),
+            _transcription("To Boston."),
+            SleepFrame(sleep=0.6),
+        ],
+    )
+
+    assert _perception(down) == [None, [PerceptionSignal("hesitation", value=0.93)]]
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_of_speech_that_ends_while_an_earlier_one_waits_ends_the_turn():
+    down, _ = await run_test(
+        _reader(
+            classifier=FakeAudioClassifier(probabilities=[0.11, 0.93]), questions=AUDIO_QUESTIONS
+        ),
+        frames_to_send=[
+            STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.5),
+            VADUserStartedSpeakingFrame(),
+            _audio(1, 2),
+            VADUserStoppedSpeakingFrame(),
+            _transcription("I need to change my flight."),
+            SleepFrame(sleep=0.2),
+            VADUserStartedSpeakingFrame(),
+            _audio(2, 0.5),
+            VADUserStoppedSpeakingFrame(),
+            _transcription("To Boston."),
+            SleepFrame(sleep=0.8),
+        ],
+    )
+
+    assert _perception(down) == [None, [PerceptionSignal("hesitation", value=0.93)]]
+    assert _finalized(down) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_speech_transcribed_before_it_ends_while_an_earlier_one_waits_keeps_its_reading():
+    down, _ = await run_test(
+        _reader(
+            classifier=FakeAudioClassifier(probabilities=[0.11, 0.93]), questions=AUDIO_QUESTIONS
+        ),
+        frames_to_send=[
+            STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.5),
+            VADUserStartedSpeakingFrame(),
+            _audio(1, 2),
+            VADUserStoppedSpeakingFrame(),
+            _transcription("I need to change my flight."),
+            SleepFrame(sleep=0.2),
+            VADUserStartedSpeakingFrame(),
+            _audio(2, 0.5),
+            _transcription("To Boston."),
+            SleepFrame(sleep=0.05),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=0.8),
+        ],
+    )
+
+    assert _perception(down) == [None, [PerceptionSignal("hesitation", value=0.93)]]
+    assert _finalized(down) == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_after_a_mute_during_an_earlier_wait_ends_the_turn():
+    down, _ = await run_test(
+        _reader(classifier=FakeAudioClassifier(), questions=AUDIO_QUESTIONS),
+        frames_to_send=[
+            STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.5),
+            VADUserStartedSpeakingFrame(),
+            _audio(1, 2),
+            VADUserStoppedSpeakingFrame(),
+            _transcription("I need to change my flight."),
+            SleepFrame(sleep=0.1),
+            VADUserStartedSpeakingFrame(),
+            _audio(2, 0.3),
+            UserMuteStartedFrame(),
+            SleepFrame(sleep=0.05),
+            _transcription("To Boston."),
+            SleepFrame(sleep=0.8),
+        ],
+    )
+
+    assert _perception(down) == [None, None]
+    assert _finalized(down) == [False, True]
+
+
+@pytest.mark.asyncio
 async def test_an_audio_reader_adds_its_wait_to_the_stt_latency_it_passes_on():
     down, _ = await run_test(
         _reader(classifier=FakeAudioClassifier(), questions=AUDIO_QUESTIONS, timeout=0.5),
