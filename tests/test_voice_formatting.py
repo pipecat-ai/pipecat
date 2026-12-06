@@ -219,6 +219,12 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
             "__a__b__": "a__b",
             "(__bold__)": "(bold)",
             "_foo_, _bar_": "foo, bar",
+            "这是__重要__的": "这是重要的",
+            "これは__大事__です": "これは大事です",
+            "이것은 __중요__합니다": "이것은 중요합니다",
+            "นี่คือ__สำคัญ__มาก": "นี่คือสำคัญมาก",
+            "这是___重要___的": "这是重要的",
+            "これは__API__です": "これはAPIです",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):

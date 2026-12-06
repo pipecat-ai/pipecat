@@ -19,6 +19,11 @@ _UNDER = "\ue003"
 # run, so Markdown-like text inside backticks (``__init__``) is kept verbatim.
 _CODE_OPEN = "\ue001"
 _CODE_CLOSE = "\ue002"
+# ASCII word boundaries for multi-underscore emphasis so intra-word ASCII
+# identifiers stay intact while scripts without spaces (CJK, Korean, Thai)
+# still strip __bold__ and ___bold italic___.
+_ASCII_WORD_START = r"(?<![A-Za-z0-9_])"
+_ASCII_WORD_END = r"(?![A-Za-z0-9_])"
 
 
 class StripMarkdown:
@@ -112,15 +117,25 @@ class StripMarkdown:
         text = re.sub(r"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$\n?", "", text, flags=re.MULTILINE)
         # List bullets (-, +, *) at any indent, since nested items are indented
         text = re.sub(r"^([ \t]*)[-+*][ \t]+(?=\S)", r"\1", text, flags=re.MULTILINE)
-        # Content asterisks between digits (2*3, 2**3) and intra-word underscores
+        # Content asterisks between digits (2*3, 2**3) and ASCII intra-word underscores
         text = re.sub(r"(?<=\d)\*+(?=\d)", lambda m: _STAR * len(m[0]), text)
-        text = re.sub(r"(?<=[^\W_])_+(?=[^\W_])", lambda m: _UNDER * len(m[0]), text)
+        text = re.sub(r"(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])", lambda m: _UNDER * len(m[0]), text)
         # Bold+italic ***text*** or ___text___ (including longer matched runs)
         text = re.sub(r"(?<!\*)(\*{3,})(?![\s*])(.+?)(?<![\s*])\1(?!\*)", r"\2", text)
-        text = re.sub(r"\b(_{3,})(?![\s_])(.+?)(?<![\s_])\1\b", r"\2", text)
+        text = re.sub(
+            rf"{_ASCII_WORD_START}(_{{3,}})(?![\s_])(.+?)(?<![\s_])\1{_ASCII_WORD_END}",
+            r"\2",
+            text,
+        )
         # Bold **text** or __text__
         text = re.sub(r"\*{2}(?![\s*])(.+?)(?<![\s*])\*{2}", r"\1", text)
-        text = re.sub(r"(?:\b|(?<=\b_))_{2}(?![\s_])(.+?)(?<![\s_])_{2}(?:\b|(?=_\b))", r"\1", text)
+        text = re.sub(
+            rf"(?:{_ASCII_WORD_START}|(?<={_ASCII_WORD_START}_))_{{2}}"
+            rf"(?![\s_])(.+?)(?<![\s_])_{{2}}"
+            rf"(?:{_ASCII_WORD_END}|(?=_{_ASCII_WORD_END}))",
+            r"\1",
+            text,
+        )
         # Italic *text* or _text_. The markers hug non-marker text, so standalone
         # markers ("Press * then #") and runs ("****", "____") stay intact.
         text = re.sub(r"\*(?![\s*])(.+?)(?<![\s*])\*", r"\1", text)
