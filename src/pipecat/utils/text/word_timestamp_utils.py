@@ -6,10 +6,10 @@
 
 """Utilities for normalizing word-timestamp streams from TTS services."""
 
-import re
 from collections.abc import Sequence
 
 from pipecat.utils.context.word_timestamp_tracker import WordTime, word_time_end
+from pipecat.utils.text.alnum_utils import has_alnum
 
 
 def merge_punct_tokens(word_times: Sequence[WordTime]) -> list[WordTime]:
@@ -22,7 +22,8 @@ def merge_punct_tokens(word_times: Sequence[WordTime]) -> list[WordTime]:
     produced by ElevenLabs or Cartesia.
 
     A token is considered punct/space-only when its text contains no alphanumeric
-    characters after stripping XML/HTML tags.  Such tokens are appended to the
+    characters once its tags are removed, by the same rule that decides what is a
+    tag everywhere in the word-timestamp path.  Such tokens are appended to the
     preceding word's text and their timestamp is discarded (the preceding word's
     timestamp is kept); when tokens carry an end, the merged word ends where the
     last token merged into it does.  Leading punct/space tokens with no preceding word are
@@ -45,9 +46,7 @@ def merge_punct_tokens(word_times: Sequence[WordTime]) -> list[WordTime]:
     merged: list[list] = []
     for word_time in word_times:
         word = word_time[0]
-        stripped = re.sub(r"<[^>]+>", "", word)
-        has_alnum = any(c.isalnum() for c in stripped)
-        if not has_alnum:
+        if not has_alnum(word):
             if merged:
                 merged[-1][0] += word
                 end = word_time_end(word_time)

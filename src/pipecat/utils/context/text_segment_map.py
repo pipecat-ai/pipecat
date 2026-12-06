@@ -245,10 +245,11 @@ class TextSegmentMap:
         self._tts_text = tts_text
         self._original_text = original_text
         self._llm_text = llm_text if llm_text is not None else original_text
-        # The LLM text as its cursor reads it: the extra tags blanked to ``<...>``
-        # of the same length, so positions in it are positions in the LLM text.
-        # A tag takes the space after it, as the service's markup for it does, so
-        # the cursor never counts a space the spoken words didn't cross.
+        # The LLM text as its cursor reads it: each tag only it carries is stood
+        # in for by a same-length tag (spaces inside), so positions in it are
+        # positions in the LLM text. A tag takes the trailing space with it,
+        # as the service's markup for it does, so the cursor never counts a
+        # space the spoken words didn't cross.
         self._llm_scan = (
             re.sub(
                 f"(?:{llm_markup.pattern})[ \\t]*",
