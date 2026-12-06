@@ -47,6 +47,20 @@ class TestEvalLoadsDotenv(unittest.TestCase):
         self.assertEqual(Path(path).resolve(), self.base / ".env")
         self.assertFalse(kwargs.get("override", False))
 
+    def test_env_eval_is_loaded_first_so_its_variables_win(self):
+        (self.base / ".env.eval").write_text("TYPESAFE_API_KEY=harness\n")
+        calls: list[tuple[str, dict]] = []
+        with mock.patch(
+            "pipecat.cli.commands.eval.load_dotenv",
+            side_effect=lambda path, **kw: calls.append((path, kw)) or True,
+        ):
+            _eval_callback()
+        self.assertEqual(
+            [Path(path).resolve() for path, _ in calls],
+            [self.base / ".env.eval", self.base / ".env"],
+        )
+        self.assertFalse(any(kw.get("override", False) for _, kw in calls))
+
 
 class TestEvalPutsCwdOnSysPath(unittest.TestCase):
     """The console script, unlike ``python -m``, starts without cwd on
