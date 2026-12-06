@@ -448,6 +448,7 @@ class TestCompare(_CompareHarness):
                     logs_dir=str(self.logs),
                     debug=False,
                     started=0.0,
+                    verbose=False,
                 )
             )
         dash.assert_called_once()

@@ -1371,9 +1371,14 @@ async def _run_compare_sequential(
     *,
     logs_dir: str,
     params: EvalSessionParams,
+    verbose: bool,
     **kwargs,
 ) -> None:
-    """Run each variant in turn: spawn it (a deployed one is already up), stream its scenarios, stop it."""
+    """Run each variant in turn: spawn it (a deployed one is already up), run its scenarios, stop it.
+
+    Each variant's runs show as a live dashboard (or result lines when piped);
+    ``verbose`` streams every turn and expectation instead.
+    """
     for variant, runs in variant_runs:
         _print_variant_banner(variant.label)
         if variant.recording is not None:
@@ -1394,7 +1399,7 @@ async def _run_compare_sequential(
                 runs,
                 logs_dir=logs_dir,
                 params=variant.session_params(params),
-                verbose=True,
+                verbose=verbose,
                 label_files=True,
                 **kwargs,
             )
@@ -1412,11 +1417,13 @@ async def _run_compare_parallel(
     logs_dir: str,
     debug: bool,
     started: float,
+    verbose: bool,
 ) -> None:
     """Spawn every variant at once and run their scenarios concurrently.
 
     Each variant runs its scenarios in order. Live dashboard in an interactive
-    terminal; streamed result lines otherwise.
+    terminal; streamed result lines otherwise. ``verbose`` streams every turn
+    instead, the variants' lines interleaving as they run.
     """
 
     async def up(variant: _CompareVariant, runs: list[EvalRun]):
@@ -1425,7 +1432,7 @@ async def _run_compare_parallel(
         return await _spawn_variant(variant, runs, logs_dir=logs_dir)
 
     procs = await asyncio.gather(*(up(variant, runs) for variant, runs in variant_runs))
-    dashboard = _console.is_terminal
+    dashboard = _console.is_terminal and not verbose
 
     async def go(variant: _CompareVariant, runs: list[EvalRun]) -> None:
         if variant.recording is not None:
@@ -1444,7 +1451,7 @@ async def _run_compare_parallel(
                     params=variant.session_params(params),
                     logs_dir=logs_dir,
                     debug=debug,
-                    verbose=False,
+                    verbose=verbose,
                     label_files=True,
                 )
             if not dashboard:
@@ -1510,7 +1517,15 @@ def compare(
         False,
         "--parallel",
         help="Spawn every variant at once and run them concurrently, with a live "
-        "dashboard; variants otherwise run one after another, conversations streamed.",
+        "dashboard; variants otherwise run one after another.",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Stream each conversation as it happens: a line per turn and expectation, "
+        "and a simulation's judge reasons at the end (with --parallel, the variants' "
+        "lines interleave).",
     ),
     base_port: int = typer.Option(
         DEFAULT_BASE_PORT,
@@ -1601,8 +1616,10 @@ def compare(
     Each spawned variant runs with ``PIPECAT_EVAL_VARIANT`` set to its label,
     and every output line, log and recording carries the label.
     Variants run one after another by default; ``--parallel`` runs them at
-    once. The summary puts each scenario's variants side by side. Exits 1 when
-    any variant fails.
+    once. Either way a live dashboard (or result lines when piped) shows each
+    run's status, and ``-v`` streams every conversation's turns instead. The
+    summary puts each scenario's variants side by side. Exits 1 when any
+    variant fails.
     """
     subjects = [(arg, _subject_kind(arg)) for arg in scenarios if _subject_kind(arg)]
     recordings: list[str] = []
@@ -1694,6 +1711,7 @@ def compare(
         logs_dir=logs_dir,
         debug=debug,
         started=started,
+        verbose=verbose,
     )
     if parallel:
         asyncio.run(_run_compare_parallel(variant_runs, **run_kwargs))
@@ -1701,7 +1719,7 @@ def compare(
         asyncio.run(_run_compare_sequential(variant_runs, **run_kwargs))
 
     ordered = _by_scenario(variant_runs)
-    dashboard_shown = parallel and _console.is_terminal
+    dashboard_shown = parallel and _console.is_terminal and not verbose
     if not dashboard_shown:
         print()
         print(f"  {_bold('Summary')}")
