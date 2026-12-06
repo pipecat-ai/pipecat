@@ -24,7 +24,13 @@ from PIL import Image
 from pipecat.audio.dtmf.utils import load_dtmf_audio
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
-from pipecat.audio.utils import create_stream_resampler, is_silence, scale_audio
+from pipecat.audio.utils import (
+    create_stream_resampler,
+    is_silence,
+    mix_channels,
+    repeat_channels,
+    scale_audio,
+)
 from pipecat.frames.frames import (
     AssistantImageRawFrame,
     BotSpeakingFrame,
@@ -65,6 +71,12 @@ BOT_VAD_STOP_SECS = 0.35
 BOT_VAD_STOP_FALLBACK_SECS = 3
 
 
+def _convert_audio_channels(audio: bytes, channels: int, output_channels: int) -> bytes:
+    if channels == output_channels:
+        return audio
+    return repeat_channels(mix_channels(audio, channels), output_channels)
+
+
 class BaseOutputTransport(FrameProcessor):
     """Base class for output transport implementations.
 
@@ -72,6 +84,9 @@ class BaseOutputTransport(FrameProcessor):
     timing coordination, and media streaming. Supports multiple output destinations
     and provides interruption handling for real-time communication.
     """
+
+    # Transports with a fixed sink layout need matching PCM before chunking.
+    _fixed_audio_out_channels = False
 
     def __init__(self, params: TransportParams, **kwargs):
         """Initialize the base output transport.
@@ -349,10 +364,17 @@ class BaseOutputTransport(FrameProcessor):
             return
         for button in frame.buttons:
             dtmf_audio = await load_dtmf_audio(button, sample_rate=self._sample_rate)
+            channels = self._audio_out_channels_for_destination(None) or 1
             dtmf_audio_frame = OutputAudioRawFrame(
-                audio=dtmf_audio, sample_rate=self._sample_rate, num_channels=1
+                audio=_convert_audio_channels(dtmf_audio, 1, channels),
+                sample_rate=self._sample_rate,
+                num_channels=channels,
             )
             await self.write_audio_frame(dtmf_audio_frame)
+
+    def _audio_out_channels_for_destination(self, destination: str | None) -> int | None:
+        """Return a fixed channel count, or None to keep the incoming frame layout."""
+        return self._params.audio_out_channels if self._fixed_audio_out_channels else None
 
     async def send_audio(self, frame: OutputAudioRawFrame):
         """Send an audio frame downstream.
@@ -470,7 +492,15 @@ class BaseOutputTransport(FrameProcessor):
             self._transport = transport
             self._destination = destination
             self._sample_rate = sample_rate
+            self._fixed_channels = transport._audio_out_channels_for_destination(destination)
             self._audio_chunk_size = audio_chunk_size
+            if (
+                self._fixed_channels is not None
+                and self._fixed_channels != params.audio_out_channels
+            ):
+                self._audio_chunk_size = (
+                    int(sample_rate / 100) * self._fixed_channels * 2 * params.audio_out_10ms_chunks
+                )
             self._params = params
 
             # This is to resize images. We only need to resize one image at a time.
@@ -483,7 +513,7 @@ class BaseOutputTransport(FrameProcessor):
             # partial chunk can be reconstructed as the same kind of frame).
             self._audio_runs: deque[tuple[bytearray, bool]] = deque()
             self._audio_buffer_cls: type[OutputAudioRawFrame] = OutputAudioRawFrame
-            self._audio_buffer_channels = params.audio_out_channels
+            self._audio_buffer_channels = self._fixed_channels or params.audio_out_channels
 
             # Resamples incoming audio to the output sample rate, created when
             # audio first arrives at another rate.
@@ -665,19 +695,18 @@ class BaseOutputTransport(FrameProcessor):
             if not self._params.audio_out_enabled:
                 return
 
-            # We might need to resample if incoming audio doesn't match the
-            # transport sample rate.
-            resampled = frame.audio
+            channels = self._fixed_channels or frame.num_channels
+            audio = _convert_audio_channels(frame.audio, frame.num_channels, channels)
             if frame.sample_rate != self._sample_rate:
-                resampled = await self._resample(frame)
+                audio = await self._resample(audio, frame.sample_rate, self._fixed_channels or 1)
 
             cls = type(frame)
             self._audio_buffer_cls = cls
-            self._audio_buffer_channels = frame.num_channels
-            self._buffer_audio(resampled, uninterruptible=not frame.interruptible)
+            self._audio_buffer_channels = channels
+            self._buffer_audio(audio, uninterruptible=not frame.interruptible)
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
-                chunk = cls(audio, sample_rate=self._sample_rate, num_channels=frame.num_channels)
+                chunk = cls(audio, sample_rate=self._sample_rate, num_channels=channels)
                 chunk.transport_destination = self._destination
                 chunk.interruptible = not uninterruptible
                 await self._audio_queue.put(chunk)
@@ -812,16 +841,16 @@ class BaseOutputTransport(FrameProcessor):
                 padding = bytes(self._audio_chunk_size - len(audio))
                 await self._enqueue_audio_chunk(audio + padding, uninterruptible)
 
-        async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
+        async def _resample(self, audio: bytes, in_rate: int, channels: int) -> bytes:
             """Resample the frame's audio to the output sample rate."""
             if not self._resampler:
                 destination = f" [{self._destination}]" if self._destination else ""
                 logger.debug(
                     f"{self._transport}{destination}: resampling output audio from "
-                    f"{frame.sample_rate} Hz to {self._sample_rate} Hz"
+                    f"{in_rate} Hz to {self._sample_rate} Hz"
                 )
-                self._resampler = create_stream_resampler()
-            return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
+                self._resampler = create_stream_resampler(channels=channels)
+            return await self._resampler.resample(audio, in_rate, self._sample_rate)
 
         @property
         def _buffered_audio_bytes(self) -> int:
@@ -1027,8 +1056,10 @@ class BaseOutputTransport(FrameProcessor):
                         frame = OutputAudioRawFrame(
                             audio=await mixer.mix(silence),
                             sample_rate=self._sample_rate,
-                            num_channels=self._params.audio_out_channels,
+                            num_channels=self._fixed_channels or self._params.audio_out_channels,
                         )
+                        if self._fixed_channels is not None:
+                            frame.transport_destination = self._destination
                         yield frame
                         # Allow other asyncio tasks to execute by adding a small sleep
                         # Without this sleep, in task cancellation scenarios, this loop would
@@ -1044,12 +1075,20 @@ class BaseOutputTransport(FrameProcessor):
         async def _send_silence(self, secs: int):
             if secs <= 0:
                 return
+            if (
+                self._fixed_channels is not None
+                and self._destination
+                and self._destination not in self._params.audio_out_destinations
+            ):
+                return
 
-            sample_width = 2
-            silence = b"\x00" * self.sample_rate * sample_width * secs
+            channels = self._fixed_channels or 1
+            silence = bytes(self.sample_rate * 2 * channels * secs)
             silence_frame = OutputAudioRawFrame(
-                audio=silence, sample_rate=self.sample_rate, num_channels=1
+                audio=silence, sample_rate=self.sample_rate, num_channels=channels
             )
+            if self._fixed_channels is not None:
+                silence_frame.transport_destination = self._destination
             await self._internal_write_audio_frame(silence_frame)
 
         async def _audio_task_handler(self):

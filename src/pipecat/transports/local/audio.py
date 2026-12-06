@@ -125,6 +125,8 @@ class LocalAudioOutputTransport(BaseOutputTransport):
     OutputAudioRawFrame objects to playable audio data.
     """
 
+    _fixed_audio_out_channels = True
+
     _params: LocalAudioTransportParams
 
     def __init__(self, py_audio: pyaudio.PyAudio, params: LocalAudioTransportParams):

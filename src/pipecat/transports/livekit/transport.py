@@ -1364,6 +1364,8 @@ class LiveKitOutputTransport(BaseOutputTransport):
     when ``LiveKitParams.video_out_enabled`` is set.
     """
 
+    _fixed_audio_out_channels = True
+
     def __init__(
         self,
         transport: BaseTransport,
