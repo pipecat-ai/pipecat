@@ -22,6 +22,7 @@ Drafted assertions are a starting point; review every one before the first run.
 """
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,7 @@ from pipecat.evals.services import llm_service_from_config
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import LLMService, run_schema_inference
 
-KINDS = ("scripted", "simulation", "both")
+KINDS = ("scripted", "simulation")
 REPLAY_NAME = "replay"
 SIMULATION_NAME = "simulation"
 
@@ -423,7 +424,7 @@ async def draft_scenario_file(
     conversation: str | Path,
     output: str | Path,
     *,
-    kind: str = "scripted",
+    kinds: Sequence[str] = ("scripted",),
     focus: str | None = None,
     llm: LLMService[Any],
 ) -> Path:
@@ -435,7 +436,8 @@ async def draft_scenario_file(
     Args:
         conversation: The conversation file to read.
         output: Where to write the scenario file.
-        kind: ``scripted``, ``simulation`` or ``both``.
+        kinds: The scenario kinds to draft into the file: ``scripted``,
+            ``simulation``, or both.
         focus: What went wrong in the conversation; steers the drafts.
         llm: The drafting LLM.
 
@@ -443,18 +445,20 @@ async def draft_scenario_file(
         The written path.
 
     Raises:
-        ValueError: If ``kind`` is unknown or the conversation is malformed.
+        ValueError: If a kind is unknown, none are given, or the conversation
+            is malformed.
         DraftError: If the drafting LLM fails.
     """
-    if kind not in KINDS:
-        raise ValueError(f"kind must be one of {', '.join(KINDS)}, got {kind!r}")
+    unknown = [kind for kind in kinds if kind not in KINDS]
+    if unknown or not kinds:
+        raise ValueError(f"kinds must be among {', '.join(KINDS)}, got {list(kinds)!r}")
     output = Path(output)
     turns = conversation_turns(load_conversation(conversation))
     scenarios: list[dict] = []
-    if kind in ("scripted", "both"):
+    if "scripted" in kinds:
         criteria = await draft_criteria(llm, turns, focus)
         scenarios.append(scripted_scenario(turns, name=REPLAY_NAME, criteria=criteria))
-    if kind in ("simulation", "both"):
+    if "simulation" in kinds:
         draft = await draft_simulation(llm, turns, focus)
         scenarios.append(simulation_scenario(draft, name=SIMULATION_NAME))
     text = render_scenario_file(file_name_for(output), scenarios, source=str(conversation))

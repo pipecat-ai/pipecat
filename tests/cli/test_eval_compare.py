@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 
 from pipecat.cli.commands import eval as eval_cmd
 from pipecat.cli.commands.eval import eval_app
-from pipecat.evals.results import EvalScriptResult
+from pipecat.evals.results import EvalScriptResult, EvalSimulationResult
 from pipecat.evals.suite import DEFAULT_BASE_PORT
 
 SCENARIO = "name: s\nscenarios:\n  - name: a\n    turns: []\n  - name: b\n    turns: []\n"
@@ -52,7 +52,7 @@ class _FakeSession:
         )
 
 
-class TestCompare(unittest.TestCase):
+class _CompareHarness(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name).resolve()
@@ -96,6 +96,8 @@ class TestCompare(unittest.TestCase):
     def spawns(self) -> list[dict]:
         return [kwargs for event, kwargs in self.events if event == "spawn"]
 
+
+class TestCompare(_CompareHarness):
     def test_needs_two_bots(self):
         result = self.invoke(str(self.scenario), "--bot", str(self.bot_a))
         self.assertEqual(result.exit_code, 2, result.output)
@@ -450,6 +452,90 @@ class TestCompare(unittest.TestCase):
             )
         dash.assert_called_once()
         self.assertTrue(all(r.status == "done" for r in runs))
+
+
+SIM_SCENARIO = (
+    "name: order\n"
+    "scenarios:\n"
+    "  - name: sim\n"
+    "    persona: A caller.\n"
+    "    goal: Learn the order status.\n"
+    "    success: the caller learned the status\n"
+)
+
+
+class TestCompareSubjects(_CompareHarness):
+    """``compare <subjects...> --against <scenario>``, the subject-first shape."""
+
+    def setUp(self):
+        super().setUp()
+        self.sim = self.base / "order.yaml"
+        self.sim.write_text(SIM_SCENARIO)
+        self.recording = self.base / "prod.conversation.json"
+        self.recording.write_text('[{"role": "user", "content": "hi"}]')
+        self.judged = EvalSimulationResult(
+            simulation_name="order/sim", succeeded=True, success="the caller learned the status"
+        )
+
+    def invoke_subjects(self, *args: str, judged=None):
+        with mock.patch.object(
+            eval_cmd,
+            "_judge_conversation",
+            mock.AsyncMock(return_value=judged or self.judged),
+        ) as judge:
+            result = self.invoke(*args)
+        return result, judge
+
+    def test_two_bot_subjects(self):
+        result, judge = self.invoke_subjects(
+            str(self.bot_a), str(self.bot_b), "--against", str(self.scenario)
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(self.spawns()), 2)
+        judge.assert_not_called()
+
+    def test_recording_variant_is_judged_not_driven(self):
+        result, judge = self.invoke_subjects(
+            f"{self.bot_a}:candidate", f"{self.recording}:prod", "--against", str(self.sim)
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(len(self.spawns()), 1)
+        judge.assert_awaited_once()
+
+    def test_recording_label_defaults_to_stem(self):
+        result, _ = self.invoke_subjects(
+            str(self.bot_a), str(self.recording), "--against", str(self.sim)
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("prod", result.output)
+
+    def test_subjects_require_against(self):
+        result, _ = self.invoke_subjects(str(self.bot_a), str(self.bot_b))
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("--against", result.output)
+
+    def test_subjects_reject_bot_flag(self):
+        result, _ = self.invoke_subjects(
+            str(self.bot_a),
+            str(self.recording),
+            "--against",
+            str(self.sim),
+            "--bot",
+            str(self.bot_b),
+        )
+        self.assertEqual(result.exit_code, 2, result.output)
+
+    def test_recording_variant_needs_simulations(self):
+        result, judge = self.invoke_subjects(
+            str(self.bot_a), str(self.recording), "--against", str(self.scenario)
+        )
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("simulations", result.output)
+        judge.assert_not_called()
+
+    def test_mixed_subject_and_scenario_arguments(self):
+        result, _ = self.invoke_subjects(str(self.bot_a), str(self.scenario))
+        self.assertEqual(result.exit_code, 2, result.output)
 
 
 if __name__ == "__main__":
