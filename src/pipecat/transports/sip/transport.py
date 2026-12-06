@@ -64,6 +64,14 @@ caller's call. Once the pipeline is with the target, the only way back
 to the caller is to cancel: a bot that wants to tell the caller it is
 still looking cancels and starts the transfer again.
 
+The caller and the target share the bot's one LLM context. Moving the
+pipeline switches the audio at once, but a transcript arrives a second
+or two after the words were spoken. What the caller says just before
+the move can therefore reach the context after it, and read as the
+target's words. To prevent this, mute the user from the moment the bot
+announces the move until the move is done, with a user mute strategy
+on the user aggregator.
+
 ``on_connected`` fires with no payload (as on LiveKit), while Daily
 passes its join data — a cross-transport handler should accept an
 optional second argument (``on_connected(transport, data=None)``).
