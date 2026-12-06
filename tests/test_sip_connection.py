@@ -749,6 +749,23 @@ async def test_connect_requires_answered_and_audio_rtp(env):
 
 
 @pytest.mark.asyncio
+async def test_call_answered_fires_when_the_far_end_answers(env):
+    # The far end's answer is reported at once, before any audio arrives.
+    connection = make_connection()
+    await connection.connect()
+    call = make_fake_call()
+    env.ua.dial.return_value = call
+    payloads, answered = capture(connection, "call_answered")
+
+    await connection.dial("sip:9196@example.com")
+    call.listeners[0](StackEvent(event=Event.CALL_ANSWERED, call=call.handle))
+
+    await asyncio.wait_for(answered.wait(), EVENT_TIMEOUT)
+    assert payloads[0]["direction"] == "out"
+    assert payloads[0]["destination"] == "sip:2002@example.com"
+
+
+@pytest.mark.asyncio
 async def test_connect_audio_rtp_before_answered(env):
     # Early media: RTP can arrive before the 200 OK; connect still waits for
     # answered so the bot does not greet over ringback.
