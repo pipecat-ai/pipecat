@@ -8,7 +8,7 @@
 
 import unicodedata
 
-from pipecat.utils.text.markup_utils import strip_complete_markup
+from pipecat.utils.text.markup_utils import strip_complete_markup, tag_end
 
 
 def strip_trailing_punctuation(text: str) -> str:
@@ -149,9 +149,11 @@ def has_alnum(text: str) -> bool:
 def advance_by_chars(text: str, start_pos: int, n: int) -> int:
     """Return the position in *text* after advancing past *n* characters.
 
-    XML/HTML tags (``<...>``) are crossed without counting against the budget, so
-    the span returned includes any tag met on the way. Everything else counts,
-    punctuation and spaces included.
+    Tags (see :func:`~pipecat.utils.text.markup_utils.tag_end`) are crossed
+    without counting against the budget, so the span returned includes any tag met
+    on the way. Everything else counts, punctuation and spaces included. A
+    ``'<'`` that opens no tag is a character like any other, so a comparison such
+    as ``"3 < 5"`` is walked through rather than skipped.
 
     This keeps a cursor in step with one walking the same content written without
     the tags: both move over the same characters, so neither reaches past what the
@@ -169,9 +171,9 @@ def advance_by_chars(text: str, start_pos: int, n: int) -> int:
     pos = start_pos
     count = 0
     while pos < len(text) and count < n:
-        if text[pos] == "<":
-            end = text.find(">", pos)
-            pos = end + 1 if end != -1 else pos + 1
+        end = tag_end(text, pos) if text[pos] == "<" else None
+        if end is not None:
+            pos = end
         else:
             count += 1
             pos += 1
@@ -182,15 +184,16 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
     """Return the position in *text* after advancing past *n* alphanumeric chars.
 
     Moves through the text one character at a time, counting only alphanumeric
-    characters. XML/HTML tags (``<...>``) are skipped entirely — their content
-    is not counted against the budget, so the returned span includes the full tag.
-    Other non-alphanumeric characters (spaces, punctuation) are also passed over
-    without decrementing the budget.
+    characters. Tags are skipped entirely — their content is not counted against
+    the budget, so the returned span includes the full tag. Every other character
+    is passed over without spending any of the budget: spaces, punctuation, and a
+    ``'<'`` that opens no tag, so the letters and digits of a comparison count as
+    the text they are.
 
     After the *n* alnum chars are consumed, advances further past any immediately
     following punctuation or tags (e.g. the ``,`` in ``"questions,"`` or the
     ``</card>.`` in ``"4111</card>."``), stopping before the next space or alnum
-    char.
+    char, and before a ``'<'`` that opens no tag.
 
     Args:
         text: The source text to scan.
@@ -203,9 +206,8 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
     pos = start_pos
     count = 0
     while pos < len(text) and count < n:
-        if text[pos] == "<":
-            end = text.find(">", pos)
-            pos = end + 1 if end != -1 else pos + 1
+        if text[pos] == "<" and (end := tag_end(text, pos)) is not None:
+            pos = end
         elif text[pos].isalnum():
             count += 1
             pos += 1
@@ -215,11 +217,12 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
     while pos < len(text):
         if text[pos] == "<":
             # A tag goes with the word it touches, so with none consumed it is
-            # left for the next word.
-            end = text.find(">", pos)
-            if end == -1 or not count:
+            # left for the next word. A '<' that opens no tag is left as well: it
+            # belongs to what comes after it, as the one in "3<5" belongs to the 5.
+            end = tag_end(text, pos)
+            if end is None or not count:
                 break
-            pos = end + 1
+            pos = end
             continue
         if text[pos].isalnum() or text[pos].isspace():
             break

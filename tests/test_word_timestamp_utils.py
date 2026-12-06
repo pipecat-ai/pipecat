@@ -89,6 +89,18 @@ class TestMergePunctTokens(unittest.TestCase):
         input = [("hello", 0.0, 0.4), (", ", 0.4, 0.5), ("world", 0.6, 1.0)]
         self.assertEqual(merge_punct_tokens(input), [("hello,", 0.0, 0.5), ("world", 0.6, 1.0)])
 
+    def test_comparison_signs_are_marks(self):
+        """A '<' or '>' on its own is a mark: it merges into the word before it."""
+        input = [("3", 0.0), ("<", 0.1), ("5", 0.2), ("7", 0.3), (">", 0.4), ("2?", 0.5)]
+        self.assertEqual(
+            merge_punct_tokens(input), [("3<", 0.0), ("5", 0.2), ("7>", 0.3), ("2?", 0.5)]
+        )
+
+    def test_words_between_comparison_signs_are_words(self):
+        """'< 5 and 7 >' is a comparison, not a tag: its words are kept."""
+        input = [("Is", 0.0), ("3", 0.1), ("< 5 and 7 >", 0.2), ("2?", 0.3)]
+        self.assertEqual(merge_punct_tokens(input), input)
+
 
 if __name__ == "__main__":
     unittest.main()

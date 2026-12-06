@@ -536,6 +536,28 @@ assembled ourselves are never cut off, so there a lone `<` is content the LLM wr
 `5 < 10`, `I <3 this`, `List<int>`. Swallowing the rest of the sentence would silently
 drop real text.
 
+### 5.1 One definition of a tag
+
+A tag is decided once, by `_COMPLETE_MARKUP_RE` in `markup_utils.py`. It is a `<...>`
+pair whose first character after the `<` is:
+
+- a letter (in any script), or one of `/`, `!`, `?`, `#` — every XML and SSML start, end
+  and empty-element tag (`<spell>`, `</spell>`, `<break/>`, `<break time="500ms"/>`),
+  comment (`<!-- -->`), processing instruction (`<?xml ...?>`), and a tag spelled as
+  words such as Gemini's `<short pause>`;
+- a digit, as long as nothing but non-whitespace follows — the compact pause tags the
+  services write: `<500.0>`, `<400ms>`, and MiniMax's `<#0.5#>` via the `#` branch.
+
+A space or `=` right after the `<` means a comparison or an arrow, not a tag. So
+`Is 3 < 5 and 7 > 2?`, `a <= b`, `a <-> b`, `a <> b`, and `I <3 this` are left
+exactly as the LLM wrote them.
+
+Every caller reads the definition through `tag_end()`, which wraps the regex. `strip_markup`
+uses it through `_iter_clean_chars` for the fragment-tolerant view where a `<` not seen to be
+a tag, and with no `>` after it, swallows the rest of the string. `strip_complete_markup`,
+`split_markup_runs` and the two cursors (`advance_by_chars`, `advance_by_alnums`) use it
+directly. They cannot disagree about which characters are a tag.
+
 ## 6. Public surface
 
 | Member | Purpose |
