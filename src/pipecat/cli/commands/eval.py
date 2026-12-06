@@ -139,11 +139,13 @@ eval_app = typer.Typer(
 def _eval_callback() -> None:
     """Prepare the process before any eval subcommand runs.
 
-    Loads the nearest ``.env``: the harness's own services (a simulation's
-    persona LLM, a hosted judge) read their credentials from the environment,
-    so the ``.env`` the bots load for themselves is loaded here too — the
-    first one found walking up from the working directory. Variables already
-    set in the shell win.
+    Loads the nearest ``.env.eval``, then the nearest ``.env`` (each the first
+    found walking up from the working directory): the harness's own services
+    (a simulation's persona LLM, a hosted judge) read their credentials from
+    the environment, and ``.env.eval`` keeps them apart from the bots' own
+    ``.env``, which is loaded too as the fallback. Neither load overrides what
+    is already set, so ``.env.eval`` wins over ``.env`` and variables set in
+    the shell win over both.
 
     Puts the working directory on ``sys.path``, so a scenario's ``factory:``
     dotted path (a module kept beside the scenarios) imports under the
@@ -157,6 +159,9 @@ def _eval_callback() -> None:
     as explicit subcommands rather than collapsing a single command into a
     flat app.
     """
+    eval_env = find_dotenv(".env.eval", usecwd=True)
+    if eval_env:
+        load_dotenv(eval_env)
     load_dotenv(find_dotenv(usecwd=True))
     cwd = os.getcwd()
     if cwd not in sys.path and "" not in sys.path:
