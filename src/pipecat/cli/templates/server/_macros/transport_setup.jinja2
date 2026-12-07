@@ -1,94 +1,40 @@
 {#
 Transport Setup Macro
-Builds the transport_params dict and the create_transport() call. Shared by the
-unified bot() path (cascade and realtime) and the local-testing fallback of the
-Daily PSTN / Twilio + Daily SIP scenarios — the {% if %} conditions emit only
-the entries relevant to the selected transports.
+Emits the create_transport() call. create_transport builds whichever transport the
+runner arguments name, each with audio in and out; the keyword arguments add the
+settings every transport shares, with video settings only when a transport that
+carries video is selected. Shared by the unified bot() path (cascade and
+realtime) and the local-testing fallback of the Daily PSTN / Twilio + Daily SIP
+scenarios.
 #}
 {% macro transport_params(transports, enable_krisp, enable_eval, video_input, video_output) %}
-transport_params = {
-    {% if 'daily' in transports or 'daily_pstn_dialin' in transports %}
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        {% if enable_krisp %}audio_in_filter=krisp_filter,{% endif %}
-        audio_out_enabled=True,
-        {% if video_input %}
-        video_in_enabled=True,
-        video_in_sources={
-            "camera": VideoInSourceParams(framerate=1),
-            # Uncomment to also receive the user's screen share.
-            # "screenVideo": VideoInSourceParams(framerate=1),
-        },
-        {% endif %}
-        {% if video_output %}
-        video_out_enabled=True,
-        video_out_is_live=True,
-        video_out_width=1024,
-        video_out_height=768,
-        {% endif %}
-    ),
+{% set video_in = video_input and ['daily', 'daily_pstn_dialin', 'livekit', 'smallwebrtc'] | select('in', transports) | list %}
+{% set video_sources = video_input and ['daily', 'daily_pstn_dialin', 'smallwebrtc'] | select('in', transports) | list %}
+{% set video_out = video_output and ['daily', 'daily_pstn_dialin', 'livekit', 'smallwebrtc'] | select('in', transports) | list %}
+{% if enable_krisp or video_in or video_out %}
+transport = await create_transport(
+    runner_args,
+    {% if enable_krisp %}
+    audio_in_filter=krisp_filter,
     {% endif %}
-    {% if 'livekit' in transports %}
-    "livekit": lambda: LiveKitParams(
-        audio_in_enabled=True,
-        {% if enable_krisp %}audio_in_filter=krisp_filter,{% endif %}
-        audio_out_enabled=True,
-        {% if video_input %}video_in_enabled=True,{% endif %}
-        {% if video_output %}
-        video_out_enabled=True,
-        video_out_is_live=True,
-        video_out_width=1024,
-        video_out_height=768,
-        {% endif %}
-    ),
+    {% if video_in %}
+    video_in_enabled=True,
     {% endif %}
-    {% if 'smallwebrtc' in transports %}
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        {% if enable_krisp %}audio_in_filter=krisp_filter,{% endif %}
-        audio_out_enabled=True,
-        {% if video_input %}
-        video_in_enabled=True,
-        video_in_sources={
-            "camera": VideoInSourceParams(framerate=1),
-            # Uncomment to also receive the user's screen share.
-            # "screenVideo": VideoInSourceParams(framerate=1),
-        },
-        {% endif %}
-        {% if video_output %}
-        video_out_enabled=True,
-        video_out_is_live=True,
-        video_out_width=1024,
-        video_out_height=768,
-        {% endif %}
-    ),
+    {% if video_sources %}
+    video_in_sources={
+        "camera": VideoInSourceParams(framerate=1),
+        # Uncomment to also receive the user's screen share.
+        # "screenVideo": VideoInSourceParams(framerate=1),
+    },
     {% endif %}
-    {% if 'websocket' in transports %}
-    "websocket": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        {% if enable_krisp %}audio_in_filter=krisp_filter,{% endif %}
-        audio_out_enabled=True,
-        add_wav_header=False,
-        serializer=ProtobufFrameSerializer(),
-    ),
+    {% if video_out %}
+    video_out_enabled=True,
+    video_out_is_live=True,
+    video_out_width=1024,
+    video_out_height=768,
     {% endif %}
-    {% for provider in ['twilio', 'telnyx', 'plivo', 'exotel'] if provider in transports %}
-    # create_transport sets the {{ provider }} serializer and add_wav_header automatically.
-    "{{ provider }}": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        {% if enable_krisp %}audio_in_filter=krisp_filter,{% endif %}
-        audio_out_enabled=True,
-    ),
-    {% endfor %}
-    {% if enable_eval %}
-    # Behavioral evals: `pipecat eval` drives this bot through its eval transport.
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-        {% if video_input %}video_in_enabled=True,{% endif %}
-    ),
-    {% endif %}
-}
-
-transport = await create_transport(runner_args, transport_params)
+)
+{% else %}
+transport = await create_transport(runner_args)
+{% endif %}
 {% endmacro %}

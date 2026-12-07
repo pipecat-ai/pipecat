@@ -106,8 +106,8 @@ class ProjectConfig:
     # Observability
     enable_observability: bool = False
 
-    # Evals: add an "eval" entry to transport_params so `pipecat eval` can drive
-    # the bot for behavioral evals. On by default.
+    # Evals: scaffold starter scenarios and the eval tooling so `pipecat eval` can
+    # drive the bot for behavioral evals. On by default.
     enable_eval: bool = True
 
 
@@ -614,9 +614,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             "Enable Krisp noise cancellation?", "Yes" if config.enable_krisp else "No"
         )
 
-    # Question 9: Eval transport (behavioral evals). Bot-type agnostic; on by
-    # default — it adds an inert "eval" entry to transport_params that is only used
-    # when the eval harness connects.
+    # Question 9: Behavioral evals. Bot-type agnostic; on by default.
     config.enable_eval = questionary.confirm(
         "Enable evals?",
         default=True,

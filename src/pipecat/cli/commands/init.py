@@ -727,8 +727,8 @@ def init_command(
     enable_eval: bool = typer.Option(
         True,
         "--eval/--no-eval",
-        help="Add an 'eval' transport so `pipecat eval` can drive the bot for "
-        "behavioral evals. On by default.",
+        help="Add starter eval scenarios and the `pipecat eval` tooling (dev group) "
+        "for behavioral evals. On by default.",
         rich_help_panel=_PANEL_FEATURES,
     ),
     dry_run: bool = typer.Option(

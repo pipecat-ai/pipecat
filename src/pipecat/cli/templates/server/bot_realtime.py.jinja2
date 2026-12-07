@@ -86,8 +86,8 @@ async def bot(runner_args: RunnerArguments):
 {% include 'server/_blocks/bot_entry_twilio_daily_sip.jinja2' %}
     {% else %}
     {# Single, unified path: create_transport builds the right transport from the
-       runner_args type. You supply only the params; serializers and telephony parsing
-       are handled for you. #}
+       runner_args type, with audio in and out; serializers and telephony parsing are
+       handled for you. #}
 {{ transport_setup.transport_params(transports, enable_krisp, enable_eval, video_input, video_output) | indent(4, first=True) }}
 
     {% if 'twilio' in transports %}

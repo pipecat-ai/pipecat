@@ -119,18 +119,10 @@ class TestServiceLoader:
         assert transport is not None
         assert transport.package == "pipecat-ai[websocket]"
 
-    def test_websocket_transport_imports(self):
-        """WebSocket transport imports the params + Protobuf serializer.
-
-        Bots build the transport via create_transport(), so only the params class
-        (and the serializer the factory sets) are imported — not the transport class
-        or the runner-args type.
-        """
-        imports = ServiceLoader.get_service_import("websocket")
-        assert imports is not None
-        joined = "\n".join(imports)
-        assert "FastAPIWebsocketParams" in joined
-        assert "ProtobufFrameSerializer" in joined
+    def test_create_transport_transports_import_nothing(self):
+        """Transports built by create_transport() need no imports in the bot."""
+        for value in ("daily", "livekit", "smallwebrtc", "websocket", "telnyx", "plivo"):
+            assert not ServiceLoader.get_service_import(value)
 
     @pytest.mark.parametrize(
         "service",

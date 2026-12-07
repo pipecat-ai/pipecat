@@ -34,7 +34,7 @@ uv tool install "pipecat-ai[cli]"   # provides the `pipecat` (alias `pc`) comman
 pipecat init . \
   --transport smallwebrtc --mode cascade \
   --stt deepgram_stt --llm openai_llm --tts cartesia_tts \
-  --eval                             # eval transport + starter scenarios, for verification (§6)
+  --eval                             # eval tooling + starter scenarios, for verification (§6)
 #   • Don't hand-write flags from memory — discover them:
 #       pipecat init --help          # available flags
 #       pipecat init --list-options  # valid service/transport VALUES
@@ -74,7 +74,7 @@ mybot/
 └── README.md
 ```
 
-**`bot.py` is a runnable bot, not a blank skeleton.** For the services you chose, the scaffold emits the **constructed service objects** (keys read from env), the `transport_params`, the canonical pipeline + context aggregators, the runner wiring, and an on-connect handler that speaks the first turn. **Modify it in place** — system prompt, function-calling tools (§4 shows the pattern), business logic, the greeting — do **not** re-declare the service constructors, rebuild the pipeline, or write your own connect handler. Nearly every provider is a scaffold value; hand-wire a service only if `--list-options` genuinely doesn't list it.
+**`bot.py` is a runnable bot, not a blank skeleton.** For the services you chose, the scaffold emits the **constructed service objects** (keys read from env), the `create_transport()` call, the canonical pipeline + context aggregators, the runner wiring, and an on-connect handler that speaks the first turn. **Modify it in place** — system prompt, function-calling tools (§4 shows the pattern), business logic, the greeting — do **not** re-declare the service constructors, rebuild the pipeline, or write your own connect handler. Nearly every provider is a scaffold value; hand-wire a service only if `--list-options` genuinely doesn't list it.
 
 Every bot exposes an async `bot(runner_args)` entry point that the dev runner discovers and executes per session. Keep that contract.
 
@@ -90,7 +90,7 @@ Transport and services are scaffold inputs (the `--transport` / `--stt` / `--llm
 - **Web / mobile voice** — `DailyTransport` or `SmallWebRTCTransport`.
 - **Telephony** — a WebSocket transport (`FastAPIWebsocketTransport`) + the provider's serializer (Twilio, Telnyx, …), or `DailyTransport` for Daily PSTN/SIP.
 
-**Scaffold every transport you need at once** — repeat `--transport` (e.g. `--transport twilio --transport smallwebrtc`); the scaffold wires each one's params and dependencies. They coexist in `transport_params`; `-t <name>` picks one per run. `--bot-type` is inferred from your transports (telephony if any telephony transport, else web), so you can omit it. A **telephony** bot can include a WebRTC transport for local testing. A convenient dev setup is your production transport *plus*:
+**Scaffold every transport you need at once** — repeat `--transport` (e.g. `--transport twilio --transport smallwebrtc`); the scaffold adds each one's dependencies. One `create_transport(runner_args)` call builds whichever transport the session arrives on; `-t <name>` picks one per run. `--bot-type` is inferred from your transports (telephony if any telephony transport, else web), so you can omit it. A **telephony** bot can include a WebRTC transport for local testing. A convenient dev setup is your production transport *plus*:
 - **`SmallWebRTCTransport` + Pipecat Prebuilt** — scaffold it in (`--transport smallwebrtc`) for a built-in browser test UI at `http://localhost:7860`, so you can talk to the bot with no telephony/PSTN setup — how you dev/test a **telephony** bot locally.
 - **the `eval` transport (§6)** — drive it headless with scripted scenarios to confirm behavior, tune prompts, and catch regressions.
 
@@ -226,7 +226,7 @@ A voice app can't be eyeballed like a web page, but you don't need a live call t
 
 > **Deep reference:** the **Pipecat Evals docs** are the authoritative spec. Look them up via your Pipecat MCP (§3): **Overview**, **Scripted Scenarios**, **Simulated Scenarios**, **Using the Library**, **The Eval Loop**. The harness ships in the `pipecat-ai[evals]` extra (the `pipecat eval` command plus the local Kokoro/Moonshine speech models); scaffolding with `--eval` adds it to the project's `dev` dependency group, so `uv sync` installs it and the deployed image (`--no-dev`) doesn't. Run evals from the **bot's own environment**.
 
-**Make your bot eval-able.** Scaffold with `pipecat init . --eval` whenever you intend to test the bot. The generated bot has the `eval` transport entry, eval dependencies in its dev group, and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. For an **existing** bot, add the transport entry by hand (RTVI is already on by default for `PipelineWorker`, so this is the only edit):
+**Make your bot eval-able.** Scaffold with `pipecat init . --eval` whenever you intend to test the bot. The generated bot gets eval dependencies in its dev group and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. The bot itself needs nothing extra: `create_transport(runner_args)` builds the eval transport, with audio in and out, when the eval harness connects. An **existing** bot that passes `create_transport` a `transport_params` dict needs an `"eval"` entry in it:
 ```python
 from pipecat.evals.transport import EvalTransportParams
 
@@ -235,7 +235,6 @@ transport_params = {
     # ... your real transports (smallwebrtc, daily, …) stay as-is
 }
 ```
-The dev runner wraps this in the eval transport + serializer when the eval harness connects; you don't construct them. Audio-mode scenarios need `audio_in_enabled=True` here.
 
 **Boot it.** `uv run bot.py` starts the dev runner, which the eval harness connects to (default `ws://localhost:7860/ws`); each scenario gets a fresh bot session, and no exceptions + pipeline assembled is your fastest "did I wire it right" signal. Keep its stdout durable and greppable (e.g. `uv run bot.py 2>&1 | tee /tmp/pipecat-output.txt`) so when a scenario fails you grep for the traceback instead of re-running. The runner stays up between runs, so boot once and drive scenario after scenario from a second terminal.
 

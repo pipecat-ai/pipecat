@@ -242,8 +242,6 @@ class ServiceLoader:
             imports.update(ServiceRegistry.FEATURE_IMPORTS["transcription"])
         if features.get("observability"):
             imports.update(ServiceRegistry.FEATURE_IMPORTS["observability"])
-        if features.get("eval"):
-            imports.update(ServiceRegistry.FEATURE_IMPORTS["eval"])
         if features.get("video_in_sources"):
             imports.update(ServiceRegistry.FEATURE_IMPORTS["video_in_sources"])
 
