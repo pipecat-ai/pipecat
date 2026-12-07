@@ -132,8 +132,8 @@ class BaseInputTransport(FrameProcessor):
 
     @property
     def audio_in_filter(self) -> BaseAudioFilter | None:
-        """The filter applied to input audio, from ``TransportParams.audio_in_filter``."""
-        return self._params.audio_in_filter
+        """The filter applied to input audio, or None once it has failed."""
+        return self._audio_in_filter
 
     def set_audio_in_filter(self, audio_filter: BaseAudioFilter | None):
         """Set the filter applied to input audio.
@@ -144,6 +144,8 @@ class BaseInputTransport(FrameProcessor):
         Args:
             audio_filter: The filter, or None for no filter.
         """
+        # The params hold the filter to stop with the transport, even after it
+        # fails and stops being applied.
         self._params.audio_in_filter = audio_filter
         self._audio_in_filter = audio_filter
 
