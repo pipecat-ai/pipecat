@@ -67,6 +67,25 @@ class TestEvalManifestLoad(unittest.TestCase):
         self.assertEqual(first.scenario, "simple_math")
         self.assertEqual(first.scenario_path, self.base / "my-scenarios" / "simple_math.yaml")
 
+    def test_url_bots_connect_instead_of_spawning(self):
+        self.manifest_path.write_text(
+            "scenarios_dir: my-scenarios\n"
+            "suite:\n"
+            "  - bot: https://api.example.com/v1/public/appt/start\n"
+            "    name: deployed\n"
+            "    runner_body: {data: {prompt: prompts/v1.md}}\n"
+            "    scenarios: [simple_math]\n"
+            "  - bot: wss://host/ws\n"
+            "    scenarios: [simple_math]\n"
+        )
+        runs = EvalManifest.load(self.manifest_path).runs
+        start, ws = runs[0], runs[1]
+        self.assertEqual(start.bot_url, "https://api.example.com/v1/public/appt/start")
+        self.assertIsNone(start.bot_path)
+        self.assertEqual(start.runner_body, {"prompt": "prompts/v1.md"})
+        self.assertEqual(ws.bot_url, "wss://host/ws")
+        self.assertIsNone(ws.bot_path)
+
     def test_scenario_paths_resolve_relative_to_manifest(self):
         m = EvalManifest.load(self.manifest_path)
         special = m.runs[2]

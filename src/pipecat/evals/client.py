@@ -760,7 +760,11 @@ class EvalClient:
         """Resolve a session-start bot URL, once: its wsUrl and the connection's headers."""
         if not is_start_url(self._bot_url) or self._resolved_url is not None:
             return
-        url, headers = await start_session(self._bot_url, self._session_params.bot_start_key)
+        url, headers = await start_session(
+            self._bot_url,
+            self._session_params.bot_start_key,
+            body=self._session_params.bot_start_body,
+        )
         self._trace.log(f"start: {self._bot_url} -> {url}")
         self._resolved_url, self._start_headers = url, headers
 

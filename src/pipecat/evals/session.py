@@ -107,6 +107,9 @@ class EvalSessionParams(BaseModel):
             ``/start`` endpoint) is called with before each run's connection;
             ``None`` reads ``PIPECAT_PUBLIC_KEY``. Unused for a WebSocket bot
             URL.
+        bot_start_body: The bot's runner-args body, sent as the session-start
+            request's ``body`` field — how a deployed bot gets what a spawned
+            bot gets via ``--runner-body``. Unused for a WebSocket bot URL.
         stop_bot: No effect: the harness ends the bot's session when a run
             finishes.
 
@@ -133,6 +136,7 @@ class EvalSessionParams(BaseModel):
     function_call_report_level: Literal["name", "full"] | None = None
     bot_headers: dict[str, str] | None = None
     bot_start_key: str | None = None
+    bot_start_body: dict | None = None
     stop_bot: bool = False
     trigger_disconnect: bool = False
 

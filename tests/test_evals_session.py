@@ -1173,7 +1173,7 @@ class TestStartUrlResolvesBeforeConnecting(unittest.IsolatedAsyncioTestCase):
             session_params=EvalSessionParams(bot_start_key="pk_123"),
         )
 
-        async def fake_start(url, api_key=None):
+        async def fake_start(url, api_key=None, body=None):
             self.assertEqual(url, "https://host/v1/public/my-agent/start")
             self.assertEqual(api_key, "pk_123")
             return "wss://host/ws/generic/a.b", {"Authorization": "Bearer tok"}

@@ -30,12 +30,16 @@ def is_start_url(url: str) -> bool:
     return url.startswith(("http://", "https://"))
 
 
-async def start_session(url: str, api_key: str | None = None) -> tuple[str, dict[str, str]]:
+async def start_session(
+    url: str, api_key: str | None = None, body: dict | None = None
+) -> tuple[str, dict[str, str]]:
     """Start a session at ``url`` and return its WebSocket URL and connection headers.
 
     Args:
         url: The session-start endpoint, POSTed with ``{"transport": "websocket"}``.
         api_key: Bearer key for the POST; ``None`` reads ``PIPECAT_PUBLIC_KEY``.
+        body: The bot's runner-args body, sent as the request's ``body`` field —
+            how a deployed bot gets what a spawned bot gets via ``--runner-body``.
 
     Returns:
         The response's ``wsUrl``, and the headers the connection sends: the
@@ -49,12 +53,15 @@ async def start_session(url: str, api_key: str | None = None) -> tuple[str, dict
         raise EvalStartError(
             f"a session-start bot URL needs a key: pass --bot-key or export {START_KEY_ENV}"
         )
+    request: dict = {"transport": "websocket"}
+    if body:
+        request["body"] = body
     try:
         async with aiohttp.ClientSession() as http:
             async with http.post(
                 url,
                 headers={"Authorization": f"Bearer {key}"},
-                json={"transport": "websocket"},
+                json=request,
             ) as response:
                 if response.status >= 400:
                     detail = (await response.text())[:300]
