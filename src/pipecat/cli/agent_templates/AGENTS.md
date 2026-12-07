@@ -310,6 +310,6 @@ pipecat cloud deploy --yes
 Re-set the secrets whenever keys change. Tail a live bot with `pipecat cloud agent logs <agent-name>`.
 
 **Krisp noise cancellation** (`--enable-krisp`, requires cloud) is Cloud-provided, and **the scaffold already wires it correctly — keep that block, don't re-wire it**:
-- The generated `if os.environ.get("ENV") != "local"` guard, plus the dev runner forcing `ENV=local` on every local run (including evals), means the bot boots locally with no Krisp model or license and turns Krisp on only once deployed to Pipecat Cloud. Don't add your own guard.
+- The bot builds the filter with `krisp_viva_filter_if_available()`, which returns no filter, and logs why at info level, when `krisp_audio` or the model file isn't installed. A local run without the Krisp model and license boots without it, and Krisp turns on where the model is provided, such as Pipecat Cloud. Don't add your own guard.
 - Deploying to Pipecat Cloud → the scaffold default is already right; don't ask the user how to wire Krisp.
 - Krisp with **no** cloud deploy is the only case to raise: the user self-hosts the SDK + model (`KRISP_VIVA_FILTER_MODEL_PATH`, `KRISP_VIVA_API_KEY`).
