@@ -9,6 +9,7 @@
 import asyncio
 import base64
 import json
+import re
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -316,6 +317,7 @@ def _server(
     error_once: bool = False,
     configuration: dict | None = None,
     expires_in: float = 3600,
+    split_words=str.split,
 ):
     """Build a fake server following the documented Streaming TTS protocol.
 
@@ -327,7 +329,8 @@ def _server(
     first, with ``error_once``) with that Error; ``error_before_begin`` refuses
     every session with it in place of Begin. ``configuration`` adds keys to
     Begin's configuration, and ``expires_in`` sets the first session's
-    expires_at; later sessions last an hour.
+    expires_at; later sessions last an hour. ``split_words`` splits a request's
+    text into the units WordBoundaries lists.
     """
 
     async def handler(ws):
@@ -400,7 +403,7 @@ def _server(
                                 "end": session_ms + (i + 1) * WORD_MS,
                                 "confidence": 0.9,
                             }
-                            for i, word in enumerate(buffer.split())
+                            for i, word in enumerate(split_words(buffer))
                         ]
                         await ws.send(
                             json.dumps(
@@ -511,6 +514,92 @@ async def test_llm_turn_flushes_each_sentence_into_one_context():
     assert pts[2] - pts[0] == CHUNK_MS * 2 * 1_000_000
 
 
+# Units as the server lists them in Japanese, Chinese and Cantonese: each Han or
+# kana character, with the punctuation around it, and each run of other letters
+# and numbers.
+_CJK = "぀-ヿ一-鿿"
+_CJK_PUNCT = "、。，！？「」"
+_CJK_UNITS = re.compile(rf"[「]*[{_CJK}][{_CJK_PUNCT}]*|[^\s{_CJK}{_CJK_PUNCT}]+[{_CJK_PUNCT}]*")
+
+
+def _cjk_units(text: str) -> list[str]:
+    return _CJK_UNITS.findall(text)
+
+
+@pytest.mark.asyncio
+async def test_japanese_words_keep_the_text_spacing():
+    """Character units are not words: the transcript keeps the text's own spacing."""
+    captured: dict = {"messages": []}
+    text = "私はiPhone 15で写真を撮りました。"
+    server_handler = _server(captured, split_words=_cjk_units)
+    async with serve(server_handler, "127.0.0.1", 0) as server:
+        service = _service(server, settings=AssemblyAITTSService.Settings(language=Language.JA))
+        down_frames, _ = await run_test(
+            service,
+            frames_to_send=[
+                TTSSpeakFrame(text=text),
+                SleepFrame(sleep=0.3),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    word_frames = [f for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert len(word_frames) == len(_cjk_units(text))
+    assert all(f.includes_inter_frame_spaces for f in word_frames)
+    assert "".join(f.text for f in word_frames) == text
+
+
+@pytest.mark.asyncio
+async def test_voice_language_reported_by_begin_decides_word_spacing():
+    """Without a language set, the session speaks the voice's own, as Begin reports it."""
+    captured: dict = {"messages": []}
+    text = "こんにちは、元気ですか？"
+    server_handler = _server(
+        captured, split_words=_cjk_units, configuration={"language": "japanese"}
+    )
+    async with serve(server_handler, "127.0.0.1", 0) as server:
+        service = _service(server, settings=AssemblyAITTSService.Settings(voice="aai-kanon"))
+        down_frames, _ = await run_test(
+            service,
+            frames_to_send=[
+                TTSSpeakFrame(text=text),
+                SleepFrame(sleep=0.3),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    word_frames = [f for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert all(f.includes_inter_frame_spaces for f in word_frames)
+    assert "".join(f.text for f in word_frames) == text
+
+
+@pytest.mark.asyncio
+async def test_chinese_turn_has_no_space_between_sentences():
+    """A Chinese reply's sentences join as written, without a space added between them."""
+    captured: dict = {"messages": []}
+    sentences = ["我用iPhone15拍照。", "「你好」，他说。"]
+    text = "".join(sentences)
+    server_handler = _server(captured, split_words=_cjk_units)
+    async with serve(server_handler, "127.0.0.1", 0) as server:
+        service = _service(server, settings=AssemblyAITTSService.Settings(language=Language.ZH))
+        down_frames, _ = await run_test(
+            service,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                *[LLMTextFrame(text=ch) for ch in text],
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=0.3),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    generates = [m["text"] for m in _sent(captured, "Generate")]
+    assert generates == sentences
+    word_frames = [f for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert all(f.includes_inter_frame_spaces for f in word_frames)
+    assert "".join(f.text for f in word_frames) == text
+
+
 @pytest.mark.asyncio
 async def test_missing_word_boundaries_still_close_the_context(monkeypatch):
     """Without WordBoundaries the context closes after the grace period and keeps its text."""
@@ -601,6 +690,29 @@ async def test_missing_voice_makes_the_service_unusable():
     errors = [f for f in up_frames if isinstance(f, ErrorFrame)]
     assert any("3012 voice_not_found" in f.error for f in errors)
     assert captured["connections"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, "assemblyai-tts-1-1"])
+async def test_unpaired_voice_suggests_naming_the_model_without_one(model):
+    """A custom voice ready only on an older model is refused by the default model."""
+    captured: dict = {"messages": []}
+    error = _error(
+        3014,
+        "voice_not_paired",
+        "Voice is not ready on model assemblyai-tts-1-1.",
+        param="voice_id",
+    )
+    async with serve(_server(captured, error_before_begin=error), "127.0.0.1", 0) as server:
+        service = _service(
+            server, settings=AssemblyAITTSService.Settings(voice="my-clone", model=model)
+        )
+        _, up_frames = await run_test(service, frames_to_send=[SleepFrame(sleep=0.3)])
+
+    errors = [f.error for f in up_frames if isinstance(f, ErrorFrame)]
+    assert any("3014 voice_not_paired" in e for e in errors)
+    hinted = any('model="assemblyai-tts-1"' in e for e in errors)
+    assert hinted is (model is None)
 
 
 @pytest.mark.asyncio
@@ -846,13 +958,78 @@ def test_default_voice_is_sent_and_language_is_left_to_the_server():
     assert "language" not in query
 
 
-def test_voice_none_leaves_the_voice_to_the_server():
-    service = AssemblyAITTSService(
-        api_key="test-key", settings=AssemblyAITTSService.Settings(voice=None)
-    )
+def _query(service: AssemblyAITTSService) -> dict[str, list[str]]:
     service._sample_rate = 24000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
-    assert "voice_id" not in query
+    return parse_qs(urlparse(service._build_websocket_url()).query)
+
+
+@pytest.mark.parametrize(
+    "language",
+    [None, Language.EN, Language.EN_GB, "english"],
+)
+def test_audrey_speaks_english_without_a_voice(language):
+    service = AssemblyAITTSService(
+        api_key="test-key",
+        settings=AssemblyAITTSService.Settings(voice=None, language=language),
+    )
+    assert _query(service)["voice_id"] == [assemblyai_tts._DEFAULT_VOICE_ID]
+
+
+@pytest.mark.parametrize("language", [Language.JA, Language.ES, "korean"])
+def test_other_languages_without_a_voice_use_the_language_default_voice(language):
+    service = AssemblyAITTSService(
+        api_key="test-key", settings=AssemblyAITTSService.Settings(language=language)
+    )
+    assert "voice_id" not in _query(service)
+
+
+def test_voice_is_sent_in_any_language():
+    service = AssemblyAITTSService(
+        api_key="test-key",
+        settings=AssemblyAITTSService.Settings(voice="aai-jane", language=Language.JA),
+    )
+    query = _query(service)
+    assert query["voice_id"] == ["aai-jane"]
+    assert query["language"] == ["japanese"]
+
+
+@pytest.mark.parametrize(
+    "language,name",
+    [
+        (Language.AF, "afrikaans"),
+        (Language.AR_EG, "arabic"),
+        (Language.CA, "catalan"),
+        (Language.DA, "danish"),
+        (Language.NL_BE, "dutch"),
+        (Language.FI, "finnish"),
+        (Language.HE, "hebrew"),
+        (Language.HI, "hindi"),
+        (Language.JA_JP, "japanese"),
+        (Language.KO, "korean"),
+        (Language.RO, "romanian"),
+        (Language.RU, "russian"),
+        (Language.SV, "swedish"),
+        (Language.TR, "turkish"),
+        (Language.UR_PK, "urdu"),
+        (Language.VI, "vietnamese"),
+        # Mandarin
+        (Language.ZH, "chinese"),
+        (Language.ZH_CN, "chinese"),
+        (Language.ZH_TW, "chinese"),
+        (Language.CMN, "chinese"),
+        (Language.CMN_CN, "chinese"),
+        # Cantonese, including Hong Kong Chinese
+        (Language.YUE, "cantonese"),
+        (Language.YUE_CN, "cantonese"),
+        (Language.ZH_HK, "cantonese"),
+        # Bokmål, the only Norwegian the API speaks
+        (Language.NO, "norwegian"),
+        (Language.NB_NO, "norwegian"),
+        (Language.NN, "norwegian"),
+    ],
+)
+def test_assemblyai_tts_1_1_languages_map_to_language_names(language, name):
+    assert assemblyai_tts.language_to_assemblyai_tts_language(language) == name
 
 
 def test_cloned_voice_and_model_are_sent():
