@@ -139,9 +139,44 @@ class SpeakerRevisionMessage(BaseMessage):
     revisions: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ErrorMessage(BaseMessage):
+    """Message sent before the server closes the session because of an error.
+
+    Parameters:
+        type: Always "Error" for this message type.
+        error_code: The code the session is closed with, e.g. 3006 for invalid
+            connection parameters.
+        error: Why the session failed.
+    """
+
+    type: Literal["Error"] = "Error"
+    error_code: int
+    error: str
+
+
+class WarningMessage(BaseMessage):
+    """Message reporting a problem that doesn't end the session.
+
+    Parameters:
+        type: Always "Warning" for this message type.
+        warning_code: The warning's code.
+        warning: What the problem is.
+    """
+
+    type: Literal["Warning"] = "Warning"
+    warning_code: int
+    warning: str
+
+
 # Union type for all possible message types
 AnyMessage = (
-    BeginMessage | TurnMessage | SpeechStartedMessage | TerminationMessage | SpeakerRevisionMessage
+    BeginMessage
+    | TurnMessage
+    | SpeechStartedMessage
+    | TerminationMessage
+    | SpeakerRevisionMessage
+    | ErrorMessage
+    | WarningMessage
 )
 
 
