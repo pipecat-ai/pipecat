@@ -57,6 +57,13 @@ per scenario it holds, scripted or a simulation as each says (see
 in ``.yaml`` is a path relative to the manifest instead. A simulation runs as
 many times as its ``runs:`` says, and every run must pass.
 
+A ``bot:`` may also be a URL instead of a file: a ``ws(s)://`` endpoint the
+harness connects to, or an ``http(s)://`` session-start endpoint (such as a
+Pipecat Cloud agent's ``/start`` route, keyed by ``PIPECAT_PUBLIC_KEY``). A URL
+bot is not spawned — each run starts its own session against the deployment —
+and its ``runner_body:`` is sent as the start request's ``body`` field, so a
+deployed bot gets the same body a spawned one would.
+
 An optional ``runner_body:`` supplies runner-args data the bot would normally
 receive in a ``/start`` request body (e.g. a vision bot's image path), passed
 to it as ``--runner-body``. It holds either ``path:``, a YAML or JSON file
@@ -440,6 +447,11 @@ def _resolve_scenario(name: str, base: Path, default_dir: Path) -> tuple[str, Pa
     return Path(name).name, (default_dir / f"{name}.yaml").resolve()
 
 
+def _is_bot_url(bot: str) -> bool:
+    """Whether a manifest's ``bot:`` is a URL (connected to) rather than a file (spawned)."""
+    return bot.startswith(("ws://", "wss://", "http://", "https://"))
+
+
 @dataclass
 class EvalRun:
     """Mutable per-(bot, scenario) state, updated in place so a live display can read it.
@@ -763,7 +775,8 @@ class EvalManifest:
         runs: list[EvalRun] = []
         for entry, item in enumerate(data.get("suite", [])):
             bot = str(item["bot"])
-            bot_path = (settings.bots_dir / bot).resolve()
+            bot_url = bot if _is_bot_url(bot) else None
+            bot_path = None if bot_url else (settings.bots_dir / bot).resolve()
             name = item.get("name")
             if name is not None and (not isinstance(name, str) or not name.strip()):
                 raise ValueError(f"{path}: bot {bot!r} 'name:' must be a non-empty string")
@@ -801,6 +814,7 @@ class EvalManifest:
                             scenario=run_name,
                             loaded=one,
                             bot_path=bot_path,
+                            bot_url=bot_url,
                             scenario_path=scenario_path,
                             runner_body_path=body.path,
                             runner_body=body.data,
@@ -1243,7 +1257,8 @@ class EvalSuite(BaseObject):
             run.error = self._missing_file(run)
             if run.error is not None:
                 return
-            bot = await self._spawn_bot(run, port, files)
+            if run.bot_url is None:
+                bot = await self._spawn_bot(run, port, files)
             worker = await self._run_harness(
                 run, port, files, debug=setup.debug, params=setup.params
             )
@@ -1284,7 +1299,7 @@ class EvalSuite(BaseObject):
 
     def _missing_file(self, run: EvalRun) -> str | None:
         """Why the run cannot start, when one of its files is missing."""
-        if run.bot_path is None or not run.bot_path.exists():
+        if run.bot_url is None and (run.bot_path is None or not run.bot_path.exists()):
             return f"bot not found: {run.bot_path}"
         if not run.scenario_path.exists():
             return f"{run.kind} not found: {run.scenario_path}"
@@ -1322,18 +1337,24 @@ class EvalSuite(BaseObject):
         The worker gets its config as a file and writes its result as one; a
         worker that times out or exits without a result leaves ``run.error``.
         """
-        run_params = params.model_copy(
-            update={
-                "connect_timeout_s": BOT_CONNECT_TIMEOUT_S,
-                "record_path": str(files.record) if files.record else None,
-                "cache_dir": self.manifest.cache_dir,
-            }
-        )
+        update: dict = {
+            "connect_timeout_s": BOT_CONNECT_TIMEOUT_S,
+            "record_path": str(files.record) if files.record else None,
+            "cache_dir": self.manifest.cache_dir,
+        }
+        if run.bot_url is not None:
+            # A URL bot gets its runner body through the session-start request.
+            body = run.runner_body
+            if body is None and run.runner_body_path is not None:
+                body = yaml.safe_load(run.runner_body_path.read_text(encoding="utf-8"))
+            if body:
+                update["bot_start_body"] = body
+        run_params = params.model_copy(update=update)
         config = {
             "scenario_path": str(run.scenario_path),
             "scenario_name": run.scenario,
             "include_dirs": [str(d) for d in run.include_dirs],
-            "bot_url": f"ws://localhost:{port}/ws",
+            "bot_url": run.bot_url or f"ws://localhost:{port}/ws",
             "params": run_params.model_dump(),
             "debug": debug,
             "logs_dir": str(files.log.parent),

@@ -51,6 +51,22 @@ class TestStartSession(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen["authorization"], "Bearer pk_123")
         self.assertEqual(seen["body"], {"transport": "websocket"})
 
+    async def test_a_body_rides_the_start_request(self):
+        seen = {}
+
+        async def handler(request):
+            seen["body"] = await request.json()
+            return web.json_response({"wsUrl": "wss://host/ws"})
+
+        server = await self._serve(handler)
+        await start_session(
+            f"{server.make_url('/start')}", api_key="pk_123", body={"prompt": "prompts/v1.md"}
+        )
+        self.assertEqual(
+            seen["body"],
+            {"transport": "websocket", "body": {"prompt": "prompts/v1.md"}},
+        )
+
     async def test_a_tokenless_response_sends_no_headers(self):
         async def handler(request):
             return web.json_response({"wsUrl": "wss://host/ws"})
