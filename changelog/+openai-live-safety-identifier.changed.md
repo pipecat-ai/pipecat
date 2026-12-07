@@ -1,0 +1,1 @@
+- Added a `safety_identifier` setting to `OpenAILiveLLMService`, which sends OpenAI a stable identifier for the end user a Live session serves.
