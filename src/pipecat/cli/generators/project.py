@@ -362,7 +362,7 @@ class ProjectGenerator:
         # Build the pipecat-ai dependency string. The floor tracks the release the
         # templates are written against, so new projects get the APIs they use.
         pipecat_extras = ",".join(sorted(extras))
-        pipecat_dependency = f"pipecat-ai[{pipecat_extras}]>=1.12.0"
+        pipecat_dependency = f"pipecat-ai[{pipecat_extras}]>=1.19.0"
 
         context = {
             "project_name": self.config.project_name,
