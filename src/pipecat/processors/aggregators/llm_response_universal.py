@@ -177,7 +177,8 @@ class LLMUserAggregatorParams:
             need VAD (see ``UserTurnStrategies.requires_vad``), as the
             defaults do. It stops running when a service recommends strategies
             that don't, such as a realtime LLM service or an STT service with
-            its own turn detection.
+            its own turn detection. Silero supports 8000 and 16000 Hz input;
+            at other rates no default analyzer runs.
         empty_user_turn: How to respond to a user turn that ends with no
             transcript. By default, the bot answers such a turn when it
             interrupted the bot, and leaves it unanswered otherwise. ``None``
@@ -880,29 +881,16 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_idle_controller.add_event_handler("on_user_turn_idle", self._on_user_turn_idle)
         self._user_idle_controller.add_event_handler("on_user_waiting", self._on_user_waiting)
 
-        # VAD controller. Without an analyzer of the user's, a default one runs
-        # while the active strategies need VAD; see _update_default_vad().
+        # VAD controller. Without an analyzer of the user's, a default one is
+        # created at setup, and runs while the active strategies need VAD; see
+        # _setup_default_vad() and _update_default_vad().
         self._vad_controller: VADController | None = None
-        vad_analyzer = self._params.vad_analyzer
-        self._vad_is_default = vad_analyzer is None and user_turn_strategies.requires_vad
+        self._vad_is_default = (
+            self._params.vad_analyzer is None and user_turn_strategies.requires_vad
+        )
         self._vad_active = True
-        if self._vad_is_default:
-            from pipecat.audio.vad.silero import SileroVADAnalyzer
-
-            vad_analyzer = SileroVADAnalyzer()
-            logger.debug(f"{self}: no VAD analyzer given; using SileroVADAnalyzer.")
-        if vad_analyzer:
-            self._vad_controller = VADController(
-                vad_analyzer,
-                audio_idle_timeout=self._params.audio_idle_timeout,
-            )
-            self._vad_controller.add_event_handler("on_speech_started", self._on_vad_speech_started)
-            self._vad_controller.add_event_handler("on_speech_stopped", self._on_vad_speech_stopped)
-            self._vad_controller.add_event_handler(
-                "on_speech_activity", self._on_vad_speech_activity
-            )
-            self._vad_controller.add_event_handler("on_push_frame", self._on_push_frame)
-            self._vad_controller.add_event_handler("on_broadcast_frame", self._on_broadcast_frame)
+        if self._params.vad_analyzer:
+            self._vad_controller = self._create_vad_controller(self._params.vad_analyzer)
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the aggregator.
@@ -912,6 +900,8 @@ class LLMUserAggregator(LLMContextAggregator):
         """
         await super().setup(setup)
         self._expressive = setup.enable_expressive_conversation
+        if self._vad_is_default:
+            await self._setup_default_vad(setup.audio_in_sample_rate)
         if self._vad_controller:
             await self._vad_controller.setup(setup)
 
@@ -1223,6 +1213,33 @@ class LLMUserAggregator(LLMContextAggregator):
         )
         await self._user_turn_controller.update_strategies(strategies)
         self._update_default_vad()
+
+    def _create_vad_controller(self, vad_analyzer: VADAnalyzer) -> VADController:
+        controller = VADController(vad_analyzer, audio_idle_timeout=self._params.audio_idle_timeout)
+        controller.add_event_handler("on_speech_started", self._on_vad_speech_started)
+        controller.add_event_handler("on_speech_stopped", self._on_vad_speech_stopped)
+        controller.add_event_handler("on_speech_activity", self._on_vad_speech_activity)
+        controller.add_event_handler("on_push_frame", self._on_push_frame)
+        controller.add_event_handler("on_broadcast_frame", self._on_broadcast_frame)
+        return controller
+
+    async def _setup_default_vad(self, sample_rate: int):
+        """Create the default Silero VAD analyzer, if it supports the input sample rate."""
+        if self._vad_controller:
+            return
+        if sample_rate not in (8000, 16000):
+            logger.warning(
+                f"{self}: no default VAD analyzer, as Silero needs 8000 or 16000 Hz input "
+                f"(audio_in_sample_rate: {sample_rate}). Pass a vad_analyzer if the user "
+                "turn strategies need one."
+            )
+            return
+        from pipecat.audio.vad.silero import SileroVADAnalyzer
+
+        # Loading the model takes a moment; keep it off the event loop.
+        vad_analyzer = await asyncio.to_thread(SileroVADAnalyzer)
+        self._vad_controller = self._create_vad_controller(vad_analyzer)
+        logger.debug(f"{self}: no VAD analyzer given; using SileroVADAnalyzer.")
 
     def _update_default_vad(self):
         """Run the default VAD analyzer only while the active strategies need it."""

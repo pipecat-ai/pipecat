@@ -12,6 +12,7 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import STTMetadataFrame
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
@@ -28,10 +29,20 @@ class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
     def test_external_strategies_do_not_require_vad(self):
         self.assertFalse(ExternalUserTurnStrategies().requires_vad)
 
-    def test_silero_used_when_no_analyzer_given(self):
+    async def test_silero_used_when_no_analyzer_given(self):
         aggregator = LLMUserAggregator(LLMContext())
+        await run_test(Pipeline([aggregator]), frames_to_send=[])
         self.assertIsNotNone(aggregator._vad_controller)
         self.assertIsInstance(aggregator._vad_controller._vad_analyzer, SileroVADAnalyzer)
+
+    async def test_no_default_vad_at_a_sample_rate_silero_does_not_support(self):
+        aggregator = LLMUserAggregator(LLMContext())
+        await run_test(
+            Pipeline([aggregator]),
+            frames_to_send=[],
+            pipeline_params=PipelineParams(audio_in_sample_rate=24000),
+        )
+        self.assertIsNone(aggregator._vad_controller)
 
     def test_users_analyzer_kept(self):
         analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.5))
@@ -40,11 +51,12 @@ class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(aggregator._vad_controller._vad_analyzer, analyzer)
 
-    def test_no_default_vad_for_strategies_without_vad(self):
+    async def test_no_default_vad_for_strategies_without_vad(self):
         aggregator = LLMUserAggregator(
             LLMContext(),
             params=LLMUserAggregatorParams(user_turn_strategies=ExternalUserTurnStrategies()),
         )
+        await run_test(Pipeline([aggregator]), frames_to_send=[])
         self.assertIsNone(aggregator._vad_controller)
 
     async def test_default_vad_stops_when_service_recommends_external_turns(self):
