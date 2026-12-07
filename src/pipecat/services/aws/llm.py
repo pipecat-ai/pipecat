@@ -348,6 +348,10 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         if system:
             request_params["system"] = system
 
+        # Bedrock rejects toolUse/toolResult blocks unless a toolConfig is present.
+        if self._has_tool_content(messages):
+            request_params["toolConfig"] = {"tools": [self._create_no_op_tool()]}
+
         # The aiobotocore client is untyped; its methods are created dynamically.
         client: Any
         async with self._aws_session.create_client(
@@ -396,6 +400,16 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         else:
             response = await client.converse_stream(**request_params)
             return response
+
+    @staticmethod
+    def _has_tool_content(messages: list[dict[str, Any]]) -> bool:
+        """Return True if any message contains toolUse or toolResult content blocks."""
+        return any(
+            "toolUse" in item or "toolResult" in item
+            for message in messages
+            if isinstance(message.get("content"), list)
+            for item in message["content"]
+        )
 
     def _create_no_op_tool(self):
         """Create a no-operation tool for AWS Bedrock when tool content exists but no tools are defined.
@@ -508,15 +522,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                 request_params["system"] = system
 
             # Check if messages contain tool use or tool result content blocks
-            has_tool_content = False
-            for message in messages:
-                if isinstance(message.get("content"), list):
-                    for content_item in message["content"]:
-                        if "toolUse" in content_item or "toolResult" in content_item:
-                            has_tool_content = True
-                            break
-                if has_tool_content:
-                    break
+            has_tool_content = self._has_tool_content(messages)
 
             # Handle tools: use current tools, or no-op if tool content exists but no current tools
             if has_tool_content and not tools:
