@@ -250,6 +250,10 @@ class TextGenerationConfig(BaseModel):
         max_new_tokens: Maximum tokens the model generates per response.
         frequency_penalty: Frequency penalty.
         presence_penalty: Presence penalty.
+        repetition_penalty: Repetition penalty.
+        stop_sequences: Strings that end generation when the model produces
+            them.
+        seed: Seed for sampling, for runs that should repeat.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -260,6 +264,9 @@ class TextGenerationConfig(BaseModel):
     max_new_tokens: int | None = Field(default=None, alias="maxNewTokens")
     frequency_penalty: float | None = Field(default=None, alias="frequencyPenalty")
     presence_penalty: float | None = Field(default=None, alias="presencePenalty")
+    repetition_penalty: float | None = Field(default=None, alias="repetitionPenalty")
+    stop_sequences: list[str] | None = Field(default=None, alias="stopSequences")
+    seed: int | None = None
 
 
 class SessionProperties(BaseModel):
