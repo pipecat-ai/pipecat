@@ -182,7 +182,8 @@ class PipelineParams(BaseModel):
             which offers every tag the TTS service performs, with no guidance.
             Part of expressive conversation (alpha).
         enable_heartbeats: Whether to enable heartbeat monitoring.
-        enable_metrics: Whether to enable metrics collection.
+        enable_metrics: Whether to enable time-to-first-byte and processing
+            metrics. Defaults to True.
         enable_usage_metrics: Whether to enable usage metrics.
         heartbeats_period_secs: Period between heartbeats in seconds.
         heartbeats_monitor_secs: Timeout (in seconds) before warning about
@@ -199,7 +200,7 @@ class PipelineParams(BaseModel):
     enable_expressive_conversation: bool = False
     expression_policy: ExpressionPolicy | None = None
     enable_heartbeats: bool = False
-    enable_metrics: bool = False
+    enable_metrics: bool = True
     enable_usage_metrics: bool = False
     heartbeats_period_secs: float = HEARTBEAT_SECS
     heartbeats_monitor_secs: float = HEARTBEAT_MONITOR_SECS

@@ -58,7 +58,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
         worker = PipelineWorker(
             Pipeline([transport.input(), imagegen, transport.output()]),
-            params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+            params=PipelineParams(enable_usage_metrics=True),
             idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         )
 

@@ -138,7 +138,6 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
     worker = PipelineWorker(
         pipeline,
         params=PipelineParams(
-            enable_metrics=True,
             enable_usage_metrics=True,
         ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
