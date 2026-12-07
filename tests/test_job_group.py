@@ -339,6 +339,24 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(completed), 1)
         self.assertEqual(completed[0].responses, {"w1": {"ok": True}})
 
+    async def test_job_group_on_job_group_created_fires(self):
+        """on_job_group_created fires with the group job_group() dispatches."""
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, JobWorkerTask("w1"))
+
+        created = []
+
+        @parent.event_handler("on_job_group_created")
+        async def on_created(task, group):
+            created.append(group)
+
+        async with parent.job_group("w1") as tg:
+            pass
+
+        self.assertEqual([g.job_id for g in created], [tg.job_id])
+        self.assertEqual(created[0].worker_names, ["w1"])
+
     async def test_job_group_iterates_updates(self):
         """async for yields update events from workers."""
         parent = StubTask("parent")
@@ -778,6 +796,54 @@ class TestJobContext(unittest.IsolatedAsyncioTestCase):
         response_msgs = [m for m in sent if isinstance(m, BusJobResponseMessage)]
         self.assertEqual(len(response_msgs), 1)
         self.assertEqual(response_msgs[0].status, JobStatus.CANCELLED)
+
+    async def test_job_timeout_covers_the_wait_for_readiness(self):
+        """A job's timeout counts the wait for its worker to be ready and the job together."""
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+
+        async def ready_late():
+            await asyncio.sleep(0.25)
+            await setup_task(self.bus, self.registry, StubTask("worker"))
+
+        readying = asyncio.create_task(ready_late())
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with self.assertRaises(JobError):
+            async with parent.job("worker", params=JobParams(timeout=0.3)):
+                pass
+        elapsed = loop.time() - started
+        await readying
+
+        self.assertLess(elapsed, 0.45)
+
+    async def test_job_group_closed_when_its_request_is_cancelled_while_sending(self):
+        """A requester cancelled while its request is being sent leaves no group open."""
+        sending = asyncio.Event()
+        send = self.bus.send
+
+        async def slow_send(message):
+            if isinstance(message, BusJobRequestMessage):
+                sending.set()
+                await asyncio.Event().wait()
+            await send(message)
+
+        self.bus.send = slow_send
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, StubTask("worker"))
+
+        async def ask():
+            async with parent.job("worker"):
+                pass
+
+        task = asyncio.create_task(ask())
+        await asyncio.wait_for(sending.wait(), timeout=2.0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertEqual(parent.job_groups, {})
 
 
 if __name__ == "__main__":

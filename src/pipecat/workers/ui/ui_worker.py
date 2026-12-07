@@ -749,19 +749,9 @@ class UIWorker(LLMContextWorker):
             response = {"answer": answer} if answer else None
         pending.set_result({"response": response, "status": status})
 
-    async def create_job_group_and_request_job(self, worker_names: list[str], **kwargs) -> JobGroup:
-        """Dispatch a job group and announce it to the client.
-
-        Args:
-            worker_names: Names of the workers to send the job to.
-            **kwargs: Everything
-                :meth:`~pipecat.workers.base_worker.BaseWorker.create_job_group_and_request_job`
-                takes, forwarded unchanged.
-
-        Returns:
-            The created ``JobGroup``.
-        """
-        group = await super().create_job_group_and_request_job(worker_names, **kwargs)
+    async def on_job_group_created(self, group: JobGroup) -> None:
+        """Announce a new job group to the client, before its requests go out."""
+        await super().on_job_group_created(group)
         await self.send_bus_message(
             BusUIJobGroupStartedMessage(
                 source=self.name,
@@ -773,7 +763,6 @@ class UIWorker(LLMContextWorker):
                 at=int(time.time() * 1000),
             )
         )
-        return group
 
     async def cancel_job_group(self, job_id: str, *, reason: str | None = None) -> None:
         """Cancel a running job group and complete its client card.

@@ -311,6 +311,8 @@ class _BotFrameSink(FrameProcessor):
         """Push the frame that has the persona answer, unless there is none or it hung up."""
         if frame is None or self._persona is None or self._persona.hung_up:
             return
+        # Noted before the push, so a reply can't finish before it is owed.
+        self._stream.persona_asked()
         await self.push_frame(frame)
 
     async def _maybe_complete_closing_turn(self) -> None:
@@ -412,6 +414,7 @@ class _PersonaTurnRelay(FrameProcessor):
 
     async def _end_reply(self) -> None:
         """Append what went out of the reply as a turn, then the end_call event held for it."""
+        self._stream.persona_answered()
         if self._spoken:
             await self._stream.append({"type": PERSONA_TURN_EVENT, "text": " ".join(self._spoken)})
         self._spoken = []
@@ -846,6 +849,12 @@ class EvalClient:
         assert self._persona is not None
         self._persona.hang_up()
 
+    async def cut_off_persona(self) -> None:
+        """Cancel a reply the persona's LLM is still writing, so none of it reaches the bot."""
+        assert self._sink is not None  # pipeline built before the persona replies
+        if self._stream.persona_asked_at is not None:
+            await self._sink.inject(InterruptionFrame())
+
     async def report_end_call(self, event: dict) -> None:
         """Append the persona's ``end_call`` event once the reply that made the call has gone out.
 
@@ -1041,8 +1050,8 @@ class EvalClient:
         # bot's turn, so the response comes from the aggregated turn text here
         # (not from a frame at the sink). Transcripts of audio from before an
         # interrupting send never reach it (see _BotSpeechGate); the stream
-        # still holds a turn back until the bot's LLM has answered the send
-        # (see EvalEventStream.bot_turn_stopped).
+        # marks a turn stale until the bot's LLM has answered the send (see
+        # EvalEventStream.bot_turn_stopped).
         @aggregator.event_handler("on_user_turn_started")
         async def _on_user_turn_started(_aggregator, _strategy):
             self._stream.bot_turn_started()

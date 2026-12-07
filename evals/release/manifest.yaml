@@ -146,6 +146,10 @@ suite:
     scenarios: [scripted/capital_question]
   - bot: voice/voice-piper.py
     scenarios: [scripted/capital_question]
+  - bot: voice/voice-plivo.py
+    scenarios: [scripted/capital_question]
+  - bot: voice/voice-plivo-http.py
+    scenarios: [scripted/capital_question]
   - bot: voice/voice-resemble.py
     scenarios: [scripted/capital_question]
   - bot: voice/voice-rime.py
@@ -233,6 +237,8 @@ suite:
   - bot: function-calling/function-calling-cerebras.py
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-crusoe.py
+    scenarios: [scripted/weather_function_call]
+  - bot: function-calling/function-calling-deepgram.py
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-deepseek.py
     scenarios: [scripted/weather_function_call]
@@ -332,6 +338,7 @@ suite:
       - scripted/function_call_timeout
   # Only the weather tool: no cancellation or timeout tools to exercise.
   - bot: realtime/realtime-rime-async-tool.py
+    concurrency: 1
     scenarios: [scripted/async_tool]
 
   #

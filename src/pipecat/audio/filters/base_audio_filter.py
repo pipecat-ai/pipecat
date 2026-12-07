@@ -25,6 +25,10 @@ class BaseAudioFilter(ABC):
     output transport it will be used to process the audio it receives before
     mixing and writing it. There are control frames to update filter settings
     or to enable or disable the filter at runtime.
+
+    A filter reports a failure by raising from :meth:`start` or :meth:`filter`.
+    The transport then pushes the error upstream and stops using the filter
+    for the rest of the session, passing audio through unfiltered.
     """
 
     @abstractmethod

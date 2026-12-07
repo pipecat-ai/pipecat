@@ -4348,6 +4348,17 @@
       "location": "pipecat/services/openai/stt.py"
     },
     {
+      "subject": "OpenAITTSService",
+      "module": "pipecat.services.openai.tts",
+      "kind": "class",
+      "deprecated_in": "1.18.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "OpenAIRealtimeTTSService",
+      "message": "`OpenAITTSService` is deprecated since 1.18.0 and will be removed in 2.0.0. Use `OpenAIRealtimeTTSService` instead.",
+      "location": "pipecat/services/openai/tts.py"
+    },
+    {
       "subject": "OpenAITTSService.InputParams",
       "module": "pipecat.services.openai.tts",
       "kind": "class",
@@ -5710,6 +5721,28 @@
       "replacement": "strip_markdown",
       "message": "`MarkdownTextFilter` is deprecated since 1.14.0 and will be removed in 2.0.0. Use `strip_markdown` instead.",
       "location": "pipecat/utils/text/markdown_text_filter.py"
+    },
+    {
+      "subject": "expand_percentages.text",
+      "module": "pipecat.utils.text.transforms.percentages",
+      "kind": "parameter",
+      "deprecated_in": "1.18.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "expand_percentages()",
+      "message": "Use ``expand_percentages()`` instead, which returns the transform. Will be removed in 2.0.0.",
+      "location": "pipecat/utils/text/transforms/percentages.py"
+    },
+    {
+      "subject": "expand_percentages.text_type",
+      "module": "pipecat.utils.text.transforms.percentages",
+      "kind": "parameter",
+      "deprecated_in": "1.18.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "expand_percentages()",
+      "message": "Use ``expand_percentages()`` instead, which returns the transform. Will be removed in 2.0.0.",
+      "location": "pipecat/utils/text/transforms/percentages.py"
     },
     {
       "subject": "BaseUIWorker",

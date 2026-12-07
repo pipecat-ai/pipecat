@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
 
+from pipecat.transports.sip.media_encryption import SIPMediaEncryption
 from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.file_storage import FileStorage
 
@@ -296,8 +297,8 @@ class SIPRunnerArguments(RunnerArguments):
     route; the development runner reads the account from the ``SIP_USER``,
     ``SIP_PASS``, ``SIP_DOMAIN``, ``SIP_TRANSPORT``, ``SIP_AUDIO_CODECS``,
     ``SIP_AUTH_USER``, ``SIP_REG_INTERVAL``, ``SIP_RTP_TIMEOUT``,
-    ``SIP_INSTANCE_ID``, ``SIP_NET_INTERFACE``, and ``SIP_JITTER_BUFFER``
-    environment variables. Without ``SIP_USER`` and
+    ``SIP_INSTANCE_ID``, ``SIP_NET_INTERFACE``, ``SIP_PORT``, and
+    ``SIP_JITTER_BUFFER`` environment variables. Without ``SIP_USER`` and
     ``SIP_DOMAIN``, the runner provisions a temporary SIP client on the Daily
     domain instead (``DAILY_API_KEY``) and deletes it when the bot exits.
     For debugging, ``SIP_NATIVE_LOG_LEVEL`` and ``SIP_TRACE`` control the
@@ -318,6 +319,10 @@ class SIPRunnerArguments(RunnerArguments):
             ``("opus/48000/2", "PCMU/8000/1")``); None uses the stack default.
         auth_user: Digest username when the credential store keys it
             differently from ``user`` (credential-list trunks).
+        media_encryption: Whether call media is encrypted, a
+            :class:`~pipecat.transports.sip.media_encryption.SIPMediaEncryption`.
+            ``NONE`` accepts a received call either way; ``SRTP`` encrypts
+            every call and refuses a received one that offers none.
         extra_params: Extra baresip account parameters, each a
             ``"key=value"`` string, appended verbatim to the SIP
             address-of-record — e.g. ``("medianat=stun",
@@ -330,7 +335,8 @@ class SIPRunnerArguments(RunnerArguments):
         reg_interval: Seconds between registration refreshes; 0 disables
             registration entirely (trunk mode).
         rtp_timeout: Seconds without received RTP after which a call is
-            declared dead and closed; 0 disables detection.
+            declared dead and closed; 0 disables detection. See
+            :class:`~pipecat.transports.sip.connection.SIPConnection`.
         instance_id: A canonical lowercase UUID identifying this endpoint
             across restarts (RFC 5626 ``+sip.instance``); None sends no
             instance parameter.
@@ -343,6 +349,10 @@ class SIPRunnerArguments(RunnerArguments):
             address per destination. Set it for a registrar on loopback
             ("127.0.0.1") or one address of a multi-homed host. See
             :class:`~pipecat.transports.sip.connection.SIPConnection`.
+        sip_port: A fixed local SIP port, for inbound calls over UDP and TCP
+            (the stack cannot accept TLS connections); None binds an
+            ephemeral port. Set it for trunk mode behind a carrier that
+            routes to a fixed host:port.
         jitter_buffer_mode: The receive jitter buffer: "off", "fixed", or
             "adaptive"; None selects the transport's default, a fixed
             40–60 ms buffer. See
@@ -350,6 +360,10 @@ class SIPRunnerArguments(RunnerArguments):
             what each mode costs.
         jitter_buffer_ms: ``(min, max)`` in milliseconds for a fixed or
             adaptive buffer; None with no mode selects the default.
+        extra_config: Extra lines for the SIP stack's configuration, each a
+            ``"key value"`` string in baresip's own syntax, appended
+            verbatim; None adds nothing. See
+            :class:`~pipecat.transports.sip.connection.SIPConnection`.
     """
 
     user: str
@@ -365,8 +379,11 @@ class SIPRunnerArguments(RunnerArguments):
     native_log_level: str = "warning"
     sip_trace: bool = False
     net_interface: str | None = None
+    sip_port: int | None = None
     jitter_buffer_mode: str | None = None
     jitter_buffer_ms: tuple | None = None
+    media_encryption: SIPMediaEncryption = SIPMediaEncryption.NONE
+    extra_config: tuple | None = None
 
 
 @dataclass
