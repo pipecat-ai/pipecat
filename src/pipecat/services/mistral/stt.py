@@ -68,7 +68,7 @@ class MistralSTTSettings(STTSettings):
         model: STT model identifier.
         language: Language hint for transcription. Requires a model that
             supports language hints (e.g. voxtral-mini-transcribe-realtime-3)
-            and mistralai>=3.7.0.
+            and mistralai>=3.6.0.
         context_bias: Keyphrases that steer transcription toward expected
             names, terms and acronyms. Requires a model that supports context
             biasing (e.g. voxtral-mini-transcribe-realtime-3) and
@@ -260,7 +260,7 @@ class MistralSTTService(STTService):
                     connect_kwargs["language"] = str(self._settings.language).split("-")[0].lower()
                 else:
                     logger.warning(
-                        f"{self}: language hint requires mistralai>=3.7.0; "
+                        f"{self}: language hint requires mistralai>=3.6.0; "
                         "the installed SDK does not support it"
                     )
 
