@@ -45,6 +45,9 @@ env:
 
 jobs:
   plan:
+    # Only in pipecat-ai/pipecat: copies of the repo must not act on its behalf.
+    # Skipping this job skips research and digest, which need it.
+    if: github.repository == 'pipecat-ai/pipecat'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
