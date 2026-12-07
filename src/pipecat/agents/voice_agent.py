@@ -342,16 +342,16 @@ class VoiceAgent(PipelineWorker):
 
         noise_suppression = self._features.noise_suppression
         if noise_suppression is False:
-            transport_input.audio_in_filter = None
+            transport_input.set_audio_in_filter(None)
             self._record_default("noise suppression", "none", "turned off")
         elif noise_suppression is not True:
-            transport_input.audio_in_filter = noise_suppression
+            transport_input.set_audio_in_filter(noise_suppression)
             self._record_default("noise suppression", type(noise_suppression).__name__, "given")
         elif transport_input.audio_in_filter:
             choice = type(transport_input.audio_in_filter).__name__
             self._record_default("noise suppression", choice, "from the transport params")
         elif krisp := krisp_viva_filter_if_available():
-            transport_input.audio_in_filter = krisp
+            transport_input.set_audio_in_filter(krisp)
             self._record_default("noise suppression", "Krisp", "default, and available")
         else:
             self._record_default(
