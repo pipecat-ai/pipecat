@@ -72,6 +72,16 @@ class TestBaseInputTransportFilterFrames(unittest.IsolatedAsyncioTestCase):
                 transport._params.audio_in_filter.process_frame.assert_called_once_with(frame)
                 transport.push_frame.assert_not_called()
 
+    async def test_set_audio_in_filter_replaces_the_filter(self):
+        transport = self._transport()
+        audio_filter = AsyncMock(spec=BaseAudioFilter)
+        transport.set_audio_in_filter(audio_filter)
+        self.assertIs(transport.audio_in_filter, audio_filter)
+        transport.push_frame = AsyncMock()
+        frame = FilterEnableFrame(enable=False)
+        await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+        audio_filter.process_frame.assert_called_once_with(frame)
+
 
 class TestBaseInputTransportFilterFailures(unittest.IsolatedAsyncioTestCase):
     """A failing input filter is reported once and audio passes through unfiltered."""

@@ -132,16 +132,20 @@ class BaseInputTransport(FrameProcessor):
 
     @property
     def audio_in_filter(self) -> BaseAudioFilter | None:
-        """The filter applied to input audio, from ``TransportParams.audio_in_filter``.
-
-        Set it before the transport starts, as the filter is started with the
-        transport at the input sample rate.
-        """
+        """The filter applied to input audio, from ``TransportParams.audio_in_filter``."""
         return self._params.audio_in_filter
 
-    @audio_in_filter.setter
-    def audio_in_filter(self, audio_filter: BaseAudioFilter | None):
+    def set_audio_in_filter(self, audio_filter: BaseAudioFilter | None):
+        """Set the filter applied to input audio.
+
+        Call it before the transport starts, as the filter is started with the
+        transport at the input sample rate.
+
+        Args:
+            audio_filter: The filter, or None for no filter.
+        """
         self._params.audio_in_filter = audio_filter
+        self._audio_in_filter = audio_filter
 
     async def _answer_image_requests(self, requests: list[UserImageRequestFrame], error: str):
         """Complete image requests that no frame will answer, with an error.
