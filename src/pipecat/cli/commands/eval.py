@@ -46,6 +46,7 @@ from pipecat.evals.authoring import (
     drafting_llm,
     is_conversation_file,
     load_conversation,
+    repro_path,
 )
 from pipecat.evals.discovery import DiscoveredScenario, discover, discovery_roots, resolve
 from pipecat.evals.results import (
@@ -998,8 +999,7 @@ def run(
         if not against:
             hint = (
                 "a recording is judged against a simulation or rubric: --against <scenario>. "
-                f"To draft a scenario from it first: `pipecat eval convert {subject} "
-                "-o scenarios/<name>.yaml`."
+                f"To draft a scenario from it first: `pipecat eval convert {subject}`."
                 if subject_kind == "recording"
                 else "pass the scenarios to run: --against <file, directory or name> (repeatable)."
             )
@@ -1868,7 +1868,12 @@ def convert_cmd(
         help="Conversation recording to draft from: a run's <stem>.conversation.json, or the "
         "same format saved from a real call.",
     ),
-    output: Path = typer.Option(..., "-o", "--output", help="Scenario YAML file to write."),
+    output: Path = typer.Option(
+        None,
+        "-o",
+        "--output",
+        help="Scenario YAML file to write (default: <stem>.repro.yaml beside the recording).",
+    ),
     kind: list[str] = typer.Option(
         None,
         "--kind",
@@ -1901,6 +1906,13 @@ def convert_cmd(
     Review every drafted assertion before first run. Exits 1 when drafting fails,
     writing no file.
     """
+    if output is None:
+        output = repro_path(conversation)
+        if output.exists():
+            raise typer.BadParameter(
+                f"{output} already exists; draft to another path with -o <path>.",
+                param_hint="-o",
+            )
     logger.remove()
     if verbose:
         logger.add(sys.stderr, level="DEBUG")

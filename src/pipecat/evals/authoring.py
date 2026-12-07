@@ -15,9 +15,6 @@
 - a simulation: an LLM-drafted ``persona:``, ``goal:``, ``success:`` and
   judged ``metrics:`` that send a simulated caller down the same path.
 
-``pipecat eval run`` handed a recording drafts the scripted replay beside it
-(:func:`repro_path`) and stops.
-
 Drafted assertions are a starting point; review every one before the first run.
 """
 
