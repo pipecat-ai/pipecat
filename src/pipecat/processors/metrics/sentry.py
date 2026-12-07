@@ -27,13 +27,27 @@ def _start_transaction(*, op: str, name: str):
 
     sentry-sdk 3.0 removed ``start_transaction``; a span started with
     ``start_span`` carries the operation in its ``sentry.op`` attribute
-    instead. ``active=False`` keeps it from becoming the current span, like a
-    2.x transaction that is never entered. Both return objects with
-    ``finish()``, ``span_id`` and ``name``.
+    instead. ``parent_span=None`` makes the span a root even when another span
+    is active, like a 2.x transaction, and ``active=False`` keeps it from
+    becoming the current span.
     """
     if hasattr(sentry_sdk, "start_transaction"):
         return sentry_sdk.start_transaction(op=op, name=name)
-    return sentry_sdk.start_span(name=name, attributes={"sentry.op": op}, active=False)
+    return sentry_sdk.start_span(
+        name=name, attributes={"sentry.op": op}, parent_span=None, active=False
+    )
+
+
+def _end_transaction(tx):
+    """End a transaction started by :func:`_start_transaction`.
+
+    sentry-sdk 3.x spans end with ``end()`` (their ``finish()`` is deprecated);
+    2.x transactions only have ``finish()``.
+    """
+    if hasattr(tx, "end"):
+        tx.end()
+    else:
+        tx.finish()
 
 
 class SentryMetrics(FrameProcessorMetrics):
@@ -166,6 +180,6 @@ class SentryMetrics(FrameProcessorMetrics):
         while running:
             tx = await self._sentry_queue.get()
             if tx:
-                await self.task_manager.get_event_loop().run_in_executor(None, tx.finish)
+                await self.task_manager.get_event_loop().run_in_executor(None, _end_transaction, tx)
             running = tx is not None
             self._sentry_queue.task_done()
