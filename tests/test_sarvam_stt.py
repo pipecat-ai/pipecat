@@ -1827,6 +1827,44 @@ async def test_legacy_sdk_carries_keyterms_on_every_connection(monkeypatch, keyt
     assert all(h["User-Agent"] == sdk_headers()["User-Agent"] for h in headers)
 
 
+@pytest.mark.parametrize(
+    ("input_audio_codec", "query_codec"),
+    [("wav", None), ("pcm_s16le", "pcm_s16le"), ("audio/pcm_s16le", "pcm_s16le")],
+)
+@pytest.mark.asyncio
+async def test_legacy_input_audio_codec_is_a_connection_parameter(
+    monkeypatch, input_audio_codec, query_codec
+):
+    from contextlib import asynccontextmanager
+
+    queries = []
+    websocket = _FakeWebsocket()
+
+    @asynccontextmanager
+    async def fake_connect(url, **kwargs):
+        queries.append(parse_qs(urlparse(url).query))
+        yield websocket
+
+    monkeypatch.setattr(
+        "sarvamai.speech_to_text_streaming.client.websockets_client_connect", fake_connect
+    )
+    service = SarvamSTTService(
+        api_key="test-key", sample_rate=16000, input_audio_codec=input_audio_codec
+    )
+    await service.setup(frame_processor_setup(TaskManager()))
+    try:
+        frames = [frame async for frame in service.run_stt(b"\x00\x00" * 320)]
+    finally:
+        await service.cleanup()
+
+    # The SDK only accepts "audio/wav" per message, so any other codec there used
+    # to fail validation and every chunk turned into an ErrorFrame.
+    assert not [frame for frame in frames if isinstance(frame, ErrorFrame)]
+    assert len(websocket.sent) == 1
+    assert json.loads(websocket.sent[0])["audio"]["encoding"] == "audio/wav"
+    assert queries[0].get("input_audio_codec") == (None if query_codec is None else [query_codec])
+
+
 @pytest.mark.asyncio
 async def test_realtime_websocket_receives_keyterms():
     queries = []
