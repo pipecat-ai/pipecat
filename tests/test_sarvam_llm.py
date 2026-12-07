@@ -1042,7 +1042,10 @@ def _thinking_service(base_url: str | None = None, **settings) -> SarvamLLMServi
     [
         ("gemma4", "none"),
         ("deepseekv4.1-flash", "none"),
+        ("deepseekv4.1-flash-1017", "none"),
+        ("deepseekv4.1-flash-1017-interactive", "none"),
         ("glm5.3", "low"),
+        ("glm5.3-flash", "low"),
         ("qwen38-27b", "none"),
     ],
 )
