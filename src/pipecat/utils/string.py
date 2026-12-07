@@ -111,9 +111,11 @@ SENTENCE_ENDING_PUNCTUATION: frozenset[str] = frozenset(
 )
 
 # Closing emphasis markers (group 1) and any sentence punctuation after them, before
-# whitespace, as in "*Hi!*. Next". Strikethrough is left out: a struck sentence kept whole
-# transforms to nothing, which TTSService leaves out of the context.
-_EMPHASIS_CLOSER = re.compile(rf"([*_]+)[{re.escape(''.join(SENTENCE_ENDING_PUNCTUATION))}]*(?=\s)")
+# whitespace or the end of the text, as in "*Hi!*. Next". Strikethrough is left out: a
+# struck sentence kept whole transforms to nothing, which TTSService leaves out of the context.
+_EMPHASIS_CLOSER = re.compile(
+    rf"([*_]+)[{re.escape(''.join(SENTENCE_ENDING_PUNCTUATION))}]*(?=\s|$)"
+)
 # A run of one emphasis marker: "**_" is the run "**" and then "_".
 _EMPHASIS_RUN = re.compile(r"\*+|_+")
 

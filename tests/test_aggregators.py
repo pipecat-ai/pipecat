@@ -41,6 +41,52 @@ class TestSentenceAggregator(unittest.IsolatedAsyncioTestCase):
         assert received_down[-2].text == "How are you? "
         assert received_down[-1].text == "I am fine! "
 
+    async def test_text_after_sentence_end_starts_next_sentence(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[TextFrame(text="Hello. How are"), TextFrame(text=" you?")],
+            expected_down_frames=[TextFrame, TextFrame],
+        )
+        assert received_down[-2].text == "Hello. "
+        assert received_down[-1].text == "How are you?"
+
+    async def test_abbreviation_split_across_frames(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[
+                TextFrame(text="Hi there. I"),
+                TextFrame(text=" am Dr"),
+                TextFrame(text=". Smith."),
+            ],
+            expected_down_frames=[TextFrame, TextFrame],
+        )
+        assert received_down[-2].text == "Hi there. "
+        assert received_down[-1].text == "I am Dr. Smith."
+
+    async def test_several_sentences_in_one_frame(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[TextFrame(text="One. Two! Three")],
+            expected_down_frames=[TextFrame, TextFrame, TextFrame],
+        )
+        assert [frame.text for frame in received_down] == ["One. ", "Two! ", "Three"]
+
+    async def test_emphasis_closer_stays_with_sentence(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[TextFrame(text="**Hi!** "), TextFrame(text="Next one.")],
+            expected_down_frames=[TextFrame, TextFrame],
+        )
+        assert [frame.text for frame in received_down] == ["**Hi!** ", "Next one."]
+
     async def test_interruption_drops_partial_sentence(self):
         aggregator = SentenceAggregator()
 
