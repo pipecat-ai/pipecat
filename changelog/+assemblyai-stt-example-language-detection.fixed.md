@@ -1,0 +1,1 @@
+- The AssemblyAI turn detection example no longer ties `language_detection` to the retiring `universal-streaming-multilingual` model; the current streaming models detect and report the language themselves.
