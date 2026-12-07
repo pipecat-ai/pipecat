@@ -37,9 +37,12 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -583,9 +586,18 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         return True
 
     @property
+    def _conversation_is_set_up(self) -> bool:
+        """Whether the API holds the session's conversation, so it can take changes to it."""
+        return self._api_session_ready and not self._llm_needs_conversation_setup
+
+    @property
     def _context(self) -> LLMContext | None:
-        """The context the session runs on, known once the first context frame arrives."""
-        return self._context_sync.context
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; recommends external turn strategies when server-side VAD is active."""
@@ -698,6 +710,8 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             pass
         elif isinstance(frame, LLMContextFrame):
             await self._handle_context(frame.context, direction)
+        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
+            self._context_sync.handle_pre_seed_context(frame)
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -716,6 +730,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             self._handle_speech_control_params(frame)
         elif isinstance(frame, LLMMessagesAppendFrame):
             await self._handle_messages_append(frame)
+        elif isinstance(frame, LLMMessagesUpdateFrame):
+            await self._handle_messages_update(frame)
+        elif isinstance(frame, LLMMessagesTransformFrame):
+            await self._handle_messages_transform(frame)
         elif isinstance(frame, LLMSetToolsFrame):
             # Continuous session: no fresh context frame per turn, so sync the
             # registered tool handlers to the new tool set here (the base service
@@ -763,16 +781,12 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         Whether the model answers them is the aggregator's call: an append
         that asks to run comes back to this service as the context frame the
         assistant aggregator pushes upstream, which creates the response (see
-        :meth:`_handle_context`). Before the session's conversation is set up,
-        nothing is sent: the setup sends the context, which the aggregator
-        records the messages in.
+        :meth:`_handle_context`).
 
         The messages are taken from this frame, not read from the context.
         :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
         explains why.
         """
-        if not self._api_session_ready or self._llm_needs_conversation_setup:
-            return
         await self._context_sync.handle_messages_append(frame)
 
     async def _on_context_sync_append_messages(
@@ -781,7 +795,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         messages: list[LLMContextMessage],
         run_llm: bool | None,
     ):
-        """Put messages into the conversation as items, as the context sync asks."""
+        """Put messages into the conversation as items, as the context sync asks.
+
+        Before the session's conversation is set up, nothing is sent: the setup
+        sends the context sync's current context, which holds the messages.
+        """
+        if not self._conversation_is_set_up:
+            return
         for message in messages:
             text = standard_message_text(message)
             if not text:
@@ -789,6 +809,25 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             role = message.get("role") if isinstance(message, dict) else None
             await self._send_message_item(
                 text, role=role if role in ("user", "assistant") else "system"
+            )
+
+    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
+        """Have the context sync work out an update's changes, for the context to record."""
+        await self._context_sync.handle_messages_update(frame)
+        self._warn_conversation_unchanged(frame)
+
+    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
+        """Have the context sync work out a transform's changes, for the context to record."""
+        await self._context_sync.handle_messages_transform(frame)
+        self._warn_conversation_unchanged(frame)
+
+    def _warn_conversation_unchanged(self, frame: Frame):
+        # A conversation that isn't set up yet starts from the context sync's
+        # current context, which holds the frame's change.
+        if self._conversation_is_set_up:
+            logger.warning(
+                f"{self}: {frame.name} changes the context only. This service leaves the "
+                "API's conversation as it is, so the model still has the earlier messages."
             )
 
     #
@@ -905,9 +944,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         settings = assert_given(self._settings.session_properties).model_copy()
         adapter = self.get_llm_adapter()
 
-        if self._context:
+        context = self._context_sync.current_context
+        if context:
             llm_invocation_params = await adapter.get_llm_invocation_params(
-                self._context,
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
                 service_tools=settings.tools,
             )
@@ -1295,16 +1335,16 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             self._response_create_owed = True
             return
 
-        assert self._context is not None
-
         adapter = self.get_llm_adapter()
 
         # Configure the LLM for this session if needed
         if self._llm_needs_conversation_setup:
-            self._log_llm_conversation_setup(self._context)
+            context = self._context_sync.current_context
+            assert context is not None
+            self._log_llm_conversation_setup(context)
 
             # Send initial messages
-            llm_invocation_params = await adapter.get_llm_invocation_params(self._context)
+            llm_invocation_params = await adapter.get_llm_invocation_params(context)
             messages = llm_invocation_params["messages"]
             for item in messages:
                 evt = events.ConversationItemCreateEvent(item=item)

@@ -13,11 +13,16 @@ by recording the events.
 
 import unittest
 
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
+    LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -70,7 +75,20 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         context = LLMContext()
         await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
         self.assertEqual(self.fired, [("on_seed_session",)])
-        self.assertIs(self.context_sync.context, context)
+        self.assertIs(self.context_sync.recorded_context, context)
+
+    async def test_a_pre_seed_context_leaves_the_session_for_the_first_context_to_seed(self):
+        context = LLMContext()
+
+        self.context_sync.handle_pre_seed_context(LLMContextRealtimePreSeedFrame(context=context))
+
+        self.assertEqual(self.fired, [])
+        self.assertIsNone(self.context_sync.recorded_context)
+        self.assertIsNone(self.context_sync.current_context)
+
+        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+
+        self.assertEqual(self.fired, [("on_seed_session",)])
 
     async def test_results_the_first_context_brings_are_settled_without_being_sent(self):
         context = LLMContext([_tool_result("call_1", "sunny")])
@@ -193,7 +211,7 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         self.context_sync.session_ended()
         await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
         self.assertEqual(self.fired, [("on_settle_function_call", "call_1", "sunny")])
-        self.assertIs(self.context_sync.context, context)
+        self.assertIs(self.context_sync.recorded_context, context)
 
     async def test_results_a_new_session_is_seeded_with_are_settled_without_being_sent(self):
         context = await self._seed(LLMContext([_tool_result("call_1", "sunny")]))
@@ -201,6 +219,284 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.context_sync.settle_context_function_calls(send_new_results=False)
         await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
         self.assertEqual(self.fired, [])
+
+
+def _message(text: str, role: str = "user"):
+    return {"role": role, "content": text}
+
+
+class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
+    """The patch each context edit carries on to the assistant aggregator.
+
+    These tests stand in for the assistant aggregator by applying a frame's
+    patch to the context, as it does when the frame reaches it.
+    """
+
+    def setUp(self):
+        self.context_sync = RealtimeContextSync()
+        self.first = _message("What's the weather?")
+        self.second = _message("It's sunny.", role="assistant")
+        self.context = LLMContext([self.first, self.second])
+
+    async def _seed(self):
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+
+    def _pre_seed(self):
+        self.context_sync.handle_pre_seed_context(
+            LLMContextRealtimePreSeedFrame(context=self.context)
+        )
+
+    async def _update(self, messages) -> LLMMessagesUpdateFrame:
+        frame = LLMMessagesUpdateFrame(messages=messages)
+        await self.context_sync.handle_messages_update(frame)
+        return frame
+
+    async def _append(self, messages) -> LLMMessagesAppendFrame:
+        frame = LLMMessagesAppendFrame(messages=messages)
+        await self.context_sync.handle_messages_append(frame)
+        return frame
+
+    def _record(self, *frames):
+        for frame in frames:
+            self.context.apply_realtime_patch(frame.realtime_patch)
+
+    async def test_an_append_carries_its_messages_to_add_at_the_end(self):
+        await self._seed()
+        note = _message("The order has shipped.", role="developer")
+
+        frame = await self._append([note])
+
+        self.assertEqual(frame.realtime_patch.appends, [note])
+        self.assertEqual(self.context.get_messages(), [self.first, self.second])
+
+    async def test_an_append_before_the_first_context_carries_a_patch_too(self):
+        note = _message("The order has shipped.", role="developer")
+
+        frame = await self._append([note])
+
+        self.assertEqual(frame.realtime_patch.appends, [note])
+
+    async def test_an_update_carries_the_messages_it_removes_and_adds(self):
+        await self._seed()
+        fresh = _message("Start over.")
+
+        frame = await self._update([fresh])
+
+        self.assertEqual(frame.realtime_patch.removals, [self.first, self.second])
+        self.assertEqual([i.messages for i in frame.realtime_patch.insertions], [[fresh]])
+        self.assertEqual(self.context.get_messages(), [self.first, self.second])
+
+    async def test_a_frame_with_a_patch_survives_an_interruption(self):
+        await self._seed()
+
+        update = await self._update([_message("Start over.")])
+        append = await self._append([_message("A note.", role="developer")])
+
+        self.assertFalse(update.interruptible)
+        self.assertFalse(append.interruptible)
+
+    async def test_an_update_to_a_service_that_has_no_context_carries_no_patch(self):
+        update = await self._update([_message("Start over.")])
+        transform = LLMMessagesTransformFrame(transform=lambda messages: messages[:1])
+        await self.context_sync.handle_messages_transform(transform)
+
+        self.assertIsNone(update.realtime_patch)
+        self.assertIsNone(transform.realtime_patch)
+        self.assertTrue(update.interruptible)
+
+    async def test_an_update_before_the_session_is_seeded_is_worked_out_from_the_pre_seed_context(
+        self,
+    ):
+        self._pre_seed()
+        fresh = _message("Start over.")
+        note = _message("The order has shipped.", role="developer")
+
+        update = await self._update([fresh])
+        transform = LLMMessagesTransformFrame(transform=lambda messages: [*messages, note])
+        await self.context_sync.handle_messages_transform(transform)
+
+        self.assertEqual(update.realtime_patch.removals, [self.first, self.second])
+        self.assertFalse(update.interruptible)
+        self._record(update, transform)
+        self.assertEqual(self.context.get_messages(), [fresh, note])
+
+    async def test_a_session_is_seeded_from_the_context_plus_the_edits_before_it(self):
+        self._pre_seed()
+        fresh = _message("Start over.")
+        note = _message("The order has shipped.", role="developer")
+        await self._update([fresh])
+        await self._append([note])
+        seeded_from = []
+
+        async def on_seed_session(context_sync):
+            seeded_from.append(context_sync.current_context.get_messages())
+
+        self.context_sync.add_event_handler("on_seed_session", on_seed_session)
+
+        await self._seed()
+
+        self.assertEqual(seeded_from, [[fresh, note]])
+        self.assertEqual(self.context.get_messages(), [self.first, self.second])
+
+    async def test_a_result_an_edit_brings_is_settled_with_the_session_it_seeds(self):
+        self._pre_seed()
+        update = await self._update([self.first, _tool_result("call_1", "sunny")])
+        settled = []
+
+        async def on_settle_function_call(context_sync, tool_call_id, result):
+            settled.append(tool_call_id)
+
+        self.context_sync.add_event_handler("on_settle_function_call", on_settle_function_call)
+
+        await self._seed()
+        self._record(update)
+        await self.context_sync.handle_context(self.context, FrameDirection.UPSTREAM)
+
+        self.assertEqual(settled, [])
+
+    async def test_the_current_context_is_the_record_plus_the_patches_it_has_yet_to_apply(self):
+        await self._seed()
+        fresh = _message("Start over.")
+        note = _message("The order has shipped.", role="developer")
+        update = await self._update([fresh])
+        await self._append([note])
+
+        current_context = self.context_sync.current_context
+
+        self.assertEqual(current_context.get_messages(), [fresh, note])
+        self.assertEqual(self.context.get_messages(), [self.first, self.second])
+
+        self._record(update)
+
+        self.assertEqual(self.context_sync.current_context.get_messages(), [fresh, note])
+
+    async def test_the_current_context_has_the_records_tools(self):
+        tools = ToolsSchema(
+            standard_tools=[
+                FunctionSchema(
+                    name="get_weather", description="Get the weather.", properties={}, required=[]
+                )
+            ]
+        )
+        context = LLMContext([self.first], tools=tools, tool_choice="auto")
+        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+
+        current_context = self.context_sync.current_context
+
+        self.assertIs(current_context.tools, tools)
+        self.assertEqual(current_context.tool_choice, "auto")
+
+    async def test_the_context_keeps_what_it_gained_before_it_applies_an_update(self):
+        await self._seed()
+        fresh = _message("Start over.")
+        frame = await self._update([fresh])
+        reply = _message("Have a nice day!", role="assistant")
+        self.context.add_message(reply)
+
+        self._record(frame)
+
+        self.assertEqual(self.context.get_messages(), [fresh, reply])
+
+    async def test_each_update_acts_on_the_result_of_the_one_before(self):
+        await self._seed()
+        first_update = await self._update([_message("First.")])
+        last = _message("Second.")
+        second_update = await self._update([last])
+        reply = _message("Have a nice day!", role="assistant")
+        self.context.add_message(reply)
+
+        self._record(first_update, second_update)
+
+        self.assertEqual(self.context.get_messages(), [last, reply])
+
+    async def test_an_update_the_context_has_applied_is_not_counted_twice(self):
+        await self._seed()
+        self._record(await self._update([_message("First.")]))
+        last = _message("Second.")
+
+        self._record(await self._update([last]))
+
+        self.assertEqual(self.context.get_messages(), [last])
+
+    async def test_an_update_removes_a_message_appended_just_before_it(self):
+        await self._seed()
+        append = await self._append([_message("A note.", role="developer")])
+        fresh = _message("Start over.")
+        update = await self._update([fresh])
+        reply = _message("Have a nice day!", role="assistant")
+        self.context.add_message(reply)
+
+        self._record(append, update)
+
+        self.assertEqual(self.context.get_messages(), [fresh, reply])
+
+    async def test_a_transform_runs_on_a_copy_and_its_changes_reach_the_context_as_a_patch(self):
+        await self._seed()
+        seen = []
+
+        def redact(messages):
+            seen.extend(messages)
+            messages[1]["content"] = "[removed]"
+            return messages
+
+        frame = LLMMessagesTransformFrame(transform=redact)
+        await self.context_sync.handle_messages_transform(frame)
+
+        self.assertFalse(any(message is self.first or message is self.second for message in seen))
+        self.assertEqual(self.context.get_messages()[1]["content"], "It's sunny.")
+        self._record(frame)
+        self.assertIs(self.context.get_messages()[0], self.first)
+        self.assertEqual(self.context.get_messages()[1]["content"], "[removed]")
+
+    async def test_a_transform_sees_the_changes_before_it(self):
+        await self._seed()
+        fresh = _message("Start over.")
+        await self._update([fresh])
+        seen = []
+
+        def look(messages):
+            seen.extend(messages)
+            return messages
+
+        await self.context_sync.handle_messages_transform(LLMMessagesTransformFrame(transform=look))
+
+        self.assertEqual(seen, [fresh])
+
+    async def test_an_update_that_asks_to_run_is_answered_when_the_aggregator_asks(self):
+        await self._seed()
+        requests = []
+
+        async def record(context_sync):
+            requests.append("on_request_response")
+
+        self.context_sync.add_event_handler("on_request_response", record)
+        frame = LLMMessagesUpdateFrame(messages=[_message("Start over.")], run_llm=True)
+        await self.context_sync.handle_messages_update(frame)
+        self.assertEqual(requests, [])
+
+        await self.context_sync.handle_context(self.context, FrameDirection.UPSTREAM)
+
+        self.assertEqual(requests, ["on_request_response"])
+
+    async def test_a_frame_passing_the_service_again_is_handled_once(self):
+        await self._seed()
+        added = []
+
+        async def record(context_sync, messages, run_llm):
+            added.append(messages)
+
+        self.context_sync.add_event_handler("on_append_messages", record)
+        note = _message("A note.", role="developer")
+        append = await self._append([note])
+        update = await self._update([_message("Start over.")])
+        append_patch, update_patch = append.realtime_patch, update.realtime_patch
+
+        await self.context_sync.handle_messages_append(append)
+        await self.context_sync.handle_messages_update(update)
+
+        self.assertEqual(added, [[note]])
+        self.assertIs(append.realtime_patch, append_patch)
+        self.assertIs(update.realtime_patch, update_patch)
 
 
 if __name__ == "__main__":

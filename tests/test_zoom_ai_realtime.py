@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from pipecat.frames.frames import InputAudioRawFrame
+from pipecat.frames.frames import InputAudioRawFrame, LLMMessagesAppendFrame
 from pipecat.services.openai.realtime import events as openai_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.zoom_ai.realtime import events
@@ -673,6 +673,33 @@ async def test_a_retryable_end_reconnects_and_restores_the_conversation(monkeypa
     assert not service._llm_needs_conversation_setup
     # the reply the session ended in is asked for again
     assert any(isinstance(e, openai_events.ResponseCreateEvent) for e in sent)
+
+
+@pytest.mark.asyncio
+async def test_a_restored_conversation_has_a_message_the_context_has_yet_to_record():
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
+    service = _service()
+    service._context_sync._context = LLMContext(
+        messages=[{"role": "user", "content": "My mug broke."}]
+    )
+    await service._handle_messages_append(
+        LLMMessagesAppendFrame(
+            messages=[{"role": "developer", "content": "The order has shipped."}]
+        )
+    )
+    sent: list[Any] = []
+
+    async def _send_client_event(event):
+        sent.append(event)
+
+    service.send_client_event = _send_client_event  # type: ignore[method-assign]
+
+    await service._restore_conversation()
+
+    items = json.dumps([e.item.model_dump() for e in sent])
+    assert "My mug broke." in items
+    assert "The order has shipped." in items
 
 
 @pytest.mark.asyncio

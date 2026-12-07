@@ -72,6 +72,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantBackchannelMessage,
     AssistantThoughtMessage,
@@ -3886,6 +3887,86 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.get_messages(), [message])
         self.assertTrue(any(isinstance(f, LLMContextFrame) for f in up_frames))
 
+    async def test_an_update_and_a_transform_go_on_to_the_service(self):
+        context, pair = self._build_pair(realtime_service_mode=True)
+        context.add_message({"role": "user", "content": "Hello."})
+
+        down_frames, _ = await run_test(
+            Pipeline([pair.user()]),
+            frames_to_send=[
+                LLMMessagesUpdateFrame(messages=[], run_llm=True),
+                LLMMessagesTransformFrame(transform=lambda messages: [], run_llm=True),
+            ],
+        )
+
+        edits = (LLMMessagesUpdateFrame, LLMMessagesTransformFrame)
+        self.assertEqual([type(f) for f in down_frames if isinstance(f, edits)], list(edits))
+        self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
+        self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello."}])
+
+    async def test_the_assistant_applies_the_patch_a_frame_carries(self):
+        """The patch keeps a reply the context gained after the service handled the update."""
+        context, pair = self._build_pair(realtime_service_mode=True)
+        question = {"role": "user", "content": "What's the weather?"}
+        context.add_message(question)
+        fresh = {"role": "developer", "content": "Start over."}
+        update = LLMMessagesUpdateFrame(messages=[fresh])
+        update.realtime_patch = LLMContextRealtimePatch.from_diff(
+            context.get_messages(), update.messages
+        )
+        note = {"role": "developer", "content": "The order has shipped."}
+        append = LLMMessagesAppendFrame(messages=[note])
+        append.realtime_patch = LLMContextRealtimePatch(appends=append.messages)
+        reply = {"role": "assistant", "content": "It's sunny."}
+        context.add_message(reply)
+
+        await run_test(pair.assistant(), frames_to_send=[update, append])
+
+        self.assertEqual(context.get_messages(), [fresh, reply, note])
+        self.assertTrue(context.has_applied_realtime_patch(update.realtime_patch))
+        self.assertTrue(context.has_applied_realtime_patch(append.realtime_patch))
+
+    async def test_an_update_asking_to_run_waits_for_the_bot_to_stop_speaking(self):
+        edits = {
+            "update": lambda: LLMMessagesUpdateFrame(messages=[], run_llm=True),
+            "transform": lambda: LLMMessagesTransformFrame(transform=lambda m: m, run_llm=True),
+        }
+        for name, edit in edits.items():
+            with self.subTest(edit=name):
+                _, pair = self._build_pair(realtime_service_mode=True)
+                await run_test(
+                    pair.assistant(),
+                    frames_to_send=[BotStartedSpeakingFrame(), edit(), SleepFrame()],
+                    expected_down_frames=[BotStartedSpeakingFrame],
+                    expected_up_frames=[],
+                )
+
+                _, pair = self._build_pair(realtime_service_mode=True)
+                await run_test(
+                    pair.assistant(),
+                    frames_to_send=[
+                        BotStartedSpeakingFrame(),
+                        edit(),
+                        SleepFrame(),
+                        BotStoppedSpeakingFrame(),
+                    ],
+                    expected_down_frames=[BotStartedSpeakingFrame, BotStoppedSpeakingFrame],
+                    expected_up_frames=[LLMContextFrame],
+                )
+
+    async def test_updates_queued_together_ask_to_run_once(self):
+        _, pair = self._build_pair(realtime_service_mode=True)
+
+        _, up_frames = await run_test(
+            pair.assistant(),
+            frames_to_send=[
+                LLMMessagesUpdateFrame(messages=[], run_llm=True),
+                LLMMessagesTransformFrame(transform=lambda messages: messages),
+            ],
+        )
+
+        self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
+
     async def test_a_realtime_service_is_sent_the_context_each_time_it_announces_itself(self):
         announcement = LLMServiceMetadataFrame(
             service_name="FakeRealtimeLLM", is_realtime_service=True
@@ -3949,6 +4030,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(user._llm_hears_user_audio)
         self.assertFalse(user._llm_keeps_own_conversation_history)
         self.assertTrue(pair.assistant()._llm_hears_user_audio)
+        self.assertFalse(pair.assistant()._llm_keeps_own_conversation_history)
         strategies = user._user_turn_controller._user_turn_strategies
         for s in strategies.start:
             self.assertNotIsInstance(s, TranscriptionUserTurnStartStrategy)
@@ -4001,6 +4083,23 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(isinstance(f, edits) for f in down_frames))
         self.assertEqual(len([f for f in down_frames if isinstance(f, LLMContextFrame)]), 1)
         self.assertEqual(context.get_messages(), [fresh, note, {"role": "user", "content": "Hi."}])
+
+    async def test_an_update_for_an_audio_input_service_runs_while_the_bot_speaks(self):
+        _, pair = self._build_pair()
+
+        await run_test(
+            pair.assistant(),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                ),
+                BotStartedSpeakingFrame(),
+                LLMMessagesUpdateFrame(messages=[], run_llm=True),
+                SleepFrame(),
+            ],
+            expected_down_frames=[LLMServiceMetadataFrame, BotStartedSpeakingFrame],
+            expected_up_frames=[LLMContextFrame],
+        )
 
     async def test_interruption_writes_assistant_immediately(self):
         _, pair = self._build_pair(realtime_service_mode=True)
@@ -4085,6 +4184,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(user._llm_hears_user_audio)
         self.assertTrue(user._llm_keeps_own_conversation_history)
         self.assertTrue(pair.assistant()._llm_hears_user_audio)
+        self.assertTrue(pair.assistant()._llm_keeps_own_conversation_history)
         self.assertTrue(user._realtime_metadata_handled)
         strategies = user._user_turn_controller._user_turn_strategies
         for s in strategies.start:

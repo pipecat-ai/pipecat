@@ -510,9 +510,10 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
 
     async def _restore_conversation(self):
         """Recreate the conversation so far in a new session."""
-        if not self._context or not self._llm_needs_conversation_setup:
+        context = self._context_sync.current_context
+        if not context or not self._llm_needs_conversation_setup:
             return
-        params = await self.get_llm_adapter().get_llm_invocation_params(self._context)
+        params = await self.get_llm_adapter().get_llm_invocation_params(context)
         for item in params["messages"]:
             evt = openai_events.ConversationItemCreateEvent(item=item)
             self._messages_added_manually[evt.item.id] = True
@@ -647,9 +648,10 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         properties = assert_given(self._settings.session_properties)
         adapter = self.get_llm_adapter()
         instructions = properties.instructions
-        if self._context:
+        context = self._context_sync.current_context
+        if context:
             params = await adapter.get_llm_invocation_params(
-                self._context,
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
                 service_tools=properties.tools,
             )
