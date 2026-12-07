@@ -69,6 +69,11 @@ Structured conversations with [Pipecat Flows](../src/pipecat/flows): predefined 
 
 Full STT + LLM + TTS voice agent pipelines showcasing different speech service providers (Deepgram, ElevenLabs, Cartesia, etc.)
 
+OpenAI will retire the Speech API models used by `OpenAITTSService` on January 6, 2027.
+To keep a separate text-to-speech stage, replace that processor with another provider, as in the [Cartesia voice example](./voice/voice-cartesia.py).
+For OpenAI speech-to-speech, follow the [Realtime example](./realtime/realtime-openai.py) and set `model="gpt-realtime-2.1-mini"` in `OpenAIRealtimeLLMService.Settings`.
+See [OpenAI's text-to-speech guide](https://developers.openai.com/api/docs/guides/text-to-speech) for the shutdown notice and migration guidance.
+
 ### [`function-calling/`](./function-calling/)
 
 Function calling with different LLM providers (OpenAI, Anthropic, Google, etc.)
