@@ -873,11 +873,11 @@ def test_eval_starter_scenarios(temp_output_dir):
         "tts_service": "cartesia_tts",
     }
 
-    # Off by default: no evals directory, no eval extras.
+    # Off: no evals directory, no eval extra.
     server = gen("starters-off", enable_eval=False, **cascade_services)
     assert not (server / "evals").exists()
     pyproject = (server / "pyproject.toml").read_text()
-    assert "kokoro" not in pyproject and "moonshine" not in pyproject
+    assert "evals" not in pyproject
 
     # Cascade: both starters are generated and parse against the real scenario
     # schema (EvalScenarioFile.load is the loader the harness itself uses).
@@ -890,10 +890,11 @@ def test_eval_starter_scenarios(temp_output_dir):
     assert audio.name == "starter_audio/starter_audio"
     assert audio.user_audio is not None  # audio starter drives real speech in
 
-    # The project env carries what the harness needs via the `evals` extra: the
-    # `pipecat eval` command (cli) and the local speech stack (kokoro + moonshine).
-    pyproject = (server / "pyproject.toml").read_text()
-    assert "evals" in pyproject
+    # The harness comes from the `evals` extra in the dev group, so the deployed
+    # image (uv sync --no-dev) doesn't carry it.
+    project = tomllib.loads((server / "pyproject.toml").read_text())
+    assert any(d.startswith("pipecat-ai[evals]") for d in project["dependency-groups"]["dev"])
+    assert not any("evals" in d for d in project["project"]["dependencies"])
 
     # The README documents the eval loop.
     readme = (server.parent / "README.md").read_text()
