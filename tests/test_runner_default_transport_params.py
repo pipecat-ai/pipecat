@@ -43,6 +43,19 @@ class TestDefaultTransportParams(unittest.TestCase):
         with self.assertRaises(ValueError):
             _get_transport_params("daily", {"webrtc": lambda: TransportParams()})
 
+    def test_moq_gets_moq_params(self):
+        from pipecat.transports.moq.transport import MOQParams
+
+        self.assertIsInstance(_get_transport_params("moq", None), MOQParams)
+
+    def test_moq_conversion_keeps_moq_defaults(self):
+        from pipecat.transports.moq.transport import MOQParams
+
+        params = TransportParams(audio_in_enabled=True)
+        converted = MOQParams(**params.model_dump(exclude_unset=True))
+        self.assertTrue(converted.audio_in_enabled)
+        self.assertEqual(converted.audio_in_sample_rate, MOQParams().audio_in_sample_rate)
+
 
 if __name__ == "__main__":
     unittest.main()

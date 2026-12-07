@@ -565,6 +565,10 @@ def _default_transport_params(transport_key: str) -> Any:
         from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 
         params_class = FastAPIWebsocketParams
+    elif transport_key == "moq":
+        from pipecat.transports.moq.transport import MOQParams
+
+        params_class = MOQParams
     return params_class(audio_in_enabled=True, audio_out_enabled=True)
 
 
@@ -976,9 +980,11 @@ async def create_transport(
 
         from pipecat.transports.moq.transport import MOQParams, MOQTransport
 
-        # Convert TransportParams to MOQParams if needed, applying runner args
+        # Convert TransportParams to MOQParams if needed, applying runner args.
+        # Only the fields that were set carry over, so MOQParams keeps its own
+        # defaults, such as its sample rates, for the rest.
         if not isinstance(params, MOQParams):
-            params = MOQParams(**params.model_dump())
+            params = MOQParams(**params.model_dump(exclude_unset=True))
         if runner_args.relay_url is not None:
             params.relay_url = runner_args.relay_url
         params.verify_ssl = runner_args.verify_ssl
