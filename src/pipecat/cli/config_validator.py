@@ -57,7 +57,7 @@ def validate_and_build_config(
     deploy_to_cloud: bool = True,
     enable_krisp: bool = False,
     observability: bool = False,
-    enable_eval: bool = False,
+    enable_eval: bool = True,
 ) -> ProjectConfig:
     """Validate all inputs and build a ProjectConfig.
 

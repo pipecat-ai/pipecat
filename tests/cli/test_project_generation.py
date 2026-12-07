@@ -1000,7 +1000,7 @@ def test_dialout_and_sip_keep_bespoke_but_standard_run_bot(temp_output_dir):
         "sout": dict(transports=["twilio_daily_sip_dialout"], twilio_daily_sip_mode="dial-out"),
     }
     for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, **kwargs)
+        bot = _gen_bot(temp_output_dir, name, enable_eval=False, **kwargs)
 
         # One standardized signature + call site everywhere
         assert "async def run_bot(transport: BaseTransport, runner_args: RunnerArguments)" in bot
@@ -1280,6 +1280,7 @@ def _video_out_enabled(temp_output_dir, name, video_output):
         llm_service="openai_llm",
         tts_service="cartesia_tts",
         video_output=video_output,
+        enable_eval=False,
     )
     ProjectGenerator(config).generate(output_dir=temp_output_dir)
     bot = (temp_output_dir / name / "server" / "bot.py").read_text()

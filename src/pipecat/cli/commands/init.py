@@ -725,10 +725,10 @@ def init_command(
         rich_help_panel=_PANEL_FEATURES,
     ),
     enable_eval: bool = typer.Option(
-        False,
+        True,
         "--eval/--no-eval",
         help="Add an 'eval' transport so `pipecat eval` can drive the bot for "
-        "behavioral evals. Off by default.",
+        "behavioral evals. On by default.",
         rich_help_panel=_PANEL_FEATURES,
     ),
     dry_run: bool = typer.Option(
