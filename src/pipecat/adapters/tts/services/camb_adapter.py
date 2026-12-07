@@ -16,15 +16,17 @@ from pipecat.expressive.expression import (
 
 # The inline tags mars-instruct performs that Pipecat has a universal name for, from
 # Camb's emotional voice control guide. Its gradation ladders list further shades
-# of these that no universal name covers.
+# of these that no universal name covers, and a shade that has one is declared here
+# and mapped in ``service_vocabulary``.
 _DELIVERY = [
     ExpressionTerm(name)
     for name in (
         "affectionate amazed angry annoyed anxious ashamed bored calm confident confused "
         "curious delighted depressed determined disgusted doubtful embarrassed empathetic "
-        "excited fearful frustrated grateful guilty happy hesitant ironic melancholic mocking "
-        "nervous panicked peaceful playful proud relaxed relieved resigned sad sarcastic "
-        "satisfied scared serene shouting skeptical surprised uncertain urgent warm whispering"
+        "excited fearful flirty frustrated grateful guilty happy hesitant ironic melancholic "
+        "mocking nervous panicked peaceful playful proud relaxed relieved resigned sad "
+        "sarcastic satisfied scared serene shouting skeptical surprised uncertain urgent "
+        "warm whispering"
     ).split()
 ]
 
@@ -53,6 +55,7 @@ class CambExpressionAdapter(BaseExpressionAdapter):
             # bounds, so it matches Inworld's, the other service taking <break> tags.
             pause_range_ms=(100, 10000),
             service_vocabulary={
+                ExpressionDelivery.FLIRTATIOUS: ["flirty"],
                 ExpressionDelivery.SYMPATHETIC: ["empathetic"],
                 ExpressionSound.LAUGH: ["laughing"],
                 ExpressionSound.SIGH: ["sighing"],
