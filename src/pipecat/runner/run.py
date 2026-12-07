@@ -106,9 +106,11 @@ To run locally:
 import argparse
 import asyncio
 import base64
+import codecs
 import hashlib
 import hmac
 import importlib.util
+import io
 import json
 import mimetypes
 import os
@@ -502,6 +504,21 @@ def _display_width(text: str) -> int:
             continue
         width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
     return width
+
+
+def _ensure_utf8_output():
+    """Switch stdout and stderr to UTF-8 if they use another encoding.
+
+    The runner prints box drawing characters and emoji. On Windows, a stream
+    redirected to a file or pipe uses the ANSI code page (e.g. cp1252), which
+    can't encode them, so printing would raise ``UnicodeEncodeError``. Both
+    streams switch so that output redirected to one file shares one encoding.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        if codecs.lookup(stream.encoding).name != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
 
 
 def _print_dev_runner_banner():
@@ -2492,6 +2509,8 @@ def main(parser: argparse.ArgumentParser | None = None):
 
     # The dial-in webhook is mounted only inside _setup_daily_routes, so --dialin is a
     # no-op for non-Daily transports; nothing to validate here.
+
+    _ensure_utf8_output()
 
     # Log level
     logger.remove()
