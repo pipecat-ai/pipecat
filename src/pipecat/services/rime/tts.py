@@ -63,6 +63,7 @@ def language_to_rime_language(language: Language) -> str:
         Language.HI: "hin",
         Language.IT: "ita",
         Language.JA: "jpn",
+        Language.NL: "nld",
         Language.PT: "por",
     }
     return resolve_language(language, LANGUAGE_MAP)
