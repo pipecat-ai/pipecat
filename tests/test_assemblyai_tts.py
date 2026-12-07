@@ -838,6 +838,14 @@ def test_language_enum_maps_to_language_name():
     assert service._settings.language == "german"
 
 
+def test_language_enum_maps_to_a_language_only_tts_1_1_speaks():
+    service = AssemblyAITTSService(
+        api_key="test-key",
+        settings=AssemblyAITTSService.Settings(language=Language.JA),
+    )
+    assert service._settings.language == "japanese"
+
+
 def test_default_voice_is_sent_and_language_is_left_to_the_server():
     service = AssemblyAITTSService(api_key="test-key")
     service._sample_rate = 24000

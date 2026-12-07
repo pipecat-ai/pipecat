@@ -59,7 +59,7 @@ def language_to_assemblyai_tts_language(language: Language) -> str:
     """Convert a Language enum to an AssemblyAI Streaming TTS language.
 
     The TTS API takes the full English name of the language (``"spanish"``),
-    unlike the STT APIs, which take short codes.
+    unlike the STT APIs, which take short codes. Norwegian is Bokmål.
 
     Args:
         language: The Language enum value to convert.
@@ -68,12 +68,32 @@ def language_to_assemblyai_tts_language(language: Language) -> str:
         The corresponding AssemblyAI TTS language name.
     """
     LANGUAGE_MAP = {
+        Language.AF: "afrikaans",
+        Language.AR: "arabic",
+        Language.CA: "catalan",
+        Language.DA: "danish",
         Language.DE: "german",
         Language.EN: "english",
         Language.ES: "spanish",
+        Language.FI: "finnish",
         Language.FR: "french",
+        Language.HE: "hebrew",
+        Language.HI: "hindi",
         Language.IT: "italian",
+        Language.JA: "japanese",
+        Language.KO: "korean",
+        Language.NB: "norwegian",
+        Language.NL: "dutch",
+        Language.NO: "norwegian",
         Language.PT: "portuguese",
+        Language.RO: "romanian",
+        Language.RU: "russian",
+        Language.SV: "swedish",
+        Language.TR: "turkish",
+        Language.UR: "urdu",
+        Language.VI: "vietnamese",
+        Language.YUE: "cantonese",
+        Language.ZH: "chinese",
     }
 
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
@@ -88,8 +108,9 @@ class AssemblyAITTSSettings(TTSSettings):
     slug the AssemblyAI dashboard shows. It defaults to Audrey
     (``_DEFAULT_VOICE_ID``); ``None`` leaves the voice to the server.
     ``language`` is the language the session speaks, and ``model`` names the
-    model, such as ``assemblyai-tts-1``. Unset, the session speaks the voice's
-    own language and runs on that language's default model.
+    model: ``assemblyai-tts-1-1`` speaks all 25 languages, while
+    ``assemblyai-tts-1`` speaks the original six. Unset, the session speaks the
+    voice's own language and runs on that language's default model.
     """
 
     pass

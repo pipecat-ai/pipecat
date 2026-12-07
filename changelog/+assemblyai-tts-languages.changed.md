@@ -1,0 +1,1 @@
+- `AssemblyAITTSService` now maps all 25 languages AssemblyAI speaks, so `Language` values such as `JA`, `ZH` and `HI` reach the API as the names it expects.
