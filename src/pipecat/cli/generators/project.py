@@ -354,19 +354,17 @@ class ProjectGenerator:
         # Extract all required extras
         extras = ServiceLoader.extract_extras_for_services(services)
 
-        # The `evals` extra bundles the `pipecat eval` command and the harness's
-        # local speech stack (Kokoro + Moonshine) to run the starter scenarios.
-        if self.config.enable_eval:
-            extras.add("evals")
-
-        # Build the pipecat-ai dependency string. The floor tracks the release the
-        # templates are written against, so new projects get the APIs they use.
+        # The floor tracks the release the templates are written against, so new
+        # projects get the APIs they use.
+        pipecat_floor = ">=1.19.0"
         pipecat_extras = ",".join(sorted(extras))
-        pipecat_dependency = f"pipecat-ai[{pipecat_extras}]>=1.12.0"
+        pipecat_dependency = f"pipecat-ai[{pipecat_extras}]{pipecat_floor}"
 
         context = {
             "project_name": self.config.project_name,
             "pipecat_dependency": pipecat_dependency,
+            "evals_dependency": f"pipecat-ai[evals]{pipecat_floor}",
+            "enable_eval": self.config.enable_eval,
             "deploy_to_cloud": self.config.deploy_to_cloud,
             "enable_observability": self.config.enable_observability,
             "transports": self.config.transports,

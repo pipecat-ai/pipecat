@@ -237,15 +237,15 @@ FEATURE_IMPORTS = {
     "transcription": [
         "from pipecat.processors.aggregators.llm_response_universal import AssistantTurnStoppedMessage, UserTurnStoppedMessage"
     ],
-    "vad": ["from pipecat.audio.vad.silero import SileroVADAnalyzer"],
     "pipeline": [
         "from pipecat.pipeline.pipeline import Pipeline",
-        "from pipecat.pipeline.worker import PipelineParams, PipelineWorker",
+        "from pipecat.pipeline.worker import PipelineWorker",
         "from pipecat.workers.runner import WorkerRunner",
     ],
+    "pipeline_params": ["from pipecat.pipeline.worker import PipelineParams"],
     "context": [
         "from pipecat.processors.aggregators.llm_context import LLMContext",
-        "from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair, LLMUserAggregatorParams",
+        "from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair",
     ],
     "runner": [
         "from dotenv import load_dotenv",

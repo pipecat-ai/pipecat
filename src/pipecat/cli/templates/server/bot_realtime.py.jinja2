@@ -67,13 +67,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point."""
     {% if enable_krisp %}
-    # Krisp is available when deployed to Pipecat Cloud
-    if os.environ.get("ENV") != "local":
-        from pipecat.audio.filters.krisp_viva_filter import KrispVivaFilter
+    # Krisp noise reduction runs where its model is installed, such as Pipecat Cloud.
+    from pipecat.audio.filters.krisp_viva_availability import krisp_viva_filter_if_available
 
-        krisp_filter = KrispVivaFilter()
-    else:
-        krisp_filter = None
+    krisp_filter = krisp_viva_filter_if_available()
 
     {% endif %}
     {# Bot entry point. Dial-out and SIP keep a bespoke production flow (room/token

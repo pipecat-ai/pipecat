@@ -122,9 +122,10 @@ FEATURE_DEFINITIONS: dict[str, list[str]] = {
         "aiofiles",
     ],
     "transcription": ["AssistantTurnStoppedMessage", "UserTurnStoppedMessage"],
-    "vad": ["SileroVADAnalyzer"],
-    "pipeline": ["Pipeline", "WorkerRunner", "PipelineParams", "PipelineWorker"],
-    "context": ["LLMContext", "LLMContextAggregatorPair", "LLMUserAggregatorParams"],
+    "pipeline": ["Pipeline", "WorkerRunner", "PipelineWorker"],
+    # Only the cascade telephony pipeline sets non-default pipeline parameters.
+    "pipeline_params": ["PipelineParams"],
+    "context": ["LLMContext", "LLMContextAggregatorPair"],
     "runner": [
         "load_dotenv",
         "RunnerArguments",

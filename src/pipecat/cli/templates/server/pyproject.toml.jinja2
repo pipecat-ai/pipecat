@@ -19,6 +19,11 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+{% if enable_eval %}
+    # The `pipecat eval` command and the harness's local speech models. A dev
+    # dependency, so `uv sync --no-dev` leaves it out of the deployed image.
+    "{{ evals_dependency }}",
+{% endif %}
     "pyright>=1.1.404,<2",
     "ruff>=0.12.11,<1",
 ]
