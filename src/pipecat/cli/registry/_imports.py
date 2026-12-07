@@ -113,6 +113,7 @@ IMPORTS = {
     "google_vertex_llm": ["from pipecat.services.google.vertex.llm import GoogleVertexLLMService"],
     "xai_llm": ["from pipecat.services.xai.llm import GrokLLMService"],
     "groq_llm": ["from pipecat.services.groq.llm import GroqLLMService"],
+    "inference_net_llm": ["from pipecat.services.inference_net.llm import InferenceNetLLMService"],
     "mistral_llm": ["from pipecat.services.mistral.llm import MistralLLMService"],
     "nebius_llm": ["from pipecat.services.nebius.llm import NebiusLLMService"],
     "novita_llm": ["from pipecat.services.novita.llm import NovitaLLMService"],
