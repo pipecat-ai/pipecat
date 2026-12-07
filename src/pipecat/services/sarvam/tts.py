@@ -252,15 +252,6 @@ def _default_model_for_voice(voice: Any) -> str:
     return SarvamTTSModel.BULBUL_V4_FLASH.value
 
 
-def _warn_if_v3_voice_on_v4_flash(model: Any, voice: Any):
-    """Warn about a runtime update that leaves a bulbul:v3 voice on bulbul:v4-flash."""
-    if model == SarvamTTSModel.BULBUL_V4_FLASH and voice in _BULBUL_V3_SPEAKERS:
-        logger.warning(
-            f"Voice '{voice}' is a bulbul:v3 voice, which bulbul:v4-flash refuses. "
-            f'Set model="bulbul:v3" in the same settings update to use it.'
-        )
-
-
 def language_to_sarvam_language(language: Language) -> str:
     """Convert Pipecat Language enum to Sarvam AI language codes.
 
@@ -635,9 +626,6 @@ class SarvamHttpTTSService(TTSService):
                 self._config = config
                 if "voice" not in changed:
                     self._settings.voice = config.default_speaker
-
-        if "voice" in changed or "model" in changed:
-            _warn_if_v3_voice_on_v4_flash(self._settings.model, self._settings.voice)
 
         return changed
 
@@ -1111,7 +1099,6 @@ class SarvamTTSService(InterruptibleTTSService):
                 self._config = config
                 if "voice" not in changed:
                     self._settings.voice = config.default_speaker
-                _warn_if_v3_voice_on_v4_flash(self._settings.model, self._settings.voice)
                 # The model is a URL query parameter, so a new model needs a new connection.
                 self._websocket_url = (
                     f"{self._url}?model={self._settings.model}&send_completion_event=true"
@@ -1119,9 +1106,6 @@ class SarvamTTSService(InterruptibleTTSService):
                 await self._disconnect()
                 await self._connect()
                 return changed
-
-        if "voice" in changed:
-            _warn_if_v3_voice_on_v4_flash(self._settings.model, self._settings.voice)
 
         if changed:
             await self._send_config()

@@ -182,14 +182,16 @@ def test_a_v4_flash_voice_without_a_model_uses_v4_flash(warnings):
 
 
 @pytest.mark.asyncio
-async def test_a_runtime_v3_voice_on_v4_flash_warns_without_switching(warnings):
+async def test_a_runtime_v3_voice_on_v4_flash_is_left_to_the_api(warnings):
+    """Sarvam rejects the voice with a 400 that names it, so Pipecat neither switches nor warns."""
     service = _service()
     service._websocket = _FakeWebsocket()
 
     await service._update_settings(SarvamTTSService.Settings(voice="priya"))
 
     assert service._settings.model == V4_FLASH
-    assert any("'priya'" in m and "bulbul:v4-flash refuses" in m for m in warnings)
+    assert _sent_config(service)["speaker"] == "priya"
+    assert not any("bulbul:v3 voice" in m for m in warnings)
 
 
 def test_v4_flash_defaults():
