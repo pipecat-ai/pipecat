@@ -434,7 +434,7 @@ suite:
   # respond only to the finished thought (anchored on the raw VAD stop signal).
   #
   - bot: turn-management/turn-management-filter-incomplete-turns.py
-    scenarios: [scripted/filter_incomplete_turns]
+    scenarios: [scripted/filter_incomplete_turns, scripted/unfinished_sentence]
   - bot: turn-management/turn-management-filter-incomplete-turns-function-calling.py
     scenarios: [scripted/filter_incomplete_turns_function_calling]
   - bot: turn-management/turn-management-filter-incomplete-turns-function-calling.py
