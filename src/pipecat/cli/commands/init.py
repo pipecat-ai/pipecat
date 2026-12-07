@@ -728,7 +728,7 @@ def init_command(
         True,
         "--eval/--no-eval",
         help="Add starter eval scenarios and the `pipecat eval` tooling (dev group) "
-        "for behavioral evals. On by default.",
+        "for behavioral evals. On by default; --no-eval leaves them out.",
         rich_help_panel=_PANEL_FEATURES,
     ),
     dry_run: bool = typer.Option(

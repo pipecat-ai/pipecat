@@ -551,12 +551,4 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             "Enable Krisp noise cancellation?", "Yes" if config.enable_krisp else "No"
         )
 
-    # Question 9: Behavioral evals. Bot-type agnostic; on by default.
-    config.enable_eval = questionary.confirm(
-        "Enable evals?",
-        default=True,
-        style=custom_style,
-    ).ask()
-    replace_question_with_answer("Enable evals?", "Yes" if config.enable_eval else "No")
-
     return config

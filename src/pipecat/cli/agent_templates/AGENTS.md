@@ -11,7 +11,7 @@
 
 1. **Scaffold first. Never hand-write boilerplate.** Start every new app from the Pipecat CLI scaffold (§1) — it generates a *runnable* bot (services + pipeline already wired), not a bare skeleton. Modify what it generates; don't rebuild it or invent your own structure.
 2. **Don't guess — learn, then verify.** Pipecat moves fast and your priors are stale. When a capability is unfamiliar, **learn how it works first** (§3 `search_docs`) instead of jumping into code; then confirm every class, import, and param against a **live source** (§3) as you write. Confidently-wrong old APIs are the #1 failure mode.
-3. **Make it verifiable before you make it fancy.** Pipecat ships a behavioral **eval harness** (§6): scaffold with `--eval` and check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
+3. **Make it verifiable before you make it fancy.** Pipecat ships a behavioral **eval harness** (§6): every scaffold includes it, so check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
 4. **Ask for credentials; don't invent them.** Model names, voice IDs, and API keys are provider-specific and change often. If you don't have one, stop and ask — list exactly which keys are needed.
 
 ---
@@ -33,8 +33,7 @@ uv tool install "pipecat-ai[cli]"   # provides the `pipecat` (alias `pc`) comman
 # The service values below are EXAMPLES — map the user's actual choices, don't copy these.
 pipecat init . \
   --transport smallwebrtc --mode cascade \
-  --stt deepgram_stt --llm openai_llm --tts cartesia_tts \
-  --eval                             # eval tooling + starter scenarios, for verification (§6)
+  --stt deepgram_stt --llm openai_llm --tts cartesia_tts
 #   • Don't hand-write flags from memory — discover them:
 #       pipecat init --help          # available flags
 #       pipecat init --list-options  # valid service/transport VALUES
@@ -65,7 +64,7 @@ The scaffold pins a Pipecat version (treat it as the world you're building in �
 mybot/
 ├── server/
 │   ├── bot.py            # entry point: an async `bot(runner_args)` function + `main()`
-│   ├── evals/            # starter eval scenarios, with --eval (§6)
+│   ├── evals/            # starter eval scenarios (§6)
 │   ├── pyproject.toml
 │   ├── .env.example      # required env vars
 │   ├── Dockerfile        # if cloud enabled
@@ -224,9 +223,9 @@ A voice app can't be eyeballed like a web page, but you don't need a live call t
 
 **The judge.** Natural-language criteria work in every cell of the grid. Only `eval:` criteria, `success:`, and judged `metrics:` need it; deterministic checks (`text_contains`, `function_call`, measured metrics) don't. Use the free local Ollama (`gemma4:12b`, the default) if one is available; otherwise ask the user whether to pull it (~7.6 GB) or to point `judge.eval` at another LLM through a `factory:` (a dotted path to a function that takes the block and returns an OpenAI-compatible service, using the bot's key).
 
-> **Deep reference:** the **Pipecat Evals docs** are the authoritative spec. Look them up via your Pipecat MCP (§3): **Overview**, **Scripted Scenarios**, **Simulated Scenarios**, **Using the Library**, **The Eval Loop**. The harness ships in the `pipecat-ai[evals]` extra (the `pipecat eval` command plus the local Kokoro/Moonshine speech models); scaffolding with `--eval` adds it to the project's `dev` dependency group, so `uv sync` installs it and the deployed image (`--no-dev`) doesn't. Run evals from the **bot's own environment**.
+> **Deep reference:** the **Pipecat Evals docs** are the authoritative spec. Look them up via your Pipecat MCP (§3): **Overview**, **Scripted Scenarios**, **Simulated Scenarios**, **Using the Library**, **The Eval Loop**. The harness ships in the `pipecat-ai[evals]` extra (the `pipecat eval` command plus the local Kokoro/Moonshine speech models); every scaffold adds it to the project's `dev` dependency group, so `uv sync` installs it and the deployed image (`--no-dev`) doesn't. Run evals from the **bot's own environment**.
 
-**Make your bot eval-able.** Scaffold with `pipecat init . --eval` whenever you intend to test the bot. The generated bot gets eval dependencies in its dev group and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. The bot itself needs nothing extra: `create_transport(runner_args)` builds the eval transport, with audio in and out, when the eval harness connects. An **existing** bot that passes `create_transport` a `transport_params` dict needs an `"eval"` entry in it:
+**Your bot is eval-able from the start.** Every scaffold gets eval dependencies in its dev group and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. The bot itself needs nothing extra: `create_transport(runner_args)` builds the eval transport, with audio in and out, when the eval harness connects. An **existing** bot that passes `create_transport` a `transport_params` dict needs an `"eval"` entry in it:
 ```python
 from pipecat.evals.transport import EvalTransportParams
 
