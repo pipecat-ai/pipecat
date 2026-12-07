@@ -553,9 +553,12 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
     # such requests, so this is a frozen legacy set: any model NOT matching is
     # assumed to reject them and gets a trailing user message injected when
     # needed. gemini-3.5-flash accepts them but shares a prefix with
-    # gemini-3.5-flash-lite, which doesn't, so it's left out.
+    # gemini-3.5-flash-lite, which doesn't, so it's left out. Of the 2.5 series
+    # only Flash-Lite is still served by a 2.5 model: gemini-2.5-flash and
+    # gemini-2.5-pro are rerouted to Gemini 3 models that reject a trailing
+    # model turn.
     _PREFILL_SUPPORTED_PATTERNS = (
-        "gemini-2.",
+        "gemini-2.5-flash-lite",
         "gemini-3-",
         "gemini-3.1-",
         "gemini-pro-latest",
