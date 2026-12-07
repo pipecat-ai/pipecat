@@ -1,0 +1,1 @@
+- Added Sarvam's remaining `bulbul:v3` speakers — `anand`, `tanya`, `tarun`, `sunny`, `mani`, `gokul`, `vijay`, `shruti`, `suhani`, `mohit`, `kavitha`, `rehan`, `soham` and `rupali` — to `SarvamTTSSpeakerV3`, so a service built with one of them and no model keeps `bulbul:v3` instead of defaulting to `bulbul:v4-flash`, which rejects it.
