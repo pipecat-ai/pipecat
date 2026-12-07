@@ -103,6 +103,16 @@ UNASSIGNED_SPEAKER_LABELS = frozenset({"PENDING", "UNKNOWN"})
 # no such limit, so it prepares its codes without a cap.
 MAX_LANGUAGE_CODES = 10
 
+# Categories of the codes an Error message carries; any other code is UNKNOWN.
+# 3006 and 3007 reject the session's own settings or audio, so they recur on
+# every reconnect until the configuration changes.
+ERROR_CODE_CATEGORIES = {
+    1008: ErrorCategory.AUTHENTICATION,
+    3006: ErrorCategory.INVALID_REQUEST,
+    3007: ErrorCategory.INVALID_REQUEST,
+    3009: ErrorCategory.RATE_LIMIT,
+}
+
 
 def is_u3_pro_model(model: str | None | NotGiven) -> bool:
     """Return whether a model name is a Universal-3 Pro streaming variant.
@@ -1326,21 +1336,16 @@ class AssemblyAISTTService(WebsocketSTTService):
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
     async def _handle_error(self, message: ErrorMessage):
-        """Handle Error message from AssemblyAI WebSocket."""
+        """Report an Error message from AssemblyAI, categorized by its code."""
         code = message.error_code
-        label = f" [{code}]" if code is not None else ""
-        error_text = f"AssemblyAI STT error{label}: {message.error}"
-        logger.error(f"{self} {error_text}")
-
+        label = ""
         category = ErrorCategory.UNKNOWN
-        if code in (1008, 4001):
-            category = ErrorCategory.AUTHENTICATION
-        elif code in (3009, 4029):
-            category = ErrorCategory.RATE_LIMIT
-        elif code is not None and 3000 <= code <= 3999:
-            category = ErrorCategory.SERVER
-
-        await self.push_error(error_msg=error_text, category=category)
+        if code is not None:
+            label = f" [{code}]"
+            category = ERROR_CODE_CATEGORIES.get(code, ErrorCategory.UNKNOWN)
+        await self.push_error(
+            error_msg=f"AssemblyAI STT error{label}: {message.error}", category=category
+        )
 
     async def _handle_speech_started(self, message: SpeechStartedMessage):
         """Handle SpeechStarted event — fast barge-in for AssemblyAI turn detection.

@@ -1943,10 +1943,19 @@ def test_error_message_parsing_and_handling():
     assert len(pushed_errors) == 1
     _, kwargs = pushed_errors[0]
     assert kwargs["error_msg"] == "AssemblyAI STT error [3005]: Session duration exceeded"
-    assert kwargs["category"] == ErrorCategory.SERVER
+    assert kwargs["category"] == ErrorCategory.UNKNOWN
 
 
-def test_error_message_authentication_category():
+@pytest.mark.parametrize(
+    "code,category",
+    [
+        (1008, ErrorCategory.AUTHENTICATION),
+        (3006, ErrorCategory.INVALID_REQUEST),
+        (3007, ErrorCategory.INVALID_REQUEST),
+        (3009, ErrorCategory.RATE_LIMIT),
+    ],
+)
+def test_error_message_category(code, category):
     service = AssemblyAISTTService(api_key="test-key")
     pushed_errors = []
 
@@ -1955,41 +1964,12 @@ def test_error_message_authentication_category():
 
     service.push_error = fake_push_error
 
-    raw = {
-        "type": "Error",
-        "error_code": 1008,
-        "error": "Authentication failed",
-    }
-
-    asyncio.run(service._handle_message(raw))
+    asyncio.run(service._handle_message({"type": "Error", "error_code": code, "error": "x"}))
 
     assert len(pushed_errors) == 1
     _, kwargs = pushed_errors[0]
-    assert kwargs["error_msg"] == "AssemblyAI STT error [1008]: Authentication failed"
-    assert kwargs["category"] == ErrorCategory.AUTHENTICATION
-
-
-def test_error_message_rate_limit_category():
-    service = AssemblyAISTTService(api_key="test-key")
-    pushed_errors = []
-
-    async def fake_push_error(*args, **kwargs):
-        pushed_errors.append((args, kwargs))
-
-    service.push_error = fake_push_error
-
-    raw = {
-        "type": "Error",
-        "error_code": 3009,
-        "error": "Rate limit exceeded",
-    }
-
-    asyncio.run(service._handle_message(raw))
-
-    assert len(pushed_errors) == 1
-    _, kwargs = pushed_errors[0]
-    assert kwargs["error_msg"] == "AssemblyAI STT error [3009]: Rate limit exceeded"
-    assert kwargs["category"] == ErrorCategory.RATE_LIMIT
+    assert kwargs["error_msg"] == f"AssemblyAI STT error [{code}]: x"
+    assert kwargs["category"] == category
 
 
 def test_error_message_without_error_code():
