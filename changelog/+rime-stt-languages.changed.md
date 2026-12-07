@@ -1,0 +1,1 @@
+- `RimeSTTService` now documents the thirteen languages Rime transcribes, and that verbatim mode covers all of them but Indonesian.
