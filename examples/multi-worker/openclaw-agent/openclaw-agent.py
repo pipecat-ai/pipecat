@@ -55,7 +55,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.job_context import JobStatus
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
@@ -328,9 +328,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     worker = VoiceLoopWorker(
         pipeline,
         name="voice-loop",
-        params=PipelineParams(
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         # A user waiting on the agent is quiet, and quiet reads as idle. Decide
         # what to do about it below rather than letting the timeout end the

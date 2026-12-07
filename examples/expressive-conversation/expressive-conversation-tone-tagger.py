@@ -103,7 +103,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     worker = PipelineWorker(
         pipeline,
         params=PipelineParams(
-            enable_usage_metrics=True,
             # The tagger writes expression tags into the LLM's responses, and
             # the TTS performs them.
             enable_expressive_conversation=True,

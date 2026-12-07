@@ -13,7 +13,7 @@ from loguru import logger
 from pipecat.frames.frames import LLMRunFrame, TTSTextFrame
 from pipecat.observers.loggers.debug_log_observer import DebugLogObserver, FrameEndpoint
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
@@ -69,9 +69,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
         worker = PipelineWorker(
             pipeline,
-            params=PipelineParams(
-                enable_usage_metrics=True,
-            ),
             observers=[
                 DebugLogObserver(
                     frame_types={
