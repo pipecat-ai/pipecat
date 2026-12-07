@@ -184,7 +184,8 @@ class PipelineParams(BaseModel):
         enable_heartbeats: Whether to enable heartbeat monitoring.
         enable_metrics: Whether to enable time-to-first-byte and processing
             metrics. Defaults to True.
-        enable_usage_metrics: Whether to enable usage metrics.
+        enable_usage_metrics: Whether to enable usage metrics, such as LLM
+            tokens and TTS characters. Defaults to True.
         heartbeats_period_secs: Period between heartbeats in seconds.
         heartbeats_monitor_secs: Timeout (in seconds) before warning about
             missed heartbeats. Defaults to 10 seconds.
@@ -201,7 +202,7 @@ class PipelineParams(BaseModel):
     expression_policy: ExpressionPolicy | None = None
     enable_heartbeats: bool = False
     enable_metrics: bool = True
-    enable_usage_metrics: bool = False
+    enable_usage_metrics: bool = True
     heartbeats_period_secs: float = HEARTBEAT_SECS
     heartbeats_monitor_secs: float = HEARTBEAT_MONITOR_SECS
     report_only_initial_ttfb: bool = False

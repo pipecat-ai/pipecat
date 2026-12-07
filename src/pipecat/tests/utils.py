@@ -151,7 +151,7 @@ async def run_test(
             from the end. Defaults to DOWNSTREAM.
         ignore_start: Whether to ignore StartFrames in frame validation.
         observers: Optional list of observers to attach to the pipeline.
-        pipeline_params: Optional pipeline parameters. Defaults to metrics off.
+        pipeline_params: Optional pipeline parameters. Defaults to metrics and usage metrics off.
         send_end_frame: Whether to send an EndFrame at the end of the test.
         start_timeout: How long to wait, in seconds, for the pipeline to start
             before giving up. Defaults to 5 s, enough for a slow start on a
@@ -166,7 +166,9 @@ async def run_test(
     """
     observers = observers or []
     # Metrics frames would land among the frames a test checks.
-    pipeline_params = pipeline_params or PipelineParams(enable_metrics=False)
+    pipeline_params = pipeline_params or PipelineParams(
+        enable_metrics=False, enable_usage_metrics=False
+    )
 
     received_up = asyncio.Queue()
     received_down = asyncio.Queue()
