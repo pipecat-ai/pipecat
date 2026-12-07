@@ -23,7 +23,8 @@ jobs:
   # no PR resolve to nothing and dispatch nothing. A workflow_dispatch started
   # with GITHUB_TOKEN still triggers a run.
   dispatch:
-    if: github.event_name == 'push'
+    # Only in pipecat-ai/pipecat: copies of the repo must not act on its behalf.
+    if: github.repository == 'pipecat-ai/pipecat' && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -47,7 +48,8 @@ jobs:
           gh workflow run update-docs.yml --repo "$REPO" --ref main -f pr_number="$NUMBER"
 
   update-docs:
-    if: github.event_name == 'workflow_dispatch'
+    # Only in pipecat-ai/pipecat: copies of the repo must not act on its behalf.
+    if: github.repository == 'pipecat-ai/pipecat' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
