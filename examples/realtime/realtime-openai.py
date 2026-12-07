@@ -191,7 +191,7 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
         # )
 
         # Reasoning effort can be changed at runtime too. Only
-        # reasoning-capable Realtime models (e.g. gpt-realtime-2) support this.
+        # reasoning-capable Realtime models (e.g. gpt-realtime-2.1) support this.
         # await worker.queue_frames(
         #     [
         #         LLMUpdateSettingsFrame(
