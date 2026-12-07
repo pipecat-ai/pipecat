@@ -27,8 +27,8 @@ from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, require_given
 
 try:
-    from piper import PiperVoice, SynthesisConfig
-    from piper.download_voices import download_voice
+    from piper_tts import PiperVoice, SynthesisConfig
+    from piper_tts.download_voices import download_voice
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use Piper, you need to `uv add "pipecat-ai[piper]"`.')
@@ -235,7 +235,7 @@ class PiperTTSService(TTSService):
 # Usage:
 #
 #  $ uv pip install "piper-tts[http]"
-#  $ uv run python -m piper.http_server -m en_US-ryan-high
+#  $ uv run python -m piper_tts.http_server -m en_US-ryan-high
 #
 # The server listens on port 5000 and synthesizes on POST /synthesize, so
 # `base_url` is "http://localhost:5000/synthesize".
