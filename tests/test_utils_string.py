@@ -243,6 +243,8 @@ class TestUtilsString(unittest.IsolatedAsyncioTestCase):
         assert match_endofsentence("**Bold *and italic!*** Next") == 22
         assert match_endofsentence("_Set my_var to 2*3!_ Next") == 20
         assert match_endofsentence("I loved *Oklahoma!*. It") == 20
+        assert match_endofsentence("*Wow!*") == 6
+        assert match_endofsentence("**Hi!** ") == 7
         assert match_endofsentence("**नमस्ते!**। आप", language="hi") == 12
         # Markers that close no span opened in the sentence stay.
         assert match_endofsentence("*Prices\nvary* by store.* Terms") == 23

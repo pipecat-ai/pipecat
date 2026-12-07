@@ -59,9 +59,12 @@ class SentenceAggregator(FrameProcessor):
 
         if isinstance(frame, TextFrame):
             self._aggregation += frame.text
-            if match_endofsentence(self._aggregation):
-                await self.push_frame(TextFrame(self._aggregation))
-                self._aggregation = ""
+            while eos := match_endofsentence(self._aggregation):
+                # The whitespace after a sentence end stays with that sentence.
+                rest = self._aggregation[eos:].lstrip()
+                end = len(self._aggregation) - len(rest)
+                await self.push_frame(TextFrame(self._aggregation[:end]))
+                self._aggregation = rest
         elif isinstance(frame, InterruptionFrame):
             self._aggregation = ""
             await self.push_frame(frame, direction)
