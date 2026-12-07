@@ -128,9 +128,22 @@ class TestEvalConvert(unittest.TestCase):
         self.assertEqual(result.exit_code, 2)
         self.assertFalse(self.output.exists())
 
-    def test_output_required(self):
+    def test_output_defaults_beside_recording(self):
+        llm = FakeLLM(json.dumps({"criteria": ["greets"]}))
+        with mock.patch("pipecat.cli.commands.eval.drafting_llm", return_value=llm):
+            result = CliRunner().invoke(eval_app, ["convert", str(self.conversation)])
+        self.assertEqual(result.exit_code, 0, result.output)
+        draft = self.base / "call.repro.yaml"
+        self.assertTrue(draft.exists())
+        self.assertIn(str(draft), result.output)
+
+    def test_existing_default_output_is_bad_parameter(self):
+        draft = self.base / "call.repro.yaml"
+        draft.write_text("edited by hand\n")
         result = CliRunner().invoke(eval_app, ["convert", str(self.conversation)])
         self.assertEqual(result.exit_code, 2)
+        self.assertIn("-o", result.output)
+        self.assertEqual(draft.read_text(), "edited by hand\n")
 
     def test_import_command_gone(self):
         result = CliRunner().invoke(
