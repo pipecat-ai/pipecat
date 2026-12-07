@@ -59,6 +59,9 @@ from pipecat.utils.types import is_given as is_given
 # path of pipelines that never talk to OpenAI. At runtime both are structurally
 # dicts or strings, which is all the annotations need them to be.
 if TYPE_CHECKING:
+    from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
+
+if TYPE_CHECKING:
     from openai.types.chat import (
         ChatCompletionMessageParam,
         ChatCompletionToolChoiceOptionParam,
@@ -140,6 +143,8 @@ class LLMContext:
         self._messages: list[LLMContextMessage] = messages if messages else []
         self._tools: ToolsSchema | NotGiven = LLMContext._normalize_and_validate_tools(tools)
         self._tool_choice: LLMContextToolChoice | NotGiven = tool_choice
+        # The ids of the realtime patches apply_realtime_patch() has applied.
+        self._applied_realtime_patch_ids: set[int] = set()
 
     @staticmethod
     def create_image_url_message(
@@ -480,6 +485,33 @@ class LLMContext:
                 a modified list of messages to set in the context.
         """
         self.set_messages(transform(self._messages))
+
+    def apply_realtime_patch(self, patch: "LLMContextRealtimePatch"):
+        """Apply a realtime patch to the context's messages, and record that the context applied it.
+
+        A realtime patch is a change a realtime LLM service has already
+        handled. See
+        :class:`~pipecat.processors.aggregators.llm_context_realtime_patch.LLMContextRealtimePatch`.
+
+        Args:
+            patch: The patch to apply.
+        """
+        patch.apply(self._messages)
+        self._applied_realtime_patch_ids.add(patch.id)
+
+    def has_applied_realtime_patch(self, patch: "LLMContextRealtimePatch") -> bool:
+        """Report whether the context has applied a realtime patch.
+
+        This is the paper trail a realtime service reads to tell how far the
+        context has caught up with the changes the service has already handled.
+
+        Args:
+            patch: The patch to look for.
+
+        Returns:
+            True if :meth:`apply_realtime_patch` has applied the patch to this context.
+        """
+        return patch.id in self._applied_realtime_patch_ids
 
     def set_tools(
         self,
