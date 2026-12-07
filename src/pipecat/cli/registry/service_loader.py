@@ -209,14 +209,13 @@ class ServiceLoader:
         """
         imports = set(ServiceRegistry.BASE_IMPORTS)
 
-        # Always add pipeline, context, runner, and vad imports
+        # Always add pipeline, context, and runner imports
         imports.update(ServiceRegistry.FEATURE_IMPORTS["pipeline"])
         # Only the cascade telephony pipeline sets non-default PipelineParams.
         if bot_type == "telephony" and "realtime" not in services:
             imports.update(ServiceRegistry.FEATURE_IMPORTS["pipeline_params"])
         imports.update(ServiceRegistry.FEATURE_IMPORTS["context"])
         imports.update(ServiceRegistry.FEATURE_IMPORTS["runner"])
-        imports.update(ServiceRegistry.FEATURE_IMPORTS["vad"])
 
         # Handle transport imports (can be multiple)
         if "transports" in services:
