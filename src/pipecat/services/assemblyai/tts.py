@@ -32,8 +32,20 @@ from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import is_given
 
-# Audrey, a voice from AssemblyAI's public voice library.
+# Audrey, a voice from AssemblyAI's public voice library. Spoken when no voice
+# is set and the language is English or not set; in another language the
+# server picks that language's default voice.
 _DEFAULT_VOICE_ID = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"
+
+# Languages written without spaces between words. Their WordBoundaries list a
+# unit per Han or kana character, so word frames carry the text's own spacing.
+_UNSPACED_LANGUAGES = frozenset({"japanese", "chinese", "cantonese"})
+
+# Added to a 3014 voice_not_paired refusal when no model was named.
+_NOT_PAIRED_HINT = (
+    "No model was set, so the session ran the server's default model; for a "
+    'custom voice ready only on assemblyai-tts-1, set model="assemblyai-tts-1"'
+)
 
 # Longest text one Generate message accepts, when Begin doesn't report a limit.
 _MAX_GENERATE_CHARS = 2000
@@ -59,7 +71,12 @@ def language_to_assemblyai_tts_language(language: Language) -> str:
     """Convert a Language enum to an AssemblyAI Streaming TTS language.
 
     The TTS API takes the full English name of the language (``"spanish"``),
-    unlike the STT APIs, which take short codes.
+    unlike the STT APIs, which take short codes. ``assemblyai-tts-1`` speaks
+    the first six languages below, and ``assemblyai-tts-1-1`` all 25.
+
+    Hong Kong Chinese (``zh-HK``) is read as Cantonese, which the API names
+    apart from Mandarin (``"chinese"``). The API's Norwegian is Bokmål, the
+    closest it has to Nynorsk as well.
 
     Args:
         language: The Language enum value to convert.
@@ -74,6 +91,29 @@ def language_to_assemblyai_tts_language(language: Language) -> str:
         Language.FR: "french",
         Language.IT: "italian",
         Language.PT: "portuguese",
+        Language.AF: "afrikaans",
+        Language.AR: "arabic",
+        Language.CA: "catalan",
+        Language.CMN: "chinese",
+        Language.DA: "danish",
+        Language.FI: "finnish",
+        Language.HE: "hebrew",
+        Language.HI: "hindi",
+        Language.JA: "japanese",
+        Language.KO: "korean",
+        Language.NB: "norwegian",
+        Language.NL: "dutch",
+        Language.NN: "norwegian",
+        Language.NO: "norwegian",
+        Language.RO: "romanian",
+        Language.RU: "russian",
+        Language.SV: "swedish",
+        Language.TR: "turkish",
+        Language.UR: "urdu",
+        Language.VI: "vietnamese",
+        Language.YUE: "cantonese",
+        Language.ZH: "chinese",
+        Language.ZH_HK: "cantonese",
     }
 
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
@@ -85,11 +125,20 @@ class AssemblyAITTSSettings(TTSSettings):
 
     ``voice`` is the API's ``voice_id``: any voice by its ID, an AssemblyAI
     voice by its library slug, such as ``aai-jane``, or a cloned voice by the
-    slug the AssemblyAI dashboard shows. It defaults to Audrey
-    (``_DEFAULT_VOICE_ID``); ``None`` leaves the voice to the server.
-    ``language`` is the language the session speaks, and ``model`` names the
-    model, such as ``assemblyai-tts-1``. Unset, the session speaks the voice's
-    own language and runs on that language's default model.
+    slug the AssemblyAI dashboard shows. Unset, the voice is Audrey
+    (``_DEFAULT_VOICE_ID``) when ``language`` is English or unset, and
+    otherwise the server's default voice for that language.
+
+    ``language`` is the language the session speaks. Set it to the language of
+    the text, as the server doesn't detect it; unset, the session speaks the
+    voice's own language.
+
+    ``model`` names the model: ``assemblyai-tts-1-1``, which speaks 25
+    languages, or ``assemblyai-tts-1``, which speaks English, Spanish, German,
+    French, Italian and Portuguese. Unset, the session runs on the server's
+    default model, ``assemblyai-tts-1-1``. A custom voice works only on a model
+    it is ready on, so one ready only on ``assemblyai-tts-1`` needs that model
+    named.
     """
 
     pass
@@ -122,7 +171,9 @@ class AssemblyAITTSService(WebsocketTTSService):
     ``Generate`` followed by a ``Flush``). With ``TextAggregationMode.TOKEN``
     the turn's text streams as it is generated and is flushed when the turn
     ends. Interruptions send ``Cancel``, which keeps the session open, and
-    per-word timings drive word-level ``TTSTextFrame`` output.
+    per-word timings drive word-level ``TTSTextFrame`` output. In Japanese,
+    Chinese and Cantonese the timings are per character, and the word frames
+    keep the text's own spacing.
 
     The session is configured at connect time, so changing the voice,
     language or model reconnects. A session lasts at most an hour; the service
@@ -137,6 +188,12 @@ class AssemblyAITTSService(WebsocketTTSService):
         tts = AssemblyAITTSService(
             api_key=os.getenv("ASSEMBLYAI_API_KEY"),
             settings=AssemblyAITTSService.Settings(voice="987db62e-a2c2-569a-9c4d-82460cdea1bd"),
+        )
+
+        # Japanese, in the server's default Japanese voice.
+        tts = AssemblyAITTSService(
+            api_key=os.getenv("ASSEMBLYAI_API_KEY"),
+            settings=AssemblyAITTSService.Settings(language=Language.JA),
         )
     """
 
@@ -167,7 +224,7 @@ class AssemblyAITTSService(WebsocketTTSService):
             settings: Runtime-updatable settings.
             **kwargs: Additional arguments passed to the parent WebsocketTTSService.
         """
-        default_settings = self.Settings(model=None, voice=_DEFAULT_VOICE_ID, language=None)
+        default_settings = self.Settings(model=None, voice=None, language=None)
         if settings is not None:
             default_settings.apply_update(settings)
 
@@ -190,6 +247,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         self._renew_at: float | None = None
         self._max_generate_chars = _MAX_GENERATE_CHARS
         self._word_boundaries = False
+        self._session_language: str | None = None
         # The wait an Error asked for before the next connection attempt.
         self._reconnect_delay = 0.0
 
@@ -261,10 +319,14 @@ class AssemblyAITTSService(WebsocketTTSService):
             "word_boundaries": "true",
         }
         # Unset values are left to the server's defaults.
-        if settings.voice:
-            params["voice_id"] = settings.voice
-        if is_given(settings.language) and settings.language:
-            params["language"] = settings.language
+        language = settings.language if is_given(settings.language) else None
+        voice = settings.voice
+        if not voice and language in (None, "english"):
+            voice = _DEFAULT_VOICE_ID
+        if voice:
+            params["voice_id"] = voice
+        if language:
+            params["language"] = language
         if is_given(settings.model) and settings.model:
             params["model_id"] = settings.model
         return f"{self._url}?{urlencode(params)}"
@@ -367,6 +429,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         self._renew_at = None
         self._max_generate_chars = _MAX_GENERATE_CHARS
         self._word_boundaries = False
+        self._session_language = None
 
     async def _close_connection_contexts(self):
         """Forget the bookkeeping of the contexts a replaced connection closes."""
@@ -563,6 +626,7 @@ class AssemblyAITTSService(WebsocketTTSService):
             self._renew_at = expires_at - margin
         self._max_generate_chars = limits.get("max_generate_text_length") or _MAX_GENERATE_CHARS
         self._word_boundaries = configuration.get("word_boundaries") is True
+        self._session_language = configuration.get("language")
         logger.debug(f"{self}: session {self._session_id} started: {configuration}")
 
     async def _handle_audio(self, msg: dict):
@@ -604,8 +668,23 @@ class AssemblyAITTSService(WebsocketTTSService):
             (word["word"], (offset_ms + word["start"]) / 1000.0) for word in msg.get("words", [])
         ]
         if word_times:
-            await self.add_word_timestamps(word_times, context_id)
+            await self.add_word_timestamps(
+                word_times,
+                context_id,
+                includes_inter_frame_spaces=True if self._is_unspaced_language() else None,
+            )
         await self._maybe_close_context(context_id)
+
+    def _is_unspaced_language(self) -> bool:
+        """Whether the session speaks a language written without spaces.
+
+        The session's language is the one Begin reports, which is the voice's
+        own when no language is set.
+        """
+        language = self._session_language
+        if not language and is_given(self._settings.language):
+            language = self._settings.language
+        return language in _UNSPACED_LANGUAGES
 
     async def _handle_error(self, msg: dict):
         """Report an Error frame. The server closes the session right after it.
@@ -620,6 +699,8 @@ class AssemblyAITTSService(WebsocketTTSService):
         error_type = msg.get("error_type")
         label = f"{code} {error_type}" if error_type else f"{code}"
         text = f"AssemblyAI TTS error {label}: {msg.get('error', '')}"
+        if code == 3014 and not (is_given(self._settings.model) and self._settings.model):
+            text = f"{text} ({_NOT_PAIRED_HINT})"
 
         if msg.get("retryable"):
             self._reconnect_delay = float(msg.get("retry_after_seconds") or 0)
