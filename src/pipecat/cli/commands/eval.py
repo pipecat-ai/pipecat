@@ -1882,7 +1882,13 @@ def convert_cmd(
         None,
         "--judge-config",
         help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
-        "assertions (default: the default judge's local Ollama model).",
+        "assertions (default: the default judge's local Ollama model, reasoning on).",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Show drafting detail: the LLM's raw answers and warnings.",
     ),
 ) -> None:
     """Convert a conversation recording into a scenario file.
@@ -1894,6 +1900,8 @@ def convert_cmd(
     writing no file.
     """
     logger.remove()
+    if verbose:
+        logger.add(sys.stderr, level="DEBUG")
     _convert_conversation_json(
         conversation,
         output,
