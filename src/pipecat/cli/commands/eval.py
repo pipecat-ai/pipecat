@@ -36,6 +36,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from pipecat.evals import authoring as eval_authoring
 from pipecat.evals import services as eval_services
 from pipecat.evals.authoring import (
     KINDS,
@@ -1888,7 +1889,8 @@ def convert_cmd(
         False,
         "--verbose",
         "-v",
-        help="Show drafting detail: the LLM's raw answers and warnings.",
+        help="Show drafting detail from the start: the LLM's raw answers and warnings. "
+        "Retried attempts show it regardless.",
     ),
 ) -> None:
     """Convert a conversation recording into a scenario file.
@@ -1902,6 +1904,9 @@ def convert_cmd(
     logger.remove()
     if verbose:
         logger.add(sys.stderr, level="DEBUG")
+    else:
+        # Retried draft attempts run loud: first failure turns debug logging on.
+        eval_authoring.on_first_retry = lambda: logger.add(sys.stderr, level="DEBUG")
     _convert_conversation_json(
         conversation,
         output,

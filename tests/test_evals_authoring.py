@@ -13,6 +13,7 @@ from pathlib import Path
 
 import yaml
 
+from pipecat.evals import authoring
 from pipecat.evals.authoring import (
     DraftError,
     conversation_turns,
@@ -266,9 +267,28 @@ class TestDraftCriteria(unittest.IsolatedAsyncioTestCase):
             ["a", "b"],
         )
 
-    async def test_no_json_is_draft_error(self):
+    async def test_no_json_is_draft_error_after_retries(self):
+        llm = FakeLLM("sorry", "sorry", "sorry")
         with self.assertRaises(DraftError):
-            await draft_criteria(FakeLLM("sorry"), conversation_turns(USER_FIRST))
+            await draft_criteria(llm, conversation_turns(USER_FIRST))
+        self.assertEqual(len(llm.calls), 3)
+
+    async def test_retry_recovers(self):
+        llm = FakeLLM("sorry", json.dumps({"criteria": ["a", "b"]}))
+        criteria = await draft_criteria(llm, conversation_turns(USER_FIRST))
+        self.assertEqual(criteria, ["a", "b"])
+        self.assertEqual(len(llm.calls), 2)
+
+    async def test_first_retry_hook_fires_once(self):
+        calls = []
+        authoring.on_first_retry = lambda: calls.append(1)
+        try:
+            llm = FakeLLM("sorry", "sorry", json.dumps({"criteria": ["a", "b"]}))
+            await draft_criteria(llm, conversation_turns(USER_FIRST))
+            self.assertEqual(calls, [1])
+            self.assertIsNone(authoring.on_first_retry)
+        finally:
+            authoring.on_first_retry = None
 
     async def test_schema_rejection_falls_back_to_prompted_json(self):
         llm = FakeLLM(
@@ -287,10 +307,16 @@ class TestDraftCriteria(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(llm.calls[0]["response_schema"], simulation_schema())
 
     async def test_simulation_missing_field_is_draft_error(self):
+        answer = json.dumps({"persona": "x"})
         with self.assertRaises(DraftError):
-            await draft_simulation(
-                FakeLLM(json.dumps({"persona": "x"})), conversation_turns(USER_FIRST)
-            )
+            await draft_simulation(FakeLLM(answer, answer, answer), conversation_turns(USER_FIRST))
+
+    async def test_simulation_empty_metrics_retries(self):
+        thin = json.dumps({"persona": "x", "goal": "y", "success": "z", "metrics": []})
+        llm = FakeLLM(thin, SIM_DRAFT)
+        draft = await draft_simulation(llm, conversation_turns(USER_FIRST))
+        self.assertEqual(draft["metrics"], [{"name": "brevity", "criterion": "replies are short"}])
+        self.assertEqual(len(llm.calls), 2)
 
 
 class TestDraftScenarioFile(_TmpDir, unittest.IsolatedAsyncioTestCase):
