@@ -549,7 +549,19 @@ def _default_transport_params(transport_key: str) -> Any:
         )
 
         params_class = VonageVideoConnectorTransportParams
-    elif transport_key in ("websocket", "twilio", "telnyx", "plivo", "exotel"):
+    elif transport_key == "websocket":
+        from pipecat.serializers.protobuf import ProtobufFrameSerializer
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        # A plain websocket client speaks Pipecat's protobuf frames; telephony
+        # transports get their provider's serializer when they're created.
+        return FastAPIWebsocketParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            add_wav_header=False,
+            serializer=ProtobufFrameSerializer(),
+        )
+    elif transport_key in ("twilio", "telnyx", "plivo", "exotel"):
         from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 
         params_class = FastAPIWebsocketParams

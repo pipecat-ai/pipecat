@@ -27,6 +27,13 @@ class TestDefaultTransportParams(unittest.TestCase):
             self.assertIsInstance(params, FastAPIWebsocketParams, key)
             self.assertTrue(params.audio_in_enabled)
 
+    def test_websocket_client_gets_the_protobuf_serializer(self):
+        from pipecat.serializers.protobuf import ProtobufFrameSerializer
+
+        params = _get_transport_params("websocket", None)
+        self.assertIsInstance(params.serializer, ProtobufFrameSerializer)
+        self.assertFalse(params.add_wav_header)
+
     def test_eval_gets_eval_params(self):
         from pipecat.evals.transport import EvalTransportParams
 
