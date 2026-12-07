@@ -22,7 +22,7 @@ Drafted assertions are a starting point; review every one before the first run.
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,6 +44,12 @@ _DRAFT_TIMEOUT_S = 300.0
 # Budget covers reasoning tokens: thinking drafting LLM needs headroom beyond
 # draft JSON itself.
 _DRAFT_MAX_TOKENS = 8192
+# Attempts per draft: local drafting model flakes, so a bad answer gets two retries.
+_DRAFT_ATTEMPTS = 3
+
+# One-shot hook, called before the first retried draft attempt; the CLI turns
+# verbose logging on here so retries are visible without ``-v``.
+on_first_retry: Callable[[], None] | None = None
 
 # Default drafting LLM: judge model with reasoning on. Drafting is offline
 # authoring, so reasoning buys draft quality at no cost that matters.
@@ -338,6 +344,8 @@ def criteria_prompt(turns: list[ConversationTurn], focus: str | None) -> str:
     return (
         f"Conversation:\n{transcript_text(turns)}\n\n"
         f"{focus_line}"
+        "Each criterion is concrete: it names the facts, actions or wording a "
+        "correct reply shows, drawn from the conversation.\n"
         f'Answer with {{"criteria": [...]}} holding exactly {replies} strings, '
         "one per bot reply in order."
     )
@@ -358,7 +366,11 @@ def simulation_prompt(turns: list[ConversationTurn], focus: str | None) -> str:
         "persona (who the caller is and how they talk), goal (what they want), "
         "success (what the bot must do over the whole conversation for the run "
         "to pass), and metrics (each a name and a criterion every bot reply "
-        "should satisfy)."
+        "should satisfy).\n"
+        "Be specific. Carry the conversation's concrete details (names, numbers, "
+        "items, errors) into persona, goal and success. Success is prose that "
+        "spells out each thing the bot must do, in order. Write one metric per "
+        "distinct bot behavior the conversation shows; metrics must not be empty."
     )
 
 
@@ -390,6 +402,26 @@ async def _ask(llm: LLMService[Any], prompt: str, schema: dict[str, Any]) -> dic
     return data
 
 
+async def _drafted(
+    llm: LLMService[Any],
+    prompt: str,
+    schema: dict[str, Any],
+    parse: Callable[[dict], Any],
+) -> Any:
+    """Ask and parse, retrying a failed attempt up to :data:`_DRAFT_ATTEMPTS` in all."""
+    global on_first_retry
+    for attempt in range(1, _DRAFT_ATTEMPTS + 1):
+        try:
+            return parse(await _ask(llm, prompt, schema))
+        except DraftError as e:
+            if attempt == _DRAFT_ATTEMPTS:
+                raise
+            if on_first_retry is not None:
+                hook, on_first_retry = on_first_retry, None
+                hook()
+            logger.warning(f"Draft attempt {attempt}/{_DRAFT_ATTEMPTS} failed, retrying: {e}")
+
+
 async def draft_criteria(
     llm: LLMService[Any], turns: list[ConversationTurn], focus: str | None = None
 ) -> list[str]:
@@ -397,29 +429,54 @@ async def draft_criteria(
     replies = sum(1 for t in turns if t.bot is not None)
     if not replies:
         return []
-    data = await _ask(llm, criteria_prompt(turns, focus), criteria_schema())
-    criteria = data.get("criteria")
-    if not isinstance(criteria, list):
-        raise DraftError("drafting LLM answered without a 'criteria' list")
-    criteria = [str(c).strip() if c else "" for c in criteria][:replies]
-    return criteria + [""] * (replies - len(criteria))
+
+    def parse(data: dict) -> list[str]:
+        criteria = data.get("criteria")
+        if not isinstance(criteria, list):
+            raise DraftError("drafting LLM answered without a 'criteria' list")
+        criteria = [str(c).strip() if c else "" for c in criteria][:replies]
+        return criteria + [""] * (replies - len(criteria))
+
+    return await _drafted(llm, criteria_prompt(turns, focus), criteria_schema(), parse)
 
 
 async def draft_simulation(
     llm: LLMService[Any], turns: list[ConversationTurn], focus: str | None = None
 ) -> dict:
-    """Draft a simulation's persona, goal, success and metrics."""
-    data = await _ask(llm, simulation_prompt(turns, focus), simulation_schema())
-    missing = [k for k in ("persona", "goal", "success") if not str(data.get(k) or "").strip()]
-    if missing:
-        raise DraftError(f"drafting LLM left out: {', '.join(missing)}")
-    metrics = data.get("metrics")
-    return {
-        "persona": str(data["persona"]).strip(),
-        "goal": str(data["goal"]).strip(),
-        "success": str(data["success"]).strip(),
-        "metrics": metrics if isinstance(metrics, list) else [],
-    }
+    """Draft a simulation's persona, goal, success and metrics.
+
+    A draft missing any of the four, metrics included, fails the attempt and
+    is retried.
+    """
+
+    def text(value: Any) -> str:
+        """Field as prose; a list answer joins into sentences."""
+        if isinstance(value, list):
+            return " ".join(str(v).strip() for v in value if str(v).strip())
+        return str(value or "").strip()
+
+    def parse(data: dict) -> dict:
+        missing = [k for k in ("persona", "goal", "success") if not text(data.get(k))]
+        raw = data.get("metrics")
+        metrics = [
+            {"name": str(m["name"]).strip(), "criterion": str(m["criterion"]).strip()}
+            for m in (raw if isinstance(raw, list) else [])
+            if isinstance(m, dict)
+            and str(m.get("name") or "").strip()
+            and str(m.get("criterion") or "").strip()
+        ]
+        if not metrics:
+            missing.append("metrics")
+        if missing:
+            raise DraftError(f"drafting LLM left out: {', '.join(missing)}")
+        return {
+            "persona": text(data["persona"]),
+            "goal": text(data["goal"]),
+            "success": text(data["success"]),
+            "metrics": metrics,
+        }
+
+    return await _drafted(llm, simulation_prompt(turns, focus), simulation_schema(), parse)
 
 
 def file_name_for(output: Path) -> str:
