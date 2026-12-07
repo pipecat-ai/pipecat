@@ -72,7 +72,7 @@ from pipecat.workers.llm.backend_llm_worker import (
 
 from . import events
 
-DEFAULT_MODEL = "gpt-live-1"
+DEFAULT_MODEL = "gpt-live-1.1"
 
 # Quiet time that ends a speaker's turn. The API emits transcript fragments on
 # 200 ms frame boundaries, so this has to clear ordinary gaps within speech.
@@ -212,7 +212,7 @@ class ClientDelegation:
 class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
     """OpenAI Live LLM service: full-duplex speech-to-speech over WebSocket.
 
-    The live model (``gpt-live-1``) listens and speaks at the same time. It
+    The live model (``gpt-live-1.1``) listens and speaks at the same time. It
     decides on its own when to answer, when to stop talking when the user
     speaks over it, and when to *delegate* work — search, reasoning, tool use
     — to a backend text model while the conversation continues. In the

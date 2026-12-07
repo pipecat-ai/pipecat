@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with Responses delegation and a persisted context.
+"""OpenAI Live (gpt-live-1.1) with Responses delegation and a persisted context.
 
 The conversation recorded in the ``LLMContext`` can be saved to a file and
 loaded back into the session with tools the delegated Responses model calls.

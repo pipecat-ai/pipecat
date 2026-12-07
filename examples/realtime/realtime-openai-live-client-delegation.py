@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with client delegation to an Anthropic backend.
+"""OpenAI Live (gpt-live-1.1) with client delegation to an Anthropic backend.
 
 The live model handles the spoken conversation and hands work that needs tools
 or careful reasoning to a ``BackendLLMWorker`` running Claude, with its own
