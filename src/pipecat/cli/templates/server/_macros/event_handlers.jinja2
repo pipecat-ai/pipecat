@@ -70,19 +70,15 @@ async def on_dialout_error(transport, data: Any):
         await runner.cancel()
 {% endmacro %}
 
-{# Daily PSTN dial-out event handlers. With guarded=True the bot also supports
-   local runs (webrtc/eval): the dial-out machinery is only set up when the
-   request carried dial-out settings, and the bot stays silent otherwise. #}
-{% macro daily_pstn_dialout_handlers(guarded=False) %}
-{% if guarded %}
+{# Daily PSTN dial-out event handlers. The dial-out machinery is only set up when
+   the request carried dial-out settings; in a local run (webrtc/eval) the bot
+   stays silent. #}
+{% macro daily_pstn_dialout_handlers() %}
 if dialout_settings:
     # Production flow: place the outbound call once the bot has joined the room.
     dialout_manager = DialoutManager(transport, dialout_settings)
 
 {{ _dialout_call_handlers() | indent(4, first=True) }}
-{% else %}
-{{ _dialout_call_handlers() }}
-{% endif %}
 
 @transport.event_handler("on_client_disconnected")
 async def on_client_disconnected(transport, client):
@@ -114,17 +110,13 @@ async def on_dialin_error(transport, data):
     await runner.cancel()
 {% endmacro %}
 
-{# Twilio + Daily SIP dial-in event handlers. With guarded=True the bot also
-   supports local runs (webrtc/eval): the Twilio call forwarding only happens
-   when the request carried the SIP call details. #}
-{% macro twilio_daily_sip_dialin_handlers(guarded=False) %}
-{% if guarded %}
+{# Twilio + Daily SIP dial-in event handlers. The Twilio call forwarding only
+   happens when the request carried the SIP call details, not in a local run
+   (webrtc/eval). #}
+{% macro twilio_daily_sip_dialin_handlers() %}
 if request:
     # Production flow: forward the Twilio call to the Daily SIP endpoint.
 {{ _sip_dialin_call_handlers() | indent(4, first=True) }}
-{% else %}
-{{ _sip_dialin_call_handlers() }}
-{% endif %}
 
 @transport.event_handler("on_client_connected")
 async def on_client_connected(transport, client):
@@ -139,8 +131,8 @@ async def on_client_disconnected(transport, client):
 {% endmacro %}
 
 {# Twilio + Daily SIP dial-out event handlers (same as Daily PSTN dial-out) #}
-{% macro twilio_daily_sip_dialout_handlers(guarded=False) %}
-{{ daily_pstn_dialout_handlers(guarded) -}}
+{% macro twilio_daily_sip_dialout_handlers() %}
+{{ daily_pstn_dialout_handlers() -}}
 {% endmacro %}
 
 {# Transcription event handler (feature-based) #}

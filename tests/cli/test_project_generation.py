@@ -980,6 +980,9 @@ def test_twilio_active_personalization_uses_call_info(temp_output_dir):
     ast.parse(bot)
 
 
+_BODY_DISCRIMINATOR = 'isinstance(runner_args.body, dict) and "room_url" in runner_args.body'
+
+
 def test_dialout_and_sip_keep_bespoke_but_standard_run_bot(temp_output_dir):
     """Dial-out and SIP stay bespoke (room/token from the body, transport built by
     hand) but call the SAME standardized run_bot(transport, runner_args) — and the
@@ -1005,14 +1008,12 @@ def test_dialout_and_sip_keep_bespoke_but_standard_run_bot(temp_output_dir):
         assert "DailyTransport(" in bot
         assert "AgentRequest.model_validate(runner_args.body)" in bot
 
-        # Production-only project (no local transport, no evals): no fallback.
-        assert "from pipecat.runner.utils import create_transport" not in bot
-        assert "transport_params = {" not in bot
+        # Every bot can run locally, so requests without a room URL fall back to
+        # create_transport.
+        assert _BODY_DISCRIMINATOR in bot
+        assert "transport = await create_transport(runner_args)" in bot
 
         ast.parse(bot)
-
-
-_BODY_DISCRIMINATOR = 'isinstance(runner_args.body, dict) and "room_url" in runner_args.body'
 
 
 def test_bespoke_scenarios_local_fallback(temp_output_dir):
@@ -1298,6 +1299,39 @@ def test_krisp_filter_is_an_override(temp_output_dir):
     bot = _gen_bot(temp_output_dir, "krisp-tw", transports=["twilio"], enable_krisp=True)
     assert "krisp_filter = krisp_viva_filter_if_available()" in bot
     assert ast.unparse(_create_transport_overrides(bot)["audio_in_filter"]) == "krisp_filter"
+
+
+def _pyproject(temp_output_dir, name, **kwargs):
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            mode="cascade",
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            **kwargs,
+        )
+    ).generate(output_dir=temp_output_dir)
+    return tomllib.loads((temp_output_dir / name / "server" / "pyproject.toml").read_text())
+
+
+def test_smallwebrtc_is_a_dev_dependency(temp_output_dir):
+    """Every bot can be tested locally over SmallWebRTC: it goes in the dev group,
+    so the deployed image (uv sync --no-dev) leaves it out."""
+    for name, bot_type, transports in (
+        ("dev-webrtc-daily", "web", ["daily"]),
+        ("dev-webrtc-twilio", "telephony", ["twilio"]),
+    ):
+        project = _pyproject(temp_output_dir, name, bot_type=bot_type, transports=transports)
+        assert "pipecat-ai[webrtc]>=1.19.0" in project["dependency-groups"]["dev"]
+        assert "webrtc" not in project["project"]["dependencies"][0]
+
+    # As a production transport it is a runtime dependency, not a dev one too.
+    project = _pyproject(
+        temp_output_dir, "runtime-webrtc", bot_type="web", transports=["smallwebrtc"]
+    )
+    assert "webrtc" in project["project"]["dependencies"][0]
+    assert not any("webrtc" in d for d in project["dependency-groups"]["dev"])
 
 
 def test_env_example_lists_selected_service_keys(temp_output_dir):

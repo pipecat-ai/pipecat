@@ -300,69 +300,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
     )
     replace_question_with_answer("Transport:", primary_label)
 
-    # Question 3b: Additional transport (different for web vs telephony)
-    if bot_type == "web":
-        # For web bots: offer to add another transport (commonly for local testing)
-        add_backup = questionary.confirm(
-            "Add another transport for local testing?",
-            default=False,
-            style=custom_style,
-        ).ask()
-
-        replace_question_with_answer(
-            "Add another transport for local testing?", "Yes" if add_backup else "No"
-        )
-
-        if add_backup:
-            # Filter out the already-selected primary transport
-            backup_choices = [c for c in transport_choices if c.value != primary_transport]
-
-            if backup_choices:
-                backup_transport = questionary.select(
-                    "Additional transport:",
-                    choices=backup_choices,
-                    style=custom_style,
-                ).ask()
-
-                if backup_transport:
-                    transports.append(backup_transport)
-                    backup_label = next(
-                        (svc.label for svc in transport_options if svc.value == backup_transport),
-                        backup_transport,
-                    )
-                    replace_question_with_answer("Additional transport:", backup_label)
-
-    elif bot_type == "telephony":
-        # For telephony bots: offer to add WebRTC for local testing
-        add_webrtc = questionary.confirm(
-            "Add a WebRTC transport for local testing?",
-            default=False,
-            style=custom_style,
-        ).ask()
-
-        replace_question_with_answer(
-            "Add a WebRTC transport for local testing?", "Yes" if add_webrtc else "No"
-        )
-
-        if add_webrtc:
-            # Allows the user to choose between SmallWebRTC and Daily as a backup transport
-            webrtc_choices = [
-                Choice(title="SmallWebRTC", value="smallwebrtc"),
-                Choice(title="Daily", value="daily"),
-            ]
-            webrtc_transport = questionary.select(
-                "WebRTC provider:",
-                choices=webrtc_choices,
-                style=custom_style,
-            ).ask()
-
-            if webrtc_transport:
-                transports.append(webrtc_transport)
-                replace_question_with_answer(
-                    "WebRTC provider:",
-                    "SmallWebRTC" if webrtc_transport == "smallwebrtc" else "Daily",
-                )
-
     # Question 4: Pipeline mode
     mode = questionary.select(
         "Pipeline architecture:",

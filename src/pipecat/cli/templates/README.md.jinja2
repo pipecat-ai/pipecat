@@ -86,7 +86,9 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
    The runner serves every transport; the caller selects which one (a web/mobile
    client picks its transport when it connects; a telephony provider connects to
-   `/ws`).
+   `/ws`). To talk to the bot locally, open http://localhost:7860/client. It runs
+   over SmallWebRTC, a dev dependency that the Docker image (`uv sync --no-dev`)
+   leaves out.
 {% if has_telephony %}
 
    For telephony, expose the bot with a public tunnel and point your provider's

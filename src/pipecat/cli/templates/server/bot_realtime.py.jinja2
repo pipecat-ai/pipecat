@@ -75,7 +75,7 @@ async def bot(runner_args: RunnerArguments):
     {% endif %}
     {# Bot entry point. Dial-out and SIP keep a bespoke production flow (room/token
        + call settings arrive in the request body, built by server.py) with an
-       optional create_transport fallback for local testing (webrtc/eval);
+       create_transport fallback for local testing (webrtc/eval);
        everything else — including Daily PSTN dial-in — goes through the unified
        create_transport path. #}
     {% if 'daily_pstn_dialout' in transports %}

@@ -24,6 +24,10 @@ dev = [
     # dependency, so `uv sync --no-dev` leaves it out of the deployed image.
     "{{ evals_dependency }}",
 {% endif %}
+{% if webrtc_dev_dependency %}
+    # SmallWebRTC, for talking to the bot locally at http://localhost:7860/client.
+    "{{ webrtc_dev_dependency }}",
+{% endif %}
     "pyright>=1.1.404,<2",
     "ruff>=0.12.11,<1",
 ]

@@ -364,6 +364,11 @@ class ProjectGenerator:
             "project_name": self.config.project_name,
             "pipecat_dependency": pipecat_dependency,
             "evals_dependency": f"pipecat-ai[evals]{pipecat_floor}",
+            # Every bot can be tested locally over SmallWebRTC; it is a runtime
+            # dependency only when it is a production transport.
+            "webrtc_dev_dependency": None
+            if "webrtc" in extras
+            else f"pipecat-ai[webrtc]{pipecat_floor}",
             "enable_eval": self.config.enable_eval,
             "deploy_to_cloud": self.config.deploy_to_cloud,
             "enable_observability": self.config.enable_observability,

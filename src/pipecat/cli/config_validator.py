@@ -148,7 +148,7 @@ def validate_and_build_config(
             if bot_type == "web" and t in telephony_values:
                 errors.append(f"Transport '{t}' is a telephony transport but bot-type is 'web'")
             elif bot_type == "telephony" and t in webrtc_values:
-                # WebRTC transports are allowed for telephony bots (local testing)
+                # Telephony bots may also serve WebRTC transports in production
                 pass
 
     # --- Mode-specific service validation ---
