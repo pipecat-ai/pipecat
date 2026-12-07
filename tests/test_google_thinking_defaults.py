@@ -61,15 +61,15 @@ def _log_lines(*models: str) -> list[str]:
 # --- default thinking config per model --------------------------------------
 
 
-def test_gemini_25_flash_disables_thinking_with_a_budget():
-    """The 2.5 series takes a budget, and zero turns thinking off."""
-    assert _applied_thinking_config("gemini-2.5-flash") == {"thinking_budget": 0}
+def test_gemini_25_flash_lite_disables_thinking_with_a_budget():
+    """2.5 Flash-Lite takes a budget, and zero turns thinking off."""
     assert _applied_thinking_config("gemini-2.5-flash-lite") == {"thinking_budget": 0}
 
 
-def test_gemini_25_pro_gets_its_minimum_budget():
-    """2.5 Pro can't turn thinking off, and 128 tokens is the least it accepts."""
-    assert _applied_thinking_config("gemini-2.5-pro") == {"thinking_budget": 128}
+def test_rerouted_gemini_25_models_use_their_successors_level():
+    """gemini-2.5-flash and -pro are served by Gemini 3 models, which take a level."""
+    assert _applied_thinking_config("gemini-2.5-flash") == {"thinking_level": "minimal"}
+    assert _applied_thinking_config("gemini-2.5-pro") == {"thinking_level": "low"}
 
 
 @pytest.mark.parametrize("model", ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemma-4-31b-it"])
@@ -107,7 +107,7 @@ def test_every_id_form_of_a_listed_model_is_recognized():
     assert _applied_thinking_config("publishers/google/models/gemini-3.6-flash") == {
         "thinking_level": "minimal"
     }
-    assert _applied_thinking_config("gemini-2.5-flash-001") == {"thinking_budget": 0}
+    assert _applied_thinking_config("gemini-2.5-flash-lite-001") == {"thinking_budget": 0}
 
 
 def test_unlisted_models_run_at_googles_default():
@@ -265,12 +265,12 @@ def test_thinking_budget_on_a_gemini_4_model_warns():
 
 
 def test_thinking_budget_on_a_gemini_25_model_does_not_warn():
-    """The 2.5 series honors a budget, so there is nothing to warn about."""
+    """2.5 Flash-Lite honors a budget, so there is nothing to warn about."""
     output = _warnings_from(
         lambda: GoogleLLMService(
             api_key="test-key",
             settings=GoogleLLMService.Settings(
-                model="gemini-2.5-flash",
+                model="gemini-2.5-flash-lite",
                 thinking=GoogleLLMService.ThinkingConfig(thinking_budget=0),
             ),
         )
@@ -300,7 +300,7 @@ async def test_switching_to_a_gemini_3_model_at_runtime_warns():
     service = GoogleLLMService(
         api_key="test-key",
         settings=GoogleLLMService.Settings(
-            model="gemini-2.5-flash",
+            model="gemini-2.5-flash-lite",
             thinking=GoogleLLMService.ThinkingConfig(thinking_budget=0),
         ),
     )

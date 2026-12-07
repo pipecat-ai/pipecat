@@ -25,16 +25,17 @@ T = TypeVar("T")
 
 
 # The lowest thinking setting Google documents for each model, sent when the
-# caller doesn't configure ``thinking``, keyed by model name. The 2.5 models
-# take a budget, where 0 turns thinking off and 2.5 Pro's minimum is 128; later
-# models take a level. 3.7 Flash, 3.8 Flash, 3.1 Pro and the Gemini 4 models
-# reject "minimal", and the Flash-Lite models already default to it. Aliases
-# such as ``gemini-flash-latest`` are left out, since the model they name
-# changes.
+# caller doesn't configure ``thinking``, keyed by model name. gemini-2.5-flash-lite
+# takes a budget, where 0 turns thinking off; every other listed model takes a
+# level. 3.7 Flash, 3.8 Flash, 3.1 Pro and the Gemini 4 models reject "minimal",
+# and the Flash-Lite models already default to it. gemini-2.5-flash and
+# gemini-2.5-pro are served by gemini-3.5-flash-lite and gemini-3.8-flash, so
+# they take those models' levels. Aliases such as ``gemini-flash-latest`` are
+# left out, since the model they name changes.
 _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
-    "gemini-2.5-flash": {"thinking_budget": 0},
+    "gemini-2.5-flash": {"thinking_level": "minimal"},
     "gemini-2.5-flash-lite": {"thinking_budget": 0},
-    "gemini-2.5-pro": {"thinking_budget": 128},
+    "gemini-2.5-pro": {"thinking_level": "low"},
     "gemini-3-flash-preview": {"thinking_level": "minimal"},
     "gemini-3.1-flash-lite": {"thinking_level": "minimal"},
     "gemini-3.1-pro-preview": {"thinking_level": "low"},
