@@ -354,7 +354,9 @@ class TestDraftingLLM(_TmpDir):
         return path
 
     def test_default(self):
-        self.assertEqual(drafting_llm()._settings.model, "gemma4:12b")
+        llm = drafting_llm()
+        self.assertEqual(llm._settings.model, "gemma4:12b")
+        self.assertEqual(llm._settings.extra, {"reasoning_effort": "high"})
 
     def test_eval_block(self):
         path = self.write(

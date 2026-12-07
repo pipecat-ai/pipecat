@@ -31,8 +31,7 @@ import yaml
 from loguru import logger
 
 from pipecat.evals.scenario import _load_mapping
-from pipecat.evals.scenario_config import _DEFAULT_JUDGE
-from pipecat.evals.services import llm_service_from_config
+from pipecat.evals.services import DEFAULT_OLLAMA_JUDGE_MODEL, llm_service_from_config
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import LLMService, run_schema_inference
 
@@ -40,8 +39,19 @@ KINDS = ("scripted", "simulation")
 REPLAY_NAME = "replay"
 SIMULATION_NAME = "simulation"
 
-_DRAFT_TIMEOUT_S = 120.0
-_DRAFT_MAX_TOKENS = 2048
+# Drafting is offline authoring: generous bounds favor draft quality over latency.
+_DRAFT_TIMEOUT_S = 300.0
+# Budget covers reasoning tokens: thinking drafting LLM needs headroom beyond
+# draft JSON itself.
+_DRAFT_MAX_TOKENS = 8192
+
+# Default drafting LLM: judge model with reasoning on. Drafting is offline
+# authoring, so reasoning buys draft quality at no cost that matters.
+_DEFAULT_DRAFTER = {
+    "service": "ollama",
+    "model": DEFAULT_OLLAMA_JUDGE_MODEL,
+    "extra": {"reasoning_effort": "high"},
+}
 
 DRAFT_SYSTEM_INSTRUCTION = (
     "You write test assertions for a voice AI bot from a recorded conversation "
@@ -234,7 +244,8 @@ def render_scenario_file(file_name: str, scenarios: list[dict], *, source: str) 
 def drafting_llm(judge_config: str | Path | None = None) -> LLMService[Any]:
     """Build the LLM that drafts assertions.
 
-    Default is the default judge's LLM. ``judge_config`` names a scenario file
+    Default is the judge's local Ollama model with reasoning on
+    (:data:`_DEFAULT_DRAFTER`). ``judge_config`` names a scenario file
     whose ``judge.eval`` block (top level, else first scenario's) supplies it:
     its ``explainer:`` LLM when set, else the block's own LLM.
 
@@ -243,7 +254,7 @@ def drafting_llm(judge_config: str | Path | None = None) -> LLMService[Any]:
             factory returns something other than an LLM service.
     """
     if judge_config is None:
-        return llm_service_from_config(_DEFAULT_JUDGE, where="convert")
+        return llm_service_from_config(dict(_DEFAULT_DRAFTER), where="convert")
     path = Path(judge_config)
     data = _load_mapping(path)
     candidates = [data] + [e for e in data.get("scenarios") or [] if isinstance(e, dict)]
