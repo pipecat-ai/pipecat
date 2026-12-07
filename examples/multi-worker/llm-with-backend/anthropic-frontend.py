@@ -39,7 +39,7 @@ from loguru import logger
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.llm_with_backend import BackendConnector, LLMWithBackend
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frameworks.rtvi import (
@@ -108,9 +108,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     worker = PipelineWorker(
         pipeline,
         name="frontend",
-        params=PipelineParams(
-            enable_usage_metrics=True,
-        ),
         # The backend's calls are reported to the client with their names,
         # arguments and results, so a UI can show what the backend is doing.
         # The handoff itself is hidden, so those calls show at top level, as

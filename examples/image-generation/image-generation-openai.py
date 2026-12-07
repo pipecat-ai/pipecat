@@ -13,7 +13,7 @@ from loguru import logger
 from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import TextFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.openai.image import OpenAIImageGenService
@@ -58,7 +58,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
         worker = PipelineWorker(
             Pipeline([transport.input(), imagegen, transport.output()]),
-            params=PipelineParams(enable_usage_metrics=True),
             idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         )
 

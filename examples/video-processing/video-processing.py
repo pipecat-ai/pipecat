@@ -13,7 +13,7 @@ from loguru import logger
 from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import Frame, InputImageRawFrame, LLMRunFrame, OutputImageRawFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -141,9 +141,6 @@ async def run_bot(pipecat_transport):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_usage_metrics=True,
-        ),
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
 

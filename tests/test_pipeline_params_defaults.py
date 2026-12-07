@@ -12,10 +12,10 @@ from pipecat.pipeline.worker import PipelineParams
 
 
 class TestMetricsDefault(unittest.TestCase):
-    def test_metrics_on_by_default(self):
+    def test_metrics_and_usage_metrics_on_by_default(self):
         params = PipelineParams()
         self.assertTrue(params.enable_metrics)
-        self.assertFalse(params.enable_usage_metrics)
+        self.assertTrue(params.enable_usage_metrics)
 
 
 if __name__ == "__main__":

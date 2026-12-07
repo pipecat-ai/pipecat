@@ -56,7 +56,7 @@ from utils import create_llm
 from pipecat.flows import ContextStrategyConfig, FlowManager, NodeConfig
 from pipecat.flows.types import ActionConfig, ContextStrategy
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -614,9 +614,6 @@ async def main():
 
         worker = PipelineWorker(
             pipeline,
-            params=PipelineParams(
-                enable_usage_metrics=True,
-            ),
             processor_unusable_policy=ProcessorUnusablePolicy.END,
         )
 

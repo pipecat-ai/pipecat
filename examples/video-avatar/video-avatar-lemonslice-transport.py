@@ -86,7 +86,6 @@ async def main():
             params=PipelineParams(
                 audio_in_sample_rate=16000,
                 audio_out_sample_rate=24000,
-                enable_usage_metrics=True,
             ),
             processor_unusable_policy=ProcessorUnusablePolicy.END,
         )

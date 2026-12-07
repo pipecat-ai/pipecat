@@ -14,7 +14,7 @@ from loguru import logger
 
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.daily import configure
@@ -75,9 +75,6 @@ async def main():
 
         worker = PipelineWorker(
             pipeline,
-            params=PipelineParams(
-                enable_usage_metrics=True,
-            ),
             processor_unusable_policy=ProcessorUnusablePolicy.END,
         )
 
