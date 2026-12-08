@@ -366,10 +366,37 @@ class ProjectGenerator:
             "video_service": self.config.video_service,
             "daily_pstn_mode": self.config.daily_pstn_mode,
             "sip_mode": self.config.sip_mode,
+            "env_setting": self._env_setting,
         }
 
         content = template.render(**context)
         (project_path / ".env.example").write_text(content, encoding="utf-8")
+
+    def _env_setting(self, env_var: str) -> str:
+        """The .env.example line for a model or voice setting the bot reads.
+
+        A setting with a default is shown commented out with that default, which the
+        bot falls back to; one whose service has no default must be set.
+
+        Raises:
+            ValueError: If no selected service reads ``env_var``.
+        """
+        defaults: dict[str, str | int | None] = {}
+        for service in (
+            self.config.stt_service,
+            self.config.llm_service,
+            self.config.tts_service,
+            self.config.realtime_service,
+            self.config.video_service,
+        ):
+            if service:
+                defaults.update(ServiceRegistry.SETTING_DEFAULTS.get(service, {}))
+        if env_var not in defaults:
+            raise ValueError(f".env.example names {env_var}, which no selected service reads")
+        default = defaults[env_var]
+        if default is None:
+            return f"# Required: the service has no default.\n{env_var}="
+        return f"# {env_var}={default}"
 
     def _generate_eval_scenarios(self, server_path: Path) -> None:
         """Generate starter eval scenarios in server/evals/.

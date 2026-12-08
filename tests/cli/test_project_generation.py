@@ -9,6 +9,7 @@ import pytest
 
 from pipecat.cli.generators.project import ProjectGenerator
 from pipecat.cli.prompts.questions import ProjectConfig
+from pipecat.cli.registry import ServiceLoader, ServiceRegistry
 
 
 @pytest.fixture
@@ -1355,3 +1356,48 @@ def test_env_example_lists_selected_service_keys(temp_output_dir):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _service_configs():
+    """One cascade or realtime config per STT, LLM, TTS and realtime service."""
+    base = dict(stt_service="deepgram_stt", llm_service="openai_llm", tts_service="cartesia_tts")
+    for key, services in (
+        ("stt_service", ServiceRegistry.STT_SERVICES),
+        ("llm_service", ServiceRegistry.LLM_SERVICES),
+        ("tts_service", ServiceRegistry.TTS_SERVICES),
+    ):
+        for service in services:
+            yield service.value, dict(base, **{key: service.value}, mode="cascade")
+    for service in ServiceRegistry.REALTIME_SERVICES:
+        yield service.value, dict(realtime_service=service.value, mode="realtime")
+
+
+@pytest.mark.parametrize(("service", "services"), list(_service_configs()))
+def test_env_example_shows_each_setting_default(tmp_path, service, services):
+    """Every model and voice a service reads appears in .env.example: commented out with
+    the default the bot falls back to, or to be set when the service has none."""
+    generator = ProjectGenerator(
+        ProjectConfig(project_name="env", bot_type="web", transports=["daily"], **services)
+    )
+    generator._generate_env_example(tmp_path)
+    env = (tmp_path / ".env.example").read_text().splitlines()
+
+    for env_var, default in ServiceRegistry.SETTING_DEFAULTS.get(service, {}).items():
+        if default is None:
+            assert env_var + "=" in env
+            assert env[env.index(env_var + "=") - 1] == "# Required: the service has no default."
+        else:
+            assert f"# {env_var}={default}" in env
+
+
+def test_bot_falls_back_to_the_service_default():
+    """A model or voice read from the environment falls back to the service's default,
+    also when .env leaves the variable empty."""
+    config = ServiceLoader.get_service_config("anthropic_llm")
+    assert 'model=os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6"' in config
+    assert 'voice=os.getenv("ELEVENLABS_VOICE_ID"),' in ServiceLoader.get_service_config(
+        "elevenlabs_tts"
+    )
+    assert 'voice=int(os.getenv("CAMB_VOICE_ID") or 147320)' in ServiceLoader.get_service_config(
+        "camb_tts"
+    )
