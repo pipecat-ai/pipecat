@@ -224,7 +224,8 @@ class PipelineWorker(BaseWorker):
     - on_frame_reached_downstream: Called when downstream frames reach the sink
     - on_heartbeat_timeout: Called when a heartbeat frame is not received within the monitor timeout.
           Fires repeatedly every ``heartbeats_monitor_secs`` for as long as the stall persists.
-    - on_idle_timeout: Called when pipeline is idle beyond timeout threshold
+    - on_idle_timeout: Called when pipeline is idle beyond timeout threshold.
+          Not called again while a handler from an earlier call is still running.
     - on_pipeline_started: Called when pipeline starts with StartFrame
     - on_pipeline_finished: Called after the pipeline has reached any terminal state.
           This includes:
@@ -636,7 +637,7 @@ class PipelineWorker(BaseWorker):
         self._register_event_handler("on_frame_reached_upstream")
         self._register_event_handler("on_frame_reached_downstream")
         self._register_event_handler("on_heartbeat_timeout")
-        self._register_event_handler("on_idle_timeout")
+        self._register_event_handler("on_idle_timeout", skip_if_running=True)
         self._register_event_handler("on_pipeline_started")
         self._register_event_handler("on_pipeline_finished")
         self._register_event_handler("on_pipeline_flushed")
@@ -1821,10 +1822,6 @@ class PipelineWorker(BaseWorker):
         # If we are cancelling, just exit the worker.
         if self._cancelled:
             return False
-
-        # An async handler may still be handling the previous idle event.
-        if any(name == "on_idle_timeout" and not task.done() for name, task in self._event_tasks):
-            return True
 
         logger.warning("Idle timeout detected.")
         await self._call_event_handler("on_idle_timeout")
