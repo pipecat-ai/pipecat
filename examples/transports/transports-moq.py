@@ -48,7 +48,7 @@ from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport
-from pipecat.transports.moq.transport import MOQParams, MOQTransport
+from pipecat.transports.moq.transport import MOQTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -84,15 +84,6 @@ end_call_function = FunctionSchema(
     required=[],
     handler=end_call,
 )
-
-
-# Transport-specific parameters using lambdas for deferred creation
-transport_params = {
-    "moq": lambda: MOQParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -186,7 +177,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat runner."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 
