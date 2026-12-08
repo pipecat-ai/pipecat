@@ -38,7 +38,7 @@ pipecat init . \
 #       pipecat init --help          # available flags
 #       pipecat init --list-options  # valid service/transport VALUES
 #   • --dry-run prints the resolved config as JSON; --config project.json drives it from a file.
-#   • --transport is repeatable — pass each transport you want (production + a local-dev one, §2).
+#   • --transport is repeatable — pass each transport the bot serves in production; SmallWebRTC for local testing is always in the dev group (§2).
 #   • --bot-type is inferred from --transport (telephony if any telephony transport, else web) — omit it.
 ```
 

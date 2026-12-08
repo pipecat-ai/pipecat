@@ -1069,6 +1069,12 @@ def test_sip_dialin_uses_create_transport(temp_output_dir):
     assert "start_dialout" not in bot
     assert "LLMRunFrame()" in bot
     assert not (server / "server.py").exists()
+    readme = (server.parent / "README.md").read_text()
+    assert "Daily SIP trunk creates a SIP account for each incoming call" in readme
+    # SIP calls reach the bot through its SIP account, not the runner's /ws.
+    assert "a telephony provider connects to" not in readme
+    assert "Daily PSTN" not in bot
+    assert "dial-out" not in bot
 
     project = tomllib.loads((server / "pyproject.toml").read_text())
     assert "sip" in project["project"]["dependencies"][0]
@@ -1092,6 +1098,11 @@ def test_sip_dialout_places_the_call(temp_output_dir):
     assert "LLMRunFrame" not in bot
     assert not (server / "server.py").exists()
     assert "SIP_DIALOUT_URI" in (server / ".env.example").read_text()
+    # On Pipecat Cloud, a dial-out request carries no SIP account: the bot needs its own.
+    readme = (server.parent / "README.md").read_text()
+    assert "set `SIP_USER`, `SIP_PASS` and `SIP_DOMAIN`" in readme
+    assert "for each incoming call" not in readme
+    assert "required on Pipecat Cloud" in (server / ".env.example").read_text()
 
     ast.parse(bot)
 
