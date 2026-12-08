@@ -47,6 +47,14 @@ pipecat init . \
 
 **Choose *with* the user, not for them.** Map their requirements to the real options and confirm transport / services / mode / deployment (§7) before scaffolding — don't silently pick or guess. Mode affects testing speed — **cascade (STT→LLM→TTS)** gets the fast text-mode eval loop (§6); **realtime (speech-to-speech)** is tested in audio mode — but both run headless, so pick the mode the use case needs.
 
+**Deploying to Pipecat Cloud (§7)? Raise the steps only the user can do now**, alongside the choices above, so they can do them while you build. Each one stops a deploy if it's missing:
+
+1. **A Pipecat Cloud account**, created in the browser at https://pipecat.daily.co/sign-up. You can't create one for them.
+2. **A payment method or a trial code** on their organization. Without one, the first deploy fails.
+3. **`pipecat cloud auth login`**, a one-time browser login.
+
+The service API keys are the fourth (golden rule 4).
+
 **No Context Hub tools in this session?** (Check your tool list — §3 rung 1.) The §3 rung-2 shell commands are equivalent and need no restart, so nothing is blocked *once the index exists*. On a cold start it doesn't: every hub command, MCP and CLI alike, exits 2 until `refresh` has run. Confirm with `pipecat context-hub status` before relying on either.
 
 `pipecat init` registers the hub's MCP server when it writes the agent guides, but not on this scaffold path — and MCP servers are read only at session start either way. Register it so later sessions have it:
