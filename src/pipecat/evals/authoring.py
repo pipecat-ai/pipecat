@@ -112,7 +112,7 @@ def normalized(text: str) -> str:
 
     So ``"five five five, one two three"`` and ``"555-123"`` compare equal.
     """
-    words = re.findall(r"[a-z0-9]+", text.lower())
+    words: list[str] = re.findall(r"[a-z0-9]+", text.lower())
     return "".join(_NUMBER_WORDS.get(w, w) for w in words)
 
 

@@ -236,7 +236,7 @@ def _tag_bot_segments(
     run_stt = stt.run_stt
     segments = 0
 
-    def tagged(frame: Frame, started_at: float) -> Frame:
+    def tagged(frame: Frame | None, started_at: float) -> Frame | None:
         if not isinstance(frame, TranscriptionFrame):
             return frame
         # Every field the frame was built with, so none is dropped.

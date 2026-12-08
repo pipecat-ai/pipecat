@@ -46,7 +46,7 @@ def _parse_user_block(user: Any, path: Path) -> tuple[bool, dict | None]:
     return True, speech
 
 
-def _parse_judge_block(judge: Any, path: Path) -> tuple[bool, dict | None, dict]:
+def _parse_judge_block(judge: Any, path: Path) -> tuple[bool, dict | list[dict] | None, dict]:
     """Parse the ``judge:`` block into (bot_audio, transcriber, eval-config)."""
     if judge is None:
         judge = {}

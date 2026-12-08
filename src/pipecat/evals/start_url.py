@@ -66,11 +66,11 @@ async def start_session(
                 if response.status >= 400:
                     detail = (await response.text())[:300]
                     raise EvalStartError(f"{url} answered {response.status}: {detail}")
-                body = await response.json(content_type=None)
+                answer = await response.json(content_type=None)
     except aiohttp.ClientError as e:
         raise EvalStartError(f"POST {url} failed: {e}") from e
-    ws_url = body.get("wsUrl") if isinstance(body, dict) else None
+    ws_url = answer.get("wsUrl") if isinstance(answer, dict) else None
     if not ws_url:
         raise EvalStartError(f"{url} answered without a wsUrl")
-    token = body.get("token")
+    token = answer.get("token")
     return ws_url, {"Authorization": f"Bearer {token}"} if token else {}
