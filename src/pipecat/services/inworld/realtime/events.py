@@ -82,20 +82,26 @@ class PCMAAudioFormat(AudioFormat):
 class TurnDetection(BaseModel):
     """Server-side voice activity detection configuration.
 
+    Inworld has retired "server_vad": it still accepts the type but runs
+    "semantic_vad" with "medium" eagerness instead, and ignores the four
+    tuning fields that belonged to it.
+
     Parameters:
-        type: Detection type. "server_vad" for standard VAD, "semantic_vad"
-            for semantic-based detection.
-        eagerness: How eagerly to detect end of turn, for "semantic_vad".
-            Options: "low", "medium", "high".
+        type: Detection type, "semantic_vad". "server_vad" is retired and
+            Inworld runs it as "semantic_vad" with "medium" eagerness.
+        eagerness: How eagerly to detect end of turn. Options: "low",
+            "medium", "high".
         create_response: Whether to automatically create a response on turn end.
         interrupt_response: Whether user speech interrupts the current response.
-        threshold: Speech detection cutoff (0.0-1.0), for "server_vad".
+        threshold: Speech detection cutoff (0.0-1.0). Belonged to "server_vad";
+            Inworld ignores it.
         prefix_padding_ms: Pre-speech audio retained before an utterance, in
-            milliseconds, for "server_vad".
+            milliseconds. Belonged to "server_vad"; Inworld ignores it.
         silence_duration_ms: Trailing silence required to finalize a turn, in
-            milliseconds, for "server_vad".
+            milliseconds. Belonged to "server_vad"; Inworld ignores it.
         idle_timeout_ms: Milliseconds without detected speech after which the
-            server emits an idle timeout, for "server_vad". 0 disables it.
+            server emits an idle timeout. Belonged to "server_vad"; Inworld
+            ignores it and never sends the timeout.
     """
 
     type: Literal["server_vad", "semantic_vad"] | None = "semantic_vad"
@@ -244,6 +250,10 @@ class TextGenerationConfig(BaseModel):
         max_new_tokens: Maximum tokens the model generates per response.
         frequency_penalty: Frequency penalty.
         presence_penalty: Presence penalty.
+        repetition_penalty: Repetition penalty.
+        stop_sequences: Strings that end generation when the model produces
+            them.
+        seed: Seed for sampling, for runs that should repeat.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -254,6 +264,9 @@ class TextGenerationConfig(BaseModel):
     max_new_tokens: int | None = Field(default=None, alias="maxNewTokens")
     frequency_penalty: float | None = Field(default=None, alias="frequencyPenalty")
     presence_penalty: float | None = Field(default=None, alias="presencePenalty")
+    repetition_penalty: float | None = Field(default=None, alias="repetitionPenalty")
+    stop_sequences: list[str] | None = Field(default=None, alias="stopSequences")
+    seed: int | None = None
 
 
 class SessionProperties(BaseModel):
@@ -606,8 +619,6 @@ class ConversationItemInputAudioTranscriptionDelta(ServerEvent):
 class InputAudioBufferSpeechStarted(ServerEvent):
     """Event indicating speech has started in the input audio buffer.
 
-    Only sent when turn_detection is "server_vad".
-
     Parameters:
         type: Event type, always "input_audio_buffer.speech_started".
         item_id: ID of the associated conversation item.
@@ -619,8 +630,6 @@ class InputAudioBufferSpeechStarted(ServerEvent):
 
 class InputAudioBufferSpeechStopped(ServerEvent):
     """Event indicating speech has stopped in the input audio buffer.
-
-    Only sent when turn_detection is "server_vad".
 
     Parameters:
         type: Event type, always "input_audio_buffer.speech_stopped".
