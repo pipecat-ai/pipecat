@@ -171,11 +171,17 @@ class LiveKitParams(TransportParams):
         video_out_max_bitrate: Maximum bitrate of the published video track, in bits
             per second, capped at ``video_out_framerate``. LiveKit chooses the encoding
             from the track resolution when unset.
+        room_options: Options for connecting to the room, such as ``rtc_config``
+            for the ICE transport type and ICE servers. ``ice_servers`` replace the
+            LiveKit server's own. The transport receives only subscribed tracks, so
+            with ``auto_subscribe=False`` it hears a participant only after
+            ``unmute_participant()``. Uses ``rtc.RoomOptions()`` when unset.
     """
 
     audio_in_user_tracks: bool = True
     audio_out_queue_size_ms: int = 1000
     video_out_max_bitrate: int | None = None
+    room_options: rtc.RoomOptions | None = None
 
 
 class LiveKitCallbacks(BaseModel):
@@ -340,7 +346,7 @@ class LiveKitTransportClient:
                 await self.room.connect(
                     self._url,
                     self._token,
-                    options=rtc.RoomOptions(auto_subscribe=True),
+                    options=self._params.room_options or rtc.RoomOptions(auto_subscribe=True),
                 )
                 self._participant_id = self.room.local_participant.identity
                 logger.info(f"Connected to {self._room_name} as {self._participant_id}")

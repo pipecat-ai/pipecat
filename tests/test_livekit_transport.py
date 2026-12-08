@@ -1616,6 +1616,62 @@ class TestLiveKitAudioOutQueueSize(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call.kwargs["queue_size_ms"], 200)
 
 
+@unittest.skipUnless(LIVEKIT_AVAILABLE, "livekit package not installed")
+class TestLiveKitRoomOptions(unittest.IsolatedAsyncioTestCase):
+    """``room_options`` is what the room connects with."""
+
+    async def _connect(self, params: LiveKitParams):
+        async def on_event(*args):
+            pass
+
+        callbacks = LiveKitCallbacks(**{name: on_event for name in LiveKitCallbacks.model_fields})
+        client = LiveKitTransportClient(
+            url="wss://test.livekit.cloud",
+            token="test-token",
+            room_name="test-room",
+            params=params,
+            callbacks=callbacks,
+            transport_name="test-transport",
+        )
+        room = MagicMock()
+        room.connect = AsyncMock()
+        room.disconnect = AsyncMock()
+        room.local_participant.identity = "bot"
+        room.local_participant.publish_track = AsyncMock()
+        room.remote_participants = {}
+        client._room = room
+        client._out_sample_rate = 16000
+        source = MagicMock()
+        source.aclose = AsyncMock()
+        with (
+            patch.object(rtc, "AudioSource", return_value=source),
+            patch.object(rtc.LocalAudioTrack, "create_audio_track"),
+        ):
+            try:
+                await client.connect()
+                room.connect.assert_awaited_once()
+                return room.connect.call_args.kwargs["options"]
+            finally:
+                await client.cleanup()
+
+    async def test_room_options_reach_room_connection(self):
+        room_options = rtc.RoomOptions(
+            rtc_config=rtc.RtcConfiguration(
+                ice_transport_type=rtc.IceTransportType.TRANSPORT_RELAY,
+                ice_servers=[rtc.IceServer(urls=["turn:turn.example.com:3478"])],
+            ),
+        )
+
+        options = await self._connect(LiveKitParams(room_options=room_options))
+
+        self.assertIs(options, room_options)
+
+    async def test_default_room_options_subscribe_automatically(self):
+        options = await self._connect(LiveKitParams())
+
+        self.assertEqual(options, rtc.RoomOptions(auto_subscribe=True))
+
+
 def _pcm(value: int, ms: int, sample_rate: int = 48000) -> bytes:
     """Constant-valued 16-bit mono PCM."""
     return np.full(sample_rate * ms // 1000, value, dtype=np.int16).tobytes()
