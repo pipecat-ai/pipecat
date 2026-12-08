@@ -94,10 +94,12 @@ class GoogleThinkingConfig(BaseModel):
             "low", "medium", and "high". Gemini 3 Pro accepts "low" and "high".
             If not provided, the flash models default to "medium" and Pro
             defaults to "high".
-            Note: Gemini 2.5 series must use thinking_budget instead.
+            gemini-2.5-flash and gemini-2.5-pro, which Google serves with
+            Gemini 3.5 Flash-Lite and Gemini 3.8 Flash, take a level too.
+            Note: the other Gemini 2.5 models must use thinking_budget instead.
         thinking_budget: Token budget for thinking, for the Gemini 2.5 series.
             -1 for dynamic thinking (model decides), 0 to disable thinking,
-            or a specific token count (e.g., 128-32768 for 2.5 Pro).
+            or a specific token count within the model's range.
             If not provided, most models today default to dynamic thinking.
             See https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking#gemini-2-5-and-earlier-models
             for default values and allowed ranges.
@@ -194,7 +196,9 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
             top_p: Top-p sampling parameter between 0.0 and 1.0.
             thinking: Thinking configuration with thinking_budget, thinking_level, and include_thoughts.
                 Used to control the model's internal "thinking" process used before generating a response.
-                Gemini 2.5 series models use thinking_budget; Gemini 3 models use thinking_level.
+                Gemini 2.5 series models use thinking_budget; Gemini 3 models, and the
+                gemini-2.5-flash and gemini-2.5-pro names Google serves with them, use
+                thinking_level.
                 If this is not provided, Pipecat sends the lowest thinking setting Google
                 documents for the model, for the fastest responses, and logs what it sent.
                 Models Pipecat doesn't list run at Google's default.
