@@ -471,7 +471,10 @@ class VonageClient:
             logger.error(f"Error connecting to Vonage session: {exc}")
             future = self._connecting_future
             self._connecting_future = None
-            future.cancel()
+            # a cancelled waiter cancels the future; exception() stops a "never retrieved" log
+            if not future.done():
+                future.set_exception(exc)
+                future.exception()
             raise exc
 
         logger.info(f"Connected to {self._session_id}")
