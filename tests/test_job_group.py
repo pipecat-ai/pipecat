@@ -23,11 +23,11 @@ from pipecat.pipeline.job_context import (
     JobParams,
     JobStatus,
 )
+from pipecat.pipeline.job_decorator import job
 from pipecat.registry import WorkerRegistry
 from pipecat.registry.types import WorkerReadyData
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.workers.base_worker import BaseWorker
-from pipecat.pipeline.job_decorator import job
 from pipecat.workers.runner import WorkerRunner
 
 
