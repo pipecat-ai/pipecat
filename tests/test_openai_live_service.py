@@ -247,6 +247,19 @@ async def test_no_voice_setting_leaves_the_choice_to_the_api():
 
 
 @pytest.mark.asyncio
+async def test_safety_identifier_is_sent_with_session_start():
+    """A safety identifier given to the service is sent with ``session.start``."""
+    service = OpenAILiveLLMService(api_key="test-key", safety_identifier="user-123")
+    recorder = _EventRecorder()
+    service.send_client_event = recorder
+
+    await service._handle_context(LLMContext([{"role": "system", "content": "Be brief."}]))
+
+    (start,) = recorder.of_type("session.start")
+    assert start["session"]["safety_identifier"] == "user-123"
+
+
+@pytest.mark.asyncio
 async def test_initial_session_update_responses_mode():
     """Responses settings map onto delegation.responses; tools/tool_choice come from the context."""
     delegation = OpenAILiveLLMService.ResponsesDelegation(

@@ -106,14 +106,10 @@ class OpenAILiveLLMSettings(LLMSettings):
             and as a source a later session can fork from. ``False`` by default
             at the API, and requires a project whose data policy permits
             persistence. Cannot be changed once the session has started.
-        safety_identifier: Stable identifier for the end user the session
-            serves, which OpenAI uses for safety monitoring and abuse
-            detection. Cannot be changed once the session has started.
     """
 
     voice: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     store: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    safety_identifier: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 @dataclass
@@ -295,6 +291,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         base_url: str = "wss://api.openai.com/v1/live/sessions",
         settings: Settings | None = None,
         delegation: ResponsesDelegation | ClientDelegation | None = None,
+        safety_identifier: str | None = None,
         **kwargs,
     ):
         """Initialize the OpenAI Live LLM service.
@@ -303,10 +300,13 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             api_key: OpenAI project API key.
             base_url: WebSocket base URL of the Live API.
             settings: Runtime-updatable settings. ``model``, ``voice``,
-                ``store``, ``safety_identifier`` and ``system_instruction``
-                are fixed once the session has started.
+                ``store`` and ``system_instruction`` are fixed once the
+                session has started.
             delegation: Where the model's delegated work runs. ``None`` selects
                 client delegation with no backend configured.
+            safety_identifier: Stable identifier for the end user the session
+                serves, which OpenAI uses for safety monitoring and abuse
+                detection. ``None`` sends none.
             **kwargs: Additional arguments passed to the parent LLMService.
         """
         default_settings = self.Settings(
@@ -323,7 +323,6 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             user_turn_completion_config=None,
             voice=None,
             store=None,
-            safety_identifier=None,
         )
         if settings is not None:
             default_settings.apply_update(settings)
@@ -345,6 +344,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         self.base_url = base_url
         self._session_model = session_model
         self._delegation = delegation
+        self._safety_identifier = safety_identifier
 
         self._websocket = None
         self._receive_task = None
@@ -612,7 +612,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             delegation=self._delegation_config(params["tools"], params["tool_choice"]),
             input=history or None,
             store=assert_given(self._settings.store),
-            safety_identifier=assert_given(self._settings.safety_identifier),
+            safety_identifier=self._safety_identifier,
         )
         self._sent_tools_snapshot = self._tools_snapshot(params)
         self._needs_session_config = False
