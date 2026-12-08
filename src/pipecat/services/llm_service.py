@@ -645,7 +645,7 @@ class LLMService(AIService, Generic[TAdapter]):
             True if this service reports TTFAT.
         """
         if self._reports_ttfat is None:
-            self._reports_ttfat = not self.service_metadata_frame().is_realtime_service
+            self._reports_ttfat = not self.service_metadata_frame().answers_in_audio
         return self._reports_ttfat
 
     @property
@@ -740,14 +740,12 @@ class LLMService(AIService, Generic[TAdapter]):
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """The metadata frame this LLM service broadcasts at start.
 
-        The base returns a plain (non-realtime) frame; realtime
+        The base returns a plain frame, for a cascade LLM. Realtime
         (speech-to-speech) subclasses override this to set
         ``is_realtime_service=True`` and, when their turns are provider-driven,
         recommend ``ExternalUserTurnStrategies`` via ``user_turn_strategies``.
-
-        Mostly here for conceptual consistency — today only realtime services
-        need to override it — but it's a natural placeholder for future
-        LLM-service metadata.
+        A subclass that hears the user's audio itself and is otherwise a
+        cascade LLM sets ``is_audio_input_service=True``.
         """
         return LLMServiceMetadataFrame(service_name=self.name)
 

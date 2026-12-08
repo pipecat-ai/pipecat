@@ -3707,8 +3707,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         # has no back-ref — the assistant writes its own message on
         # LLMFullResponseEndFrame, so it doesn't need to call back.
         self.assertIs(pair.assistant()._paired_user_aggregator, pair.user())
-        self.assertTrue(pair.user()._realtime_service_mode)
-        self.assertTrue(pair.assistant()._realtime_service_mode)
+        self.assertTrue(pair.user()._llm_hears_user_audio)
+        self.assertTrue(pair.user()._llm_keeps_own_conversation_history)
+        self.assertTrue(pair.assistant()._llm_hears_user_audio)
 
     async def test_pair_defaults_to_auto_mode(self):
         # Default: realtime_service_mode is auto-configured (None), and the
@@ -3718,6 +3719,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertIs(pair.assistant()._paired_user_aggregator, pair.user())
         self.assertIsNone(pair.user()._realtime_service_mode)
         self.assertIsNone(pair.assistant()._realtime_service_mode)
+        self.assertFalse(pair.user()._llm_hears_user_audio)
+        self.assertFalse(pair.user()._llm_keeps_own_conversation_history)
+        self.assertFalse(pair.assistant()._llm_hears_user_audio)
 
     async def test_realtime_strategy_mutations_with_defaults(self):
         # With realtime_service_mode explicitly enabled, the init-time
@@ -3881,6 +3885,75 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.get_messages(), [message])
         self.assertTrue(any(isinstance(f, LLMContextFrame) for f in up_frames))
 
+    async def test_audio_input_metadata_turns_on_late_transcript_handling_alone(self):
+        _, pair = self._build_pair()
+        user = pair.user()
+
+        await run_test(
+            Pipeline([pair.user(), pair.assistant()]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                )
+            ],
+        )
+
+        self.assertTrue(user._llm_hears_user_audio)
+        self.assertFalse(user._llm_keeps_own_conversation_history)
+        self.assertTrue(pair.assistant()._llm_hears_user_audio)
+        strategies = user._user_turn_controller._user_turn_strategies
+        for s in strategies.start:
+            self.assertNotIsInstance(s, TranscriptionUserTurnStartStrategy)
+        for s in strategies.stop:
+            if hasattr(s, "wait_for_transcript"):
+                self.assertFalse(s.wait_for_transcript)
+
+    async def test_an_audio_input_service_gets_the_user_message_when_its_response_starts(self):
+        context, pair = self._build_pair()
+
+        await run_test(
+            Pipeline([pair.user(), pair.assistant()]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                ),
+                TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
+                SleepFrame(),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Hi there!"),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+            ],
+        )
+
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context.get_messages()],
+            [("user", "Hello!"), ("assistant", "Hi there!")],
+        )
+
+    async def test_an_audio_input_service_has_its_context_edits_applied_at_once(self):
+        context, pair = self._build_pair()
+        context.add_message({"role": "user", "content": "Hello."})
+        fresh = {"role": "developer", "content": "Start over."}
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        down_frames, _ = await run_test(
+            Pipeline([pair.user()]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                ),
+                LLMMessagesUpdateFrame(messages=[fresh]),
+                LLMMessagesTransformFrame(transform=lambda messages: [*messages, note]),
+                LLMMessagesAppendFrame(messages=[{"role": "user", "content": "Hi."}], run_llm=True),
+            ],
+        )
+
+        edits = (LLMMessagesAppendFrame, LLMMessagesUpdateFrame, LLMMessagesTransformFrame)
+        self.assertFalse(any(isinstance(f, edits) for f in down_frames))
+        self.assertEqual(len([f for f in down_frames if isinstance(f, LLMContextFrame)]), 1)
+        self.assertEqual(context.get_messages(), [fresh, note, {"role": "user", "content": "Hi."}])
+
     async def test_interruption_writes_assistant_immediately(self):
         _, pair = self._build_pair(realtime_service_mode=True)
         user, assistant = pair
@@ -3961,8 +4034,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
         ]
         await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        self.assertTrue(user._realtime_service_mode)
-        self.assertTrue(pair.assistant()._realtime_service_mode)
+        self.assertTrue(user._llm_hears_user_audio)
+        self.assertTrue(user._llm_keeps_own_conversation_history)
+        self.assertTrue(pair.assistant()._llm_hears_user_audio)
         self.assertTrue(user._realtime_metadata_handled)
         strategies = user._user_turn_controller._user_turn_strategies
         for s in strategies.start:
@@ -3998,7 +4072,8 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             ),
         ]
         await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        self.assertFalse(pair.user()._realtime_service_mode)
+        self.assertFalse(pair.user()._llm_hears_user_audio)
+        self.assertFalse(pair.user()._llm_keeps_own_conversation_history)
         strategies = pair.user()._user_turn_controller._user_turn_strategies
         self.assertIsInstance(strategies.start[0], ExternalUserTurnStartStrategy)
         self.assertIsInstance(strategies.stop[0], ExternalUserTurnStopStrategy)

@@ -2307,12 +2307,57 @@ class STTMetadataFrame(ServiceMetadataFrame):
 class LLMServiceMetadataFrame(ServiceMetadataFrame):
     """Metadata broadcast by an LLM service at pipeline start.
 
+    An LLM service says which kind it is with ``is_realtime_service`` or
+    ``is_audio_input_service``. A cascade LLM, which takes the user's turn as
+    text from the ``LLMContext``, sets neither. The properties say what a
+    kind implies.
+
     Parameters:
         is_realtime_service: Whether the broadcasting service is a realtime
             (speech-to-speech) LLM service.
+        is_audio_input_service: Whether the broadcasting service is an
+            audio-input LLM service: it hears the user's audio itself, in
+            place of an STT service, and is otherwise a cascade LLM. It reads
+            the ``LLMContext`` each time it runs, and it answers in text.
     """
 
+    # The two flags name kinds of service, so at most one is set, and the
+    # properties below derive what a kind implies. The kinds are flags, with
+    # no flag of its own for each characteristic, because is_realtime_service
+    # is older than the distinction between its characteristics.
     is_realtime_service: bool = False
+    is_audio_input_service: bool = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.is_realtime_service and self.is_audio_input_service:
+            raise ValueError(
+                "An LLM service is a realtime service or an audio-input service, not both"
+            )
+
+    @property
+    def hears_user_audio(self) -> bool:
+        """Whether the service hears the user's audio itself.
+
+        The user's transcript then comes from the LLM service, and can arrive
+        after the user's turn has ended.
+        """
+        return self.is_realtime_service or self.is_audio_input_service
+
+    @property
+    def keeps_own_conversation_history(self) -> bool:
+        """Whether the service's provider keeps its own copy of the conversation.
+
+        Such a service starts its session from the ``LLMContext`` and the
+        provider keeps the conversation from there. Other services read the
+        ``LLMContext`` each time they run.
+        """
+        return self.is_realtime_service
+
+    @property
+    def answers_in_audio(self) -> bool:
+        """Whether the service answers in audio, where other services answer in text."""
+        return self.is_realtime_service
 
 
 @dataclass

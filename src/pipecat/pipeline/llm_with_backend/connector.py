@@ -61,9 +61,10 @@ class ConnectorContext:
 
     Parameters:
         backend_name: Name of the backend worker, local or registered elsewhere.
-        frontend_is_realtime: Whether the frontend is a speech-to-speech
-            service, whose context can lag the audio, which changes how a
-            delegation words its request.
+        frontend_is_realtime: Whether the frontend hears the user's audio
+            itself, as a realtime or an audio-input service does. Its context
+            can then lag the audio, which changes how a delegation words its
+            request.
     """
 
     backend_name: str

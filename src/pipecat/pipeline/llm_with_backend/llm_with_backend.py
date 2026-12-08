@@ -95,7 +95,7 @@ class LLMWithBackend(Pipeline):
         self._frontend = frontend
         self._backend = backend
         self._connector = connector or BackendConnector()
-        frontend_is_realtime = frontend.service_metadata_frame().is_realtime_service
+        frontend_is_realtime = frontend.service_metadata_frame().hears_user_audio
         self._connector.bind(
             ConnectorContext(
                 backend_name=backend if isinstance(backend, str) else backend.name,

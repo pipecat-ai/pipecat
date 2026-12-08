@@ -112,6 +112,13 @@ class _RealtimeFrontend(_TextFrontend):
         return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
 
 
+class _AudioInputFrontend(_TextFrontend):
+    """A frontend that announces itself as hearing the user's audio and answering in text."""
+
+    def service_metadata_frame(self) -> LLMServiceMetadataFrame:
+        return LLMServiceMetadataFrame(service_name=self.name, is_audio_input_service=True)
+
+
 class _DelegatingFrontend(_TextFrontend):
     """A text frontend that calls ``delegate`` on its first context frame."""
 
@@ -1387,10 +1394,11 @@ async def test_turn_completion_turned_on_after_an_early_delegation_is_left_alone
     assert "".join(_texts(down)).strip() == "You're welcome."
 
 
-def test_predictive_delegation_needs_a_text_frontend():
+@pytest.mark.parametrize("frontend_class", [_RealtimeFrontend, _AudioInputFrontend])
+def test_predictive_delegation_needs_a_text_frontend(frontend_class):
     with pytest.raises(ValueError, match="text frontend"):
         LLMWithBackend(
-            frontend=_RealtimeFrontend(),
+            frontend=frontend_class(),
             backend="backend",
             connector=BackendConnector(request_strategy=ExplicitBackendRequestStrategy()),
             predictive_delegation=PredictiveDelegation(_ScriptedClassifier(after=0.0)),

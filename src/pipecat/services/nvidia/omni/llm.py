@@ -142,11 +142,11 @@ class NvidiaOmniLLMService(NvidiaLLMService):
     streaming, reasoning frames, and metrics behave as in ``NvidiaLLMService``.
     Media placed in the context is sent in either mode.
 
-    In audio input mode the service behaves like a realtime service that still
-    needs a TTS. It:
+    In audio input mode the service is an audio-input LLM service: it hears
+    the user's audio itself, and is otherwise a cascade LLM. It:
 
-    - announces itself as a realtime service, which switches the user
-      aggregator into realtime mode
+    - announces itself as an audio-input service, so the user aggregator
+      writes the user's turn to the context once its transcript arrives
     - buffers the user's audio between turn boundaries
     - answers a spoken turn once it ends, after any turn still running
     - answers the speech of a turn interrupted before Omni transcribed it
@@ -160,7 +160,7 @@ class NvidiaOmniLLMService(NvidiaLLMService):
     messages, and typed user input, still start a completion, so the
     ``LLMRunFrame`` greeting pattern works in both modes.
 
-    As with other realtime services, the user's text is only known once the
+    As with realtime services, the user's text is only known once the
     transcript arrives, so read it from ``on_user_turn_message_added`` rather
     than ``on_user_turn_stopped``::
 
@@ -277,18 +277,19 @@ class NvidiaOmniLLMService(NvidiaLLMService):
         )
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
-        """Announce the service as realtime when it accepts audio input.
+        """Announce the service as an audio-input service when it accepts audio input.
 
         With audio input, the user's turn is only known once the model has
-        transcribed it. Realtime mode makes the user aggregator write it when
-        the assistant response starts, by which point the transcript is known.
+        transcribed it. For an audio-input service the user aggregator writes
+        it when the assistant response starts, by which point the transcript
+        is known.
 
         Returns:
             The metadata frame broadcast at pipeline start.
         """
         if not self._audio_input:
             return super().service_metadata_frame()
-        return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, is_audio_input_service=True)
 
     async def start(self, frame: StartFrame):
         """Start the service.
