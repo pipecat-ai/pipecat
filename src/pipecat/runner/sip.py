@@ -64,7 +64,7 @@ Environment variables:
   sends every call through its registrar, on the connection the registration
   keeps alive, so the far end sees the registrar's address; an unregistered
   one calls the host in the address dialled.
-- SIP_RTP_TIMEOUT (optional) - Seconds without received RTP after which a
+- SIP_RTP_TIMEOUT (optional) - Seconds without received audio after which a
   call is closed as dead, so a hang-up that never arrives does not leave the
   session running; default 30, 0 turns it off.
 - SIP_AUDIO_CODECS (optional) - Comma-separated codec preference list by

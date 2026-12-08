@@ -583,7 +583,7 @@ async def test_sip_attended_transfer_setup_failure_leaves_active_call_alone():
 @pytest.mark.asyncio
 async def test_transfer_close_reports_transferred_reason():
     # A completed transfer closes the active call; the connection flags it from the
-    # stack's close reason, so the transport reports reason "transferred" for a bot
+    # call's close cause, so the transport reports reason "transferred" for a bot
     # to tell it apart from a hangup. The internal flag is not leaked downstream.
     transport, connection = make_transport()
     recorded = record_events(transport, ["on_dialin_stopped"])
@@ -600,7 +600,7 @@ async def test_transfer_close_reports_transferred_reason():
 @pytest.mark.asyncio
 async def test_hangup_during_transfer_not_reported_as_transferred():
     # A caller hangup racing an in-flight REFER closes with a normal reason (the
-    # connection flags only the stack's transfer-success reason), so it is reported
+    # connection flags only a transferred close cause), so it is reported
     # as the hangup — the pre-set-flag race that mislabeled it is gone.
     transport, connection = make_transport()
     recorded = record_events(transport, ["on_dialin_stopped"])

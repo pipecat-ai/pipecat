@@ -118,12 +118,6 @@ _STDLIB_LOG_LEVELS = {
     "error": logging.ERROR,
 }
 
-# The exact close reason baresip reports on the leg it transferred away when a
-# REFER (blind or with Replaces) it sent completes — mirrors baresip-python's
-# ``Call._TRANSFER_SUCCESS`` (its own spelling). Distinguishes a transfer from a
-# hangup on the close, so the flag that requests a transfer need not be trusted
-# across the close race.
-_TRANSFER_CLOSE_REASON = "Call transfered"
 # The close reason reported when a call's audio received nothing for
 # ``rtp_timeout`` seconds.
 RTP_TIMEOUT_CLOSE_REASON = "rtp timeout"
@@ -1586,7 +1580,7 @@ class SIPConnection(BaseObject):
             payload = self._call_payload(
                 reason=reason,
                 established=self._call_established,
-                transferred=reason == _TRANSFER_CLOSE_REASON,
+                transferred=call.close_cause is CloseCause.TRANSFERRED,
             )
             self._detach_call()
             self._emit("call_closed", payload)

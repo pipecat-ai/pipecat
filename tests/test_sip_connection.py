@@ -717,10 +717,9 @@ async def test_call_closed_by_the_rtp_timeout_reports_rtp_timeout(env):
 
 
 @pytest.mark.asyncio
-async def test_call_closed_flags_transfer_from_reason(env):
-    # The connection derives a `transferred` flag from the stack's exact
-    # transfer-success close reason, so a completed transfer (blind or Replaces)
-    # is told apart from a hangup on the close.
+async def test_call_closed_flags_transfer_from_close_cause(env):
+    # A completed transfer (blind or Replaces) is told apart from a hangup by
+    # the call's close cause.
     connection = make_connection()
     await connection.connect()
     call = make_fake_call()
@@ -730,6 +729,7 @@ async def test_call_closed_flags_transfer_from_reason(env):
     await connection.dial("sip:9196@example.com")
     listener = call.listeners[0]
 
+    call.close_cause = CloseCause.TRANSFERRED
     listener(StackEvent(event=Event.CALL_CLOSED, call=call.handle, text="Call transfered"))
     await asyncio.wait_for(closed.wait(), EVENT_TIMEOUT)
     assert closed_payloads[0]["reason"] == "Call transfered"

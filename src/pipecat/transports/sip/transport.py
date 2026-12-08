@@ -1104,8 +1104,8 @@ class SIPTransport(BaseTransport):
         if stats is not None:
             await self._call_event_handler("on_call_quality_stats", stats)
         # A completed transfer (blind REFER or attended Replaces) closes the
-        # active call by protocol; the connection flags it from the stack's close
-        # reason, so report "transferred" to distinguish it from a hangup — and a
+        # active call by protocol; the connection flags it from the call's close
+        # cause, so report "transferred" to distinguish it from a hangup — and a
         # caller hangup racing the REFER is correctly not flagged.
         transferred = bool(data.get("transferred"))
         if data.get("direction") == "in":
