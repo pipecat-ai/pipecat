@@ -294,12 +294,18 @@ def simulation_scenario(draft: dict, *, name: str) -> dict:
 
 
 def render_scenario_file(
-    file_name: str, scenarios: list[dict], *, source: str, notes: Sequence[str] = ()
+    file_name: str,
+    scenarios: list[dict],
+    *,
+    source: str,
+    notes: Sequence[str] = (),
+    blocks: dict | None = None,
 ) -> str:
     """Render a scenario file's YAML, headed by a draft notice naming its source.
 
     ``notes`` are checks the draft still failed; each heads the file as a line
-    to review.
+    to review. ``blocks`` (``judge:``, ``user:``, ``simulator:``) go at the
+    file's top level, so every scenario in it uses them.
     """
     header = (
         f"# Drafted by `pipecat eval convert` from {source}.\n"
@@ -308,7 +314,7 @@ def render_scenario_file(
     for note in notes:
         header += f"# REVIEW: {note}\n"
     body = yaml.safe_dump(
-        {"name": file_name, "scenarios": scenarios},
+        {"name": file_name, **(blocks or {}), "scenarios": scenarios},
         sort_keys=False,
         allow_unicode=True,
         width=100,
@@ -666,13 +672,32 @@ def recording_check(messages: list[dict], judge: dict | None, focus: str | None)
     return check
 
 
-def judge_block(judge_config: str | Path | None) -> dict | None:
-    """The ``judge:`` block of a scenario file (top level, else its first scenario's)."""
+# The blocks a drafted file takes from ``--judge-config``, so it runs with the
+# judge and caller that checked it.
+CONFIG_BLOCKS = ("judge", "user", "simulator")
+
+
+def config_blocks(judge_config: str | Path | None) -> dict:
+    """The ``judge:``, ``user:`` and ``simulator:`` blocks of a scenario file.
+
+    Each from the top level, else the file's first scenario that has it; a
+    block the file doesn't have is left out.
+    """
     if judge_config is None:
-        return None
+        return {}
     data = _load_mapping(Path(judge_config))
     candidates = [data] + [e for e in data.get("scenarios") or [] if isinstance(e, dict)]
-    return next((c["judge"] for c in candidates if isinstance(c.get("judge"), dict)), None)
+    blocks = {}
+    for key in CONFIG_BLOCKS:
+        found = next((c[key] for c in candidates if isinstance(c.get(key), dict)), None)
+        if found is not None:
+            blocks[key] = found
+    return blocks
+
+
+def judge_block(judge_config: str | Path | None) -> dict | None:
+    """The ``judge:`` block of a scenario file (top level, else its first scenario's)."""
+    return config_blocks(judge_config).get("judge")
 
 
 def file_name_for(output: Path) -> str:
@@ -693,6 +718,7 @@ async def draft_scenario_file(
     llm: LLMService[Any],
     judge: dict | None = None,
     check_recording: bool = False,
+    blocks: dict | None = None,
 ) -> Path:
     """Draft a scenario file from a conversation file and write it.
 
@@ -710,6 +736,10 @@ async def draft_scenario_file(
             (:func:`recording_check`); ``None`` for the default judge.
         check_recording: Judge the recording against each simulation draft,
             redrafting one the recording doesn't fail (or pass) as it should.
+        blocks: ``judge:``, ``user:`` and ``simulator:`` blocks (e.g.
+            :func:`config_blocks` of ``--judge-config``) for the file's top
+            level, so it runs with the judge that drafted and checked it;
+            ``simulator:`` only when a simulation is drafted.
 
     Returns:
         The written path.
@@ -738,8 +768,11 @@ async def draft_scenario_file(
         draft = await draft_simulation(llm, turns, focus, check)
         notes += [f"simulation: {problem}" for problem in draft.get("review", [])]
         scenarios.append(simulation_scenario(draft, name=SIMULATION_NAME))
+    blocks = dict(blocks or {})
+    if "simulation" not in kinds:
+        blocks.pop("simulator", None)
     text = render_scenario_file(
-        file_name_for(output), scenarios, source=str(conversation), notes=notes
+        file_name_for(output), scenarios, source=str(conversation), notes=notes, blocks=blocks
     )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text, encoding="utf-8")

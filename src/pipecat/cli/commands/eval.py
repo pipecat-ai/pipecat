@@ -41,11 +41,11 @@ from pipecat.evals import services as eval_services
 from pipecat.evals.authoring import (
     KINDS,
     DraftError,
+    config_blocks,
     conversation_turns,
     draft_scenario_file,
     drafting_llm,
     is_conversation_file,
-    judge_block,
     load_conversation,
     repro_path,
 )
@@ -1813,7 +1813,7 @@ def _convert_conversation_json(
         raise typer.BadParameter(str(e), param_hint=conversation_hint)
     try:
         llm = drafting_llm(judge_config)
-        judge = judge_block(judge_config)
+        blocks = config_blocks(judge_config)
     except (ValueError, OSError, ImportError, AttributeError) as e:
         raise typer.BadParameter(str(e), param_hint="--judge-config")
 
@@ -1825,8 +1825,9 @@ def _convert_conversation_json(
                 kinds=kinds,
                 focus=focus,
                 llm=llm,
-                judge=judge,
+                judge=blocks.get("judge"),
                 check_recording=check,
+                blocks=blocks,
             )
         )
     except DraftError as e:
@@ -1908,7 +1909,9 @@ def convert_cmd(
         None,
         "--judge-config",
         help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
-        "assertions (default: the default judge's local Ollama model, reasoning on).",
+        "assertions and whose judge checks them; its judge:, user: and simulator: blocks "
+        "go into the drafted file, so it runs with them (default: the default judge's "
+        "local Ollama model, reasoning on, and no blocks).",
     ),
     no_check: bool = typer.Option(
         False,
