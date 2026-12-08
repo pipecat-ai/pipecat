@@ -20,6 +20,8 @@ user:
 
 judge:
   modality: audio
+  eval:
+    factory: eval_services.judge
   transcription:
     factory: eval_services.transcriber
     language: ms

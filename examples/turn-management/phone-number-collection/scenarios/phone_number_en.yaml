@@ -17,9 +17,11 @@ user:
 
 judge:
   modality: audio
+  eval:
+    factory: eval_services.judge
   transcription:
-    service: moonshine
-    model: small-streaming
+    factory: eval_services.transcriber
+    language: en
 
 scenarios:
   # The whole number in one go. Every turn setup should pass this one.

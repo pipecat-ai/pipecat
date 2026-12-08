@@ -61,9 +61,10 @@ Malay with English digits. A pause is its own turn, and the bot must stay quiet
 through it. Each scenario passes when the bot saves the right number with
 `record_phone_number`.
 
-The caller's voice is Deepgram Flux TTS (`eval_services.voice`), and the bot's
-Malay replies are transcribed by Nova-3 (`eval_services.transcriber`). The judge
-is the default local Ollama model (`gemma4:12b`).
+The evals run on hosted services only: the caller's voice is Deepgram Flux TTS
+(`eval_services.voice`), the bot's replies are transcribed by Deepgram Nova-3
+(`eval_services.transcriber`), and Claude Haiku 5.5 judges them
+(`eval_services.judge`).
 
 Synthetic callers pause in clean silence and read with even intonation. Real
 callers don't, so add recordings of real callers with a turn's `audio:` key
