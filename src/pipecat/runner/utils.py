@@ -565,26 +565,77 @@ def _default_transport_params(transport_key: str) -> Any:
         from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 
         params_class = FastAPIWebsocketParams
+    elif transport_key == "moq":
+        from pipecat.transports.moq.transport import MOQParams
+
+        params_class = MOQParams
     return params_class(audio_in_enabled=True, audio_out_enabled=True)
 
 
-def _get_transport_params(transport_key: str, transport_params: dict[str, Callable] | None) -> Any:
+# The settings every transport's parameters share, which create_transport() applies
+# on top of whichever transport a session uses. video_out_bitrate is deprecated in
+# favor of provider-specific settings, so it isn't one of them.
+_TRANSPORT_OVERRIDE_FIELDS = frozenset(TransportParams.model_fields) - {"video_out_bitrate"}
+
+
+def _check_transport_overrides(overrides: dict[str, Any]) -> None:
+    """Raise when an override names a field outside the shared transport settings.
+
+    Raises:
+        ValueError: If any override isn't a shared ``TransportParams`` field.
+    """
+    unknown = sorted(set(overrides) - _TRANSPORT_OVERRIDE_FIELDS)
+    if unknown:
+        raise ValueError(
+            f"Unknown transport setting(s) for create_transport(): {', '.join(unknown)}. "
+            "It takes TransportParams fields; set transport-specific ones in transport_params."
+        )
+
+
+def _apply_transport_overrides(params: Any, overrides: dict[str, Any] | None) -> Any:
+    """Apply ``overrides`` to transport parameters, validated by their own class.
+
+    The parameters are rebuilt rather than assigned to, so the class's
+    validators check the result.
+
+    Args:
+        params: The transport parameters to start from.
+        overrides: Shared ``TransportParams`` fields and their values.
+
+    Returns:
+        New parameters of the same class, or ``params`` when there are no overrides.
+    """
+    if not overrides:
+        return params
+    values = {name: getattr(params, name) for name in params.model_fields_set}
+    values.update(overrides)
+    return type(params).model_validate(values)
+
+
+def _get_transport_params(
+    transport_key: str,
+    transport_params: dict[str, Callable] | None,
+    overrides: dict[str, Any] | None = None,
+) -> Any:
     """Get transport parameters from factory function.
 
     Args:
         transport_key: The transport key to look up
         transport_params: Dict mapping transport names to parameter factory
             functions, or None for audio in and out on every transport.
+        overrides: Shared ``TransportParams`` fields applied on top of the
+            parameters.
 
     Returns:
         Transport parameters from the factory function
 
     Raises:
-        ValueError: If transport key is missing from transport_params
+        ValueError: If transport key is missing from transport_params, or an
+            override value is invalid.
     """
     if transport_params is None:
         logger.debug(f"Using default audio transport params for {transport_key}")
-        return _default_transport_params(transport_key)
+        return _apply_transport_overrides(_default_transport_params(transport_key), overrides)
     if transport_key not in transport_params:
         raise ValueError(
             f"Missing transport params for '{transport_key}'. "
@@ -593,10 +644,12 @@ def _get_transport_params(transport_key: str, transport_params: dict[str, Callab
 
     params = transport_params[transport_key]()
     logger.debug(f"Using transport params for {transport_key}")
-    return params
+    return _apply_transport_overrides(params, overrides)
 
 
-def _get_eval_transport_params(transport_params: dict[str, Callable] | None) -> Any:
+def _get_eval_transport_params(
+    transport_params: dict[str, Callable] | None, overrides: dict[str, Any] | None = None
+) -> Any:
     """Get the eval transport's parameters, with its serializer defaulted.
 
     Defaulting the serializer to ``EvalSerializer`` means a bot only has to opt
@@ -609,7 +662,7 @@ def _get_eval_transport_params(transport_params: dict[str, Callable] | None) -> 
     from pipecat.evals.serializer import EvalSerializer
     from pipecat.evals.transport import EvalTransportParams
 
-    params = _get_transport_params("eval", transport_params)
+    params = _get_transport_params("eval", transport_params, overrides)
     if not isinstance(params, EvalTransportParams):
         raise ValueError(
             "Eval transport params must be an EvalTransportParams instance. "
@@ -752,9 +805,11 @@ def _sip_account_available(runner_args: Any) -> bool:
 
 
 def _create_sip_transport(
-    runner_args: SIPRunnerArguments, transport_params: dict[str, Callable] | None
+    runner_args: SIPRunnerArguments,
+    transport_params: dict[str, Callable] | None,
+    overrides: dict[str, Any] | None = None,
 ) -> BaseTransport:
-    params = _get_transport_params("sip", transport_params)
+    params = _get_transport_params("sip", transport_params, overrides)
 
     from pipecat.transports.sip.connection import SIPConnection
     from pipecat.transports.sip.transport import SIPTransport
@@ -783,13 +838,21 @@ def _create_sip_transport(
 
 
 async def create_transport(
-    runner_args: Any, transport_params: dict[str, Callable] | None = None
+    runner_args: Any,
+    transport_params: dict[str, Callable] | None = None,
+    **overrides: Any,
 ) -> BaseTransport:
     """Create a transport from runner arguments using factory functions.
 
-    ``transport_params`` maps transport names to functions that build each
-    transport's parameters. Leave it out for audio in and out on every
-    transport, with each transport's own parameter class.
+    The runner arguments decide the transport, so one bot serves every
+    transport the runner or Pipecat Cloud starts it with. Without
+    ``transport_params``, each transport gets its own parameter class with
+    audio in and out enabled. Keyword arguments set any ``TransportParams``
+    field on top of that, on whichever transport the session uses: a noise
+    filter, video input or output. ``transport_params`` maps transport names to
+    functions that build each transport's parameters, for transport-specific
+    settings; it must then name every transport the bot runs on, and keyword
+    arguments still apply on top.
 
     SIP needs no transport-specific arguments from the bot. Plain
     ``RunnerArguments`` whose body carries a ``sip_client`` block (a Daily
@@ -807,18 +870,31 @@ async def create_transport(
             Keys should be: "daily", "webrtc", "twilio", "telnyx", "plivo", "exotel"
             Values should be functions that return transport parameters when called.
             When None, every transport gets audio in and out enabled.
+        **overrides: ``TransportParams`` fields to set on the transport's
+            parameters, such as ``audio_in_filter`` or ``video_in_enabled``.
+            Filters and mixers are objects a session owns, so create them in
+            ``bot()`` for each call rather than once at module level.
 
     Returns:
         Configured transport instance.
 
     Raises:
-        ValueError: If transport key is missing from transport_params or runner_args type is unsupported.
+        ValueError: If transport key is missing from transport_params, runner_args
+            type is unsupported, or an override names an unknown field or has an
+            invalid value.
         ImportError: If required dependencies are not installed.
 
     Example::
 
         # Audio in and out on every transport:
         transport = await create_transport(runner_args)
+
+        # The same, with noise reduction and video input on every transport:
+        transport = await create_transport(
+            runner_args,
+            audio_in_filter=krisp_viva_filter_if_available(),
+            video_in_enabled=True,
+        )
 
         # Or per-transport parameters:
         transport_params = {
@@ -858,9 +934,11 @@ async def create_transport(
 
         transport = await create_transport(runner_args, transport_params)
     """
+    _check_transport_overrides(overrides)
+
     # Create transport based on runner args type
     if isinstance(runner_args, DailyRunnerArguments):
-        params = _get_transport_params("daily", transport_params)
+        params = _get_transport_params("daily", transport_params, overrides)
 
         # Transparently wire PSTN dial-in (no-op when body has none).
         _maybe_apply_daily_dialin(params, runner_args.body)
@@ -875,7 +953,7 @@ async def create_transport(
         )
 
     elif isinstance(runner_args, SmallWebRTCRunnerArguments):
-        params = _get_transport_params("webrtc", transport_params)
+        params = _get_transport_params("webrtc", transport_params, overrides)
 
         from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
@@ -886,7 +964,7 @@ async def create_transport(
 
     elif isinstance(runner_args, WebSocketRunnerArguments):
         if runner_args.transport_type == "websocket":
-            params = _get_transport_params("websocket", transport_params)
+            params = _get_transport_params("websocket", transport_params, overrides)
             from pipecat.transports.websocket.fastapi import FastAPIWebsocketTransport
 
             return FastAPIWebsocketTransport(websocket=runner_args.websocket, params=params)
@@ -905,18 +983,18 @@ async def create_transport(
 
             return EvalFastAPIWebsocketTransport(
                 runner_args.websocket,
-                _get_eval_transport_params(transport_params),
+                _get_eval_transport_params(transport_params, overrides),
                 EvalConnectionFlags.model_validate(call_data.body),
             )
 
-        params = _get_transport_params(transport_type, transport_params)
+        params = _get_transport_params(transport_type, transport_params, overrides)
 
         # Create telephony transport with pre-parsed data
         return await _create_telephony_transport(
             runner_args.websocket, params, transport_type, call_data
         )
     elif isinstance(runner_args, LiveKitRunnerArguments):
-        params = _get_transport_params("livekit", transport_params)
+        params = _get_transport_params("livekit", transport_params, overrides)
 
         from pipecat.transports.livekit.transport import LiveKitTransport
 
@@ -934,7 +1012,7 @@ async def create_transport(
         # audio input.
         from pipecat.evals.transport import EvalTransport
 
-        params = _get_eval_transport_params(transport_params)
+        params = _get_eval_transport_params(transport_params, overrides)
 
         # EvalTransport handles the eval-only behavior: the virtual mic, skip-TTS
         # before an on-connect greeting, and audio capture/recording.
@@ -944,7 +1022,7 @@ async def create_transport(
             port=runner_args.port,
         )
     elif isinstance(runner_args, SIPRunnerArguments):
-        return _create_sip_transport(runner_args, transport_params)
+        return _create_sip_transport(runner_args, transport_params, overrides)
     elif isinstance(runner_args, VonageRunnerArguments):
         from pipecat.transports.vonage.video_connector import (
             VonageVideoConnectorTransport,
@@ -964,6 +1042,7 @@ async def create_transport(
                 **webrtc_params.model_dump(),
                 video_in_auto_subscribe=True,
             )
+        params = _apply_transport_overrides(params, overrides)
 
         return VonageVideoConnectorTransport(
             runner_args.application_id,
@@ -972,13 +1051,15 @@ async def create_transport(
             params=params,
         )
     elif isinstance(runner_args, MOQRunnerArguments):
-        params = _get_transport_params("moq", transport_params)
+        params = _get_transport_params("moq", transport_params, overrides)
 
         from pipecat.transports.moq.transport import MOQParams, MOQTransport
 
-        # Convert TransportParams to MOQParams if needed, applying runner args
+        # Convert TransportParams to MOQParams if needed, applying runner args.
+        # Only the fields that were set carry over, so MOQParams keeps its own
+        # defaults, such as its sample rates, for the rest.
         if not isinstance(params, MOQParams):
-            params = MOQParams(**params.model_dump())
+            params = MOQParams(**params.model_dump(exclude_unset=True))
         if runner_args.relay_url is not None:
             params.relay_url = runner_args.relay_url
         params.verify_ssl = runner_args.verify_ssl
@@ -1024,6 +1105,8 @@ async def create_transport(
 
         async with aiohttp.ClientSession() as session:
             config = await configure(session, body=getattr(runner_args, "body", None))
-        return _create_sip_transport(sip_runner_arguments(config, runner_args), transport_params)
+        return _create_sip_transport(
+            sip_runner_arguments(config, runner_args), transport_params, overrides
+        )
     else:
         raise ValueError(f"Unsupported runner arguments type: {type(runner_args)}")
