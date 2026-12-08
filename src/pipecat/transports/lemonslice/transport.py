@@ -292,6 +292,7 @@ class LemonSliceTransportClient:
         """
         return "LemonSlice"
 
+    @acquires("session")
     async def start(self, frame: StartFrame):
         """Start the client and join the room.
 
@@ -303,13 +304,23 @@ class LemonSliceTransportClient:
 
         await self._daily_transport_client.join()
 
+    @releases("session")
     async def stop(self):
-        """Stop the client and end the conversation."""
+        """Stop the client and end the conversation.
+
+        Runs once the last of the transports sharing this client has stopped,
+        so the session outlives the audio the output transport is flushing.
+        """
         if not self._daily_transport_client:
             return
 
         await self._daily_transport_client.leave()
-        await self._end_session()
+        try:
+            await self._end_session()
+        except Exception as e:
+            # Raising would keep the output transport from passing the EndFrame
+            # on. cleanup() tries again.
+            logger.error(f"Failed to end LemonSlice session: {e}")
 
     async def capture_participant_video(
         self,
