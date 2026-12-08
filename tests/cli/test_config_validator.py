@@ -423,6 +423,48 @@ class TestCrossFieldConstraints:
             )
         assert any("krisp" in e.lower() for e in exc_info.value.errors)
 
+    def test_min_agents_requires_cloud(self):
+        with pytest.raises(ConfigValidationError) as exc_info:
+            validate_and_build_config(
+                name="bot",
+                bot_type="web",
+                transport=["daily"],
+                mode="cascade",
+                stt="deepgram_stt",
+                llm="openai_llm",
+                tts="cartesia_tts",
+                deploy_to_cloud=False,
+                min_agents=1,
+            )
+        assert any("--min-agents requires" in e for e in exc_info.value.errors)
+
+    @pytest.mark.parametrize("value", [-1, True, "1", 1.5])
+    def test_min_agents_must_be_whole_number(self, value):
+        with pytest.raises(ConfigValidationError) as exc_info:
+            validate_and_build_config(
+                name="bot",
+                bot_type="web",
+                transport=["daily"],
+                mode="cascade",
+                stt="deepgram_stt",
+                llm="openai_llm",
+                tts="cartesia_tts",
+                min_agents=value,
+            )
+        assert any("--min-agents must be" in e for e in exc_info.value.errors)
+
+    def test_min_agents_defaults_to_zero(self):
+        config = validate_and_build_config(
+            name="bot",
+            bot_type="web",
+            transport=["daily"],
+            mode="cascade",
+            stt="deepgram_stt",
+            llm="openai_llm",
+            tts="cartesia_tts",
+        )
+        assert config.min_agents == 0
+
     def test_video_input_only_for_web(self):
         with pytest.raises(ConfigValidationError) as exc_info:
             validate_and_build_config(

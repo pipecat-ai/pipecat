@@ -102,6 +102,8 @@ class ProjectConfig:
     # Deployment
     deploy_to_cloud: bool = False
     enable_krisp: bool = False
+    # Pipecat Cloud agents kept warm (billed while idle); 0 scales to zero.
+    min_agents: int = 0
 
     # Observability
     enable_observability: bool = False
@@ -549,5 +551,16 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         replace_question_with_answer(
             "Enable Krisp noise cancellation?", "Yes" if config.enable_krisp else "No"
         )
+
+        # Question 8b: warm agents (only if deploying to cloud). Asked rather than
+        # defaulted, because a warm agent is billed while idle.
+        warm_question = "Keep one agent warm for instant starts? (billed while idle)"
+        keep_warm = questionary.confirm(
+            warm_question,
+            default=False,
+            style=custom_style,
+        ).ask()
+        config.min_agents = 1 if keep_warm else 0
+        replace_question_with_answer(warm_question, "Yes" if keep_warm else "No")
 
     return config

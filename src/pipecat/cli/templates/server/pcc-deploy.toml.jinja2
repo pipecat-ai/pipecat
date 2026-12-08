@@ -13,4 +13,8 @@ agent_profile = "agent-1x"
 {% endif %}
 
 [scaling]
-	min_agents = 1
+	# Agents kept warm, so a session starts at once. Warm agents are billed while
+	# idle. With 0, the first session after a deploy or a quiet spell waits about
+	# 10 seconds for an agent to start. Change it here or with
+	# `pipecat cloud deploy --min-agents`.
+	min_agents = {{ min_agents }}

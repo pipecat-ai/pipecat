@@ -1454,3 +1454,23 @@ def test_required_values_read_with_os_environ():
 
     assert 'api_key=os.getenv("OPENAI_API_KEY")' in config("openai_llm")
     assert 'system_prompt=os.getenv("ULTRAVOX_SYSTEM_PROMPT")' in config("ultravox")
+
+
+@pytest.mark.parametrize("min_agents", [0, 1])
+def test_pcc_deploy_min_agents(temp_output_dir, min_agents):
+    """pcc-deploy.toml carries the chosen warm-agent count."""
+    name = f"warm-{min_agents}"
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            bot_type="web",
+            transports=["daily"],
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            deploy_to_cloud=True,
+            min_agents=min_agents,
+        )
+    ).generate(output_dir=temp_output_dir)
+    deploy = tomllib.loads((temp_output_dir / name / "server" / "pcc-deploy.toml").read_text())
+    assert deploy["scaling"]["min_agents"] == min_agents

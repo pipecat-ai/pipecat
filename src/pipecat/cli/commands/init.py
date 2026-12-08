@@ -574,7 +574,7 @@ _SCAFFOLD_PARAM_NAMES = (
     "name", "bot_type", "transport", "mode", "stt", "llm", "tts", "realtime", "video",
     "client_framework", "client_server", "daily_pstn_mode", "sip_mode", "config",
     "recording", "transcription", "video_input", "video_output", "deploy_to_cloud",
-    "enable_krisp", "observability", "enable_eval",
+    "enable_krisp", "min_agents", "observability", "enable_eval",
 )  # fmt: skip
 
 
@@ -726,6 +726,14 @@ def init_command(
         help="Enable Krisp noise cancellation",
         rich_help_panel=_PANEL_FEATURES,
     ),
+    min_agents: int = typer.Option(
+        0,
+        "--min-agents",
+        help="Pipecat Cloud agents to keep warm for instant session starts. Warm agents are "
+        "billed while idle; with 0, a session after a quiet spell waits for a cold start. "
+        "Requires --deploy-to-cloud.",
+        rich_help_panel=_PANEL_FEATURES,
+    ),
     observability: bool = typer.Option(
         False,
         "--observability/--no-observability",
@@ -817,6 +825,7 @@ def init_command(
             video_output=video_output,
             deploy_to_cloud=deploy_to_cloud,
             enable_krisp=enable_krisp,
+            min_agents=min_agents,
             observability=observability,
             enable_eval=enable_eval,
         )
