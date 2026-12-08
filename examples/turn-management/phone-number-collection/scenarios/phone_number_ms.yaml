@@ -1,0 +1,163 @@
+name: phone_number_ms
+
+# The Malay version of phone_number_en.yaml: a caller in Malaysia gives a
+# support agent their mobile number, read a different way in each scenario.
+# Where the caller pauses mid-number, the pause is its own turn: the bot must
+# stay quiet through it (`absent`), and the rest of the number follows after
+# the pause. Every scenario ends by checking the number the bot saved with
+# record_phone_number.
+#
+# Digits are Malay words (kosong, satu, dua, ...): Flux TTS has no Malay text
+# normalization, so it reads digits as written. code_switch has the English
+# digits callers in Malaysia often mix in.
+
+user:
+  modality: audio
+  speech:
+    factory: eval_services.voice
+    voice: flux-haziq-ms
+    sample_rate: 16000
+
+judge:
+  modality: audio
+  transcription:
+    factory: eval_services.transcriber
+    language: ms
+
+scenarios:
+  # The whole number in one go. Every turn setup should pass this one.
+  - name: one_breath
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller in Malay and asks for their phone number"
+      - user: "Boleh, nombor saya kosong satu dua, tiga empat lima, enam tujuh lapan sembilan."
+        expect:
+          - event: function_call
+            calls:
+              - name: record_phone_number
+            eval: "the phone_number argument is 0123456789"
+
+  # Groups of digits with short pauses, the most common way to read a number.
+  - name: chunked_short_pause
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller in Malay and asks for their phone number"
+      - user: "Nombor saya kosong satu dua,"
+        expect:
+          - event: vad_user_stopped_speaking
+          - event: response
+            absent: true
+            within_ms: 900
+      - user: "tiga empat lima,"
+        send_after:
+          event: vad_user_stopped_speaking
+          delay_ms: 1000
+        expect:
+          - event: vad_user_stopped_speaking
+          - event: response
+            absent: true
+            within_ms: 900
+      - user: "enam tujuh lapan sembilan."
+        send_after:
+          event: vad_user_stopped_speaking
+          delay_ms: 1000
+        expect:
+          - event: function_call
+            calls:
+              - name: record_phone_number
+            eval: "the phone_number argument is 0123456789"
+
+  # A long pause mid-number, as when the caller checks their phone. Longer than
+  # a 1 second cap on the turn detector's wait.
+  - name: chunked_long_pause
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller in Malay and asks for their phone number"
+      - user: "Nombor saya kosong satu tujuh, empat empat dua,"
+        expect:
+          - event: vad_user_stopped_speaking
+          - event: response
+            absent: true
+            within_ms: 2400
+      - user: "lapan lapan satu sembilan."
+        send_after:
+          event: vad_user_stopped_speaking
+          delay_ms: 2500
+        expect:
+          - event: function_call
+            calls:
+              - name: record_phone_number
+            eval: "the phone_number argument is 0174428819"
+
+  # The caller starts the sentence, then pauses before any digit.
+  - name: trailing_lead_in
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller in Malay and asks for their phone number"
+      - user: "Okey, nombor saya ialah..."
+        expect:
+          - event: vad_user_stopped_speaking
+          - event: response
+            absent: true
+            within_ms: 2400
+      - user: "kosong satu sembilan, lima lima lima, dua empat enam lapan."
+        send_after:
+          event: vad_user_stopped_speaking
+          delay_ms: 2500
+        expect:
+          - event: function_call
+            calls:
+              - name: record_phone_number
+            eval: "the phone_number argument is 0195552468"
+
+  # The caller corrects the last group in the same breath.
+  - name: self_correction
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller in Malay and asks for their phone number"
+      - user: "Kosong satu dua, tiga empat lima, enam tujuh lapan sembilan. Eh maaf, yang last tu enam tujuh lapan lapan."
+        expect:
+          - event: function_call
+            calls:
+              - name: record_phone_number
+            eval: "the phone_number argument is 0123456788, the corrected number"
+
+  # International format, which the bot saves in national format.
+  - name: malaysian_format
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller in Malay and asks for their phone number"
+      - user: "Plus enam puluh, satu dua, tiga empat lima, enam tujuh lapan sembilan."
+        expect:
+          - event: function_call
+            calls:
+              - name: record_phone_number
+            eval: "the phone_number argument is 0123456789"
+
+  # A Malay sentence with English digits, read in two groups.
+  - name: code_switch
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot greets the caller in Malay and asks for their phone number"
+      - user: "Nombor saya zero one two,"
+        expect:
+          - event: vad_user_stopped_speaking
+          - event: response
+            absent: true
+            within_ms: 900
+      - user: "three four five, six seven eight nine, ya."
+        send_after:
+          event: vad_user_stopped_speaking
+          delay_ms: 1000
+        expect:
+          - event: function_call
+            calls:
+              - name: record_phone_number
+            eval: "the phone_number argument is 0123456789"

@@ -1,0 +1,10 @@
+agent_name = "phone-number-collection"
+secret_set = "phone-number-collection-secrets"
+agent_profile = "agent-1x"
+
+# Krisp VIVA voice isolation on the caller's audio. "pro" is the WebRTC model.
+[krisp_viva]
+	audio_filter = "pro"
+
+[scaling]
+	min_agents = 1

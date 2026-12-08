@@ -1,0 +1,44 @@
+# Every turn setup against the phone number scenarios, in English and Malay.
+# Run with ./run_evals.sh (from this folder, so the eval_services factories
+# resolve). Narrow it with -p, e.g. ./run_evals.sh -p ms-flux.
+
+bots_dir: .
+scenarios_dir: scenarios
+concurrency: 4
+runs_dir: test-runs
+spawn: "{python} {bot} --port {port}"
+
+suite:
+  - bot: bot.py
+    name: en-smart_turn
+    runner_body: { data: { language: en, turn: smart_turn } }
+    scenarios: [phone_number_en]
+  - bot: bot.py
+    name: en-filter_incomplete
+    runner_body: { data: { language: en, turn: filter_incomplete } }
+    scenarios: [phone_number_en]
+  - bot: bot.py
+    name: en-speech_timeout
+    runner_body: { data: { language: en, turn: speech_timeout } }
+    scenarios: [phone_number_en]
+  - bot: bot.py
+    name: en-flux
+    runner_body: { data: { language: en, turn: flux } }
+    scenarios: [phone_number_en]
+
+  - bot: bot.py
+    name: ms-smart_turn
+    runner_body: { data: { language: ms, turn: smart_turn } }
+    scenarios: [phone_number_ms]
+  - bot: bot.py
+    name: ms-filter_incomplete
+    runner_body: { data: { language: ms, turn: filter_incomplete } }
+    scenarios: [phone_number_ms]
+  - bot: bot.py
+    name: ms-speech_timeout
+    runner_body: { data: { language: ms, turn: speech_timeout } }
+    scenarios: [phone_number_ms]
+  - bot: bot.py
+    name: ms-flux
+    runner_body: { data: { language: ms, turn: flux } }
+    scenarios: [phone_number_ms]

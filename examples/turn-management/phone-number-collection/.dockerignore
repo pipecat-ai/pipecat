@@ -1,0 +1,4 @@
+.env
+.venv
+test-runs
+scenarios
