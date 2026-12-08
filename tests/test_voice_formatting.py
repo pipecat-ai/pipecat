@@ -1069,18 +1069,29 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_indian_digit_grouping(self):
         # Rupee amounts are usually written with lakh/crore grouping (two-digit
-        # groups before the last three digits); the whole amount must be read.
+        # groups before the last three digits); the whole amount is read, in lakh
+        # and crore.
         self.assertEqual(
             await expand_currency("The premium is ₹1,00,000 per year", "*"),
-            "The premium is one hundred thousand rupees per year",
+            "The premium is one lakh rupees per year",
         )
         self.assertEqual(
             await expand_currency("₹2,50,000.50", "*"),
-            "two hundred and fifty thousand rupees and fifty paise",
+            "two lakh, fifty thousand rupees and fifty paise",
         )
         self.assertEqual(
             await expand_currency("₹1,23,45,678", "*"),
-            "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight rupees",
+            "one crore, twenty-three lakh, forty-five thousand, six hundred and seventy-eight rupees",
+        )
+        # The same amount written with thousands grouping reads in millions.
+        self.assertEqual(
+            await expand_currency("₹1,250,000", "*"),
+            "one million, two hundred and fifty thousand rupees",
+        )
+        # Past a thousand crore the amount reads in millions and billions.
+        self.assertEqual(
+            await expand_currency("₹10,00,00,00,000", "*"),
+            "ten billion rupees",
         )
 
     async def test_thousands_grouping_unchanged(self):
@@ -1092,7 +1103,7 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
     async def test_indian_digit_grouping_with_scale_word(self):
         self.assertEqual(
             await expand_currency("₹12,34,567m", "*"),
-            "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees",
+            "twelve lakh, thirty-four thousand, five hundred and sixty-seven million rupees",
         )
 
     async def test_indian_scale_words(self):
@@ -1168,7 +1179,7 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             await expand_currency("₹1,00,000-₹2,00,000", "*"),
-            "one hundred thousand rupees to two hundred thousand rupees",
+            "one lakh rupees to two lakh rupees",
         )
         self.assertEqual(
             await VoiceFormatter()("$10-$20 or 5-10%", "*"),
@@ -1355,19 +1366,20 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await transform(text, "*"), expected)
 
     async def test_indian_digit_grouping(self):
-        # Indian lakh/crore grouping (2-digit groups before the last 3 digits) must
-        # be read as a single quantity, matching expand_currency, rather than split
-        # at the first comma ("1,00,000" -> "one,zero").
+        # Indian lakh/crore grouping (2-digit groups before the last 3 digits) is
+        # read as a single quantity in lakh and crore, matching expand_currency,
+        # rather than split at the first comma ("1,00,000" -> "one,zero").
         transform = expand_numbers(digit_cutoff=2025)
         cases = {
-            "1,00,000 people": "one hundred thousand people",
-            "2,50,000": "two hundred and fifty thousand",
-            "2,50,000.50": "two hundred and fifty thousand point five zero",
-            "10,00,000": "one million",
+            "1,00,000 people": "one lakh people",
+            "2,50,000": "two lakh, fifty thousand",
+            "2,50,000.50": "two lakh, fifty thousand point five zero",
+            "10,00,000": "ten lakh",
             "1,23,45,678": (
-                "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight"
+                "one crore, twenty-three lakh, forty-five thousand, six hundred and seventy-eight"
             ),
-            "-1,00,000": "minus one hundred thousand",
+            "-1,00,000": "minus one lakh",
+            "1,000,000": "one million",
             "1, 20, 300": "one, twenty, three hundred",
             "1,2,3": "one,two,three",
             "10,20,30": "ten,twenty,thirty",
@@ -1377,7 +1389,7 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await transform(text, "*"), expected)
         self.assertEqual(
             await VoiceFormatter(expand_numbers=True)("Population is 1,00,000.", "*"),
-            "Population is one hundred thousand.",
+            "Population is one lakh.",
         )
 
     async def test_cutoff_is_inclusive(self):
