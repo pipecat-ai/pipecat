@@ -283,7 +283,7 @@ def _record_path(record_dir: str | None, scenario_name: str) -> str | None:
     return str(Path(record_dir) / f"{scenario_name}.wav")
 
 
-def _expand_scenario_paths(paths: list[Path], include_dirs: list[Path] = ()) -> list[Path]:
+def _expand_scenario_paths(paths: list[Path], include_dirs: Sequence[Path] = ()) -> list[Path]:
     """Expand directory arguments into sorted YAML scenario paths.
 
     Both YAML suffixes are taken, matching the scenario names a manifest
@@ -311,7 +311,7 @@ def _expand_scenario_paths(paths: list[Path], include_dirs: list[Path] = ()) -> 
 
 
 def _build_scenario_runs(
-    paths: list[Path], bot_url: str, name: str | None = None, include_dirs: list[Path] = ()
+    paths: list[Path], bot_url: str, name: str | None = None, include_dirs: Sequence[Path] = ()
 ) -> list[EvalRun]:
     """Build an EvalRun per scenario in each file, scripted or a simulation, run against ``bot_url``.
 
@@ -606,7 +606,7 @@ def _given_options(ctx: typer.Context, options: dict[str, str]) -> list[str]:
 
 
 def _select_scenarios(
-    args: list[Path], include_dirs: list[Path] = ()
+    args: list[Path], include_dirs: Sequence[Path] = ()
 ) -> list[tuple[Path, str | None]]:
     """Scenario files to run, each with the one scenario selected from it or ``None`` for all.
 
@@ -734,7 +734,7 @@ def _build_selected_runs(
     selected: list[tuple[Path, str | None]],
     bot_url: str,
     name: str | None = None,
-    include_dirs: list[Path] = (),
+    include_dirs: Sequence[Path] = (),
 ) -> list[EvalRun]:
     """Build runs for each selected file, keeping only the selected scenario when one is named."""
     runs: list[EvalRun] = []
@@ -1141,21 +1141,35 @@ def run(
         bot_start_key=bot_key,
     )
     started = time.monotonic()
-    run_kwargs = dict(
-        record=record,
-        record_dir=record_dir,
-        params=params,
-        logs_dir=logs_dir,
-        verbose=verbose,
-        debug=debug,
-        started=started,
-    )
     if bot is not None:
         asyncio.run(
-            _run_scenarios_with_bot(runs, bot=bot, port=port, runner_body=runner_body, **run_kwargs)
+            _run_scenarios_with_bot(
+                runs,
+                bot=bot,
+                port=port,
+                runner_body=runner_body,
+                record=record,
+                record_dir=record_dir,
+                params=params,
+                logs_dir=logs_dir,
+                verbose=verbose,
+                debug=debug,
+                started=started,
+            )
         )
     else:
-        asyncio.run(_run_scenarios_all(runs, **run_kwargs))
+        asyncio.run(
+            _run_scenarios_all(
+                runs,
+                record=record,
+                record_dir=record_dir,
+                params=params,
+                logs_dir=logs_dir,
+                verbose=verbose,
+                debug=debug,
+                started=started,
+            )
+        )
     dashboard_shown = _console.is_terminal and not verbose
     exit_code = _finalize_evals(
         runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown, results=False
@@ -1363,6 +1377,8 @@ def _print_variant_banner(label: str) -> None:
 
 async def _judge_recording_run(variant: _CompareVariant, run: EvalRun) -> None:
     """Fill ``run``'s result by judging the variant's recording against the run's simulation."""
+    # Scripted runs were rejected at argument parsing; a recording variant always has a path.
+    assert isinstance(run.loaded, EvalSimulationScenario) and variant.recording is not None
     run.status = "running"
     run.result = await _judge_conversation(run.loaded, variant.recording)
     run.status = "done"
@@ -1706,19 +1722,32 @@ def compare(
         bot_ready_timeout_s=bot_ready_timeout,
     )
     started = time.monotonic()
-    run_kwargs = dict(
-        record=record,
-        record_dir=record_dir,
-        params=params,
-        logs_dir=logs_dir,
-        debug=debug,
-        started=started,
-        verbose=verbose,
-    )
     if parallel:
-        asyncio.run(_run_compare_parallel(variant_runs, **run_kwargs))
+        asyncio.run(
+            _run_compare_parallel(
+                variant_runs,
+                record=record,
+                record_dir=record_dir,
+                params=params,
+                logs_dir=logs_dir,
+                debug=debug,
+                started=started,
+                verbose=verbose,
+            )
+        )
     else:
-        asyncio.run(_run_compare_sequential(variant_runs, **run_kwargs))
+        asyncio.run(
+            _run_compare_sequential(
+                variant_runs,
+                record=record,
+                record_dir=record_dir,
+                params=params,
+                logs_dir=logs_dir,
+                debug=debug,
+                started=started,
+                verbose=verbose,
+            )
+        )
 
     ordered = _by_scenario(variant_runs)
     dashboard_shown = parallel and _console.is_terminal and not verbose
@@ -1969,7 +1998,7 @@ def convert_cmd(
 
 
 def _judged_scenario(
-    path: Path, name: str | None, include_dirs: list[Path] = ()
+    path: Path, name: str | None, include_dirs: Sequence[Path] = ()
 ) -> EvalSimulationScenario | EvalRubric:
     """The simulation or rubric in ``path`` to judge with: the one called ``name``, or the file's only one."""
     try:
@@ -2878,7 +2907,7 @@ def _run_manifest(
     record: bool = False,
     debug: bool = False,
     verbose: bool = False,
-    include_dirs: list[Path] = (),
+    include_dirs: Sequence[Path] = (),
 ) -> int:
     """Spawn the bots in a manifest, run their scenarios, and return the exit code.
 

@@ -593,6 +593,8 @@ class EvalManifest:
         runs_dir: Base for run output (a ``<name>/`` subdir is added), or ``None``.
         record: Whether to record conversation audio.
         cache_dir: Directory for cached synthesized user audio, or ``None``.
+        scenarios_dir: Directory scenario names resolve under; searched by
+            scenario discovery too.
     """
 
     runs: list[EvalRun]
@@ -604,6 +606,7 @@ class EvalManifest:
     runs_dir: Path | None
     record: bool
     cache_dir: str | None
+    scenarios_dir: Path = Path("scenarios")
 
     @classmethod
     def load(
@@ -682,6 +685,7 @@ class EvalManifest:
             runs_dir=settings.runs_dir,
             record=settings.record,
             cache_dir=settings.cache_dir,
+            scenarios_dir=settings.scenarios_dir,
         )
 
     @classmethod
