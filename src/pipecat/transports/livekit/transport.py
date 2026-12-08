@@ -485,12 +485,16 @@ class LiveKitTransportClient:
 
         Args:
             digit: The DTMF digit to send (0-9, \*, #).
+
+        Raises:
+            RuntimeError: If the client is not connected to the room.
+            ValueError: If ``digit`` is not a valid DTMF digit.
         """
         if not self._connected:
             raise RuntimeError("Cannot send DTMF before connecting to LiveKit")
 
         if digit not in DTMF_CODE_MAP:
-            raise ValueError("Invalid DTMF digit")
+            raise ValueError(f"Invalid DTMF digit: {digit!r}")
 
         code = DTMF_CODE_MAP[digit]
         await self.room.local_participant.publish_dtmf(code=code, digit=digit)
@@ -1517,7 +1521,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
             for button in frame.buttons or []:
                 await self._client.send_dtmf(button.value)
         except Exception as error:
-            await self.push_error("Error sending native DTMF sequence", exception=error)
+            await self.push_error(f"Error sending DTMF: {error}", exception=error)
 
     def _convert_pipecat_audio_to_livekit(self, pipecat_audio: bytes) -> rtc.AudioFrame:
         """Convert Pipecat audio data to LiveKit audio frame."""

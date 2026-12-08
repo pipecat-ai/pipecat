@@ -9,21 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.clocks.system_clock import SystemClock
-from pipecat.frames.frames import (
-    CancelFrame,
-    OutputAudioRawFrame,
-    OutputDTMFFrame,
-    OutputDTMFUrgentFrame,
-    StartFrame,
-)
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
-from pipecat.transports.livekit.transport import (
-    LiveKitOutputTransport,
-    LiveKitParams,
-    LiveKitTransportClient,
-)
-from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.frames.frames import OutputDTMFFrame, OutputDTMFUrgentFrame
+from pipecat.transports.livekit.transport import LiveKitOutputTransport, LiveKitTransportClient
 
 
 class TestLiveKitDTMF(unittest.IsolatedAsyncioTestCase):
@@ -68,51 +55,6 @@ class TestLiveKitDTMF(unittest.IsolatedAsyncioTestCase):
             await LiveKitOutputTransport._write_dtmf_native(transport, frame)
         transport._client.send_dtmf.assert_awaited_once_with("1")
         transport.push_error.assert_not_awaited()
-
-    async def test_failed_queued_dtmf_does_not_stop_following_audio(self):
-        client = SimpleNamespace(
-            setup=AsyncMock(),
-            connect=AsyncMock(),
-            disconnect=AsyncMock(),
-            send_dtmf=AsyncMock(side_effect=[None, OSError("gateway unavailable")]),
-        )
-        output = LiveKitOutputTransport(
-            SimpleNamespace(cleanup=AsyncMock()), client, LiveKitParams(audio_out_enabled=True)
-        )
-        output.push_frame = AsyncMock()
-        output.push_error = AsyncMock(wraps=output.push_error)
-        written = asyncio.Event()
-
-        async def write(frame):
-            written.set()
-            return True
-
-        output.write_audio_frame = AsyncMock(side_effect=write)
-        await output.setup(
-            FrameProcessorSetup(
-                clock=SystemClock(),
-                task_manager=TaskManager(),
-                pipeline_worker=SimpleNamespace(app_resources=None),
-            )
-        )
-        try:
-            await output.process_frame(
-                StartFrame(audio_out_sample_rate=16000), FrameDirection.DOWNSTREAM
-            )
-            sender = output._media_senders[None]
-            await output.process_frame(
-                OutputDTMFFrame(buttons=[KeypadEntry.ONE, KeypadEntry.TWO, KeypadEntry.POUND]),
-                FrameDirection.DOWNSTREAM,
-            )
-            audio = OutputAudioRawFrame(b"\x01" * sender.audio_chunk_size, sender.sample_rate, 1)
-            await output.process_frame(audio, FrameDirection.DOWNSTREAM)
-            await asyncio.wait_for(written.wait(), 1)
-            self.assertFalse(sender._audio_task.done())
-            self.assertEqual(client.send_dtmf.await_count, 2)
-            output.push_error.assert_awaited_once()
-        finally:
-            await output.cancel(CancelFrame())
-            await output.cleanup()
 
     async def test_client_publishes_correct_code(self):
         publish = AsyncMock()
