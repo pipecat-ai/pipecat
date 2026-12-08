@@ -1221,30 +1221,20 @@ def _gen_video_input_bot(temp_output_dir, name, transports):
 
 
 def test_video_input_captures_sources(temp_output_dir):
-    """Video input on Daily and SmallWebRTC lists the camera in video_in_sources, so
-    the transport captures it when the client connects. The screen share is listed
-    commented out, for the developer to enable."""
-    path = _gen_video_input_bot(temp_output_dir, "video-in", ["daily", "smallwebrtc"])
-    assert_server_ruff_clean(path / "server")
-    assert_server_ruff_lint_clean(path / "server")
-    bot = (path / "server" / "bot.py").read_text()
+    """Video input lists the camera in video_in_sources, so each transport that carries
+    video captures it when the client connects. The screen share is listed commented
+    out, for the developer to enable."""
+    for transport in ("daily", "livekit", "smallwebrtc"):
+        path = _gen_video_input_bot(temp_output_dir, f"video-in-{transport}", [transport])
+        assert_server_ruff_clean(path / "server")
+        assert_server_ruff_lint_clean(path / "server")
+        bot = (path / "server" / "bot.py").read_text()
 
-    assert "VideoInSourceParams" in bot.split("create_transport(")[0]
-    assert _create_transport_overrides(bot)["video_in_enabled"] is True
-    assert bot.count("video_in_sources={") == 1
-    assert bot.count('"camera": VideoInSourceParams(framerate=1)') == 1
-    assert bot.count('# "screenVideo": VideoInSourceParams(framerate=1)') == 1
-    ast.parse(bot)
-
-
-def test_video_input_without_video_transport(temp_output_dir):
-    """A websocket-only bot receives no video, so it enables no video input."""
-    path = _gen_video_input_bot(temp_output_dir, "video-in-ws", ["websocket"])
-    assert_server_ruff_lint_clean(path / "server")
-    bot = (path / "server" / "bot.py").read_text()
-
-    assert "VideoInSourceParams" not in bot
-    assert "video_in" not in bot
+        assert "VideoInSourceParams" in bot.split("create_transport(")[0]
+        assert _create_transport_overrides(bot)["video_in_enabled"] is True
+        assert bot.count("video_in_sources={") == 1
+        assert bot.count('"camera": VideoInSourceParams(framerate=1)') == 1
+        assert bot.count('# "screenVideo": VideoInSourceParams(framerate=1)') == 1
 
 
 def _create_transport_overrides(bot):
@@ -1278,8 +1268,8 @@ def _video_out_overrides(temp_output_dir, name, transports, video_output):
 
 
 def test_video_output_enables_video_out(temp_output_dir):
-    """Video output sets video_out_enabled when a transport that can send video is
-    selected, so the output transport sends the bot's video instead of dropping it."""
+    """Video output sets video_out_enabled, so the output transport sends the bot's
+    video instead of dropping it."""
     video_out = {
         "video_out_enabled": True,
         "video_out_is_live": True,
@@ -1290,7 +1280,6 @@ def test_video_output_enables_video_out(temp_output_dir):
         assert (
             _video_out_overrides(temp_output_dir, f"vo-{transport}", [transport], True) == video_out
         )
-    assert _video_out_overrides(temp_output_dir, "vo-ws", ["websocket"], True) == {}
     assert _video_out_overrides(temp_output_dir, "no-vo", ["daily", "smallwebrtc"], False) == {}
 
 

@@ -418,13 +418,16 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         )
         replace_question_with_answer("Realtime service:", realtime_label)
 
+    # Video options apply only when the main transport carries video.
+    offers_video = any(t in ServiceRegistry.VIDEO_TRANSPORTS for t in config.transports)
+
     # Question 6: Feature customization gate
     console.print("\n[bold]Default feature settings:[/bold]")
     console.print("  • Audio recording: [dim]No[/dim]")
     console.print("  • Transcription logging: [dim]No[/dim]")
     if config.mode == "cascade":
         console.print("  • Smart turn-taking: [green]Yes[/green] [dim](recommended)[/dim]")
-    if config.bot_type == "web":
+    if offers_video:
         console.print("  • Video avatar service: [dim]No[/dim]")
         console.print("  • Video input: [dim]No[/dim]")
         console.print("  • Video output: [dim]No[/dim]")
@@ -457,8 +460,8 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             "Transcription logging?", "Yes" if config.transcription else "No"
         )
 
-        # Question 6d: Video avatar service (only for web/mobile bots)
-        if config.bot_type == "web":
+        # Question 6d: Video avatar service
+        if offers_video:
             use_video_service = questionary.confirm(
                 "Use video avatar service?",
                 default=False,
@@ -493,8 +496,8 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     )
                     replace_question_with_answer("Video avatar service:", video_label)
 
-        # Question 6e: Video input (only for web/mobile bots)
-        if config.bot_type == "web":
+        # Question 6e: Video input
+        if offers_video:
             config.video_input = questionary.confirm(
                 "Video input?",
                 default=False,
@@ -502,11 +505,10 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             ).ask()
             replace_question_with_answer("Video input?", "Yes" if config.video_input else "No")
         else:
-            # Telephony bots don't support video
             config.video_input = False
 
-        # Question 6f: Video output (only for web/mobile bots, skip if video service selected)
-        if config.bot_type == "web":
+        # Question 6f: Video output (enabled automatically with a video service)
+        if offers_video:
             if config.video_service:
                 # Video service requires video output, enable automatically
                 config.video_output = True
@@ -520,7 +522,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     "Video output?", "Yes" if config.video_output else "No"
                 )
         else:
-            # Telephony bots don't support video
             config.video_output = False
     else:
         # Apply default feature settings

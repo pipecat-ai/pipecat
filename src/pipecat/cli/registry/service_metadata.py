@@ -202,6 +202,10 @@ class ServiceRegistry:
         ),
     ]
 
+    # Web transports that carry video. Video input, video output and avatar
+    # services are offered only when one of these is the main transport.
+    VIDEO_TRANSPORTS: frozenset[str] = frozenset({"daily", "livekit", "smallwebrtc"})
+
     # Telephony Transports
     TELEPHONY_TRANSPORTS: list[ServiceDefinition] = [
         ServiceDefinition(

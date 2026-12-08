@@ -26,7 +26,7 @@
             # transport for the local run instead{% if enable_eval %} (e.g. a
             # `pipecat eval` run){% endif %}. {% if 'twilio_daily_sip_dialout' in transports %}No outbound call is placed in this mode.{% else %}No Twilio call is forwarded in this mode.{% endif %}
 
-{{ transport_setup.transport_params(transports, enable_krisp, enable_eval, video_input, video_output) | indent(12, first=True) }}
+{{ transport_setup.transport_params(enable_krisp, video_input, video_output) | indent(12, first=True) }}
 
         await run_bot(transport, runner_args)
 

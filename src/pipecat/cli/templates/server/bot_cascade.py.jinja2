@@ -95,7 +95,7 @@ async def bot(runner_args: RunnerArguments):
     {# Single, unified path: create_transport builds the right transport from the
        runner_args type, with audio in and out; serializers and telephony parsing are
        handled for you. #}
-{{ transport_setup.transport_params(transports, enable_krisp, enable_eval, video_input, video_output) | indent(4, first=True) }}
+{{ transport_setup.transport_params(enable_krisp, video_input, video_output) | indent(4, first=True) }}
 
     {% if 'twilio' in transports %}
     # OPTIONAL personalization: create_transport parsed the Twilio websocket, so the

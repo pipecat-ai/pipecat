@@ -2,32 +2,27 @@
 Transport Setup Macro
 Emits the create_transport() call. create_transport builds whichever transport the
 runner arguments name, each with audio in and out; the keyword arguments add the
-settings every transport shares, with video settings only when a transport that
-carries video is selected. Shared by the unified bot() path (cascade and
-realtime) and the local-testing fallback of the Daily PSTN / Twilio + Daily SIP
-scenarios.
+settings every transport shares. Video settings appear only in projects whose main
+transport carries video, which init enforces. Shared by the unified bot() path
+(cascade and realtime) and the local-testing fallback of the Daily PSTN / Twilio +
+Daily SIP scenarios.
 #}
-{% macro transport_params(transports, enable_krisp, enable_eval, video_input, video_output) %}
-{% set video_in = video_input and ['daily', 'daily_pstn_dialin', 'livekit', 'smallwebrtc'] | select('in', transports) | list %}
-{% set video_sources = video_input and ['daily', 'daily_pstn_dialin', 'smallwebrtc'] | select('in', transports) | list %}
-{% set video_out = video_output and ['daily', 'daily_pstn_dialin', 'livekit', 'smallwebrtc'] | select('in', transports) | list %}
-{% if enable_krisp or video_in or video_out %}
+{% macro transport_params(enable_krisp, video_input, video_output) %}
+{% if enable_krisp or video_input or video_output %}
 transport = await create_transport(
     runner_args,
     {% if enable_krisp %}
     audio_in_filter=krisp_filter,
     {% endif %}
-    {% if video_in %}
+    {% if video_input %}
     video_in_enabled=True,
-    {% endif %}
-    {% if video_sources %}
     video_in_sources={
         "camera": VideoInSourceParams(framerate=1),
         # Uncomment to also receive the user's screen share.
         # "screenVideo": VideoInSourceParams(framerate=1),
     },
     {% endif %}
-    {% if video_out %}
+    {% if video_output %}
     video_out_enabled=True,
     video_out_is_live=True,
     video_out_width=1024,
