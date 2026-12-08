@@ -23,7 +23,7 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
 
 from collections.abc import AsyncGenerator
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -475,8 +475,6 @@ class GoogleSTTSettings(STTSettings):
 
             Only the Chirp 3 models denoise; see
             https://cloud.google.com/speech-to-text/docs/models/chirp-3
-
-        encoding: Audio encoding format. Supported: LINEAR16 (default), MULAW, ALAW, FLAC, MP3, OGG_OPUS.
     """
 
     languages: list[Language] | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -496,7 +494,6 @@ class GoogleSTTSettings(STTSettings):
     denoiser_config: dict[str, Any] | cloud_speech.DenoiserConfig | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
-    encoding: str | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class GoogleSTTService(STTService):
@@ -513,6 +510,7 @@ class GoogleSTTService(STTService):
     Raises:
         ValueError: If neither credentials nor credentials_path is provided.
         ValueError: If project ID is not found in credentials.
+        ValueError: If encoding is not a Google audio encoding name.
     """
 
     Settings = GoogleSTTSettings
@@ -548,8 +546,6 @@ class GoogleSTTService(STTService):
             enable_interim_results: Stream partial recognition results.
             enable_voice_activity_events: Detect voice activity in audio.
             adaptation: Optional Google SpeechAdaptation payload.
-            encoding: Audio encoding format for input audio. Supported values:
-                LINEAR16 (default), MULAW, ALAW, FLAC, MP3, OGG_OPUS.
         """
 
         model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -566,7 +562,6 @@ class GoogleSTTService(STTService):
         enable_interim_results: bool | None = True
         enable_voice_activity_events: bool | None = False
         adaptation: dict[str, Any] | cloud_speech.SpeechAdaptation | None = None
-        encoding: str | None = "LINEAR16"
 
         @field_validator("languages", mode="before")
         @classmethod
@@ -600,6 +595,7 @@ class GoogleSTTService(STTService):
         credentials_path: str | None = None,
         location: str = "global",
         sample_rate: int | None = None,
+        encoding: Literal["LINEAR16", "MULAW", "ALAW"] | str = "LINEAR16",
         params: InputParams | None = None,
         settings: Settings | None = None,
         ttfs_p99_latency: float | None = GOOGLE_TTFS_P99,
@@ -612,6 +608,10 @@ class GoogleSTTService(STTService):
             credentials_path: Path to service account credentials JSON file.
             location: Google Cloud location (e.g., "global", "us-central1").
             sample_rate: Audio sample rate in Hertz.
+            encoding: Encoding of the input audio, as named by Google's
+                ``ExplicitDecodingConfig.AudioEncoding`` (e.g. ``"MULAW"``,
+                ``"ALAW"``). The audio frames must already be in this encoding.
+                Defaults to ``"LINEAR16"``.
             params: Configuration parameters for the service.
 
                 .. deprecated:: 0.0.105
@@ -641,7 +641,6 @@ class GoogleSTTService(STTService):
             enable_voice_activity_events=False,
             adaptation=None,
             denoiser_config=None,
-            encoding="LINEAR16",
         )
 
         # 2. No direct init arg overrides
@@ -670,7 +669,6 @@ class GoogleSTTService(STTService):
                     params.enable_voice_activity_events
                 )
                 default_settings.adaptation = params.adaptation
-                default_settings.encoding = params.encoding
 
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
@@ -685,6 +683,11 @@ class GoogleSTTService(STTService):
             settings=default_settings,
             **kwargs,
         )
+
+        try:
+            self._encoding = cloud_speech.ExplicitDecodingConfig.AudioEncoding[encoding]
+        except KeyError:
+            raise ValueError(f"Unsupported Google STT audio encoding: {encoding!r}") from None
 
         self._location = location
         self._stream = None
@@ -988,11 +991,7 @@ class GoogleSTTService(STTService):
 
         recognition_config = cloud_speech.RecognitionConfig(
             explicit_decoding_config=cloud_speech.ExplicitDecodingConfig(
-                encoding=getattr(
-                    cloud_speech.ExplicitDecodingConfig.AudioEncoding,
-                    self._settings.encoding,
-                    cloud_speech.ExplicitDecodingConfig.AudioEncoding.LINEAR16,
-                ),
+                encoding=self._encoding,
                 sample_rate_hertz=self.sample_rate,
                 audio_channel_count=1,
             ),
