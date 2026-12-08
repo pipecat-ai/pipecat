@@ -123,7 +123,6 @@ indicate you should use the get_image tool are:
         await tts.queue_frame(TTSSpeakFrame("Let me check on that."))
 
     context = LLMContext(tools=[get_current_weather, get_image, get_restaurant_recommendation])
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(

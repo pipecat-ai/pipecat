@@ -113,7 +113,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         await tts.queue_frame(TTSSpeakFrame("Let me check on that.", append_to_context=False))
 
     context = LLMContext(tools=[fetch_camera_image, fetch_screen_share_image])
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(

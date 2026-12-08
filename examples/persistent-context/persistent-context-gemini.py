@@ -183,7 +183,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             get_image,
         ]
     )
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
