@@ -59,11 +59,11 @@ scenarios: the whole number in one breath, short and long pauses mid-number, a
 pause before the first digit, a correction, the `+60` format, and (Malay only)
 Malay with English digits. The caller's turn must not end during a pause, even
 if the bot would say nothing, and each scenario passes when the bot saves the
-right number with `record_phone_number`.
+right number with `record_phone_number`, checked digit for digit.
 
 The evals run on hosted services only: the caller's voice is Deepgram Flux TTS
 (`eval_services.voice`), the bot's replies are transcribed by Deepgram Nova-3
-(`eval_services.transcriber`), and Claude Haiku 5.5 judges them
+(`eval_services.transcriber`), and Claude Haiku 5.5 judges the greeting
 (`eval_services.judge`).
 
 Synthetic callers pause in clean silence and read with even intonation. Real

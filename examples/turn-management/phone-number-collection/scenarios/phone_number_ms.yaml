@@ -38,7 +38,7 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0123456789"
+                args: { phone_number: "0123456789" }
 
   # Groups of digits with short pauses, the most common way to read a number.
   - name: chunked_short_pause
@@ -69,7 +69,7 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0123456789"
+                args: { phone_number: "0123456789" }
 
   # A long pause mid-number, as when the caller checks their phone. Longer than
   # a 1 second cap on the turn detector's wait.
@@ -92,7 +92,7 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0174428819"
+                args: { phone_number: "0174428819" }
 
   # The caller starts the sentence, then pauses before any digit.
   - name: trailing_lead_in
@@ -114,7 +114,7 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0195552468"
+                args: { phone_number: "0195552468" }
 
   # The caller corrects the last group in the same breath.
   - name: self_correction
@@ -127,7 +127,7 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0123456788, the corrected number"
+                args: { phone_number: "0123456788" }
 
   # International format, which the bot saves in national format.
   - name: malaysian_format
@@ -140,7 +140,7 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0123456789: the +60 country code is saved as a leading 0, as instructed"
+                args: { phone_number: "0123456789" }
 
   # A Malay sentence with English digits, read in two groups.
   - name: code_switch
@@ -162,4 +162,4 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0123456789"
+                args: { phone_number: "0123456789" }
