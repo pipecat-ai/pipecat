@@ -490,6 +490,8 @@ class ProjectGenerator:
         context = {
             "project_name": self.config.project_name,
             "enable_krisp": self.config.enable_krisp,
+            "video_input": self.config.video_input,
+            "video_output": self.config.video_output,
         }
 
         content = template.render(**context)
