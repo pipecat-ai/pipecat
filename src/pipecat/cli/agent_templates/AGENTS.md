@@ -318,7 +318,7 @@ pipecat cloud secrets set <secret_set-name> --file .env --skip
 pipecat cloud deploy --yes
 ```
 
-Re-set the secrets whenever keys change. Tail a live bot with `pipecat cloud agent logs <agent-name>`.
+Re-set the secrets whenever keys change. Read a deployed bot's recent logs with `pipecat cloud project logs <agent-name>`; add `--session-id <id>` for one session.
 
 **Cold starts.** With `min_agents = 0` in `pcc-deploy.toml`, no agent runs while the bot is idle. The first session after a deploy, or after a quiet spell, waits about 10 seconds for one to start; sessions after that start at once, and the conversation itself is no slower. Tell the user before their first cloud test, so they don't read the wait as the bot being slow. To change it, edit `min_agents` or run `pipecat cloud deploy --min-agents N`, and confirm with the user first, because warm agents are billed while idle.
 
