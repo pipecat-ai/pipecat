@@ -11,7 +11,6 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame, UserImageRequestFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
@@ -26,9 +25,7 @@ from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.google.interactions.llm import GoogleInteractionsLLMService
 from pipecat.services.llm_service import FunctionCallParams
-from pipecat.transports.base_transport import BaseTransport, TransportParams, VideoInSourceParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
+from pipecat.transports.base_transport import BaseTransport, VideoInSourceParams
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -117,40 +114,6 @@ async def get_image(params: FunctionCallParams, user_id: str, question: str):
         ),
         FrameDirection.UPSTREAM,
     )
-
-
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-        video_in_enabled=True,
-        video_in_sources={
-            "camera": VideoInSourceParams(on_request_only=True),
-        },
-    ),
-    "livekit": lambda: LiveKitParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-        video_in_enabled=True,
-        video_in_sources={
-            "camera": VideoInSourceParams(on_request_only=True),
-        },
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-        video_in_enabled=True,
-        video_in_sources={
-            "camera": VideoInSourceParams(on_request_only=True),
-        },
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -261,7 +224,13 @@ indicate you should use the get_image tool are:
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(
+        runner_args,
+        video_in_enabled=True,
+        video_in_sources={
+            "camera": VideoInSourceParams(on_request_only=True),
+        },
+    )
     await run_bot(transport, runner_args)
 
 
