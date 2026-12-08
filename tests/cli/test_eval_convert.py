@@ -99,6 +99,30 @@ class TestEvalConvert(unittest.TestCase):
             self.checks, [{"judge": {"eval": {"service": "ollama"}}, "focus": "wrong day"}]
         )
 
+    def test_the_judge_configs_blocks_go_into_the_draft(self):
+        judge = self.base / "judge.yaml"
+        judge.write_text(
+            "judge:\n  eval:\n    factory: j.classifier\nsimulator:\n  factory: j.llm\n  model: m\n"
+        )
+        result, _ = self.invoke(
+            FakeLLM(SIM_DRAFT), "--kind", "simulation", "--judge-config", str(judge)
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        data = yaml.safe_load(self.output.read_text())
+        self.assertEqual(data["judge"], {"eval": {"factory": "j.classifier"}})
+        self.assertEqual(data["simulator"], {"factory": "j.llm", "model": "m"})
+        self.assertEqual(list(data)[:3], ["name", "judge", "simulator"])  # before scenarios
+
+    def test_a_scripted_only_draft_takes_no_simulator(self):
+        judge = self.base / "judge.yaml"
+        judge.write_text("judge:\n  eval:\n    factory: j.classifier\nsimulator:\n  model: m\n")
+        llm = FakeLLM(json.dumps({"criteria": ["a", "b"]}))
+        result, _ = self.invoke(llm, "--judge-config", str(judge))
+        self.assertEqual(result.exit_code, 0, result.output)
+        data = yaml.safe_load(self.output.read_text())
+        self.assertIn("judge", data)
+        self.assertNotIn("simulator", data)
+
     def test_no_check_skips_the_recording_check(self):
         result, _ = self.invoke(FakeLLM(SIM_DRAFT), "--kind", "simulation", "--no-check")
         self.assertEqual(result.exit_code, 0, result.output)
