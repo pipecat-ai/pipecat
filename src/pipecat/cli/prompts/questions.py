@@ -107,8 +107,8 @@ class ProjectConfig:
     enable_observability: bool = False
 
     # Evals: add an "eval" entry to transport_params so `pipecat eval` can drive
-    # the bot for behavioral evals. Off by default.
-    enable_eval: bool = False
+    # the bot for behavioral evals. On by default.
+    enable_eval: bool = True
 
 
 def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
@@ -491,7 +491,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         console.print("  • Video avatar service: [dim]No[/dim]")
         console.print("  • Video input: [dim]No[/dim]")
         console.print("  • Video output: [dim]No[/dim]")
-    console.print("  • Observability: [dim]No[/dim]")
 
     customize_features = questionary.confirm(
         "Customize feature settings?",
@@ -586,16 +585,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         else:
             # Telephony bots don't support video
             config.video_output = False
-
-        # Question 6g: Observability
-        config.enable_observability = questionary.confirm(
-            "Enable observability?",
-            default=False,
-            style=custom_style,
-        ).ask()
-        replace_question_with_answer(
-            "Enable observability?", "Yes" if config.enable_observability else "No"
-        )
     else:
         # Apply default feature settings
         config.video_service = None
@@ -603,7 +592,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         config.video_output = False
         config.recording = False
         config.transcription = False
-        config.enable_observability = False
 
     # Question 7: Pipecat Cloud deployment
     config.deploy_to_cloud = questionary.confirm(
@@ -626,12 +614,12 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             "Enable Krisp noise cancellation?", "Yes" if config.enable_krisp else "No"
         )
 
-    # Question 9: Eval transport (behavioral evals). Bot-type agnostic; off by
+    # Question 9: Eval transport (behavioral evals). Bot-type agnostic; on by
     # default — it adds an inert "eval" entry to transport_params that is only used
     # when the eval harness connects.
     config.enable_eval = questionary.confirm(
         "Enable evals?",
-        default=False,
+        default=True,
         style=custom_style,
     ).ask()
     replace_question_with_answer("Enable evals?", "Yes" if config.enable_eval else "No")

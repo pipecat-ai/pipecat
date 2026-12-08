@@ -104,6 +104,8 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 This project includes behavioral evals: scripted conversations that drive the bot headless — no live call needed. Starter scenarios live in `server/evals/`; edit them as your bot takes shape and copy them to add more.
 
+The eval tooling is a dev dependency: `uv sync` installs it, and the Docker image, which syncs with `--no-dev`, leaves it out. A deployed bot only needs the `eval` transport entry in `bot.py`.
+
 From `server/`, run the bot, then drive scenarios against it from a second terminal (the bot stays up across runs):
 
 ```bash

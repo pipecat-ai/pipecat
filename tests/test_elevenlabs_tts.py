@@ -6,6 +6,7 @@
 
 """Tests for ElevenLabs TTS alignment handling."""
 
+import base64
 import json
 import unittest
 import unittest.mock
@@ -19,9 +20,16 @@ from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagExpressionAdapter
+from pipecat.clocks.system_clock import SystemClock
 from pipecat.expressive.formatter import ExpressionFormatter
-from pipecat.frames.frames import TTSMetadataFrame, TTSUpdateSettingsFrame
+from pipecat.frames.frames import (
+    TTSAudioRawFrame,
+    TTSMetadataFrame,
+    TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
+)
 from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.elevenlabs.tts import (
     ElevenLabsHttpTTSService,
     ElevenLabsTTSService,
@@ -39,6 +47,7 @@ from pipecat.services.elevenlabs.tts_base import (
     language_to_elevenlabs_language,
 )
 from pipecat.tests.utils import run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 
 _WS_ALIGNMENT_KEYS = ("chars", "charStartTimesMs", "charDurationsMs")
@@ -593,16 +602,26 @@ async def test_wordless_alignment_still_advances_the_clock():
 
     await service._receive_messages()
 
-    assert [word for word, _ in reported] == ["Hi", "there!", "Bye"]
+    assert [word for word, *_ in reported] == ["Hi", "there!", "Bye"]
     # "Bye" starts after the 8 characters of the first chunk, the "!", and its space.
     assert reported[-1][1] == pytest.approx(0.8 + 0.1 + 0.1)
 
 
+def test_word_ends_run_to_the_end_of_the_following_space():
+    """A word ends where the space after it ends, even when it spans two chunks."""
+    first, partial, start = calculate_word_times(_chunk("Hi the"), 0.0, word_ends=True)
+    assert first == [("Hi", 0.0, pytest.approx(0.3))]
+
+    second, _, _ = calculate_word_times(_chunk("re "), 0.6, partial, start, word_ends=True)
+    # "re " starts 0.6s in; its space starts 0.2s later and lasts 0.1s.
+    assert second == [("there", pytest.approx(0.3), pytest.approx(0.9))]
+
+
 def test_pause_frame_processing_is_configurable():
-    """Holding frames per turn is the default; turning it off lets contexts overlap."""
-    assert _make_service()._pause_frame_processing is True
-    service = ElevenLabsTTSService(api_key="test-key", pause_frame_processing=False)
-    assert service._pause_frame_processing is False
+    """Contexts overlap by default; turning the pause on holds frames per turn."""
+    assert _make_service()._pause_frame_processing is False
+    service = ElevenLabsTTSService(api_key="test-key", pause_frame_processing=True)
+    assert service._pause_frame_processing is True
 
 
 @pytest.mark.asyncio
@@ -614,7 +633,7 @@ async def test_interleaved_contexts_align_words_independently():
     reported = []
 
     async def _record(word_times, context_id, *args, **kwargs):
-        reported.extend((context_id, word, start) for word, start in word_times)
+        reported.extend((context_id, word, start) for word, start, *_ in word_times)
 
     service.add_word_timestamps = _record
     await service.create_audio_context("ctx-1")
@@ -653,7 +672,7 @@ async def test_interrupted_context_late_alignment_is_ignored():
     reported = []
 
     async def _record(word_times, context_id, *args, **kwargs):
-        reported.extend((context_id, word) for word, _ in word_times)
+        reported.extend((context_id, word) for word, *_ in word_times)
 
     service.add_word_timestamps = _record
     await service.create_audio_context("ctx-1")
@@ -764,7 +783,7 @@ async def test_http_word_timestamps_report_audio_tags_as_words():
     reported = []
 
     async def _record(word_times, *args, **kwargs):
-        reported.extend(word for word, _ in word_times)
+        reported.extend(word for word, *_ in word_times)
 
     service.add_word_timestamps = _record
     service._expression_formatter = ExpressionFormatter(service.get_expression_adapter, service)
@@ -790,7 +809,7 @@ async def test_http_audio_tag_ending_the_reply_is_reported_whole():
     reported = []
 
     async def _record(word_times, *args, **kwargs):
-        reported.extend(word for word, _ in word_times)
+        reported.extend(word for word, *_ in word_times)
 
     service.add_word_timestamps = _record
     service._expression_formatter = ExpressionFormatter(service.get_expression_adapter, service)
@@ -815,7 +834,7 @@ async def test_http_alignment_is_left_as_is_without_expressive_conversation():
     reported = []
 
     async def _record(word_times, *args, **kwargs):
-        reported.extend(word for word, _ in word_times)
+        reported.extend(word for word, *_ in word_times)
 
     service.add_word_timestamps = _record
 
@@ -823,3 +842,69 @@ async def test_http_alignment_is_left_as_is_without_expressive_conversation():
         pass
 
     assert reported == ["Press", "[", "to", "open", "the", "menu", "now."]
+
+
+@pytest.mark.asyncio
+async def test_http_audio_at_unsupported_rate_is_resampled_to_the_pipeline_rate():
+    """ElevenLabs has no pcm_12000, so it synthesizes at 24 kHz. That audio must be
+    labeled 24 kHz so it gets resampled, not played as 12 kHz (at half speed)."""
+    # 0.1s of 24 kHz audio.
+    audio_24k = b"\x00\x00" * 2400
+    requests = []
+
+    class _Session:
+        def post(self, url, json=None, headers=None, params=None):
+            requests.append(params)
+            return _StreamingHttpResponse(
+                [{"audio_base64": base64.b64encode(audio_24k).decode("ascii")}]
+            )
+
+    service = ElevenLabsHttpTTSService(
+        api_key="test-key",
+        aiohttp_session=_Session(),
+        settings=ElevenLabsHttpTTSService.Settings(voice="test-voice"),
+    )
+
+    down, _ = await run_test(
+        service,
+        frames_to_send=[TTSSpeakFrame(text="Hello there.")],
+        pipeline_params=PipelineParams(audio_out_sample_rate=12000),
+    )
+
+    assert requests[0]["output_format"] == "pcm_24000"
+    audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+    assert audio_frames
+    assert all(f.sample_rate == 12000 for f in audio_frames)
+    # 0.1s at 12 kHz is 2400 bytes (plus the resampler's tail); unresampled
+    # 24 kHz audio would be 4800.
+    assert sum(len(f.audio) for f in audio_frames) == pytest.approx(2400, rel=0.1)
+
+
+@pytest.mark.asyncio
+async def test_websocket_audio_at_unsupported_rate_carries_the_synthesis_rate():
+    """The websocket service must label its audio with the rate it asked ElevenLabs
+    for, so the base class resamples it to the pipeline's rate."""
+    service = _make_service()
+    appended = []
+
+    async def _append(context_id, frame):
+        appended.append(frame)
+
+    service.append_to_audio_context = _append
+    setup = FrameProcessorSetup(
+        clock=SystemClock(),
+        task_manager=TaskManager(),
+        pipeline_worker=unittest.mock.MagicMock(),
+        audio_out_sample_rate=12000,
+    )
+    with unittest.mock.patch.object(service, "_connect", unittest.mock.AsyncMock()):
+        await service.setup(setup)
+    await service.create_audio_context("ctx-1")
+    service._websocket = _MessagesWebSocket(
+        [{"contextId": "ctx-1", "audio": base64.b64encode(b"\x00\x00" * 240).decode("ascii")}]
+    )
+
+    await service._receive_messages()
+
+    assert service._output_format == "pcm_24000"
+    assert [f.sample_rate for f in appended if isinstance(f, TTSAudioRawFrame)] == [24000]

@@ -23,10 +23,7 @@ async def save_audio_file(audio: bytes, filename: str, sample_rate: int, num_cha
 {# Context and message setup #}
 {% macro setup_context() %}
 context = LLMContext()
-user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-    context,
-    user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-)
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 {% endmacro %}
 
 {# Feature processors setup #}

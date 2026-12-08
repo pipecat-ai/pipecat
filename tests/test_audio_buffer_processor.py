@@ -149,6 +149,26 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.processor._user_audio_buffer), 0)
         self.assertEqual(len(self.processor._bot_audio_buffer), 0)
 
+    async def test_stereo_user_audio_is_downmixed_before_recording(self):
+        """Stereo input is recorded as one mono sample per source frame."""
+        captured = {}
+        track_event = asyncio.Event()
+
+        async def on_track_audio_data(
+            _, user: bytes, bot: bytes, sample_rate: int, num_channels: int
+        ):
+            captured["user"] = user
+            track_event.set()
+
+        self.processor.add_event_handler("on_track_audio_data", on_track_audio_data)
+
+        stereo_audio = struct.pack("<hhhh", 1000, 3000, -1000, 1000)
+        frame = InputAudioRawFrame(audio=stereo_audio, sample_rate=16000, num_channels=2)
+        await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        await asyncio.wait_for(track_event.wait(), timeout=1)
+
+        self.assertEqual(captured["user"], struct.pack("<hh", 2000, 0))
+
     async def test_flush_bot_audio_pads_user_track(self):
         bot_audio = struct.pack("<hh", -800, 400)
         audio_event = asyncio.Event()
@@ -190,6 +210,24 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(merged_audio[6:8], bot_audio[2:4])
         self.assertEqual(len(self.processor._user_audio_buffer), 0)
         self.assertEqual(len(self.processor._bot_audio_buffer), 0)
+
+    async def test_stereo_bot_audio_is_downmixed_before_recording(self):
+        """Stereo bot audio occupies one sample per frame on the right track."""
+        recorded = asyncio.get_running_loop().create_future()
+
+        async def on_audio_data(_, audio: bytes, sample_rate: int, num_channels: int):
+            recorded.set_result((audio, sample_rate, num_channels))
+
+        self.processor.add_event_handler("on_audio_data", on_audio_data)
+
+        stereo_audio = struct.pack("<hhhh", 1000, 3000, -4000, 1000)
+        frame = OutputAudioRawFrame(audio=stereo_audio, sample_rate=16000, num_channels=2)
+        await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+        self.assertEqual(
+            await asyncio.wait_for(recorded, timeout=1),
+            (struct.pack("<hhhh", 0, 2000, 0, -1500), 16000, 2),
+        )
 
 
 class TestSilenceInjectionGuards(unittest.IsolatedAsyncioTestCase):
@@ -822,6 +860,17 @@ class TestResamplingAcrossPauses(unittest.IsolatedAsyncioTestCase):
             audio = struct.pack("<480h", *([sample] * 480))
             await self._send(OutputAudioRawFrame(audio=audio, sample_rate=24000, num_channels=1))
         await self._send(BotStoppedSpeakingFrame())
+
+    async def test_stereo_bot_audio_is_downmixed_before_resampling(self):
+        stereo_audio = struct.pack("<960h", *([1000, 3000] * 480))
+        await self._send(OutputAudioRawFrame(audio=stereo_audio, sample_rate=24000, num_channels=2))
+        _, bot = await _capture_track_audio(self.processor)
+
+        # The 480 stereo frames average to 480 mono samples at 24 kHz.
+        mono_audio = struct.pack("<480h", *([2000] * 480))
+        expected = await create_stream_resampler().resample(mono_audio, 24000, 16000)
+        self.assertEqual(len(bot), 640)
+        self.assertEqual(bot, expected)
 
     async def test_bot_reply_doesnt_start_with_the_end_of_the_previous_one(self):
         await self._send_bot_reply(1000, ms=100)

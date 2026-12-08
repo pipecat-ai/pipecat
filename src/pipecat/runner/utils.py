@@ -520,12 +520,64 @@ def smallwebrtc_sdp_munging(sdp: str, host: str | None) -> str:
     return sdp
 
 
-def _get_transport_params(transport_key: str, transport_params: dict[str, Callable]) -> Any:
+def _default_transport_params(transport_key: str) -> Any:
+    """Build parameters with audio in and out enabled for a transport.
+
+    Args:
+        transport_key: The transport key, as used in a ``transport_params`` dict.
+
+    Returns:
+        The transport's parameter class, with audio input and output enabled.
+    """
+    params_class: type[TransportParams] = TransportParams
+    if transport_key == "daily":
+        from pipecat.transports.daily.transport import DailyParams
+
+        params_class = DailyParams
+    elif transport_key == "livekit":
+        from pipecat.transports.livekit.transport import LiveKitParams
+
+        params_class = LiveKitParams
+    elif transport_key == "eval":
+        from pipecat.evals.transport import EvalTransportParams
+
+        params_class = EvalTransportParams
+    elif transport_key == "sip":
+        from pipecat.transports.sip.transport import SIPParams
+
+        params_class = SIPParams
+    elif transport_key == "vonage":
+        from pipecat.transports.vonage.video_connector import (
+            VonageVideoConnectorTransportParams,
+        )
+
+        params_class = VonageVideoConnectorTransportParams
+    elif transport_key == "websocket":
+        from pipecat.serializers.protobuf import ProtobufFrameSerializer
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        # A plain websocket client speaks Pipecat's protobuf frames; telephony
+        # transports get their provider's serializer when they're created.
+        return FastAPIWebsocketParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            add_wav_header=False,
+            serializer=ProtobufFrameSerializer(),
+        )
+    elif transport_key in ("twilio", "telnyx", "plivo", "exotel"):
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        params_class = FastAPIWebsocketParams
+    return params_class(audio_in_enabled=True, audio_out_enabled=True)
+
+
+def _get_transport_params(transport_key: str, transport_params: dict[str, Callable] | None) -> Any:
     """Get transport parameters from factory function.
 
     Args:
         transport_key: The transport key to look up
-        transport_params: Dict mapping transport names to parameter factory functions
+        transport_params: Dict mapping transport names to parameter factory
+            functions, or None for audio in and out on every transport.
 
     Returns:
         Transport parameters from the factory function
@@ -533,6 +585,9 @@ def _get_transport_params(transport_key: str, transport_params: dict[str, Callab
     Raises:
         ValueError: If transport key is missing from transport_params
     """
+    if transport_params is None:
+        logger.debug(f"Using default audio transport params for {transport_key}")
+        return _default_transport_params(transport_key)
     if transport_key not in transport_params:
         raise ValueError(
             f"Missing transport params for '{transport_key}'. "
@@ -544,7 +599,7 @@ def _get_transport_params(transport_key: str, transport_params: dict[str, Callab
     return params
 
 
-def _get_eval_transport_params(transport_params: dict[str, Callable]) -> Any:
+def _get_eval_transport_params(transport_params: dict[str, Callable] | None) -> Any:
     """Get the eval transport's parameters, with its serializer defaulted.
 
     Defaulting the serializer to ``EvalSerializer`` means a bot only has to opt
@@ -700,7 +755,7 @@ def _sip_account_available(runner_args: Any) -> bool:
 
 
 def _create_sip_transport(
-    runner_args: SIPRunnerArguments, transport_params: dict[str, Callable]
+    runner_args: SIPRunnerArguments, transport_params: dict[str, Callable] | None
 ) -> BaseTransport:
     params = _get_transport_params("sip", transport_params)
 
@@ -721,19 +776,23 @@ def _create_sip_transport(
         native_log_level=runner_args.native_log_level,
         sip_trace=runner_args.sip_trace,
         net_interface=runner_args.net_interface,
+        sip_port=runner_args.sip_port,
         jitter_buffer_mode=runner_args.jitter_buffer_mode,
         jitter_buffer_ms=runner_args.jitter_buffer_ms,
+        media_encryption=runner_args.media_encryption,
+        extra_config=runner_args.extra_config,
     )
     return SIPTransport(connection, params=params)
 
 
 async def create_transport(
-    runner_args: Any, transport_params: dict[str, Callable]
+    runner_args: Any, transport_params: dict[str, Callable] | None = None
 ) -> BaseTransport:
     """Create a transport from runner arguments using factory functions.
 
-    This function uses the clean transport_params factory pattern where users
-    define a dictionary mapping transport names to parameter factory functions.
+    ``transport_params`` maps transport names to functions that build each
+    transport's parameters. Leave it out for audio in and out on every
+    transport, with each transport's own parameter class.
 
     SIP needs no transport-specific arguments from the bot. Plain
     ``RunnerArguments`` whose body carries a ``sip_client`` block (a Daily
@@ -750,6 +809,7 @@ async def create_transport(
         transport_params: Dict mapping transport names to parameter factory functions.
             Keys should be: "daily", "webrtc", "twilio", "telnyx", "plivo", "exotel"
             Values should be functions that return transport parameters when called.
+            When None, every transport gets audio in and out enabled.
 
     Returns:
         Configured transport instance.
@@ -760,6 +820,10 @@ async def create_transport(
 
     Example::
 
+        # Audio in and out on every transport:
+        transport = await create_transport(runner_args)
+
+        # Or per-transport parameters:
         transport_params = {
             "daily": lambda: DailyParams(
                 audio_in_enabled=True,

@@ -130,6 +130,49 @@ def interleave_stereo_audio(left_audio: bytes, right_audio: bytes) -> bytes:
     return stereo.astype(np.int16).tobytes()
 
 
+def mix_channels(audio: bytes, num_channels: int) -> bytes:
+    """Mix interleaved audio channels down to mono by averaging them.
+
+    The audio is assumed to be 16-bit signed integer PCM data with
+    ``num_channels`` interleaved channels. Each output sample is the average
+    of one frame's channel samples. A trailing partial frame is dropped.
+
+    Args:
+        audio: Interleaved audio as raw bytes (16-bit signed integers).
+        num_channels: Number of interleaved channels in the audio.
+
+    Returns:
+        Mono audio data as raw bytes.
+    """
+    if num_channels == 1:
+        return audio[: len(audio) & ~1]
+
+    count = len(audio) // (2 * num_channels) * num_channels
+    samples = np.frombuffer(audio, dtype=np.int16, count=count)
+    return samples.reshape(-1, num_channels).mean(axis=1).astype(np.int16).tobytes()
+
+
+def repeat_channels(audio: bytes, num_channels: int) -> bytes:
+    """Repeat mono audio across interleaved channels.
+
+    The audio is assumed to be 16-bit signed integer mono PCM data. Each
+    sample is written once per channel, so every output channel carries the
+    same signal. A trailing odd byte is dropped.
+
+    Args:
+        audio: Mono audio as raw bytes (16-bit signed integers).
+        num_channels: Number of interleaved channels to produce.
+
+    Returns:
+        Interleaved audio data as raw bytes.
+    """
+    if num_channels == 1:
+        return audio[: len(audio) & ~1]
+
+    samples = np.frombuffer(audio, dtype=np.int16, count=len(audio) // 2)
+    return np.repeat(samples, num_channels).tobytes()
+
+
 def pcm_to_wav(
     pcm: bytes | bytearray | memoryview, sample_rate: int, num_channels: int = 1
 ) -> bytes:
@@ -410,19 +453,13 @@ def detect_speech_onset(
     if sample_rate <= 0:
         return None
 
-    # A trailing partial sample can't be read as int16; ignore it.
-    samples = np.frombuffer(pcm_bytes[: len(pcm_bytes) & ~1], dtype=np.int16)
+    samples = np.frombuffer(mix_channels(pcm_bytes, num_channels), dtype=np.int16)
     if samples.size == 0:
         return None
 
-    # Downmix to a mono signal normalized to [-1, 1], keeping the sign so that
-    # mean-removed RMS measures energy correctly.
-    if num_channels > 1:
-        usable = samples.size - (samples.size % num_channels)
-        mono = samples[:usable].reshape(-1, num_channels).mean(axis=1).astype(np.float32)
-    else:
-        mono = samples.astype(np.float32)
-    mono /= 32768.0
+    # Normalize to [-1, 1], keeping the sign so that mean-removed RMS measures
+    # energy correctly.
+    mono = samples.astype(np.float32) / 32768.0
 
     n = mono.size
     frame = max(1, round(sample_rate * frame_ms / 1000))

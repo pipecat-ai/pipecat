@@ -57,7 +57,7 @@ def validate_and_build_config(
     deploy_to_cloud: bool = True,
     enable_krisp: bool = False,
     observability: bool = False,
-    enable_eval: bool = False,
+    enable_eval: bool = True,
 ) -> ProjectConfig:
     """Validate all inputs and build a ProjectConfig.
 
@@ -221,7 +221,12 @@ def validate_and_build_config(
             errors.append("--client-framework is only available for web bots")
         if client_framework == "react":
             generate_client = True
-            if client_server and client_server not in ("vite", "nextjs"):
+            if not client_server:
+                errors.append(
+                    "--client-server is required when --client-framework is 'react' "
+                    "(vite or nextjs)"
+                )
+            elif client_server not in ("vite", "nextjs"):
                 errors.append(f"--client-server must be 'vite' or 'nextjs', got '{client_server}'")
         elif client_framework == "vanilla":
             generate_client = True

@@ -56,6 +56,7 @@ from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.frame_queue import FramePriorityQueue, FrameQueue
 from pipecat.utils.time import nanoseconds_to_seconds
 
@@ -85,6 +86,10 @@ class BaseOutputTransport(FrameProcessor):
 
         # Output sample rate. It will be initialized during setup.
         self._sample_rate = 0
+
+        # The output audio filter while it works. Cleared when it fails to start
+        # or fails while filtering, so audio passes through unfiltered.
+        self._audio_out_filter = params.audio_out_filter
 
         # We write 10ms*CHUNKS of audio at a time (where CHUNKS is the
         # `audio_out_10ms_chunks` parameter). If we receive long audio frames we
@@ -153,8 +158,11 @@ class BaseOutputTransport(FrameProcessor):
 
         # Start audio filter. Paired with the stop in cleanup(), which is the
         # only other call guaranteed to happen exactly once.
-        if self._params.audio_out_filter:
-            await self._params.audio_out_filter.start(self._sample_rate)
+        if self._audio_out_filter:
+            try:
+                await self._audio_out_filter.start(self._sample_rate)
+            except Exception as e:
+                await self._disable_audio_out_filter("Audio output filter failed to start", e)
 
     async def cleanup(self):
         """Release output transport resources at teardown."""
@@ -163,6 +171,13 @@ class BaseOutputTransport(FrameProcessor):
             await sender.cleanup()
         if self._params.audio_out_filter:
             await self._params.audio_out_filter.stop()
+
+    async def _disable_audio_out_filter(self, error_msg: str, exception: Exception):
+        """Report a failed output filter and pass audio through for the rest of the session."""
+        self._audio_out_filter = None
+        # A broken filter says nothing about the transport, so the error is
+        # reported without a category that would mark the transport unusable.
+        await self.push_error(error_msg, exception, category=ErrorCategory.UNKNOWN)
 
     async def start(self, frame: StartFrame):
         """Start the output transport.
@@ -463,11 +478,12 @@ class BaseOutputTransport(FrameProcessor):
 
             # Incoming audio waiting to be cut into chunks, as runs of audio that
             # came from frames with the same ``interruptible`` flag, so a chunk
-            # keeps the flag of the audio it holds, along with the type of the
-            # frames it was built from (so a flushed partial chunk can be
-            # reconstructed as the same frame type).
+            # keeps the flag of the audio it holds, along with the type and
+            # channel count of the frames it was built from (so a flushed
+            # partial chunk can be reconstructed as the same kind of frame).
             self._audio_runs: deque[tuple[bytearray, bool]] = deque()
             self._audio_buffer_cls: type[OutputAudioRawFrame] = OutputAudioRawFrame
+            self._audio_buffer_channels = params.audio_out_channels
 
             # Resamples incoming audio to the output sample rate, created when
             # audio first arrives at another rate.
@@ -479,7 +495,7 @@ class BaseOutputTransport(FrameProcessor):
 
             # The output filter belongs to the default destination, like a
             # single mixer.
-            self._filter = None if destination else params.audio_out_filter
+            self._filter = None if destination else transport._audio_out_filter
 
             # The output volume (VolumeFrame) and the gain on it (VolumeGainFrame),
             # updated in order with the audio.
@@ -657,6 +673,7 @@ class BaseOutputTransport(FrameProcessor):
 
             cls = type(frame)
             self._audio_buffer_cls = cls
+            self._audio_buffer_channels = frame.num_channels
             self._buffer_audio(resampled, uninterruptible=not frame.interruptible)
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
@@ -843,7 +860,7 @@ class BaseOutputTransport(FrameProcessor):
             frame = self._audio_buffer_cls(
                 audio,
                 sample_rate=self._sample_rate,
-                num_channels=self._params.audio_out_channels,
+                num_channels=self._audio_buffer_channels,
             )
             frame.transport_destination = self._destination
             frame.interruptible = not uninterruptible
@@ -949,7 +966,14 @@ class BaseOutputTransport(FrameProcessor):
                 frame: The queued frame. Only audio frames are filtered.
             """
             if self._filter and isinstance(frame, OutputAudioRawFrame):
-                frame.audio = await self._filter.filter(frame.audio)
+                try:
+                    frame.audio = await self._filter.filter(frame.audio)
+                except Exception as e:
+                    # frame.audio was not reassigned, so the frame keeps its
+                    # original audio. Audio the filter was still holding from
+                    # earlier frames (less than one block) is lost.
+                    self._filter = None
+                    await self._transport._disable_audio_out_filter("Audio output filter failed", e)
 
         def _apply_volume(self, frame: Frame):
             """Scale an audio frame taken from the audio queue by the volume and its gain."""

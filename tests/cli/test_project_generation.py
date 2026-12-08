@@ -873,11 +873,11 @@ def test_eval_starter_scenarios(temp_output_dir):
         "tts_service": "cartesia_tts",
     }
 
-    # Off by default: no evals directory, no eval extras.
+    # Off: no evals directory, no eval extra.
     server = gen("starters-off", enable_eval=False, **cascade_services)
     assert not (server / "evals").exists()
     pyproject = (server / "pyproject.toml").read_text()
-    assert "kokoro" not in pyproject and "moonshine" not in pyproject
+    assert "evals" not in pyproject
 
     # Cascade: both starters are generated and parse against the real scenario
     # schema (EvalScenarioFile.load is the loader the harness itself uses).
@@ -890,10 +890,11 @@ def test_eval_starter_scenarios(temp_output_dir):
     assert audio.name == "starter_audio/starter_audio"
     assert audio.user_audio is not None  # audio starter drives real speech in
 
-    # The project env carries what the harness needs via the `evals` extra: the
-    # `pipecat eval` command (cli) and the local speech stack (kokoro + moonshine).
-    pyproject = (server / "pyproject.toml").read_text()
-    assert "evals" in pyproject
+    # The harness comes from the `evals` extra in the dev group, so the deployed
+    # image (uv sync --no-dev) doesn't carry it.
+    project = tomllib.loads((server / "pyproject.toml").read_text())
+    assert any(d.startswith("pipecat-ai[evals]") for d in project["dependency-groups"]["dev"])
+    assert not any("evals" in d for d in project["project"]["dependencies"])
 
     # The README documents the eval loop.
     readme = (server.parent / "README.md").read_text()
@@ -1000,7 +1001,7 @@ def test_dialout_and_sip_keep_bespoke_but_standard_run_bot(temp_output_dir):
         "sout": dict(transports=["twilio_daily_sip_dialout"], twilio_daily_sip_mode="dial-out"),
     }
     for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, **kwargs)
+        bot = _gen_bot(temp_output_dir, name, enable_eval=False, **kwargs)
 
         # One standardized signature + call site everywhere
         assert "async def run_bot(transport: BaseTransport, runner_args: RunnerArguments)" in bot
@@ -1268,6 +1269,53 @@ def test_video_input_without_video_transport(temp_output_dir):
 
     assert "VideoInSourceParams" not in bot
     assert "video_in_sources" not in bot
+
+
+def _video_out_enabled(temp_output_dir, name, video_output):
+    config = ProjectConfig(
+        project_name=name,
+        bot_type="web",
+        transports=["daily", "livekit", "smallwebrtc", "websocket"],
+        mode="cascade",
+        stt_service="deepgram_stt",
+        llm_service="openai_llm",
+        tts_service="cartesia_tts",
+        video_output=video_output,
+        enable_eval=False,
+    )
+    ProjectGenerator(config).generate(output_dir=temp_output_dir)
+    bot = (temp_output_dir / name / "server" / "bot.py").read_text()
+    transport_params = next(
+        node.value
+        for node in ast.walk(ast.parse(bot))
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None) == "transport_params"
+    )
+    return {
+        key.value: any(
+            kw.arg == "video_out_enabled" and ast.literal_eval(kw.value)
+            for kw in params.body.keywords
+        )
+        for key, params in zip(transport_params.keys, transport_params.values)
+    }
+
+
+def test_video_output_enables_video_out(temp_output_dir):
+    """Video output sets video_out_enabled on each transport that can send video, so the
+    output transport sends the bot's video instead of dropping it. Without video output,
+    no transport enables it."""
+    assert _video_out_enabled(temp_output_dir, "video-out", video_output=True) == {
+        "daily": True,
+        "livekit": True,
+        "webrtc": True,
+        "websocket": False,
+    }
+    assert _video_out_enabled(temp_output_dir, "no-video-out", video_output=False) == {
+        "daily": False,
+        "livekit": False,
+        "webrtc": False,
+        "websocket": False,
+    }
 
 
 def test_env_example_lists_selected_service_keys(temp_output_dir):

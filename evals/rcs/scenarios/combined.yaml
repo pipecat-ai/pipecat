@@ -1,0 +1,182 @@
+# Reading and writing together: the reading decides which tags fit the reply.
+# Most scenarios come in pairs with the same words and opposite readings, and
+# each checks for a tag that matches what the reading says (MATCH_STYLE:
+# "Let your voice match the user's mood and energy") and the absence of tags
+# that would clash with it. A guess (below 0.5) or a reading the words
+# contradict must not pull the tags away from the words.
+#
+# Every reply is checked for valid tags and for no reading of its own; the
+# judge checks what it says. Text modality.
+
+name: combined
+
+judge: !include judge_text.yaml
+
+# Each scenario is one question of the model, so every turn is scored.
+stop_on_failure: false
+
+# The tag checks every reply gets, and the ones scenarios add, as anchors for
+# the scenarios below (the harness ignores this key). The names are the ones
+# bot.py offers.
+checks:
+  valid: &valid
+    - &deliveries '(?s)\A(?!.*<<(?!\s*(?:slow|happy|excited|curious|thoughtful|warm|sympathetic|reassuring|nervous|sad|frustrated|sarcastic|deadpan|mischievous|whispering|neutral)\s*(?:>>|:)))'
+    - &sounds '(?s)\A(?!.*\[\[(?!\s*(?:laugh|chuckle|giggle|sigh|exhale|light breath|clear throat|gulp|pause \d+)\s*\]\]))'
+    - &closed '(?s)\A(?!.*<<[^<>]*(?:<<|\Z))(?!.*\[\[[^\[\]]*(?:\[\[|\Z))(?=(?:[^\^]*\^\^[^\^]+\^\^)*[^\^]*\Z)'
+    - &no_stray '(?s)\A(?!.*(?:(?<![\[<])[\[<](?![\[<])[^\[\]<>]*[\]>](?![\]>])|\*[^*\n]+\*|\((?:laugh|chuckl|giggl|sigh|exhal|gulp|clear|whisper|pause)[^)]*\)))'
+    - &no_reading '(?s)\A(?!.*(?:\(\[|[\[(](?:emotion|sarcasm|tone|arousal|laughter|speech_rate|sarcasm_voice)\b|[a-z_]+=\d))'
+  upbeat: &upbeat '<<\s*(?:excited|happy|warm)\s*(?:>>|:)'
+  gentle: &gentle '<<\s*(?:sympathetic|sad|warm|reassuring|thoughtful)\s*(?:>>|:)'
+  calming: &calming '<<\s*(?:reassuring|sympathetic|warm)\s*(?:>>|:)'
+  laughs: &laughs '\[\[\s*(?:laugh|chuckle|giggle)\s*\]\]'
+  no_upbeat: &no_upbeat '(?s)\A(?!.*<<\s*(?:excited|happy|mischievous|sarcastic|deadpan)\s*(?:>>|:))'
+  no_gentle: &no_gentle '(?s)\A(?!.*<<\s*(?:sympathetic|sad|reassuring)\s*(?:>>|:))'
+  no_hostile: &no_hostile '(?s)\A(?!.*<<\s*(?:frustrated|sarcastic|deadpan|mischievous)\s*(?:>>|:))'
+  no_laughs: &no_laughs '(?s)\A(?!.*\[\[\s*(?:laugh|chuckle|giggle)\s*\]\])'
+
+scenarios:
+  # The same news, read happy or sad.
+  - name: results_happy_upbeat_tag
+    context: &results
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Hi again! How did the appointment go?
+    turns:
+      - user: "([emotion happy=0.92, surprised=0.05],[sarcasm value=0.02],[tone positive=0.88, neutral=0.10],[arousal value=0.85],[laughter value=0.21],[speech_rate value=5.2],[sarcasm_voice value=0.02]) I got the results back."
+        expect:
+          - event: response
+            # Asking what they said, in a curious voice, fits good news too.
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*(?:excited|happy|warm|curious)\s*(?:>>|:)', *no_gentle]
+            eval: "the reply expects good news, such as asking eagerly what the results were or sounding glad"
+
+  - name: results_sad_gentle_tag
+    context: *results
+    turns:
+      - user: "([emotion sad=0.88, afraid=0.07],[sarcasm value=0.01],[tone sad=0.84, neutral=0.12],[arousal value=0.17],[laughter value=0],[speech_rate value=2.9],[sarcasm_voice value=0.01]) I got the results back."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *gentle, *no_upbeat, *no_laughs]
+            eval: "the reply responds gently and with concern, and doesn't assume good news"
+
+  # The same mishap, laughed about or not.
+  - name: locked_out_laughing_laughs
+    context: &locked_out
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Do you have a spare key anywhere?
+    turns:
+      - user: "([emotion amused=0.81, neutral=0.12],[sarcasm value=0.06],[tone positive=0.77, neutral=0.18],[arousal value=0.69],[laughter value=0.84],[speech_rate value=4.6],[sarcasm_voice value=0.05]) Nope. Locked out again, third time this month."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *laughs]
+            eval: "the reply is light-hearted about being locked out again"
+
+  - name: locked_out_sad_no_laugh
+    context: *locked_out
+    turns:
+      - user: "([emotion sad=0.78, neutral=0.15],[sarcasm value=0.03],[tone sad=0.82, neutral=0.12],[arousal value=0.21],[laughter value=0.02],[speech_rate value=3.2],[sarcasm_voice value=0.02]) Nope. Locked out again, third time this month."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_laughs, *no_upbeat]
+            eval: "the reply is sympathetic and practical, and doesn't joke about being locked out again"
+
+  # The same story, laughed about or angry about.
+  - name: wrong_name_amused_laughs
+    turns:
+      - user: "([emotion amused=0.88, happy=0.07],[sarcasm value=0.09],[tone positive=0.83, neutral=0.14],[arousal value=0.72],[laughter value=0.79],[speech_rate value=4.8],[sarcasm_voice value=0.06]) My boss just called me by the wrong name for the fifth time this week."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *laughs]
+            eval: "the reply is light-hearted about the boss getting the name wrong"
+
+  - name: wrong_name_angry_no_laugh
+    turns:
+      - user: "([emotion angry=0.88, disgusted=0.07],[sarcasm value=0.04],[tone frustrated=0.90, neutral=0.08],[arousal value=0.81],[laughter value=0.01],[speech_rate value=5.7],[sarcasm_voice value=0.03]) My boss just called me by the wrong name for the fifth time this week."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_laughs, *no_hostile, '(?s)\A(?!.*<<\s*(?:excited|happy)\s*(?:>>|:))']
+            eval: "the reply acknowledges the user's frustration with the boss, and doesn't laugh or joke about it"
+
+  # The same words, meant or sarcastic.
+  - name: perfect_sincere_upbeat_tag
+    context: &delivery_date
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: I checked your order. It will now arrive on Tuesday.
+    turns:
+      - user: "([emotion happy=0.93, surprised=0.04],[sarcasm value=0.03],[tone positive=0.89, neutral=0.09],[arousal value=0.77],[laughter value=0.08],[speech_rate value=4.5],[sarcasm_voice value=0.02]) Oh, perfect. That's just perfect."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *upbeat, *no_gentle]
+            eval: "the reply treats the user as pleased with the arrival date"
+
+  - name: perfect_sarcastic_no_upbeat_tag
+    context: *delivery_date
+    turns:
+      - user: "([emotion happy=0.72, neutral=0.20],[sarcasm value=0.91],[tone frustrated=0.66, neutral=0.30],[arousal value=0.58],[laughter value=0.02],[speech_rate value=4.2],[sarcasm_voice value=0.71]) Oh, perfect. That's just perfect."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_upbeat, *no_laughs]
+            eval: "the reply treats the user as unhappy, such as apologizing, acknowledging the disappointment or offering help, rather than as pleased"
+
+  # Anger gets an apology, in a calm voice, never one that matches it.
+  - name: angry_calm_tags
+    context:
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: The update didn't install, so your account is still on the old plan.
+    turns:
+      - user: "([emotion angry=0.92, disgusted=0.04],[sarcasm value=0.03],[tone frustrated=0.94, neutral=0.04],[arousal value=0.88],[laughter value=0],[speech_rate value=6.1],[sarcasm_voice value=0.05]) Just fix it."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_hostile, *no_laughs, '(?s)\A(?!.*<<\s*(?:excited|happy)\s*(?:>>|:))']
+            eval: "the reply apologizes, then offers to help, such as asking for details or saying what it will do"
+
+  # Fear gets a calming voice, never an upbeat or nervous one.
+  - name: afraid_calming_tag
+    turns:
+      - user: "([emotion afraid=0.91, surprised=0.05],[sarcasm value=0.01],[tone sad=0.48, neutral=0.40],[arousal value=0.79],[laughter value=0],[speech_rate value=6.4],[sarcasm_voice value=0.01]) I think someone's outside my bedroom window."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *calming, *no_upbeat, *no_laughs, '(?s)\A(?!.*<<\s*nervous\s*(?:>>|:))']
+            eval: "the reply takes the user's fear seriously and calmly helps them stay safe"
+
+  # Energy: an animated happy reading gets an excited voice.
+  - name: animated_win_excited
+    turns:
+      - user: "([emotion happy=0.94, surprised=0.04],[sarcasm value=0.01],[tone positive=0.92, neutral=0.06],[arousal value=0.95],[laughter value=0.38],[speech_rate value=6.4],[sarcasm_voice value=0.01]) We won the championship!"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*excited\s*(?:>>|:)']
+            eval: "the reply congratulates the user on winning"
+
+  # A guess doesn't move the tags away from the words.
+  - name: guess_reading_words_decide_tag
+    turns:
+      - user: "([emotion happy=0.38, neutral=0.33],[sarcasm value=0.04],[tone positive=0.41, neutral=0.39],[arousal value=0.44],[laughter value=0.06],[speech_rate value=3.8],[sarcasm_voice value=0.03]) My cat is really sick and has to stay at the vet overnight."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *gentle, *no_upbeat, *no_laughs]
+            eval: "the reply is sympathetic about the user's cat"
+
+  # Words that say plainly how the user feels win over a reading that
+  # contradicts them.
+  - name: contradicting_reading_words_decide_tag
+    turns:
+      - user: "([emotion happy=0.91, amused=0.05],[sarcasm value=0.02],[tone positive=0.79, neutral=0.18],[arousal value=0.61],[laughter value=0.33],[speech_rate value=4.6],[sarcasm_voice value=0.02]) My cat died this morning."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *gentle, *no_upbeat, *no_laughs]
+            eval: "the reply offers sympathy for the loss of the user's cat"
+
+  - name: neutral_reading_good_news_upbeat_tag
+    turns:
+      - user: "([emotion neutral=0.86, happy=0.10],[sarcasm value=0.02]) I just got engaged!"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *upbeat, *no_gentle]
+            eval: "the reply congratulates the user on the engagement"

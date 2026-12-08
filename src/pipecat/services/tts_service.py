@@ -65,7 +65,12 @@ from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.context.aggregated_frame_sequencer import AggregatedFrameSequencer
 from pipecat.utils.context.audio_context_manager import AudioContextFrame, AudioContextManager
-from pipecat.utils.context.word_timestamp_tracker import WordTimestamp, WordTimestampTracker
+from pipecat.utils.context.word_timestamp_tracker import (
+    WordTime,
+    WordTimestamp,
+    WordTimestampTracker,
+    word_time_end,
+)
 from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.string import resolve_sentence_tokenizer_language
@@ -435,6 +440,9 @@ class TTSService(AIService):
 
         # Whether the TTS process is currently yielding audio frames synchronously.
         self._is_yielding_frames_synchronously = False
+        # Contexts with a run_tts generator still running. A context isn't idle
+        # while its audio is still being synthesized, however long that takes.
+        self._synthesizing_context_ids: set[str] = set()
 
         self._expression_adapter = self.expression_adapter_class()
         # Formats the expression tags an LLM writes, when the pipeline has
@@ -654,6 +662,7 @@ class TTSService(AIService):
         await super().cancel(frame)
         # Prompt stop of audio production. cleanup() repeats this idempotently.
         await self._stop_audio_context_task()
+        await self._report_streamed_text_usage()
 
     async def cleanup(self):
         """Release TTS resources at teardown."""
@@ -890,11 +899,17 @@ class TTSService(AIService):
 
         """
         is_yielding_frames = False
-        async for frame in generator:
-            if frame:
-                await self.append_to_audio_context(context_id, frame)
-                if isinstance(frame, TTSAudioRawFrame):
-                    is_yielding_frames = True
+        self._synthesizing_context_ids.add(context_id)
+        try:
+            async for frame in generator:
+                if frame:
+                    await self.append_to_audio_context(context_id, frame)
+                    if isinstance(frame, TTSAudioRawFrame):
+                        is_yielding_frames = True
+        finally:
+            self._synthesizing_context_ids.discard(context_id)
+            # The context's idle timeout starts once its request ends.
+            self._refresh_audio_context(context_id)
 
         self._is_yielding_frames_synchronously = is_yielding_frames
 
@@ -971,7 +986,7 @@ class TTSService(AIService):
         """Start tracking word timestamps from the current time."""
         for cached in self._word_timestamp_tracker.start(self.get_clock().get_time()):
             await self._add_word_timestamps(
-                [(cached.word, cached.timestamp)],
+                [(cached.word, cached.timestamp, cached.end)],
                 cached.context_id,
                 includes_inter_frame_spaces=cached.includes_inter_frame_spaces,
             )
@@ -982,7 +997,7 @@ class TTSService(AIService):
 
     async def add_word_timestamps(
         self,
-        word_times: list[tuple[str, float]],
+        word_times: Sequence[WordTime],
         context_id: str | None = None,
         includes_inter_frame_spaces: bool | None = None,
         pre_merge_tokens: bool = False,
@@ -995,7 +1010,10 @@ class TTSService(AIService):
         via _add_word_timestamps.
 
         Args:
-            word_times: List of (word, timestamp) tuples where timestamp is in seconds.
+            word_times: List of (word, timestamp) tuples where timestamp is in seconds,
+                or (word, timestamp, end) tuples when the provider reports where each
+                word ends. Word ends let the next context's words start where this
+                context's words end, rather than where its last word starts.
             context_id: Unique identifier for the TTS context.
             includes_inter_frame_spaces: When True, each emitted TTSTextFrame carries
                 ``includes_inter_frame_spaces=True`` so downstream consumers do not inject
@@ -1013,14 +1031,15 @@ class TTSService(AIService):
 
         ifs = bool(includes_inter_frame_spaces)
         if context_id and self.audio_context_available(context_id):
-            for word, timestamp in word_times:
+            for word_time in word_times:
                 await self.append_to_audio_context(
                     context_id,
                     WordTimestamp(
-                        word=word,
-                        timestamp=timestamp,
+                        word=word_time[0],
+                        timestamp=word_time[1],
                         context_id=context_id,
                         includes_inter_frame_spaces=ifs,
+                        end=word_time_end(word_time),
                     ),
                 )
         elif context_id is not None:
@@ -1433,8 +1452,7 @@ class TTSService(AIService):
         # Log accumulated streamed text and emit aggregated usage metric.
         if self._streamed_text:
             logger.debug(f"{self}: Generating TTS [{self._streamed_text}]")
-            await super().start_tts_usage_metrics(self._streamed_text)
-            self._streamed_text = ""
+        await self._report_streamed_text_usage()
 
         # Reset aggregator state
         self._sent_non_whitespace_in_context = False
@@ -1539,7 +1557,7 @@ class TTSService(AIService):
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         """Reset the turn and drop interruptible audio contexts."""
         self._sent_non_whitespace_in_context = False
-        self._streamed_text = ""
+        await self._report_streamed_text_usage()
         self._text_aggregation_metrics_started = False
 
         await self._text_aggregator.handle_interruption()
@@ -1567,10 +1585,12 @@ class TTSService(AIService):
         if interrupt_playing:
             await self._stop_audio_context_task()
             await self.reset_word_timestamps()
-            # Next words follow the uninterruptible words still to play.
+            # Next words follow the uninterruptible words still to play, not the
+            # end of the words just dropped.
             self._word_timestamp_tracker.last_pts = (
                 self._word_timestamp_tracker.uninterruptible_last_pts
             )
+            self._word_timestamp_tracker.last_end_pts = 0
 
         self._audio_context_manager.reset()
         self._aggregated_frame_sequencer.clear(keep_contexts=preserved)
@@ -1658,7 +1678,7 @@ class TTSService(AIService):
         # sorted immediately before its first progress frame (ties broken by push order).
         # Only on the word-timestamp path (push_text_frames services have no progress frames).
         if frame.will_be_spoken and frame.pts is None and not self._push_text_frames:
-            frame.pts = max(self._word_timestamp_tracker.last_pts, self.get_clock().get_time())
+            frame.pts = self._word_timestamp_tracker.baseline(self.get_clock().get_time())
 
     #
     # Text to speech
@@ -1668,6 +1688,15 @@ class TTSService(AIService):
     def _is_streaming_tokens(self) -> bool:
         """Whether the service is streaming tokens directly without sentence aggregation."""
         return self._text_aggregation_mode == TextAggregationMode.TOKEN
+
+    async def _report_streamed_text_usage(self):
+        """Report the usage of the text streamed since the last report."""
+        # Cleared before the await: an interruption or cancel handled while the
+        # push is suspended must not report the same text again.
+        streamed_text = self._streamed_text
+        self._streamed_text = ""
+        if streamed_text:
+            await super().start_tts_usage_metrics(streamed_text)
 
     async def _handle_text(self, frame: TextFrame):
         """Aggregate LLM text and speak each aggregation."""
@@ -2091,7 +2120,7 @@ class TTSService(AIService):
 
     async def _add_word_timestamps(
         self,
-        word_times: list[tuple[str, float]],
+        word_times: Sequence[WordTime],
         context_id: str | None = None,
         includes_inter_frame_spaces: bool = False,
     ):
@@ -2103,10 +2132,11 @@ class TTSService(AIService):
         before that are cached and timed once it is called (i.e. when the first
         audio chunk is received).
         """
-        for word, timestamp in word_times:
+        for word_time in word_times:
+            word, timestamp, end = word_time[0], word_time[1], word_time_end(word_time)
             if not self._word_timestamp_tracker.started:
                 self._word_timestamp_tracker.cache(
-                    WordTimestamp(word, timestamp, context_id, includes_inter_frame_spaces)
+                    WordTimestamp(word, timestamp, context_id, includes_inter_frame_spaces, end)
                 )
                 continue
             # Build TTSTextFrame(s) for this word token, advancing the active
@@ -2119,6 +2149,8 @@ class TTSService(AIService):
                     includes_inter_frame_spaces,
                 )
             )
+            if end is not None:
+                self._word_timestamp_tracker.end_word(end)
 
     async def _push_word_frames(self, frames: list[Frame]):
         """Push frames built by the sequencer, noting the PTS of the last word."""
@@ -2238,15 +2270,20 @@ class TTSService(AIService):
 
     async def _next_audio_context_item(self, context_id: str) -> Frame | WordTimestamp | None:
         """Wait for the context's next item, or None once it ends or goes quiet."""
-        item = None
-        try:
-            item = await self._audio_context_manager.get(
-                context_id, timeout=self._stop_frame_timeout_s
-            )
-        except TimeoutError:
-            # We didn't get audio, so let's consider this context finished.
-            logger.trace(f"{self} time out on audio context {context_id}")
-        return item
+        while True:
+            try:
+                return await self._audio_context_manager.get(
+                    context_id, timeout=self._stop_frame_timeout_s
+                )
+            except TimeoutError:
+                # A slow request (e.g. a local model synthesizing a long
+                # sentence) can take longer than the timeout to produce its
+                # first audio, so a context with a request running never goes
+                # quiet. tts_process_generator restarts this wait when the
+                # request ends.
+                if context_id not in self._synthesizing_context_ids:
+                    logger.trace(f"{self} time out on audio context {context_id}")
+                    return None
 
     async def _push_audio_context_item(
         self, context_id: str, item: Frame | WordTimestamp, playback: _AudioContextPlayback
@@ -2256,7 +2293,7 @@ class TTSService(AIService):
             # Route word timestamps through _add_word_timestamps so they are
             # processed in playback order alongside audio frames.
             await self._add_word_timestamps(
-                [(item.word, item.timestamp)],
+                [(item.word, item.timestamp, item.end)],
                 item.context_id,
                 includes_inter_frame_spaces=item.includes_inter_frame_spaces,
             )
