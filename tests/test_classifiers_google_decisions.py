@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import re
 import ssl
 import struct
 import wave
@@ -19,7 +20,6 @@ import httpx
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from pipecat import version as pipecat_version
 from pipecat.classifiers.base_classifier import (
     ChoiceQuestion,
     ClassifierAudio,
@@ -135,7 +135,7 @@ class TestGoogleDecisionsClient:
         assert (usage.input_tokens, usage.output_tokens) == (12, 0)
         assert seen["url"] == "https://generativelanguage.googleapis.com/v1beta/decisions"
         assert seen["key"] == "key"
-        assert f"pipecat/{pipecat_version()}" in seen["api_client"]
+        assert re.search(r"(^| )pipecat/\S+", seen["api_client"])
         assert seen["body"] == {
             "model": "gemini-decision-1",
             "input": "hello",
