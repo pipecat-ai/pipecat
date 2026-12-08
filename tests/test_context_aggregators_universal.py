@@ -32,6 +32,7 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -3884,6 +3885,53 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(context.get_messages(), [message])
         self.assertTrue(any(isinstance(f, LLMContextFrame) for f in up_frames))
+
+    async def test_a_realtime_service_is_sent_the_context_each_time_it_announces_itself(self):
+        announcement = LLMServiceMetadataFrame(
+            service_name="FakeRealtimeLLM", is_realtime_service=True
+        )
+        for realtime_service_mode in (None, True):
+            with self.subTest(realtime_service_mode=realtime_service_mode):
+                context, pair = self._build_pair(realtime_service_mode=realtime_service_mode)
+
+                down_frames, _ = await run_test(
+                    Pipeline([pair.user()]),
+                    frames_to_send=[announcement, announcement],
+                )
+
+                pre_seeds = [
+                    f for f in down_frames if isinstance(f, LLMContextRealtimePreSeedFrame)
+                ]
+                self.assertEqual(len(pre_seeds), 2)
+                for pre_seed in pre_seeds:
+                    self.assertIs(pre_seed.context, context)
+                self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
+
+    async def test_only_a_service_that_keeps_its_own_conversation_is_sent_the_context(self):
+        cases = {
+            "an audio-input service": (
+                None,
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                ),
+            ),
+            "a cascade LLM": (None, LLMServiceMetadataFrame(service_name="FakeLLM")),
+            "a realtime service with realtime mode off": (
+                False,
+                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+            ),
+        }
+        for case, (realtime_service_mode, announcement) in cases.items():
+            with self.subTest(case):
+                _, pair = self._build_pair(realtime_service_mode=realtime_service_mode)
+
+                down_frames, _ = await run_test(
+                    Pipeline([pair.user()]), frames_to_send=[announcement]
+                )
+
+                self.assertFalse(
+                    any(isinstance(f, LLMContextRealtimePreSeedFrame) for f in down_frames)
+                )
 
     async def test_audio_input_metadata_turns_on_late_transcript_handling_alone(self):
         _, pair = self._build_pair()

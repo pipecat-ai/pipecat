@@ -51,6 +51,7 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMContextSummaryRequestFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
@@ -1327,6 +1328,10 @@ class LLMUserAggregator(LLMContextAggregator):
         recommendation is re-mutated, e.g. after a ServiceSwitcher switch); only
         the log is one-shot. ``update_strategies`` is idempotent, so
         re-applying is safe.
+
+        A service that keeps its own conversation history is sent the context
+        in an ``LLMContextRealtimePreSeedFrame``, on every broadcast, so that
+        a service a ServiceSwitcher switches to gets it too.
         """
         if not frame.hears_user_audio:
             return
@@ -1334,6 +1339,9 @@ class LLMUserAggregator(LLMContextAggregator):
         if self._realtime_service_mode is None:
             self._llm_hears_user_audio = True
             self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
+
+        if self._llm_keeps_own_conversation_history:
+            await self.push_frame(LLMContextRealtimePreSeedFrame(context=self._context))
 
         # Log once per session.
         if not self._realtime_metadata_handled:
@@ -3049,7 +3057,11 @@ class LLMContextAggregatorPair:
                   ``LLMMessagesAppendFrame`` goes on to the service, which
                   takes its messages into its session, before going to the
                   assistant aggregator, which adds them to the context and
-                  decides when the model answers them.
+                  decides when the model answers them. The pair also sends
+                  the service the context when the service announces itself
+                  (``LLMContextRealtimePreSeedFrame``), so that the service
+                  can work out an edit that reaches it before its first
+                  ``LLMContextFrame``.
 
                 ``None`` (the default) auto-configures from the LLM service's
                 metadata: a realtime service turns both effects on, an

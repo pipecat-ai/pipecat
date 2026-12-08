@@ -904,6 +904,28 @@ class LLMContextFrame(Frame):
 
 
 @dataclass
+class LLMContextRealtimePreSeedFrame(SystemFrame):
+    """The context, given to a realtime LLM service before its session is seeded.
+
+    A realtime LLM service seeds its session when its first
+    ``LLMContextFrame`` arrives: it sets up its provider's conversation from
+    the context and asks for a response. A context edit, such as an
+    ``LLMMessagesUpdateFrame``, can reach the service before then, and the
+    service needs the context to work out what the edit changes. This frame
+    gives the service the context ahead of time and leaves its session as it
+    is.
+
+    The LLM user aggregator pushes this frame each time a realtime LLM
+    service announces itself with an ``LLMServiceMetadataFrame``.
+
+    Parameters:
+        context: The LLM context.
+    """
+
+    context: LLMContext
+
+
+@dataclass
 class LLMThoughtStartFrame(ControlFrame):
     """Frame indicating the start of an LLM thought.
 
