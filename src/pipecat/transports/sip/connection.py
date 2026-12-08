@@ -59,6 +59,7 @@ try:
         AudioRestarted,
         BaresipError,
         Call,
+        CloseCause,
         Config,
         Event,
         Runtime,
@@ -117,15 +118,8 @@ _STDLIB_LOG_LEVELS = {
     "error": logging.ERROR,
 }
 
-# The exact close reason baresip reports on the leg it transferred away when a
-# REFER (blind or with Replaces) it sent completes — mirrors baresip-python's
-# ``Call._TRANSFER_SUCCESS`` (its own spelling). Distinguishes a transfer from a
-# hangup on the close, so the flag that requests a transfer need not be trusted
-# across the close race.
-_TRANSFER_CLOSE_REASON = "Call transfered"
-# The stack's close reason when a stream received nothing for ``rtp_timeout``
-# seconds, and the reason the connection reports in its place.
-_STACK_RTP_TIMEOUT_REASON = "rtp stream error"
+# The close reason reported when a call's audio received nothing for
+# ``rtp_timeout`` seconds.
 RTP_TIMEOUT_CLOSE_REASON = "rtp timeout"
 
 # How long a closing connection waits for the registrar to confirm the
@@ -269,7 +263,7 @@ class _RuntimeSettings:
     sip_port: int | None = None
     expose_headers: tuple = ()
     max_concurrent_calls: int | None = 2
-    rtp_timeout: int = 0
+    rtp_timeout: int = 30
     instance_id: str | None = None
     video_size: tuple = (640, 480)
     video_fps: float = 30.0
@@ -626,7 +620,7 @@ class SIPConnection(BaseObject):
         sip_port: int | None = None,
         expose_headers: tuple = (),
         max_concurrent_calls: int | None = 2,
-        rtp_timeout: int = 0,
+        rtp_timeout: int = 30,
         instance_id: str | None = None,
         video_size: tuple = (640, 480),
         video_fps: float = 30.0,
@@ -763,17 +757,18 @@ class SIPConnection(BaseObject):
             max_concurrent_calls: Stack-wide simultaneous-call cap;
                 further inbound INVITEs are refused with 486. None means
                 unlimited. Runtime-wide.
-            rtp_timeout: Seconds without received RTP or RTCP on a
-                stream after which the call is declared dead and closed
-                (close reason ``"rtp timeout"``) — catches peers that
-                vanish without a BYE, and a BYE that never arrives because
-                the connection it would travel on has gone. Every stream
-                is timed, video included, from the moment the call is
-                established. A stream that is not receiving (held,
-                send-only, inactive) is not checked, but its clock keeps
-                running, so a hold or a paused video longer than the
-                timeout can close the call as it resumes. 0 (the default)
-                disables detection. Runtime-wide.
+            rtp_timeout: Seconds without received audio after which a
+                call is declared dead and closed (close reason
+                ``"rtp timeout"``) — catches peers that vanish without a
+                BYE, and a BYE that never arrives because the path it
+                would travel on has gone. Only the audio stream is timed,
+                so video that carries no picture never closes a call, and
+                RTCP counts as well as RTP. The clock starts when the call
+                is established and starts again whenever its media
+                changes, so a hold by either side never trips it; a call
+                that is answered and never receives audio is closed after
+                this many seconds. Defaults to 30; 0 disables detection.
+                Runtime-wide.
             instance_id: A canonical lowercase UUID identifying this
                 endpoint across restarts, carried on registration
                 Contacts as ``+sip.instance`` (RFC 5626): a supporting
@@ -878,9 +873,6 @@ class SIPConnection(BaseObject):
         self._dialing = False
         # Set by hangup(); a close it caused is not a call failure.
         self._hangup_requested = False
-        # Headers for the BYE that ends the active call, set by
-        # set_hangup_headers(); per call (reset in _attach_call).
-        self._hangup_headers: dict | None = None
         # "Connect" for the transport means media is up — the call is answered
         # AND audio RTP flows — not merely the SIP handshake. These track that,
         # per call (reset in _attach_call).
@@ -1023,16 +1015,7 @@ class SIPConnection(BaseObject):
         call = self._call
         if call is not None:
             try:
-                await call.hangup(headers=self._hangup_headers)
-            except ValueError as e:
-                # The stack refused the hang-up headers. Teardown must still
-                # finish and the far end must still be released, so the call
-                # ends without them.
-                logger.warning(f"{self} hang-up headers were not sent: {e}")
-                try:
-                    await call.hangup()
-                except BaresipError as bare_error:
-                    logger.debug(f"{self} hangup on disconnect: {bare_error}")
+                await call.hangup()
             except BaresipError as e:
                 logger.debug(f"{self} hangup on disconnect: {e}")
             self._detach_call()
@@ -1171,25 +1154,26 @@ class SIPConnection(BaseObject):
         # Local hangup of a still-ringing dial is a stop, not a failure;
         # the establishment watcher stays quiet on the close it causes.
         self._hangup_requested = True
-        await call.hangup(headers=self._hangup_headers)
+        await call.hangup()
 
-    def set_hangup_headers(self, headers: dict | None):
-        """Set the custom headers for the BYE that ends the active call.
+    async def set_hangup_headers(self, headers: dict | None):
+        """Set the custom headers for the message that ends the active call.
 
         A contact-center platform reads its routing instructions from the
-        BYE the bot sends: where the caller goes next, and why. The headers
-        are stored and sent whenever this side ends the call, by
-        :meth:`hangup` or by :meth:`disconnect` (which is how a pipeline's
-        ``EndFrame`` ends it). Call it at any time once the call is
-        answered; each call replaces the headers set before.
+        BYE the bot sends: where the caller goes next, and why. The stack
+        keeps the headers and sends them however the call ends: on the BYE
+        from :meth:`hangup` or :meth:`disconnect` (which is how a
+        pipeline's ``EndFrame`` ends it), on the BYE sent when the call
+        receives no audio for ``rtp_timeout`` seconds, and on this side's
+        answer when the far end hangs up first. Call it at any time once
+        the call is answered; each call replaces the headers set before.
 
         The headers belong to the active call only and are dropped when it
-        ends. When the far end hangs up first there is no BYE from this
-        side, and they are not sent.
+        ends.
 
         Example::
 
-            connection.set_hangup_headers({"X-RouteType": "queue", "X-RouteValue": "billing"})
+            await connection.set_hangup_headers({"X-RouteType": "queue", "X-RouteValue": "billing"})
 
         Args:
             headers: Header names to values, or None to send none.
@@ -1198,10 +1182,10 @@ class SIPConnection(BaseObject):
             RuntimeError: No call is active, or it is not answered yet.
             ValueError: A header name or value that cannot go on the wire.
         """
-        self._require_call()
+        call = self._require_call()
         if not self._answered:
             raise RuntimeError("SIPConnection: hang-up headers need an answered call")
-        self._hangup_headers = _validate_headers(headers)
+        await call.set_hangup_headers(_validate_headers(headers))
 
     async def send_dtmf(self, digits: str):
         """Send DTMF digits on the active call."""
@@ -1499,7 +1483,6 @@ class SIPConnection(BaseObject):
         self._answered = False
         self._audio_rtp = False
         self._hangup_requested = False
-        self._hangup_headers = None
 
         def on_event(event: StackEvent):
             self._on_call_event(call, event)
@@ -1545,7 +1528,6 @@ class SIPConnection(BaseObject):
         if self._warning_listener is not None:
             call.off_audio_warning(self._warning_listener)
         self._call = None
-        self._hangup_headers = None
         self._call_listener = None
         self._dtmf_listener = None
         self._info_listener = None
@@ -1588,17 +1570,17 @@ class SIPConnection(BaseObject):
         elif event.event is Event.CALL_CLOSED:
             self._final_stats = call.final_stats
             reason = event.text or ""
-            if reason == _STACK_RTP_TIMEOUT_REASON:
+            if call.close_cause is CloseCause.TIMEOUT:
                 reason = RTP_TIMEOUT_CLOSE_REASON
                 logger.warning(
-                    "SIP: closing the call: a stream received no RTP for "
+                    "SIP: closing the call: it received no audio for "
                     f"{self._settings.rtp_timeout} s (rtp_timeout). The far end is gone, "
                     "or its hang-up never arrived."
                 )
             payload = self._call_payload(
                 reason=reason,
                 established=self._call_established,
-                transferred=reason == _TRANSFER_CLOSE_REASON,
+                transferred=call.close_cause is CloseCause.TRANSFERRED,
             )
             self._detach_call()
             self._emit("call_closed", payload)
