@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with Responses delegation.
+"""OpenAI Live (gpt-live-1.1) with Responses delegation.
 
 The live model handles the spoken conversation and hands work that needs tools
 or careful reasoning to an OpenAI-hosted Responses model. The backend's

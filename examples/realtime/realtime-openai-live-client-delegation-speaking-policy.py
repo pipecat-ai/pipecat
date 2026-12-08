@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with an app deciding what the user hears from its backend.
+"""OpenAI Live (gpt-live-1.1) with an app deciding what the user hears from its backend.
 
 A ``BackendLLMWorker``'s model decides which of what it writes the user hears:
 it speaks up for a result, a question it cannot proceed without, and news the
