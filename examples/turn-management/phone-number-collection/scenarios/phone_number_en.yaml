@@ -2,9 +2,9 @@ name: phone_number_en
 
 # An English-speaking caller gives a support agent their mobile number. Each
 # scenario reads the number a different way. Where the caller pauses mid-number,
-# the pause is its own turn: the bot must stay quiet through it (`absent`), and
-# the rest of the number follows after the pause. Every scenario ends by checking
-# the number the bot saved with record_phone_number.
+# the script sends the number in parts, and the bot must not end the caller's
+# turn during the pause (`user_stopped_speaking` is `absent`). Every scenario
+# ends by checking the number the bot saved with record_phone_number.
 #
 # Digits are spelled out as words, the way the caller says them.
 
@@ -46,7 +46,7 @@ scenarios:
       - user: "Zero one two,"
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 900
       - user: "three four five,"
@@ -55,7 +55,7 @@ scenarios:
           delay_ms: 1000
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 900
       - user: "six seven eight nine."
@@ -78,7 +78,7 @@ scenarios:
       - user: "My number is zero one seven, four four two,"
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 2400
       - user: "eight eight one nine."
@@ -100,7 +100,7 @@ scenarios:
       - user: "Okay, my number is..."
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 2400
       - user: "zero one nine, five five five, two four six eight."

@@ -2,10 +2,10 @@ name: phone_number_ms
 
 # The Malay version of phone_number_en.yaml: a caller in Malaysia gives a
 # support agent their mobile number, read a different way in each scenario.
-# Where the caller pauses mid-number, the pause is its own turn: the bot must
-# stay quiet through it (`absent`), and the rest of the number follows after
-# the pause. Every scenario ends by checking the number the bot saved with
-# record_phone_number.
+# Where the caller pauses mid-number, the script sends the number in parts, and
+# the bot must not end the caller's turn during the pause
+# (`user_stopped_speaking` is `absent`). Every scenario ends by checking the
+# number the bot saved with record_phone_number.
 #
 # Digits are Malay words (kosong, satu, dua, ...): Flux TTS has no Malay text
 # normalization, so it reads digits as written. code_switch has the English
@@ -49,7 +49,7 @@ scenarios:
       - user: "Nombor saya kosong satu dua,"
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 900
       - user: "tiga empat lima,"
@@ -58,7 +58,7 @@ scenarios:
           delay_ms: 1000
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 900
       - user: "enam tujuh lapan sembilan."
@@ -81,7 +81,7 @@ scenarios:
       - user: "Nombor saya kosong satu tujuh, empat empat dua,"
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 2400
       - user: "lapan lapan satu sembilan."
@@ -103,7 +103,7 @@ scenarios:
       - user: "Okey, nombor saya ialah..."
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 2400
       - user: "kosong satu sembilan, lima lima lima, dua empat enam lapan."
@@ -151,7 +151,7 @@ scenarios:
       - user: "Nombor saya zero one two,"
         expect:
           - event: vad_user_stopped_speaking
-          - event: response
+          - event: user_stopped_speaking
             absent: true
             within_ms: 900
       - user: "three four five, six seven eight nine, ya."

@@ -57,9 +57,9 @@ curl -X POST http://localhost:7860/start -H 'Content-Type: application/json' \
 `scenarios/phone_number_en.yaml` and `scenarios/phone_number_ms.yaml` hold the
 scenarios: the whole number in one breath, short and long pauses mid-number, a
 pause before the first digit, a correction, the `+60` format, and (Malay only)
-Malay with English digits. A pause is its own turn, and the bot must stay quiet
-through it. Each scenario passes when the bot saves the right number with
-`record_phone_number`.
+Malay with English digits. The caller's turn must not end during a pause, even
+if the bot would say nothing, and each scenario passes when the bot saves the
+right number with `record_phone_number`.
 
 The evals run on hosted services only: the caller's voice is Deepgram Flux TTS
 (`eval_services.voice`), the bot's replies are transcribed by Deepgram Nova-3
