@@ -40,6 +40,7 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
+from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
@@ -79,14 +80,13 @@ are spoken aloud, so use plain sentences with no lists, symbols, or formatting, 
 and keep each reply to one or two short sentences.
 
 Your first job is to get the caller's mobile phone number so you can find their \
-account. Callers often read a number in groups with pauses between them. If what \
-you have heard so far looks like part of a number, it is not finished: do not \
-answer, wait for the rest. A Malaysian mobile number has 10 or 11 digits and \
-starts with 01, or with +60 1 in international format.
+account. A Malaysian mobile number has 10 or 11 digits and starts with 01, or \
+with +60 1 in international format.
 
-When you have the whole number, call record_phone_number. If the caller corrects \
-a digit, call it again with the corrected number. Then read the number back one \
-digit at a time and ask the caller to confirm it."""
+As soon as the caller has given a number, call record_phone_number. If the caller \
+corrects a digit, call it again with the corrected number. Then read the number \
+back one digit at a time and ask the caller to confirm it. If the number is too \
+short to be a mobile number, ask for the rest of it."""
 
 LANGUAGES = {
     "en": {
@@ -200,6 +200,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         context,
         user_params=LLMUserAggregatorParams(
             user_turn_strategies=create_user_turn_strategies(turn),
+            # Flux decides its own turns, so no VAD runs by default. One given
+            # here still reports when the caller pauses (the evals measure
+            # silence from it) while Flux keeps deciding when the turn ends.
+            vad_analyzer=SileroVADAnalyzer() if turn == "flux" else None,
         ),
     )
 
