@@ -1617,8 +1617,8 @@ class TestLiveKitAudioOutQueueSize(unittest.IsolatedAsyncioTestCase):
 
 
 @unittest.skipUnless(LIVEKIT_AVAILABLE, "livekit package not installed")
-class TestLiveKitRtcConfiguration(unittest.IsolatedAsyncioTestCase):
-    """RTC configuration is forwarded to LiveKit when connecting."""
+class TestLiveKitRoomOptions(unittest.IsolatedAsyncioTestCase):
+    """``room_options`` is what the room connects with."""
 
     async def _connect(self, params: LiveKitParams):
         async def on_event(*args):
@@ -1654,22 +1654,22 @@ class TestLiveKitRtcConfiguration(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.cleanup()
 
-    async def test_relay_only_ice_configuration_reaches_room_connection(self):
-        config = rtc.RtcConfiguration(
-            ice_transport_type=rtc.IceTransportType.TRANSPORT_RELAY,
-            ice_servers=[rtc.IceServer(urls=["turn:turn.example.com:3478"])],
+    async def test_room_options_reach_room_connection(self):
+        room_options = rtc.RoomOptions(
+            rtc_config=rtc.RtcConfiguration(
+                ice_transport_type=rtc.IceTransportType.TRANSPORT_RELAY,
+                ice_servers=[rtc.IceServer(urls=["turn:turn.example.com:3478"])],
+            ),
         )
 
-        options = await self._connect(LiveKitParams(rtc_config=config))
+        options = await self._connect(LiveKitParams(room_options=room_options))
 
-        self.assertEqual(options.rtc_config, config)
-        self.assertTrue(options.auto_subscribe)
+        self.assertIs(options, room_options)
 
-    async def test_default_connection_uses_livekit_rtc_defaults(self):
+    async def test_default_room_options_subscribe_automatically(self):
         options = await self._connect(LiveKitParams())
 
-        self.assertIsNone(options.rtc_config)
-        self.assertTrue(options.auto_subscribe)
+        self.assertEqual(options, rtc.RoomOptions(auto_subscribe=True))
 
 
 def _pcm(value: int, ms: int, sample_rate: int = 48000) -> bytes:

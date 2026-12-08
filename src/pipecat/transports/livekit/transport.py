@@ -166,19 +166,22 @@ class LiveKitParams(TransportParams):
             pipeline that runs a single STT and VAD should only receive one of them.
             When False, the participants' audio is mixed into a single stream of
             ``InputAudioRawFrame``s.
-        rtc_config: Optional LiveKit RTC configuration, including ICE transport
-            policy and ICE servers. Uses LiveKit defaults when unset.
         audio_out_queue_size_ms: Buffer size of the outgoing audio source, in milliseconds
             (LiveKit's default is 1000).
         video_out_max_bitrate: Maximum bitrate of the published video track, in bits
             per second, capped at ``video_out_framerate``. LiveKit chooses the encoding
             from the track resolution when unset.
+        room_options: Options for connecting to the room, such as ``rtc_config``
+            for the ICE transport type and ICE servers. ``ice_servers`` replace the
+            LiveKit server's own. The transport receives only subscribed tracks, so
+            with ``auto_subscribe=False`` it hears a participant only after
+            ``unmute_participant()``. Uses ``rtc.RoomOptions()`` when unset.
     """
 
     audio_in_user_tracks: bool = True
-    rtc_config: rtc.RtcConfiguration | None = None
     audio_out_queue_size_ms: int = 1000
     video_out_max_bitrate: int | None = None
+    room_options: rtc.RoomOptions | None = None
 
 
 class LiveKitCallbacks(BaseModel):
@@ -343,9 +346,7 @@ class LiveKitTransportClient:
                 await self.room.connect(
                     self._url,
                     self._token,
-                    options=rtc.RoomOptions(
-                        auto_subscribe=True, rtc_config=self._params.rtc_config
-                    ),
+                    options=self._params.room_options or rtc.RoomOptions(auto_subscribe=True),
                 )
                 self._participant_id = self.room.local_participant.identity
                 logger.info(f"Connected to {self._room_name} as {self._participant_id}")
