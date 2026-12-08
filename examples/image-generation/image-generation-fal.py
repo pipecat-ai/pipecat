@@ -60,6 +60,8 @@ async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(
         runner_args,
+        audio_in_enabled=False,
+        audio_out_enabled=False,
         video_out_enabled=True,
         video_out_width=1024,
         video_out_height=1024,

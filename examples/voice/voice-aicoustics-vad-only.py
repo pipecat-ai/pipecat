@@ -169,6 +169,8 @@ async def bot(runner_args: RunnerArguments) -> None:
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(
         runner_args,
+        audio_in_enabled=True,
+        audio_out_enabled=False,
         audio_in_filter=aic_filter,
     )
     await run_bot(transport, runner_args)
