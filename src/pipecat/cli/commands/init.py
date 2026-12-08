@@ -428,24 +428,29 @@ def _setup_context_hub() -> None:
             console.print("[green]✓[/green] Registered the Context Hub MCP server")
         elif result.returncode == _HUB_MANUAL_SETUP:
             # Editors configured by hand — Cursor, VS Code, Zed — and machines with no
-            # agent CLI at all. `install` prints the config block to paste; run directly
-            # so the developer sees it rather than having it captured here.
+            # agent CLI at all. `--print-config` prints the block to paste and nothing
+            # else; a bare `install` would go on to build the index.
             console.print(
                 "\n  No coding agent CLI found. To add the Context Hub to Cursor,\n"
                 "  VS Code, or Zed, print the config to paste with:\n"
-                "      [bold]pipecat context-hub install[/bold]"
+                "      [bold]pipecat context-hub install --print-config[/bold]"
             )
         else:
+            # `install` fails when any one client fails, so other clients may have
+            # registered. Its last line names the clients that failed.
             detail = (result.stderr or result.stdout or "").strip().splitlines()
-            console.print("\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server.")
+            console.print(
+                "\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server with "
+                "every coding agent."
+            )
             if detail:
                 console.print(f"    {detail[-1]}", markup=False, highlight=False)
-            console.print("      Retry with: [bold]pipecat context-hub install[/bold]")
+            console.print("      Retry with: [bold]pipecat context-hub install --no-refresh[/bold]")
         _offer_context_hub_index()
     except Exception:
         console.print(
             "\n  Set up the Context Hub for your coding agent with:\n"
-            "      [bold]pipecat context-hub install[/bold]"
+            "      [bold]pipecat context-hub install --no-refresh[/bold]"
         )
 
 
