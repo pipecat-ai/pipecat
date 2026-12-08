@@ -411,3 +411,25 @@ async def test_only_application_function_calls_run():
 
     function_calls = service.run_function_calls.call_args.args[0]
     assert [fc.function_name for fc in function_calls] == ["get_weather"]
+
+
+def test_attribution_header_default_override_and_host_gating():
+    default_service = PerplexityAgentHttpLLMService(api_key="test-key")
+    assert default_service._client.default_headers.get("X-Pplx-Integration") == "pipecat"
+
+    override_service = PerplexityAgentHttpLLMService(
+        api_key="test-key",
+        default_headers={"x-pplx-integration": "custom-app"},
+    )
+    matching = [
+        v
+        for k, v in override_service._client.default_headers.items()
+        if k.lower() == "x-pplx-integration"
+    ]
+    assert matching == ["custom-app"]
+
+    proxy_service = PerplexityAgentHttpLLMService(
+        api_key="test-key",
+        base_url="https://proxy.example.com/v1",
+    )
+    assert not any(k.lower() == "x-pplx-integration" for k in proxy_service._client.default_headers)
