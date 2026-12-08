@@ -77,7 +77,7 @@ uv lock   # the Dockerfile installs from uv.lock
 pipecat cloud auth login
 pipecat cloud secrets set phone-number-collection-secrets --file .env --skip
 pipecat cloud deploy
-pipecat cloud project start phone-number-collection --use-daily \
+pipecat cloud agent start phone-number-collection --use-daily \
   --data '{"language": "ms", "turn": "flux"}'
 ```
 
