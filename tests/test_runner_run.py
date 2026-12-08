@@ -1311,6 +1311,24 @@ class TestRunnerOutputEncoding(unittest.TestCase):
         self.assertEqual(stderr.encoding, "utf-8")
         self.assertEqual(stderr.errors, "backslashreplace")
 
+    def test_utf8_streams_are_left_alone(self):
+        from pipecat.runner import run
+
+        class RecordingWrapper(io.TextIOWrapper):
+            reconfigured = False
+
+            def reconfigure(self, **kwargs):
+                self.reconfigured = True
+                super().reconfigure(**kwargs)
+
+        stdout = RecordingWrapper(io.BytesIO(), encoding="utf-8", errors="replace")
+        stderr = RecordingWrapper(io.BytesIO(), encoding="UTF8")
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            run._ensure_utf8_output()
+
+        self.assertFalse(stdout.reconfigured)
+        self.assertFalse(stderr.reconfigured)
+
     def test_streams_that_are_not_text_wrappers_are_skipped(self):
         from pipecat.runner import run
 
