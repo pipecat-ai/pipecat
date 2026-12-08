@@ -1021,6 +1021,7 @@ class TestReasoningParams:
         for model, effort in (
             ("gpt-6-astra", "low"),
             ("gpt-6.1-sol", "low"),
+            ("gpt-6.2-sol-healthcare", "low"),
             ("o3", "low"),
             ("gpt-5.5-pro", "medium"),
             ("gpt-5-pro", "high"),
