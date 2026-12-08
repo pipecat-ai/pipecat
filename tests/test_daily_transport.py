@@ -143,6 +143,41 @@ async def test_on_dialin_ready_reports_http_error_and_ready_event():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        "sip:test@example.com",
+        {"provider": "signalwire", "sipEndpoint": "sip:test@example.com"},
+    ],
+)
+async def test_on_dialin_ready_accepts_string_and_mapping(data):
+    transport = _make_dialin_transport()
+    transport._handle_dialin_ready = AsyncMock()
+    transport._call_event_handler = AsyncMock()
+
+    await transport._on_dialin_ready(data)
+
+    transport._handle_dialin_ready.assert_awaited_once_with("sip:test@example.com")
+    transport._call_event_handler.assert_awaited_once_with(
+        "on_dialin_ready", "sip:test@example.com"
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_dialin_ready_reports_missing_sip_endpoint():
+    transport = _make_dialin_transport()
+    transport._handle_dialin_ready = AsyncMock()
+    transport._call_event_handler = AsyncMock()
+    transport._on_error = AsyncMock()
+
+    await transport._on_dialin_ready({"provider": "signalwire"})
+
+    transport._handle_dialin_ready.assert_not_awaited()
+    transport._call_event_handler.assert_not_awaited()
+    transport._on_error.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_on_dialin_ready_reports_timeout():
     transport = _make_dialin_transport()
     transport._on_error = AsyncMock()

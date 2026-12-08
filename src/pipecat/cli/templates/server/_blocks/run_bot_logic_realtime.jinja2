@@ -44,10 +44,6 @@
 
 {{ "worker = PipelineWorker(" | indent(indent_level, first=True) }}
 {{ "pipeline," | indent(indent_level + 4, first=True) }}
-{{ "params=PipelineParams(" | indent(indent_level + 4, first=True) }}
-{{ "enable_metrics=True," | indent(indent_level + 8, first=True) }}
-{{ "enable_usage_metrics=True," | indent(indent_level + 8, first=True) }}
-{{ ")," | indent(indent_level + 4, first=True) }}
 {% if bot_type == 'web' or enable_observability %}
 {{ "observers=[" | indent(indent_level + 4, first=True) }}
 {% if enable_observability %}

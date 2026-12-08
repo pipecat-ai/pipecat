@@ -150,13 +150,24 @@ class EvalScriptResult:
             file for a denominator. ``failures`` is these turns' failures
             flattened, plus any that belong to no turn (a failed connect).
         duration_ms: Wall-clock time the run took, in milliseconds.
-        events_seen: Every friendly event observed, for diagnostics.
+        events_seen: Every friendly event observed apart from metrics, in
+            arrival order, for diagnostics; :mod:`pipecat.evals.events` gives
+            each event's keys. A ``function_call`` event holds the call's name
+            and arguments when the bot reports them: the scenario's
+            expectations, the run's
+            :attr:`~pipecat.evals.session.EvalSessionParams.function_call_report_level`
+            or the bot's own settings can ask for them.
         debug_log: Timestamped trace of the harness's own decisions (events
             received, audio transcribed, matcher progress), for diagnosing flaky
             runs. Saved per-scenario by the orchestrator alongside the bot log.
         skipped: When set, the scenario was not run (e.g. a ``tts_response``
             assertion without audio mode); the string is the reason. Such a result
             is neither passed nor failed.
+        bot_metrics: Every metrics report the bot sent during the run, in
+            order: ``at`` (seconds since the run's stream began) and ``data``,
+            the report as the bot sent it, its measurements grouped by kind
+            (``ttfb``, ``processing``, ``tokens``, ...). Empty for a bot that
+            runs without metrics.
     """
 
     scenario_name: str
@@ -167,6 +178,7 @@ class EvalScriptResult:
     events_seen: list[dict] = field(default_factory=list)
     debug_log: list[str] = field(default_factory=list)
     skipped: str | None = None
+    bot_metrics: list[dict] = field(default_factory=list)
 
 
 @deprecated(
@@ -288,7 +300,9 @@ class EvalSimulationResult:
         end_call: The persona's own ``end_call`` claim (``success``, ``reason``)
             when it made one; advisory, the judge decides ``succeeded``.
         duration_ms: Wall-clock time the run took, in milliseconds.
-        events_seen: Every friendly event observed, for diagnostics.
+        events_seen: Every friendly event observed apart from metrics, in
+            arrival order, for diagnostics; :mod:`pipecat.evals.events` gives
+            each event's keys.
         debug_log: Timestamped trace of the harness's own decisions.
         confidence: How sure the judge is of its goal verdict, from 0 to 1;
             ``None`` when it gave none.
@@ -296,6 +310,10 @@ class EvalSimulationResult:
             empty when the judge gave none.
         success: The goal the conversation was judged on, the simulation's
             ``success`` as it was worded.
+        bot_metrics: Every metrics report the bot sent during the run, in
+            order: ``at`` (seconds since the run's stream began) and ``data``,
+            the report as the bot sent it. These are the bot's own
+            measurements, not the quality ``metrics`` the run was scored on.
     """
 
     simulation_name: str
@@ -315,6 +333,7 @@ class EvalSimulationResult:
     probabilities: dict[str, float] = field(default_factory=dict)
     success: str = ""
     failure_kind: str | None = None
+    bot_metrics: list[dict] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:

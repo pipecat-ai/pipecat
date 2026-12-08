@@ -91,6 +91,14 @@ class EvalSessionParams(BaseModel):
             (failure kind ``audio_unsupported``); a bot that reports nothing,
             such as one on Pipecat before 1.13, runs unchecked. Defaults to
             ``off``.
+        function_call_report_level: Scripted scenarios only: the level the bot
+            reports function calls at, ``name`` or ``full``, or what the
+            scenario's expectations need if that is more. ``name`` records call
+            names in ``events_seen``; ``full`` adds their arguments (the bot
+            also sends results, which ``events_seen`` leaves out). Defaults to
+            ``None``, asking only for what the expectations need. The level
+            applies to all of the bot's functions, replacing the levels the
+            bot set.
         stop_bot: No effect: the harness ends the bot's session when a run
             finishes.
 
@@ -114,6 +122,7 @@ class EvalSessionParams(BaseModel):
     cache_dir: str | None = None
     use_cache: bool = True
     audio_support_check: Literal["off", "when_advertised"] = "off"
+    function_call_report_level: Literal["name", "full"] | None = None
     stop_bot: bool = False
     trigger_disconnect: bool = False
 
@@ -364,7 +373,9 @@ class EvalSession(BaseObject, Generic[R]):
         Raises:
             ValueError: If ``persona_llm`` is given for a scripted scenario,
                 which has no persona, or ``on_progress`` for a simulation,
-                which reports its progress through the event handler alone.
+                which reports its progress through the event handler alone,
+                or if the bot's STT, ``bot_stt`` or the one built from
+                ``judge.transcription``, is not a ``SegmentedSTTService``.
             TypeError: If ``scenario`` is neither kind.
         """
         # Imported here rather than at module level: both subclasses import this module.

@@ -1,0 +1,131 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+import os
+
+from dotenv import load_dotenv
+from loguru import logger
+
+from pipecat.expressive.expression import ExpressionDelivery, ExpressionSound
+from pipecat.expressive.policy import ExpressionGuidance, ExpressionPolicy
+from pipecat.frames.frames import LLMRunFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.runner.types import RunnerArguments
+from pipecat.runner.utils import create_transport
+from pipecat.services.camb.tts import CambTTSService
+from pipecat.services.deepgram.stt import DeepgramSTTService
+from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.transports.base_transport import BaseTransport
+from pipecat.workers.runner import WorkerRunner
+
+load_dotenv(override=True)
+
+
+async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
+    logger.info("Starting bot")
+
+    stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
+
+    # mars-instruct performs emotion, delivery and sound tags written in the text,
+    # and <break> pauses. The other MARS models perform none.
+    tts = CambTTSService(
+        api_key=os.environ["CAMB_API_KEY"],
+        settings=CambTTSService.Settings(model="mars-instruct"),
+    )
+
+    # With expressive conversation on, the LLM is taught the expression tags the TTS
+    # performs. mars-instruct's tags are a fixed list, so the policy offers the ones
+    # this conversation calls for. It has no speed or breath tags, so the guidance
+    # asks for neither.
+    system_instruction = "You are a warm, expressive assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Keep your responses brief."
+
+    expression_policy = ExpressionPolicy(
+        guidance=[ExpressionGuidance.MATCH_STYLE],
+        delivery=[
+            ExpressionDelivery.HAPPY,
+            ExpressionDelivery.EXCITED,
+            ExpressionDelivery.CURIOUS,
+            ExpressionDelivery.WARM,
+            ExpressionDelivery.SYMPATHETIC,
+            ExpressionDelivery.CALM,
+            ExpressionDelivery.SAD,
+            ExpressionDelivery.PLAYFUL,
+            ExpressionDelivery.SARCASTIC,
+        ],
+        sounds=[
+            ExpressionSound.LAUGH,
+            ExpressionSound.SIGH,
+        ],
+    )
+
+    llm = OpenAILLMService(
+        api_key=os.environ["OPENAI_API_KEY"],
+        settings=OpenAILLMService.Settings(system_instruction=system_instruction),
+    )
+
+    context = LLMContext()
+    # Silero VAD and smart turn detection are on by default.
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+
+    pipeline = Pipeline(
+        [
+            transport.input(),  # Transport user input
+            stt,
+            user_aggregator,  # User responses
+            llm,  # LLM
+            tts,  # TTS
+            transport.output(),  # Transport bot output
+            assistant_aggregator,  # Assistant spoken responses
+        ]
+    )
+
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(
+            # The LLM writes expression tags into its responses, and the TTS
+            # performs them.
+            enable_expressive_conversation=True,
+            expression_policy=expression_policy,
+        ),
+        idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+        processor_unusable_policy=ProcessorUnusablePolicy.END,
+    )
+
+    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+
+    await runner.add_workers(worker)
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        logger.info("Client connected")
+        # Kick off the conversation.
+        context.add_message(
+            {"role": "developer", "content": "Please introduce yourself to the user."}
+        )
+        await worker.queue_frames([LLMRunFrame()])
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        logger.info("Client disconnected")
+        await runner.cancel()
+
+    await runner.run()
+
+
+async def bot(runner_args: RunnerArguments):
+    """Main bot entry point compatible with Pipecat Cloud."""
+    # Audio in and out are enabled on every transport by default.
+    transport = await create_transport(runner_args)
+    await run_bot(transport, runner_args)
+
+
+if __name__ == "__main__":
+    from pipecat.runner.run import main
+
+    main()
