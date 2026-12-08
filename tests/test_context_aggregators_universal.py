@@ -4140,6 +4140,79 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.get_messages(), [message])
         self.assertTrue(any(isinstance(f, LLMContextFrame) for f in up_frames))
 
+    async def test_audio_input_metadata_turns_on_late_transcript_handling_alone(self):
+        context, pair = self._build_pair()
+        recommended = ExternalUserTurnStrategies()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM",
+                    is_audio_input_service=True,
+                    user_turn_strategies=recommended,
+                ),
+                _transcription(),
+                LLMMessagesAppendFrame(messages=[note]),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
+        )
+
+        # The service hears the user's audio, so a transcript arrives late: it starts no
+        # user turn, and the stop strategy doesn't wait for one.
+        self.assertEqual(started, [])
+        self.assertFalse(recommended.stop[0].wait_for_transcript)
+        # The service reads the context on each run, so the user aggregator applies a
+        # context edit itself.
+        self.assertIn(note, context.get_messages())
+
+    async def test_an_audio_input_service_gets_the_user_message_when_its_response_starts(self):
+        context, pair = self._build_pair()
+
+        await run_test(
+            Pipeline([pair.user(), pair.assistant()]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                ),
+                TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
+                SleepFrame(),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Hi there!"),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+            ],
+        )
+
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context.get_messages()],
+            [("user", "Hello!"), ("assistant", "Hi there!")],
+        )
+
+    async def test_an_audio_input_service_has_its_context_edits_applied_at_once(self):
+        context, pair = self._build_pair()
+        context.add_message({"role": "user", "content": "Hello."})
+        fresh = {"role": "developer", "content": "Start over."}
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        down_frames, _ = await run_test(
+            Pipeline([pair.user()]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                ),
+                LLMMessagesUpdateFrame(messages=[fresh]),
+                LLMMessagesTransformFrame(transform=lambda messages: [*messages, note]),
+                LLMMessagesAppendFrame(messages=[{"role": "user", "content": "Hi."}], run_llm=True),
+            ],
+        )
+
+        edits = (LLMMessagesAppendFrame, LLMMessagesUpdateFrame, LLMMessagesTransformFrame)
+        self.assertFalse(any(isinstance(f, edits) for f in down_frames))
+        self.assertEqual(len([f for f in down_frames if isinstance(f, LLMContextFrame)]), 1)
+        self.assertEqual(context.get_messages(), [fresh, note, {"role": "user", "content": "Hi."}])
+
     async def test_interruption_writes_assistant_immediately(self):
         _, pair = self._build_pair(realtime_service_mode=True)
         user, assistant = pair
