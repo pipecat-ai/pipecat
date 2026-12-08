@@ -21,6 +21,7 @@ load_dotenv(override=True)
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
+    assert runner_args.cli_args is not None
     logger.info(f"Starting bot with video input: {runner_args.cli_args.input}")
 
     gst = GStreamerPipelineSource(
@@ -64,6 +65,8 @@ async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(
         runner_args,
+        audio_in_enabled=False,
+        audio_out_enabled=True,
         video_out_enabled=True,
         video_out_is_live=True,
         video_out_width=1280,
