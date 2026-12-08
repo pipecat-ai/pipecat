@@ -425,8 +425,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
     console.print("\n[bold]Default feature settings:[/bold]")
     console.print("  • Audio recording: [dim]No[/dim]")
     console.print("  • Transcription logging: [dim]No[/dim]")
-    if config.mode == "cascade":
-        console.print("  • Smart turn-taking: [green]Yes[/green] [dim](recommended)[/dim]")
     if offers_video:
         console.print("  • Video avatar service: [dim]No[/dim]")
         console.print("  • Video input: [dim]No[/dim]")
