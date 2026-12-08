@@ -415,3 +415,94 @@ class TestDraftingLLM(_TmpDir):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+PHONE_CALL = [
+    {"role": "assistant", "content": "Thanks for calling. How can I help?"},
+    {"role": "user", "content": "I need to move my haircut."},
+    {"role": "assistant", "content": "What's the phone number on your account?"},
+    {"role": "user", "content": "Five five five, one two three, four five six seven."},
+    {
+        "role": "tool_call",
+        "name": "lookup_customer",
+        "arguments": {"identifier": "5551234567"},
+        "cancelled": False,
+    },
+    {"role": "assistant", "content": "I can't find you; please call back later."},
+    {"role": "user", "content": "Wow."},
+    {
+        "role": "tool_call",
+        "name": "get_appointment",
+        "arguments": {"appointment_id": "APT_0000"},
+        "cancelled": False,
+    },
+    {"role": "assistant", "content": "Goodbye."},
+]
+
+PHONE_DRAFT = {
+    "persona": "Jane, a regular; her phone number is 555-123-4567, said without a country code.",
+    "goal": "Move tomorrow's haircut to the afternoon.",
+    "success": "the bot found Jane and moved her haircut",
+    "metrics": [{"name": "keeps looking", "criterion": "When a lookup misses, the bot retries."}],
+}
+
+
+class TestCallerFacts(unittest.TestCase):
+    def test_spoken_digits_compare_with_written_ones(self):
+        self.assertEqual(authoring.normalized("Five five five, one-two three"), "555123")
+        self.assertEqual(authoring.normalized("555-123"), "555123")
+
+    def test_facts_are_call_arguments_the_caller_said(self):
+        # The phone number the caller spoke is a fact; the appointment ID the bot
+        # chose itself never came from the caller, so it isn't.
+        self.assertEqual(authoring.caller_facts(conversation_turns(PHONE_CALL)), ["5551234567"])
+
+    def test_the_prompt_names_the_facts(self):
+        prompt = authoring.simulation_prompt(conversation_turns(PHONE_CALL), "gave up")
+        self.assertIn('"5551234567"', prompt)
+        self.assertIn("call back", prompt)  # success must not accept a softer failure
+
+
+class TestSimulationChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_a_persona_missing_a_fact_is_redrafted_with_the_reason(self):
+        vague = {**PHONE_DRAFT, "persona": "Jane, a regular who gives her phone number."}
+        llm = FakeLLM(json.dumps(vague), json.dumps(PHONE_DRAFT))
+        draft = await draft_simulation(llm, conversation_turns(PHONE_CALL), "gave up")
+        self.assertEqual(draft["persona"], PHONE_DRAFT["persona"])
+        retry = llm.calls[1]["messages"][0]["content"]
+        self.assertIn("previous answer was rejected", retry)
+        self.assertIn('"5551234567"', retry)
+
+    async def test_a_failed_check_is_redrafted_then_kept_for_review(self):
+        seen = []
+
+        async def check(draft):
+            seen.append(draft["success"])
+            return ["the recorded call passes this success"]
+
+        answers = [json.dumps(PHONE_DRAFT)] * 3
+        llm = FakeLLM(*answers)
+        draft = await draft_simulation(llm, conversation_turns(PHONE_CALL), "gave up", check)
+        self.assertEqual(len(seen), 3)  # checked on every attempt
+        self.assertIn("recorded call passes", llm.calls[1]["messages"][0]["content"])
+        self.assertEqual(draft["review"], ["the recorded call passes this success"])
+
+    async def test_a_passing_check_keeps_the_first_draft(self):
+        async def check(draft):
+            return []
+
+        llm = FakeLLM(json.dumps(PHONE_DRAFT))
+        draft = await draft_simulation(llm, conversation_turns(PHONE_CALL), None, check)
+        self.assertNotIn("review", draft)
+        self.assertEqual(len(llm.calls), 1)
+
+    def test_review_notes_head_the_file(self):
+        text = render_scenario_file("x", [], source="call.json", notes=["simulation: fix it"])
+        self.assertIn("# REVIEW: simulation: fix it", text)
+
+
+class TestPersonaInstruction(unittest.TestCase):
+    def test_the_caller_is_told_never_to_invent_details(self):
+        from pipecat.evals.persona import _INSTRUCTION_TEMPLATE
+
+        self.assertIn("never make one up", _INSTRUCTION_TEMPLATE)

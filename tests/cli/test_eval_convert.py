@@ -66,12 +66,51 @@ class TestEvalConvert(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def invoke(self, llm, *args):
-        with mock.patch("pipecat.cli.commands.eval.drafting_llm", return_value=llm) as drafting:
+    def invoke(self, llm, *args, problems=()):
+        """Run convert; the recording check is stubbed to find ``problems``, never a real judge."""
+        self.checks = []
+
+        def recording_check(messages, judge, focus):
+            self.checks.append({"judge": judge, "focus": focus})
+
+            async def check(draft):
+                return list(problems)
+
+            return check
+
+        with (
+            mock.patch("pipecat.cli.commands.eval.drafting_llm", return_value=llm) as drafting,
+            mock.patch("pipecat.evals.authoring.recording_check", side_effect=recording_check),
+        ):
             result = CliRunner().invoke(
                 eval_app, ["convert", str(self.conversation), "-o", str(self.output), *args]
             )
         return result, drafting
+
+    def test_the_recording_check_uses_the_judge_config_and_focus(self):
+        judge = self.base / "judge.yaml"
+        judge.write_text("judge:\n  eval:\n    service: ollama\n")
+        llm = FakeLLM(SIM_DRAFT)
+        result, _ = self.invoke(
+            llm, "--kind", "simulation", "--focus", "wrong day", "--judge-config", str(judge)
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(
+            self.checks, [{"judge": {"eval": {"service": "ollama"}}, "focus": "wrong day"}]
+        )
+
+    def test_no_check_skips_the_recording_check(self):
+        result, _ = self.invoke(FakeLLM(SIM_DRAFT), "--kind", "simulation", "--no-check")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.checks, [])
+
+    def test_a_check_still_failing_is_written_for_review(self):
+        problem = "the recorded call passes this success"
+        llm = FakeLLM(SIM_DRAFT, SIM_DRAFT, SIM_DRAFT)
+        result, _ = self.invoke(llm, "--kind", "simulation", "--focus", "x", problems=[problem])
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn(f"# REVIEW: simulation: {problem}", self.output.read_text())
+        self.assertIn(problem, result.output)
 
     def test_scripted_default(self):
         llm = FakeLLM(json.dumps({"criteria": ["greets", "offers Friday at seven"]}))

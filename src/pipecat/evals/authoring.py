@@ -15,11 +15,25 @@
 - a simulation: an LLM-drafted ``persona:``, ``goal:``, ``success:`` and
   judged ``metrics:`` that send a simulated caller down the same path.
 
-Drafted assertions are a starting point; review every one before the first run.
+A simulation draft is checked, and redrafted with the reason when it fails:
+
+- every fact the caller gave that the bot used in a call (a phone number, an
+  email, a date) must be in the persona or goal, verbatim: the simulated
+  caller knows only what those say, and invents the rest;
+- with a judge, the recording is judged against the draft. With ``focus``
+  (the call went wrong) the recorded call must fail ``success``; without it,
+  it must pass. And a metric must not fail the bot's first reply, since
+  every metric is judged on every reply.
+
+A check still failing on the last attempt is written into the file's header
+for review, not raised. Drafted assertions are a starting point; review every
+one before the first run.
 """
 
 import json
-from collections.abc import Callable, Sequence
+import math
+import re
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -81,6 +95,56 @@ class ConversationTurn:
 
 class DraftError(Exception):
     """Drafting LLM is unreachable or returns no usable draft."""
+
+
+# A check on a parsed draft: the problems it found, each a sentence the
+# drafting LLM is told on its next attempt; empty when the draft is good.
+DraftCheck = Callable[[Any], Awaitable[list[str]]]
+
+_NUMBER_WORDS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}  # fmt: skip
+
+
+def normalized(text: str) -> str:
+    """``text`` lowercased, spoken digits as digits, only letters and digits kept.
+
+    So ``"five five five, one two three"`` and ``"555-123"`` compare equal.
+    """
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    return "".join(_NUMBER_WORDS.get(w, w) for w in words)
+
+
+def caller_facts(turns: list["ConversationTurn"]) -> list[str]:
+    """The values the bot called its tools with that the caller said first.
+
+    A phone number, an email or a name the caller gave and the bot looked up
+    is what a simulated caller must be told to say; values the bot chose
+    itself (an ID from a lookup's result) never appear in what the caller
+    said, so they are left out. Compared :func:`normalized`; three
+    characters or more, so a stray digit doesn't count.
+    """
+    said = normalized(" ".join(t.user for t in turns if t.user))
+    facts: list[str] = []
+
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for v in value.values():
+                collect(v)
+        elif isinstance(value, list):
+            for v in value:
+                collect(v)
+        elif isinstance(value, str | int) and not isinstance(value, bool):
+            text = str(value).strip()
+            key = normalized(text)
+            if len(key) >= 3 and key in said and text not in facts:
+                facts.append(text)
+
+    for turn in turns:
+        for call in turn.calls:
+            collect(call.get("args"))
+    return facts
 
 
 def load_conversation(path: str | Path) -> list[dict]:
@@ -229,12 +293,20 @@ def simulation_scenario(draft: dict, *, name: str) -> dict:
     return scenario
 
 
-def render_scenario_file(file_name: str, scenarios: list[dict], *, source: str) -> str:
-    """Render a scenario file's YAML, headed by a draft notice naming its source."""
+def render_scenario_file(
+    file_name: str, scenarios: list[dict], *, source: str, notes: Sequence[str] = ()
+) -> str:
+    """Render a scenario file's YAML, headed by a draft notice naming its source.
+
+    ``notes`` are checks the draft still failed; each heads the file as a line
+    to review.
+    """
     header = (
         f"# Drafted by `pipecat eval convert` from {source}.\n"
         "# Generated draft: review every drafted assertion before first run.\n"
     )
+    for note in notes:
+        header += f"# REVIEW: {note}\n"
     body = yaml.safe_dump(
         {"name": file_name, "scenarios": scenarios},
         sort_keys=False,
@@ -350,6 +422,21 @@ def criteria_prompt(turns: list[ConversationTurn], focus: str | None) -> str:
 
 def simulation_prompt(turns: list[ConversationTurn], focus: str | None) -> str:
     """Ask for a persona, goal, success criterion and judged metrics."""
+    facts = caller_facts(turns)
+    facts_lines = (
+        "Details the caller gave that the bot used in its calls: "
+        + ", ".join(json.dumps(f) for f in facts)
+        + ". Each must appear in the persona or goal, exactly as the caller gave it.\n"
+        if facts
+        else ""
+    )
+    success_line = (
+        "Success is what a correct bot does instead: it must not accept the failure "
+        "above, or a softer version of it (asking the caller to call back, "
+        "transferring them, or ending the call without doing what they wanted).\n"
+        if focus
+        else ""
+    )
     focus_line = (
         f"What went wrong in this conversation: {focus}\n"
         "Make success and metrics catch that failure.\n"
@@ -367,7 +454,18 @@ def simulation_prompt(turns: list[ConversationTurn], focus: str | None) -> str:
         "Be specific. Carry the conversation's concrete details (names, numbers, "
         "items, errors) into persona, goal and success. Success is prose that "
         "spells out each thing the bot must do, in order. Write one metric per "
-        "distinct bot behavior the conversation shows; metrics must not be empty."
+        "distinct bot behavior the conversation shows; metrics must not be empty.\n"
+        f"{facts_lines}"
+        "The simulated caller knows only what the persona and goal say, and makes "
+        "up anything else it is asked for. So write into the persona every detail "
+        "the caller gives, exactly as the caller gave it (digits, spelling, with or "
+        "without a country code), and say the caller has no other identifying "
+        "details, so it never offers a made-up email, number or account.\n"
+        f"{success_line}"
+        "Every metric is judged on every bot reply, the first greeting included, "
+        'so write each as a condition that holds until it applies ("When the '
+        'lookup finds no match, the bot ..."). Whole-conversation outcomes, and '
+        "greetings or closings, belong in success, not in metrics."
     )
 
 
@@ -404,19 +502,44 @@ async def _drafted(
     prompt: str,
     schema: dict[str, Any],
     parse: Callable[[dict], Any],
-) -> Any:
-    """Ask and parse, retrying a failed attempt up to :data:`_DRAFT_ATTEMPTS` in all."""
+    check: DraftCheck | None = None,
+) -> tuple[Any, list[str]]:
+    """Ask, parse and check, retrying up to :data:`_DRAFT_ATTEMPTS` in all.
+
+    Each retry tells the LLM why its last answer was rejected. An answer that
+    won't parse fails the attempt; one that parses but fails ``check`` is
+    retried too, and on the last attempt kept, with the problems returned
+    for review.
+
+    Returns:
+        The parsed draft, and the problems ``check`` still found in it.
+    """
     global on_first_retry
+    rejected = ""
     for attempt in range(1, _DRAFT_ATTEMPTS + 1):
+        asked = prompt
+        if rejected:
+            asked += (
+                f"\n\nYour previous answer was rejected: {rejected}\nAnswer again, fixing that."
+            )
         try:
-            return parse(await _ask(llm, prompt, schema))
+            draft = parse(await _ask(llm, asked, schema))
         except DraftError as e:
             if attempt == _DRAFT_ATTEMPTS:
                 raise
-            if on_first_retry is not None:
-                hook, on_first_retry = on_first_retry, None
-                hook()
-            logger.warning(f"Draft attempt {attempt}/{_DRAFT_ATTEMPTS} failed, retrying: {e}")
+            rejected = str(e)
+        else:
+            problems = await check(draft) if check else []
+            if not problems or attempt == _DRAFT_ATTEMPTS:
+                for problem in problems:
+                    logger.warning(f"Draft kept for review: {problem}")
+                return draft, problems
+            rejected = " ".join(problems)
+        if on_first_retry is not None:
+            hook, on_first_retry = on_first_retry, None
+            hook()
+        logger.warning(f"Draft attempt {attempt}/{_DRAFT_ATTEMPTS} failed, retrying: {rejected}")
+    raise AssertionError("unreachable")
 
 
 async def draft_criteria(
@@ -434,17 +557,25 @@ async def draft_criteria(
         criteria = [str(c).strip() if c else "" for c in criteria][:replies]
         return criteria + [""] * (replies - len(criteria))
 
-    return await _drafted(llm, criteria_prompt(turns, focus), criteria_schema(), parse)
+    criteria, _ = await _drafted(llm, criteria_prompt(turns, focus), criteria_schema(), parse)
+    return criteria
 
 
 async def draft_simulation(
-    llm: LLMService[Any], turns: list[ConversationTurn], focus: str | None = None
+    llm: LLMService[Any],
+    turns: list[ConversationTurn],
+    focus: str | None = None,
+    check: DraftCheck | None = None,
 ) -> dict:
     """Draft a simulation's persona, goal, success and metrics.
 
-    A draft missing any of the four, metrics included, fails the attempt and
-    is retried.
+    A draft missing any of the four, metrics included, or leaving out a
+    detail the caller gave (:func:`caller_facts`), fails the attempt and is
+    retried with the reason. ``check`` (e.g. :func:`recording_check`) runs on
+    each draft that parses; what it still finds on the last attempt is kept
+    in the draft's ``"review"`` list.
     """
+    facts = caller_facts(turns)
 
     def text(value: Any) -> str:
         """Field as prose; a list answer joins into sentences."""
@@ -466,6 +597,14 @@ async def draft_simulation(
             missing.append("metrics")
         if missing:
             raise DraftError(f"drafting LLM left out: {', '.join(missing)}")
+        known = normalized(f"{text(data['persona'])} {text(data['goal'])}")
+        absent = [f for f in facts if normalized(f) not in known]
+        if absent:
+            raise DraftError(
+                "the persona must state, exactly as the caller gave them, "
+                + ", ".join(json.dumps(f) for f in absent)
+                + "; the simulated caller can't know them otherwise and would make them up"
+            )
         return {
             "persona": text(data["persona"]),
             "goal": text(data["goal"]),
@@ -473,7 +612,67 @@ async def draft_simulation(
             "metrics": metrics,
         }
 
-    return await _drafted(llm, simulation_prompt(turns, focus), simulation_schema(), parse)
+    draft, problems = await _drafted(
+        llm, simulation_prompt(turns, focus), simulation_schema(), parse, check
+    )
+    return {**draft, "review": problems} if problems else draft
+
+
+def recording_check(messages: list[dict], judge: dict | None, focus: str | None) -> DraftCheck:
+    """A check that judges the recording a simulation was drafted from against the draft.
+
+    With ``focus`` the recorded call went wrong, so it must fail the draft's
+    ``success``: a draft it passes accepts the failure. Without, it must pass.
+    Either way no metric may fail the bot's first reply: every metric is
+    judged on every reply, the greeting included.
+
+    Args:
+        messages: The recording's messages.
+        judge: The ``judge:`` block to judge with; ``None`` for the default.
+        focus: What went wrong in the recording, or ``None``.
+    """
+
+    async def check(draft: dict) -> list[str]:
+        from pipecat.evals.simulation import _parse_simulation
+        from pipecat.evals.simulation_judge import EvalSimulationJudge
+
+        simulation = _parse_simulation(
+            {"name": "draft", **{k: v for k, v in draft.items() if k != "review"},
+             "judge": judge or {}},
+            Path("draft"),
+        )  # fmt: skip
+        judged = await EvalSimulationJudge(simulation, explain_below=math.inf).judge(messages)
+        problems = []
+        if focus and judged.goal.passed:
+            problems.append(
+                "the recorded call, which went wrong, passes this success (the judge "
+                f"said: {judged.goal.reason}); write success so that call fails it"
+            )
+        if not focus and judged.goal.verdict == "no":
+            problems.append(
+                "the recorded call fails this success (the judge said: "
+                f"{judged.goal.reason}); write success so that call passes it"
+            )
+        for metric in judged.metrics:
+            first = metric.verdicts[0] if metric.verdicts else None
+            if first is not None and first.turn == 1 and not first.passed:
+                problems.append(
+                    f"metric {metric.name!r} fails the bot's first reply ({first.reason}); "
+                    "metrics are judged on every reply, so make it a condition that holds "
+                    "until it applies, or move it into success"
+                )
+        return problems
+
+    return check
+
+
+def judge_block(judge_config: str | Path | None) -> dict | None:
+    """The ``judge:`` block of a scenario file (top level, else its first scenario's)."""
+    if judge_config is None:
+        return None
+    data = _load_mapping(Path(judge_config))
+    candidates = [data] + [e for e in data.get("scenarios") or [] if isinstance(e, dict)]
+    return next((c["judge"] for c in candidates if isinstance(c.get("judge"), dict)), None)
 
 
 def file_name_for(output: Path) -> str:
@@ -492,6 +691,8 @@ async def draft_scenario_file(
     kinds: Sequence[str] = ("scripted",),
     focus: str | None = None,
     llm: LLMService[Any],
+    judge: dict | None = None,
+    check_recording: bool = False,
 ) -> Path:
     """Draft a scenario file from a conversation file and write it.
 
@@ -505,6 +706,10 @@ async def draft_scenario_file(
             ``simulation``, or both.
         focus: What went wrong in the conversation; steers the drafts.
         llm: The drafting LLM.
+        judge: The ``judge:`` block to check a simulation draft with
+            (:func:`recording_check`); ``None`` for the default judge.
+        check_recording: Judge the recording against each simulation draft,
+            redrafting one the recording doesn't fail (or pass) as it should.
 
     Returns:
         The written path.
@@ -523,10 +728,19 @@ async def draft_scenario_file(
     if "scripted" in kinds:
         criteria = await draft_criteria(llm, turns, focus)
         scenarios.append(scripted_scenario(turns, name=REPLAY_NAME, criteria=criteria))
+    notes: list[str] = []
     if "simulation" in kinds:
-        draft = await draft_simulation(llm, turns, focus)
+        check = (
+            recording_check(load_conversation(conversation), judge, focus)
+            if check_recording
+            else None
+        )
+        draft = await draft_simulation(llm, turns, focus, check)
+        notes += [f"simulation: {problem}" for problem in draft.get("review", [])]
         scenarios.append(simulation_scenario(draft, name=SIMULATION_NAME))
-    text = render_scenario_file(file_name_for(output), scenarios, source=str(conversation))
+    text = render_scenario_file(
+        file_name_for(output), scenarios, source=str(conversation), notes=notes
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(text, encoding="utf-8")
     return output
