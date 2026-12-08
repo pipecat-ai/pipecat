@@ -770,6 +770,39 @@ class TestPipelineWorker(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(idle_fired.is_set())
 
+    async def test_idle_timeout_skipped_while_handler_running(self):
+        """``on_idle_timeout`` doesn't fire again until its running handler finishes."""
+        pipeline = Pipeline([IdentityFilter()])
+        worker = PipelineWorker(pipeline, idle_timeout_secs=0.05, cancel_on_idle_timeout=False)
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        second_started = asyncio.Event()
+        calls = 0
+
+        @worker.event_handler("on_idle_timeout")
+        async def on_idle(worker):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_started.set()
+                await release_first.wait()
+            else:
+                second_started.set()
+
+        run = asyncio.create_task(worker.run(WorkerParams(task_manager=TaskManager())))
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=2.0)
+            # Several idle periods pass while the first handler is running.
+            await asyncio.sleep(0.2)
+            self.assertEqual(calls, 1)
+
+            release_first.set()
+            await asyncio.wait_for(second_started.wait(), timeout=2.0)
+        finally:
+            release_first.set()
+            await worker.queue_frame(EndFrame())
+            await asyncio.wait_for(run, timeout=2.0)
+
     async def test_no_idle_task(self):
         identity = IdentityFilter()
         pipeline = Pipeline([identity])
