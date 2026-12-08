@@ -98,6 +98,9 @@ class GeminiSTTSettings(STTSettings):
             ``"SMART"``, which removes disfluencies and applies light
             grammatical cleanup and formatting. Requires
             google-genai >= 2.20.0.
+        custom_vocabulary: Phrases to bias recognition toward, improving
+            accuracy for domain-specific terms (e.g. ``["oatmilk"]``). Up to
+            1000 terms, with best results under about 100.
     """
 
     languages: list[Language] | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -106,6 +109,7 @@ class GeminiSTTSettings(STTSettings):
     mode: Literal["SMART", "VERBATIM"] | str | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    custom_vocabulary: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class GeminiSTTService(STTService):
@@ -172,6 +176,7 @@ class GeminiSTTService(STTService):
             language_auto=None,
             adaptation_phrases=None,
             mode=None,
+            custom_vocabulary=None,
         )
 
         if settings is not None:
@@ -374,6 +379,10 @@ class GeminiSTTService(STTService):
         mode = self._settings.mode
         if is_given(mode) and mode:
             transcription_kwargs["mode"] = mode
+
+        custom_vocabulary = self._settings.custom_vocabulary
+        if is_given(custom_vocabulary) and custom_vocabulary:
+            transcription_kwargs["custom_vocabulary"] = list(custom_vocabulary)
 
         return LiveConnectConfig(
             response_modalities=[Modality.TEXT],
