@@ -649,7 +649,10 @@ def init_command(
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     video: str | None = typer.Option(
-        None, "--video", help="Video avatar service", rich_help_panel=_PANEL_SCAFFOLD
+        None,
+        "--video",
+        help="Video avatar service (Daily, LiveKit or SmallWebRTC)",
+        rich_help_panel=_PANEL_SCAFFOLD,
     ),
     client_framework: str | None = typer.Option(
         None,
@@ -697,13 +700,13 @@ def init_command(
     video_input: bool = typer.Option(
         False,
         "--video-input/--no-video-input",
-        help="Enable video input",
+        help="Enable video input (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     video_output: bool = typer.Option(
         False,
         "--video-output/--no-video-output",
-        help="Enable video output",
+        help="Enable video output (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     deploy_to_cloud: bool = typer.Option(
@@ -727,8 +730,8 @@ def init_command(
     enable_eval: bool = typer.Option(
         True,
         "--eval/--no-eval",
-        help="Add an 'eval' transport so `pipecat eval` can drive the bot for "
-        "behavioral evals. On by default.",
+        help="Add starter eval scenarios and the `pipecat eval` tooling (dev group) "
+        "for behavioral evals. On by default; --no-eval leaves them out.",
         rich_help_panel=_PANEL_FEATURES,
     ),
     dry_run: bool = typer.Option(

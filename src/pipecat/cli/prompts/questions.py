@@ -106,8 +106,8 @@ class ProjectConfig:
     # Observability
     enable_observability: bool = False
 
-    # Evals: add an "eval" entry to transport_params so `pipecat eval` can drive
-    # the bot for behavioral evals. On by default.
+    # Evals: scaffold starter scenarios and the eval tooling so `pipecat eval` can
+    # drive the bot for behavioral evals. On by default.
     enable_eval: bool = True
 
 
@@ -300,69 +300,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
     )
     replace_question_with_answer("Transport:", primary_label)
 
-    # Question 3b: Additional transport (different for web vs telephony)
-    if bot_type == "web":
-        # For web bots: offer to add another transport (commonly for local testing)
-        add_backup = questionary.confirm(
-            "Add another transport for local testing?",
-            default=False,
-            style=custom_style,
-        ).ask()
-
-        replace_question_with_answer(
-            "Add another transport for local testing?", "Yes" if add_backup else "No"
-        )
-
-        if add_backup:
-            # Filter out the already-selected primary transport
-            backup_choices = [c for c in transport_choices if c.value != primary_transport]
-
-            if backup_choices:
-                backup_transport = questionary.select(
-                    "Additional transport:",
-                    choices=backup_choices,
-                    style=custom_style,
-                ).ask()
-
-                if backup_transport:
-                    transports.append(backup_transport)
-                    backup_label = next(
-                        (svc.label for svc in transport_options if svc.value == backup_transport),
-                        backup_transport,
-                    )
-                    replace_question_with_answer("Additional transport:", backup_label)
-
-    elif bot_type == "telephony":
-        # For telephony bots: offer to add WebRTC for local testing
-        add_webrtc = questionary.confirm(
-            "Add a WebRTC transport for local testing?",
-            default=False,
-            style=custom_style,
-        ).ask()
-
-        replace_question_with_answer(
-            "Add a WebRTC transport for local testing?", "Yes" if add_webrtc else "No"
-        )
-
-        if add_webrtc:
-            # Allows the user to choose between SmallWebRTC and Daily as a backup transport
-            webrtc_choices = [
-                Choice(title="SmallWebRTC", value="smallwebrtc"),
-                Choice(title="Daily", value="daily"),
-            ]
-            webrtc_transport = questionary.select(
-                "WebRTC provider:",
-                choices=webrtc_choices,
-                style=custom_style,
-            ).ask()
-
-            if webrtc_transport:
-                transports.append(webrtc_transport)
-                replace_question_with_answer(
-                    "WebRTC provider:",
-                    "SmallWebRTC" if webrtc_transport == "smallwebrtc" else "Daily",
-                )
-
     # Question 4: Pipeline mode
     mode = questionary.select(
         "Pipeline architecture:",
@@ -481,13 +418,14 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         )
         replace_question_with_answer("Realtime service:", realtime_label)
 
+    # Video options apply only when the main transport carries video.
+    offers_video = any(t in ServiceRegistry.VIDEO_TRANSPORTS for t in config.transports)
+
     # Question 6: Feature customization gate
     console.print("\n[bold]Default feature settings:[/bold]")
     console.print("  • Audio recording: [dim]No[/dim]")
     console.print("  • Transcription logging: [dim]No[/dim]")
-    if config.mode == "cascade":
-        console.print("  • Smart turn-taking: [green]Yes[/green] [dim](recommended)[/dim]")
-    if config.bot_type == "web":
+    if offers_video:
         console.print("  • Video avatar service: [dim]No[/dim]")
         console.print("  • Video input: [dim]No[/dim]")
         console.print("  • Video output: [dim]No[/dim]")
@@ -520,8 +458,8 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             "Transcription logging?", "Yes" if config.transcription else "No"
         )
 
-        # Question 6d: Video avatar service (only for web/mobile bots)
-        if config.bot_type == "web":
+        # Question 6d: Video avatar service
+        if offers_video:
             use_video_service = questionary.confirm(
                 "Use video avatar service?",
                 default=False,
@@ -556,8 +494,8 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     )
                     replace_question_with_answer("Video avatar service:", video_label)
 
-        # Question 6e: Video input (only for web/mobile bots)
-        if config.bot_type == "web":
+        # Question 6e: Video input
+        if offers_video:
             config.video_input = questionary.confirm(
                 "Video input?",
                 default=False,
@@ -565,11 +503,10 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             ).ask()
             replace_question_with_answer("Video input?", "Yes" if config.video_input else "No")
         else:
-            # Telephony bots don't support video
             config.video_input = False
 
-        # Question 6f: Video output (only for web/mobile bots, skip if video service selected)
-        if config.bot_type == "web":
+        # Question 6f: Video output (enabled automatically with a video service)
+        if offers_video:
             if config.video_service:
                 # Video service requires video output, enable automatically
                 config.video_output = True
@@ -583,7 +520,6 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     "Video output?", "Yes" if config.video_output else "No"
                 )
         else:
-            # Telephony bots don't support video
             config.video_output = False
     else:
         # Apply default feature settings
@@ -613,15 +549,5 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         replace_question_with_answer(
             "Enable Krisp noise cancellation?", "Yes" if config.enable_krisp else "No"
         )
-
-    # Question 9: Eval transport (behavioral evals). Bot-type agnostic; on by
-    # default — it adds an inert "eval" entry to transport_params that is only used
-    # when the eval harness connects.
-    config.enable_eval = questionary.confirm(
-        "Enable evals?",
-        default=True,
-        style=custom_style,
-    ).ask()
-    replace_question_with_answer("Enable evals?", "Yes" if config.enable_eval else "No")
 
     return config

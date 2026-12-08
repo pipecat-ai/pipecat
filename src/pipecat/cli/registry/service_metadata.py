@@ -138,9 +138,6 @@ FEATURE_DEFINITIONS: dict[str, list[str]] = {
     # Imported on the standard (non-PSTN/SIP) transport path: the collapsed bot()
     # calls create_transport. Dial-out and SIP construct their transports by hand.
     "create_transport": ["create_transport"],
-    # The "eval" transport entry (pc create --eval) needs EvalTransportParams so
-    # `pipecat eval` can drive the generated bot for behavioral evals.
-    "eval": ["EvalTransportParams"],
     # Video input on a Daily or SmallWebRTC transport captures its sources from
     # video_in_sources.
     "video_in_sources": ["VideoInSourceParams"],
@@ -177,8 +174,8 @@ class ServiceRegistry:
             value="daily",
             label="Daily (WebRTC)",
             package="pipecat-ai[daily]",
-            # Bots build transports via create_transport(); only the params are needed.
-            class_name=["DailyParams"],
+            # Bots build transports with create_transport(), which needs no transport
+            # imports; only the hand-built Daily flows import Daily classes.
             client_package="@pipecat-ai/daily-transport",
             client_package_version="^1.6.9",
         ),
@@ -186,7 +183,6 @@ class ServiceRegistry:
             value="livekit",
             label="LiveKit (WebRTC)",
             package="pipecat-ai[livekit]",
-            class_name=["LiveKitParams"],
             client_package="@pipecat-ai/livekit-transport",
             client_package_version="^1.0.0",
         ),
@@ -194,7 +190,6 @@ class ServiceRegistry:
             value="smallwebrtc",
             label="SmallWebRTC",
             package="pipecat-ai[webrtc]",
-            class_name=["TransportParams"],
             client_package="@pipecat-ai/small-webrtc-transport",
             client_package_version="^1.10.8",
         ),
@@ -202,11 +197,14 @@ class ServiceRegistry:
             value="websocket",
             label="WebSocket",
             package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams", "ProtobufFrameSerializer"],
             client_package="@pipecat-ai/websocket-transport",
             client_package_version="^1.7.2",
         ),
     ]
+
+    # Web transports that carry video. Video input, video output and avatar
+    # services are offered only when one of these is the main transport.
+    VIDEO_TRANSPORTS: frozenset[str] = frozenset({"daily", "livekit", "smallwebrtc"})
 
     # Telephony Transports
     TELEPHONY_TRANSPORTS: list[ServiceDefinition] = [
@@ -214,9 +212,8 @@ class ServiceRegistry:
             value="twilio",
             label="Twilio",
             package="pipecat-ai[websocket]",
-            # create_transport sets the serializer; only params are needed. aiohttp and
-            # BaseModel are kept for the get_call_info() / CallInfo personalization helper.
-            class_name=["FastAPIWebsocketParams"],
+            # aiohttp and BaseModel are for the get_call_info() / CallInfo
+            # personalization helper.
             additional_imports=["import aiohttp", "from pydantic import BaseModel"],
         ),
         ServiceDefinition(
@@ -247,7 +244,6 @@ class ServiceRegistry:
             # DailyRunnerArguments and create_transport applies the dial-in settings
             # from the request body. DailyDialinRequest is used by the optional dial-in
             # personalization block.
-            class_name=["DailyParams"],
             additional_imports=["from pipecat.runner.types import DailyDialinRequest"],
         ),
         ServiceDefinition(
@@ -264,19 +260,16 @@ class ServiceRegistry:
             value="telnyx",
             label="Telnyx",
             package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams"],
         ),
         ServiceDefinition(
             value="plivo",
             label="Plivo",
             package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams"],
         ),
         ServiceDefinition(
             value="exotel",
             label="Exotel",
             package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams"],
         ),
     ]
 

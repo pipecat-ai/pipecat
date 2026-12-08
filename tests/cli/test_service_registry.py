@@ -119,18 +119,10 @@ class TestServiceLoader:
         assert transport is not None
         assert transport.package == "pipecat-ai[websocket]"
 
-    def test_websocket_transport_imports(self):
-        """WebSocket transport imports the params + Protobuf serializer.
-
-        Bots build the transport via create_transport(), so only the params class
-        (and the serializer the factory sets) are imported — not the transport class
-        or the runner-args type.
-        """
-        imports = ServiceLoader.get_service_import("websocket")
-        assert imports is not None
-        joined = "\n".join(imports)
-        assert "FastAPIWebsocketParams" in joined
-        assert "ProtobufFrameSerializer" in joined
+    def test_create_transport_transports_import_nothing(self):
+        """Transports built by create_transport() need no imports in the bot."""
+        for value in ("daily", "livekit", "smallwebrtc", "websocket", "telnyx", "plivo"):
+            assert not ServiceLoader.get_service_import(value)
 
     @pytest.mark.parametrize(
         "service",
@@ -337,9 +329,9 @@ class TestServiceLoader:
 class TestTransportImportBranching:
     """Test the dial-out / SIP branching in get_imports_for_services.
 
-    Most transports build via create_transport() and queue an LLMRunFrame on
-    connect. Dial-out and Twilio+Daily SIP keep a bespoke hand-built transport,
-    and dial-out additionally waits for the callee instead of kicking off the LLM.
+    Every bot imports create_transport(): dial-out and Twilio+Daily SIP build their
+    production transport by hand but use it for local runs. Dial-out also waits for
+    the callee instead of kicking off the LLM.
     """
 
     BASE = {"stt": "deepgram_stt", "llm": "openai_llm", "tts": "cartesia_tts"}
@@ -349,23 +341,17 @@ class TestTransportImportBranching:
         return "\n".join(ServiceLoader.get_imports_for_services(services, {}, "web"))
 
     @pytest.mark.parametrize(
-        "transport,expects_create_transport",
+        "transport",
         [
-            ("daily", True),
-            ("daily_pstn_dialin", True),  # dial-in is collapsed onto create_transport
-            ("daily_pstn_dialout", False),  # bespoke hand-built transport
-            ("twilio_daily_sip_dialin", False),
-            ("twilio_daily_sip_dialout", False),
+            "daily",
+            "daily_pstn_dialin",
+            "daily_pstn_dialout",
+            "twilio_daily_sip_dialin",
+            "twilio_daily_sip_dialout",
         ],
     )
-    def test_create_transport_import_branch(self, transport, expects_create_transport):
-        imports = self._imports(transport)
-        # create_transport is imported as a bare symbol; check the import line.
-        has_import = any(
-            line.strip().endswith("create_transport") or "import create_transport" in line
-            for line in imports.splitlines()
-        )
-        assert has_import is expects_create_transport
+    def test_create_transport_imported(self, transport):
+        assert "from pipecat.runner.utils import create_transport" in self._imports(transport)
 
     @pytest.mark.parametrize(
         "transport,expects_llm_run_frame",

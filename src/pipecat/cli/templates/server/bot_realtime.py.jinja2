@@ -75,7 +75,7 @@ async def bot(runner_args: RunnerArguments):
     {% endif %}
     {# Bot entry point. Dial-out and SIP keep a bespoke production flow (room/token
        + call settings arrive in the request body, built by server.py) with an
-       optional create_transport fallback for local testing (webrtc/eval);
+       create_transport fallback for local testing (webrtc/eval);
        everything else — including Daily PSTN dial-in — goes through the unified
        create_transport path. #}
     {% if 'daily_pstn_dialout' in transports %}
@@ -86,9 +86,9 @@ async def bot(runner_args: RunnerArguments):
 {% include 'server/_blocks/bot_entry_twilio_daily_sip.jinja2' %}
     {% else %}
     {# Single, unified path: create_transport builds the right transport from the
-       runner_args type. You supply only the params; serializers and telephony parsing
-       are handled for you. #}
-{{ transport_setup.transport_params(transports, enable_krisp, enable_eval, video_input, video_output) | indent(4, first=True) }}
+       runner_args type, with audio in and out; serializers and telephony parsing are
+       handled for you. #}
+{{ transport_setup.transport_params(enable_krisp, video_input, video_output) | indent(4, first=True) }}
 
     {% if 'twilio' in transports %}
     # OPTIONAL personalization: create_transport parsed the Twilio websocket, so the

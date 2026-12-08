@@ -406,7 +406,7 @@ class TestCrossFieldConstraints:
                 tts="cartesia_tts",
                 video="tavus_video",
             )
-        assert any("web bots" in e.lower() for e in exc_info.value.errors)
+        assert any("--video needs a transport" in e for e in exc_info.value.errors)
 
     def test_krisp_requires_cloud(self):
         with pytest.raises(ConfigValidationError) as exc_info:
@@ -435,9 +435,26 @@ class TestCrossFieldConstraints:
                 tts="cartesia_tts",
                 video_input=True,
             )
-        assert any(
-            "video-input" in e.lower() or "video input" in e.lower() for e in exc_info.value.errors
-        )
+        assert any("--video-input needs a transport" in e for e in exc_info.value.errors)
+
+    @pytest.mark.parametrize(
+        "video_args",
+        [{"video": "tavus_video"}, {"video_input": True}, {"video_output": True}],
+    )
+    def test_video_rejected_for_websocket(self, video_args):
+        """WebSocket carries audio only, so every video option needs another transport."""
+        with pytest.raises(ConfigValidationError) as exc_info:
+            validate_and_build_config(
+                name="bot",
+                bot_type="web",
+                transport=["websocket"],
+                mode="cascade",
+                stt="deepgram_stt",
+                llm="openai_llm",
+                tts="cartesia_tts",
+                **video_args,
+            )
+        assert any("needs a transport that carries video" in e for e in exc_info.value.errors)
 
     def test_telephony_transport_for_web_rejected(self):
         with pytest.raises(ConfigValidationError) as exc_info:

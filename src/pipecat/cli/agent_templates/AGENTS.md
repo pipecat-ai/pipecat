@@ -11,7 +11,7 @@
 
 1. **Scaffold first. Never hand-write boilerplate.** Start every new app from the Pipecat CLI scaffold (§1) — it generates a *runnable* bot (services + pipeline already wired), not a bare skeleton. Modify what it generates; don't rebuild it or invent your own structure.
 2. **Don't guess — learn, then verify.** Pipecat moves fast and your priors are stale. When a capability is unfamiliar, **learn how it works first** (§3 `search_docs`) instead of jumping into code; then confirm every class, import, and param against a **live source** (§3) as you write. Confidently-wrong old APIs are the #1 failure mode.
-3. **Make it verifiable before you make it fancy.** Pipecat ships a behavioral **eval harness** (§6): scaffold with `--eval` and check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
+3. **Make it verifiable before you make it fancy.** Pipecat ships a behavioral **eval harness** (§6): every scaffold includes it, so check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
 4. **Ask for credentials; don't invent them.** Model names, voice IDs, and API keys are provider-specific and change often. If you don't have one, stop and ask — list exactly which keys are needed.
 
 ---
@@ -33,8 +33,7 @@ uv tool install "pipecat-ai[cli]"   # provides the `pipecat` (alias `pc`) comman
 # The service values below are EXAMPLES — map the user's actual choices, don't copy these.
 pipecat init . \
   --transport smallwebrtc --mode cascade \
-  --stt deepgram_stt --llm openai_llm --tts cartesia_tts \
-  --eval                             # eval transport + starter scenarios, for verification (§6)
+  --stt deepgram_stt --llm openai_llm --tts cartesia_tts
 #   • Don't hand-write flags from memory — discover them:
 #       pipecat init --help          # available flags
 #       pipecat init --list-options  # valid service/transport VALUES
@@ -65,7 +64,7 @@ The scaffold pins a Pipecat version (treat it as the world you're building in �
 mybot/
 ├── server/
 │   ├── bot.py            # entry point: an async `bot(runner_args)` function + `main()`
-│   ├── evals/            # starter eval scenarios, with --eval (§6)
+│   ├── evals/            # starter eval scenarios (§6)
 │   ├── pyproject.toml
 │   ├── .env.example      # required env vars
 │   ├── Dockerfile        # if cloud enabled
@@ -74,7 +73,7 @@ mybot/
 └── README.md
 ```
 
-**`bot.py` is a runnable bot, not a blank skeleton.** For the services you chose, the scaffold emits the **constructed service objects** (keys read from env), the `transport_params`, the canonical pipeline + context aggregators, the runner wiring, and an on-connect handler that speaks the first turn. **Modify it in place** — system prompt, function-calling tools (§4 shows the pattern), business logic, the greeting — do **not** re-declare the service constructors, rebuild the pipeline, or write your own connect handler. Nearly every provider is a scaffold value; hand-wire a service only if `--list-options` genuinely doesn't list it.
+**`bot.py` is a runnable bot, not a blank skeleton.** For the services you chose, the scaffold emits the **constructed service objects** (keys read from env), the `create_transport()` call, the canonical pipeline + context aggregators, the runner wiring, and an on-connect handler that speaks the first turn. **Modify it in place** — system prompt, function-calling tools (§4 shows the pattern), business logic, the greeting — do **not** re-declare the service constructors, rebuild the pipeline, or write your own connect handler. Nearly every provider is a scaffold value; hand-wire a service only if `--list-options` genuinely doesn't list it.
 
 Every bot exposes an async `bot(runner_args)` entry point that the dev runner discovers and executes per session. Keep that contract.
 
@@ -90,8 +89,8 @@ Transport and services are scaffold inputs (the `--transport` / `--stt` / `--llm
 - **Web / mobile voice** — `DailyTransport` or `SmallWebRTCTransport`.
 - **Telephony** — a WebSocket transport (`FastAPIWebsocketTransport`) + the provider's serializer (Twilio, Telnyx, …), or `DailyTransport` for Daily PSTN/SIP.
 
-**Scaffold every transport you need at once** — repeat `--transport` (e.g. `--transport twilio --transport smallwebrtc`); the scaffold wires each one's params and dependencies. They coexist in `transport_params`; `-t <name>` picks one per run. `--bot-type` is inferred from your transports (telephony if any telephony transport, else web), so you can omit it. A **telephony** bot can include a WebRTC transport for local testing. A convenient dev setup is your production transport *plus*:
-- **`SmallWebRTCTransport` + Pipecat Prebuilt** — scaffold it in (`--transport smallwebrtc`) for a built-in browser test UI at `http://localhost:7860`, so you can talk to the bot with no telephony/PSTN setup — how you dev/test a **telephony** bot locally.
+**Scaffold every transport you need at once** — repeat `--transport` (e.g. `--transport twilio --transport daily`); the scaffold adds each one's dependencies. One `create_transport(runner_args)` call builds whichever transport the session arrives on; `-t <name>` picks one per run. `--bot-type` is inferred from your transports (telephony if any telephony transport, else web), so you can omit it. Name only the transports the bot uses in production. Every scaffold can also be tested locally with:
+- **`SmallWebRTCTransport` + Pipecat Prebuilt** — always in the project's `dev` dependency group, for a built-in browser test UI at `http://localhost:7860/client`, so you can talk to the bot with no telephony/PSTN setup — how you dev/test a **telephony** bot locally.
 - **the `eval` transport (§6)** — drive it headless with scripted scenarios to confirm behavior, tune prompts, and catch regressions.
 
 **Services** — STT, TTS, LLM are independent choices. Confirm the exact service class, model name, and params via §3; do not assume. Services configure via the current `settings=` argument.
@@ -224,9 +223,9 @@ A voice app can't be eyeballed like a web page, but you don't need a live call t
 
 **The judge.** Natural-language criteria work in every cell of the grid. Only `eval:` criteria, `success:`, and judged `metrics:` need it; deterministic checks (`text_contains`, `function_call`, measured metrics) don't. Use the free local Ollama (`gemma4:12b`, the default) if one is available; otherwise ask the user whether to pull it (~7.6 GB) or to point `judge.eval` at another LLM through a `factory:` (a dotted path to a function that takes the block and returns an OpenAI-compatible service, using the bot's key).
 
-> **Deep reference:** the **Pipecat Evals docs** are the authoritative spec. Look them up via your Pipecat MCP (§3): **Overview**, **Scripted Scenarios**, **Simulated Scenarios**, **Using the Library**, **The Eval Loop**. The harness ships in the `pipecat-ai[evals]` extra (the `pipecat eval` command plus the local Kokoro/Moonshine speech models); scaffolding with `--eval` adds it to the project's `dev` dependency group, so `uv sync` installs it and the deployed image (`--no-dev`) doesn't. Run evals from the **bot's own environment**.
+> **Deep reference:** the **Pipecat Evals docs** are the authoritative spec. Look them up via your Pipecat MCP (§3): **Overview**, **Scripted Scenarios**, **Simulated Scenarios**, **Using the Library**, **The Eval Loop**. The harness ships in the `pipecat-ai[evals]` extra (the `pipecat eval` command plus the local Kokoro/Moonshine speech models); every scaffold adds it to the project's `dev` dependency group, so `uv sync` installs it and the deployed image (`--no-dev`) doesn't. Run evals from the **bot's own environment**.
 
-**Make your bot eval-able.** Scaffold with `pipecat init . --eval` whenever you intend to test the bot. The generated bot has the `eval` transport entry, eval dependencies in its dev group, and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. For an **existing** bot, add the transport entry by hand (RTVI is already on by default for `PipelineWorker`, so this is the only edit):
+**Your bot is eval-able from the start.** Every scaffold gets eval dependencies in its dev group and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. The bot itself needs nothing extra: `create_transport(runner_args)` builds the eval transport, with audio in and out, when the eval harness connects. An **existing** bot that passes `create_transport` a `transport_params` dict needs an `"eval"` entry in it:
 ```python
 from pipecat.evals.transport import EvalTransportParams
 
@@ -235,7 +234,6 @@ transport_params = {
     # ... your real transports (smallwebrtc, daily, …) stay as-is
 }
 ```
-The dev runner wraps this in the eval transport + serializer when the eval harness connects; you don't construct them. Audio-mode scenarios need `audio_in_enabled=True` here.
 
 **Boot it.** `uv run bot.py` starts the dev runner, which the eval harness connects to (default `ws://localhost:7860/ws`); each scenario gets a fresh bot session, and no exceptions + pipeline assembled is your fastest "did I wire it right" signal. Keep its stdout durable and greppable (e.g. `uv run bot.py 2>&1 | tee /tmp/pipecat-output.txt`) so when a scenario fails you grep for the traceback instead of re-running. The runner stays up between runs, so boot once and drive scenario after scenario from a second terminal.
 

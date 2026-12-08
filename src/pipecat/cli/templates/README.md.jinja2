@@ -86,7 +86,9 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
    The runner serves every transport; the caller selects which one (a web/mobile
    client picks its transport when it connects; a telephony provider connects to
-   `/ws`).
+   `/ws`). To talk to the bot locally, open http://localhost:7860/client. It runs
+   over SmallWebRTC, a dev dependency that the Docker image (`uv sync --no-dev`)
+   leaves out.
 {% if has_telephony %}
 
    For telephony, expose the bot with a public tunnel and point your provider's
@@ -104,7 +106,7 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 This project includes behavioral evals: scripted conversations that drive the bot headless — no live call needed. Starter scenarios live in `server/evals/`; edit them as your bot takes shape and copy them to add more.
 
-The eval tooling is a dev dependency: `uv sync` installs it, and the Docker image, which syncs with `--no-dev`, leaves it out. A deployed bot only needs the `eval` transport entry in `bot.py`.
+The eval tooling is a dev dependency: `uv sync` installs it, and the Docker image, which syncs with `--no-dev`, leaves it out. A deployed bot needs nothing extra: `create_transport()` in `bot.py` builds the eval transport when the harness connects.
 
 From `server/`, run the bot, then drive scenarios against it from a second terminal (the bot stays up across runs):
 

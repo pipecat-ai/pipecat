@@ -148,7 +148,7 @@ def validate_and_build_config(
             if bot_type == "web" and t in telephony_values:
                 errors.append(f"Transport '{t}' is a telephony transport but bot-type is 'web'")
             elif bot_type == "telephony" and t in webrtc_values:
-                # WebRTC transports are allowed for telephony bots (local testing)
+                # Telephony bots may also serve WebRTC transports in production
                 pass
 
     # --- Mode-specific service validation ---
@@ -203,8 +203,6 @@ def validate_and_build_config(
                 f"Unknown video service '{video}'. "
                 f"Valid: {', '.join(_get_valid_values(ServiceRegistry.VIDEO_SERVICES))}"
             )
-        if bot_type == "telephony":
-            errors.append("Video services are only available for web bots")
 
     # --- Client validation ---
     generate_client = False
@@ -238,10 +236,18 @@ def validate_and_build_config(
         errors.append("--client-server requires --client-framework")
 
     # --- Cross-field constraints ---
-    if video_input and bot_type == "telephony":
-        errors.append("--video-input is only available for web bots")
-    if video_output and bot_type == "telephony":
-        errors.append("--video-output is only available for web bots")
+    # Video needs a main transport that carries it; telephony and WebSocket are audio only.
+    carries_video = bot_type == "web" and any(
+        t in ServiceRegistry.VIDEO_TRANSPORTS for t in resolved_transports
+    )
+    video_transports = ", ".join(sorted(ServiceRegistry.VIDEO_TRANSPORTS))
+    for flag, requested in (
+        ("--video", video),
+        ("--video-input", video_input),
+        ("--video-output", video_output),
+    ):
+        if requested and resolved_transports and not carries_video:
+            errors.append(f"{flag} needs a transport that carries video: {video_transports}")
     if enable_krisp and not deploy_to_cloud:
         errors.append("--enable-krisp requires --deploy-to-cloud")
 
