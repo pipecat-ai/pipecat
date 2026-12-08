@@ -59,6 +59,7 @@ try:
         AudioRestarted,
         BaresipError,
         Call,
+        CloseCause,
         Config,
         Event,
         Runtime,
@@ -123,9 +124,8 @@ _STDLIB_LOG_LEVELS = {
 # hangup on the close, so the flag that requests a transfer need not be trusted
 # across the close race.
 _TRANSFER_CLOSE_REASON = "Call transfered"
-# The stack's close reason when a stream received nothing for ``rtp_timeout``
-# seconds, and the reason the connection reports in its place.
-_STACK_RTP_TIMEOUT_REASON = "rtp stream error"
+# The close reason reported when a call's audio received nothing for
+# ``rtp_timeout`` seconds.
 RTP_TIMEOUT_CLOSE_REASON = "rtp timeout"
 
 # How long a closing connection waits for the registrar to confirm the
@@ -763,17 +763,18 @@ class SIPConnection(BaseObject):
             max_concurrent_calls: Stack-wide simultaneous-call cap;
                 further inbound INVITEs are refused with 486. None means
                 unlimited. Runtime-wide.
-            rtp_timeout: Seconds without received RTP or RTCP on a
-                stream after which the call is declared dead and closed
-                (close reason ``"rtp timeout"``) — catches peers that
-                vanish without a BYE, and a BYE that never arrives because
-                the connection it would travel on has gone. Every stream
-                is timed, video included, from the moment the call is
-                established. A stream that is not receiving (held,
-                send-only, inactive) is not checked, but its clock keeps
-                running, so a hold or a paused video longer than the
-                timeout can close the call as it resumes. 0 (the default)
-                disables detection. Runtime-wide.
+            rtp_timeout: Seconds without received audio after which a
+                call is declared dead and closed (close reason
+                ``"rtp timeout"``) — catches peers that vanish without a
+                BYE, and a BYE that never arrives because the path it
+                would travel on has gone. Only the audio stream is timed,
+                so video that carries no picture never closes a call, and
+                RTCP counts as well as RTP. The clock starts when the call
+                is established and starts again whenever its media
+                changes, so a hold by either side never trips it; a call
+                that is answered and never receives audio is closed after
+                this many seconds. 0 (the default) disables detection.
+                Runtime-wide.
             instance_id: A canonical lowercase UUID identifying this
                 endpoint across restarts, carried on registration
                 Contacts as ``+sip.instance`` (RFC 5626): a supporting
@@ -1588,10 +1589,10 @@ class SIPConnection(BaseObject):
         elif event.event is Event.CALL_CLOSED:
             self._final_stats = call.final_stats
             reason = event.text or ""
-            if reason == _STACK_RTP_TIMEOUT_REASON:
+            if call.close_cause is CloseCause.TIMEOUT:
                 reason = RTP_TIMEOUT_CLOSE_REASON
                 logger.warning(
-                    "SIP: closing the call: a stream received no RTP for "
+                    "SIP: closing the call: it received no audio for "
                     f"{self._settings.rtp_timeout} s (rtp_timeout). The far end is gone, "
                     "or its hang-up never arrived."
                 )

@@ -17,7 +17,14 @@ import pytest
 # isn't installed, matching CI environments that don't pull it.
 pytest.importorskip("baresip")
 
-from baresip import BaresipError, CallBusy, CallFailed, CallState, Config  # noqa: E402
+from baresip import (  # noqa: E402
+    BaresipError,
+    CallBusy,
+    CallFailed,
+    CallState,
+    CloseCause,
+    Config,
+)
 from baresip.events import Event, StackEvent  # noqa: E402
 
 import pipecat.transports.sip.connection as sip_connection  # noqa: E402
@@ -35,6 +42,7 @@ def make_fake_call(handle=0x1, peer="sip:2002@example.com", headers=None):
     call.headers = headers or {}
     call.state = CallState.OUTGOING
     call.final_stats = None
+    call.close_cause = None
     call.answer = AsyncMock()
     call.reject = AsyncMock()
     call.hangup = AsyncMock()
@@ -700,6 +708,7 @@ async def test_call_closed_by_the_rtp_timeout_reports_rtp_timeout(env):
     await connection.dial("sip:9196@example.com")
     listener = call.listeners[0]
 
+    call.close_cause = CloseCause.TIMEOUT
     listener(StackEvent(event=Event.CALL_CLOSED, call=call.handle, text="rtp stream error"))
     await asyncio.wait_for(closed.wait(), EVENT_TIMEOUT)
     assert closed_payloads[0]["reason"] == "rtp timeout"

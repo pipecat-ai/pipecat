@@ -334,7 +334,7 @@ class SIPRunnerArguments(RunnerArguments):
             adds nothing.
         reg_interval: Seconds between registration refreshes; 0 disables
             registration entirely (trunk mode).
-        rtp_timeout: Seconds without received RTP after which a call is
+        rtp_timeout: Seconds without received audio after which a call is
             declared dead and closed; 0 disables detection. See
             :class:`~pipecat.transports.sip.connection.SIPConnection`.
         instance_id: A canonical lowercase UUID identifying this endpoint
