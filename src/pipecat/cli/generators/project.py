@@ -519,6 +519,7 @@ class ProjectGenerator:
             "enable_krisp": self.config.enable_krisp,
             "video_input": self.config.video_input,
             "video_output": self.config.video_output,
+            "min_agents": self.config.min_agents,
         }
 
         content = template.render(**context)

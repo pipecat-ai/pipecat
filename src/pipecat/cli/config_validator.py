@@ -56,6 +56,7 @@ def validate_and_build_config(
     video_output: bool = False,
     deploy_to_cloud: bool = True,
     enable_krisp: bool = False,
+    min_agents: int = 0,
     observability: bool = False,
     enable_eval: bool = True,
 ) -> ProjectConfig:
@@ -246,6 +247,11 @@ def validate_and_build_config(
             errors.append(f"{flag} needs a transport that carries video: {video_transports}")
     if enable_krisp and not deploy_to_cloud:
         errors.append("--enable-krisp requires --deploy-to-cloud")
+    # bool is an int subclass, so a JSON `true` would otherwise pass as 1.
+    if isinstance(min_agents, bool) or not isinstance(min_agents, int) or min_agents < 0:
+        errors.append(f"--min-agents must be a whole number, 0 or more, got '{min_agents}'")
+    elif min_agents > 0 and not deploy_to_cloud:
+        errors.append("--min-agents requires --deploy-to-cloud")
 
     # --- Daily PSTN mode without matching transport ---
     if daily_pstn_mode and transport and "daily_pstn" not in transport:
@@ -308,6 +314,7 @@ def validate_and_build_config(
         transcription=transcription,
         deploy_to_cloud=deploy_to_cloud,
         enable_krisp=enable_krisp,
+        min_agents=min_agents,
         enable_observability=observability,
         enable_eval=enable_eval,
     )
@@ -348,6 +355,7 @@ def config_to_json(config: ProjectConfig) -> str:
         "transcription": config.transcription,
         "deploy_to_cloud": config.deploy_to_cloud,
         "enable_krisp": config.enable_krisp,
+        "min_agents": config.min_agents,
         "enable_observability": config.enable_observability,
         "enable_eval": config.enable_eval,
     }

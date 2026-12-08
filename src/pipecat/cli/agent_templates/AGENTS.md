@@ -23,6 +23,9 @@ Always begin from the deterministic CLI scaffold. It gives you a known-good stru
 ```bash
 # The CLI ships *with* pipecat-ai, behind the optional `cli` extra. Install it as a global tool:
 uv tool install "pipecat-ai[cli]"   # provides the `pipecat` (alias `pc`) command
+
+# Deploying to Pipecat Cloud (§7)? Install its plugin in the same command instead:
+uv tool install "pipecat-ai[cli]" --with pipecatcloud
 ```
 
 > ⚠️ **Agents: scaffold non-interactively** — bare `pipecat init` (no scaffold flags) opens an interactive wizard that **hangs an automated run**. Pass your choices as flags (or `--config`):
@@ -43,6 +46,16 @@ pipecat init . \
 ```
 
 **Choose *with* the user, not for them.** Map their requirements to the real options and confirm transport / services / mode / deployment (§7) before scaffolding — don't silently pick or guess. Mode affects testing speed — **cascade (STT→LLM→TTS)** gets the fast text-mode eval loop (§6); **realtime (speech-to-speech)** is tested in audio mode — but both run headless, so pick the mode the use case needs.
+
+**Deploying to Pipecat Cloud (§7)? Raise the steps only the user can do now**, alongside the choices above, so they can do them while you build. Each one stops a deploy if it's missing:
+
+1. **A Pipecat Cloud account**, created in the browser at https://pipecat.daily.co/sign-up. You can't create one for them.
+2. **A payment method or a trial code** on their organization. Without one, the first deploy fails.
+3. **`pipecat cloud auth login`**, a one-time browser login.
+
+The service API keys are the fourth (golden rule 4).
+
+Ask them too whether to **keep an agent warm** (`--min-agents 1`). A warm agent starts sessions at once, and Pipecat Cloud bills it while idle. The default, 0, bills nothing while idle. Don't choose for them: it's a billing decision.
 
 **No Context Hub tools in this session?** (Check your tool list — §3 rung 1.) The §3 rung-2 shell commands are equivalent and need no restart, so nothing is blocked *once the index exists*. On a cold start it doesn't: every hub command, MCP and CLI alike, exits 2 until `refresh` has run. Confirm with `pipecat context-hub status` before relying on either.
 
@@ -305,7 +318,9 @@ pipecat cloud secrets set <secret_set-name> --file .env --skip
 pipecat cloud deploy --yes
 ```
 
-Re-set the secrets whenever keys change. Tail a live bot with `pipecat cloud agent logs <agent-name>`.
+Re-set the secrets whenever keys change. Read a deployed bot's recent logs with `pipecat cloud project logs <agent-name>`; add `--session-id <id>` for one session.
+
+**Cold starts.** With `min_agents = 0` in `pcc-deploy.toml`, no agent runs while the bot is idle. The first session after a deploy, or after a quiet spell, waits about 10 seconds for one to start; sessions after that start at once, and the conversation itself is no slower. Tell the user before their first cloud test, so they don't read the wait as the bot being slow. To change it, edit `min_agents` or run `pipecat cloud deploy --min-agents N`, and confirm with the user first, because warm agents are billed while idle.
 
 **Krisp noise cancellation** (`--enable-krisp`, requires cloud) is Cloud-provided, and **the scaffold already wires it correctly — keep that block, don't re-wire it**:
 - The bot builds the filter with `krisp_viva_filter_if_available()`, which returns no filter, and logs why at info level, when `krisp_audio` or the model file isn't installed. A local run without the Krisp model and license boots without it, and Krisp turns on where the model is provided, such as Pipecat Cloud. Don't add your own guard.
