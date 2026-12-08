@@ -93,7 +93,7 @@ To run locally:
   ``--moq-tls-generate localhost`` are the defaults)
 - MOQ (bot and browser both dial a relay): ``python bot.py -t moq --moq-connect
   https://cdn.moq.dev/anon``
-- Phone, with the Pipecat Playground app: ``python bot.py --host 0.0.0.0``, then scan the
+- Phone, with the Pipecat Prebuilt app: ``python bot.py --host 0.0.0.0``, then scan the
   QR code the runner prints
 - SIP (server: ``/start`` with transport ``sip`` and the Daily SIP-trunk webhook at
   ``/daily-sip-trunk-webhook``): ``python bot.py -t sip``
@@ -346,15 +346,15 @@ def _lan_address(host: str) -> str | None:
 
 
 def _mobile_link(args: argparse.Namespace) -> str | None:
-    """Return the link that opens Pipecat Playground, the mobile prebuilt, on this bot.
+    """Return the link that opens Pipecat Prebuilt, the mobile app, on this bot.
 
     Args:
         args: Parsed runner arguments.
 
     Returns:
         A ``pipecat://connect`` link, or ``None`` when a phone can't reach the
-        runner. The link names the transport only when the runner is limited
-        to one the app supports; otherwise the app uses the one picked in it.
+        runner. The link names no transport: the app asks ``/status`` which
+        ones the runner supports.
     """
     address = _lan_address(args.host)
     if address is None:
@@ -362,10 +362,6 @@ def _mobile_link(args: argparse.Namespace) -> str | None:
     if ":" in address:
         address = f"[{address}]"
     query = {"url": f"http://{address}:{args.port}"}
-    if args.transport == "webrtc":
-        query["transport"] = "smallwebrtc"
-    elif args.transport == "daily":
-        query["transport"] = "daily"
     return f"pipecat://connect?{urlencode(query, safe=':/')}"
 
 

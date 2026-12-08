@@ -635,7 +635,7 @@ class TestRunnerRun(unittest.TestCase):
             output = self._capture_startup_message(args)
 
         self.assertIn(
-            "   → Mobile: pipecat://connect?url=http://192.168.1.20:7860&transport=smallwebrtc\n",
+            "   → Mobile: pipecat://connect?url=http://192.168.1.20:7860\n",
             output,
         )
         self.assertIn("▄", output)
@@ -655,13 +655,13 @@ class TestRunnerRun(unittest.TestCase):
 
         self.assertIn("   → Mobile: pipecat://connect?url=http://10.0.0.5:7860\n", output)
 
-    def test_startup_message_daily_mobile_link_names_daily(self):
+    def test_startup_message_daily_mobile_link_names_no_transport(self):
         args = argparse.Namespace(transport="daily", host="192.168.1.20", port=7860, dialin=False)
 
         with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
             output = self._capture_startup_message(args)
 
-        self.assertIn("&transport=daily\n", output)
+        self.assertIn("   → Mobile: pipecat://connect?url=http://192.168.1.20:7860\n", output)
 
     def test_startup_message_telephony_keeps_provider_endpoint_details(self):
         args = argparse.Namespace(
