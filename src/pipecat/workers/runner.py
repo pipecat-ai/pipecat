@@ -159,6 +159,7 @@ class WorkerRunner(BaseObject, BusSubscriber):
         self._auto_end: bool = True
         self._cancel_reason: str | None = None
         self._shutdown_event = asyncio.Event()
+        self._ending = False
         self._sig_task: asyncio.Task | None = None
 
         self._handle_sigint = handle_sigint
@@ -273,6 +274,7 @@ class WorkerRunner(BaseObject, BusSubscriber):
         logger.debug(f"WorkerRunner '{self}': started running")
         self._auto_end = auto_end
         self._shutdown_event.clear()
+        self._ending = False
 
         # A worker passed here is added like any other: ``add_workers``
         # attaches it to the bus and registry, and ``_setup_session`` then
@@ -334,11 +336,26 @@ class WorkerRunner(BaseObject, BusSubscriber):
         Args:
             reason: Optional human-readable reason for ending.
         """
-        if self._shutdown_event.is_set():
+        if self._shutdown_event.is_set() or self._ending:
             return
         logger.debug(f"WorkerRunner '{self}': ending gracefully (reason={reason})")
-        self._shutdown_event.set()
-        await self._finish_running_workers(BusEndWorkerMessage, reason)
+        self._ending = True
+        # Don't set ``_shutdown_event`` yet. ``run()`` answers it by
+        # cancelling every worker still going, and that cancel can overtake
+        # the end request and drop output already queued in a root. The
+        # roots are left to drain first, and the event is set once they
+        # have finished.
+        running = await self._finish_running_workers(BusEndWorkerMessage, reason)
+        roots = [e.runner_task for e in running if e.worker.parent is None and e.runner_task]
+
+        async def _wait_roots():
+            await asyncio.gather(*roots, return_exceptions=True)
+            self._shutdown_event.set()
+
+        if roots:
+            self.create_task(_wait_roots(), "end_wait_roots")
+        else:
+            self._shutdown_event.set()
 
     async def cancel(self, reason: str | None = None) -> None:
         """Immediately cancel all running workers.
