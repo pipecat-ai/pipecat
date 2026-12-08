@@ -269,7 +269,7 @@ class _RuntimeSettings:
     sip_port: int | None = None
     expose_headers: tuple = ()
     max_concurrent_calls: int | None = 2
-    rtp_timeout: int = 0
+    rtp_timeout: int = 30
     instance_id: str | None = None
     video_size: tuple = (640, 480)
     video_fps: float = 30.0
@@ -626,7 +626,7 @@ class SIPConnection(BaseObject):
         sip_port: int | None = None,
         expose_headers: tuple = (),
         max_concurrent_calls: int | None = 2,
-        rtp_timeout: int = 0,
+        rtp_timeout: int = 30,
         instance_id: str | None = None,
         video_size: tuple = (640, 480),
         video_fps: float = 30.0,
@@ -773,7 +773,7 @@ class SIPConnection(BaseObject):
                 is established and starts again whenever its media
                 changes, so a hold by either side never trips it; a call
                 that is answered and never receives audio is closed after
-                this many seconds. 0 (the default) disables detection.
+                this many seconds. Defaults to 30; 0 disables detection.
                 Runtime-wide.
             instance_id: A canonical lowercase UUID identifying this
                 endpoint across restarts, carried on registration
