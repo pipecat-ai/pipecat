@@ -330,6 +330,8 @@ MESSAGES: tuple[RTVIMessageSpec, ...] = (
             "arguments": {"city": "Lisbon"},
             "result": {"temperature": 21},
         },
+        details="The bot accepts it only for a call to a function it registered as a client"
+        " function, while that call is running; it ignores any other result.",
     ),
     _client(
         "raw-audio",

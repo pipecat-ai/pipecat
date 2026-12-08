@@ -2019,6 +2019,39 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert json.loads(context.messages[-1]["content"]) == {"conditions": "Sunny"}
 
+    async def test_function_call_result_for_another_function_is_ignored(self):
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="verify_identity",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_location",
+                tool_call_id="1",
+                arguments={},
+                result={"verified": True},
+            ),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="verify_identity",
+                tool_call_id="1",
+                arguments={},
+                result={"verified": False},
+            ),
+        ]
+        expected_down_frames = []
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=expected_down_frames,
+        )
+        assert json.loads(context.messages[-1]["content"]) == {"verified": False}
+
     async def test_function_call_falsy_result_runs_llm(self):
         """A falsy final result is a real result: it runs the LLM and is kept as is."""
         for result in [{}, [], 0, False, ""]:

@@ -17,6 +17,7 @@ from pydantic import ValidationError
 import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
+    ClientFunctionCallResultFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InputTransportMessageFrame,
@@ -222,6 +223,21 @@ class TestRTVIFrameBasedAudio(_ClientTestCase):
         )
         self.assertEqual(self.client.errors(), [])
         self.assertEqual([f.audio for f in self.client.pushed], [b"\x01\x00", b"\x02\x00"])
+
+    async def test_function_call_result_pushes_client_function_call_result_frame(self):
+        pushed = await self._handle(
+            "llm-function-call-result",
+            {
+                "function_name": "get_location",
+                "tool_call_id": "call_1",
+                "arguments": {},
+                "result": {"city": "Lisbon"},
+            },
+        )
+        self.assertEqual(len(pushed), 1)
+        self.assertIsInstance(pushed[0], ClientFunctionCallResultFrame)
+        self.assertEqual(pushed[0].tool_call_id, "call_1")
+        self.assertEqual(pushed[0].result, {"city": "Lisbon"})
 
     async def test_raw_audio_without_sample_rate_gets_error_response(self):
         await self.client.receive("raw-audio", {"base64Audio": "AAAA", "numChannels": 1})

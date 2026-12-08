@@ -1970,6 +1970,45 @@ class FunctionCallCancelFrame(SystemFrame):
 
 
 @dataclass
+class ClientFunctionCallRequestFrame(SystemFrame):
+    """A function call the client executes, on its way to the client.
+
+    Pushed downstream by an LLM service for a function registered with
+    :meth:`~pipecat.services.llm_service.LLMService.register_client_function`.
+    Whatever speaks the client's protocol delivers it, and the client's answer
+    comes back as a :class:`ClientFunctionCallResultFrame` with the same
+    ``tool_call_id``.
+
+    Parameters:
+        function_name: Name of the function to call.
+        tool_call_id: Unique identifier of the call.
+        arguments: Arguments the LLM called the function with.
+    """
+
+    function_name: str
+    tool_call_id: str
+    arguments: Mapping[str, Any]
+
+
+@dataclass
+class ClientFunctionCallResultFrame(SystemFrame):
+    """The client's result for a function call it executes.
+
+    Pushed toward the LLM service by whatever received the client's answer. The
+    service settles the call with ``result`` only if ``tool_call_id`` is a call
+    it sent to the client and is still waiting on; any other result is ignored,
+    so a client can't answer a call the server runs.
+
+    Parameters:
+        tool_call_id: Identifier of the call this result answers.
+        result: The function's result.
+    """
+
+    tool_call_id: str
+    result: Any
+
+
+@dataclass
 class STTMuteFrame(SystemFrame):
     """Frame to mute/unmute the Speech-to-Text service.
 

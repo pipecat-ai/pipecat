@@ -2441,6 +2441,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
             )
             return
 
+        if frame.function_name != in_progress_frame.function_name:
+            logger.warning(
+                f"FunctionCallResultFrame [{frame.function_name}:{frame.tool_call_id}] doesn't"
+                f" match the call in progress [{in_progress_frame.function_name}], ignoring it"
+            )
+            return
+
         group_id = in_progress_frame.group_id
         properties = frame.properties
         is_final = frame.properties.is_final if frame.properties else True

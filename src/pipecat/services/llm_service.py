@@ -41,6 +41,8 @@ from pipecat.frames.frames import (
     BackgroundWorkFinishedFrame,
     BackgroundWorkStartedFrame,
     CancelFrame,
+    ClientFunctionCallRequestFrame,
+    ClientFunctionCallResultFrame,
     EndFrame,
     ErrorFrame,
     ExpressionMetadataFrame,
@@ -99,6 +101,10 @@ if TYPE_CHECKING:
 
 # Type alias for a callable that handles LLM function calls.
 FunctionCallHandler = Callable[["FunctionCallParams"], Awaitable[None]]
+
+# Type alias for a callable that settles a client function call with the
+# client's answer (see `LLMService.register_client_function`).
+ClientFunctionResultHandler = Callable[["FunctionCallParams", Any], Awaitable[None]]
 
 
 # The two roles a service can fill in an
@@ -481,6 +487,8 @@ class LLMService(AIService, Generic[TAdapter]):
         # again or stops being advertised (see _sync_registered_tool_handlers).
         self._explicitly_unregistered_function_names: set[str | None] = set()
         self._function_call_tasks: dict[asyncio.Task | None, FunctionCallRunnerItem] = {}
+        # Client function calls waiting for the client's answer, by tool call id.
+        self._client_function_calls: dict[str, asyncio.Future] = {}
         self._sequential_runner_task: asyncio.Task | None = None
         self._skip_tts: bool | None = None
         self._summary_task: asyncio.Task | None = None
@@ -1192,6 +1200,8 @@ class LLMService(AIService, Generic[TAdapter]):
                 await self._update_settings(delta)
         elif isinstance(frame, LLMContextSummaryRequestFrame):
             await self._handle_summary_request(frame)
+        elif isinstance(frame, ClientFunctionCallResultFrame):
+            self._handle_client_function_call_result(frame)
         elif isinstance(frame, TTSMetadataFrame) and self._expressive:
             self._handle_tts_metadata(frame)
         elif isinstance(frame, PerceptionMetadataFrame) and self._expressive:
@@ -1522,6 +1532,125 @@ class LLMService(AIService, Generic[TAdapter]):
                 await cleanup()
             except Exception as e:
                 logger.error(f"{self} error running tool cleanup {cleanup}: {e}")
+
+    def register_client_function(
+        self,
+        function_name: str | None,
+        *,
+        result_handler: ClientFunctionResultHandler | None = None,
+        run_llm: bool | None = None,
+        cancel_on_interruption: bool | None = None,
+        timeout_secs: float | None = None,
+    ):
+        """Register a function that the client executes.
+
+        Use this when the state a tool acts on lives in the client (a game, a
+        native app, a page) rather than somewhere the server can reach. The
+        tool is advertised to the LLM the usual way, but instead of running a
+        handler here, the service pushes a
+        :class:`~pipecat.frames.frames.ClientFunctionCallRequestFrame`
+        downstream and waits for a
+        :class:`~pipecat.frames.frames.ClientFunctionCallResultFrame` with the
+        same ``tool_call_id``. With RTVI, the client learns of the call from
+        ``llm-function-call-in-progress`` (its function name must be reported,
+        see ``RTVIObserverParams.function_call_report_level``) and answers with
+        ``llm-function-call-result``.
+
+        Only calls to functions registered here can be answered by the client;
+        a client result for any other call is ignored.
+
+        By default the client's answer becomes the call's result as is. Pass a
+        ``result_handler`` to check or transform it first: it receives the
+        call's parameters and the client's answer, and settles the call with
+        ``params.result_callback``, as a server-side handler would. An
+        exception it raises settles the call as failed, like one raised by
+        any handler.
+
+        Example::
+
+            async def check_location(params: FunctionCallParams, result: Any):
+                if not isinstance(result, dict) or "city" not in result:
+                    result = {"error": "The client didn't return a location."}
+                await params.result_callback(result)
+
+            llm.register_client_function("get_location", result_handler=check_location)
+
+        A client function behaves like any other registered function: a
+        synchronous call holds the LLM until the client answers, interruptions
+        and timeouts cancel it, and a result arriving after the call settled is
+        ignored.
+
+        Args:
+            function_name: The name of the function. Use None for a catch-all
+                that sends every function call without its own handler to the
+                client.
+            result_handler: Settles the call with the client's answer, in place
+                of using the answer as the result. Defaults to ``None``.
+            run_llm: Whether to run the LLM after the client's answer settles
+                the call, as ``FunctionCallResultProperties.run_llm``. A
+                ``result_handler`` sets it in the properties it passes to
+                ``params.result_callback`` instead. Defaults to ``None`` (decided
+                as for any function call result).
+            cancel_on_interruption: Whether an interruption cancels the call.
+                Same meaning as in :meth:`register_function`: ``False`` makes
+                the call asynchronous. Defaults to ``None`` (True).
+            timeout_secs: How long to wait for the client, overriding the
+                global ``function_call_timeout_secs``. Defaults to ``None``.
+
+        Raises:
+            ValueError: If both ``result_handler`` and ``run_llm`` are given.
+        """
+        if result_handler is not None and run_llm is not None:
+            raise ValueError(
+                "register_client_function() takes result_handler or run_llm, not both: a"
+                " result_handler sets run_llm in the properties it passes to result_callback."
+            )
+
+        async def handler(params: FunctionCallParams):
+            result = await self._request_client_function_call(params)
+            if result_handler is not None:
+                await result_handler(params, result)
+            elif run_llm is not None:
+                await params.result_callback(
+                    result, properties=FunctionCallResultProperties(run_llm=run_llm)
+                )
+            else:
+                await params.result_callback(result)
+
+        self.register_function(
+            function_name,
+            handler,
+            cancel_on_interruption=cancel_on_interruption,
+            timeout_secs=timeout_secs,
+        )
+
+    async def _request_client_function_call(self, params: FunctionCallParams) -> Any:
+        """Send a call to the client and return the client's answer."""
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._client_function_calls[params.tool_call_id] = future
+        try:
+            await self.push_frame(
+                ClientFunctionCallRequestFrame(
+                    function_name=params.function_name,
+                    tool_call_id=params.tool_call_id,
+                    arguments=params.arguments,
+                )
+            )
+            result = await future
+        finally:
+            self._client_function_calls.pop(params.tool_call_id, None)
+        return result
+
+    def _handle_client_function_call_result(self, frame: ClientFunctionCallResultFrame):
+        future = self._client_function_calls.get(frame.tool_call_id)
+        if future is None or future.done():
+            logger.warning(
+                f"{self} Ignoring client result for function call [{frame.tool_call_id}]: no"
+                " client function call is waiting for it. It may have timed out or been"
+                " cancelled, or it isn't registered with register_client_function()."
+            )
+            return
+        future.set_result(frame.result)
 
     @deprecated(
         "`LLMService.register_direct_function` is deprecated since 1.4.0 and will be removed in "

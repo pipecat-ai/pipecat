@@ -717,7 +717,8 @@
               }
             }
           }
-        ]
+        ],
+        "description": "The bot accepts it only for a call to a function it registered as a client function, while that call is running; it ignores any other result."
       },
       "raw_audio": {
         "name": "raw-audio",
