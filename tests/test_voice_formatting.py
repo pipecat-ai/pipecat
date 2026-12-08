@@ -1341,6 +1341,19 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
         result = await expand_numbers(digit_cutoff=2025)("opens in 2026", "*")
         self.assertIn("2 0 2 6", result)
 
+    async def test_leading_zeros_are_kept(self):
+        # A code written with leading zeros keeps them at any cutoff: "0042" read as
+        # "forty-two" would be a different PIN.
+        for cutoff in (2025, None):
+            transform = expand_numbers(digit_cutoff=cutoff)
+            with self.subTest(cutoff=cutoff):
+                self.assertEqual(await transform("Your PIN is 0042.", "*"), "Your PIN is 0 0 4 2.")
+                self.assertEqual(await transform("Agent 007", "*"), "Agent 0 0 7")
+                self.assertEqual(await transform("ZIP 02139", "*"), "ZIP 0 2 1 3 9")
+                # Two digits stay a quantity: a day, month or hour.
+                self.assertEqual(await transform("Due 05 May", "*"), "Due five May")
+                self.assertEqual(await transform("0.5", "*"), "zero point five")
+
     async def test_grouped_number_above_cutoff_expands_to_words(self):
         # Thousand separators mark a quantity, so the cutoff for IDs and years doesn't apply.
         transform = expand_numbers(digit_cutoff=2025)
