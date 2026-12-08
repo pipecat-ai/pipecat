@@ -7,5 +7,6 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "pipecat-ai[anthropic,daily,deepgram,runner]>=1.18.0",
+    "pipecatcloud>=1.2.0",
     "python-dotenv",
 ]
