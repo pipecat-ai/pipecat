@@ -263,6 +263,12 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 
 ## Deploying to Pipecat Cloud
 
+Deploying uses the Pipecat CLI's Pipecat Cloud plugin. Install the CLI with it:
+
+```bash
+uv tool install "pipecat-ai[cli]" --with pipecatcloud
+```
+
 This project is configured for deployment to Pipecat Cloud. You can learn how to deploy to Pipecat Cloud in the [Pipecat Quickstart Guide](https://docs.pipecat.ai/getting-started/quickstart#step-2-deploy-to-production).
 
 Refer to the [Pipecat Cloud Documentation](https://docs.pipecat.ai/pipecat-cloud/introduction) to learn more about configuring, deploying, and managing your agents in Pipecat Cloud.

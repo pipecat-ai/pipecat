@@ -23,6 +23,9 @@ Always begin from the deterministic CLI scaffold. It gives you a known-good stru
 ```bash
 # The CLI ships *with* pipecat-ai, behind the optional `cli` extra. Install it as a global tool:
 uv tool install "pipecat-ai[cli]"   # provides the `pipecat` (alias `pc`) command
+
+# Deploying to Pipecat Cloud (§7)? Install its plugin in the same command instead:
+uv tool install "pipecat-ai[cli]" --with pipecatcloud
 ```
 
 > ⚠️ **Agents: scaffold non-interactively** — bare `pipecat init` (no scaffold flags) opens an interactive wizard that **hangs an automated run**. Pass your choices as flags (or `--config`):
