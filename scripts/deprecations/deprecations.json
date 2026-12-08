@@ -4216,6 +4216,17 @@
       "location": "pipecat/services/openai/image.py"
     },
     {
+      "subject": "OpenAILiveLLMSettings.store",
+      "module": "pipecat.services.openai.live.llm",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "OpenAILiveLLMService(store=...)",
+      "message": "Use ``OpenAILiveLLMService(store=...)`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/services/openai/live/llm.py"
+    },
+    {
       "subject": "OpenAILLMService.model",
       "module": "pipecat.services.openai.llm",
       "kind": "parameter",

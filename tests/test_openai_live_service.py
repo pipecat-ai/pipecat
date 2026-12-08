@@ -247,16 +247,36 @@ async def test_no_voice_setting_leaves_the_choice_to_the_api():
 
 
 @pytest.mark.asyncio
-async def test_safety_identifier_is_sent_with_session_start():
-    """A safety identifier given to the service is sent with ``session.start``."""
-    service = OpenAILiveLLMService(api_key="test-key", safety_identifier="user-123")
+async def test_store_and_safety_identifier_are_sent_with_session_start():
+    """``store`` and the safety identifier given to the service go with ``session.start``."""
+    service = OpenAILiveLLMService(api_key="test-key", store=True, safety_identifier="user-123")
     recorder = _EventRecorder()
     service.send_client_event = recorder
 
     await service._handle_context(LLMContext([{"role": "system", "content": "Be brief."}]))
 
     (start,) = recorder.of_type("session.start")
+    assert start["session"]["store"] is True
     assert start["session"]["safety_identifier"] == "user-123"
+
+
+@pytest.mark.asyncio
+async def test_deprecated_store_setting_warns_and_is_still_sent():
+    """``Settings.store``, given at construction or updated later, still reaches the API."""
+    match = "`OpenAILiveLLMService.Settings.store` is deprecated"
+    with pytest.warns(DeprecationWarning, match=match):
+        service = _make_service(settings=OpenAILiveLLMService.Settings(store=True))
+    recorder = _EventRecorder()
+    service.send_client_event = recorder
+
+    await service._handle_context(LLMContext([{"role": "system", "content": "Be brief."}]))
+    with pytest.warns(DeprecationWarning, match=match):
+        await service._update_settings(OpenAILiveLLMService.Settings(store=False))
+    await service._send_session_config()
+
+    first, second = recorder.of_type("session.start")
+    assert first["session"]["store"] is True
+    assert second["session"]["store"] is False
 
 
 @pytest.mark.asyncio
