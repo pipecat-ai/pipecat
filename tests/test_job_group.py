@@ -112,6 +112,15 @@ class AwaitingPublishBus(AsyncQueueBus):
         self.on_message_received(message)
 
 
+class AcknowledgedPublishBus(AsyncQueueBus):
+    """Bus whose publish() delivers, then awaits an acknowledgement, as a network bus does."""
+
+    async def publish(self, message):
+        self.on_message_received(message)
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+
 class SlowWorkerTask(BaseWorker):
     """Worker that blocks during job execution until cancelled."""
 
@@ -491,20 +500,24 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(events), 16)
 
-    async def test_request_job_group_collects_no_events(self):
-        """request_job_group() leaves the group without an event queue."""
+    async def test_job_iteration_ends_when_the_job_finishes_while_its_request_goes_out(self):
+        """async for ends when the job finishes before its request's publish() returns."""
+        bus = AcknowledgedPublishBus()
+        await bus.setup(self.tm)
+        await bus.start()
+        self.addAsyncCleanup(bus.stop)
+
         parent = StubTask("parent")
-        await setup_task(self.bus, self.registry, parent)
+        await setup_task(bus, self.registry, parent)
+        await setup_task(bus, self.registry, JobWorkerTask("worker", response={"ok": True}))
 
-        worker = SlowWorkerTask("worker")
-        await setup_task(self.bus, self.registry, worker)
+        async def run_job():
+            async with parent.job("worker") as job:
+                async for _ in job:
+                    pass
+            return job.response
 
-        job_id = await parent.request_job_group("worker")
-        await worker.started.wait()
-
-        self.assertIsNone(parent.job_groups[job_id].event_queue)
-
-        await parent.cancel_job_group(job_id)
+        self.assertEqual(await asyncio.wait_for(run_job(), timeout=1), {"ok": True})
 
     async def test_job_group_no_iteration_still_works(self):
         """job_group() works without iterating (pass body)."""

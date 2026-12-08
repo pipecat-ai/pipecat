@@ -204,8 +204,10 @@ class JobGroup:
             cancelled, from :attr:`JobGroupParams.cancellable`.
         terminated: Names of the workers that have reached a terminal state,
             whether by responding or by ending their stream.
-        event_queue: Optional queue for streaming events to a
-            ``JobGroupContext`` async iterator.
+        event_queue: Events the workers send, for whoever iterates the group,
+            such as ``async for`` over a :class:`JobGroupContext` or
+            :class:`JobContext`. It exists from the start, since a worker can
+            send events before every request has gone out.
     """
 
     job_id: str
@@ -216,7 +218,7 @@ class JobGroup:
     label: str | None = None
     cancellable: bool = True
     terminated: set[str] = field(default_factory=set)
-    event_queue: asyncio.Queue | None = field(default=None, repr=False)
+    event_queue: asyncio.Queue = field(default_factory=asyncio.Queue, repr=False)
     _done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _error: str | None = field(default=None, repr=False)
 
@@ -238,8 +240,7 @@ class JobGroup:
     def complete(self) -> None:
         """Signal that all workers have responded."""
         self._done.set()
-        if self.event_queue:
-            self.event_queue.put_nowait(None)
+        self.event_queue.put_nowait(None)
 
     def fail(self, reason: str | None = None) -> None:
         """Signal that the group was cancelled.
@@ -249,8 +250,7 @@ class JobGroup:
         """
         self._error = reason
         self._done.set()
-        if self.event_queue:
-            self.event_queue.put_nowait(None)
+        self.event_queue.put_nowait(None)
 
 
 class JobGroupContext:
@@ -315,7 +315,7 @@ class JobGroupContext:
         return self
 
     async def __anext__(self) -> JobGroupEvent:
-        if not self._group or not self._group.event_queue:
+        if not self._group:
             raise StopAsyncIteration
         event = await self._group.event_queue.get()
         if event is None:
@@ -326,7 +326,6 @@ class JobGroupContext:
         self._group = await self._worker.create_job_group_and_request_job(
             list(self._worker_names),
             params=self._params,
-            collect_events=True,
         )
         return self
 
@@ -406,7 +405,7 @@ class JobContext:
         return self
 
     async def __anext__(self) -> JobEvent:
-        if not self._group or not self._group.event_queue:
+        if not self._group:
             raise StopAsyncIteration
         event = await self._group.event_queue.get()
         if event is None:
@@ -417,7 +416,6 @@ class JobContext:
         self._group = await self._worker.create_job_group_and_request_job(
             [self._worker_name],
             params=JobGroupParams(**self._params.model_dump()),
-            collect_events=True,
         )
         return self
 

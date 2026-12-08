@@ -1060,7 +1060,6 @@ class BaseWorker(BaseObject, BusSubscriber):
         worker_names: list[str],
         *,
         params: JobGroupParams | None = None,
-        collect_events: bool = False,
         name: str | None = None,
         payload: dict | None = None,
         timeout: float | None = None,
@@ -1076,10 +1075,6 @@ class BaseWorker(BaseObject, BusSubscriber):
         Args:
             worker_names: Names of the workers to send the job to.
             params: How to run the group. See :class:`JobGroupParams`.
-            collect_events: Whether to give the group a queue holding the
-                events its workers send. Callers that iterate the group's
-                events need it; the rest would only fill a queue nobody
-                drains.
             name: Job name.
 
                 .. deprecated:: 1.8.0
@@ -1127,9 +1122,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         timeout = group_params.timeout
         if timeout is not None:
             timeout = max(timeout - (loop.time() - started), 0.0)
-        group = self._create_job_group(
-            worker_names, params=group_params, timeout=timeout, collect_events=collect_events
-        )
+        group = self._create_job_group(worker_names, params=group_params, timeout=timeout)
 
         try:
             await self.on_job_group_created(group)
@@ -1567,7 +1560,6 @@ class BaseWorker(BaseObject, BusSubscriber):
         *,
         params: JobGroupParams,
         timeout: float | None,
-        collect_events: bool = False,
     ) -> JobGroup:
         job_id = str(uuid.uuid4())
         group = JobGroup(
@@ -1576,9 +1568,6 @@ class BaseWorker(BaseObject, BusSubscriber):
             cancel_on_error=params.cancel_on_error,
             label=params.label,
             cancellable=params.cancellable,
-            # The group starts receiving worker events the moment it is
-            # registered, so a consumer's queue has to exist by then.
-            event_queue=asyncio.Queue() if collect_events else None,
         )
         self._job_groups[job_id] = group
 
@@ -1639,7 +1628,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     def _push_job_group_event(self, job_id: str, event: JobGroupEvent) -> None:
         group = self._job_groups.get(job_id)
-        if group and group.event_queue:
+        if group:
             group.event_queue.put_nowait(event)
 
     async def _track_job_group_response(
