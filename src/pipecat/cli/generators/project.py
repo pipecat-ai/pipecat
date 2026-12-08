@@ -150,13 +150,8 @@ class ProjectGenerator:
         # 1. Generate bot.py (in server/)
         self._generate_bot_file(server_path)
 
-        # 1b. Generate server.py and server_utils.py for Daily PSTN and Twilio + Daily SIP
-        if (
-            "daily_pstn_dialin" in self.config.transports
-            or "daily_pstn_dialout" in self.config.transports
-            or "twilio_daily_sip_dialin" in self.config.transports
-            or "twilio_daily_sip_dialout" in self.config.transports
-        ):
+        # 1b. Generate server.py and server_utils.py for Daily PSTN dial-out
+        if "daily_pstn_dialout" in self.config.transports:
             self._generate_server_files(server_path)
 
         # 2. Generate pyproject.toml (in server/)
@@ -193,28 +188,9 @@ class ProjectGenerator:
         return project_path
 
     def _generate_server_files(self, project_path: Path) -> None:
-        """Generate server.py and server_utils.py for Daily PSTN dial-out or Twilio + Daily SIP."""
-        # Determine which templates to use based on transport type and mode
-        if self.config.daily_pstn_mode:
-            # Daily PSTN - only dial-out has server files (dial-in doesn't need them)
-            if self.config.daily_pstn_mode == "dial-in":
-                # Daily PSTN dial-in doesn't require server.py/server_utils.py
-                return
-            mode = self.config.daily_pstn_mode  # 'dial-out'
-            server_template_name = f"server/server_pstn_{mode.replace('-', '')}.py.jinja2"
-            utils_template_name = f"server/server_utils_pstn_{mode.replace('-', '')}.py.jinja2"
-        elif self.config.twilio_daily_sip_mode:
-            # Twilio + Daily SIP
-            mode = self.config.twilio_daily_sip_mode  # 'dial-in' or 'dial-out'
-            server_template_name = (
-                f"server/server_twilio_daily_sip_{mode.replace('-', '')}.py.jinja2"
-            )
-            utils_template_name = (
-                f"server/server_utils_twilio_daily_sip_{mode.replace('-', '')}.py.jinja2"
-            )
-        else:
-            # Shouldn't happen, but provide a fallback
-            return
+        """Generate server.py and server_utils.py for Daily PSTN dial-out."""
+        server_template_name = "server/server_pstn_dialout.py.jinja2"
+        utils_template_name = "server/server_utils_pstn_dialout.py.jinja2"
 
         # Generate server.py
         server_template = self.env.get_template(server_template_name)
@@ -319,7 +295,7 @@ class ProjectGenerator:
             "enable_eval": self.config.enable_eval,
             "service_configs": ServiceRegistry.SERVICE_CONFIGS,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
             "needs_session": needs_session,
         }
 
@@ -389,7 +365,7 @@ class ProjectGenerator:
             "realtime_service": self.config.realtime_service,
             "video_service": self.config.video_service,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
         }
 
         content = template.render(**context)
@@ -488,7 +464,7 @@ class ProjectGenerator:
             "has_telephony": has_telephony,
             "has_webrtc": has_webrtc,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
         }
 
         content = template.render(**context)
@@ -501,7 +477,7 @@ class ProjectGenerator:
         context = {
             "transports": self.config.transports,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
         }
 
         content = template.render(**context)
@@ -536,17 +512,13 @@ class ProjectGenerator:
                 f"  • Go to your project: [bold cyan]cd {self.config.project_name}[/bold cyan]"
             )
 
-        # Check if this is Daily PSTN or Twilio + Daily SIP (special handling)
+        # Daily PSTN runs a server.py alongside the bot (special handling)
         is_daily_pstn = any(
             t in ["daily_pstn_dialin", "daily_pstn_dialout"] for t in self.config.transports
         )
-        is_twilio_daily_sip = any(
-            t in ["twilio_daily_sip_dialin", "twilio_daily_sip_dialout"]
-            for t in self.config.transports
-        )
 
-        if is_daily_pstn or is_twilio_daily_sip:
-            # Special instructions for Daily PSTN and Twilio + Daily SIP
+        if is_daily_pstn:
+            # Special instructions for Daily PSTN
             console.print("\n  [bold]Server setup:[/bold]")
             console.print("  • Go to server: [bold cyan]cd server[/bold cyan]")
             console.print("  • Install dependencies: [bold cyan]uv sync[/bold cyan]")
@@ -591,6 +563,11 @@ class ProjectGenerator:
         has_telephony = any(t in telephony_transports for t in self.config.transports)
 
         console.print("  • Run your bot: [bold cyan]uv run bot.py[/bold cyan]")
+        if {"sip_dialin", "sip_dialout"} & set(self.config.transports):
+            console.print(
+                "  • Take a SIP call: [bold cyan]uv run bot.py -t sip -d[/bold cyan] "
+                "(see the README's SIP setup)"
+            )
         if self.config.enable_eval:
             starter = (
                 "evals/starter_text.yaml"

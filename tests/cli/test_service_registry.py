@@ -329,9 +329,9 @@ class TestServiceLoader:
 class TestTransportImportBranching:
     """Test the dial-out / SIP branching in get_imports_for_services.
 
-    Every bot imports create_transport(): dial-out and Twilio+Daily SIP build their
-    production transport by hand but use it for local runs. Dial-out also waits for
-    the callee instead of kicking off the LLM.
+    Every bot imports create_transport(): Daily PSTN dial-out builds its production
+    transport by hand but uses it for local runs. Dial-out bots also wait for the
+    callee instead of kicking off the LLM.
     """
 
     BASE = {"stt": "deepgram_stt", "llm": "openai_llm", "tts": "cartesia_tts"}
@@ -346,8 +346,8 @@ class TestTransportImportBranching:
             "daily",
             "daily_pstn_dialin",
             "daily_pstn_dialout",
-            "twilio_daily_sip_dialin",
-            "twilio_daily_sip_dialout",
+            "sip_dialin",
+            "sip_dialout",
         ],
     )
     def test_create_transport_imported(self, transport):
@@ -358,9 +358,9 @@ class TestTransportImportBranching:
         [
             ("daily", True),
             ("daily_pstn_dialin", True),
-            ("twilio_daily_sip_dialin", True),  # dial-in still kicks off the LLM
+            ("sip_dialin", True),  # dial-in still kicks off the LLM
             ("daily_pstn_dialout", False),  # dial-out waits for the callee
-            ("twilio_daily_sip_dialout", False),
+            ("sip_dialout", False),
         ],
     )
     def test_llm_run_frame_import_branch(self, transport, expects_llm_run_frame):

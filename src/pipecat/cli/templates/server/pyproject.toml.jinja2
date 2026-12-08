@@ -12,9 +12,6 @@ dependencies = [
 {% if enable_observability %}
     "pipecat-ai-whisker",
 {% endif %}
-{% if 'twilio_daily_sip_dialin' in transports %}
-    "twilio",
-{% endif %}
 ]
 
 [dependency-groups]

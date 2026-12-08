@@ -567,7 +567,7 @@ def _scaffold_requested(*, config, name, bot_type, transport, mode, stt, llm, tt
 # explicitly typed (vs. defaulted) so `init quickstart` can flag the ones it ignores.
 _SCAFFOLD_PARAM_NAMES = (
     "name", "bot_type", "transport", "mode", "stt", "llm", "tts", "realtime", "video",
-    "client_framework", "client_server", "daily_pstn_mode", "twilio_daily_sip_mode", "config",
+    "client_framework", "client_server", "daily_pstn_mode", "sip_mode", "config",
     "recording", "transcription", "video_input", "video_output", "deploy_to_cloud",
     "enable_krisp", "observability", "enable_eval",
 )  # fmt: skip
@@ -672,10 +672,10 @@ def init_command(
         help="Daily PSTN mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
-    twilio_daily_sip_mode: str | None = typer.Option(
+    sip_mode: str | None = typer.Option(
         None,
-        "--twilio-daily-sip-mode",
-        help="Twilio+Daily SIP mode: 'dial-in' or 'dial-out'",
+        "--sip-mode",
+        help="SIP mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     config: Path | None = typer.Option(
@@ -805,7 +805,7 @@ def init_command(
             client_framework=client_framework,
             client_server=client_server,
             daily_pstn_mode=daily_pstn_mode,
-            twilio_daily_sip_mode=twilio_daily_sip_mode,
+            sip_mode=sip_mode,
             recording=recording,
             transcription=transcription,
             video_input=video_input,

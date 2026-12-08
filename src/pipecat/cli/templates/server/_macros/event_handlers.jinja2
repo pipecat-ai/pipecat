@@ -48,7 +48,7 @@ async def on_dialin_error(transport, data):
     await runner.cancel()
 {% endmacro %}
 
-{# Dial-out call handlers shared by Daily PSTN and Twilio + Daily SIP dial-out #}
+{# Daily PSTN dial-out call handlers #}
 {% macro _dialout_call_handlers() %}
 @transport.event_handler("on_joined")
 async def on_joined(transport, data):
@@ -86,53 +86,29 @@ async def on_client_disconnected(transport, client):
     await runner.cancel()
 {% endmacro %}
 
-{# Twilio call-forwarding handlers used by the SIP dial-in scenario #}
-{% macro _sip_dialin_call_handlers() %}
-@transport.event_handler("on_dialin_ready")
-async def on_dialin_ready(transport, sip_endpoint):
-    logger.info(f"Forwarding call {request.call_sid} to {request.sip_uri}")
+{# SIP dial-out event handlers. The call is placed only when the request or the
+   environment named a destination; otherwise (a local webrtc/eval run, or a SIP
+   run with nothing to dial) the bot waits for whoever connects. #}
+{% macro sip_dialout_handlers() %}
+if dialout_settings:
+    # Place the outbound call once the SIP account is registered.
+    @transport.event_handler("on_connected")
+    async def on_connected(transport, data=None):
+        logger.info(f"Dialing {dialout_settings}")
+        _, error = await transport.start_dialout(dialout_settings)
+        if error:
+            logger.error(f"Dial-out failed: {error}")
+            await runner.cancel()
 
-    try:
-        twilio_client = Client(os.getenv("TWILIO_ACCOUNT_SID"), os.getenv("TWILIO_AUTH_TOKEN"))
-
-        # Update the Twilio call with TwiML to forward to the Daily SIP endpoint
-        twilio_client.calls(request.call_sid).update(
-            twiml=f"<Response><Dial><Sip>{request.sip_uri}</Sip></Dial></Response>"
-        )
-        logger.info("Call forwarded successfully")
-    except Exception as e:
-        logger.error(f"Failed to forward call: {str(e)}")
+    @transport.event_handler("on_dialout_error")
+    async def on_dialout_error(transport, data):
+        logger.error(f"Dial-out error: {data.get('errorMsg')}")
         await runner.cancel()
-
-@transport.event_handler("on_dialin_error")
-async def on_dialin_error(transport, data):
-    logger.error(f"Dial-in error: {data}")
-    await runner.cancel()
-{% endmacro %}
-
-{# Twilio + Daily SIP dial-in event handlers. The Twilio call forwarding only
-   happens when the request carried the SIP call details, not in a local run
-   (webrtc/eval). #}
-{% macro twilio_daily_sip_dialin_handlers() %}
-if request:
-    # Production flow: forward the Twilio call to the Daily SIP endpoint.
-{{ _sip_dialin_call_handlers() | indent(4, first=True) }}
-
-@transport.event_handler("on_client_connected")
-async def on_client_connected(transport, client):
-    logger.info("Client connected")
-    context.add_message({"role": "developer", "content": "Start by concisely introducing yourself."})
-    await worker.queue_frames([LLMRunFrame()])
 
 @transport.event_handler("on_client_disconnected")
 async def on_client_disconnected(transport, client):
     logger.info("Client disconnected")
     await runner.cancel()
-{% endmacro %}
-
-{# Twilio + Daily SIP dial-out event handlers (same as Daily PSTN dial-out) #}
-{% macro twilio_daily_sip_dialout_handlers() %}
-{{ daily_pstn_dialout_handlers() -}}
 {% endmacro %}
 
 {# Transcription event handler (feature-based) #}

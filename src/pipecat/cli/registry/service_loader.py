@@ -254,7 +254,7 @@ class ServiceLoader:
         transport_values = set(transport_list) if "transports" in services else set()
         # LLMRunFrame kicks off the conversation on connect. Dial-out bots wait for the
         # callee instead, so they neither queue nor import it.
-        _dialout_transports = {"daily_pstn_dialout", "twilio_daily_sip_dialout"}
+        _dialout_transports = {"daily_pstn_dialout", "sip_dialout"}
         if not (transport_values & _dialout_transports):
             imports.update(ServiceRegistry.FEATURE_IMPORTS["llm_run_frame"])
 
