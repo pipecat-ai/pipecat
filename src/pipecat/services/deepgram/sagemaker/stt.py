@@ -247,7 +247,7 @@ class DeepgramSageMakerSTTService(STTService):
         return True
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect to apply updated settings."""
+        """Apply a settings delta and reconnect if a connection setting changed."""
         if isinstance(delta, self.Settings):
             delta = delta.copy()
             delta._sync_extra_to_fields()
@@ -261,7 +261,8 @@ class DeepgramSageMakerSTTService(STTService):
         if isinstance(self._settings, self.Settings):
             self._settings._sync_extra_to_fields()
 
-        await self._request_reconnect()
+        if changed.keys() - self.Settings.LOCAL_FIELDS:
+            await self._request_reconnect()
 
         return changed
 
@@ -444,8 +445,16 @@ class DeepgramSageMakerSTTService(STTService):
             await self._call_event_handler("on_disconnected")
 
     async def _do_reconnect(self):
+        """Disconnect and reconnect with the current settings.
+
+        Waits for the new session to start, so the audio buffered during the
+        reconnect is replayed into it. A session that fails to start is reported
+        by :meth:`_connect_handler`.
+        """
         await self._disconnect()
         await self._connect()
+        if self._connection_task:
+            await asyncio.wait({self._connection_task})
 
     async def _send_keepalive(self):
         """Send periodic KeepAlive messages to maintain the connection.
