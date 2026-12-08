@@ -983,71 +983,53 @@ def test_twilio_active_personalization_uses_call_info(temp_output_dir):
 _BODY_DISCRIMINATOR = 'isinstance(runner_args.body, dict) and "room_url" in runner_args.body'
 
 
-def test_dialout_and_sip_keep_bespoke_but_standard_run_bot(temp_output_dir):
-    """Dial-out and SIP stay bespoke (room/token from the body, transport built by
-    hand) but call the SAME standardized run_bot(transport, runner_args) — and the
-    old per-flow run_bot signatures are gone."""
-    scenarios = {
-        "dout": dict(transports=["daily_pstn_dialout"], daily_pstn_mode="dial-out"),
-        "sin": dict(transports=["twilio_daily_sip_dialin"], twilio_daily_sip_mode="dial-in"),
-        "sout": dict(transports=["twilio_daily_sip_dialout"], twilio_daily_sip_mode="dial-out"),
-    }
-    for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, enable_eval=False, **kwargs)
+def test_dialout_keeps_bespoke_but_standard_run_bot(temp_output_dir):
+    """Daily PSTN dial-out is bespoke (room/token from the body, transport built by
+    hand) but calls the standardized run_bot(transport, runner_args)."""
+    bot = _gen_bot(
+        temp_output_dir,
+        "dout",
+        transports=["daily_pstn_dialout"],
+        daily_pstn_mode="dial-out",
+        enable_eval=False,
+    )
 
-        # One standardized signature + call site everywhere
-        assert "async def run_bot(transport: BaseTransport, runner_args: RunnerArguments)" in bot
-        assert "await run_bot(transport, runner_args)" in bot
-        # Old run_bot signatures / call sites are gone (DialoutManager still takes
-        # dialout_settings — that's the helper, not run_bot).
-        assert "run_bot(\n        transport: BaseTransport, dialout_settings" not in bot
-        assert "run_bot(transport, request.dialout_settings)" not in bot
-        assert "run_bot(transport, request)" not in bot
+    assert "async def run_bot(transport: BaseTransport, runner_args: RunnerArguments)" in bot
+    assert "await run_bot(transport, runner_args)" in bot
 
-        # Still bespoke: transport built by hand from the request body
-        assert "DailyTransport(" in bot
-        assert "AgentRequest.model_validate(runner_args.body)" in bot
+    # Bespoke: transport built by hand from the request body
+    assert "DailyTransport(" in bot
+    assert "AgentRequest.model_validate(runner_args.body)" in bot
 
-        # Every bot can run locally, so requests without a room URL fall back to
-        # create_transport.
-        assert _BODY_DISCRIMINATOR in bot
-        assert "transport = await create_transport(runner_args)" in bot
+    # Every bot can run locally, so requests without a room URL fall back to
+    # create_transport.
+    assert _BODY_DISCRIMINATOR in bot
+    assert "transport = await create_transport(runner_args)" in bot
 
-        ast.parse(bot)
+    ast.parse(bot)
 
 
-def test_bespoke_scenarios_local_fallback(temp_output_dir):
-    """With a local webrtc transport and evals enabled, the dial-out/SIP bots keep
-    the bespoke production path but fall back to create_transport for local runs.
+def test_dialout_local_fallback(temp_output_dir):
+    """The dial-out bot falls back to create_transport for local runs.
 
     The discriminator is the request-body shape (production requests carry a
     room_url), NOT the runner-args type: the dev runner's /start endpoint passes
     plain RunnerArguments for these flows."""
-    scenarios = {
-        "doutlf": dict(
-            transports=["daily_pstn_dialout", "smallwebrtc"], daily_pstn_mode="dial-out"
-        ),
-        "sinlf": dict(
-            transports=["twilio_daily_sip_dialin", "smallwebrtc"], twilio_daily_sip_mode="dial-in"
-        ),
-        "soutlf": dict(
-            transports=["twilio_daily_sip_dialout", "smallwebrtc"],
-            twilio_daily_sip_mode="dial-out",
-        ),
-    }
-    for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, enable_eval=True, **kwargs)
+    bot = _gen_bot(
+        temp_output_dir,
+        "doutlf",
+        transports=["daily_pstn_dialout", "smallwebrtc"],
+        daily_pstn_mode="dial-out",
+        enable_eval=True,
+    )
 
-        # Production path is still bespoke and guarded by the body shape.
-        assert "DailyTransport(" in bot
-        assert "AgentRequest.model_validate(runner_args.body)" in bot
-        assert _BODY_DISCRIMINATOR in bot
+    assert "DailyTransport(" in bot
+    assert "AgentRequest.model_validate(runner_args.body)" in bot
+    assert _BODY_DISCRIMINATOR in bot
+    assert "transport = await create_transport(runner_args)" in bot
+    assert "from pipecat.runner.utils import create_transport" in bot
 
-        # Local fallback: create_transport builds the webrtc or eval transport.
-        assert "transport = await create_transport(runner_args)" in bot
-        assert "from pipecat.runner.utils import create_transport" in bot
-
-        ast.parse(bot)
+    ast.parse(bot)
 
 
 def test_dialout_local_run_skips_dialout_machinery(temp_output_dir):
@@ -1055,40 +1037,61 @@ def test_dialout_local_run_skips_dialout_machinery(temp_output_dir):
     DialoutManager and registers the dial-out handlers when the body carried
     them, and the bot stays silent otherwise (no greeting — the user or eval
     harness initiates)."""
-    scenarios = {
-        "doutsk": dict(
-            transports=["daily_pstn_dialout", "smallwebrtc"], daily_pstn_mode="dial-out"
-        ),
-        "soutsk": dict(
-            transports=["twilio_daily_sip_dialout", "smallwebrtc"],
-            twilio_daily_sip_mode="dial-out",
-        ),
-    }
-    for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, **kwargs)
-
-        assert "dialout_settings = None" in bot
-        assert "if dialout_settings:" in bot
-        assert "dialout_manager = DialoutManager(transport, dialout_settings)" in bot
-        # Dial-out bots wait for the callee to speak; local runs stay silent too.
-        assert "LLMRunFrame" not in bot
-
-        ast.parse(bot)
-
-
-def test_sip_dialin_local_run_skips_call_forwarding(temp_output_dir):
-    """In a local run there is no Twilio call: the SIP dial-in bot only forwards
-    the call when the body carried the call details."""
     bot = _gen_bot(
         temp_output_dir,
-        "sinsk",
-        transports=["twilio_daily_sip_dialin", "smallwebrtc"],
-        twilio_daily_sip_mode="dial-in",
+        "doutsk",
+        transports=["daily_pstn_dialout", "smallwebrtc"],
+        daily_pstn_mode="dial-out",
     )
 
-    assert "request = None" in bot
-    assert "if request:" in bot
-    assert "on_dialin_ready" in bot
+    assert "dialout_settings = None" in bot
+    assert "if dialout_settings:" in bot
+    assert "dialout_manager = DialoutManager(transport, dialout_settings)" in bot
+    # Dial-out bots wait for the callee to speak; local runs stay silent too.
+    assert "LLMRunFrame" not in bot
+
+    ast.parse(bot)
+
+
+def _gen_sip_project(temp_output_dir, name, mode):
+    _gen_bot(temp_output_dir, name, transports=[f"sip_{mode.replace('-', '')}"], sip_mode=mode)
+    return temp_output_dir / name / "server"
+
+
+def test_sip_dialin_uses_create_transport(temp_output_dir):
+    """A SIP dial-in bot is a standard create_transport bot over the SIP transport:
+    no server.py, no hand-built Daily transport, and it greets the caller."""
+    server = _gen_sip_project(temp_output_dir, "sipin", "dial-in")
+    bot = (server / "bot.py").read_text()
+
+    assert "transport = await create_transport(runner_args)" in bot
+    assert "DailyTransport" not in bot
+    assert "start_dialout" not in bot
+    assert "LLMRunFrame()" in bot
+    assert not (server / "server.py").exists()
+
+    project = tomllib.loads((server / "pyproject.toml").read_text())
+    assert "sip" in project["project"]["dependencies"][0]
+    assert not any(d.startswith("twilio") for d in project["project"]["dependencies"])
+
+    ast.parse(bot)
+
+
+def test_sip_dialout_places_the_call(temp_output_dir):
+    """A SIP dial-out bot dials the destination from the request body or
+    SIP_DIALOUT_URI once registered, and waits for the callee to speak."""
+    server = _gen_sip_project(temp_output_dir, "sipout", "dial-out")
+    bot = (server / "bot.py").read_text()
+
+    assert "transport = await create_transport(runner_args)" in bot
+    assert 'dialout_settings = runner_args.body["dialout_settings"]' in bot
+    assert 'dialout_settings = {"sipUri": os.getenv("SIP_DIALOUT_URI")}' in bot
+    assert "if dialout_settings:" in bot
+    assert "await transport.start_dialout(dialout_settings)" in bot
+    assert "DialoutManager" not in bot
+    assert "LLMRunFrame" not in bot
+    assert not (server / "server.py").exists()
+    assert "SIP_DIALOUT_URI" in (server / ".env.example").read_text()
 
     ast.parse(bot)
 

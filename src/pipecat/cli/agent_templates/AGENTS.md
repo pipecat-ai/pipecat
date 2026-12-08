@@ -87,7 +87,7 @@ Transport and services are scaffold inputs (the `--transport` / `--stt` / `--llm
 
 **Transport — by where the bot runs:**
 - **Web / mobile voice** — `DailyTransport` or `SmallWebRTCTransport`.
-- **Telephony** — a WebSocket transport (`FastAPIWebsocketTransport`) + the provider's serializer (Twilio, Telnyx, …), or `DailyTransport` for Daily PSTN/SIP.
+- **Telephony** — a WebSocket transport (`FastAPIWebsocketTransport`) + the provider's serializer (Twilio, Telnyx, …), `DailyTransport` for Daily PSTN, or `SIPTransport` for SIP calls.
 
 **Scaffold every transport you need at once** — repeat `--transport` (e.g. `--transport twilio --transport daily`); the scaffold adds each one's dependencies. One `create_transport(runner_args)` call builds whichever transport the session arrives on; `-t <name>` picks one per run. `--bot-type` is inferred from your transports (telephony if any telephony transport, else web), so you can omit it. Name only the transports the bot uses in production. Every scaffold can also be tested locally with:
 - **`SmallWebRTCTransport` + Pipecat Prebuilt** — always in the project's `dev` dependency group, for a built-in browser test UI at `http://localhost:7860/client`, so you can talk to the bot with no telephony/PSTN setup — how you dev/test a **telephony** bot locally.

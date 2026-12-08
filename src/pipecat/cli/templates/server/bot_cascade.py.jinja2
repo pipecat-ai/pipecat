@@ -45,7 +45,7 @@ load_dotenv(override=True)
 {{ helpers.get_call_info_function() }}
 {% endif %}
 
-{% if 'daily_pstn_dialout' in transports or 'twilio_daily_sip_dialout' in transports %}
+{% if 'daily_pstn_dialout' in transports %}
 {{ helpers.dialout_manager_class(transports) }}
 {% endif %}
 
@@ -54,9 +54,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
 
     Args:
         transport: The transport for this session, built by ``create_transport``
-            (or by hand for the dial-out/SIP production flows).
+            (or by hand for the Daily PSTN dial-out production flow).
         runner_args: Runner session arguments. Carries the request ``body``
-            (e.g. dial-out settings, SIP call details) and ``session_id``; the
+            (e.g. dial-out settings) and ``session_id``; the
             standard web/telephony pipelines don't need it.
     """
     logger.info("Starting bot")
@@ -80,17 +80,13 @@ async def bot(runner_args: RunnerArguments):
     krisp_filter = krisp_viva_filter_if_available()
     {% endif %}
 
-    {# Bot entry point. Dial-out and SIP keep a bespoke production flow (room/token
-       + call settings arrive in the request body, built by server.py) with an
-       create_transport fallback for local testing (webrtc/eval);
-       everything else — including Daily PSTN dial-in — goes through the unified
-       create_transport path. #}
+    {# Bot entry point. Daily PSTN dial-out keeps a bespoke production flow (room/token
+       + call settings arrive in the request body, built by server.py) with a
+       create_transport fallback for local testing (webrtc/eval); everything else
+       goes through the unified create_transport path. #}
     {% if 'daily_pstn_dialout' in transports %}
     {# Daily PSTN dial-out has its own special flow with server.py. #}
 {% include 'server/_blocks/bot_entry_daily_pstn.jinja2' %}
-    {% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-    {# Twilio + Daily SIP has its own special flow with server.py. #}
-{% include 'server/_blocks/bot_entry_twilio_daily_sip.jinja2' %}
     {% else %}
     {# Single, unified path: create_transport builds the right transport from the
        runner_args type, with audio in and out; serializers and telephony parsing are

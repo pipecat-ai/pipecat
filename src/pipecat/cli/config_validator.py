@@ -49,7 +49,7 @@ def validate_and_build_config(
     client_framework: str | None = None,
     client_server: str | None = None,
     daily_pstn_mode: str | None = None,
-    twilio_daily_sip_mode: str | None = None,
+    sip_mode: str | None = None,
     recording: bool = False,
     transcription: bool = False,
     video_input: bool = False,
@@ -93,7 +93,7 @@ def validate_and_build_config(
     all_transports = ServiceRegistry.WEBRTC_TRANSPORTS + ServiceRegistry.TELEPHONY_TRANSPORTS
     valid_transport_values = _get_valid_values(all_transports)
     # Also accept the generic names that need mode resolution
-    generic_transport_names = {"daily_pstn", "twilio_daily_sip"}
+    generic_transport_names = {"daily_pstn", "sip"}
     webrtc_values = _get_valid_values(ServiceRegistry.WEBRTC_TRANSPORTS)
     telephony_values = _get_valid_values(ServiceRegistry.TELEPHONY_TRANSPORTS)
 
@@ -115,20 +115,16 @@ def validate_and_build_config(
                 else:
                     resolved = f"daily_pstn_{daily_pstn_mode.replace('-', '')}"
                     resolved_transports.append(resolved)
-            elif t == "twilio_daily_sip":
+            elif t == "sip":
                 # Needs mode resolution
-                if not twilio_daily_sip_mode:
+                if not sip_mode:
                     errors.append(
-                        "--twilio-daily-sip-mode is required when transport is 'twilio_daily_sip' "
-                        "(dial-in or dial-out)"
+                        "--sip-mode is required when transport is 'sip' (dial-in or dial-out)"
                     )
-                elif twilio_daily_sip_mode not in ("dial-in", "dial-out"):
-                    errors.append(
-                        f"--twilio-daily-sip-mode must be 'dial-in' or 'dial-out', "
-                        f"got '{twilio_daily_sip_mode}'"
-                    )
+                elif sip_mode not in ("dial-in", "dial-out"):
+                    errors.append(f"--sip-mode must be 'dial-in' or 'dial-out', got '{sip_mode}'")
                 else:
-                    resolved = f"twilio_daily_sip_{twilio_daily_sip_mode.replace('-', '')}"
+                    resolved = f"sip_{sip_mode.replace('-', '')}"
                     resolved_transports.append(resolved)
             elif t in valid_transport_values:
                 resolved_transports.append(t)
@@ -256,10 +252,10 @@ def validate_and_build_config(
         has_pstn = any(t.startswith("daily_pstn") for t in transport)
         if not has_pstn:
             errors.append("--daily-pstn-mode specified but no 'daily_pstn' transport")
-    if twilio_daily_sip_mode and transport and "twilio_daily_sip" not in transport:
-        has_sip = any(t.startswith("twilio_daily_sip") for t in transport)
+    if sip_mode and transport and "sip" not in transport:
+        has_sip = any(t.startswith("sip") for t in transport)
         if not has_sip:
-            errors.append("--twilio-daily-sip-mode specified but no 'twilio_daily_sip' transport")
+            errors.append("--sip-mode specified but no 'sip' transport")
 
     # Bail out with all errors
     if errors:
@@ -271,18 +267,18 @@ def validate_and_build_config(
     if video:
         video_output = True
 
-    # Resolve daily_pstn_mode / twilio_daily_sip_mode from the resolved transport names
+    # Resolve daily_pstn_mode / sip_mode from the resolved transport names
     resolved_daily_pstn_mode = None
-    resolved_twilio_daily_sip_mode = None
+    resolved_sip_mode = None
     for t in resolved_transports:
         if t == "daily_pstn_dialin":
             resolved_daily_pstn_mode = "dial-in"
         elif t == "daily_pstn_dialout":
             resolved_daily_pstn_mode = "dial-out"
-        elif t == "twilio_daily_sip_dialin":
-            resolved_twilio_daily_sip_mode = "dial-in"
-        elif t == "twilio_daily_sip_dialout":
-            resolved_twilio_daily_sip_mode = "dial-out"
+        elif t == "sip_dialin":
+            resolved_sip_mode = "dial-in"
+        elif t == "sip_dialout":
+            resolved_sip_mode = "dial-out"
 
     # Validation above raises ConfigValidationError on any collected error before
     # reaching here, so these required fields are present and valid; assert to narrow
@@ -305,7 +301,7 @@ def validate_and_build_config(
         client_framework=resolved_client_framework,
         client_server=resolved_client_server,
         daily_pstn_mode=resolved_daily_pstn_mode,
-        twilio_daily_sip_mode=resolved_twilio_daily_sip_mode,
+        sip_mode=resolved_sip_mode,
         video_input=video_input,
         video_output=video_output,
         recording=recording,
@@ -345,7 +341,7 @@ def config_to_json(config: ProjectConfig) -> str:
         "client_framework": config.client_framework,
         "client_server": config.client_server,
         "daily_pstn_mode": config.daily_pstn_mode,
-        "twilio_daily_sip_mode": config.twilio_daily_sip_mode,
+        "sip_mode": config.sip_mode,
         "video_input": config.video_input,
         "video_output": config.video_output,
         "recording": config.recording,

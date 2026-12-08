@@ -90,8 +90,8 @@ class ProjectConfig:
     # Daily PSTN specific
     daily_pstn_mode: str | None = None  # "dial-in" or "dial-out"
 
-    # Twilio + Daily SIP specific
-    twilio_daily_sip_mode: str | None = None  # "dial-in" or "dial-out"
+    # SIP specific
+    sip_mode: str | None = None  # "dial-in" or "dial-out"
 
     # Features
     video_input: bool = False
@@ -205,11 +205,11 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
     # Question 3: Primary transport selection
     transport_options = ServiceLoader.get_transport_options(bot_type)
 
-    # For Daily PSTN and Twilio + Daily SIP, show a single option and ask for mode separately
-    # Filter out the mode-specific variants and show just "Daily PSTN" and "Twilio + Daily SIP"
+    # For Daily PSTN and SIP, show a single option and ask for mode separately
+    # Filter out the mode-specific variants and show just "Daily PSTN" and "SIP"
     display_transport_options = []
     seen_daily_pstn = False
-    seen_twilio_daily_sip = False
+    seen_sip = False
     for svc in transport_options:
         if svc.value in ["daily_pstn_dialin", "daily_pstn_dialout"]:
             if not seen_daily_pstn:
@@ -218,17 +218,17 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     type("ServiceDef", (), {"label": "Daily PSTN", "value": "daily_pstn"})()
                 )
                 seen_daily_pstn = True
-        elif svc.value in ["twilio_daily_sip_dialin", "twilio_daily_sip_dialout"]:
-            if not seen_twilio_daily_sip:
-                # Create a generic "Twilio + Daily SIP" option
+        elif svc.value in ["sip_dialin", "sip_dialout"]:
+            if not seen_sip:
+                # Create a generic "SIP" option
                 display_transport_options.append(
                     type(
                         "ServiceDef",
                         (),
-                        {"label": "Twilio + Daily SIP", "value": "twilio_daily_sip"},
+                        {"label": "SIP", "value": "sip"},
                     )()
                 )
-                seen_twilio_daily_sip = True
+                seen_sip = True
         else:
             display_transport_options.append(svc)
 
@@ -251,7 +251,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
 
     # Question 3a: If Daily PSTN selected, ask for mode
     daily_pstn_mode = None
-    twilio_daily_sip_mode = None
+    sip_mode = None
 
     if primary_transport == "daily_pstn":
         daily_pstn_mode = questionary.select(
@@ -272,9 +272,9 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         # Map mode to actual service value
         primary_transport = f"daily_pstn_{daily_pstn_mode.replace('-', '')}"
 
-    elif primary_transport == "twilio_daily_sip":
-        twilio_daily_sip_mode = questionary.select(
-            "Twilio + Daily SIP mode:",
+    elif primary_transport == "sip":
+        sip_mode = questionary.select(
+            "SIP mode:",
             choices=[
                 Choice(title="Dial-in (Receive calls)", value="dial-in"),
                 Choice(title="Dial-out (Make calls)", value="dial-out"),
@@ -282,14 +282,14 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             style=custom_style,
         ).ask()
 
-        if not twilio_daily_sip_mode:
+        if not sip_mode:
             raise KeyboardInterrupt("Project creation cancelled")
 
-        mode_display = "Dial-in" if twilio_daily_sip_mode == "dial-in" else "Dial-out"
-        replace_question_with_answer("Twilio + Daily SIP mode:", mode_display)
+        mode_display = "Dial-in" if sip_mode == "dial-in" else "Dial-out"
+        replace_question_with_answer("SIP mode:", mode_display)
 
         # Map mode to actual service value
-        primary_transport = f"twilio_daily_sip_{twilio_daily_sip_mode.replace('-', '')}"
+        primary_transport = f"sip_{sip_mode.replace('-', '')}"
 
     transports = [primary_transport]
 
@@ -328,7 +328,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         client_framework=client_framework,
         client_server=client_server,
         daily_pstn_mode=daily_pstn_mode,
-        twilio_daily_sip_mode=twilio_daily_sip_mode,
+        sip_mode=sip_mode,
     )
 
     # Conditional questions based on mode

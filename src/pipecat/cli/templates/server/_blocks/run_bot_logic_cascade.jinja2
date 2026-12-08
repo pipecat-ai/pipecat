@@ -1,17 +1,19 @@
 {# Main bot logic for cascade mode - uses indent_level variable passed from parent #}
-{% if 'twilio_daily_sip_dialin' in transports %}
-{{ "# SIP call details (sip_uri, call_sid) arrive in the request body in the" | indent(indent_level, first=True) }}
-{{ "# production flow (server.py). In a local run (webrtc/eval) there is no call." | indent(indent_level, first=True) }}
-{{ "request = None" | indent(indent_level, first=True) }}
-{{ 'if isinstance(runner_args.body, dict) and "room_url" in runner_args.body:' | indent(indent_level, first=True) }}
-{{ "request = AgentRequest.model_validate(runner_args.body)" | indent(indent_level + 4, first=True) }}
-
-{% elif 'daily_pstn_dialout' in transports or 'twilio_daily_sip_dialout' in transports %}
+{% if 'daily_pstn_dialout' in transports %}
 {{ "# Outbound call settings arrive in the request body in the production flow" | indent(indent_level, first=True) }}
 {{ "# (server.py). In a local run (webrtc/eval) there is no call to place." | indent(indent_level, first=True) }}
 {{ "dialout_settings = None" | indent(indent_level, first=True) }}
 {{ 'if isinstance(runner_args.body, dict) and "room_url" in runner_args.body:' | indent(indent_level, first=True) }}
 {{ "dialout_settings = AgentRequest.model_validate(runner_args.body).dialout_settings" | indent(indent_level + 4, first=True) }}
+
+{% elif 'sip_dialout' in transports %}
+{{ "# The call to place arrives as dialout_settings in the request body, or as" | indent(indent_level, first=True) }}
+{{ "# SIP_DIALOUT_URI. Without either, the bot waits for whoever connects." | indent(indent_level, first=True) }}
+{{ "dialout_settings = None" | indent(indent_level, first=True) }}
+{{ 'if isinstance(runner_args.body, dict) and runner_args.body.get("dialout_settings"):' | indent(indent_level, first=True) }}
+{{ 'dialout_settings = runner_args.body["dialout_settings"]' | indent(indent_level + 4, first=True) }}
+{{ 'elif os.getenv("SIP_DIALOUT_URI"):' | indent(indent_level, first=True) }}
+{{ 'dialout_settings = {"sipUri": os.getenv("SIP_DIALOUT_URI")}' | indent(indent_level + 4, first=True) }}
 
 {% endif %}
 {{ "# Speech-to-Text service" | indent(indent_level, first=True) }}
@@ -67,10 +69,8 @@
 {{ handlers.daily_pstn_dialin_handlers() | indent(indent_level, first=True) }}
 {% elif 'daily_pstn_dialout' in transports %}
 {{ handlers.daily_pstn_dialout_handlers() | indent(indent_level, first=True) }}
-{% elif 'twilio_daily_sip_dialin' in transports %}
-{{ handlers.twilio_daily_sip_dialin_handlers() | indent(indent_level, first=True) }}
-{% elif 'twilio_daily_sip_dialout' in transports %}
-{{ handlers.twilio_daily_sip_dialout_handlers() | indent(indent_level, first=True) }}
+{% elif 'sip_dialout' in transports %}
+{{ handlers.sip_dialout_handlers() | indent(indent_level, first=True) }}
 {% else %}
 {{ handlers.standard_handlers(bot_type) | indent(indent_level, first=True) }}
 {% endif %}

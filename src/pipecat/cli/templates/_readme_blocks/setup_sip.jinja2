@@ -1,0 +1,24 @@
+### Setting Up SIP
+
+The bot {% if 'sip_dialout' in transports %}places calls{% else %}answers calls{% endif %} over Pipecat's SIP transport, registered as a SIP account.
+
+**Locally**, run the bot with `uv run bot.py -t sip -d`. It registers right away and prints the account it registered as. With `SIP_USER`, `SIP_PASS` and `SIP_DOMAIN` set in `.env`, it registers as that account; otherwise it creates a temporary Daily SIP client with `DAILY_API_KEY` and deletes it when the bot exits.
+{% if 'sip_dialout' in transports %}
+
+The bot dials `dialout_settings` from the request body when a session starts, or `SIP_DIALOUT_URI` when the body names none. To dial from a body file:
+
+```bash
+echo '{"dialout_settings": {"sipUri": "sip:someone@example.com"}}' > dialout.json
+uv run bot.py -t sip -d --runner-body dialout.json
+```
+
+To call phone numbers, dial through a SIP trunk, such as `sip:+15551234567@your-trunk.pstn.twilio.com` for a Twilio Elastic SIP trunk. With no destination, the bot waits for whoever calls it.
+{% else %}
+
+Dial that account (`user@domain`) from a softphone such as [Linphone](https://www.linphone.org/) to talk to the bot, and wear headphones: a SIP call has no echo cancellation. To take calls from phone numbers, point a SIP trunk at the bot, such as a Twilio Elastic SIP trunk whose origination URI is the bot's SIP URI.
+{% endif %}
+
+**On Pipecat Cloud**, a Daily SIP trunk creates a SIP account for each call and sends it with the request, and the bot registers with it.
+
+The [Pipecat SIP examples](https://github.com/pipecat-ai/pipecat-examples/tree/main/sip) walk through provisioning SIP accounts, Twilio trunks in both directions, and the Daily SIP trunk webhook.
+

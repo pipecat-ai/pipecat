@@ -217,24 +217,19 @@ class ServiceRegistry:
             additional_imports=["import aiohttp", "from pydantic import BaseModel"],
         ),
         ServiceDefinition(
-            value="twilio_daily_sip_dialin",
-            label="Twilio + Daily SIP (Dial-in)",
-            package="pipecat-ai[daily]",
-            class_name=["DailyParams", "DailyTransport"],
-            additional_imports=[
-                "from server_utils import AgentRequest",
-                "from twilio.rest import Client",
-            ],
+            value="telnyx",
+            label="Telnyx",
+            package="pipecat-ai[websocket]",
         ),
         ServiceDefinition(
-            value="twilio_daily_sip_dialout",
-            label="Twilio + Daily SIP (Dial-out)",
-            package="pipecat-ai[daily]",
-            class_name=["DailyParams", "DailyTransport"],
-            additional_imports=[
-                "from server_utils import AgentRequest, DialoutSettings",
-                "from typing import Any",
-            ],
+            value="plivo",
+            label="Plivo",
+            package="pipecat-ai[websocket]",
+        ),
+        ServiceDefinition(
+            value="exotel",
+            label="Exotel",
+            package="pipecat-ai[websocket]",
         ),
         ServiceDefinition(
             value="daily_pstn_dialin",
@@ -257,19 +252,14 @@ class ServiceRegistry:
             ],
         ),
         ServiceDefinition(
-            value="telnyx",
-            label="Telnyx",
-            package="pipecat-ai[websocket]",
+            value="sip_dialin",
+            label="SIP (Dial-in)",
+            package="pipecat-ai[sip]",
         ),
         ServiceDefinition(
-            value="plivo",
-            label="Plivo",
-            package="pipecat-ai[websocket]",
-        ),
-        ServiceDefinition(
-            value="exotel",
-            label="Exotel",
-            package="pipecat-ai[websocket]",
+            value="sip_dialout",
+            label="SIP (Dial-out)",
+            package="pipecat-ai[sip]",
         ),
     ]
 

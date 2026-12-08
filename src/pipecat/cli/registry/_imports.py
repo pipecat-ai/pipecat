@@ -17,16 +17,6 @@ IMPORTS = {
         "import aiohttp",
         "from pydantic import BaseModel",
     ],
-    "twilio_daily_sip_dialin": [
-        "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
-        "from server_utils import AgentRequest",
-        "from twilio.rest import Client",
-    ],
-    "twilio_daily_sip_dialout": [
-        "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
-        "from server_utils import AgentRequest, DialoutSettings",
-        "from typing import Any",
-    ],
     "daily_pstn_dialin": ["from pipecat.runner.types import DailyDialinRequest"],
     "daily_pstn_dialout": [
         "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
