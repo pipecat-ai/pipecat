@@ -1,0 +1,1 @@
+- `GeminiTTSService` docs no longer list `gemini-3.1-flash-tts-preview` as a Gemini API model, since Google shuts it down there on December 18, 2026; it remains a Cloud Text-to-Speech model and that backend's default.
