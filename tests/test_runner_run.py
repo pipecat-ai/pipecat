@@ -1287,6 +1287,55 @@ class TestDeprecatedEvalTransportOption(unittest.TestCase):
         self.assertIsNone(configure.call_args.args[0].transport)
 
 
+class TestRunnerOutputEncoding(unittest.TestCase):
+    """The runner's startup output survives streams that can't encode it (Windows redirects)."""
+
+    def test_main_prints_startup_output_to_a_cp1252_stdout(self):
+        from pipecat.runner import run
+
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="backslashreplace")
+        with (
+            patch.object(sys, "argv", ["bot.py"]),
+            patch.object(sys, "stdout", stdout),
+            patch.object(sys, "stderr", stderr),
+            patch.object(run, "_configure_server_app"),
+            patch.object(run.uvicorn, "run"),
+        ):
+            run.main()
+
+        stdout.flush()
+        output = stdout.buffer.getvalue().decode("utf-8")
+        self.assertIn("ᓚᘏᗢ PIPECAT DEVELOPMENT RUNNER", output)
+        self.assertIn("🚀 Bot ready!", output)
+        self.assertEqual(stderr.encoding, "utf-8")
+        self.assertEqual(stderr.errors, "backslashreplace")
+
+    def test_utf8_streams_are_left_alone(self):
+        from pipecat.runner import run
+
+        class RecordingWrapper(io.TextIOWrapper):
+            reconfigured = False
+
+            def reconfigure(self, **kwargs):
+                self.reconfigured = True
+                super().reconfigure(**kwargs)
+
+        stdout = RecordingWrapper(io.BytesIO(), encoding="utf-8", errors="replace")
+        stderr = RecordingWrapper(io.BytesIO(), encoding="UTF8")
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            run._ensure_utf8_output()
+
+        self.assertFalse(stdout.reconfigured)
+        self.assertFalse(stderr.reconfigured)
+
+    def test_streams_that_are_not_text_wrappers_are_skipped(self):
+        from pipecat.runner import run
+
+        with patch.object(sys, "stdout", None), patch.object(sys, "stderr", io.StringIO()):
+            run._ensure_utf8_output()
+
+
 class TestAllowedOriginsUtil(unittest.TestCase):
     """Unit tests for the is_origin_allowed utility."""
 
