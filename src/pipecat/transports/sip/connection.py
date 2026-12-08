@@ -364,6 +364,12 @@ def _consume_exception(future: asyncio.Future):
         future.exception()
 
 
+def _cancel_registration(entry: tuple | None):
+    """Cancel an account's registration that nobody is left to wait for."""
+    if entry is not None and not entry[1].done():
+        entry[1].cancel()
+
+
 class _SharedRuntime:
     """The process-wide SIP stack, shared by every connection.
 
@@ -436,6 +442,8 @@ class _SharedRuntime:
             self._ua_accounts.clear()
             self._ua_users.clear()
             self._bindings.clear()
+            for entry in self._registrations.values():
+                _cancel_registration(entry)
             self._registrations.clear()
         if runtime is not None:
             await runtime.close()
@@ -494,6 +502,11 @@ class _SharedRuntime:
         A failed registration is not kept, so a later connection tries
         again.
 
+        The registration runs in its own task, so a connection cancelled
+        while it waits leaves the registration to the others. The
+        account's last connection cancels a registration still in flight
+        when it unbinds.
+
         Args:
             aor: The account's address-of-record.
             ua: The account's shared user agent, from :meth:`bind_ua`.
@@ -504,7 +517,7 @@ class _SharedRuntime:
         async with self._lock:
             entry = self._registrations.get(aor)
             if entry is None or entry[0] is not ua or _failed(entry[1]):
-                registration = asyncio.ensure_future(ua.register())
+                registration = asyncio.create_task(ua.register(), name=f"sip-register-{aor}")
                 registration.add_done_callback(_consume_exception)
                 self._registrations[aor] = (ua, registration)
             else:
@@ -517,7 +530,8 @@ class _SharedRuntime:
         The account's last connection also unregisters the user agent, so
         the registrar stops forwarding calls to a bot that is gone. A
         failed or unanswered unregister is logged and otherwise ignored:
-        the binding expires at the registrar on its own.
+        the binding expires at the registrar on its own. A registration
+        still in flight is cancelled, since nobody is left to wait for it.
         """
         async with self._lock:
             connections = self._bindings.get(aor)
@@ -530,7 +544,7 @@ class _SharedRuntime:
             self._ua_users.pop(aor, None)
             ua = self._uas.pop(aor, None)
             self._ua_accounts.pop(aor, None)
-            self._registrations.pop(aor, None)
+            _cancel_registration(self._registrations.pop(aor, None))
         if ua is None:
             return
         try:

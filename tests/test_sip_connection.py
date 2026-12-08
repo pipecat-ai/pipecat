@@ -876,6 +876,92 @@ async def test_failed_shared_registration_is_retried(env):
 
 
 @pytest.mark.asyncio
+async def test_shared_registration_failure_reaches_every_waiter_and_is_retried(env):
+    release = asyncio.Event()
+    outcomes = [RuntimeError("408"), None]
+
+    async def register():
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            await release.wait()
+            raise outcome
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+
+    connecting = asyncio.gather(
+        *(connection.connect() for connection in connections), return_exceptions=True
+    )
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.wait_for(connecting, EVENT_TIMEOUT)
+
+    assert [type(result) for result in results] == [RuntimeError] * 3
+    assert not any(connection.is_connected for connection in connections)
+    env.ua.register.assert_awaited_once()
+
+    late = make_connection()
+    await late.connect()
+
+    assert env.ua.register.await_count == 2
+    assert late.is_connected
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_leaves_the_shared_registration_running(env):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def register():
+        started.set()
+        await release.wait()
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+    tasks = [asyncio.create_task(connection.connect()) for connection in connections]
+    await asyncio.wait_for(started.wait(), EVENT_TIMEOUT)
+    await asyncio.sleep(0)
+
+    # The first connection is the one that started the registration.
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks[1:]), EVENT_TIMEOUT)
+
+    env.ua.register.assert_awaited_once()
+    assert not connections[0].is_connected
+    assert all(connection.is_connected for connection in connections[1:])
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sole_connect_cancels_the_registration(env):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def register():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connection = make_connection()
+    connecting = asyncio.create_task(connection.connect())
+    await asyncio.wait_for(started.wait(), EVENT_TIMEOUT)
+
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+
+    await asyncio.wait_for(cancelled.wait(), EVENT_TIMEOUT)
+    assert not connection.is_connected
+    env.runtime.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_account_registers_again_after_its_last_connection(env):
     first = make_connection()
     await first.connect()
