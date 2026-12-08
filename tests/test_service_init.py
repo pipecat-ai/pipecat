@@ -35,6 +35,7 @@ import importlib
 import inspect
 import pkgutil
 from dataclasses import fields
+from unittest.mock import patch
 
 import pytest
 
@@ -170,10 +171,21 @@ def test_service_settings_complete(service_cls):
     This is what validate_complete() checks in start().  Catching it
     here means we don't need a running pipeline to find missing defaults.
     """
-    try:
-        svc = _try_instantiate(service_cls)
-    except Exception:
-        pytest.skip("Cannot instantiate with dummy args (needs real args or credentials)")
+    if service_cls.__name__ == "KokoroTTSService":
+        with (
+            patch("pipecat.services.kokoro.tts._ensure_model_files"),
+            patch("pipecat.services.kokoro.tts.Kokoro") as kokoro,
+        ):
+            kokoro.return_value.voices = {"af_heart"}
+            svc = service_cls(settings=service_cls.Settings(voice="af_heart"))
+    elif service_cls.__name__ == "MoonshineSTTService":
+        with patch.object(service_cls, "_load", return_value=None):
+            svc = service_cls()
+    else:
+        try:
+            svc = _try_instantiate(service_cls)
+        except Exception:
+            pytest.skip("Cannot instantiate with dummy args (needs real args or credentials)")
     if not hasattr(svc, "_settings"):
         pytest.skip("Service has no _settings")
     for f in fields(svc._settings):
