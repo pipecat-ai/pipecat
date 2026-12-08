@@ -140,7 +140,7 @@ scenarios:
           - event: function_call
             calls:
               - name: record_phone_number
-            eval: "the phone_number argument is 0123456789"
+            eval: "the phone_number argument is 0123456789: the +60 country code is saved as a leading 0, as instructed"
 
   # A Malay sentence with English digits, read in two groups.
   - name: code_switch

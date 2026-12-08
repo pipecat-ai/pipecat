@@ -81,7 +81,8 @@ and keep each reply to one or two short sentences.
 
 Your first job is to get the caller's mobile phone number so you can find their \
 account. A Malaysian mobile number has 10 or 11 digits and starts with 01, or \
-with +60 1 in international format.
+with +60 1 in international format. A number that starts with 60 has its country \
+code at the front, even if you didn't hear "plus": save it with 0 in place of 60.
 
 As soon as the caller has given a number, call record_phone_number. If the caller \
 corrects a digit, call it again with the corrected number. Then read the number \
