@@ -4182,10 +4182,13 @@ class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
             "gemini-flash-latest": True,
             "gemini-flash-lite-latest": True,
             "gemini-4-pro": True,  # hypothetical future model: must default to inject
+            "gemini-2.0-flash": False,
             "gemini-2.5-flash": True,  # rerouted to gemini-3.5-flash-lite
             "gemini-2.5-flash-lite": False,
             "gemini-2.5-pro": True,  # rerouted to gemini-3.8-flash
+            "models/gemini-2.5-pro": True,
             "gemini-3-flash-preview": False,
+            "models/gemini-3-flash-preview": False,
             "gemini-3.1-pro-preview": False,
             "gemini-3.5-flash": True,
             "gemini-pro-latest": False,

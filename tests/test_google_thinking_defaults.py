@@ -264,6 +264,22 @@ def test_thinking_budget_on_a_gemini_4_model_warns():
     assert "thinking_budget" in output
 
 
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-2.5-pro"])
+def test_thinking_budget_on_a_rerouted_gemini_25_model_warns(model):
+    """gemini-2.5-flash and -pro are served by Gemini 3 models, which take a level."""
+    output = _warnings_from(
+        lambda: GoogleLLMService(
+            api_key="test-key",
+            settings=GoogleLLMService.Settings(
+                model=model,
+                thinking=GoogleLLMService.ThinkingConfig(thinking_budget=0),
+            ),
+        )
+    )
+
+    assert "thinking_budget" in output
+
+
 def test_thinking_budget_on_a_gemini_25_model_does_not_warn():
     """2.5 Flash-Lite honors a budget, so there is nothing to warn about."""
     output = _warnings_from(

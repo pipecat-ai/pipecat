@@ -25,17 +25,13 @@ T = TypeVar("T")
 
 
 # The lowest thinking setting Google documents for each model, sent when the
-# caller doesn't configure ``thinking``, keyed by model name. gemini-2.5-flash-lite
-# takes a budget, where 0 turns thinking off; every other listed model takes a
-# level. 3.7 Flash, 3.8 Flash, 3.1 Pro and the Gemini 4 models reject "minimal",
-# and the Flash-Lite models already default to it. gemini-2.5-flash and
-# gemini-2.5-pro are served by gemini-3.5-flash-lite and gemini-3.8-flash, so
-# they take those models' levels. Aliases such as ``gemini-flash-latest`` are
-# left out, since the model they name changes.
+# caller doesn't configure ``thinking``, keyed by model name. The 2.5 models
+# take a budget, where 0 turns thinking off; later models take a level. 3.7
+# Flash, 3.8 Flash, 3.1 Pro and the Gemini 4 models reject "minimal", and the
+# Flash-Lite models already default to it. Aliases such as
+# ``gemini-flash-latest`` are left out, since the model they name changes.
 _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
-    "gemini-2.5-flash": {"thinking_level": "minimal"},
     "gemini-2.5-flash-lite": {"thinking_budget": 0},
-    "gemini-2.5-pro": {"thinking_level": "low"},
     "gemini-3-flash-preview": {"thinking_level": "minimal"},
     "gemini-3.1-flash-lite": {"thinking_level": "minimal"},
     "gemini-3.1-pro-preview": {"thinking_level": "low"},
@@ -54,15 +50,24 @@ _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
 }
 
 
+# Model names Google serves with a later model, mapped to that model.
+_REROUTED_MODELS = {
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+}
+
+
 def _model_name(model: str) -> str:
-    """The name a model id refers to, for looking the model up.
+    """The name of the model serving a model id, for looking the model up.
 
     ``_THINKING_DEFAULTS`` and ``_MODELS_SUPPORTING_THINKING_LEVEL`` are keyed by
     name. Ids can name a model by resource path (``models/gemini-3.6-flash``,
     ``publishers/google/models/gemini-3.6-flash``) or by version
-    (``gemini-2.5-flash-001``).
+    (``gemini-2.5-flash-lite-001``), and a name in ``_REROUTED_MODELS`` stands
+    for the model Google serves it with.
     """
-    return re.sub(r"-\d{3}$", "", model.lower().rsplit("/", 1)[-1])
+    name = re.sub(r"-\d{3}$", "", model.lower().rsplit("/", 1)[-1])
+    return _REROUTED_MODELS.get(name, name)
 
 
 # Models that take their thinking configuration from thinking_level, keyed by
