@@ -809,6 +809,36 @@ def test_collapsed_transport_construction(temp_output_dir):
     ast.parse(bot)  # raises if the generated bot has a syntax error
 
 
+@pytest.mark.parametrize(
+    "video_input,video_output,profile",
+    [
+        (False, False, "agent-1x"),
+        (True, False, "agent-1x"),
+        (False, True, "agent-2x"),
+        (True, True, "agent-3x"),
+    ],
+)
+def test_cloud_agent_profile_follows_video(temp_output_dir, video_input, video_output, profile):
+    """The Pipecat Cloud agent profile scales with the video the bot sends and receives."""
+    name = f"profile-{int(video_input)}{int(video_output)}"
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            bot_type="web",
+            transports=["daily"],
+            mode="cascade",
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            deploy_to_cloud=True,
+            video_input=video_input,
+            video_output=video_output,
+        )
+    ).generate(output_dir=temp_output_dir)
+    toml = (temp_output_dir / name / "server" / "pcc-deploy.toml").read_text()
+    assert f'agent_profile = "{profile}"' in toml
+
+
 def test_eval_transport_needs_no_code(temp_output_dir):
     """create_transport builds the eval transport by default, so ``enable_eval`` adds
     nothing to the bot's transport code."""

@@ -1,6 +1,8 @@
 agent_name = "{{ project_name }}"
 secret_set = "{{ project_name }}-secrets"
-{% if enable_video_input or enable_video_output %}
+{% if video_input and video_output %}
+agent_profile = "agent-3x"
+{% elif video_output %}
 agent_profile = "agent-2x"
 {% else %}
 agent_profile = "agent-1x"
