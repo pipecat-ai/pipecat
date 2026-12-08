@@ -67,7 +67,6 @@ async def main():
         )
 
         context = LLMContext()
-        # Silero VAD and smart turn detection are on by default.
         user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
         pipeline = Pipeline(
