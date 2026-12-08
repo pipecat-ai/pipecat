@@ -380,14 +380,16 @@ async def test_set_hangup_headers_reaches_the_connection_and_reports_errors():
 
     set_active_call(connection, handle=7)
     connection._answered = True
+    call = connection._call
+    call.set_hangup_headers = AsyncMock()
     assert await transport.set_hangup_headers({"X-RouteType": "queue"}) is None
-    assert connection._hangup_headers == {"X-RouteType": "queue"}
+    call.set_hangup_headers.assert_awaited_once_with({"X-RouteType": "queue"})
 
     assert "invalid SIP header name" in await transport.set_hangup_headers({"X Bad": "v"})
-    assert connection._hangup_headers == {"X-RouteType": "queue"}
+    call.set_hangup_headers.assert_awaited_once()
 
     assert await transport.set_hangup_headers(None) is None
-    assert connection._hangup_headers is None
+    call.set_hangup_headers.assert_awaited_with(None)
 
 
 @pytest.mark.asyncio

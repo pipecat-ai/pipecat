@@ -741,14 +741,15 @@ class SIPTransport(BaseTransport):
         return None
 
     async def set_hangup_headers(self, headers: dict | None) -> str | None:
-        """Set the custom headers for the BYE that ends the active call.
+        """Set the custom headers for the message that ends the active call.
 
         A contact-center platform reads from the bot's BYE where to route
-        the caller next. The headers are sent whenever this side ends the
-        call: on an ``EndFrame``, on :meth:`stop_dialout`, or when the
-        pipeline is cancelled. Call it at any time once the call is
-        connected; each call replaces the headers set before, and None
-        clears them. A SIP-only addition; see
+        the caller next. The headers are sent however the call ends: on an
+        ``EndFrame``, on :meth:`stop_dialout`, when the pipeline is
+        cancelled, when the call receives no audio for ``rtp_timeout``
+        seconds, and on the answer to the far end's own hang-up. Call it
+        at any time once the call is connected; each call replaces the
+        headers set before, and None clears them. A SIP-only addition; see
         :meth:`SIPConnection.set_hangup_headers
         <pipecat.transports.sip.connection.SIPConnection.set_hangup_headers>`.
 
@@ -764,7 +765,7 @@ class SIPTransport(BaseTransport):
             An error description, or None on success.
         """
         try:
-            self._connection.set_hangup_headers(headers)
+            await self._connection.set_hangup_headers(headers)
         except Exception as e:
             return str(e)
         return None
