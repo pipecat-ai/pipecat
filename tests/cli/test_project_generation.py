@@ -1,6 +1,7 @@
 """Integration tests for project generation with different configurations."""
 
 import ast
+import re
 import shutil
 import subprocess
 import tomllib
@@ -1389,15 +1390,37 @@ def test_env_example_shows_each_setting_default(tmp_path, service, services):
         else:
             assert f"# {env_var}={default}" in env
 
+    # A value the bot requires has its line, ready to fill in.
+    for service_value in filter(None, services.values()):
+        config = ServiceLoader.get_service_config(service_value) or ""
+        for env_var in re.findall(r'os\.environ\["(\w+)"\]', config):
+            assert env_var + "=" in env, f"{service_value} requires {env_var}"
+
 
 def test_bot_falls_back_to_the_service_default():
     """A model or voice read from the environment falls back to the service's default,
     also when .env leaves the variable empty."""
     config = ServiceLoader.get_service_config("anthropic_llm")
     assert 'model=os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6"' in config
-    assert 'voice=os.getenv("ELEVENLABS_VOICE_ID"),' in ServiceLoader.get_service_config(
-        "elevenlabs_tts"
-    )
     assert 'voice=int(os.getenv("CAMB_VOICE_ID") or 147320)' in ServiceLoader.get_service_config(
         "camb_tts"
     )
+
+
+def test_required_values_read_with_os_environ():
+    """A value with no fallback is read with os.environ[...], so a missing variable
+    raises a KeyError naming it: a required constructor parameter or model field, or a
+    model or voice the service has no default for. One the service can get elsewhere,
+    such as an SDK reading its own variable, keeps os.getenv()."""
+
+    def config(service):
+        return ServiceLoader.get_service_config(service) or ""
+
+    assert 'api_key=os.environ["ANTHROPIC_API_KEY"]' in config("anthropic_llm")
+    assert 'voice=os.environ["ELEVENLABS_VOICE_ID"]' in config("elevenlabs_tts")
+    # Required fields of the model the value is passed to, not the service's own.
+    assert 'api_key=os.environ["ULTRAVOX_API_KEY"]' in config("ultravox")
+    assert 'avatar_id=os.environ["HEYGEN_AVATAR_ID"]' in config("heygen_video")
+
+    assert 'api_key=os.getenv("OPENAI_API_KEY")' in config("openai_llm")
+    assert 'system_prompt=os.getenv("ULTRAVOX_SYSTEM_PROMPT")' in config("ultravox")

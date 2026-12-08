@@ -11,7 +11,7 @@ Source: scripts/cli/configs/config_generator.py
 
 SERVICE_CONFIGS = {
     # STT Services
-    "assemblyai_stt": 'AssemblyAISTTService(api_key=os.getenv("ASSEMBLYAI_API_KEY"))',
+    "assemblyai_stt": 'AssemblyAISTTService(api_key=os.environ["ASSEMBLYAI_API_KEY"])',
     "aws_transcribe_stt": (
         "AWSTranscribeSTTService(\n"
         '        aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),\n'
@@ -21,33 +21,33 @@ SERVICE_CONFIGS = {
     ),
     "azure_stt": (
         "AzureSTTService(\n"
-        '        api_key=os.getenv("AZURE_SPEECH_API_KEY"),\n'
+        '        api_key=os.environ["AZURE_SPEECH_API_KEY"],\n'
         '        region=os.getenv("AZURE_SPEECH_REGION")\n'
         "    )\n"
     ),
-    "cartesia_stt": 'CartesiaSTTService(api_key=os.getenv("CARTESIA_API_KEY"))',
-    "cartesia_turns_stt": 'CartesiaTurnsSTTService(api_key=os.getenv("CARTESIA_API_KEY"))',
-    "deepgram_stt": 'DeepgramSTTService(api_key=os.getenv("DEEPGRAM_API_KEY"))',
-    "deepgram_flux_stt": 'DeepgramFluxSTTService(api_key=os.getenv("DEEPGRAM_API_KEY"))',
+    "cartesia_stt": 'CartesiaSTTService(api_key=os.environ["CARTESIA_API_KEY"])',
+    "cartesia_turns_stt": 'CartesiaTurnsSTTService(api_key=os.environ["CARTESIA_API_KEY"])',
+    "deepgram_stt": 'DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])',
+    "deepgram_flux_stt": 'DeepgramFluxSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])',
     "deepgram_flux_sagemaker_stt": (
         "DeepgramFluxSageMakerSTTService(\n"
-        '        endpoint_name=os.getenv("DEEPGRAM_FLUX_SAGEMAKER_STT_ENDPOINT_NAME"),\n'
-        '        region=os.getenv("DEEPGRAM_FLUX_SAGEMAKER_STT_REGION")\n'
+        '        endpoint_name=os.environ["DEEPGRAM_FLUX_SAGEMAKER_STT_ENDPOINT_NAME"],\n'
+        '        region=os.environ["DEEPGRAM_FLUX_SAGEMAKER_STT_REGION"]\n'
         "    )\n"
     ),
     "deepgram_sagemaker_stt": (
         "DeepgramSageMakerSTTService(\n"
-        '        endpoint_name=os.getenv("DEEPGRAM_SAGEMAKER_STT_ENDPOINT_NAME"),\n'
-        '        region=os.getenv("DEEPGRAM_SAGEMAKER_STT_REGION")\n'
+        '        endpoint_name=os.environ["DEEPGRAM_SAGEMAKER_STT_ENDPOINT_NAME"],\n'
+        '        region=os.environ["DEEPGRAM_SAGEMAKER_STT_REGION"]\n'
         "    )\n"
     ),
     "elevenlabs_stt": (
         "ElevenLabsSTTService(\n"
-        '        api_key=os.getenv("ELEVENLABS_API_KEY"),\n'
+        '        api_key=os.environ["ELEVENLABS_API_KEY"],\n'
         "        aiohttp_session=session\n"
         "    )\n"
     ),
-    "elevenlabs_realtime_stt": 'ElevenLabsRealtimeSTTService(api_key=os.getenv("ELEVENLABS_API_KEY"))',
+    "elevenlabs_realtime_stt": 'ElevenLabsRealtimeSTTService(api_key=os.environ["ELEVENLABS_API_KEY"])',
     "fal_stt": (
         "FalSTTService(\n"
         '        api_key=os.getenv("FAL_API_KEY"),\n'
@@ -55,34 +55,34 @@ SERVICE_CONFIGS = {
         "    )\n"
     ),
     "funasr_stt": "FunASRSTTService()",
-    "gemini_stt": 'GeminiSTTService(api_key=os.getenv("GOOGLE_API_KEY"))',
+    "gemini_stt": 'GeminiSTTService(api_key=os.environ["GOOGLE_API_KEY"])',
     "gladia_stt": (
         "GladiaSTTService(\n"
-        '        api_key=os.getenv("GLADIA_API_KEY"),\n'
+        '        api_key=os.environ["GLADIA_API_KEY"],\n'
         '        region=os.getenv("GLADIA_REGION")\n'
         "    )\n"
     ),
     "google_stt": 'GoogleSTTService(credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))',
-    "gradium_stt": 'GradiumSTTService(api_key=os.getenv("GRADIUM_API_KEY"))',
-    "groq_stt": 'GroqSTTService(api_key=os.getenv("GROQ_API_KEY"))',
-    "meta_stt": 'MetaSTTService(api_key=os.getenv("META_API_KEY"))',
+    "gradium_stt": 'GradiumSTTService(api_key=os.environ["GRADIUM_API_KEY"])',
+    "groq_stt": 'GroqSTTService(api_key=os.environ["GROQ_API_KEY"])',
+    "meta_stt": 'MetaSTTService(api_key=os.environ["META_API_KEY"])',
     "mistral_stt": 'MistralSTTService(api_key=os.getenv("MISTRAL_API_KEY"))',
     "nvidia_stt": 'NvidiaSTTService(api_key=os.getenv("NVIDIA_API_KEY"))',
     "nvidia_sagemaker_stt": (
         "NvidiaSageMakerSTTService(\n"
-        '    endpoint_name=os.getenv("NVIDIA_SAGEMAKER_STT_ENDPOINT_NAME"),\n'
+        '    endpoint_name=os.environ["NVIDIA_SAGEMAKER_STT_ENDPOINT_NAME"],\n'
         '    region=os.getenv("AWS_REGION")\n'
         ")\n"
     ),
     "openai_stt": 'OpenAISTTService(api_key=os.getenv("OPENAI_API_KEY"))',
-    "openai_realtime_stt": 'OpenAIRealtimeSTTService(api_key=os.getenv("OPENAI_API_KEY"))',
+    "openai_realtime_stt": 'OpenAIRealtimeSTTService(api_key=os.environ["OPENAI_API_KEY"])',
     "rime_stt": 'RimeSTTService(api_key=os.getenv("RIME_API_KEY"))',
-    "sarvam_stt": 'SarvamSTTService(api_key=os.getenv("SARVAM_API_KEY"))',
-    "sarvam_realtime_stt": 'SarvamRealtimeSTTService(api_key=os.getenv("SARVAM_API_KEY"))',
-    "smallest_stt": 'SmallestSTTService(api_key=os.getenv("SMALLEST_API_KEY"))',
-    "soniox_stt": 'SonioxSTTService(api_key=os.getenv("SONIOX_API_KEY"))',
+    "sarvam_stt": 'SarvamSTTService(api_key=os.environ["SARVAM_API_KEY"])',
+    "sarvam_realtime_stt": 'SarvamRealtimeSTTService(api_key=os.environ["SARVAM_API_KEY"])',
+    "smallest_stt": 'SmallestSTTService(api_key=os.environ["SMALLEST_API_KEY"])',
+    "soniox_stt": 'SonioxSTTService(api_key=os.environ["SONIOX_API_KEY"])',
     "speechmatics_stt": 'SpeechmaticsSTTService(api_key=os.getenv("SPEECHMATICS_API_KEY"))',
-    "together_stt": 'TogetherSTTService(api_key=os.getenv("TOGETHER_API_KEY"))',
+    "together_stt": 'TogetherSTTService(api_key=os.environ["TOGETHER_API_KEY"])',
     "moonshine_stt": (
         "MoonshineSTTService(\n"
         "        settings=MoonshineSTTService.Settings(\n"
@@ -97,12 +97,12 @@ SERVICE_CONFIGS = {
         "        ),\n"
         "    )\n"
     ),
-    "xai_stt": 'XAISTTService(api_key=os.getenv("XAI_API_KEY"))',
-    "zoom_ai_stt": 'ZoomAISTTService(api_key=os.getenv("ZOOM_AI_API_KEY"))',
+    "xai_stt": 'XAISTTService(api_key=os.environ["XAI_API_KEY"])',
+    "zoom_ai_stt": 'ZoomAISTTService(api_key=os.environ["ZOOM_AI_API_KEY"])',
     # LLM Services
     "anthropic_llm": (
         "AnthropicLLMService(\n"
-        '        api_key=os.getenv("ANTHROPIC_API_KEY"),\n'
+        '        api_key=os.environ["ANTHROPIC_API_KEY"],\n'
         "        settings=AnthropicLLMService.Settings(\n"
         '            model=os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -120,7 +120,7 @@ SERVICE_CONFIGS = {
     ),
     "azure_llm": (
         "AzureLLMService(\n"
-        '        endpoint=os.getenv("AZURE_CHATGPT_ENDPOINT"),\n'
+        '        endpoint=os.environ["AZURE_CHATGPT_ENDPOINT"],\n'
         '        api_key=os.getenv("AZURE_CHATGPT_API_KEY"),\n'
         "        settings=AzureLLMService.Settings(\n"
         '            model=os.getenv("AZURE_CHATGPT_MODEL") or "gpt-4.1",\n'
@@ -130,7 +130,7 @@ SERVICE_CONFIGS = {
     ),
     "baseten_llm": (
         "BasetenLLMService(\n"
-        '        api_key=os.getenv("BASETEN_API_KEY"),\n'
+        '        api_key=os.environ["BASETEN_API_KEY"],\n'
         "        settings=BasetenLLMService.Settings(\n"
         '            model=os.getenv("BASETEN_MODEL") or "zai-org/GLM-5.3",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -139,7 +139,7 @@ SERVICE_CONFIGS = {
     ),
     "cerebras_llm": (
         "CerebrasLLMService(\n"
-        '        api_key=os.getenv("CEREBRAS_API_KEY"),\n'
+        '        api_key=os.environ["CEREBRAS_API_KEY"],\n'
         "        settings=CerebrasLLMService.Settings(\n"
         '            model=os.getenv("CEREBRAS_MODEL") or "gpt-oss-120b",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -148,7 +148,7 @@ SERVICE_CONFIGS = {
     ),
     "crusoe_llm": (
         "CrusoeLLMService(\n"
-        '        api_key=os.getenv("CRUSOE_API_KEY"),\n'
+        '        api_key=os.environ["CRUSOE_API_KEY"],\n'
         "        settings=CrusoeLLMService.Settings(\n"
         '            model=os.getenv("CRUSOE_MODEL") or "openai/gpt-oss-120b",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -157,7 +157,7 @@ SERVICE_CONFIGS = {
     ),
     "deepgram_llm": (
         "DeepgramLLMService(\n"
-        '        api_key=os.getenv("DEEPGRAM_API_KEY"),\n'
+        '        api_key=os.environ["DEEPGRAM_API_KEY"],\n'
         "        settings=DeepgramLLMService.Settings(\n"
         '            model=os.getenv("DEEPGRAM_MODEL") or "think-fast",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -166,7 +166,7 @@ SERVICE_CONFIGS = {
     ),
     "deepseek_llm": (
         "DeepSeekLLMService(\n"
-        '        api_key=os.getenv("DEEPSEEK_API_KEY"),\n'
+        '        api_key=os.environ["DEEPSEEK_API_KEY"],\n'
         "        settings=DeepSeekLLMService.Settings(\n"
         '            model=os.getenv("DEEPSEEK_MODEL") or "deepseek-flash",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -175,7 +175,7 @@ SERVICE_CONFIGS = {
     ),
     "fireworks_llm": (
         "FireworksLLMService(\n"
-        '        api_key=os.getenv("FIREWORKS_API_KEY"),\n'
+        '        api_key=os.environ["FIREWORKS_API_KEY"],\n'
         "        settings=FireworksLLMService.Settings(\n"
         '            model=os.getenv("FIREWORKS_MODEL") or "accounts/fireworks/models/nemotron-3-ultra-nvfp4",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -184,7 +184,7 @@ SERVICE_CONFIGS = {
     ),
     "google_gemini_llm": (
         "GoogleLLMService(\n"
-        '        api_key=os.getenv("GOOGLE_API_KEY"),\n'
+        '        api_key=os.environ["GOOGLE_API_KEY"],\n'
         "        settings=GoogleLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "gemini-3.6-flash",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -193,7 +193,7 @@ SERVICE_CONFIGS = {
     ),
     "google_interactions_llm": (
         "GoogleInteractionsLLMService(\n"
-        '        api_key=os.getenv("GOOGLE_API_KEY"),\n'
+        '        api_key=os.environ["GOOGLE_API_KEY"],\n'
         "        settings=GoogleInteractionsLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "gemini-3.6-flash",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -202,7 +202,7 @@ SERVICE_CONFIGS = {
     ),
     "google_interactions_vertex_llm": (
         "GoogleInteractionsVertexLLMService(\n"
-        '        project_id=os.getenv("GOOGLE_PROJECT_ID"),\n'
+        '        project_id=os.environ["GOOGLE_PROJECT_ID"],\n'
         '        credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),\n'
         '        location=os.getenv("GOOGLE_LOCATION"),\n'
         "        settings=GoogleInteractionsVertexLLMService.Settings(\n"
@@ -215,7 +215,7 @@ SERVICE_CONFIGS = {
         "GoogleVertexLLMService(\n"
         '        credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),\n'
         '        location=os.getenv("GOOGLE_LOCATION"),\n'
-        '        project_id=os.getenv("GOOGLE_PROJECT_ID"),\n'
+        '        project_id=os.environ["GOOGLE_PROJECT_ID"],\n'
         "        settings=GoogleVertexLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "gemini-3.8-flash",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -224,7 +224,7 @@ SERVICE_CONFIGS = {
     ),
     "xai_llm": (
         "GrokLLMService(\n"
-        '        api_key=os.getenv("XAI_API_KEY"),\n'
+        '        api_key=os.environ["XAI_API_KEY"],\n'
         "        settings=GrokLLMService.Settings(\n"
         '            model=os.getenv("XAI_MODEL") or "grok-4.20-non-reasoning",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -233,7 +233,7 @@ SERVICE_CONFIGS = {
     ),
     "groq_llm": (
         "GroqLLMService(\n"
-        '        api_key=os.getenv("GROQ_API_KEY"),\n'
+        '        api_key=os.environ["GROQ_API_KEY"],\n'
         "        settings=GroqLLMService.Settings(\n"
         '            model=os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -242,7 +242,7 @@ SERVICE_CONFIGS = {
     ),
     "mistral_llm": (
         "MistralLLMService(\n"
-        '        api_key=os.getenv("MISTRAL_API_KEY"),\n'
+        '        api_key=os.environ["MISTRAL_API_KEY"],\n'
         "        settings=MistralLLMService.Settings(\n"
         '            model=os.getenv("MISTRAL_MODEL") or "mistral-small-latest",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -251,7 +251,7 @@ SERVICE_CONFIGS = {
     ),
     "nebius_llm": (
         "NebiusLLMService(\n"
-        '        api_key=os.getenv("NEBIUS_API_KEY"),\n'
+        '        api_key=os.environ["NEBIUS_API_KEY"],\n'
         "        settings=NebiusLLMService.Settings(\n"
         '            model=os.getenv("NEBIUS_MODEL") or "Qwen/Qwen3-30B-A3B-Instruct-2507",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -260,7 +260,7 @@ SERVICE_CONFIGS = {
     ),
     "novita_llm": (
         "NovitaLLMService(\n"
-        '        api_key=os.getenv("NOVITA_API_KEY"),\n'
+        '        api_key=os.environ["NOVITA_API_KEY"],\n'
         "        settings=NovitaLLMService.Settings(\n"
         '            model=os.getenv("NOVITA_MODEL") or "deepseek/deepseek-v4.1-flash",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -304,7 +304,7 @@ SERVICE_CONFIGS = {
     ),
     "openrouter_llm": (
         "OpenRouterLLMService(\n"
-        '        api_key=os.getenv("OPENROUTER_API_KEY"),\n'
+        '        api_key=os.environ["OPENROUTER_API_KEY"],\n'
         "        settings=OpenRouterLLMService.Settings(\n"
         '            model=os.getenv("OPENROUTER_MODEL") or "openai/gpt-4.1",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -322,7 +322,7 @@ SERVICE_CONFIGS = {
     ),
     "qwen_llm": (
         "QwenLLMService(\n"
-        '        api_key=os.getenv("QWEN_API_KEY"),\n'
+        '        api_key=os.environ["QWEN_API_KEY"],\n'
         "        settings=QwenLLMService.Settings(\n"
         '            model=os.getenv("QWEN_MODEL") or "qwen-plus",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -331,7 +331,7 @@ SERVICE_CONFIGS = {
     ),
     "sambanova_llm": (
         "SambaNovaLLMService(\n"
-        '        api_key=os.getenv("SAMBANOVA_API_KEY"),\n'
+        '        api_key=os.environ["SAMBANOVA_API_KEY"],\n'
         "        settings=SambaNovaLLMService.Settings(\n"
         '            model=os.getenv("SAMBANOVA_MODEL") or "gemma-4-31B-it",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -340,7 +340,7 @@ SERVICE_CONFIGS = {
     ),
     "sarvam_llm": (
         "SarvamLLMService(\n"
-        '        api_key=os.getenv("SARVAM_API_KEY"),\n'
+        '        api_key=os.environ["SARVAM_API_KEY"],\n'
         "        settings=SarvamLLMService.Settings(\n"
         '            model=os.getenv("SARVAM_MODEL") or "sarvam-105b",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -349,7 +349,7 @@ SERVICE_CONFIGS = {
     ),
     "smallest_llm": (
         "SmallestLLMService(\n"
-        '        api_key=os.getenv("SMALLEST_API_KEY"),\n'
+        '        api_key=os.environ["SMALLEST_API_KEY"],\n'
         "        settings=SmallestLLMService.Settings(\n"
         '            model=os.getenv("SMALLEST_MODEL") or "electron",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -358,7 +358,7 @@ SERVICE_CONFIGS = {
     ),
     "together_llm": (
         "TogetherLLMService(\n"
-        '        api_key=os.getenv("TOGETHER_API_KEY"),\n'
+        '        api_key=os.environ["TOGETHER_API_KEY"],\n'
         "        settings=TogetherLLMService.Settings(\n"
         '            model=os.getenv("TOGETHER_MODEL") or "zai-org/GLM-5.2",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -368,7 +368,7 @@ SERVICE_CONFIGS = {
     # TTS Services
     "assemblyai_tts": (
         "AssemblyAITTSService(\n"
-        '        api_key=os.getenv("ASSEMBLYAI_API_KEY"),\n'
+        '        api_key=os.environ["ASSEMBLYAI_API_KEY"],\n'
         "        settings=AssemblyAITTSService.Settings(\n"
         '            voice=os.getenv("ASSEMBLYAI_VOICE_ID") or "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",\n'
         "        ),\n"
@@ -376,9 +376,9 @@ SERVICE_CONFIGS = {
     ),
     "asyncai_tts": (
         "AsyncAITTSService(\n"
-        '        api_key=os.getenv("ASYNCAI_API_KEY"),\n'
+        '        api_key=os.environ["ASYNCAI_API_KEY"],\n'
         "        settings=AsyncAITTSService.Settings(\n"
-        '            voice=os.getenv("ASYNCAI_VOICE_ID"),\n'
+        '            voice=os.environ["ASYNCAI_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
@@ -392,7 +392,7 @@ SERVICE_CONFIGS = {
     ),
     "azure_tts": (
         "AzureTTSService(\n"
-        '        api_key=os.getenv("AZURE_SPEECH_API_KEY"),\n'
+        '        api_key=os.environ["AZURE_SPEECH_API_KEY"],\n'
         '        region=os.getenv("AZURE_SPEECH_REGION"),\n'
         "        settings=AzureTTSService.Settings(\n"
         '            voice=os.getenv("AZURE_SPEECH_VOICE_ID") or "en-US-SaraNeural",\n'
@@ -401,7 +401,7 @@ SERVICE_CONFIGS = {
     ),
     "camb_tts": (
         "CambTTSService(\n"
-        '        api_key=os.getenv("CAMB_API_KEY"),\n'
+        '        api_key=os.environ["CAMB_API_KEY"],\n'
         "        settings=CambTTSService.Settings(\n"
         '            voice=int(os.getenv("CAMB_VOICE_ID") or 147320),\n'
         "        ),\n"
@@ -409,7 +409,7 @@ SERVICE_CONFIGS = {
     ),
     "bland_tts": (
         "BlandTTSService(\n"
-        '        api_key=os.getenv("BLAND_API_KEY"),\n'
+        '        api_key=os.environ["BLAND_API_KEY"],\n'
         "        settings=BlandTTSService.Settings(\n"
         '            voice=os.getenv("BLAND_VOICE_ID") or "29158307-9893-4149-8a75-bc9ce313d64e",\n'
         "        ),\n"
@@ -417,7 +417,7 @@ SERVICE_CONFIGS = {
     ),
     "cartesia_tts": (
         "CartesiaTTSService(\n"
-        '        api_key=os.getenv("CARTESIA_API_KEY"),\n'
+        '        api_key=os.environ["CARTESIA_API_KEY"],\n'
         "        settings=CartesiaTTSService.Settings(\n"
         '            voice=os.getenv("CARTESIA_VOICE_ID") or "86e30c1d-714b-4074-a1f2-1cb6b552fb49",\n'
         "        ),\n"
@@ -425,7 +425,7 @@ SERVICE_CONFIGS = {
     ),
     "deepgram_tts": (
         "DeepgramTTSService(\n"
-        '        api_key=os.getenv("DEEPGRAM_API_KEY"),\n'
+        '        api_key=os.environ["DEEPGRAM_API_KEY"],\n'
         "        settings=DeepgramTTSService.Settings(\n"
         '            voice=os.getenv("DEEPGRAM_VOICE_ID") or "aura-2-helena-en",\n'
         "        ),\n"
@@ -433,7 +433,7 @@ SERVICE_CONFIGS = {
     ),
     "deepgram_flux_tts": (
         "DeepgramFluxTTSService(\n"
-        '        api_key=os.getenv("DEEPGRAM_API_KEY"),\n'
+        '        api_key=os.environ["DEEPGRAM_API_KEY"],\n'
         "        settings=DeepgramFluxTTSService.Settings(\n"
         '            voice=os.getenv("DEEPGRAM_VOICE_ID") or "flux-heather-en",\n'
         "        ),\n"
@@ -441,8 +441,8 @@ SERVICE_CONFIGS = {
     ),
     "deepgram_flux_sagemaker_tts": (
         "DeepgramFluxSageMakerTTSService(\n"
-        '        endpoint_name=os.getenv("DEEPGRAM_FLUX_SAGEMAKER_TTS_ENDPOINT_NAME"),\n'
-        '        region=os.getenv("DEEPGRAM_FLUX_SAGEMAKER_TTS_REGION"),\n'
+        '        endpoint_name=os.environ["DEEPGRAM_FLUX_SAGEMAKER_TTS_ENDPOINT_NAME"],\n'
+        '        region=os.environ["DEEPGRAM_FLUX_SAGEMAKER_TTS_REGION"],\n'
         "        settings=DeepgramFluxSageMakerTTSService.Settings(\n"
         '            voice=os.getenv("DEEPGRAM_FLUX_SAGEMAKER_TTS_VOICE_ID") or "flux-heather-en",\n'
         "        ),\n"
@@ -450,8 +450,8 @@ SERVICE_CONFIGS = {
     ),
     "deepgram_sagemaker_tts": (
         "DeepgramSageMakerTTSService(\n"
-        '        endpoint_name=os.getenv("DEEPGRAM_SAGEMAKER_TTS_ENDPOINT_NAME"),\n'
-        '        region=os.getenv("DEEPGRAM_SAGEMAKER_TTS_REGION"),\n'
+        '        endpoint_name=os.environ["DEEPGRAM_SAGEMAKER_TTS_ENDPOINT_NAME"],\n'
+        '        region=os.environ["DEEPGRAM_SAGEMAKER_TTS_REGION"],\n'
         "        settings=DeepgramSageMakerTTSService.Settings(\n"
         '            voice=os.getenv("DEEPGRAM_SAGEMAKER_TTS_VOICE_ID") or "aura-2-helena-en",\n'
         "        ),\n"
@@ -459,25 +459,25 @@ SERVICE_CONFIGS = {
     ),
     "elevenlabs_tts": (
         "ElevenLabsTTSService(\n"
-        '        api_key=os.getenv("ELEVENLABS_API_KEY"),\n'
+        '        api_key=os.environ["ELEVENLABS_API_KEY"],\n'
         "        settings=ElevenLabsTTSService.Settings(\n"
-        '            voice=os.getenv("ELEVENLABS_VOICE_ID"),\n'
+        '            voice=os.environ["ELEVENLABS_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "elevenlabs_dialogue_tts": (
         "ElevenLabsDialogueTTSService(\n"
-        '        api_key=os.getenv("ELEVENLABS_API_KEY"),\n'
+        '        api_key=os.environ["ELEVENLABS_API_KEY"],\n'
         "        settings=ElevenLabsDialogueTTSService.Settings(\n"
-        '            voice=os.getenv("ELEVENLABS_VOICE_ID"),\n'
+        '            voice=os.environ["ELEVENLABS_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "fish_tts": (
         "FishAudioTTSService(\n"
-        '        api_key=os.getenv("FISH_API_KEY"),\n'
+        '        api_key=os.environ["FISH_API_KEY"],\n'
         "        settings=FishAudioTTSService.Settings(\n"
-        '            voice=os.getenv("FISH_VOICE_ID"),\n'
+        '            voice=os.environ["FISH_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
@@ -499,7 +499,7 @@ SERVICE_CONFIGS = {
     ),
     "gradium_tts": (
         "GradiumTTSService(\n"
-        '        api_key=os.getenv("GRADIUM_API_KEY"),\n'
+        '        api_key=os.environ["GRADIUM_API_KEY"],\n'
         "        settings=GradiumTTSService.Settings(\n"
         '            voice=os.getenv("GRADIUM_VOICE_ID") or "_6Aslh2DxfmnRLmP",\n'
         "        ),\n"
@@ -507,7 +507,7 @@ SERVICE_CONFIGS = {
     ),
     "groq_tts": (
         "GroqTTSService(\n"
-        '        api_key=os.getenv("GROQ_API_KEY"),\n'
+        '        api_key=os.environ["GROQ_API_KEY"],\n'
         "        settings=GroqTTSService.Settings(\n"
         '            voice=os.getenv("GROQ_VOICE_ID") or "autumn",\n'
         "        ),\n"
@@ -515,7 +515,7 @@ SERVICE_CONFIGS = {
     ),
     "heygen_tts": (
         "HeyGenTTSService(\n"
-        '        api_key=os.getenv("HEYGEN_API_KEY"),\n'
+        '        api_key=os.environ["HEYGEN_API_KEY"],\n'
         "        settings=HeyGenTTSService.Settings(\n"
         '            voice=os.getenv("HEYGEN_VOICE_ID") or "83548de556df48ba8c09c42a57c51d85",\n'
         "        ),\n"
@@ -523,7 +523,7 @@ SERVICE_CONFIGS = {
     ),
     "inworld_tts": (
         "InworldTTSService(\n"
-        '        api_key=os.getenv("INWORLD_API_KEY"),\n'
+        '        api_key=os.environ["INWORLD_API_KEY"],\n'
         "        settings=InworldTTSService.Settings(\n"
         '            voice=os.getenv("INWORLD_VOICE_ID") or "Ashley",\n'
         "        ),\n"
@@ -532,14 +532,14 @@ SERVICE_CONFIGS = {
     "kokoro_tts": (
         "KokoroTTSService(\n"
         "        settings=KokoroTTSService.Settings(\n"
-        '            voice=os.getenv("KOKORO_VOICE_ID"),\n'
+        '            voice=os.environ["KOKORO_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "minimax_tts": (
         "MiniMaxHttpTTSService(\n"
-        '        api_key=os.getenv("MINIMAX_API_KEY"),\n'
-        '        group_id=os.getenv("MINIMAX_GROUP_ID"),\n'
+        '        api_key=os.environ["MINIMAX_API_KEY"],\n'
+        '        group_id=os.environ["MINIMAX_GROUP_ID"],\n'
         "        aiohttp_session=session,\n"
         "        settings=MiniMaxHttpTTSService.Settings(\n"
         '            voice=os.getenv("MINIMAX_VOICE_ID") or "Calm_Woman",\n'
@@ -550,15 +550,15 @@ SERVICE_CONFIGS = {
         "MistralTTSService(\n"
         '        api_key=os.getenv("MISTRAL_API_KEY"),\n'
         "        settings=MistralTTSService.Settings(\n"
-        '            voice=os.getenv("MISTRAL_VOICE_ID"),\n'
+        '            voice=os.environ["MISTRAL_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "neuphonic_tts": (
         "NeuphonicTTSService(\n"
-        '        api_key=os.getenv("NEUPHONIC_API_KEY"),\n'
+        '        api_key=os.environ["NEUPHONIC_API_KEY"],\n'
         "        settings=NeuphonicTTSService.Settings(\n"
-        '            voice=os.getenv("NEUPHONIC_VOICE_ID"),\n'
+        '            voice=os.environ["NEUPHONIC_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
@@ -572,7 +572,7 @@ SERVICE_CONFIGS = {
     ),
     "nvidia_sagemaker_tts": (
         "NvidiaSageMakerTTSService(\n"
-        '    endpoint_name=os.getenv("NVIDIA_SAGEMAKER_TTS_ENDPOINT_NAME"),\n'
+        '    endpoint_name=os.environ["NVIDIA_SAGEMAKER_TTS_ENDPOINT_NAME"],\n'
         '    region=os.getenv("AWS_REGION"),\n'
         "    settings=NvidiaSageMakerTTSService.Settings(\n"
         '        voice=os.getenv("NVIDIA_SAGEMAKER_TTS_VOICE_ID") or "Magpie-Multilingual.EN-US.Aria",\n'
@@ -581,7 +581,7 @@ SERVICE_CONFIGS = {
     ),
     "openai_tts": (
         "OpenAIRealtimeTTSService(\n"
-        '        api_key=os.getenv("OPENAI_API_KEY"),\n'
+        '        api_key=os.environ["OPENAI_API_KEY"],\n'
         "        settings=OpenAIRealtimeTTSService.Settings(\n"
         '            voice=os.getenv("OPENAI_VOICE_ID") or "marin",\n'
         "        ),\n"
@@ -590,14 +590,14 @@ SERVICE_CONFIGS = {
     "piper_tts": (
         "PiperTTSService(\n"
         "        settings=PiperTTSService.Settings(\n"
-        '            voice=os.getenv("PIPER_VOICE_ID"),\n'
+        '            voice=os.environ["PIPER_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "plivo_tts": (
         "PlivoTTSService(\n"
-        '        auth_id=os.getenv("PLIVO_AUTH_ID"),\n'
-        '        auth_token=os.getenv("PLIVO_AUTH_TOKEN"),\n'
+        '        auth_id=os.environ["PLIVO_AUTH_ID"],\n'
+        '        auth_token=os.environ["PLIVO_AUTH_TOKEN"],\n'
         "        settings=PlivoTTSService.Settings(\n"
         '            voice=os.getenv("PLIVO_VOICE_ID") or "lC7qzMoRE7SSjaNCVeff",\n'
         "        ),\n"
@@ -612,32 +612,32 @@ SERVICE_CONFIGS = {
     ),
     "resemble_tts": (
         "ResembleAITTSService(\n"
-        '        api_key=os.getenv("RESEMBLE_API_KEY"),\n'
+        '        api_key=os.environ["RESEMBLE_API_KEY"],\n'
         "        settings=ResembleAITTSService.Settings(\n"
-        '            voice=os.getenv("RESEMBLE_VOICE_ID"),\n'
+        '            voice=os.environ["RESEMBLE_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "rime_tts": (
         "RimeTTSService(\n"
-        '        api_key=os.getenv("RIME_API_KEY"),\n'
+        '        api_key=os.environ["RIME_API_KEY"],\n'
         "        settings=RimeTTSService.Settings(\n"
-        '            voice=os.getenv("RIME_VOICE_ID"),\n'
+        '            voice=os.environ["RIME_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "rime_v1_tts": (
         "RimeV1TTSService(\n"
-        '        api_key=os.getenv("RIME_API_KEY"),\n'
+        '        api_key=os.environ["RIME_API_KEY"],\n'
         "        settings=RimeV1TTSService.Settings(\n"
         '            model=os.getenv("RIME_MODEL") or "coda",\n'
-        '            voice=os.getenv("RIME_VOICE_ID"),\n'
+        '            voice=os.environ["RIME_VOICE_ID"],\n'
         "        ),\n"
         "    )\n"
     ),
     "sarvam_tts": (
         "SarvamTTSService(\n"
-        '        api_key=os.getenv("SARVAM_API_KEY"),\n'
+        '        api_key=os.environ["SARVAM_API_KEY"],\n'
         "        settings=SarvamTTSService.Settings(\n"
         '            voice=os.getenv("SARVAM_VOICE_ID") or "shubh_en_narration_gentle",\n'
         "        ),\n"
@@ -645,7 +645,7 @@ SERVICE_CONFIGS = {
     ),
     "smallest_tts": (
         "SmallestTTSService(\n"
-        '        api_key=os.getenv("SMALLEST_API_KEY"),\n'
+        '        api_key=os.environ["SMALLEST_API_KEY"],\n'
         "        settings=SmallestTTSService.Settings(\n"
         '            voice=os.getenv("SMALLEST_VOICE_ID") or "meher",\n'
         "        ),\n"
@@ -653,7 +653,7 @@ SERVICE_CONFIGS = {
     ),
     "soniox_tts": (
         "SonioxTTSService(\n"
-        '        api_key=os.getenv("SONIOX_API_KEY"),\n'
+        '        api_key=os.environ["SONIOX_API_KEY"],\n'
         "        settings=SonioxTTSService.Settings(\n"
         '            voice=os.getenv("SONIOX_VOICE_ID") or "Bryce",\n'
         "        ),\n"
@@ -661,7 +661,7 @@ SERVICE_CONFIGS = {
     ),
     "speechmatics_tts": (
         "SpeechmaticsTTSService(\n"
-        '        api_key=os.getenv("SPEECHMATICS_API_KEY"),\n'
+        '        api_key=os.environ["SPEECHMATICS_API_KEY"],\n'
         "        aiohttp_session=session,\n"
         "        settings=SpeechmaticsTTSService.Settings(\n"
         '            voice=os.getenv("SPEECHMATICS_VOICE_ID") or "sarah",\n'
@@ -670,7 +670,7 @@ SERVICE_CONFIGS = {
     ),
     "speechify_tts": (
         "SpeechifyHttpTTSService(\n"
-        '        api_key=os.getenv("SPEECHIFY_API_KEY"),\n'
+        '        api_key=os.environ["SPEECHIFY_API_KEY"],\n'
         "        aiohttp_session=session,\n"
         "        settings=SpeechifyHttpTTSService.Settings(\n"
         '            voice=os.getenv("SPEECHIFY_VOICE_ID") or "geffen_32",\n'
@@ -679,7 +679,7 @@ SERVICE_CONFIGS = {
     ),
     "together_tts": (
         "TogetherTTSService(\n"
-        '        api_key=os.getenv("TOGETHER_API_KEY"),\n'
+        '        api_key=os.environ["TOGETHER_API_KEY"],\n'
         "        settings=TogetherTTSService.Settings(\n"
         '            voice=os.getenv("TOGETHER_VOICE_ID") or "af_heart",\n'
         "        ),\n"
@@ -687,7 +687,7 @@ SERVICE_CONFIGS = {
     ),
     "xai_tts": (
         "XAITTSService(\n"
-        '        api_key=os.getenv("XAI_API_KEY"),\n'
+        '        api_key=os.environ["XAI_API_KEY"],\n'
         "        settings=XAITTSService.Settings(\n"
         '            voice=os.getenv("XAI_VOICE_ID") or "eve",\n'
         "        ),\n"
@@ -695,7 +695,7 @@ SERVICE_CONFIGS = {
     ),
     "zoom_ai_tts": (
         "ZoomAIHttpTTSService(\n"
-        '        api_key=os.getenv("ZOOM_AI_API_KEY"),\n'
+        '        api_key=os.environ["ZOOM_AI_API_KEY"],\n'
         "        aiohttp_session=session,\n"
         "        settings=ZoomAIHttpTTSService.Settings(\n"
         '            voice=os.getenv("ZOOM_AI_VOICE_ID") or "jenna",\n'
@@ -705,9 +705,9 @@ SERVICE_CONFIGS = {
     # Realtime Services
     "aws_nova_realtime": (
         "llm = AWSNovaSonicLLMService(\n"
-        '    secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),\n'
-        '    access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),\n'
-        '    region=os.getenv("AWS_REGION"),\n'
+        '    secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],\n'
+        '    access_key_id=os.environ["AWS_ACCESS_KEY_ID"],\n'
+        '    region=os.environ["AWS_REGION"],\n'
         '    session_token=os.getenv("AWS_SESSION_TOKEN"),\n'
         "    settings=AWSNovaSonicLLMService.Settings(\n"
         '        voice=os.getenv("AWS_VOICE_ID") or "matthew",\n'
@@ -721,7 +721,7 @@ SERVICE_CONFIGS = {
         ")\n"
         "llm = AzureRealtimeLLMService(\n"
         '    api_key=os.getenv("AZURE_REALTIME_API_KEY"),\n'
-        '    base_url=os.getenv("AZURE_REALTIME_BASE_URL"),\n'
+        '    base_url=os.environ["AZURE_REALTIME_BASE_URL"],\n'
         "    settings=AzureRealtimeLLMService.Settings(\n"
         "        session_properties=session_properties,\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -736,7 +736,7 @@ SERVICE_CONFIGS = {
         ")\n"
         "llm = AzureVoiceLiveLLMService(\n"
         '    api_key=os.getenv("AZURE_VOICE_LIVE_API_KEY"),\n'
-        '    endpoint=os.getenv("AZURE_VOICE_LIVE_ENDPOINT"),\n'
+        '    endpoint=os.environ["AZURE_VOICE_LIVE_ENDPOINT"],\n'
         "    settings=AzureVoiceLiveLLMService.Settings(\n"
         '        model="gpt-4o-mini",\n'
         "        session_properties=session_properties,\n"
@@ -746,7 +746,7 @@ SERVICE_CONFIGS = {
     ),
     "gemini_live_realtime": (
         "llm = GeminiLiveLLMService(\n"
-        '    api_key=os.getenv("GOOGLE_API_KEY"),\n'
+        '    api_key=os.environ["GOOGLE_API_KEY"],\n'
         "    settings=GeminiLiveLLMService.Settings(\n"
         '        model=os.getenv("GOOGLE_MODEL") or "models/gemini-3.8-live",\n'
         '        voice=os.getenv("GOOGLE_VOICE_ID") or "Charon",\n'
@@ -757,8 +757,8 @@ SERVICE_CONFIGS = {
     "gemini_vertex_live_realtime": (
         "llm = GeminiLiveVertexLLMService(\n"
         '        credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),\n'
-        '        project_id=os.getenv("GOOGLE_PROJECT_ID"),\n'
-        '        location=os.getenv("GOOGLE_LOCATION"),\n'
+        '        project_id=os.environ["GOOGLE_PROJECT_ID"],\n'
+        '        location=os.environ["GOOGLE_LOCATION"],\n'
         "        settings=GeminiLiveVertexLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "google/gemini-3.8-live",\n'
         '            voice=os.getenv("GOOGLE_VOICE_ID") or "Charon",\n'
@@ -768,7 +768,7 @@ SERVICE_CONFIGS = {
     ),
     "inworld_realtime": (
         "llm = InworldRealtimeLLMService(\n"
-        '    api_key=os.getenv("INWORLD_API_KEY"),\n'
+        '    api_key=os.environ["INWORLD_API_KEY"],\n'
         '    llm_model=os.getenv("INWORLD_MODEL") or "openai/gpt-4.1-mini",\n'
         '    voice=os.getenv("INWORLD_VOICE_ID") or "Clive",\n'
         "    settings=InworldRealtimeLLMService.Settings(\n"
@@ -781,7 +781,7 @@ SERVICE_CONFIGS = {
         '    voice=os.getenv("XAI_VOICE_ID") or "eve",\n'
         ")\n"
         "llm = GrokRealtimeLLMService(\n"
-        '    api_key=os.getenv("XAI_API_KEY"),\n'
+        '    api_key=os.environ["XAI_API_KEY"],\n'
         "    settings=GrokRealtimeLLMService.Settings(\n"
         "        session_properties=session_properties,\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -799,7 +799,7 @@ SERVICE_CONFIGS = {
         "    ),\n"
         ")\n"
         "llm = OpenAIRealtimeLLMService(\n"
-        '    api_key=os.getenv("OPENAI_API_KEY"),\n'
+        '    api_key=os.environ["OPENAI_API_KEY"],\n'
         "    settings=OpenAIRealtimeLLMService.Settings(\n"
         "        session_properties=session_properties,\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -808,7 +808,7 @@ SERVICE_CONFIGS = {
     ),
     "openai_live_realtime": (
         "llm = OpenAILiveLLMService(\n"
-        '    api_key=os.getenv("OPENAI_API_KEY"),\n'
+        '    api_key=os.environ["OPENAI_API_KEY"],\n'
         "    settings=OpenAILiveLLMService.Settings(\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "    ),\n"
@@ -824,7 +824,7 @@ SERVICE_CONFIGS = {
     ),
     "zoom_ai_realtime": (
         "llm = ZoomAIRealtimeLLMService(\n"
-        '    api_key=os.getenv("ZOOM_AI_API_KEY"),\n'
+        '    api_key=os.environ["ZOOM_AI_API_KEY"],\n'
         "    settings=ZoomAIRealtimeLLMService.Settings(\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "    ),\n"
@@ -833,7 +833,7 @@ SERVICE_CONFIGS = {
     "ultravox": (
         "llm =UltravoxRealtimeLLMService(\n"
         "    params=OneShotInputParams(\n"
-        '        api_key=os.getenv("ULTRAVOX_API_KEY"),\n'
+        '        api_key=os.environ["ULTRAVOX_API_KEY"],\n'
         '        system_prompt=os.getenv("ULTRAVOX_SYSTEM_PROMPT"),\n'
         "        temperature=0.3,\n"
         "        max_duration=datetime.timedelta(minutes=3),\n"
@@ -843,25 +843,25 @@ SERVICE_CONFIGS = {
     # Video Services
     "heygen_video": (
         "HeyGenVideoService(\n"
-        '    api_key=os.getenv("HEYGEN_API_KEY"),\n'
+        '    api_key=os.environ["HEYGEN_API_KEY"],\n'
         "    service_type=ServiceType.LIVE_AVATAR,\n"
         "    session=session,\n"
         "    session_request=LiveAvatarNewSessionRequest(\n"
-        '        avatar_id=os.getenv("HEYGEN_AVATAR_ID"),\n'
+        '        avatar_id=os.environ["HEYGEN_AVATAR_ID"],\n'
         "    ),\n"
         ")\n"
     ),
     "tavus_video": (
         "TavusVideoService(\n"
-        '        api_key=os.getenv("TAVUS_API_KEY"),\n'
-        '        replica_id=os.getenv("TAVUS_REPLICA_ID"),\n'
+        '        api_key=os.environ["TAVUS_API_KEY"],\n'
+        '        replica_id=os.environ["TAVUS_REPLICA_ID"],\n'
         "        session=session\n"
         "    )\n"
     ),
     "simli_video": (
         "SimliVideoService(\n"
-        '        api_key=os.getenv("SIMLI_API_KEY"),\n'
-        '        face_id=os.getenv("SIMLI_FACE_ID")\n'
+        '        api_key=os.environ["SIMLI_API_KEY"],\n'
+        '        face_id=os.environ["SIMLI_FACE_ID"]\n'
         "    )\n"
     ),
 }

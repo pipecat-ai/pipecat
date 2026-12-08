@@ -18,6 +18,7 @@ import re
 import sys
 import textwrap
 from enum import Enum
+from functools import cache
 from pathlib import Path
 
 # Add src and imports directories to path
@@ -77,7 +78,7 @@ HARDCODED_SETTINGS = {
 
 # Settings a generated bot reads from the environment with the service's own default
 # as the fallback, so the developer sees the value and an unset or empty variable
-# still gets one.
+# still gets one. A setting whose service has no default is required.
 DEFAULTED_SETTINGS = ("model", "voice", "llm_model")
 
 # `<setting>=os.getenv("<ENV>")` in a generated config.
@@ -220,7 +221,8 @@ def apply_setting_defaults(
 
     Rewrites ``model=os.getenv("X")`` to ``model=os.getenv("X") or "<default>"``. The
     ``or`` also covers a variable set to an empty string, which a copied
-    ``.env.example`` leaves behind.
+    ``.env.example`` leaves behind. A setting with no default is required and reads
+    ``os.environ["X"]``.
 
     Returns:
         The rewritten config, and each setting's environment variable mapped to its
@@ -235,7 +237,8 @@ def apply_setting_defaults(
         default = resolve_setting_default(service_value, field)
         settings[env] = default
         if default is None:
-            return match[0]
+            # Required: the service has no default to fall back to.
+            return f'{field}=os.environ["{env}"]'
         if isinstance(default, int):
             # The environment holds a string; the setting takes a number.
             return f'{field}=int(os.getenv("{env}") or {default})'
@@ -244,11 +247,99 @@ def apply_setting_defaults(
     return _ENV_READ.sub(rewrite, config), settings
 
 
-def get_service_classes(service_value: str) -> list:
+@cache
+def _find_class(service_value: str, class_name: str):
+    """The class a config calls by ``class_name``: one of the service's own, or by search."""
+    for klass in get_service_classes(service_value):
+        if klass.__name__ == class_name:
+            return klass
+    import pipecat
+
+    result = find_class_in_directory(Path(pipecat.__file__).parent / "services", class_name)
+    if not result:
+        return None
+    try:
+        return getattr(__import__(result[1], fromlist=[class_name]), class_name)
+    except Exception:
+        return None
+
+
+def _is_required(klass, name: str) -> bool | None:
+    """Whether ``klass`` requires ``name``, as a Pydantic field or constructor parameter.
+
+    None when ``klass`` doesn't take ``name`` by that name (e.g. it passes ``**kwargs``
+    through).
+    """
+    model_fields = getattr(klass, "model_fields", None)
+    if isinstance(model_fields, dict) and name in model_fields:
+        return model_fields[name].is_required()
+    param = inspect.signature(klass.__init__).parameters.get(name)
+    if param is None:
+        return None
+    return param.default is inspect.Parameter.empty
+
+
+def _required_reads(service_value: str, config: str) -> set[tuple[str, str]]:
+    """The ``(argument, ENV)`` pairs in ``config`` whose callee requires the argument.
+
+    Each ``os.getenv("ENV")`` read is checked against the class it is passed to in
+    the config, e.g. ``OneShotInputParams(api_key=...)``, not only the service class.
+    """
+    try:
+        tree = ast.parse(config)
+    except SyntaxError:
+        return set()
+    required = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        class_name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        # Classes only: skip calls such as os.getenv() and the Settings(...) blocks.
+        if not class_name or not class_name[0].isupper() or class_name == "Settings":
+            continue
+        klass = _find_class(service_value, class_name)
+        if klass is None:
+            continue
+        for kw in node.keywords:
+            value = kw.value
+            if (
+                kw.arg
+                and isinstance(value, ast.Call)
+                and ast.unparse(value.func) == "os.getenv"
+                and len(value.args) == 1
+                and isinstance(value.args[0], ast.Constant)
+                and _is_required(klass, kw.arg)
+            ):
+                required.add((kw.arg, value.args[0].value))
+    return required
+
+
+def apply_required_reads(service_value: str, config: str) -> str:
+    """Read each value the service requires with ``os.environ[...]``.
+
+    A required constructor parameter or model field has no other source, such as an
+    SDK that reads its own variable or a cloud credential chain, so a missing variable
+    raises a KeyError that names it. An optional one keeps ``os.getenv()``, which
+    leaves those other sources free to supply the value.
+    """
+    required = _required_reads(service_value, config)
+
+    def rewrite(match: re.Match) -> str:
+        field, env = match["field"], match["env"]
+        if (field, env) not in required:
+            return match[0]
+        return f'{field}=os.environ["{env}"]'
+
+    return _ENV_READ.sub(rewrite, config)
+
+
+@cache
+def get_service_classes(service_value: str) -> tuple:
     """Import and return each class a service's metadata lists, primary class first."""
     service_def = get_service_metadata(service_value)
     if not service_def or not service_def.class_name:
-        return []
+        return ()
     class_names = service_def.class_name
     if not isinstance(class_names, list):
         class_names = [class_names]
@@ -267,7 +358,7 @@ def get_service_classes(service_value: str) -> list:
             classes.append(getattr(module, class_name))
         except Exception as e:
             print(f"  # Warning: Could not import {service_value}: {e}", file=sys.stderr)
-    return classes
+    return tuple(classes)
 
 
 def get_service_class(service_value: str):
@@ -527,6 +618,7 @@ def generate_all_configs() -> tuple[
                 continue
 
             config, settings = apply_setting_defaults(service_value, config)
+            config = apply_required_reads(service_value, config)
             configs[service_value] = config
             if settings:
                 setting_defaults[service_value] = settings
