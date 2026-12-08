@@ -15,7 +15,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -91,7 +91,9 @@ class AWSBedrockLLMSettings(LLMSettings):
     stop_sequences: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     latency: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     effort: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    service_tier: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    service_tier: Literal["reserved", "priority", "default", "flex"] | str | None | NotGiven = (
+        field(default_factory=lambda: NOT_GIVEN)
+    )
     enable_prompt_caching: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     additional_model_request_fields: dict[str, Any] | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
