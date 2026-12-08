@@ -45,6 +45,7 @@ from pipecat.evals.authoring import (
     draft_scenario_file,
     drafting_llm,
     is_conversation_file,
+    judge_block,
     load_conversation,
     repro_path,
 )
@@ -1796,6 +1797,7 @@ def _convert_conversation_json(
     kinds: Sequence[str] = ("scripted",),
     focus: str | None = None,
     judge_config: Path | None = None,
+    check: bool = True,
     conversation_hint: str = "CONVERSATION",
 ) -> None:
     """Draft ``output`` from a conversation recording, validate it, and print follow-up commands.
@@ -1811,12 +1813,21 @@ def _convert_conversation_json(
         raise typer.BadParameter(str(e), param_hint=conversation_hint)
     try:
         llm = drafting_llm(judge_config)
+        judge = judge_block(judge_config)
     except (ValueError, OSError, ImportError, AttributeError) as e:
         raise typer.BadParameter(str(e), param_hint="--judge-config")
 
     try:
         written = asyncio.run(
-            draft_scenario_file(conversation, output, kinds=kinds, focus=focus, llm=llm)
+            draft_scenario_file(
+                conversation,
+                output,
+                kinds=kinds,
+                focus=focus,
+                llm=llm,
+                judge=judge,
+                check_recording=check,
+            )
         )
     except DraftError as e:
         print(f"Drafting failed, no file written: {e}")
@@ -1828,6 +1839,15 @@ def _convert_conversation_json(
         print(f"Wrote {written}, but it does not load: {e}")
         raise typer.Exit(code=1)
     print(f"Wrote {written}: {', '.join(scenario.name for scenario in loaded)}")
+    review = [
+        line.removeprefix("# REVIEW: ")
+        for line in written.read_text(encoding="utf-8").splitlines()
+        if line.startswith("# REVIEW: ")
+    ]
+    if review:
+        print("\nThe draft still fails these checks (noted at the top of the file):")
+        for note in review:
+            print(f"  - {note}")
     print()
     print("Review every drafted assertion, then run a bot against it:")
     print(f"  $EDITOR {written}")
@@ -1890,6 +1910,13 @@ def convert_cmd(
         help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
         "assertions (default: the default judge's local Ollama model, reasoning on).",
     ),
+    no_check: bool = typer.Option(
+        False,
+        "--no-check",
+        help="Skip judging the recording against a simulation draft (with --focus the "
+        "recording must fail the drafted success; without, pass it), which redrafts one "
+        "that doesn't. Saves the judge calls.",
+    ),
     verbose: bool = typer.Option(
         False,
         "--verbose",
@@ -1902,9 +1929,13 @@ def convert_cmd(
 
     A scripted draft replays the user's turns verbatim, expects each call the
     bot made, and carries an LLM-drafted ``eval:`` criterion per bot reply. A
-    simulation draft gets an LLM-drafted persona, goal, success and metrics.
-    Review every drafted assertion before first run. Exits 1 when drafting fails,
-    writing no file.
+    simulation draft gets an LLM-drafted persona, goal, success and metrics,
+    checked before it's written: the persona must carry every detail the
+    caller gave that the bot used, and the recording is judged against it (with
+    --judge-config's judge) and must fail it with --focus, pass it without. A
+    draft failing a check is redrafted with the reason; one still failing is
+    written with the problem noted at its top. Review every drafted assertion
+    before first run. Exits 1 when drafting fails, writing no file.
     """
     if output is None:
         output = repro_path(conversation)
@@ -1925,6 +1956,7 @@ def convert_cmd(
         kinds=tuple(dict.fromkeys(kind)) if kind else ("scripted",),
         focus=focus,
         judge_config=judge_config,
+        check=not no_check,
     )
 
 
