@@ -133,14 +133,22 @@ class PgmqBus(WorkerBus):
         self._max_poll_seconds = max_poll_seconds
         self._queue_name: str | None = None
         self._reader_task: asyncio.Task | None = None
+        self._start_lock = asyncio.Lock()
 
     async def start(self):
         """Join the channel via the backend and start the reader task."""
-        await super().start()
-        self._queue_name = await self._backend.join(self._channel)
-        logger.debug(f"{self}: joined channel via backend; queue='{self._queue_name}'")
-        self._reader_task = self.create_task(self._reader_loop())
-        await asyncio.sleep(0)
+        async with self._start_lock:
+            if self._running:
+                return
+            try:
+                await super().start()
+                self._queue_name = await self._backend.join(self._channel)
+                logger.debug(f"{self}: joined channel via backend; queue='{self._queue_name}'")
+                self._reader_task = self.create_task(self._reader_loop())
+                await asyncio.sleep(0)
+            except BaseException:
+                await self.stop()
+                raise
 
     async def stop(self):
         """Stop the reader task and leave the channel."""
