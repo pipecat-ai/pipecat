@@ -11,6 +11,9 @@ from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 from websockets.protocol import State
 
 from pipecat.frames.frames import ErrorFrame, TTSSpeakFrame, TTSStoppedFrame
@@ -483,3 +486,117 @@ async def test_no_dict_id_is_sent_by_default():
 
     assert "dict_id" not in _sent_config(service)
     assert "dict_id" not in payload
+
+
+def _rate_limited(retry_after: str | None = None) -> InvalidStatus:
+    headers = Headers({"Retry-After": retry_after} if retry_after is not None else {})
+    return InvalidStatus(Response(429, "Too Many Requests", headers))
+
+
+def _fast_retries(service: SarvamTTSService, interval: float = 0.05) -> SarvamTTSService:
+    service._CONNECT_FIRST_RETRY_DELAY = interval
+    service._CONNECT_RETRY_INTERVAL = interval
+    return service
+
+
+class _IdleWebsocket(_FakeWebsocket):
+    """Stays open, sending nothing, until closed."""
+
+    def __init__(self):
+        super().__init__()
+        self._closed = asyncio.Event()
+
+    async def close(self):
+        await super().close()
+        self._closed.set()
+
+    async def __aiter__(self):
+        await self._closed.wait()
+        return
+        yield
+
+
+class _ConnectRecorder:
+    """Stands in for ``_websocket_connect``, failing the first ``failures`` calls."""
+
+    def __init__(self, failures: int, error_factory=_rate_limited):
+        self.failures = failures
+        self.error_factory = error_factory
+        self.times: list[float] = []
+
+    async def __call__(self, *args, **kwargs):
+        self.times.append(time.monotonic())
+        if len(self.times) <= self.failures:
+            raise self.error_factory()
+        return _IdleWebsocket()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_connection_stops_after_four_attempts(monkeypatch):
+    """A connection refused with 429 is retried on the next turns, then given up
+    for good: no turn after that opens another connection."""
+    service = _fast_retries(_service())
+    connect = _ConnectRecorder(failures=100)
+    monkeypatch.setattr(service, "_websocket_connect", connect)
+
+    frames = [TTSSpeakFrame(f"Turn {i}.") for i in range(8)]
+    _, up = await run_test(service, frames_to_send=[*frames, SleepFrame(sleep=0.3)])
+
+    assert len(connect.times) == SarvamTTSService._CONNECT_MAX_ATTEMPTS
+    assert not service.is_usable
+    errors = [f for f in up if isinstance(f, ErrorFrame) and "Sarvam TTS Websocket" in f.error]
+    assert "giving up after 4 attempts" in errors[-1].error
+
+
+@pytest.mark.asyncio
+async def test_retries_are_spaced_out(monkeypatch):
+    """Each retry waits out the backoff the failure before it set."""
+    interval = 0.1
+    service = _fast_retries(_service(), interval)
+    connect = _ConnectRecorder(failures=100)
+    monkeypatch.setattr(service, "_websocket_connect", connect)
+
+    frames = [TTSSpeakFrame(f"Turn {i}.") for i in range(4)]
+    await run_test(service, frames_to_send=frames)
+
+    gaps = [b - a for a, b in zip(connect.times, connect.times[1:])]
+    assert gaps and min(gaps) >= interval * (1 - SarvamTTSService._CONNECT_RETRY_JITTER)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_header_is_waited_out(monkeypatch):
+    service = _fast_retries(_service(), 0.01)
+    connect = _ConnectRecorder(failures=1, error_factory=lambda: _rate_limited("0.3"))
+    monkeypatch.setattr(service, "_websocket_connect", connect)
+
+    await run_test(service, frames_to_send=[TTSSpeakFrame("Hello.")])
+
+    assert len(connect.times) == 2
+    assert connect.times[1] - connect.times[0] >= 0.3
+
+
+@pytest.mark.asyncio
+async def test_a_successful_connection_starts_the_retries_over(monkeypatch):
+    service = _fast_retries(_service())
+    connect = _ConnectRecorder(failures=2)
+    monkeypatch.setattr(service, "_websocket_connect", connect)
+
+    await run_test(service, frames_to_send=[TTSSpeakFrame("One."), TTSSpeakFrame("Two.")])
+
+    assert len(connect.times) == 3
+    assert service.is_usable
+    assert service._connect_failures == 0
+    assert service._next_connect_at == 0.0
+
+
+@pytest.mark.asyncio
+async def test_making_the_service_usable_again_resets_the_retries():
+    service = _service()
+    service._connect_failures = SarvamTTSService._CONNECT_MAX_ATTEMPTS
+    service._next_connect_at = time.monotonic() + 60
+    await service.set_usable(False)
+
+    await service.set_usable(True)
+
+    assert service._connect_failures == 0
+    assert service._next_connect_at == 0.0

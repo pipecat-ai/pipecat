@@ -36,8 +36,11 @@ Indian languages:
 See https://docs.sarvam.ai/api-reference-docs/text-to-speech/stream for full API details.
 """
 
+import asyncio
 import base64
 import json
+import random
+import time
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -767,6 +770,14 @@ class SarvamTTSService(InterruptibleTTSService):
     - flush: Signal to process remaining buffered text
     - ping: Keepalive signal
 
+    **Connection failures:**
+    A connection that fails to open, for example on a ``429`` when the
+    account's concurrency limit is reached, is retried on the next attempt to
+    speak after a short wait: about 0.1 s after the first failure and about 2 s
+    after each later one, or longer if the server's ``Retry-After`` asks. After
+    four failures in a row the service stops connecting and is no longer
+    usable, so a ``ServiceSwitcher`` can move on.
+
     Example::
 
         # Using bulbul:v3 with temperature control
@@ -786,6 +797,17 @@ class SarvamTTSService(InterruptibleTTSService):
 
     Settings = SarvamTTSSettings
     _settings: Settings
+
+    # Connection retries follow LiveKit's default ``APIConnectOptions``: the
+    # first retry almost at once, then one every 2 s, and no more after the
+    # first attempt and three retries fail in a row. The jitter keeps many
+    # sessions refused together from retrying together.
+    _CONNECT_MAX_ATTEMPTS = 4
+    _CONNECT_FIRST_RETRY_DELAY = 0.1
+    _CONNECT_RETRY_INTERVAL = 2.0
+    _CONNECT_RETRY_JITTER = 0.25
+    # The longest server-requested ``Retry-After`` the service waits out.
+    _CONNECT_MAX_RETRY_AFTER = 30.0
 
     @deprecated(
         "`SarvamTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
@@ -1073,6 +1095,11 @@ class SarvamTTSService(InterruptibleTTSService):
 
         self._receive_task = None
 
+        # Consecutive failed connection attempts, and the earliest time the
+        # next attempt may start.
+        self._connect_failures = 0
+        self._next_connect_at = 0.0
+
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
@@ -1164,10 +1191,17 @@ class SarvamTTSService(InterruptibleTTSService):
         await self._disconnect_websocket()
 
     async def _connect_websocket(self):
-        """Establish WebSocket connection to Sarvam API."""
+        """Establish WebSocket connection to Sarvam API.
+
+        Waits out the backoff left by earlier failed attempts first.
+        """
         try:
             if self._websocket and self._websocket.state is State.OPEN:
                 return
+
+            delay = self._next_connect_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
 
             ws_additional_headers = {
                 "api-subscription-key": self._api_key,
@@ -1180,14 +1214,58 @@ class SarvamTTSService(InterruptibleTTSService):
             )
             logger.debug("Connected to Sarvam TTS Websocket")
             await self._send_config()
+            self._connect_failures = 0
+            self._next_connect_at = 0.0
 
             await self._call_event_handler("on_connected")
         except Exception as e:
-            await self.push_error(
-                error_msg=f"Error connecting to Sarvam TTS Websocket: {e}", exception=e
-            )
             self._websocket = None
+            await self._record_connect_failure(e)
             await self._call_event_handler("on_connection_error", f"{e}")
+
+    async def _record_connect_failure(self, error: Exception):
+        """Report a failed connection attempt and schedule when the next may start.
+
+        After ``_CONNECT_MAX_ATTEMPTS`` failures in a row the error is reported
+        as permanent, leaving the service unusable.
+
+        Args:
+            error: The exception the attempt failed with.
+        """
+        self._connect_failures += 1
+        error_msg = f"Error connecting to Sarvam TTS Websocket: {error}"
+        if self._connect_failures >= self._CONNECT_MAX_ATTEMPTS:
+            await self.push_error(
+                error_msg=f"{error_msg} (giving up after {self._connect_failures} attempts)",
+                exception=error,
+                force_treat_as_permanent=True,
+            )
+            return
+
+        delay = (
+            self._CONNECT_FIRST_RETRY_DELAY
+            if self._connect_failures == 1
+            else self._CONNECT_RETRY_INTERVAL
+        )
+        delay *= random.uniform(1 - self._CONNECT_RETRY_JITTER, 1 + self._CONNECT_RETRY_JITTER)
+        retry_after = _retry_after_seconds(error)
+        if retry_after is not None:
+            delay = max(delay, min(retry_after, self._CONNECT_MAX_RETRY_AFTER))
+        self._next_connect_at = time.monotonic() + delay
+        await self.push_error(error_msg=error_msg, exception=error)
+
+    async def set_usable(self, is_usable: bool):
+        """Set whether this service can be given work.
+
+        Args:
+            is_usable: Whether the service can be given work.
+        """
+        # Whatever made the connection fail has been dealt with, so the next
+        # attempt starts a fresh run of retries.
+        if is_usable:
+            self._connect_failures = 0
+            self._next_connect_at = 0.0
+        await super().set_usable(is_usable)
 
     async def _send_config(self):
         """Send initial configuration message."""
@@ -1325,3 +1403,15 @@ class SarvamTTSService(InterruptibleTTSService):
             yield None
         except Exception as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
+
+
+def _retry_after_seconds(error: Exception) -> float | None:
+    """The seconds a refused handshake's ``Retry-After`` header asks to wait, if any."""
+    headers = getattr(getattr(error, "response", None), "headers", None)
+    value = headers.get("Retry-After") if headers is not None else None
+    if value is None:
+        return None
+    try:
+        return max(float(value), 0.0)
+    except (TypeError, ValueError):
+        return None
