@@ -689,10 +689,13 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
 
     async def _send_message_item(self, text: str, role: str = "user"):
         """Put text into the conversation for the model to take in, without answering it."""
+        # An assistant message's text is output_text. Any other message's is
+        # input_text.
+        content_type = "output_text" if role == "assistant" else "input_text"
         item = events.ConversationItem(
             type="message",
             role=role,  # type: ignore[arg-type]
-            content=[events.ItemContent(type="input_text", text=text)],
+            content=[events.ItemContent(type=content_type, text=text)],
         )
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
 
