@@ -458,7 +458,9 @@ class SarvamSTTService(STTService):
         self._keyterms = list(keyterms) if keyterms is not None else None
 
         # Store connection parameters
-        self._input_audio_codec = input_audio_codec
+        # Sarvam takes the codec as a connection parameter. Each audio message
+        # always says "audio/wav", the only encoding the SDK accepts there.
+        self._input_audio_codec = input_audio_codec.removeprefix("audio/")
 
         # Initialize Sarvam SDK client
         self._sdk_headers = sdk_headers()
@@ -621,17 +623,10 @@ class SarvamSTTService(STTService):
             # Convert audio bytes to base64 for Sarvam API
             audio_base64 = base64.b64encode(audio).decode("utf-8")
 
-            # Convert input_audio_codec to encoding format (prepend "audio/" if needed)
-            encoding = (
-                self._input_audio_codec
-                if self._input_audio_codec.startswith("audio/")
-                else f"audio/{self._input_audio_codec}"
-            )
-
             # Build method arguments
             method_kwargs = {
                 "audio": audio_base64,
-                "encoding": encoding,
+                "encoding": "audio/wav",
                 "sample_rate": self.sample_rate,
             }
 
@@ -652,6 +647,10 @@ class SarvamSTTService(STTService):
                 "model": self._settings.model,
                 "sample_rate": str(self.sample_rate),
             }
+
+            # "wav" is the server default, so only send the codec when it differs.
+            if self._input_audio_codec != "wav":
+                connect_kwargs["input_audio_codec"] = self._input_audio_codec
 
             # Enable flush signal when using Pipecat's VAD (not Sarvam's) so that
             # the flush() call on user-stopped-speaking is honored by the server.
@@ -879,14 +878,9 @@ class SarvamSTTService(STTService):
             silence: Silent 16-bit mono PCM audio bytes.
         """
         audio_base64 = base64.b64encode(silence).decode("utf-8")
-        encoding = (
-            self._input_audio_codec
-            if self._input_audio_codec.startswith("audio/")
-            else f"audio/{self._input_audio_codec}"
-        )
         method_kwargs = {
             "audio": audio_base64,
-            "encoding": encoding,
+            "encoding": "audio/wav",
             "sample_rate": self.sample_rate,
         }
         # We know client exists because _is_keepalive_ready(), called before
