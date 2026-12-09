@@ -58,6 +58,7 @@ Example YAML::
 """
 
 import json
+import re
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -76,6 +77,67 @@ BUILT_IN_ACTIONS = BUILT_IN_ACTIONS_WITHOUT_HANDLER | {"function"}
 
 RETURN = "return"
 """The transition target that, inside a subflow, leads to the ``return_to`` of the node running it."""
+
+# A ``{{ key }}`` or ``{{ key.sub.key }}`` placeholder in a node's prompt text.
+# Only identifiers and dots are accepted, so prose braces are left alone. A
+# leading backslash escapes it: ``\{{ key }}`` renders as ``{{ key }}``.
+_PLACEHOLDER = re.compile(
+    r"(\\?)\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\}\}"
+)
+
+
+def placeholders(text: str) -> list[str]:
+    r"""The state each ``{{ key }}`` placeholder in ``text`` names, in order, each once.
+
+    A placeholder names a key of the manager's ``state``, or a path into a
+    mapping stored there, such as ``order.size``. An escaped ``\{{ key }}`` is
+    a literal and names nothing, and braces around anything but a name or a
+    dotted path are prose::
+
+        placeholders(r"Hi {{ name }}: a {{ order.size }} order, {{name}}. \{{ x }}")
+        # ["name", "order.size"]
+
+    Args:
+        text: Prompt text, as a node's ``role_message``, a task message's
+            ``content`` or a ``tts_say`` action's ``text`` holds it.
+
+    Returns:
+        The names and dotted paths, in the order they first appear.
+    """
+    return list(dict.fromkeys(match[2] for match in _PLACEHOLDER.finditer(text) if not match[1]))
+
+
+def node_placeholders(node: Mapping[str, Any]) -> list[str]:
+    """The state a node's prompts name, in order, each once.
+
+    These are the texts :class:`~pipecat.flows.FlowManager` fills from its
+    state each time it enters the node: the ``role_message``, the ``content``
+    of each of the ``task_messages``, and the ``text`` of each ``tts_say``
+    action. Entering the node fails if one of them names state that isn't set.
+
+    Args:
+        node: The node as a dict: a ``NodeConfig``, or a :class:`FlowConfig`
+            node dumped with ``model_dump()``.
+
+    Returns:
+        The names and dotted paths, in the order they first appear.
+    """
+    return list(dict.fromkeys(key for text in _rendered_texts(node) for key in placeholders(text)))
+
+
+def _rendered_texts(node: Mapping[str, Any]) -> list[str]:
+    """The texts of a node that the manager fills from its state as it enters the node."""
+    texts: list[str] = []
+    if isinstance(role := node.get("role_message"), str):
+        texts.append(role)
+    for message in node.get("task_messages") or ():
+        if isinstance(content := message.get("content"), str):
+            texts.append(content)
+    for key in ("pre_actions", "post_actions"):
+        for action in node.get(key) or ():
+            if action.get("type") == "tts_say" and isinstance(text := action.get("text"), str):
+                texts.append(text)
+    return texts
 
 
 def case_key(value: Any) -> str:
