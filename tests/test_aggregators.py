@@ -57,6 +57,30 @@ class TestSentenceAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert received_down[-1].text == "Okay."
 
+    async def test_frame_spanning_sentence_boundary(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[TextFrame(text="Hello. How are"), TextFrame(text=" you?")],
+            expected_down_frames=[TextFrame, TextFrame],
+        )
+        assert [f.text for f in received_down] == ["Hello. ", "How are you?"]
+
+    async def test_frame_with_several_sentences(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[
+                TextFrame(text="Hi there. I am Dr"),
+                TextFrame(text=". Smith. Bye"),
+                TextFrame(text="!"),
+            ],
+            expected_down_frames=[TextFrame, TextFrame, TextFrame],
+        )
+        assert [f.text for f in received_down] == ["Hi there. ", "I am Dr. Smith. ", "Bye!"]
+
 
 class TestGatedAggregator(unittest.IsolatedAsyncioTestCase):
     async def test_gated_aggregator(self):
