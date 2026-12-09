@@ -349,9 +349,9 @@ SERVICE_CONFIGS = {
     ),
     "scaleway_llm": (
         "ScalewayLLMService(\n"
-        '        api_key=os.getenv("SCALEWAY_API_KEY"),\n'
+        '        api_key=os.environ["SCALEWAY_API_KEY"],\n'
         "        settings=ScalewayLLMService.Settings(\n"
-        '            model=os.getenv("SCALEWAY_MODEL", "qwen3.6-35b-a3b"),\n'
+        '            model=os.getenv("SCALEWAY_MODEL") or "qwen3.6-35b-a3b",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -964,6 +964,9 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
     },
     "sarvam_llm": {
         "SARVAM_MODEL": "sarvam-105b",
+    },
+    "scaleway_llm": {
+        "SCALEWAY_MODEL": "qwen3.6-35b-a3b",
     },
     "smallest_llm": {
         "SMALLEST_MODEL": "electron",

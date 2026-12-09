@@ -801,7 +801,6 @@ class ServiceRegistry:
             env_prefix="SCALEWAY",
             include_params=["api_key"],
             settings_params=["model", "system_instruction"],
-            param_defaults={"model": "qwen3.6-35b-a3b"},
         ),
         ServiceDefinition(
             value="smallest_llm",
