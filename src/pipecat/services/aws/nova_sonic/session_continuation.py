@@ -233,9 +233,17 @@ class SessionContinuationHelper:
         self._barge_in_detected = False
 
     def set_disconnected(self):
-        """Called when the current session disconnects."""
+        """Called when the current session disconnects.
+
+        Forgets the session's history and transition state. A reconnect seeds
+        the history again from the context, which already holds every turn.
+        """
         self._wants_connection = False
         self._connected_time = None
+        self._conversation_history.clear()
+        self._waiting_for_audio_start = False
+        self._waiting_for_completion = False
+        self._audio_start_wait_time = None
 
     def seed_history(self, role: str, text: str):
         """Seed conversation history with initial context messages."""
