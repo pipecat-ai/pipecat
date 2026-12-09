@@ -3738,7 +3738,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
 class TestRealtimeSetUpItemsNameTheirMessages(unittest.IsolatedAsyncioTestCase):
     """An adapter says which context messages each item it sets a conversation up with stands for."""
 
-    adapters = (OpenAIRealtimeLLMAdapter, InworldRealtimeLLMAdapter)
+    adapters = (OpenAIRealtimeLLMAdapter, InworldRealtimeLLMAdapter, AzureVoiceLiveLLMAdapter)
 
     async def test_a_lone_user_message_is_the_message_its_item_stands_for(self):
         """The system message is the session's instruction, so the item stands for the user's."""

@@ -26,6 +26,9 @@ class OpenAIProtocolAppendedMessageTests:
     once per service.
     """
 
+    # The content type the service's API takes for an assistant message's text.
+    assistant_content_type = "output_text"
+
     def _build_service(self):
         raise NotImplementedError
 
@@ -35,6 +38,10 @@ class OpenAIProtocolAppendedMessageTests:
         self.service._api_session_ready = True
         self.service._llm_needs_conversation_setup = False
 
+    async def _api_reports_item(self, item):
+        """Have the API report an item it added to the conversation."""
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
+
     async def _append(self, role: str):
         await self.service._handle_messages_append(
             LLMMessagesAppendFrame(messages=[{"role": role, "content": "Hello!"}])
@@ -42,11 +49,11 @@ class OpenAIProtocolAppendedMessageTests:
         (event,) = [c.args[0] for c in self.service.send_client_event.call_args_list]
         return event.item
 
-    async def test_an_appended_assistant_message_goes_in_as_output_text(self):
+    async def test_an_appended_assistant_message_goes_in_as_the_assistants_text(self):
         item = await self._append("assistant")
 
         self.assertEqual(item.role, "assistant")
-        self.assertEqual(item.content[0].type, "output_text")
+        self.assertEqual(item.content[0].type, self.assistant_content_type)
 
     async def test_an_appended_user_message_goes_in_as_input_text(self):
         item = await self._append("user")
@@ -68,7 +75,7 @@ class OpenAIProtocolAppendedMessageTests:
         item = await self._append("assistant")
 
         # The API reports every item it adds, this one included.
-        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
+        await self._api_reports_item(item)
 
         pushed = [c.args[0] for c in self.service.push_frame.call_args_list]
         self.assertFalse(any(isinstance(f, LLMFullResponseStartFrame) for f in pushed))
@@ -97,3 +104,19 @@ class TestInworldRealtimeAppendedMessages(
         from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 
         return InworldRealtimeLLMService(api_key="test")
+
+
+class TestAzureVoiceLiveAppendedMessages(
+    OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
+):
+    assistant_content_type = "text"
+
+    def _build_service(self):
+        from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
+
+        return AzureVoiceLiveLLMService(
+            api_key="test", endpoint="https://my-resource.services.ai.azure.com"
+        )
+
+    async def _api_reports_item(self, item):
+        await self.service._handle_evt_conversation_item_created(SimpleNamespace(item=item))

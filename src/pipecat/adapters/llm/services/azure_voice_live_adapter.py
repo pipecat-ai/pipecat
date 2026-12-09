@@ -12,7 +12,7 @@ Azure's Voice Live API.
 
 import copy
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypedDict, cast
 
 from loguru import logger
@@ -30,11 +30,14 @@ class AzureVoiceLiveLLMInvocationParams(TypedDict):
     Parameters:
         system_instruction: System prompt/instructions for the session.
         messages: List of conversation items formatted for Voice Live.
+        item_messages: For each item of ``messages``, the context messages it
+            stands for.
         tools: List of tool definitions.
     """
 
     system_instruction: str | None
     messages: list[events.ConversationItem]
+    item_messages: list[list[LLMContextMessage]]
     tools: list[dict[str, Any]]
 
 
@@ -83,6 +86,7 @@ class AzureVoiceLiveLLMAdapter(BaseLLMAdapter):
         return {
             "system_instruction": effective_system,
             "messages": messages.messages,
+            "item_messages": messages.item_messages,
             "tools": self._realtime_session_tools(context.tools, service_tools) or [],
         }
 
@@ -108,6 +112,8 @@ class AzureVoiceLiveLLMAdapter(BaseLLMAdapter):
 
         messages: list[events.ConversationItem]
         system_instruction: str | None = None
+        # For each item of `messages`, the context messages it stands for.
+        item_messages: list[list[LLMContextMessage]] = field(default_factory=list)
 
     def _from_universal_context_messages(
         self, universal_context_messages: list[LLMContextMessage]
@@ -131,10 +137,11 @@ class AzureVoiceLiveLLMAdapter(BaseLLMAdapter):
         # dispatch LLMSpecific items through a per-provider passthrough.
         # The pack-into-single-text-message strategy here doesn't compose
         # with opaque per-provider payloads.
+        standard_messages: list[LLMContextMessage] = [
+            m for m in universal_context_messages if isinstance(m, dict)
+        ]
         messages: list[dict[str, Any]] = [
-            cast(dict[str, Any], m)
-            for m in copy.deepcopy(universal_context_messages)
-            if isinstance(m, dict)
+            cast(dict[str, Any], m) for m in copy.deepcopy(standard_messages)
         ]
         system_instruction = None
 
@@ -142,6 +149,7 @@ class AzureVoiceLiveLLMAdapter(BaseLLMAdapter):
         if messages and messages[0].get("role") == "system":
             self._warn_context_system_message()
             system = messages.pop(0)
+            standard_messages.pop(0)
             content = system.get("content")
             if isinstance(content, str):
                 system_instruction = content
@@ -162,6 +170,7 @@ class AzureVoiceLiveLLMAdapter(BaseLLMAdapter):
                     self._from_universal_context_message(cast(LLMContextMessage, messages[0]))
                 ],
                 system_instruction=system_instruction,
+                item_messages=[standard_messages],
             )
 
         # Pack multiple messages into a single user message
@@ -195,6 +204,7 @@ class AzureVoiceLiveLLMAdapter(BaseLLMAdapter):
                 )
             ],
             system_instruction=system_instruction,
+            item_messages=[standard_messages],
         )
 
     def _from_universal_context_message(

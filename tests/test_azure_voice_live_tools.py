@@ -8,8 +8,8 @@
 
 Voice Live announces a call as a ``function_call`` item and sends its arguments
 in ``response.function_call_arguments.done``; the service runs the call then.
-Results come back through the context, either as regular tool messages or, for
-tools registered with ``cancel_on_interruption=False``, as async-tool messages.
+The service sends each result to Voice Live from its ``FunctionCallResultFrame``,
+and creates the response to it when the assistant aggregator asks.
 """
 
 import json
@@ -17,8 +17,10 @@ from typing import Any
 
 import pytest
 
+from pipecat.frames.frames import FunctionCallResultFrame, FunctionCallResultProperties
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.azure.voice_live import events
 from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
 
@@ -135,7 +137,7 @@ async def test_a_function_call_runs_once_its_arguments_are_done(name_in_argument
     """The call item is announced twice, by conversation.item.created and
     response.output_item.added, and runs once."""
     service, _, _ = _make_service()
-    service._context = LLMContext()
+    service._context_sync._context = LLMContext()
     calls = []
 
     async def _record_calls(function_calls):
@@ -168,7 +170,7 @@ async def test_a_function_call_runs_once_its_arguments_are_done(name_in_argument
 @pytest.mark.asyncio
 async def test_arguments_for_an_unannounced_call_run_nothing():
     service, _, _ = _make_service()
-    service._context = LLMContext()
+    service._context_sync._context = LLMContext()
     calls = []
 
     async def _record_calls(function_calls):
@@ -181,6 +183,16 @@ async def test_arguments_for_an_unannounced_call_run_nothing():
     assert calls == []
 
 
+def _result(*, is_final: bool = True) -> FunctionCallResultFrame:
+    return FunctionCallResultFrame(
+        function_name="get_current_weather",
+        tool_call_id=CALL_ID,
+        arguments={},
+        result={"temp": 24},
+        properties=FunctionCallResultProperties(is_final=is_final),
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_tool_result_is_sent_and_answered():
     service, sent, _ = _make_service()
@@ -189,8 +201,13 @@ async def test_a_tool_result_is_sent_and_answered():
     service._response_in_flight = False
     sent.events.clear()
 
+    await service._handle_function_call_result(_result())
+    assert sent.tool_outputs() == [(CALL_ID, '{"temp": 24}')]
+    assert sent.responses_created() == 0
+
+    # The assistant aggregator records the result, then asks for a response.
     context.add_message({"role": "tool", "tool_call_id": CALL_ID, "content": '{"temp": 24}'})
-    await service._handle_context(context)
+    await service._handle_context(context, FrameDirection.UPSTREAM)
 
     assert sent.tool_outputs() == [(CALL_ID, '{"temp": 24}')]
     assert sent.responses_created() == 1
@@ -207,12 +224,15 @@ async def test_an_async_tool_final_result_is_sent_like_a_regular_one():
 
     assert sent.tool_outputs() == []
 
+    await service._handle_function_call_result(_result())
     context.add_message(async_tool_messages.build_final_result_message(CALL_ID, '{"temp": 24}'))
-    await service._handle_context(context)
-    await service._handle_context(context)
+    await service._handle_context(context, FrameDirection.UPSTREAM)
+    await _drive(service, [{"type": "response.created", "event_id": "e1", "response": {}}])
+    await service._handle_context(context, FrameDirection.UPSTREAM)
 
     assert sent.tool_outputs() == [(CALL_ID, '{"temp": 24}')]
     assert sent.responses_created() == 1
+    assert service._run_llm_when_response_done is False
     assert errors.messages == []
 
 
@@ -225,10 +245,8 @@ async def test_an_async_tool_intermediate_result_is_dropped_with_an_error():
     service._response_in_flight = False
     sent.events.clear()
 
-    context.add_message(
-        async_tool_messages.build_intermediate_result_message(CALL_ID, '{"progress": 50}')
-    )
-    await service._handle_context(context)
+    await service._handle_function_call_result(_result(is_final=False))
+    await service._handle_context(context, FrameDirection.UPSTREAM)
 
     assert sent.tool_outputs() == []
     assert sent.responses_created() == 0
