@@ -697,6 +697,9 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             role=role,  # type: ignore[arg-type]
             content=[events.ItemContent(type=content_type, text=text)],
         )
+        # The API reports the item back as added. An assistant item this
+        # service put in is not the model starting a response.
+        self._messages_added_manually[item.id] = True
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
 
     async def _handle_context(self, context: LLMContext, direction: FrameDirection):

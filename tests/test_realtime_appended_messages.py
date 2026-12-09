@@ -12,9 +12,10 @@ content type the provider's API takes for that role.
 """
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from pipecat.frames.frames import LLMMessagesAppendFrame
+from pipecat.frames.frames import LLMFullResponseStartFrame, LLMMessagesAppendFrame
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 
 
@@ -52,6 +53,16 @@ class OpenAIProtocolAppendedMessageTests:
 
         self.assertEqual(item.role, "user")
         self.assertEqual(item.content[0].type, "input_text")
+
+    async def test_an_appended_assistant_message_does_not_start_a_response(self):
+        self.service.push_frame = AsyncMock()
+        item = await self._append("assistant")
+
+        # The API reports every item it adds, this one included.
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
+
+        pushed = [c.args[0] for c in self.service.push_frame.call_args_list]
+        self.assertFalse(any(isinstance(f, LLMFullResponseStartFrame) for f in pushed))
 
 
 class TestOpenAIRealtimeAppendedMessages(
