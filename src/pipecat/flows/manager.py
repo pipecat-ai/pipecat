@@ -46,6 +46,7 @@ from pipecat.flows.actions import (
     _FunctionActionRun,
 )
 from pipecat.flows.adapters import LLMAdapter
+from pipecat.flows.config import _PLACEHOLDER
 from pipecat.flows.exceptions import (
     FlowError,
     FlowInitializationError,
@@ -94,13 +95,6 @@ from pipecat.services.settings import LLMSettings
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.utils.base_object import BaseObject
 from pipecat.utils.deprecation import deprecated, warn_deprecated
-
-# A ``{{ key }}`` or ``{{ key.sub.key }}`` placeholder in a node's prompt text.
-# Only identifiers and dots are accepted, so prose braces are left alone. A
-# leading backslash escapes it: ``\{{ key }}`` renders as ``{{ key }}``.
-_PLACEHOLDER = re.compile(
-    r"(\\?)\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\}\}"
-)
 
 
 def _function_name(function: FlowsFunctionSchema | FlowsDirectFunction) -> str:
