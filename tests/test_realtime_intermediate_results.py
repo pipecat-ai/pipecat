@@ -27,12 +27,14 @@ import pytest
 
 from pipecat.frames.frames import (
     FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     LLMMessagesAppendFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 
@@ -166,11 +168,24 @@ class OpenAIProtocolIntermediateResultsTests:
         self.assertEqual(self._responses(), [])
 
     async def test_a_cancelled_call_is_settled(self):
+        context = self.service._context
+        self.service.link(LLMAssistantAggregator(context, enable_direct_mode=True))
+        await self.service.push_frame(
+            FunctionCallInProgressFrame(
+                function_name="delegate",
+                tool_call_id="call_1",
+                arguments={},
+                cancel_on_interruption=True,
+            )
+        )
         await self.service.push_frame(
             FunctionCallCancelFrame(function_name="delegate", tool_call_id="call_1")
         )
 
+        (tool_message,) = [m for m in context.get_messages() if m.get("role") == "tool"]
         (item,) = self._items()
+        self.assertEqual(tool_message["tool_call_id"], item.call_id)
+        self.assertEqual(tool_message["content"], item.output)
         self.assertEqual(item.type, "function_call_output")
         self.assertEqual(item.output, "CANCELLED")
 
