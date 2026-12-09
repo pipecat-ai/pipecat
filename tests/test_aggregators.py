@@ -104,6 +104,14 @@ class TestGatedAggregator(unittest.IsolatedAsyncioTestCase):
             send_end_frame=False,
         )
 
+        (received_down, _) = await run_test(
+            gated_aggregator,
+            frames_to_send=[OutputImageRawFrame(image=b"image", size=(0, 0), format="RGB")],
+            expected_down_frames=[OutputImageRawFrame, TextFrame, TextFrame],
+        )
+        assert received_down[1].text == "Hello, "
+        assert received_down[2].text == "world."
+
 
 if __name__ == "__main__":
     unittest.main()
