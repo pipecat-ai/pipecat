@@ -17,7 +17,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field, ValidationError
 
-from pipecat.flows import FlowConfig, FlowNode
+from pipecat.flows import FlowConfig, FlowNode, node_placeholders
 from pipecat.flows.config import RETURN
 from pipecat.flows.graph.core import (
     EndNode,
@@ -70,8 +70,9 @@ _KIND_EXITS: dict[str, tuple[_Exit, ...]] = {
     "boundary": (),
 }
 
-# A key of a manager's state that a ``{{ key }}`` placeholder can name.
-_STATE_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# What a ``{{ key }}`` placeholder can name: a key of a manager's state, or a
+# path into a mapping held under one.
+_STATE_PATH = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 _ExitSetting = Literal["transitions", "functions"]
 
@@ -101,8 +102,12 @@ class NodeCatalog(BaseModel):
             that a ``functions`` setting's items can name.
         global_functions: The functions offered at every node.
         actions: The handlers a node's actions can name.
-        inputs: State keys the bot's code sets before a flow starts, each
+        inputs: The state the bot's code sets before a flow starts, each a
+            key or a path into a mapping under one, such as ``order.size``,
             with its description. A graph's prompts can name them.
+        state: The state the bot's code sets during a call, in a hook, an
+            action or a function, written as ``inputs`` are. A graph's
+            prompts can name it too, at a node it is set before.
     """
 
     class Exit(BaseModel):
@@ -179,6 +184,12 @@ class NodeCatalog(BaseModel):
             exit_settings: The settings whose items add exits, each with what
                 its items are: ``transitions`` or ``functions``.
             functions: The functions every node of the type offers.
+            texts: The texts the type's code writes that Flows fills from
+                state on entering a node of it: its role message and task
+                messages where they aren't its settings, and the text of
+                each ``tts_say`` action it declares. Each is as written,
+                ``{{ settings.name }}`` and all, so an editor fills a
+                node's settings into it to find the state it names.
         """
 
         type: str
@@ -189,6 +200,7 @@ class NodeCatalog(BaseModel):
         exits: list["NodeCatalog.Exit"] = Field(default_factory=list)
         exit_settings: dict[str, _ExitSetting] = Field(default_factory=dict)
         functions: list["NodeCatalog.Function"] = Field(default_factory=list)
+        texts: list[str] = Field(default_factory=list)
 
     format: Literal["1"] = "1"
     node_types: list[NodeType]
@@ -196,6 +208,7 @@ class NodeCatalog(BaseModel):
     global_functions: list[Function] = Field(default_factory=list)
     actions: list[Action] = Field(default_factory=list)
     inputs: dict[str, str] = Field(default_factory=dict)
+    state: dict[str, str] = Field(default_factory=dict)
 
 
 class NodeRegistry(Mapping[str, Callable[..., Any]]):
@@ -228,6 +241,7 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
         actions: Sequence[Callable[..., Any]] = (),
         global_functions: Sequence[_Code | _Function] = (),
         inputs: Mapping[str, str] | None = None,
+        state: Mapping[str, str] | None = None,
     ):
         """Gather and check the node types and the code behind them.
 
@@ -241,18 +255,33 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
             global_functions: Functions offered at every node, given as
                 ``functions`` are. They have no exits and can't take a node
                 type's settings.
-            inputs: State keys the bot's code sets before a flow starts, each
-                with its description. A graph's prompts may name them.
+            inputs: The state the bot's code sets before a flow starts, each
+                a key or a path into a mapping under one, such as
+                ``order.size``, with its description. A graph's prompts may
+                name them, and a ``FlowConfig``'s ``inputs`` are their keys.
+            state: The state the bot's code sets during a call, in a hook,
+                an action or a function that writes ``flow_manager.state``,
+                written as ``inputs`` are. A graph's prompts may name it, and
+                it isn't in a ``FlowConfig``'s ``inputs``, as it isn't set
+                when a flow starts. Flows still fails to enter a node whose
+                prompt names it before it is set.
 
         Raises:
-            NodeDeclarationError: If a node type, function, action or input
-                is wrong, or two callables share a name.
+            NodeDeclarationError: If a node type, function, action, input or
+                state is wrong, a key is both an input and state, or two
+                callables share a name.
         """
         self._types = MappingProxyType(_node_types(node_types))
         self._tools = _declared(functions, "function")
         self._globals = _declared(global_functions, "global function")
         self._actions = _actions(actions)
-        self._inputs = MappingProxyType(_inputs(inputs or {}))
+        self._inputs = MappingProxyType(_inputs(inputs or {}, "input"))
+        self._state = MappingProxyType(_inputs(state or {}, "state"))
+        if both := sorted(set(self._inputs) & set(self._state)):
+            raise NodeDeclarationError(
+                f"{', '.join(both)} is both an input, set before a flow starts, and state set "
+                "during a call: declare it as one"
+            )
         self._handlers = MappingProxyType(
             _handlers(self._types, self._tools, self._globals, self._actions)
         )
@@ -265,11 +294,16 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
 
     @property
     def inputs(self) -> Mapping[str, str]:
-        """The state keys the bot's code sets before a flow starts, with descriptions."""
+        """The state the bot's code sets before a flow starts, with descriptions."""
         return self._inputs
 
+    @property
+    def state(self) -> Mapping[str, str]:
+        """The state the bot's code sets during a call, with descriptions."""
+        return self._state
+
     def catalog(self) -> NodeCatalog:
-        """The registry's node types, functions, actions and inputs, as a :class:`NodeCatalog`."""
+        """The registry's node types, functions, actions, inputs and state, as a :class:`NodeCatalog`."""
         tools = self._tools
         return NodeCatalog(
             node_types=[_node_type_item(cls, tools) for cls in self._types.values()],
@@ -280,6 +314,7 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
                 for name, action in self._actions.items()
             ],
             inputs=dict(self._inputs),
+            state=dict(self._state),
         )
 
     def __getitem__(self, name: str) -> Callable[..., Any]:
@@ -371,16 +406,21 @@ def _actions(listed: Sequence[Any]) -> dict[str, Callable[..., Any]]:
     return actions
 
 
-def _inputs(inputs: Mapping[str, str]) -> dict[str, str]:
+def _inputs(inputs: Mapping[str, str], what: str) -> dict[str, str]:
+    """``inputs`` or ``state``, checked: each a path a prompt can name, with its description."""
     for key, text in inputs.items():
-        if not isinstance(key, str) or not _STATE_KEY.fullmatch(key) or key == "settings":
+        if (
+            not isinstance(key, str)
+            or not _STATE_PATH.fullmatch(key)
+            or key.partition(".")[0] == "settings"
+        ):
             raise NodeDeclarationError(
-                f"input {key!r} isn't a state key a prompt can name: letters, digits and "
-                "underscores, not starting with a digit, and not 'settings', which names a "
-                "node's settings"
+                f"{what} {key!r} isn't state a prompt can name: a key, or keys joined by dots, "
+                "each letters, digits and underscores, not starting with a digit, and not "
+                "under 'settings', which names a node's settings"
             )
         if not isinstance(text, str):
-            raise NodeDeclarationError(f"input {key!r} is described by a string")
+            raise NodeDeclarationError(f"{what} {key!r} is described by a string")
     return dict(inputs)
 
 
@@ -546,6 +586,7 @@ def _node_type_item(cls: type[Node], tools: Mapping[str, _Function]) -> NodeCata
         exits=[_exit_item(e) for e in _exits(cls)],
         exit_settings=_exit_settings(cls.Settings),
         functions=[_function_item(f, tools) for f in cls.functions],
+        texts=_own_texts(cls),
     )
 
 
@@ -594,6 +635,9 @@ class _Resolved:
         unknown_actions: Action handlers the settings name that the registry
             lacks, and action types Flows lacks that name no handler.
         subflow: For a ``subflow`` node, the subflow it runs.
+        state: The state the node's prompts name, its settings filled in.
+        own_state: The state the node type's own prompts name, which its
+            code is relied on to set.
     """
 
     kind: _Kind
@@ -603,6 +647,8 @@ class _Resolved:
     unknown_functions: tuple[str, ...] = ()
     unknown_actions: tuple[str, ...] = ()
     subflow: str | None = None
+    state: tuple[str, ...] = ()
+    own_state: tuple[str, ...] = ()
 
 
 # The graph rules read node types only through this.
@@ -615,12 +661,17 @@ class _NodeTypes(Protocol):
         """The names of the functions offered at every node."""
         ...
 
+    def state(self) -> Collection[str]:
+        """The state a prompt can name at any node: keys, and paths under them."""
+        ...
+
 
 class _RegistryNodeTypes:
     """A registry's node types, as a graph's rules see them."""
 
     def __init__(self, registry: NodeRegistry):
         self._registry = registry
+        self._state: tuple[str, ...] | None = None
 
     def resolve(self, node_type: str, settings: Mapping[str, Any]) -> _Resolved | None:
         registry = self._registry
@@ -666,10 +717,61 @@ class _RegistryNodeTypes:
                 if f.kind != "transition_only" and f.bound is None and f.name not in registry._tools
             ),
             unknown_actions=tuple(_unknown_actions(actions, registry._actions)),
+            state=tuple(node_placeholders(fields)),
+            own_state=_own_state(cls),
         )
 
     def global_functions(self) -> Collection[str]:
         return self._registry._globals.keys()
+
+    def state(self) -> Collection[str]:
+        # The inputs and state, and every key a function or exit of the registry keeps.
+        if self._state is None:
+            registry = self._registry
+            kept = [
+                *registry._tools.values(),
+                *registry._globals.values(),
+                *(d for cls in registry._types.values() for d in (*cls.functions, *cls.outcomes)),
+            ]
+            self._state = tuple(
+                dict.fromkeys(
+                    [
+                        *registry.inputs,
+                        *registry.state,
+                        *(key for d in kept for key in d.save),
+                        *(d.save_as for d in kept if d.save_as),
+                    ]
+                )
+            )
+        return self._state
+
+
+def _own_texts(cls: type[Node]) -> list[str]:
+    """The texts a node type's class writes that Flows fills from state.
+
+    Its prompts are left out where they are its settings, which a node's settings hold.
+    """
+    fields = _fields(cls)
+    texts = [] if cls._prompts_as_settings else _prompt_texts(fields)
+    for key in ("pre_actions", "post_actions"):
+        texts += [
+            action["text"]
+            for action in fields[key]
+            if action.get("type") == "tts_say" and isinstance(action.get("text"), str)
+        ]
+    return texts
+
+
+def _prompt_texts(fields: Mapping[str, Any]) -> list[str]:
+    """A node's role message and the content of each of its task messages."""
+    role = fields["role_message"]
+    contents = [message["content"] for message in fields["task_messages"]]
+    return [text for text in [role, *contents] if isinstance(text, str) and text]
+
+
+def _own_state(cls: type[Node]) -> tuple[str, ...]:
+    """The state a node type's own prompts name, as its class declares them."""
+    return tuple(p for p in node_placeholders(_fields(cls)) if p.partition(".")[0] != "settings")
 
 
 def _unread(cls: type[Node], settings: NodeSettings, code: Iterable[Any]) -> Iterator[str]:
