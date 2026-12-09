@@ -20,6 +20,7 @@ import pytest
 
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
 
 
 class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
@@ -35,10 +36,19 @@ class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
     def _tool_result(self, tool_call_id: str, content: str) -> dict:
         return {"role": "tool", "tool_call_id": tool_call_id, "content": content}
 
-    async def test_sync_result_is_sent_as_client_tool_result(self):
-        context = LLMContext(messages=[self._tool_result("call-1", '{"temperature": 72}')])
+    async def _handle_context_that_gained(self, *messages: dict) -> LLMContext:
+        """Hand the service its context once ``messages`` have been written to it mid-call."""
+        context = LLMContext()
+        await self.service._handle_context(context, FrameDirection.DOWNSTREAM)
+        context.add_messages(list(messages))
+        await self.service._handle_context(context, FrameDirection.UPSTREAM)
+        return context
 
-        await self.service._handle_context(context)
+    def _settled_calls(self) -> set[str]:
+        return self.service._context_sync._settled_function_calls
+
+    async def test_sync_result_is_sent_as_client_tool_result(self):
+        await self._handle_context_that_gained(self._tool_result("call-1", '{"temperature": 72}'))
 
         self.service._send.assert_awaited_once_with(
             {
@@ -48,14 +58,13 @@ class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
             }
         )
         self.service._send_user_text.assert_not_awaited()
-        self.assertIn("call-1", self.service._completed_tool_calls)
+        self.assertIn("call-1", self._settled_calls())
 
     async def test_async_result_settled_in_place_is_sent_as_user_text(self):
         # The placeholder already answered the invocation on Ultravox's side.
         self.service._started_placeholder_sent.add("call-1")
-        context = LLMContext(messages=[self._tool_result("call-1", '{"temperature": 72}')])
 
-        await self.service._handle_context(context)
+        await self._handle_context_that_gained(self._tool_result("call-1", '{"temperature": 72}'))
 
         self.service._send.assert_not_awaited()
         self.service._send_user_text.assert_awaited_once_with(
@@ -63,18 +72,14 @@ class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
                 tool_call_id="call-1", result='{"temperature": 72}'
             )
         )
-        self.assertIn("call-1", self.service._completed_tool_calls)
+        self.assertIn("call-1", self._settled_calls())
 
     async def test_deferred_async_result_is_sent_as_user_text(self):
         self.service._started_placeholder_sent.add("call-1")
-        context = LLMContext(
-            messages=[
-                async_tool_messages.build_started_message("call-1"),
-                async_tool_messages.build_final_result_message("call-1", '{"temperature": 72}'),
-            ]
+        await self._handle_context_that_gained(
+            async_tool_messages.build_started_message("call-1"),
+            async_tool_messages.build_final_result_message("call-1", '{"temperature": 72}'),
         )
-
-        await self.service._handle_context(context)
 
         self.service._send.assert_not_awaited()
         self.service._send_user_text.assert_awaited_once_with(
@@ -85,9 +90,19 @@ class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
 
     async def test_result_is_delivered_once_across_context_pushes(self):
         self.service._started_placeholder_sent.add("call-1")
-        context = LLMContext(messages=[self._tool_result("call-1", '{"temperature": 72}')])
+        context = await self._handle_context_that_gained(
+            self._tool_result("call-1", '{"temperature": 72}')
+        )
 
-        await self.service._handle_context(context)
-        await self.service._handle_context(context)
+        await self.service._handle_context(context, FrameDirection.UPSTREAM)
 
         self.service._send_user_text.assert_awaited_once()
+
+    async def test_a_result_the_first_context_brings_with_it_is_not_sent(self):
+        # It belongs to a call made before this one started.
+        context = LLMContext(messages=[self._tool_result("call-0", '{"temperature": 72}')])
+
+        await self.service._handle_context(context, FrameDirection.DOWNSTREAM)
+
+        self.service._send.assert_not_awaited()
+        self.service._send_user_text.assert_not_awaited()

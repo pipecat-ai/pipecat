@@ -527,6 +527,24 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["type"], "user_text_message")
         self.assertIn("Async tool result", message["text"])
 
+    async def test_an_appended_message_goes_in_as_text_urgent_as_asked(self):
+        await self.service._handle_messages_append(_append())
+        await self.service._handle_messages_append(
+            _append("Backend (working): read_file()", run_llm=False)
+        )
+
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "user_text_message", "text": "Backend: On it.", "urgency": "soon"},
+                {
+                    "type": "user_text_message",
+                    "text": "Backend (working): read_file()",
+                    "urgency": "later",
+                },
+            ],
+        )
+
 
 class _Usage:
     input_tokens = 0

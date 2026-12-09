@@ -38,8 +38,12 @@ from pipecat.frames.frames import (
     InputTextRawFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
     LLMServiceMetadataFrame,
     LLMTextFrame,
     StartFrame,
@@ -52,10 +56,14 @@ from pipecat.frames.frames import (
     UserAudioRawFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    standard_message_text,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService, LLMWithBackendRole
+from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_realtime_llm
@@ -194,6 +202,15 @@ class UltravoxRealtimeLLMService(LLMService):
     locally, wire ``vad_analyzer=SileroVADAnalyzer()`` (or similar) into
     ``LLMUserAggregatorParams``; locally-generated turn boundaries are a
     heuristic and may not match Ultravox's server-side turn decisions.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``. Ultravox only adds to the end of a call's
+    conversation, so an update or a transform that does anything else changes
+    the ``LLMContext`` only.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
     """
 
     Settings = UltravoxRealtimeLLMSettings
@@ -270,7 +287,26 @@ class UltravoxRealtimeLLMService(LLMService):
         self._disconnecting = False
         self._bot_responding: Literal[None, "text", "voice"] = None
         self._last_user_id: str | None = None
-        self._completed_tool_calls: set[str] = set()
+        # Carries appended messages and function call results to the call as
+        # their frames pass. It asks this service to act through the
+        # `_on_context_sync_*` handlers. Ultravox holds the conversation from
+        # the moment the call starts, and decides for itself when to answer
+        # what it is sent, so this service handles neither `on_seed_session`
+        # nor `on_request_response`.
+        self._context_sync = RealtimeContextSync(
+            service_name=self.name,
+            function_call_results_trigger_response=True,
+            adds_user_messages_only=True,
+        )
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_settle_function_call", self._on_context_sync_settle_function_call
+        )
         # Tracks tool_call_ids for which we've already shipped the
         # async-tool placeholder client_tool_result that unfreezes the
         # conversation while the real tool runs. See _handle_tool_invocation.
@@ -310,6 +346,7 @@ class UltravoxRealtimeLLMService(LLMService):
 
             logger.info(f"Joining Ultravox Realtime call via URL: {join_url}")
             self._socket = await websocket_client.connect(join_url)
+            self._context_sync.conversation_set_up()
             self._receive_task = self.create_task(self._receive_messages())
         except Exception as e:
             await self.push_error("Failed to connect to Ultravox", e, force_treat_as_permanent=True)
@@ -435,7 +472,7 @@ class UltravoxRealtimeLLMService(LLMService):
         if self._receive_task:
             await self.cancel_task(self._receive_task, timeout=1.0)
             self._receive_task = None
-        self._completed_tool_calls = set()
+        self._context_sync.session_ended()
         self._started_placeholder_sent = set()
 
     async def _update_settings(self, delta: Settings):
@@ -490,7 +527,12 @@ class UltravoxRealtimeLLMService(LLMService):
         await super().push_frame(frame, direction)
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
-        """Send one result to Ultravox as it is produced.
+        await self._context_sync.handle_function_call_result(frame)
+
+    async def _on_context_sync_send_function_call_result(
+        self, context_sync: RealtimeContextSync, frame: FunctionCallResultFrame
+    ):
+        """Send one result to Ultravox, as the context sync asks.
 
         An intermediate result goes in as user-side text, urgent enough to
         speak about when the result asks the model to run, and as context to
@@ -517,13 +559,25 @@ class UltravoxRealtimeLLMService(LLMService):
             )
             return
 
-        if frame.tool_call_id in self._completed_tool_calls:
-            return
-        if frame.tool_call_id in self._started_placeholder_sent:
-            await self._send_async_tool_result(frame.tool_call_id, result)
+        await self._send_final_tool_result(frame.tool_call_id, result)
+
+    async def _on_context_sync_settle_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str | None
+    ):
+        """Settle a function call with a result, as the context sync asks."""
+        await self._send_final_tool_result(tool_call_id, result or "")
+
+    async def _send_final_tool_result(self, tool_call_id: str, result: str):
+        """Send a call's final result on the channel the call is on.
+
+        An async call was settled with a placeholder when Ultravox invoked it,
+        and Ultravox ignores a second ``client_tool_result``, so its result
+        goes in as user-side text.
+        """
+        if tool_call_id in self._started_placeholder_sent:
+            await self._send_async_tool_result(tool_call_id, result)
         else:
-            await self._send_tool_result(frame.tool_call_id, result)
-            self._completed_tool_calls.add(frame.tool_call_id)
+            await self._send_tool_result(tool_call_id, result)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames for the Ultravox Realtime service.
@@ -535,7 +589,19 @@ class UltravoxRealtimeLLMService(LLMService):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context)
+            await self._handle_context(frame.context, direction)
+        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
+            self._context_sync.handle_pre_seed_context(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, LLMMessagesAppendFrame):
+            await self._handle_messages_append(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, LLMMessagesUpdateFrame):
+            await self._handle_messages_update(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, LLMMessagesTransformFrame):
+            await self._handle_messages_transform(frame)
+            await self.push_frame(frame, direction)
         elif isinstance(frame, InterruptionFrame):
             await self.stop_all_metrics()
             await self.push_frame(frame, direction)
@@ -551,62 +617,58 @@ class UltravoxRealtimeLLMService(LLMService):
         else:
             await self.push_frame(frame, direction)
 
-    async def _handle_context(self, context: LLMContext):
-        # Ultravox handles all context server-side, so the only context we
-        # need to handle here is function-call results.
-        for message in context.get_messages():
-            # LLMSpecificMessages are opaque provider-specific payloads, not
-            # standard tool-result messages — skip them.
-            if isinstance(message, LLMSpecificMessage):
-                continue
+    async def _handle_context(self, context: LLMContext, direction: FrameDirection):
+        """Have the context sync settle the function calls the context holds results for.
 
-            # Async-tool messages live alongside regular tool messages in the
-            # context; detect and route them before the regular logic so we
-            # don't try to send the async-tool envelope JSON as a tool result.
-            async_payload = async_tool_messages.parse_message(message)
-            if async_payload is not None:
-                if async_payload.kind == "started":
-                    # The placeholder client_tool_result that unfreezes the
-                    # conversation was already shipped from
-                    # _handle_tool_invocation when the model issued the
-                    # call. Nothing more to do here.
-                    continue
-                if async_payload.kind == "intermediate":
-                    # Sent as text when it was produced.
-                    continue
-                if async_payload.kind == "final":
-                    if async_payload.tool_call_id in self._completed_tool_calls:
-                        continue
-                    await self._send_async_tool_result(
-                        async_payload.tool_call_id, async_payload.result or ""
-                    )
-                    continue
-                # Defensive: any async-tool message must not fall through
-                # to the regular tool-result block below, even if it
-                # carries a kind we don't recognize.
-                continue
+        Ultravox holds the conversation itself, so a context frame neither
+        starts the call nor asks for a response.
+        """
+        await self._context_sync.handle_context(context, direction)
 
-            # Look for newly-completed "regular" (as opposed to async-tool) results
-            if message.get("role") == "tool" and message.get("content") != "IN_PROGRESS":
-                tool_call_id = message.get("tool_call_id")
-                if tool_call_id and tool_call_id not in self._completed_tool_calls:
-                    content = message.get("content")
-                    result = (
-                        content
-                        if isinstance(content, str)
-                        else "".join(t.get("text", "") for t in content or [])
-                    )
-                    if tool_call_id in self._started_placeholder_sent:
-                        # An async call whose result arrived before the
-                        # conversation moved on settles in the context as an
-                        # ordinary tool result, but Ultravox has already been
-                        # given the placeholder for it and ignores a second
-                        # client_tool_result, so the result still has to go
-                        # in as user-side text.
-                        await self._send_async_tool_result(tool_call_id, result)
-                    else:
-                        await self._send_tool_result(tool_call_id, result)
-                        self._completed_tool_calls.add(tool_call_id)
+    async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
+        """Put appended messages into the call as user-side text, for the model to take in.
+
+        The messages are taken from this frame, not read from the context.
+        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+        explains why.
+        """
+        await self._context_sync.handle_messages_append(frame)
+
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ):
+        """Put messages into the call as user-side text, as the context sync asks.
+
+        Ultravox takes text from the user's side only, so a system or
+        developer message goes in that way too, and the context sync hands
+        this service no assistant message. The text is urgent enough to
+        answer when the append asks to run, and context to draw on otherwise.
+        """
+        for message in messages:
+            text = standard_message_text(message)
+            if text:
+                await self._send_user_text(text, urgency="soon" if run_llm else "later")
+
+    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
+        """Have the context sync carry an update's changes to the call and the context.
+
+        Ultravox only adds to the end of the call's conversation. The context
+        sync hands this service the messages an update adds at the end as
+        appended ones. An update that removes a message, or adds one anywhere
+        else, changes the context only, and the context sync logs a warning
+        that says so.
+        """
+        await self._context_sync.handle_messages_update(frame)
+
+    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
+        """Have the context sync carry a transform's changes to the call and the context.
+
+        As for an update (see :meth:`_handle_messages_update`).
+        """
+        await self._context_sync.handle_messages_transform(frame)
 
     async def _send_async_tool_result(self, tool_call_id: str, result: str):
         """Deliver an async tool's actual result as user-side text.
@@ -617,7 +679,6 @@ class UltravoxRealtimeLLMService(LLMService):
         await self._send_user_text(
             _ASYNC_TOOL_FINAL_RESULT_TEMPLATE.format(tool_call_id=tool_call_id, result=result)
         )
-        self._completed_tool_calls.add(tool_call_id)
 
     async def _send_tool_result(self, tool_call_id: str, result: str):
         """Send a tool call result to Ultravox."""
@@ -803,8 +864,8 @@ class UltravoxRealtimeLLMService(LLMService):
         # and the matching client_tool_result. For functions registered
         # with cancel_on_interruption=False the actual result won't be
         # available for some time, so ship a placeholder result now to
-        # unfreeze the conversation. The real result will be injected
-        # later as user-side text from _handle_context.
+        # unfreeze the conversation. The real result goes in later as
+        # user-side text (see _send_final_tool_result).
         if (
             self._function_is_async(tool_name)
             and invocation_id not in self._started_placeholder_sent

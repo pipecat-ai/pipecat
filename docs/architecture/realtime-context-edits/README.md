@@ -46,6 +46,7 @@ conversation is unchanged, so the model still has the earlier messages.
 | Gemini Live (`GeminiLiveLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | The Live API only adds to the end of its conversation, and takes no system message once a session has started. |
 | Gemini Live on Vertex AI (`GeminiLiveVertexLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | As Gemini Live. |
 | Nova Sonic (`AWSNovaSonicLLMService`) | Only when the append asks the model to answer (`run_llm=True`) | "system"/"developer" becomes "user"; an "assistant" message can't be added | No | No | As for appending messages | Nova Sonic only adds to the end of its conversation. Its model doesn't take in a message sent without asking it to answer, and doesn't use an assistant message sent once a session has started. |
+| Ultravox (`UltravoxRealtimeLLMService`) | Yes | "system"/"developer" becomes "user"; an "assistant" message can't be added | No | No | Yes | Ultravox only adds to the end of a call's conversation, and takes text from the user's side only. |
 
 ## Notes for every service
 
