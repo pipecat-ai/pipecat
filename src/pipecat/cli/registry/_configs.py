@@ -347,6 +347,15 @@ SERVICE_CONFIGS = {
         "        ),\n"
         "    )\n"
     ),
+    "scaleway_llm": (
+        "ScalewayLLMService(\n"
+        '        api_key=os.getenv("SCALEWAY_API_KEY"),\n'
+        "        settings=ScalewayLLMService.Settings(\n"
+        '            model=os.getenv("SCALEWAY_MODEL", "qwen3.6-35b-a3b"),\n'
+        '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "        ),\n"
+        "    )\n"
+    ),
     "smallest_llm": (
         "SmallestLLMService(\n"
         '        api_key=os.getenv("SMALLEST_API_KEY"),\n'
