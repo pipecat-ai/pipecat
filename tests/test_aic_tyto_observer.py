@@ -7,6 +7,7 @@
 import asyncio
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -343,6 +344,24 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
         await self._run(observer, [])
 
         self.assertTrue(self.analyzer.terminated)
+        self.manager.release.assert_called_once_with("test-cache-key")
+
+    async def test_cleanup_finishes_when_session_termination_fails(self):
+        self.analyzer.terminate_session = MagicMock(side_effect=RuntimeError("terminate failed"))
+        executors = []
+
+        def executor(**kwargs):
+            executors.append(ThreadPoolExecutor(**kwargs))
+            return executors[-1]
+
+        observer = self._create()
+
+        with patch(f"{AIC_TYTO_MODULE}.ThreadPoolExecutor", side_effect=executor):
+            await self._run(observer, [])
+
+        self.analyzer.terminate_session.assert_called_once()
+        self.assertEqual(len(executors), 1)
+        self.assertTrue(executors[0]._shutdown)
         self.manager.release.assert_called_once_with("test-cache-key")
 
 
