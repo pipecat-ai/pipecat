@@ -1223,10 +1223,9 @@ class GeminiTTSService(GoogleBaseTTSService):
     takes ``gemini-3.1-flash-tts-preview``, ``gemini-2.5-flash-tts``,
     ``gemini-2.5-flash-lite-preview-tts`` and ``gemini-2.5-pro-tts``, and defaults
     to ``gemini-3.1-flash-tts-preview``; the Gemini API takes
-    ``gemini-3.8-flash-tts``, ``gemini-3.8-flash-lite-tts`` and
-    ``gemini-3.1-flash-tts-preview``, and defaults to
-    ``gemini-3.8-flash-lite-tts``, the replacement Google names for the preview
-    model it shuts down there on December 18, 2026.
+    ``gemini-3.8-flash-tts`` and ``gemini-3.8-flash-lite-tts``, defaults to
+    ``gemini-3.8-flash-lite-tts``, and shuts ``gemini-3.1-flash-tts-preview``
+    down on December 18, 2026.
 
     Gemini 3.8 TTS models (Gemini API backend, google-genai >= 2.25.0) treat the
     input text strictly as a verbatim transcript: the ``prompt`` setting is sent
@@ -1336,7 +1335,7 @@ class GeminiTTSService(GoogleBaseTTSService):
 
         Args:
             model: Gemini TTS model to use, named as the chosen backend names it —
-                   "gemini-3.1-flash-tts-preview" on either, "gemini-2.5-flash-tts" on
+                   "gemini-3.1-flash-tts-preview" or "gemini-2.5-flash-tts" on
                    Cloud Text-to-Speech, "gemini-3.8-flash-lite-tts" on the Gemini API.
 
                 .. deprecated:: 0.0.105

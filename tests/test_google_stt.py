@@ -183,9 +183,15 @@ async def test_google_stt_rejects_invalid_runtime_adaptation_before_commit():
     assert service._settings.adaptation is None
 
 
-async def connected_recognition_config(adaptation, model="latest_long", denoiser_config=None):
+async def connected_recognition_config(
+    adaptation,
+    model="latest_long",
+    denoiser_config=None,
+    encoding=cloud_speech.ExplicitDecodingConfig.AudioEncoding.LINEAR16,
+):
     """Run _connect() on a bare service and return the config it built."""
     service = object.__new__(GoogleSTTService)
+    service._encoding = encoding
     service._settings = GoogleSTTService.Settings(
         model=model,
         denoiser_config=denoiser_config,
@@ -232,6 +238,20 @@ async def test_google_connect_omits_adaptation_for_the_telephony_model(model):
     config = await connected_recognition_config({"phrase_sets": [phrase_set]}, model=model)
 
     assert "adaptation" not in config
+
+
+@pytest.mark.asyncio
+async def test_google_connect_sends_the_configured_encoding():
+    mulaw = cloud_speech.ExplicitDecodingConfig.AudioEncoding.MULAW
+
+    config = await connected_recognition_config(None, encoding=mulaw)
+
+    assert config.explicit_decoding_config.encoding == mulaw
+
+
+def test_google_stt_rejects_an_unknown_encoding():
+    with pytest.raises(ValueError, match="Unsupported Google STT audio encoding: 'mulaw'"):
+        GoogleSTTService(encoding="mulaw")
 
 
 @pytest.mark.asyncio

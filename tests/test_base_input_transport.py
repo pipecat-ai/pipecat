@@ -72,14 +72,30 @@ class TestBaseInputTransportFilterFrames(unittest.IsolatedAsyncioTestCase):
                 transport._params.audio_in_filter.process_frame.assert_called_once_with(frame)
                 transport.push_frame.assert_not_called()
 
+    async def test_set_audio_in_filter_replaces_the_filter(self):
+        transport = self._transport()
+        audio_filter = AsyncMock(spec=BaseAudioFilter)
+        transport.set_audio_in_filter(audio_filter)
+        self.assertIs(transport.audio_in_filter, audio_filter)
+        transport.push_frame = AsyncMock()
+        frame = FilterEnableFrame(enable=False)
+        await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+        audio_filter.process_frame.assert_called_once_with(frame)
 
-class TestBaseInputTransportFilterFailures(unittest.IsolatedAsyncioTestCase):
-    """A failing input filter is reported once and audio passes through unfiltered."""
 
-    async def _transport(self, audio_in_filter: BaseAudioFilter) -> BaseInputTransport:
+class TestBaseInputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
+    """The input filter processes audio; a failing one is reported once and bypassed."""
+
+    async def _transport(
+        self, audio_in_filter: BaseAudioFilter | None, *, set_after_init: bool = False
+    ) -> BaseInputTransport:
         transport = BaseInputTransport(
-            TransportParams(audio_in_enabled=True, audio_in_filter=audio_in_filter)
+            TransportParams(
+                audio_in_enabled=True, audio_in_filter=None if set_after_init else audio_in_filter
+            )
         )
+        if set_after_init:
+            transport.set_audio_in_filter(audio_in_filter)
         transport.push_frame = AsyncMock()
         await transport.setup(
             FrameProcessorSetup(
@@ -108,6 +124,21 @@ class TestBaseInputTransportFilterFailures(unittest.IsolatedAsyncioTestCase):
                 pushed.append(frame)
         return pushed
 
+    async def test_filter_set_after_construction_filters_audio(self):
+        audio_in_filter = AsyncMock(spec=BaseAudioFilter)
+        audio_in_filter.filter.side_effect = lambda audio: audio.replace(b"\x01", b"\x09")
+        transport = await self._transport(audio_in_filter, set_after_init=True)
+        try:
+            await self._send_audio(transport, [b"\x01\x00" * 160])
+
+            audio_in_filter.start.assert_called_once()
+            pushed = self._pushed(transport, FrameDirection.DOWNSTREAM, InputAudioRawFrame)
+            self.assertEqual([frame.audio for frame in pushed], [b"\x09\x00" * 160])
+            self.assertIs(transport.audio_in_filter, audio_in_filter)
+        finally:
+            await transport.cleanup()
+        audio_in_filter.stop.assert_called_once()
+
     async def test_failing_filter_is_reported_and_audio_passes_through(self):
         audio_in_filter = AsyncMock(spec=BaseAudioFilter)
         audio_in_filter.filter.side_effect = RuntimeError("license rejected")
@@ -123,6 +154,7 @@ class TestBaseInputTransportFilterFailures(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(errors), 1)
             self.assertIsInstance(errors[0].exception, RuntimeError)
             self.assertTrue(transport.is_usable)
+            self.assertIsNone(transport.audio_in_filter)
         finally:
             await transport.cleanup()
 

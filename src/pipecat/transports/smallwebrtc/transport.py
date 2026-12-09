@@ -257,6 +257,7 @@ class SmallWebRTCClient:
         """
         self._webrtc_connection = webrtc_connection
         self._closing = False
+        self._client_connected = False
         self._callbacks = callbacks
 
         self._audio_output_track = None
@@ -606,7 +607,10 @@ class SmallWebRTCClient:
             )
             self._webrtc_connection.replace_video_track(self._video_output_track)
 
-        await self._callbacks.on_client_connected(self._webrtc_connection)
+        # A `restart_pc` reconnect needs the tracks above but isn't a new client.
+        if not self._client_connected:
+            self._client_connected = True
+            await self._callbacks.on_client_connected(self._webrtc_connection)
 
     async def _handle_peer_disconnected(self):
         """Handle peer disconnection cleanup."""

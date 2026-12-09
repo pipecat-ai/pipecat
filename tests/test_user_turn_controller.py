@@ -977,6 +977,51 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
 
         return strategy, released
 
+    async def test_speech_resumed_mid_turn_waits_for_its_own_transcript(self):
+        """Speech resumed within a turn needs its own transcript before the turn ends.
+
+        A turn kept open across a pause (the first part judged incomplete)
+        already holds the first part's transcript. When the user resumes and
+        the analyzer calls the turn complete, that older transcript must not
+        release the turn before the resumed speech is transcribed.
+        """
+        analyzer = MagicMock()
+        verdicts = iter([EndOfTurnState.INCOMPLETE, EndOfTurnState.COMPLETE])
+
+        async def analyze():
+            return (next(verdicts), None)
+
+        analyzer.analyze_end_of_turn = analyze
+        analyzer.cleanup = AsyncMock()
+        strategy = TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)
+        released = asyncio.Event()
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            released.set()
+
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        # A p99 below stop_secs leaves no STT wait once the user stops.
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.05))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="I was thinking about buying", timestamp="now")
+        )
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await asyncio.sleep(0.1)
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="a pair of running shoes", timestamp="now")
+        )
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
     async def test_stt_timeout_anchored_to_speech_end(self):
         """The STT safety-net timeout doesn't grow with analyzer inference time.
 
