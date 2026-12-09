@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 from typing import cast
 
+from loguru import logger
+
 from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
@@ -121,6 +123,24 @@ class RealtimeContextSync(BaseObject):
     user aggregator sends it back down, and its patch says it has already
     been handled.
 
+    Making an update or a transform at the provider: once the service has set
+    up the provider's conversation (:meth:`conversation_set_up`), this class
+    also makes the patch's removals and insertions there. A provider's
+    conversation is a list of items, called provider items here. Each has an
+    id, and the provider removes and inserts items by id. So the service tells
+    this class the id of each provider item it creates and the context
+    messages that item stands for (:meth:`record_provider_item`), and this
+    class turns a patch into ``on_delete_provider_item`` and
+    ``on_insert_message`` events.
+
+    A patch is made at the provider whole or not at all. Before sending
+    anything, this class checks that it knows an item for every message the
+    patch removes and for every message it inserts after, and that the
+    service handles the events. If it can't make the whole patch, it sends
+    nothing and logs a warning that the provider's conversation is unchanged.
+    The ``LLMContext`` gets the whole patch either way. A service whose
+    provider can't remove or insert items handles neither event.
+
     A transform runs on a copy of the messages. That lets this class see a
     message the transform changed in place, and keeps the ``LLMContext`` as
     it is until the assistant aggregator applies the patch. So a transform
@@ -166,23 +186,33 @@ class RealtimeContextSync(BaseObject):
         result so the provider stops waiting on the call.
       - `on_request_response`: The assistant aggregator asked for a response.
         The service asks the provider for one.
+      - `on_delete_provider_item`: An update or a transform removed the
+        messages a provider item stands for. The service deletes the item
+        from the provider's conversation.
+      - `on_insert_message`: An update or a transform inserted a message. The
+        service creates a provider item for it after the item whose id it is
+        given, or at the start of the conversation when that id is None, and
+        records the new item with :meth:`record_provider_item`.
 
     Example::
 
-        context_sync = RealtimeContextSync()
+        context_sync = RealtimeContextSync(service_name=self.name)
 
         @context_sync.event_handler("on_append_messages")
         async def on_append_messages(context_sync, messages, run_llm):
             ...
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, service_name: str, **kwargs):
         """Initialize the context sync.
 
         Args:
+            service_name: The name of the service, which the warnings this
+                class logs open with.
             **kwargs: Additional arguments passed to the parent class.
         """
         super().__init__(**kwargs)
+        self._service_name = service_name
         self._context: LLMContext | None = None
         # The context as an LLMContextRealtimePreSeedFrame brought it, to work
         # out a change that passes before the session is seeded.
@@ -194,11 +224,19 @@ class RealtimeContextSync(BaseObject):
         # The patches this class put on frames that the context has yet to
         # apply, oldest first.
         self._unapplied_patches: list[LLMContextRealtimePatch] = []
+        # Whether the provider holds the conversation, for an update or a
+        # transform to change.
+        self._conversation_set_up = False
+        # The context messages each item of the provider's conversation
+        # stands for, by item id, in the order the service recorded them.
+        self._item_messages: dict[str, list[LLMContextMessage]] = {}
         self._register_event_handler("on_seed_session", sync=True)
         self._register_event_handler("on_append_messages", sync=True)
         self._register_event_handler("on_send_function_call_result", sync=True)
         self._register_event_handler("on_settle_function_call", sync=True)
         self._register_event_handler("on_request_response", sync=True)
+        self._register_event_handler("on_delete_provider_item", sync=True)
+        self._register_event_handler("on_insert_message", sync=True)
 
     @property
     def recorded_context(self) -> LLMContext | None:
@@ -239,9 +277,34 @@ class RealtimeContextSync(BaseObject):
         """
         self._has_unanswered_content = False
 
+    def conversation_set_up(self):
+        """Record that the service has set up the provider's conversation.
+
+        The service calls this once it has sent the provider the messages of
+        :attr:`current_context`. From then on, this class makes each update
+        and transform in the provider's conversation.
+        """
+        self._conversation_set_up = True
+
     def session_ended(self):
-        """Forget the settled function calls: a new session knows none of their ids."""
+        """Forget what belonged to the session: a new session has none of its ids or items."""
         self._settled_function_calls = set()
+        self._conversation_set_up = False
+        self._item_messages = {}
+
+    def record_provider_item(self, item_id: str, message: LLMContextMessage):
+        """Record a context message a provider item stands for.
+
+        A provider item is an item of the provider's conversation. The service
+        calls this for each context message it creates one from, and an item
+        stands for every message recorded for it. This class reads the record
+        to make an update or a transform at the provider.
+
+        Args:
+            item_id: The provider's id for the item.
+            message: A message the item stands for.
+        """
+        self._item_messages.setdefault(item_id, []).append(message)
 
     def handle_pre_seed_context(self, frame: LLMContextRealtimePreSeedFrame):
         """Keep the context the user aggregator sends ahead of the session's first context frame.
@@ -307,7 +370,9 @@ class RealtimeContextSync(BaseObject):
         if frame.realtime_patch is not None or context is None:
             return
         messages = self._current_messages(context)
-        self._attach_patch(frame, LLMContextRealtimePatch.from_diff(messages, frame.messages))
+        patch = LLMContextRealtimePatch.from_diff(messages, frame.messages)
+        self._attach_patch(frame, patch)
+        await self._edit_conversation(frame, patch, messages)
         self._has_unanswered_content = True
 
     async def handle_messages_transform(self, frame: LLMMessagesTransformFrame):
@@ -326,7 +391,9 @@ class RealtimeContextSync(BaseObject):
             return
         messages = self._current_messages(context)
         new_messages = frame.transform(copy.deepcopy(messages))
-        self._attach_patch(frame, LLMContextRealtimePatch.from_diff(messages, new_messages))
+        patch = LLMContextRealtimePatch.from_diff(messages, new_messages)
+        self._attach_patch(frame, patch)
+        await self._edit_conversation(frame, patch, messages)
         self._has_unanswered_content = True
 
     async def handle_function_call_result(self, frame: FunctionCallResultFrame):
@@ -419,6 +486,118 @@ class RealtimeContextSync(BaseObject):
             patch.apply(messages)
         return messages
 
+    async def _edit_conversation(
+        self,
+        frame: LLMMessagesUpdateFrame | LLMMessagesTransformFrame,
+        patch: LLMContextRealtimePatch,
+        messages: list[LLMContextMessage],
+    ):
+        """Make a patch in the provider's conversation, whole or not at all.
+
+        Args:
+            frame: The update or transform the patch is for.
+            patch: The patch.
+            messages: The conversation's messages before the patch.
+        """
+        if not self._conversation_set_up:
+            # The service sets the conversation up from current_context, which
+            # holds the patch's change.
+            return
+
+        try:
+            item_ids = self._items_to_delete(patch, messages)
+            previous_item_ids = [
+                self._item_to_insert_after(insertion.after) for insertion in patch.insertions
+            ]
+        except _ConversationEditError as e:
+            logger.warning(
+                f"{self._service_name}: {frame.name} changes the context only: {e}. The provider's "
+                "conversation is unchanged, so the model still has the earlier messages."
+            )
+            return
+
+        for item_id in item_ids:
+            await self._call_event_handler("on_delete_provider_item", item_id)
+            del self._item_messages[item_id]
+        for insertion, previous_item_id in zip(patch.insertions, previous_item_ids):
+            for message in insertion.messages:
+                await self._call_event_handler("on_insert_message", message, previous_item_id)
+                # The next message of the group follows this one's item. A
+                # message the service made no item for leaves the place as it is.
+                previous_item_id = next(reversed(self._items_of(message)), previous_item_id)
+
+    def _items_to_delete(
+        self, patch: LLMContextRealtimePatch, messages: list[LLMContextMessage]
+    ) -> list[str]:
+        """List the items that stand for the messages a patch removes.
+
+        Args:
+            patch: The patch.
+            messages: The conversation's messages before the patch.
+
+        Raises:
+            _ConversationEditError: If the provider's conversation can't lose
+                exactly those messages.
+        """
+        if not patch.removals:
+            return []
+        if not self._has_handler("on_delete_provider_item"):
+            raise _ConversationEditError("this service can't remove messages at the provider")
+
+        kept_messages = [m for m in messages if not _holds(patch.removals, m)]
+        item_ids: list[str] = []
+        for message in patch.removals:
+            message_item_ids = self._items_of(message)
+            if not message_item_ids:
+                raise _ConversationEditError(
+                    "it removes a message whose item at the provider isn't known"
+                )
+            for item_id in message_item_ids:
+                if item_id in item_ids:
+                    continue
+                if any(_holds(kept_messages, other) for other in self._item_messages[item_id]):
+                    raise _ConversationEditError(
+                        "it removes a message that shares an item at the provider with "
+                        "messages it keeps"
+                    )
+                item_ids.append(item_id)
+        return item_ids
+
+    def _item_to_insert_after(self, after: LLMContextMessage | None) -> str | None:
+        """Find the item an insertion's messages follow. None is the start of the conversation.
+
+        Raises:
+            _ConversationEditError: If the provider's conversation can't gain
+                messages at that place.
+        """
+        if not self._has_handler("on_insert_message"):
+            raise _ConversationEditError("this service can't insert messages at the provider")
+        if after is None:
+            return None
+
+        item_ids = self._items_of(after)
+        if not item_ids:
+            raise _ConversationEditError(
+                "it inserts after a message whose item at the provider isn't known"
+            )
+        item_id = item_ids[-1]
+        if self._item_messages[item_id][-1] is not after:
+            raise _ConversationEditError(
+                "it inserts between messages that share an item at the provider"
+            )
+        return item_id
+
+    def _items_of(self, message: LLMContextMessage) -> list[str]:
+        """List the ids of the items that stand for a message, oldest first."""
+        return [
+            item_id
+            for item_id, messages in self._item_messages.items()
+            if _holds(messages, message)
+        ]
+
+    def _has_handler(self, event_name: str) -> bool:
+        return bool(self._event_handlers[event_name].handlers)
+
     async def _settle_function_call(self, tool_call_id: str, result: str | None, *, send: bool):
         if tool_call_id in self._settled_function_calls:
             return
@@ -426,3 +605,12 @@ class RealtimeContextSync(BaseObject):
             self._has_unanswered_content = True
             await self._call_event_handler("on_settle_function_call", tool_call_id, result)
         self._settled_function_calls.add(tool_call_id)
+
+
+class _ConversationEditError(Exception):
+    """Why a patch can't be made in the provider's conversation."""
+
+
+def _holds(messages: list[LLMContextMessage], message: LLMContextMessage) -> bool:
+    """Whether a list holds a message object. Equal messages that are other objects don't count."""
+    return any(candidate is message for candidate in messages)

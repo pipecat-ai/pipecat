@@ -35,6 +35,13 @@ class AzureRealtimeLLMService(OpenAIRealtimeLLMService):
 
     Supports both key-based and Microsoft Entra ID authentication.
 
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
+
     Example::
 
         service = AzureRealtimeLLMService(

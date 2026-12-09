@@ -1,0 +1,48 @@
+# Context edits on realtime LLM services
+
+A realtime (speech-to-speech) LLM service's model answers from a conversation the provider
+holds. The `LLMContext` is Pipecat's record of that conversation. So when a frame edits the
+`LLMContext`, the service makes the same edit in the provider's conversation wherever the
+provider allows it. This page records what each service does.
+
+## The edits
+
+- An `LLMMessagesAppendFrame` appends messages.
+- An `LLMMessagesUpdateFrame` replaces the context's messages, and an
+  `LLMMessagesTransformFrame` rewrites them with a function. Either one can remove messages,
+  add messages at the end, and add messages in the middle.
+
+`RealtimeContextSync` (`src/pipecat/services/realtime_context_sync.py`) works out what an edit
+changes and asks the service to make each change at its provider.
+
+## Whole or not at all
+
+A service makes an edit in the provider's conversation in full, or leaves that conversation as
+it is. An edit it can't make there in full changes the `LLMContext` only, and a warning in the
+log says why:
+
+```
+<service>: <frame> changes the context only: <reason>. The provider's
+conversation is unchanged, so the model still has the earlier messages.
+```
+
+## What each service does
+
+- **Appending messages** is about an `LLMMessagesAppendFrame`.
+- **Role of an added message** is the role a message has in the provider's conversation when
+  the service adds it, whichever frame adds it.
+- **Removing messages**, **Adding a message in the middle** and **Adding a message at the
+  end** are about an `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame`.
+
+| Service | Appending messages | Role of an added message | Removing messages | Adding a message in the middle | Adding a message at the end | Notes |
+|---|---|---|---|---|---|---|
+| OpenAI Realtime (`OpenAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
+| Azure Realtime (`AzureRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
+| Zoom AI Realtime (`ZoomAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
+
+## Changing a service
+
+A change to how a service appends, removes or inserts messages, or to the role a message gets
+at the provider, changes that service's row. A new realtime service gets a row, and its class
+docstring points to this page. `tests/test_realtime_context_edits_table.py` checks that every
+service has both.

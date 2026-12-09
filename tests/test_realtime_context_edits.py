@@ -10,11 +10,17 @@ A speech-to-speech service puts an ``LLMContextRealtimePatch`` on an
 ``LLMMessagesAppendFrame``, an ``LLMMessagesUpdateFrame`` or an
 ``LLMMessagesTransformFrame``, for the ``LLMContext`` to apply. A session that
 starts after the edit starts with it.
+
+A service whose provider removes and inserts conversation items by id also
+makes an update or a transform in the provider's conversation: it deletes and
+creates the items that stand for the messages the frame changes.
 """
 
 import json
 import unittest
 from unittest.mock import AsyncMock
+
+from loguru import logger
 
 from pipecat.frames.frames import (
     LLMContextFrame,
@@ -28,12 +34,31 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 
 
+class _ScriptedWebSocket:
+    """A websocket that yields the server events a test scripts for it."""
+
+    def __init__(self, events: list[dict]):
+        self._messages = [json.dumps(event) for event in events]
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        if not self._messages:
+            raise StopAsyncIteration
+        return self._messages.pop(0)
+
+
 class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.service = OpenAIRealtimeLLMService(api_key="test")
         self.service.send_client_event = AsyncMock()
         self.service.push_frame = AsyncMock()
+        self.service.push_error = AsyncMock()
         self.service._api_session_ready = True
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
 
     async def _process(self, frame):
         await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
@@ -41,10 +66,18 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
     def _sent(self) -> list:
         return [c.args[0] for c in self.service.send_client_event.call_args_list]
 
-    async def _set_up_conversation(self, messages: list):
-        """Run the session's first context frame, which sets the conversation up."""
+    def _created_item_ids(self) -> list[str]:
+        return [e.item.id for e in self._sent() if e.type == "conversation.item.create"]
+
+    async def _set_up_conversation(self, messages: list) -> list[str]:
+        """Run the session's first context frame.
+
+        Returns the ids of the items the service sets the conversation up with.
+        """
         await self._process(LLMContextFrame(context=LLMContext(messages)))
+        item_ids = self._created_item_ids()
         self.service.send_client_event.reset_mock()
+        return item_ids
 
     async def _conversation_set_up_after(self, context: LLMContext, edit) -> str:
         """Run a session whose first context frame follows a context edit.
@@ -60,6 +93,9 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
             await self._process(frame)
         return json.dumps([e.item.model_dump() for e in self._sent() if hasattr(e, "item")])
 
+    def _context_only_warnings(self) -> list[str]:
+        return [w for w in self.warnings if "changes the context only" in w]
+
     async def test_an_append_before_the_conversation_is_set_up_still_carries_a_patch(self):
         frame = LLMMessagesAppendFrame(
             messages=[{"role": "developer", "content": "The order has shipped."}]
@@ -69,26 +105,6 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._sent(), [])
         self.assertEqual(frame.realtime_patch.appends, frame.messages)
-
-    async def test_an_update_carries_a_patch_and_sends_nothing(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._set_up_conversation([question])
-        frame = LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Start over."}])
-
-        await self._process(frame)
-
-        self.assertEqual(frame.realtime_patch.removals, [question])
-        self.assertEqual(self._sent(), [])
-
-    async def test_a_transform_carries_a_patch_and_sends_nothing(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._set_up_conversation([question])
-        frame = LLMMessagesTransformFrame(transform=lambda messages: [])
-
-        await self._process(frame)
-
-        self.assertEqual(frame.realtime_patch.removals, [question])
-        self.assertEqual(self._sent(), [])
 
     async def test_an_update_ahead_of_the_first_context_is_in_the_conversation_set_up(self):
         question = {"role": "user", "content": "What's the weather?"}
@@ -111,6 +127,128 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("What's the weather?", items)
         self.assertIn("The order has shipped.", items)
+
+    async def test_an_update_deletes_the_item_of_a_message_it_removes(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        (item_id,) = await self._set_up_conversation([question])
+        frame = LLMMessagesUpdateFrame(messages=[])
+
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, item_id)
+
+    async def test_a_transform_deletes_the_item_of_a_message_it_removes(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        (item_id,) = await self._set_up_conversation([question])
+        frame = LLMMessagesTransformFrame(transform=lambda messages: [])
+
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, item_id)
+
+    async def test_an_inserted_message_goes_in_after_the_item_of_the_message_before_it(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        (item_id,) = await self._set_up_conversation([question])
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.create")
+        self.assertEqual(event.previous_item_id, item_id)
+        self.assertEqual(event.item.content[0].text, "The user is in Lisbon.")
+
+    async def test_a_message_inserted_first_goes_in_at_the_root(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[note, question]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.create")
+        self.assertEqual(event.previous_item_id, "root")
+
+    async def test_an_update_removes_a_message_an_append_put_in(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+        await self._process(LLMMessagesAppendFrame(messages=[note]))
+        (item_id,) = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, item_id)
+
+    async def test_an_update_removes_a_message_an_earlier_update_put_in(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+        (item_id,) = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, item_id)
+
+    async def test_messages_that_went_in_as_one_item_are_removed_together(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        (item_id,) = await self._set_up_conversation([question, answer])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, item_id)
+
+    async def test_removing_one_of_the_messages_that_went_in_as_one_item_changes_the_context_only(
+        self,
+    ):
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        await self._set_up_conversation([question, answer])
+        frame = LLMMessagesUpdateFrame(messages=[question])
+
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [answer])
+        self.assertEqual(self._sent(), [])
+        (warning,) = self._context_only_warnings()
+        self.assertIn("shares an item at the provider", warning)
+
+    async def test_a_change_the_api_refuses_leaves_the_session_running(self):
+        for code in ("item_delete_invalid_item_id", "item_create_invalid_previous_item_id"):
+            with self.subTest(code=code):
+                self.service._websocket = _ScriptedWebSocket(
+                    [
+                        {
+                            "type": "error",
+                            "event_id": "event_1",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": code,
+                                "message": "The item does not exist.",
+                            },
+                        }
+                    ]
+                )
+
+                await self.service._receive_task_handler()
+
+                self.service.push_error.assert_not_awaited()
 
 
 if __name__ == "__main__":

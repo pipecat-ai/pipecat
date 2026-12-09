@@ -235,6 +235,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
     first (``turn_detection=False``); otherwise both sources broadcast
     duplicate user-turn frames. See
     ``examples/realtime/realtime-openai-locally-driven-turns.py``.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
     """
 
     Settings = OpenAIRealtimeLLMSettings
@@ -393,7 +400,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # function call results as their frames pass, and says when the
         # assistant aggregator wants a response. It asks this service to act
         # through the `_on_context_sync_*` handlers.
-        self._context_sync = RealtimeContextSync()
+        self._context_sync = RealtimeContextSync(service_name=self.name)
         self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
         self._context_sync.add_event_handler(
             "on_append_messages", self._on_context_sync_append_messages
@@ -406,6 +413,12 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         )
         self._context_sync.add_event_handler(
             "on_request_response", self._on_context_sync_request_response
+        )
+        self._context_sync.add_event_handler(
+            "on_delete_provider_item", self._on_context_sync_delete_provider_item
+        )
+        self._context_sync.add_event_handler(
+            "on_insert_message", self._on_context_sync_insert_message
         )
         # Whether we've already emitted the "stripping `reasoning`" warning
         # for this service instance. The Realtime API doesn't allow swapping
@@ -803,32 +816,51 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         if not self._conversation_is_set_up:
             return
         for message in messages:
-            text = standard_message_text(message)
-            if not text:
-                continue
-            role = message.get("role") if isinstance(message, dict) else None
-            await self._send_message_item(
-                text, role=role if role in ("user", "assistant") else "system"
-            )
+            await self._send_message(message)
 
     async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
-        """Have the context sync work out an update's changes, for the context to record."""
+        """Have the context sync carry an update's changes to the API's conversation and the context."""
         await self._context_sync.handle_messages_update(frame)
-        self._warn_conversation_unchanged(frame)
 
     async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
-        """Have the context sync work out a transform's changes, for the context to record."""
+        """Have the context sync carry a transform's changes to the API's conversation and the context."""
         await self._context_sync.handle_messages_transform(frame)
-        self._warn_conversation_unchanged(frame)
 
-    def _warn_conversation_unchanged(self, frame: Frame):
-        # A conversation that isn't set up yet starts from the context sync's
-        # current context, which holds the frame's change.
-        if self._conversation_is_set_up:
-            logger.warning(
-                f"{self}: {frame.name} changes the context only. This service leaves the "
-                "API's conversation as it is, so the model still has the earlier messages."
-            )
+    async def _on_context_sync_delete_provider_item(
+        self, context_sync: RealtimeContextSync, item_id: str
+    ):
+        """Delete an item from the conversation, as the context sync asks."""
+        await self.send_client_event(events.ConversationItemDeleteEvent(item_id=item_id))
+
+    async def _on_context_sync_insert_message(
+        self,
+        context_sync: RealtimeContextSync,
+        message: LLMContextMessage,
+        previous_item_id: str | None,
+    ):
+        """Put a message into the conversation after an item, as the context sync asks."""
+        # The API's name for the start of the conversation is "root".
+        await self._send_message(message, previous_item_id=previous_item_id or "root")
+
+    async def _send_message(
+        self, message: LLMContextMessage, *, previous_item_id: str | None = None
+    ):
+        """Put a context message into the conversation as an item.
+
+        The item goes after the one named, or at the end. The context sync is
+        told which item stands for the message. A message with no text gets no
+        item.
+        """
+        text = standard_message_text(message)
+        if not text:
+            return
+        role = message.get("role") if isinstance(message, dict) else None
+        item_id = await self._send_message_item(
+            text,
+            role=role if role in ("user", "assistant") else "system",
+            previous_item_id=previous_item_id,
+        )
+        self._context_sync.record_provider_item(item_id, message)
 
     #
     # websocket communication
@@ -1017,6 +1049,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                         "conversation_already_has_active_response",
                     ):
                         logger.debug(f"{self} {evt.error.message}")
+                    elif evt.error.code in (
+                        "item_delete_invalid_item_id",
+                        "item_create_invalid_previous_item_id",
+                    ):
+                        # The API refused one change to the conversation, and
+                        # the session carries on.
+                        logger.warning(f"{self} {evt.error.message}")
                     else:
                         await self._handle_evt_error(evt)
                         # errors are fatal, so exit the receive loop
@@ -1345,11 +1384,15 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
             # Send initial messages
             llm_invocation_params = await adapter.get_llm_invocation_params(context)
-            messages = llm_invocation_params["messages"]
-            for item in messages:
+            for item, messages in zip(
+                llm_invocation_params["messages"], llm_invocation_params["item_messages"]
+            ):
                 evt = events.ConversationItemCreateEvent(item=item)
                 self._messages_added_manually[evt.item.id] = True
                 await self.send_client_event(evt)
+                for message in messages:
+                    self._context_sync.record_provider_item(item.id, message)
+            self._context_sync.conversation_set_up()
 
             # Send new settings if needed
             await self._send_session_update()
@@ -1483,8 +1526,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         )
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
 
-    async def _send_message_item(self, text: str, role: str = "system"):
-        """Put text into the conversation for the model to take in, without answering it."""
+    async def _send_message_item(
+        self, text: str, role: str = "system", *, previous_item_id: str | None = None
+    ) -> str:
+        """Put text into the conversation for the model to take in, without answering it.
+
+        Returns the id of the item, which goes after the one named, or at the end.
+        """
         # An assistant message's text is output_text. Any other message's is
         # input_text.
         content_type = "output_text" if role == "assistant" else "input_text"
@@ -1496,7 +1544,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # The API will report the item back as added. Make sure we don't treat
         # that as the model starting a response.
         self._messages_added_manually[item.id] = True
-        await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        await self.send_client_event(
+            events.ConversationItemCreateEvent(item=item, previous_item_id=previous_item_id)
+        )
+        return item.id
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
         await self._context_sync.handle_function_call_result(frame)

@@ -13,6 +13,8 @@ by recording the events.
 
 import unittest
 
+from loguru import logger
+
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
@@ -54,7 +56,7 @@ def _result_frame(tool_call_id: str = "call_1", *, is_final: bool = True):
 
 class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.context_sync = RealtimeContextSync()
+        self.context_sync = RealtimeContextSync(service_name="RealtimeService#0")
         self.fired: list[tuple] = []
         for event in EVENTS:
             self.context_sync.add_event_handler(event, self._recorder(event))
@@ -233,7 +235,7 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
     """
 
     def setUp(self):
-        self.context_sync = RealtimeContextSync()
+        self.context_sync = RealtimeContextSync(service_name="RealtimeService#0")
         self.first = _message("What's the weather?")
         self.second = _message("It's sunny.", role="assistant")
         self.context = LLMContext([self.first, self.second])
@@ -497,6 +499,228 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(added, [[note]])
         self.assertIs(append.realtime_patch, append_patch)
         self.assertIs(update.realtime_patch, update_patch)
+
+
+class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase):
+    """An update or a transform is made in the provider's conversation, whole or not at all.
+
+    These tests stand in for a service whose provider removes and inserts
+    items by id: they record the items the service would create, and the
+    deletes and inserts the context sync asks for.
+    """
+
+    def setUp(self):
+        self.context_sync = RealtimeContextSync(service_name="RealtimeService#0")
+        self.first = _message("What's the weather?")
+        self.second = _message("It's sunny.", role="assistant")
+        self.context = LLMContext([self.first, self.second])
+        self.sent: list[tuple] = []
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    def _handle_edits(self):
+        async def delete_item(context_sync, item_id):
+            self.sent.append(("delete", item_id))
+
+        async def insert_message(context_sync, message, previous_item_id):
+            item_id = f"item_{message['content']}"
+            self.sent.append(("insert", item_id, previous_item_id))
+            context_sync.record_provider_item(item_id, message)
+
+        self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
+        self.context_sync.add_event_handler("on_insert_message", insert_message)
+
+    async def _set_up(self, *, handle_edits: bool = True):
+        """Seed the session and record one item for each of the context's messages."""
+        if handle_edits:
+            self._handle_edits()
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        self.context_sync.record_provider_item("item_first", self.first)
+        self.context_sync.record_provider_item("item_second", self.second)
+        self.context_sync.conversation_set_up()
+
+    async def _update(self, messages) -> LLMMessagesUpdateFrame:
+        frame = LLMMessagesUpdateFrame(messages=messages)
+        await self.context_sync.handle_messages_update(frame)
+        return frame
+
+    async def test_an_update_deletes_the_items_of_the_messages_it_removes(self):
+        await self._set_up()
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [("delete", "item_second")])
+        self.assertEqual(self.warnings, [])
+
+    async def test_an_inserted_message_goes_after_the_item_of_the_message_before_it(self):
+        await self._set_up()
+
+        await self._update([self.first, _message("A"), self.second])
+
+        self.assertEqual(self.sent, [("insert", "item_A", "item_first")])
+
+    async def test_a_message_inserted_first_goes_at_the_start(self):
+        await self._set_up()
+
+        await self._update([_message("A"), self.first, self.second])
+
+        self.assertEqual(self.sent, [("insert", "item_A", None)])
+
+    async def test_messages_inserted_together_follow_one_another(self):
+        await self._set_up()
+
+        await self._update([self.first, self.second, _message("A"), _message("B")])
+
+        self.assertEqual(
+            self.sent, [("insert", "item_A", "item_second"), ("insert", "item_B", "item_A")]
+        )
+
+    async def test_an_inserted_message_can_be_removed_again(self):
+        await self._set_up()
+        added = _message("A")
+        await self._update([self.first, self.second, added])
+        self.sent.clear()
+
+        await self._update([self.first, self.second])
+
+        self.assertEqual(self.sent, [("delete", "item_A")])
+
+    async def test_a_transform_replaces_the_item_of_a_message_it_changes(self):
+        await self._set_up()
+
+        def redact(messages):
+            messages[1]["content"] = "redacted"
+            return messages
+
+        await self.context_sync.handle_messages_transform(
+            LLMMessagesTransformFrame(transform=redact)
+        )
+
+        self.assertEqual(
+            self.sent, [("delete", "item_second"), ("insert", "item_redacted", "item_first")]
+        )
+
+    async def test_nothing_is_sent_before_the_conversation_is_set_up(self):
+        self._handle_edits()
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+
+        frame = await self._update([self.first])
+
+        # The service sets the conversation up from the current context, which
+        # holds the change.
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.warnings, [])
+        self.assertEqual(self.context_sync.current_context.get_messages(), [self.first])
+        self.assertIsNotNone(frame.realtime_patch)
+
+    async def test_an_update_that_removes_a_message_with_no_known_item_sends_nothing(self):
+        await self._set_up()
+        spoken = _message("And tomorrow?")
+        self.context.add_message(spoken)
+
+        frame = await self._update([self.first])
+
+        # Removing `second` alone would be half the update.
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("isn't known", self.warnings[0])
+        # The context gets the whole update either way.
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        self.assertEqual(self.context.get_messages(), [self.first])
+
+    async def test_an_update_that_inserts_after_a_message_with_no_known_item_sends_nothing(self):
+        await self._set_up()
+        spoken = _message("And tomorrow?")
+        self.context.add_message(spoken)
+
+        await self._update([self.first, spoken, _message("A")])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+
+    async def _set_up_one_item_for_both_messages(self):
+        self._handle_edits()
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        self.context_sync.record_provider_item("item_both", self.first)
+        self.context_sync.record_provider_item("item_both", self.second)
+        self.context_sync.conversation_set_up()
+
+    async def test_an_item_stays_while_the_update_keeps_one_of_its_messages(self):
+        await self._set_up_one_item_for_both_messages()
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("shares an item", self.warnings[0])
+
+    async def test_an_item_stays_while_a_transform_keeps_one_of_its_messages(self):
+        await self._set_up_one_item_for_both_messages()
+
+        await self.context_sync.handle_messages_transform(
+            LLMMessagesTransformFrame(transform=lambda messages: messages[:1])
+        )
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("shares an item", self.warnings[0])
+
+    async def test_an_item_is_deleted_by_the_update_that_removes_the_last_of_its_messages(self):
+        await self._set_up_one_item_for_both_messages()
+        await self._update([self.first])
+        self.sent.clear()
+
+        await self._update([])
+
+        self.assertEqual(self.sent, [("delete", "item_both")])
+
+    async def test_an_item_is_deleted_once_when_the_update_keeps_none_of_its_messages(self):
+        await self._set_up_one_item_for_both_messages()
+
+        await self._update([])
+
+        self.assertEqual(self.sent, [("delete", "item_both")])
+
+    async def test_a_message_can_follow_an_item_but_not_split_its_messages(self):
+        await self._set_up_one_item_for_both_messages()
+
+        added = _message("A")
+        await self._update([self.first, self.second, added])
+
+        self.assertEqual(self.sent, [("insert", "item_A", "item_both")])
+        self.sent.clear()
+
+        await self._update([self.first, _message("B"), self.second, added])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("between messages that share an item", self.warnings[0])
+
+    async def test_a_service_that_handles_neither_event_gets_a_warning(self):
+        await self._set_up(handle_edits=False)
+
+        await self._update([self.first])
+
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("can't remove messages", self.warnings[0])
+
+    async def test_a_warning_names_the_service(self):
+        await self._set_up(handle_edits=False)
+
+        await self._update([self.first])
+
+        self.assertTrue(self.warnings[0].startswith("RealtimeService#0: LLMMessagesUpdateFrame"))
+
+    async def test_a_new_session_knows_none_of_the_items(self):
+        await self._set_up()
+        self.context_sync.session_ended()
+
+        await self._update([self.first])
+
+        # The new session's conversation is set up from the current context.
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.warnings, [])
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
 
 import copy
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypedDict, cast
 
 from loguru import logger
@@ -28,6 +28,8 @@ class OpenAIRealtimeLLMInvocationParams(TypedDict):
 
     system_instruction: str | None
     messages: list[events.ConversationItem]
+    # For each item of `messages`, the context messages it stands for.
+    item_messages: list[list[LLMContextMessage]]
     tools: list[dict[str, Any]]
 
 
@@ -76,6 +78,7 @@ class OpenAIRealtimeLLMAdapter(BaseLLMAdapter):
         return {
             "system_instruction": effective_system,
             "messages": messages.messages,
+            "item_messages": messages.item_messages,
             "tools": self._realtime_session_tools(context.tools, service_tools) or [],
         }
 
@@ -100,6 +103,8 @@ class OpenAIRealtimeLLMAdapter(BaseLLMAdapter):
 
         messages: list[events.ConversationItem]
         system_instruction: str | None = None
+        # For each item of `messages`, the context messages it stands for.
+        item_messages: list[list[LLMContextMessage]] = field(default_factory=list)
 
     def _from_universal_context_messages(
         self, universal_context_messages: list[LLMContextMessage]
@@ -120,10 +125,11 @@ class OpenAIRealtimeLLMAdapter(BaseLLMAdapter):
         # compose with opaque per-provider payloads. If/when this adapter
         # adopts the per-message strategy, LLMSpecific items can flow
         # through `_from_universal_context_message` like in other adapters.
+        standard_messages: list[LLMContextMessage] = [
+            m for m in universal_context_messages if isinstance(m, dict)
+        ]
         messages: list[dict[str, Any]] = [
-            cast(dict[str, Any], m)
-            for m in copy.deepcopy(universal_context_messages)
-            if isinstance(m, dict)
+            cast(dict[str, Any], m) for m in copy.deepcopy(standard_messages)
         ]
         system_instruction = None
 
@@ -132,6 +138,7 @@ class OpenAIRealtimeLLMAdapter(BaseLLMAdapter):
         if messages and messages[0].get("role") == "system":
             self._warn_context_system_message()
             system = messages.pop(0)
+            standard_messages.pop(0)
             content = system.get("content")
             if isinstance(content, str):
                 system_instruction = content
@@ -152,6 +159,7 @@ class OpenAIRealtimeLLMAdapter(BaseLLMAdapter):
                     self._from_universal_context_message(cast(LLMContextMessage, messages[0]))
                 ],
                 system_instruction=system_instruction,
+                item_messages=[standard_messages],
             )
 
         # Otherwise, let's pack everything into a single "user" message with a bit of
@@ -186,6 +194,7 @@ class OpenAIRealtimeLLMAdapter(BaseLLMAdapter):
                 )
             ],
             system_instruction=system_instruction,
+            item_messages=[standard_messages],
         )
 
     def _from_universal_context_message(
