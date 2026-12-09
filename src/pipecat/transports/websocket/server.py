@@ -43,6 +43,7 @@ from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.transports.websocket.protected_playback import ProtectedPlayback
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.security.allowed_origins import default_allowed_origins
 
@@ -342,6 +343,12 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         self._transport = transport
         self._params = params
+        serializer = params.serializer
+        self._protected_playback = (
+            ProtectedPlayback(self, serializer, self._write_frame)
+            if serializer and serializer.supports_playback_marks
+            else None
+        )
 
         self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
 
@@ -367,6 +374,8 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         # reference just in case before tracking the new connection.
         if self._websocket and self._websocket is not websocket:
             await self._websocket.close()
+        if self._protected_playback and self._websocket is not websocket:
+            await self._protected_playback.reset()
         self._websocket = websocket
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -404,6 +413,8 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
+        if self._protected_playback:
+            await self._protected_playback.reset()
         await self._write_frame(frame)
         # All pending output has been written; release our hold on the shared
         # server. Since the input released its hold as soon as the EndFrame
@@ -418,11 +429,15 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
+        if self._protected_playback:
+            await self._protected_playback.reset()
         await self._write_frame(frame)
 
     async def cleanup(self):
         """Cleanup resources and parent transport."""
         await super().cleanup()
+        if self._protected_playback:
+            await self._protected_playback.reset()
         await self._transport.cleanup()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -435,7 +450,11 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InterruptionFrame):
-            await self._write_frame(frame)
+            if self._protected_playback:
+                if not await self._protected_playback.clear(frame):
+                    return
+            else:
+                await self._write_frame(frame)
             self._next_send_time = 0
 
     async def send_message(
@@ -479,6 +498,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         if not self._websocket:
             return False
 
+        protected = not frame.interruptible
         frame = OutputAudioRawFrame(
             audio=frame.audio,
             sample_rate=self.sample_rate,
@@ -492,7 +512,11 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if self._protected_playback:
+            written = await self._protected_playback.write_audio(frame, protected=protected)
+        else:
+            written = await self._write_frame(frame)
+        if not written:
             return False
 
         # Simulate audio playback with a sleep.
