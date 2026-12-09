@@ -297,7 +297,8 @@ The `flows/` bots have their own scenarios. They check which functions fire,
 with which arguments, and what the bot says back. Each scenario targets one
 feature of its example: dynamic routing, direct and global functions,
 `FlowsFunctionSchema` constraints, context strategies, conditional branching,
-multi-worker handoff, `LLMSwitcher`.
+a flow designed as a graph of typed nodes, multi-worker handoff,
+`LLMSwitcher`.
 
 They run in text mode. To drive a bot's real audio pipeline, add the shared
 includes (`user: !include user_audio.yaml`, `judge: !include judge_audio.yaml`).
@@ -309,9 +310,11 @@ When writing one:
   next turn.
 - The last turn checks only the function call. `end_conversation` tears the
   pipeline down before the goodbye reaches the harness.
+- A turn whose bot moves on from a node's own code, not a function call,
+  checks the node it leads to with a `flow_node` event.
 
 The bots pick their LLM from `$LLM_PROVIDER` (default `openai_responses`;
-`hello_world` and `clinic_appointments` always use Google):
+`hello_world`, `clinic_appointments` and `bike_repair` always use Google):
 `LLM_PROVIDER=anthropic ./run.sh -p flows`,
 also `google` and `aws`. `llm_switching` needs OpenAI, Google and Anthropic
 keys. `warm_transfer.py` needs Daily and a live human agent, so it isn't
