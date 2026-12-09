@@ -400,6 +400,11 @@ _UNSPACED_SCRIPT_CHAR_RE = re.compile(
     r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]"
 )
 
+# Hangul syllables. Korean separates words with spaces, but attaches particles
+# and endings to the word before them: "클로드야" calls "클로드", and "클로드님"
+# addresses it politely.
+_HANGUL_SYLLABLE_RE = re.compile(r"[\uac00-\ud7a3]")
+
 
 def compile_phrase_pattern(phrase: str) -> re.Pattern:
     """Compile a case-insensitive pattern that finds a spoken phrase in text.
@@ -407,7 +412,9 @@ def compile_phrase_pattern(phrase: str) -> re.Pattern:
     The words of the phrase may be separated by any amount of whitespace
     (including none). The match must start and end on a word boundary, except
     next to characters of scripts written without spaces (Chinese, Japanese,
-    Thai), where speech-to-text output has no boundaries between words.
+    Thai), where speech-to-text output has no boundaries between words. A phrase
+    that ends in a Hangul syllable may also be followed by more Hangul, because
+    Korean attaches particles to the name they follow ("클로드야", "클로드님").
 
     Args:
         phrase: The phrase to find, for example "hey pipecat" or "小助手".
@@ -418,5 +425,11 @@ def compile_phrase_pattern(phrase: str) -> re.Pattern:
     words = phrase.split()
     body = r"\s*".join(re.escape(word) for word in words)
     start = "" if words and _UNSPACED_SCRIPT_CHAR_RE.match(words[0][0]) else r"\b"
-    end = "" if words and _UNSPACED_SCRIPT_CHAR_RE.match(words[-1][-1]) else r"\b"
+    if words and _UNSPACED_SCRIPT_CHAR_RE.match(words[-1][-1]):
+        end = ""
+    elif words and _HANGUL_SYLLABLE_RE.match(words[-1][-1]):
+        # A Korean particle may follow, but not a Latin letter or digit.
+        end = r"(?![^\W\uac00-\ud7a3])"
+    else:
+        end = r"\b"
     return re.compile(start + body + end, re.IGNORECASE)
