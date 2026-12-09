@@ -63,6 +63,7 @@ from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
+    LLMStandardMessage,
     standard_message_text,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -1120,6 +1121,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
     async def _handle_evt_conversation_item_added(self, evt):
         """Handle conversation.item.added event - item is added but may still be processing."""
         if evt.item.type == "function_call":
+            self._context_sync.record_function_call_provider_item(evt.item.id, evt.item.call_id)
             # Track this function call for when arguments are completed
             # Only add if not already tracked (prevent duplicates)
             if evt.item.call_id not in self._pending_function_calls:
@@ -1525,6 +1527,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             output=result,
         )
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
     async def _send_message_item(
         self, text: str, role: str = "system", *, previous_item_id: str | None = None
@@ -1574,12 +1577,17 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             message = async_tool_messages.build_intermediate_result_message(
                 frame.tool_call_id, result
             )
-            await self._send_message_item(cast(str, message.get("content", "")))
+            await self._send_function_call_message(frame.tool_call_id, message)
         elif frame.tool_call_id in self._open_function_calls:
             await self._send_tool_result(frame.tool_call_id, result)
         else:
             message = async_tool_messages.build_final_result_message(frame.tool_call_id, result)
-            await self._send_message_item(cast(str, message.get("content", "")))
+            await self._send_function_call_message(frame.tool_call_id, message)
+
+    async def _send_function_call_message(self, tool_call_id: str, message: LLMStandardMessage):
+        """Put a message about a function call into the conversation, as one of the call's items."""
+        item_id = await self._send_message_item(cast(str, message.get("content", "")))
+        self._context_sync.record_function_call_provider_item(item_id, tool_call_id)
 
     async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
         """Settle a cancelled call, so the API isn't left waiting on it."""

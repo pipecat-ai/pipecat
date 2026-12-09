@@ -18,19 +18,24 @@ creates the items that stand for the messages the frame changes.
 
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from loguru import logger
 
 from pipecat.frames.frames import (
+    FunctionCallResultFrame,
+    FunctionCallResultProperties,
     LLMContextFrame,
     LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
 )
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.openai.realtime import events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 
 
@@ -92,6 +97,44 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         ):
             await self._process(frame)
         return json.dumps([e.item.model_dump() for e in self._sent() if hasattr(e, "item")])
+
+    async def _model_calls_a_function(self) -> list[dict]:
+        """Have the model make a call, which the API reports as an item.
+
+        Returns the messages the assistant aggregator writes for the call.
+        """
+        item = events.ConversationItem(
+            id="item_call", type="function_call", call_id="call_1", name="get_weather"
+        )
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
+        self.service._open_function_calls.add("call_1")
+        return [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]
+
+    async def _function_returns(self, result: str, *, is_final: bool = True):
+        await self.service._handle_function_call_result(
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="call_1",
+                arguments={},
+                result=result,
+                properties=FunctionCallResultProperties(is_final=is_final),
+            )
+        )
+
+    def _deleted_item_ids(self) -> list[str]:
+        return [e.item_id for e in self._sent() if e.type == "conversation.item.delete"]
 
     def _context_only_warnings(self) -> list[str]:
         return [w for w in self.warnings if "changes the context only" in w]
@@ -228,6 +271,48 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._sent(), [])
         (warning,) = self._context_only_warnings()
         self.assertIn("shares an item at the provider", warning)
+
+    async def test_an_update_removes_a_function_call_the_model_made(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        call_messages = await self._model_calls_a_function()
+        await self._function_returns("sunny")
+        (output_item_id,) = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+        self.service._context.add_messages(call_messages)
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_call", output_item_id])
+
+    async def test_an_update_removes_a_function_calls_intermediate_result_with_the_call(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        call_messages = await self._model_calls_a_function()
+        await self._function_returns("looking", is_final=False)
+        await self._function_returns("sunny")
+        progress_item_id, output_item_id = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+        progress = async_tool_messages.build_intermediate_result_message("call_1", "looking")
+        self.service._context.add_messages([*call_messages, progress])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
+
+    async def test_removing_only_a_function_calls_result_changes_the_context_only(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        call, result = await self._model_calls_a_function()
+        await self._function_returns("sunny")
+        self.service.send_client_event.reset_mock()
+        self.service._context.add_messages([call, result])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, call]))
+
+        self.assertEqual(self._sent(), [])
+        (warning,) = self._context_only_warnings()
+        self.assertIn("some of a function call's messages", warning)
 
     async def test_a_change_the_api_refuses_leaves_the_session_running(self):
         for code in ("item_delete_invalid_item_id", "item_create_invalid_previous_item_id"):

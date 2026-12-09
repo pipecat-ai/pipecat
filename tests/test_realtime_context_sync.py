@@ -697,6 +697,68 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(len(self.warnings), 1)
         self.assertIn("between messages that share an item", self.warnings[0])
 
+    async def _set_up_with_a_function_call(self) -> tuple[dict, dict]:
+        """Set up, then have the model make a call that the context records.
+
+        Returns the call's two messages. The service records the call's two
+        provider items by the call's id.
+        """
+        await self._set_up()
+        call = {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ],
+        }
+        result = {"role": "tool", "tool_call_id": "call_1", "content": "42"}
+        self.context_sync.record_function_call_provider_item("item_call", "call_1")
+        self.context_sync.record_function_call_provider_item("item_output", "call_1")
+        self.context.add_messages([call, result])
+        return call, result
+
+    async def test_removing_a_function_call_deletes_the_calls_items(self):
+        await self._set_up_with_a_function_call()
+
+        await self._update([self.first, self.second])
+
+        self.assertEqual(self.sent, [("delete", "item_call"), ("delete", "item_output")])
+
+    async def test_removing_part_of_a_function_call_sends_nothing(self):
+        call, _ = await self._set_up_with_a_function_call()
+
+        await self._update([self.first, self.second, call])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("some of a function call's messages", self.warnings[0])
+
+    async def test_an_async_tool_message_belongs_to_its_function_call(self):
+        call, result = await self._set_up_with_a_function_call()
+        progress = async_tool_messages.build_intermediate_result_message("call_1", "halfway")
+        self.context_sync.record_function_call_provider_item("item_progress", "call_1")
+        self.context.add_message(progress)
+
+        await self._update([self.first, self.second, call, result])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("some of a function call's messages", self.warnings[0])
+
+    async def test_a_message_inserted_after_a_function_call_follows_the_calls_last_item(self):
+        call, result = await self._set_up_with_a_function_call()
+
+        await self._update([self.first, self.second, call, result, _message("A")])
+
+        self.assertEqual(self.sent, [("insert", "item_A", "item_output")])
+
+    async def test_a_function_call_the_context_has_yet_to_record_is_left_alone(self):
+        await self._set_up()
+        self.context_sync.record_function_call_provider_item("item_call", "call_1")
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [("delete", "item_second")])
+
     async def test_a_service_that_handles_neither_event_gets_a_warning(self):
         await self._set_up(handle_edits=False)
 

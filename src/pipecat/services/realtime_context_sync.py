@@ -133,6 +133,13 @@ class RealtimeContextSync(BaseObject):
     class turns a patch into ``on_delete_provider_item`` and
     ``on_insert_message`` events.
 
+    The messages of a function call are written to the context by the
+    assistant aggregator, so the service can't name them when it records the
+    call's provider items. It records those items by the call's id
+    (:meth:`record_function_call_provider_item`), and this class finds the
+    call's messages in the conversation by that id. A call's messages are
+    removed at the provider together or not at all.
+
     A patch is made at the provider whole or not at all. Before sending
     anything, this class checks that it knows an item for every message the
     patch removes and for every message it inserts after, and that the
@@ -227,9 +234,10 @@ class RealtimeContextSync(BaseObject):
         # Whether the provider holds the conversation, for an update or a
         # transform to change.
         self._conversation_set_up = False
-        # The context messages each item of the provider's conversation
-        # stands for, by item id, in the order the service recorded them.
-        self._item_messages: dict[str, list[LLMContextMessage]] = {}
+        # What each provider item stands for, by item id, in the order the
+        # service recorded them: context messages, or the id of the function
+        # call whose messages it stands for.
+        self._provider_items: dict[str, list[LLMContextMessage] | str] = {}
         self._register_event_handler("on_seed_session", sync=True)
         self._register_event_handler("on_append_messages", sync=True)
         self._register_event_handler("on_send_function_call_result", sync=True)
@@ -290,7 +298,7 @@ class RealtimeContextSync(BaseObject):
         """Forget what belonged to the session: a new session has none of its ids or items."""
         self._settled_function_calls = set()
         self._conversation_set_up = False
-        self._item_messages = {}
+        self._provider_items = {}
 
     def record_provider_item(self, item_id: str, message: LLMContextMessage):
         """Record a context message a provider item stands for.
@@ -304,7 +312,24 @@ class RealtimeContextSync(BaseObject):
             item_id: The provider's id for the item.
             message: A message the item stands for.
         """
-        self._item_messages.setdefault(item_id, []).append(message)
+        messages = self._provider_items.get(item_id)
+        self._provider_items[item_id] = [
+            *(messages if isinstance(messages, list) else []),
+            message,
+        ]
+
+    def record_function_call_provider_item(self, item_id: str, tool_call_id: str):
+        """Record a provider item that belongs to a function call.
+
+        The service calls this for each provider item of a function call the
+        model makes: the call itself and each of its results. The item stands
+        for the call's messages in the context, which carry the call's id.
+
+        Args:
+            item_id: The provider's id for the item.
+            tool_call_id: The id of the function call.
+        """
+        self._provider_items[item_id] = tool_call_id
 
     def handle_pre_seed_context(self, frame: LLMContextRealtimePreSeedFrame):
         """Keep the context the user aggregator sends ahead of the session's first context frame.
@@ -504,10 +529,12 @@ class RealtimeContextSync(BaseObject):
             # holds the patch's change.
             return
 
+        item_messages = self._item_messages_in(messages)
         try:
-            item_ids = self._items_to_delete(patch, messages)
+            item_ids = self._items_to_delete(patch, messages, item_messages)
             previous_item_ids = [
-                self._item_to_insert_after(insertion.after) for insertion in patch.insertions
+                self._item_to_insert_after(insertion.after, item_messages)
+                for insertion in patch.insertions
             ]
         except _ConversationEditError as e:
             logger.warning(
@@ -518,22 +545,56 @@ class RealtimeContextSync(BaseObject):
 
         for item_id in item_ids:
             await self._call_event_handler("on_delete_provider_item", item_id)
-            del self._item_messages[item_id]
+            del self._provider_items[item_id]
         for insertion, previous_item_id in zip(patch.insertions, previous_item_ids):
             for message in insertion.messages:
                 await self._call_event_handler("on_insert_message", message, previous_item_id)
                 # The next message of the group follows this one's item. A
                 # message the service made no item for leaves the place as it is.
-                previous_item_id = next(reversed(self._items_of(message)), previous_item_id)
+                previous_item_id = self._item_recorded_for(message) or previous_item_id
+
+    def _item_messages_in(
+        self, messages: list[LLMContextMessage]
+    ) -> dict[str, list[LLMContextMessage]]:
+        """Map each provider item to the messages of a conversation it stands for.
+
+        Args:
+            messages: The conversation's messages.
+
+        Returns:
+            The messages by item id, in the order the service recorded the
+            items. A function call's item stands for the messages that carry
+            the call's id, and for none while the context has yet to record
+            the call.
+        """
+        return {
+            item_id: (
+                [m for m in messages if stands_for in _function_call_ids(m)]
+                if isinstance(stands_for, str)
+                else stands_for
+            )
+            for item_id, stands_for in self._provider_items.items()
+        }
+
+    def _item_recorded_for(self, message: LLMContextMessage) -> str | None:
+        """Find the item the service last recorded as standing for a message."""
+        for item_id, stands_for in reversed(self._provider_items.items()):
+            if isinstance(stands_for, list) and _holds(stands_for, message):
+                return item_id
+        return None
 
     def _items_to_delete(
-        self, patch: LLMContextRealtimePatch, messages: list[LLMContextMessage]
+        self,
+        patch: LLMContextRealtimePatch,
+        messages: list[LLMContextMessage],
+        item_messages: dict[str, list[LLMContextMessage]],
     ) -> list[str]:
         """List the items that stand for the messages a patch removes.
 
         Args:
             patch: The patch.
             messages: The conversation's messages before the patch.
+            item_messages: The messages each provider item stands for.
 
         Raises:
             _ConversationEditError: If the provider's conversation can't lose
@@ -547,7 +608,7 @@ class RealtimeContextSync(BaseObject):
         kept_messages = [m for m in messages if not _holds(patch.removals, m)]
         item_ids: list[str] = []
         for message in patch.removals:
-            message_item_ids = self._items_of(message)
+            message_item_ids = _items_of(message, item_messages)
             if not message_item_ids:
                 raise _ConversationEditError(
                     "it removes a message whose item at the provider isn't known"
@@ -555,7 +616,12 @@ class RealtimeContextSync(BaseObject):
             for item_id in message_item_ids:
                 if item_id in item_ids:
                     continue
-                if any(_holds(kept_messages, other) for other in self._item_messages[item_id]):
+                if any(_holds(kept_messages, other) for other in item_messages[item_id]):
+                    if isinstance(self._provider_items[item_id], str):
+                        raise _ConversationEditError(
+                            "it removes some of a function call's messages and keeps others, "
+                            "and a call's messages go together at the provider"
+                        )
                     raise _ConversationEditError(
                         "it removes a message that shares an item at the provider with "
                         "messages it keeps"
@@ -563,8 +629,16 @@ class RealtimeContextSync(BaseObject):
                 item_ids.append(item_id)
         return item_ids
 
-    def _item_to_insert_after(self, after: LLMContextMessage | None) -> str | None:
+    def _item_to_insert_after(
+        self,
+        after: LLMContextMessage | None,
+        item_messages: dict[str, list[LLMContextMessage]],
+    ) -> str | None:
         """Find the item an insertion's messages follow. None is the start of the conversation.
+
+        Args:
+            after: The message the insertion follows, or None for the start.
+            item_messages: The messages each provider item stands for.
 
         Raises:
             _ConversationEditError: If the provider's conversation can't gain
@@ -575,25 +649,17 @@ class RealtimeContextSync(BaseObject):
         if after is None:
             return None
 
-        item_ids = self._items_of(after)
+        item_ids = _items_of(after, item_messages)
         if not item_ids:
             raise _ConversationEditError(
                 "it inserts after a message whose item at the provider isn't known"
             )
         item_id = item_ids[-1]
-        if self._item_messages[item_id][-1] is not after:
+        if item_messages[item_id][-1] is not after:
             raise _ConversationEditError(
                 "it inserts between messages that share an item at the provider"
             )
         return item_id
-
-    def _items_of(self, message: LLMContextMessage) -> list[str]:
-        """List the ids of the items that stand for a message, oldest first."""
-        return [
-            item_id
-            for item_id, messages in self._item_messages.items()
-            if _holds(messages, message)
-        ]
 
     def _has_handler(self, event_name: str) -> bool:
         return bool(self._event_handlers[event_name].handlers)
@@ -609,6 +675,31 @@ class RealtimeContextSync(BaseObject):
 
 class _ConversationEditError(Exception):
     """Why a patch can't be made in the provider's conversation."""
+
+
+def _items_of(
+    message: LLMContextMessage, item_messages: dict[str, list[LLMContextMessage]]
+) -> list[str]:
+    """List the ids of the provider items that stand for a message, oldest first."""
+    return [item_id for item_id, messages in item_messages.items() if _holds(messages, message)]
+
+
+def _function_call_ids(message: LLMContextMessage) -> set[str]:
+    """List the ids of the function calls a message belongs to.
+
+    A message belongs to a call as the assistant message that makes it, as
+    the tool message that answers it, or as an async-tool message about it.
+    """
+    if isinstance(message, LLMSpecificMessage):
+        return set()
+    tool_call_ids = {tool_call["id"] for tool_call in message.get("tool_calls") or []}
+    tool_call_id = message.get("tool_call_id")
+    if tool_call_id:
+        tool_call_ids.add(tool_call_id)
+    async_payload = async_tool_messages.parse_message(message)
+    if async_payload is not None:
+        tool_call_ids.add(async_payload.tool_call_id)
+    return tool_call_ids
 
 
 def _holds(messages: list[LLMContextMessage], message: LLMContextMessage) -> bool:
