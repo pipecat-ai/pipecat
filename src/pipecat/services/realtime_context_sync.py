@@ -16,6 +16,7 @@ from loguru import logger
 from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
@@ -132,6 +133,14 @@ class RealtimeContextSync(BaseObject):
     messages that item stands for (:meth:`record_provider_item`), and this
     class turns a patch into ``on_delete_provider_item`` and
     ``on_insert_message`` events.
+
+    What the user and the bot said is in provider items the provider creates,
+    and an LLM aggregator writes it to the context later. The service puts
+    each item's id on the transcripts and the text it pushes
+    (``TextFrame.realtime_provider_item_id``), and the aggregator that writes
+    a message from them sends back an
+    ``LLMContextRealtimeMessageWrittenFrame`` naming the message and its
+    items (:meth:`handle_message_written`).
 
     The messages of a function call are written to the context by the
     assistant aggregator, so the service can't name them when it records the
@@ -330,6 +339,20 @@ class RealtimeContextSync(BaseObject):
             tool_call_id: The id of the function call.
         """
         self._provider_items[item_id] = tool_call_id
+
+    def handle_message_written(self, frame: LLMContextRealtimeMessageWrittenFrame):
+        """Record the provider items a message was written from.
+
+        An LLM aggregator writes what the user or the bot said to the context
+        after the provider has the items for it, and pushes this frame to say
+        which items those are. A provider item stands for every message
+        written from it.
+
+        Args:
+            frame: The frame from the aggregator that wrote the message.
+        """
+        for item_id in frame.provider_item_ids:
+            self.record_provider_item(item_id, frame.message)
 
     def handle_pre_seed_context(self, frame: LLMContextRealtimePreSeedFrame):
         """Keep the context the user aggregator sends ahead of the session's first context frame.

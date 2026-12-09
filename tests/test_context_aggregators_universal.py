@@ -32,6 +32,7 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
@@ -3966,6 +3967,59 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
+
+    async def _run_spoken_exchange(self, *, provider_item_ids: bool):
+        """Run a user turn and a bot reply as a realtime service reports them.
+
+        Returns the context and the frames that left the pair in each direction.
+        """
+        context, pair = self._build_pair(realtime_service_mode=True)
+
+        def stamped(frame, item_id):
+            if provider_item_ids:
+                frame.realtime_provider_item_id = item_id
+            return frame
+
+        reply = TTSTextFrame("It's sunny.", text_type=TextType.SENTENCE)
+        down_frames, up_frames = await run_test(
+            Pipeline([pair.user(), pair.assistant()]),
+            frames_to_send=[
+                stamped(TranscriptionFrame("What's the", "", "now"), "item_A"),
+                stamped(TranscriptionFrame("weather?", "", "now"), "item_B"),
+                LLMFullResponseStartFrame(),
+                stamped(reply, "item_C"),
+                LLMFullResponseEndFrame(),
+            ],
+        )
+        return context, down_frames, up_frames
+
+    async def test_each_half_tells_a_realtime_service_the_provider_items_of_a_message_it_writes(
+        self,
+    ):
+        context, down_frames, up_frames = await self._run_spoken_exchange(provider_item_ids=True)
+
+        user_message, assistant_message = context.get_messages()
+        (from_user,) = [
+            f for f in down_frames if isinstance(f, LLMContextRealtimeMessageWrittenFrame)
+        ]
+        self.assertIs(from_user.message, user_message)
+        self.assertEqual(from_user.provider_item_ids, ["item_A", "item_B"])
+        (from_assistant,) = [
+            f for f in up_frames if isinstance(f, LLMContextRealtimeMessageWrittenFrame)
+        ]
+        self.assertIs(from_assistant.message, assistant_message)
+        self.assertEqual(from_assistant.provider_item_ids, ["item_C"])
+
+    async def test_a_message_written_from_text_with_no_provider_item_is_not_reported(self):
+        context, down_frames, up_frames = await self._run_spoken_exchange(provider_item_ids=False)
+
+        self.assertEqual(len(context.get_messages()), 2)
+        self.assertFalse(
+            any(
+                isinstance(f, LLMContextRealtimeMessageWrittenFrame)
+                for f in [*down_frames, *up_frames]
+            )
+        )
 
     async def test_a_realtime_service_is_sent_the_context_each_time_it_announces_itself(self):
         announcement = LLMServiceMetadataFrame(

@@ -375,6 +375,10 @@ class TextFrame(DataFrame):
             included in the text.
         append_to_context: Whether this text should be appended to the LLM context.
             Defaults to True.
+        realtime_provider_item_id: The id of the item of its provider's
+            conversation that this text is from, set by a realtime LLM
+            service on the user transcripts and the reply text it pushes.
+            None from any other source.
     """
 
     text: str
@@ -388,12 +392,14 @@ class TextFrame(DataFrame):
     includes_inter_frame_spaces: bool = field(init=False)
     # Whether this text frame should be appended to the LLM context.
     append_to_context: bool = field(init=False)
+    realtime_provider_item_id: str | None = field(init=False)
 
     def __post_init__(self):
         super().__post_init__()
         self.skip_tts = None
         self.includes_inter_frame_spaces = False
         self.append_to_context = True
+        self.realtime_provider_item_id = None
 
     def __str__(self):
         pts = format_pts(self.pts)
@@ -924,6 +930,32 @@ class LLMContextRealtimePreSeedFrame(SystemFrame):
     """
 
     context: LLMContext
+
+
+@dataclass
+class LLMContextRealtimeMessageWrittenFrame(SystemFrame):
+    """A message written to the context from what a realtime LLM service heard or said.
+
+    A realtime LLM service's provider keeps the conversation as a list of
+    items, each with an id. The LLM aggregators write what the user and the
+    bot said to the context later, from the transcripts and the text the
+    service pushes. This frame tells the service which of its provider's items
+    a message was written from, so the service can find them when an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` removes the
+    message or inserts after it.
+
+    An LLM aggregator pushes this frame towards the service each time it
+    writes a message from text that carries a
+    ``TextFrame.realtime_provider_item_id``.
+
+    Parameters:
+        message: The message, the same object the context holds.
+        provider_item_ids: The ids of the provider's items the message was
+            written from, in the order their text arrived.
+    """
+
+    message: LLMContextMessage
+    provider_item_ids: list[str]
 
 
 @dataclass

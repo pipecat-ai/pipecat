@@ -37,6 +37,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -726,6 +727,8 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             await self._handle_context(frame.context, direction)
         elif isinstance(frame, LLMContextRealtimePreSeedFrame):
             self._context_sync.handle_pre_seed_context(frame)
+        elif isinstance(frame, LLMContextRealtimeMessageWrittenFrame):
+            self._context_sync.handle_message_written(frame)
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -1163,11 +1166,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         """
         await self._call_event_handler("on_conversation_item_updated", evt.item_id, None)
 
-        await self.push_frame(
-            # no way to get a language code?
-            TranscriptionFrame(evt.transcript, "", time_now_iso8601(), result=evt),
-            FrameDirection.UPSTREAM,
-        )
+        # no way to get a language code?
+        frame = TranscriptionFrame(evt.transcript, "", time_now_iso8601(), result=evt)
+        frame.realtime_provider_item_id = evt.item_id
+        await self.push_frame(frame, FrameDirection.UPSTREAM)
 
     async def _handle_conversation_item_retrieved(self, evt: events.ConversationItemRetrieved):
         futures = self._retrieve_conversation_item_futures.pop(evt.item.id, None)
@@ -1234,15 +1236,16 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # the output modality is "text"
         if evt.delta:
             frame = LLMTextFrame(evt.delta)
+            frame.realtime_provider_item_id = evt.item_id
             await self.push_frame(frame)
 
     async def _handle_evt_audio_transcript_delta(self, evt):
         # We receive audio transcript deltas (as opposed to text deltas) when
         # the output modality is "audio" (the default)
         if evt.delta:
-            await self._push_output_transcript_text_frames(evt.delta)
+            await self._push_output_transcript_text_frames(evt.delta, evt.item_id)
 
-    async def _push_output_transcript_text_frames(self, text: str):
+    async def _push_output_transcript_text_frames(self, text: str, item_id: str):
         # In a typical "cascade" LLM + TTS setup, LLMTextFrames would not
         # proceed beyond the TTS service. Therefore, since a speech-to-speech
         # service like OpenAI Realtime combines both LLM and TTS functionality,
@@ -1254,11 +1257,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # Push LLMTextFrame
         llm_text_frame = LLMTextFrame(text)
         llm_text_frame.append_to_context = False
+        llm_text_frame.realtime_provider_item_id = item_id
         await self.push_frame(llm_text_frame)
 
         # Push TTSTextFrame
         tts_text_frame = TTSTextFrame(text, text_type=TextType.SENTENCE)
         tts_text_frame.includes_inter_frame_spaces = True
+        tts_text_frame.realtime_provider_item_id = item_id
         await self.push_frame(tts_text_frame)
 
     async def _handle_evt_function_call_arguments_done(self, evt):

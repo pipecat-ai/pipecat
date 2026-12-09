@@ -27,10 +27,14 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     LLMContextFrame,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
+    LLMTextFrame,
+    TranscriptionFrame,
+    TTSTextFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -313,6 +317,57 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._sent(), [])
         (warning,) = self._context_only_warnings()
         self.assertIn("some of a function call's messages", warning)
+
+    def _pushed(self, frame_type: type) -> list:
+        return [
+            c.args[0]
+            for c in self.service.push_frame.call_args_list
+            if type(c.args[0]) is frame_type
+        ]
+
+    async def test_a_transcript_of_the_user_names_the_item_the_api_holds_it_in(self):
+        await self.service.handle_evt_input_audio_transcription_completed(
+            SimpleNamespace(item_id="item_user", transcript="What's the weather?")
+        )
+
+        (transcription,) = self._pushed(TranscriptionFrame)
+        self.assertEqual(transcription.realtime_provider_item_id, "item_user")
+
+    async def test_the_text_of_a_spoken_reply_names_the_item_the_api_holds_it_in(self):
+        await self.service._handle_evt_audio_transcript_delta(
+            SimpleNamespace(item_id="item_reply", delta="It's sunny.")
+        )
+
+        (llm_text,) = self._pushed(LLMTextFrame)
+        (tts_text,) = self._pushed(TTSTextFrame)
+        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
+        self.assertEqual(tts_text.realtime_provider_item_id, "item_reply")
+
+    async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
+        await self.service._handle_evt_text_delta(
+            SimpleNamespace(item_id="item_reply", delta="It's sunny.")
+        )
+
+        (llm_text,) = self._pushed(LLMTextFrame)
+        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
+
+    async def test_an_update_removes_what_the_user_and_the_bot_said(self):
+        opening = {"role": "user", "content": "Hello."}
+        await self._set_up_conversation([opening])
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        self.service._context.add_messages([question, answer])
+        await self._process(
+            LLMContextRealtimeMessageWrittenFrame(message=question, provider_item_ids=["item_user"])
+        )
+        await self._process(
+            LLMContextRealtimeMessageWrittenFrame(message=answer, provider_item_ids=["item_reply"])
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[opening]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_user", "item_reply"])
+        self.assertEqual(self._context_only_warnings(), [])
 
     async def test_a_change_the_api_refuses_leaves_the_session_running(self):
         for code in ("item_delete_invalid_item_id", "item_create_invalid_previous_item_id"):

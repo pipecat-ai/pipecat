@@ -51,6 +51,7 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMContextSummaryRequestFrame,
     LLMContextUserTurnFrame,
@@ -494,6 +495,9 @@ class LLMContextAggregator(FrameProcessor):
         self._add_tool_change_messages = add_tool_change_messages
 
         self._aggregation: list[TextPartForConcatenation] = []
+        # The ids of the realtime LLM service's provider items that the
+        # aggregated text is from, in the order the text arrived.
+        self._aggregation_provider_item_ids: list[str] = []
 
     def _maybe_add_tool_change_messages(self, new_tools: ToolsSchema | NotGiven) -> None:
         """Append a developer message describing tool add/remove deltas.
@@ -632,6 +636,35 @@ class LLMContextAggregator(FrameProcessor):
     async def reset(self):
         """Reset the aggregation state."""
         self._aggregation = []
+        self._aggregation_provider_item_ids = []
+
+    def _aggregate_provider_item(self, frame: TextFrame):
+        """Note the provider item a realtime LLM service says an aggregated frame's text is from."""
+        item_id = frame.realtime_provider_item_id
+        if item_id and item_id not in self._aggregation_provider_item_ids:
+            self._aggregation_provider_item_ids.append(item_id)
+
+    async def _push_realtime_message_written(
+        self,
+        message: LLMContextMessage,
+        provider_item_ids: list[str],
+        direction: FrameDirection,
+    ):
+        """Tell the realtime LLM service which provider items a message was written from.
+
+        Args:
+            message: The message just added to the context.
+            provider_item_ids: The ids of the provider items its text is from.
+                With none, as in a cascade pipeline, this pushes nothing.
+            direction: The direction the service is in.
+        """
+        if provider_item_ids:
+            await self.push_frame(
+                LLMContextRealtimeMessageWrittenFrame(
+                    message=message, provider_item_ids=provider_item_ids
+                ),
+                direction,
+            )
 
     @abstractmethod
     async def push_aggregation(self) -> str:
@@ -1066,8 +1099,13 @@ class LLMUserAggregator(LLMContextAggregator):
         aggregation = self.aggregation_string()
         perception = self._perception
         content = f"{format_perception(perception)} {aggregation}" if perception else aggregation
+        provider_item_ids = self._aggregation_provider_item_ids
         await self.reset()
-        self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
+        message = cast(LLMContextMessage, {"role": self.role, "content": content})
+        self._context.add_message(message)
+        await self._push_realtime_message_written(
+            message, provider_item_ids, FrameDirection.DOWNSTREAM
+        )
         await self.broadcast_frame(
             LLMContextUserTurnFrame,
             text=aggregation,
@@ -1563,6 +1601,7 @@ class LLMUserAggregator(LLMContextAggregator):
                 text, includes_inter_part_spaces=frame.includes_inter_frame_spaces
             )
         )
+        self._aggregate_provider_item(frame)
 
     async def _queued_broadcast_frame(self, frame_cls: type[Frame], **kwargs):
         """Broadcasts a frame upstream and queues it for internal processing.
@@ -2293,6 +2332,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return ""
 
         aggregation = self.aggregation_string()
+        provider_item_ids = self._aggregation_provider_item_ids
         await self.reset()
 
         # The LLM writes its own replies' tags, or a tagger writes them and
@@ -2301,7 +2341,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             aggregation = strip_expression_tags(aggregation)
             if not aggregation:
                 return ""
-        self._context.add_message({"role": "assistant", "content": aggregation})
+        message: LLMContextMessage = {"role": "assistant", "content": aggregation}
+        self._context.add_message(message)
+        await self._push_realtime_message_written(
+            message, provider_item_ids, FrameDirection.UPSTREAM
+        )
 
         return aggregation
 
@@ -2821,6 +2865,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 text, includes_inter_part_spaces=frame.includes_inter_frame_spaces
             )
         )
+        self._aggregate_provider_item(frame)
 
     async def _handle_marker_frame(self, frame: LLMMarkerFrame):
         self._seen_turn_markers.add(frame.marker)
@@ -2855,6 +2900,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # after it was read.
         if frame.kind == "silent":
             self._aggregation = []
+            self._aggregation_provider_item_ids = []
 
     async def _handle_thought_start(self, frame: LLMThoughtStartFrame):
         await self._reset_thought_aggregation()

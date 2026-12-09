@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
@@ -758,6 +759,54 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         await self._update([self.first])
 
         self.assertEqual(self.sent, [("delete", "item_second")])
+
+    def _write_spoken_message(self, text: str, provider_item_ids: list[str]) -> dict:
+        """Have an aggregator write a message from text the service pushed."""
+        message = _message(text)
+        self.context.add_message(message)
+        self.context_sync.handle_message_written(
+            LLMContextRealtimeMessageWrittenFrame(
+                message=message, provider_item_ids=provider_item_ids
+            )
+        )
+        return message
+
+    async def test_removing_a_spoken_message_deletes_the_items_it_was_written_from(self):
+        await self._set_up()
+        self._write_spoken_message("And tomorrow?", ["item_A", "item_B"])
+
+        await self._update([self.first, self.second])
+
+        self.assertEqual(self.sent, [("delete", "item_A"), ("delete", "item_B")])
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_message_inserted_after_a_spoken_message_follows_its_last_item(self):
+        await self._set_up()
+        spoken = self._write_spoken_message("And tomorrow?", ["item_A", "item_B"])
+
+        await self._update([self.first, self.second, spoken, _message("C")])
+
+        self.assertEqual(self.sent, [("insert", "item_C", "item_B")])
+
+    async def test_an_item_two_spoken_messages_were_written_from_stays_while_one_is_kept(self):
+        await self._set_up()
+        earlier = self._write_spoken_message("And", ["item_A"])
+        self._write_spoken_message("tomorrow?", ["item_A", "item_B"])
+
+        await self._update([self.first, self.second, earlier])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("shares an item", self.warnings[0])
+
+    async def test_an_item_two_spoken_messages_were_written_from_goes_with_both(self):
+        await self._set_up()
+        self._write_spoken_message("And", ["item_A"])
+        self._write_spoken_message("tomorrow?", ["item_A", "item_B"])
+
+        await self._update([self.first, self.second])
+
+        self.assertEqual(self.sent, [("delete", "item_A"), ("delete", "item_B")])
 
     async def test_a_service_that_handles_neither_event_gets_a_warning(self):
         await self._set_up(handle_edits=False)
