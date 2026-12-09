@@ -20,7 +20,7 @@ logs a warning.
 
 import json
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -42,7 +42,9 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.openai.realtime import events
+from pipecat.services.inworld.realtime import events as inworld_events
+from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
+from pipecat.services.openai.realtime import events as openai_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 
 
@@ -61,9 +63,38 @@ class _ScriptedWebSocket:
         return self._messages.pop(0)
 
 
-class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
+class ProviderRemovalTests:
+    """A service that removes items at its API: an edit's removals are made there too.
+
+    For services that speak the OpenAI Realtime protocol. A subclass builds
+    the service and names what differs in its API.
+    """
+
+    # The service's module of API events.
+    events: ModuleType
+    # The error codes the API refuses a removal or an insertion with.
+    refused_change_error_codes: tuple[str, ...]
+
+    def _build_service(self):
+        raise NotImplementedError
+
+    async def _api_reports_a_function_call(self, item):
+        """Have the API report the item of a function call the model made."""
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
+        self.service._open_function_calls.add(item.call_id)
+
+    async def _api_transcribes_the_user(self, item_id: str, transcript: str):
+        """Have the API report the transcript of an item the user spoke."""
+        await self.service._handle_evt_input_audio_transcription_completed(
+            SimpleNamespace(item_id=item_id, transcript=transcript)
+        )
+
+    def _end_response(self):
+        """Mark the response the service created as done."""
+        self.service._response_active = False
+
     def setUp(self):
-        self.service = OpenAIRealtimeLLMService(api_key="test")
+        self.service = self._build_service()
         self.service.send_client_event = AsyncMock()
         self.service.push_frame = AsyncMock()
         self.service.push_error = AsyncMock()
@@ -110,11 +141,10 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
 
         Returns the messages the assistant aggregator writes for the call.
         """
-        item = events.ConversationItem(
+        item = self.events.ConversationItem(
             id="item_call", type="function_call", call_id="call_1", name="get_weather"
         )
-        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
-        self.service._open_function_calls.add("call_1")
+        await self._api_reports_a_function_call(item)
         return [
             {
                 "role": "assistant",
@@ -202,48 +232,11 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.type, "conversation.item.delete")
         self.assertEqual(event.item_id, item_id)
 
-    async def test_an_inserted_message_goes_in_after_the_item_of_the_message_before_it(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        (item_id,) = await self._set_up_conversation([question])
-        note = {"role": "developer", "content": "The user is in Lisbon."}
-
-        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
-
-        (event,) = self._sent()
-        self.assertEqual(event.type, "conversation.item.create")
-        self.assertEqual(event.previous_item_id, item_id)
-        self.assertEqual(event.item.content[0].text, "The user is in Lisbon.")
-
-    async def test_a_message_inserted_first_goes_in_at_the_root(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._set_up_conversation([question])
-        note = {"role": "developer", "content": "The user is in Lisbon."}
-
-        await self._process(LLMMessagesUpdateFrame(messages=[note, question]))
-
-        (event,) = self._sent()
-        self.assertEqual(event.type, "conversation.item.create")
-        self.assertEqual(event.previous_item_id, "root")
-
     async def test_an_update_removes_a_message_an_append_put_in(self):
         question = {"role": "user", "content": "What's the weather?"}
         await self._set_up_conversation([question])
         note = {"role": "developer", "content": "The user is in Lisbon."}
         await self._process(LLMMessagesAppendFrame(messages=[note]))
-        (item_id,) = self._created_item_ids()
-        self.service.send_client_event.reset_mock()
-
-        await self._process(LLMMessagesUpdateFrame(messages=[question]))
-
-        (event,) = self._sent()
-        self.assertEqual(event.type, "conversation.item.delete")
-        self.assertEqual(event.item_id, item_id)
-
-    async def test_an_update_removes_a_message_an_earlier_update_put_in(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._set_up_conversation([question])
-        note = {"role": "developer", "content": "The user is in Lisbon."}
-        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
         (item_id,) = self._created_item_ids()
         self.service.send_client_event.reset_mock()
 
@@ -292,21 +285,6 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._deleted_item_ids(), ["item_call", output_item_id])
 
-    async def test_an_update_removes_a_function_calls_intermediate_result_with_the_call(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._set_up_conversation([question])
-        call_messages = await self._model_calls_a_function()
-        await self._function_returns("looking", is_final=False)
-        await self._function_returns("sunny")
-        progress_item_id, output_item_id = self._created_item_ids()
-        self.service.send_client_event.reset_mock()
-        progress = async_tool_messages.build_intermediate_result_message("call_1", "looking")
-        self.service._context.add_messages([*call_messages, progress])
-
-        await self._process(LLMMessagesUpdateFrame(messages=[question]))
-
-        self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
-
     async def test_removing_only_a_function_calls_result_changes_the_context_only(self):
         question = {"role": "user", "content": "What's the weather?"}
         await self._set_up_conversation([question])
@@ -329,30 +307,20 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         ]
 
     async def test_a_transcript_of_the_user_names_the_item_the_api_holds_it_in(self):
-        await self.service.handle_evt_input_audio_transcription_completed(
-            SimpleNamespace(item_id="item_user", transcript="What's the weather?")
-        )
+        await self._api_transcribes_the_user("item_user", "What's the weather?")
 
         (transcription,) = self._pushed(TranscriptionFrame)
         self.assertEqual(transcription.realtime_provider_item_id, "item_user")
 
     async def test_the_text_of_a_spoken_reply_names_the_item_the_api_holds_it_in(self):
         await self.service._handle_evt_audio_transcript_delta(
-            SimpleNamespace(item_id="item_reply", delta="It's sunny.")
+            SimpleNamespace(item_id="item_reply", response_id="resp_1", delta="It's sunny.")
         )
 
         (llm_text,) = self._pushed(LLMTextFrame)
         (tts_text,) = self._pushed(TTSTextFrame)
         self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
         self.assertEqual(tts_text.realtime_provider_item_id, "item_reply")
-
-    async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
-        await self.service._handle_evt_text_delta(
-            SimpleNamespace(item_id="item_reply", delta="It's sunny.")
-        )
-
-        (llm_text,) = self._pushed(LLMTextFrame)
-        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
 
     async def test_an_update_removes_what_the_user_and_the_bot_said(self):
         opening = {"role": "user", "content": "Hello."}
@@ -372,8 +340,21 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._deleted_item_ids(), ["item_user", "item_reply"])
         self.assertEqual(self._context_only_warnings(), [])
 
+    async def test_an_update_that_asks_to_run_is_answered_when_the_aggregator_asks(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        self._end_response()
+        await self._process(LLMMessagesUpdateFrame(messages=[], run_llm=True))
+        self.service.send_client_event.reset_mock()
+
+        await self.service.process_frame(
+            LLMContextFrame(context=self.service._context), FrameDirection.UPSTREAM
+        )
+
+        self.assertEqual([e.type for e in self._sent()], ["response.create"])
+
     async def test_a_change_the_api_refuses_leaves_the_session_running(self):
-        for code in ("item_delete_invalid_item_id", "item_create_invalid_previous_item_id"):
+        for code in self.refused_change_error_codes:
             with self.subTest(code=code):
                 self.service._websocket = _ScriptedWebSocket(
                     [
@@ -392,6 +373,112 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
                 await self.service._receive_task_handler()
 
                 self.service.push_error.assert_not_awaited()
+
+
+class ProviderInsertionTests:
+    """A service that also inserts items at its API, each in its place.
+
+    A mixin for a :class:`ProviderRemovalTests` test case.
+    """
+
+    async def test_an_inserted_message_goes_in_after_the_item_of_the_message_before_it(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        (item_id,) = await self._set_up_conversation([question])
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.create")
+        self.assertEqual(event.previous_item_id, item_id)
+        self.assertEqual(event.item.content[0].text, "The user is in Lisbon.")
+
+    async def test_an_inserted_assistant_message_goes_in_as_an_assistant_item(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        answer = {"role": "assistant", "content": "It's sunny."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, answer]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.item.role, "assistant")
+        self.assertEqual(event.item.content[0].type, "output_text")
+
+    async def test_a_message_inserted_first_goes_in_at_the_root(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[note, question]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.create")
+        self.assertEqual(event.previous_item_id, "root")
+
+    async def test_an_update_removes_a_message_an_earlier_update_put_in(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+        (item_id,) = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, item_id)
+
+
+class TestOpenAIRealtimeContextEdits(
+    ProviderRemovalTests, ProviderInsertionTests, unittest.IsolatedAsyncioTestCase
+):
+    events = openai_events
+    refused_change_error_codes = (
+        "item_delete_invalid_item_id",
+        "item_create_invalid_previous_item_id",
+    )
+
+    def _build_service(self):
+        return OpenAIRealtimeLLMService(api_key="test")
+
+    async def _api_transcribes_the_user(self, item_id: str, transcript: str):
+        await self.service.handle_evt_input_audio_transcription_completed(
+            SimpleNamespace(item_id=item_id, transcript=transcript)
+        )
+
+    async def test_an_update_removes_a_function_calls_intermediate_result_with_the_call(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        call_messages = await self._model_calls_a_function()
+        await self._function_returns("looking", is_final=False)
+        await self._function_returns("sunny")
+        progress_item_id, output_item_id = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+        progress = async_tool_messages.build_intermediate_result_message("call_1", "looking")
+        self.service._context.add_messages([*call_messages, progress])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
+
+    async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
+        await self.service._handle_evt_text_delta(
+            SimpleNamespace(item_id="item_reply", delta="It's sunny.")
+        )
+
+        (llm_text,) = self._pushed(LLMTextFrame)
+        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
+
+
+class TestInworldRealtimeContextEdits(
+    ProviderRemovalTests, ProviderInsertionTests, unittest.IsolatedAsyncioTestCase
+):
+    events = inworld_events
+    refused_change_error_codes = ("item_not_found",)
+
+    def _build_service(self):
+        return InworldRealtimeLLMService(api_key="test")
 
 
 class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):

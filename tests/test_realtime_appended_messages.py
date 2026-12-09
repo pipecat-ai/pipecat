@@ -88,3 +88,12 @@ class TestGrokRealtimeAppendedMessages(
         from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
 
         return GrokRealtimeLLMService(api_key="test")
+
+
+class TestInworldRealtimeAppendedMessages(
+    OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
+):
+    def _build_service(self):
+        from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
+
+        return InworldRealtimeLLMService(api_key="test")

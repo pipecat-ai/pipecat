@@ -9,6 +9,7 @@
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from pipecat.frames.frames import FunctionCallResultFrame, LLMMessagesAppendFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
@@ -50,15 +51,73 @@ class TestInworldRealtimeContext(unittest.IsolatedAsyncioTestCase):
         service._send_session_update.assert_awaited_once()
         self.assertEqual(service._settings.session_properties.temperature, 0.3)
 
-    async def test_tool_update_does_not_consume_server_vad_user_turn(self):
-        context = LLMContext([{"role": "developer", "content": "Be helpful."}])
+    async def _start_session(self, messages: list) -> tuple[InworldRealtimeLLMService, LLMContext]:
+        """Build a service and run its session's first context frame."""
+        context = LLMContext(messages)
         service = InworldRealtimeLLMService(api_key="test")
-        service._context = context
-        service._last_context_message_count = len(context.get_messages())
-        service._server_vad_handled_turn = True
-        service._process_completed_function_calls = AsyncMock()
         service.send_client_event = AsyncMock()
+        service._api_session_ready = True
+        await service._handle_context(context, FrameDirection.DOWNSTREAM)
+        service.send_client_event.reset_mock()
+        return service, context
 
+    def _sent(self, service: InworldRealtimeLLMService) -> list:
+        return [c.args[0] for c in service.send_client_event.call_args_list]
+
+    async def test_a_spoken_turn_written_to_the_context_is_not_sent_again(self):
+        service, context = await self._start_session(
+            [{"role": "developer", "content": "Be helpful."}]
+        )
+
+        # The API heard the turn itself, and the user aggregator records its
+        # transcript.
+        context.add_message({"role": "user", "content": "What is the weather?"})
+        await service._handle_context(context, FrameDirection.UPSTREAM)
+
+        service.send_client_event.assert_not_awaited()
+
+    async def test_an_appended_message_is_sent_once_and_answered_when_the_aggregator_asks(self):
+        service, context = await self._start_session(
+            [{"role": "developer", "content": "Be helpful."}]
+        )
+        frame = LLMMessagesAppendFrame(
+            messages=[{"role": "user", "content": "What is the weather?"}], run_llm=True
+        )
+
+        await service._handle_messages_append(frame)
+        # The assistant aggregator records the message, then asks for a response.
+        context.apply_realtime_patch(frame.realtime_patch)
+        await service._handle_context(context, FrameDirection.UPSTREAM)
+
+        item_event, response_event = self._sent(service)
+        self.assertEqual(item_event.item.content[0].text, "What is the weather?")
+        self.assertEqual(response_event.type, "response.create")
+
+    async def test_an_appended_message_that_does_not_ask_to_run_gets_no_response(self):
+        service, _ = await self._start_session([{"role": "developer", "content": "Be helpful."}])
+
+        await service._handle_messages_append(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The user is in Lisbon."}]
+            )
+        )
+
+        (item_event,) = self._sent(service)
+        self.assertEqual(item_event.item.content[0].text, "The user is in Lisbon.")
+
+    async def test_a_function_call_result_written_to_the_context_is_not_sent_again(self):
+        service, context = await self._start_session(
+            [{"role": "developer", "content": "Be helpful."}]
+        )
+        service._open_function_calls.add("call-1")
+
+        await service.push_frame(
+            FunctionCallResultFrame(
+                function_name="weather", tool_call_id="call-1", arguments={}, result={"temp": 22}
+            )
+        )
+        # The assistant aggregator records the call and its result, then asks
+        # for a response.
         context.add_messages(
             [
                 {
@@ -74,18 +133,11 @@ class TestInworldRealtimeContext(unittest.IsolatedAsyncioTestCase):
                 {"role": "tool", "tool_call_id": "call-1", "content": '{"temp": 22}'},
             ]
         )
-        # The assistant aggregator pushes the context back upstream after a tool result.
         await service._handle_context(context, FrameDirection.UPSTREAM)
 
-        self.assertTrue(service._server_vad_handled_turn)
-        service.send_client_event.assert_not_awaited()
-
-        context.add_message({"role": "user", "content": "What is the weather?"})
-        await service._handle_context(context, FrameDirection.DOWNSTREAM)
-
-        self.assertFalse(service._server_vad_handled_turn)
-        service.send_client_event.assert_not_awaited()
-        self.assertEqual(service._last_context_message_count, len(context.get_messages()))
+        result_event, response_event = self._sent(service)
+        self.assertEqual(result_event.item.type, "function_call_output")
+        self.assertEqual(response_event.type, "response.create")
 
 
 if __name__ == "__main__":

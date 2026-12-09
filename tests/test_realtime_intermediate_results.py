@@ -273,7 +273,7 @@ class TestInworldRealtimeIntermediateResults(unittest.IsolatedAsyncioTestCase):
         self.service.send_client_event = AsyncMock()
         self.service._api_session_ready = True
         self.service._llm_needs_conversation_setup = False
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         self.service._open_function_calls.add("call_1")
 
     def _items(self) -> list:
