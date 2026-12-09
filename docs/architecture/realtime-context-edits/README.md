@@ -42,6 +42,7 @@ conversation is unchanged, so the model still has the earlier messages.
 | Grok Realtime (`GrokRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Only the conversation's last messages | No | Yes | When a deletion leaves two items of the same role next to each other, the xAI API merges them into one and no event reports it. Removing from the end never leaves two such items. The API can insert an item after another one; the service adds at the end only. |
 | Gemini Live (`GeminiLiveLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | The Live API only adds to the end of its conversation, and takes no system message once a session has started. |
 | Gemini Live on Vertex AI (`GeminiLiveVertexLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | As Gemini Live. |
+| Nova Sonic (`AWSNovaSonicLLMService`) | Only when the append asks the model to answer (`run_llm=True`) | "system"/"developer" becomes "user"; an "assistant" message can't be added | No | No | As for appending messages | Nova Sonic only adds to the end of its conversation. Its model doesn't take in a message sent without asking it to answer, and doesn't use an assistant message sent once a session has started. |
 
 ## Changing a service
 

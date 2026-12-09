@@ -170,6 +170,14 @@ class RealtimeContextSync(BaseObject):
     It goes by the messages it knows: an item it has no message for, such as
     a reply still being spoken, can still follow an item it deletes.
 
+    Some providers take text from the user's side only once a session has
+    started. A service with such a provider says so when it creates this
+    class (``adds_user_messages_only=True``), and sends a system or developer
+    message as a user message. An assistant message sent that way would read
+    as the user's words. So once the provider's conversation is set up, an
+    append, an update or a transform that adds an assistant message changes
+    the ``LLMContext`` only, and this class logs a warning that says so.
+
     A transform runs on a copy of the messages. That lets this class see a
     message the transform changed in place, and keeps the ``LLMContext`` as
     it is until the assistant aggregator applies the patch. So a transform
@@ -245,6 +253,7 @@ class RealtimeContextSync(BaseObject):
         service_name: str,
         function_call_results_trigger_response: bool = False,
         removes_from_end_only: bool = False,
+        adds_user_messages_only: bool = False,
         **kwargs,
     ):
         """Initialize the context sync.
@@ -260,12 +269,17 @@ class RealtimeContextSync(BaseObject):
                 only lose its last items safely. When True, an update or a
                 transform that removes a message from anywhere else changes
                 the context only.
+            adds_user_messages_only: Whether the provider's conversation can
+                only gain user messages. When True, an append, an update or a
+                transform that adds an assistant message changes the context
+                only.
             **kwargs: Additional arguments passed to the parent class.
         """
         super().__init__(**kwargs)
         self._service_name = service_name
         self._function_call_results_trigger_response = function_call_results_trigger_response
         self._removes_from_end_only = removes_from_end_only
+        self._adds_user_messages_only = adds_user_messages_only
         self._context: LLMContext | None = None
         # The context as an LLMContextRealtimePreSeedFrame brought it, to work
         # out a change that passes before the session is seeded.
@@ -437,7 +451,12 @@ class RealtimeContextSync(BaseObject):
             # Handled on an earlier pass through the service.
             return
         self._attach_patch(frame, LLMContextRealtimePatch(appends=frame.messages))
-        await self._call_event_handler("on_append_messages", frame.messages, frame.run_llm)
+        try:
+            self._check_provider_takes(frame.messages)
+        except _ConversationEditError as e:
+            self._warn_context_only(frame, e)
+        else:
+            await self._call_event_handler("on_append_messages", frame.messages, frame.run_llm)
         self._has_unanswered_content = True
 
     async def handle_messages_update(self, frame: LLMMessagesUpdateFrame):
@@ -602,16 +621,16 @@ class RealtimeContextSync(BaseObject):
 
         item_messages = self._item_messages_in(messages)
         try:
+            self._check_provider_takes(
+                [message for insertion in patch.insertions for message in insertion.messages]
+            )
             item_ids = self._items_to_delete(patch, messages, item_messages)
             previous_item_ids = [
                 self._item_to_insert_after(insertion.after, item_messages)
                 for insertion in insertions
             ]
         except _ConversationEditError as e:
-            logger.warning(
-                f"{self._service_name}: {frame.name} changes the context only: {e}. The provider's "
-                "conversation is unchanged, so the model still has the earlier messages."
-            )
+            self._warn_context_only(frame, e)
             return
 
         for item_id in item_ids:
@@ -625,6 +644,39 @@ class RealtimeContextSync(BaseObject):
                 previous_item_id = self._item_recorded_for(message) or previous_item_id
         if appended_messages:
             await self._call_event_handler("on_append_messages", appended_messages, frame.run_llm)
+
+    def _check_provider_takes(self, messages: list[LLMContextMessage]):
+        """Check that the provider's conversation can gain messages a frame adds.
+
+        Before the conversation is set up there is nothing to check: the
+        service sets it up from :attr:`current_context`, each message in its
+        own role.
+
+        Args:
+            messages: The messages the frame adds.
+
+        Raises:
+            _ConversationEditError: If the provider's conversation can't gain
+                one of them.
+        """
+        if (
+            self._conversation_set_up
+            and self._adds_user_messages_only
+            and any(_is_assistant_message(message) for message in messages)
+        ):
+            raise _ConversationEditError(
+                "this service can't add an assistant message to the provider's conversation"
+            )
+
+    def _warn_context_only(
+        self,
+        frame: LLMMessagesAppendFrame | LLMMessagesUpdateFrame | LLMMessagesTransformFrame,
+        reason: _ConversationEditError,
+    ):
+        logger.warning(
+            f"{self._service_name}: {frame.name} changes the context only: {reason}. The provider's "
+            "conversation is unchanged, so the model still has the earlier messages."
+        )
 
     def _item_messages_in(
         self, messages: list[LLMContextMessage]
@@ -787,6 +839,10 @@ def _items_of(
 ) -> list[str]:
     """List the ids of the provider items that stand for a message, oldest first."""
     return [item_id for item_id, messages in item_messages.items() if _holds(messages, message)]
+
+
+def _is_assistant_message(message: LLMContextMessage) -> bool:
+    return not isinstance(message, LLMSpecificMessage) and message.get("role") == "assistant"
 
 
 def _function_call_ids(message: LLMContextMessage) -> set[str]:

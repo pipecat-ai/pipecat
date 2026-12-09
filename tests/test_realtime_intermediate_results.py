@@ -439,7 +439,20 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._texts(), [])
         self.service._send_tool_result.assert_awaited_once()
-        self.assertIn("call_1", self.service._completed_tool_calls)
+        self.assertIn("call_1", self.service._context_sync._settled_function_calls)
+
+    async def test_a_result_in_the_context_is_sent_and_a_cancelled_call_gets_none(self):
+        context = LLMContext(
+            [
+                {"role": "tool", "tool_call_id": "call_1", "content": "CANCELLED"},
+                {"role": "tool", "tool_call_id": "call_2", "content": '{"temperature": 75}'},
+            ]
+        )
+        _run_on_context(self.service, context)
+
+        await self.service._handle_context(context, FrameDirection.UPSTREAM)
+
+        self.service._send_tool_result.assert_awaited_once_with("call_2", '{"temperature": 75}')
 
     async def test_an_appended_message_goes_in_as_text_interactive_as_asked(self):
         self.service._audio_input_started = True

@@ -1039,5 +1039,110 @@ class RealtimeContextSyncEndRemovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [("delete", "item_third"), ("append", ["And next week?"])])
 
 
+class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase):
+    """A service can say its provider's conversation only gains user messages.
+
+    These tests stand in for a service whose provider takes text from the
+    user's side only once a session has started.
+    """
+
+    def setUp(self):
+        self.context_sync = RealtimeContextSync(
+            service_name="RealtimeService#0", adds_user_messages_only=True
+        )
+        self.first = _message("What's the weather?")
+        self.context = LLMContext([self.first])
+        self.sent: list[list[str]] = []
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+        async def append_messages(context_sync, messages, run_llm):
+            self.sent.append([m["content"] for m in messages])
+
+        self.context_sync.add_event_handler("on_append_messages", append_messages)
+
+    async def _set_up(self):
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        self.context_sync.conversation_set_up()
+
+    async def test_an_appended_assistant_message_sends_nothing(self):
+        await self._set_up()
+        answer = _message("It's sunny.", role="assistant")
+        frame = LLMMessagesAppendFrame(messages=[answer])
+
+        await self.context_sync.handle_messages_append(frame)
+
+        self.assertEqual(frame.realtime_patch.appends, [answer])
+        self.assertEqual(self.sent, [])
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
+        self.assertIn("can't add an assistant message", warning)
+
+    async def test_an_append_with_an_assistant_message_among_others_sends_none_of_them(self):
+        await self._set_up()
+
+        await self.context_sync.handle_messages_append(
+            LLMMessagesAppendFrame(
+                messages=[_message("It's sunny.", role="assistant"), _message("And tomorrow?")]
+            )
+        )
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+
+    async def test_an_appended_user_or_developer_message_goes_through(self):
+        await self._set_up()
+
+        await self.context_sync.handle_messages_append(
+            LLMMessagesAppendFrame(
+                messages=[
+                    _message("The user is in Lisbon.", role="developer"),
+                    _message("And tomorrow?"),
+                ]
+            )
+        )
+
+        self.assertEqual(self.sent, [["The user is in Lisbon.", "And tomorrow?"]])
+        self.assertEqual(self.warnings, [])
+
+    async def test_an_update_that_adds_an_assistant_message_sends_nothing(self):
+        await self._set_up()
+        frame = LLMMessagesUpdateFrame(
+            messages=[self.first, _message("It's sunny.", role="assistant"), _message("Thanks.")]
+        )
+
+        await self.context_sync.handle_messages_update(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self.sent, [])
+        (warning,) = self.warnings
+        self.assertIn("can't add an assistant message", warning)
+
+    async def test_a_transform_that_adds_an_assistant_message_sends_nothing(self):
+        await self._set_up()
+
+        await self.context_sync.handle_messages_transform(
+            LLMMessagesTransformFrame(
+                transform=lambda messages: [*messages, _message("It's sunny.", role="assistant")]
+            )
+        )
+
+        self.assertEqual(self.sent, [])
+        self.assertIn("can't add an assistant message", self.warnings[0])
+
+    async def test_an_assistant_message_appended_before_the_conversation_is_set_up_is_handed_over(
+        self,
+    ):
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+
+        await self.context_sync.handle_messages_append(
+            LLMMessagesAppendFrame(messages=[_message("It's sunny.", role="assistant")])
+        )
+
+        self.assertEqual(self.sent, [["It's sunny."]])
+        self.assertEqual(self.warnings, [])
+
+
 if __name__ == "__main__":
     unittest.main()

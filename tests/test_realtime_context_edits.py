@@ -21,7 +21,7 @@ logs a warning.
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from loguru import logger
@@ -764,6 +764,134 @@ class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
         await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
 
         self.service._session.send_client_content.assert_awaited_once_with(turn_complete=True)
+
+
+class TestNovaSonicContextEdits(unittest.IsolatedAsyncioTestCase):
+    """Nova Sonic only adds to the end of its conversation.
+
+    An edit that removes a message, or adds one anywhere else, changes the
+    context only.
+    """
+
+    def setUp(self):
+        pytest.importorskip("aws_sdk_bedrock_runtime")
+        from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService
+        from pipecat.services.aws.nova_sonic.session_continuation import SessionContinuationParams
+
+        self.service = AWSNovaSonicLLMService(
+            secret_access_key="k",
+            access_key_id="i",
+            region="r",
+            session_continuation=SessionContinuationParams(enabled=False),
+        )
+        self.service.push_frame = AsyncMock()
+        self.service.send_text = AsyncMock()
+        self.service.send_prompt_start = AsyncMock()
+        self.service.send_audio_input_start = AsyncMock()
+        self.service.create_task = Mock()
+        self.service._receive_task_handler = Mock()
+        # The stream is open and waiting for the session's first context.
+        self.service._stream = object()
+        self.service._prompt_name = "prompt"
+        self.service._input_audio_content_name = "audio"
+        self.service._ready_to_send_context = True
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _process(self, frame):
+        await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    def _texts(self) -> list[str]:
+        return [c.args[0] for c in self.service.send_text.call_args_list]
+
+    async def _start_session(self, context: LLMContext):
+        """Run the session's first context frame."""
+        await self._process(LLMContextFrame(context=context))
+        self.service.send_text.reset_mock()
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self._texts(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
+
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self._texts(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can only add messages at the end", warning)
+
+    async def test_an_appended_assistant_message_changes_the_context_only_and_says_so(self):
+        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
+        answer = {"role": "assistant", "content": "It's sunny."}
+
+        frame = LLMMessagesAppendFrame(messages=[answer])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.appends, [answer])
+        self.assertEqual(self._texts(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't add an assistant message", warning)
+
+    async def test_an_appended_developer_message_goes_in_as_user_text(self):
+        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The user is in Lisbon."}]
+            )
+        )
+
+        (sent,) = self.service.send_text.call_args_list
+        self.assertEqual(sent.args[:2], ("The user is in Lisbon.", "USER"))
+
+    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        self.assertEqual(self._texts(), ["The user is in Lisbon."])
+        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
+
+    async def test_an_update_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMContextRealtimePreSeedFrame(context=context),
+            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        self.assertEqual(self._texts(), ["What's the time?"])
+
+    async def test_an_append_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMMessagesAppendFrame(messages=[{"role": "user", "content": "And the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        self.assertEqual(self._texts(), ["What's the weather?", "And the time?"])
 
 
 if __name__ == "__main__":
