@@ -394,6 +394,267 @@ class TestOpenAIRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
                 self.service.push_error.assert_not_awaited()
 
 
+class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
+    """Grok Realtime removes messages from the end of the API's conversation, and adds them there.
+
+    An edit that removes or adds a message anywhere else changes the context
+    only.
+    """
+
+    def setUp(self):
+        from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
+
+        self.service = GrokRealtimeLLMService(api_key="test")
+        self.service.send_client_event = AsyncMock()
+        self.service.push_frame = AsyncMock()
+        self.service.push_error = AsyncMock()
+        self.service._api_session_ready = True
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _process(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        await self.service.process_frame(frame, direction)
+
+    def _sent(self) -> list:
+        return [c.args[0] for c in self.service.send_client_event.call_args_list]
+
+    def _created_item_ids(self) -> list[str]:
+        return [e.item.id for e in self._sent() if e.type == "conversation.item.create"]
+
+    def _deleted_item_ids(self) -> list[str]:
+        return [e.item_id for e in self._sent() if e.type == "conversation.item.delete"]
+
+    def _context_only_warnings(self) -> list[str]:
+        return [w for w in self.warnings if "changes the context only" in w]
+
+    def _pushed(self, frame_type: type) -> list:
+        return [
+            c.args[0]
+            for c in self.service.push_frame.call_args_list
+            if type(c.args[0]) is frame_type
+        ]
+
+    async def _start_session(self, context: LLMContext) -> list[str]:
+        """Run the session's first context frame, and the response it creates to its end.
+
+        Returns the ids of the items the service sets the conversation up with.
+        """
+        await self._process(LLMContextFrame(context=context))
+        item_ids = self._created_item_ids()
+        self.service._response_active = False
+        self.service.send_client_event.reset_mock()
+        return item_ids
+
+    async def _append(self, message: dict) -> str:
+        """Append a message. Returns the id of the item the service creates for it."""
+        await self._process(LLMMessagesAppendFrame(messages=[message]))
+        (item_id,) = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+        return item_id
+
+    async def test_an_update_removes_the_last_messages_last_to_first(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        city = {"role": "developer", "content": "The user is in Lisbon."}
+        units = {"role": "developer", "content": "The user wants Celsius."}
+        city_item_id = await self._append(city)
+        units_item_id = await self._append(units)
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [units_item_id, city_item_id])
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_an_update_that_empties_the_conversation_removes_every_item(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        (question_item_id,) = await self._start_session(LLMContext([question]))
+        note_item_id = await self._append(
+            {"role": "developer", "content": "The user is in Lisbon."}
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[]))
+
+        self.assertEqual(self._deleted_item_ids(), [note_item_id, question_item_id])
+
+    async def test_a_rewritten_last_message_is_deleted_and_added_at_the_end(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        note_item_id = await self._append(
+            {"role": "developer", "content": "The user is in Lisbon."}
+        )
+        rewritten = {"role": "developer", "content": "The user is in Porto."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, rewritten]))
+
+        deleted, created = self._sent()
+        self.assertEqual(
+            (deleted.type, deleted.item_id), ("conversation.item.delete", note_item_id)
+        )
+        self.assertEqual(created.type, "conversation.item.create")
+        self.assertEqual(created.item.content[0].text, "The user is in Porto.")
+
+    async def test_an_update_that_removes_a_message_from_anywhere_else_changes_the_context_only(
+        self,
+    ):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        city = {"role": "developer", "content": "The user is in Lisbon."}
+        units = {"role": "developer", "content": "The user wants Celsius."}
+        await self._append(city)
+        await self._append(units)
+        frame = LLMMessagesUpdateFrame(messages=[question, units])
+
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [city])
+        self.assertEqual(self._sent(), [])
+        (warning,) = self._context_only_warnings()
+        self.assertIn("can only remove messages from the end", warning)
+
+    async def test_a_transform_that_adds_a_message_anywhere_else_changes_the_context_only(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self._sent(), [])
+        (warning,) = self._context_only_warnings()
+        self.assertIn("can only add messages at the end", warning)
+
+    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.create")
+        self.assertEqual(event.item.content[0].text, "The user is in Lisbon.")
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_an_update_removes_a_function_call_the_model_made(self):
+        from pipecat.services.xai.realtime import events as grok_events
+
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        call_item = grok_events.ConversationItem(
+            id="item_call", type="function_call", call_id="call_1", name="get_weather"
+        )
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=call_item))
+        self.service._open_function_calls.add("call_1")
+        await self.service._handle_function_call_result(
+            FunctionCallResultFrame(
+                function_name="get_weather", tool_call_id="call_1", arguments={}, result="sunny"
+            )
+        )
+        (output_item_id,) = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+        self.service._context.add_messages(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+            ]
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [output_item_id, "item_call"])
+
+    async def test_a_transcript_of_the_user_names_the_item_the_api_holds_it_in(self):
+        await self.service._handle_evt_input_audio_transcription_completed(
+            SimpleNamespace(item_id="item_user", transcript="What's the weather?")
+        )
+
+        (transcription,) = self._pushed(TranscriptionFrame)
+        self.assertEqual(transcription.realtime_provider_item_id, "item_user")
+
+    async def test_the_text_of_a_spoken_reply_names_the_item_the_api_holds_it_in(self):
+        await self.service._handle_evt_audio_transcript_delta(
+            SimpleNamespace(item_id="item_reply", response_id="resp_1", delta="It's sunny.")
+        )
+
+        (llm_text,) = self._pushed(LLMTextFrame)
+        (tts_text,) = self._pushed(TTSTextFrame)
+        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
+        self.assertEqual(tts_text.realtime_provider_item_id, "item_reply")
+
+    async def test_an_update_removes_what_the_user_and_the_bot_said_last(self):
+        opening = {"role": "user", "content": "Hello."}
+        await self._start_session(LLMContext([opening]))
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        self.service._context.add_messages([question, answer])
+        await self._process(
+            LLMContextRealtimeMessageWrittenFrame(message=question, provider_item_ids=["item_user"])
+        )
+        await self._process(
+            LLMContextRealtimeMessageWrittenFrame(message=answer, provider_item_ids=["item_reply"])
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[opening]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_reply", "item_user"])
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_a_delete_the_api_refuses_leaves_the_session_running(self):
+        self.service._websocket = _ScriptedWebSocket(
+            [
+                {
+                    "type": "error",
+                    "event_id": "event_1",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_request_error",
+                        "message": "Item not found: item_1",
+                    },
+                }
+            ]
+        )
+
+        await self.service._receive_task_handler()
+
+        self.service.push_error.assert_not_awaited()
+
+    async def test_an_update_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMContextRealtimePreSeedFrame(context=context),
+            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        items = json.dumps([e.item.model_dump() for e in self._sent() if hasattr(e, "item")])
+        self.assertIn("What's the time?", items)
+        self.assertNotIn("What's the weather?", items)
+
+    async def test_an_update_that_asks_to_run_is_answered_when_the_aggregator_asks(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        await self._start_session(context)
+        await self._process(LLMMessagesUpdateFrame(messages=[], run_llm=True))
+        self.service.send_client_event.reset_mock()
+
+        await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual([e.type for e in self._sent()], ["response.create"])
+
+
 class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
     """The Gemini Live API only adds to the end of its conversation.
 

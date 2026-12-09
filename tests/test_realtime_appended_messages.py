@@ -54,6 +54,15 @@ class OpenAIProtocolAppendedMessageTests:
         self.assertEqual(item.role, "user")
         self.assertEqual(item.content[0].type, "input_text")
 
+    async def test_an_appended_system_or_developer_message_goes_in_as_a_system_message(self):
+        for role in ("system", "developer"):
+            with self.subTest(role=role):
+                self.service.send_client_event.reset_mock()
+                item = await self._append(role)
+
+                self.assertEqual(item.role, "system")
+                self.assertEqual(item.content[0].type, "input_text")
+
     async def test_an_appended_assistant_message_does_not_start_a_response(self):
         self.service.push_frame = AsyncMock()
         item = await self._append("assistant")

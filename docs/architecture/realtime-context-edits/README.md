@@ -39,6 +39,7 @@ conversation is unchanged, so the model still has the earlier messages.
 | OpenAI Realtime (`OpenAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Azure Realtime (`AzureRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Zoom AI Realtime (`ZoomAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
+| Grok Realtime (`GrokRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Only the conversation's last messages | No | Yes | When a deletion leaves two items of the same role next to each other, the xAI API merges them into one and no event reports it. Removing from the end never leaves two such items. The API can insert an item after another one; the service adds at the end only. |
 | Gemini Live (`GeminiLiveLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | The Live API only adds to the end of its conversation, and takes no system message once a session has started. |
 | Gemini Live on Vertex AI (`GeminiLiveVertexLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | As Gemini Live. |
 

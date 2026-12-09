@@ -192,7 +192,7 @@ class OpenAIProtocolIntermediateResultsTests:
 
         (item,) = self._items()
         self.assertEqual(item.type, "message")
-        self.assertEqual(item.role, self._append_role)
+        self.assertEqual(item.role, "system")
         self.assertEqual(item.content[0].text, "Backend: On it.")
         self.assertEqual(self._responses(), [])
 
@@ -244,8 +244,6 @@ class OpenAIProtocolIntermediateResultsTests:
 class TestOpenAIRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
-    _append_role = "system"
-
     def _build_service(self):
         return OpenAIRealtimeLLMService(api_key="test")
 
@@ -259,8 +257,6 @@ class TestOpenAIRealtimeIntermediateResults(
 class TestGrokRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
-    _append_role = "user"
-
     def _build_service(self):
         from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
 

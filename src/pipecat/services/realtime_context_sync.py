@@ -162,6 +162,14 @@ class RealtimeContextSync(BaseObject):
     service still gets the messages a patch adds at the end of the
     conversation, through ``on_append_messages``.
 
+    Some providers change other items when an item between them is deleted. A
+    service with such a provider says so when it creates this class
+    (``removes_from_end_only=True``). This class then makes a patch's removals
+    at the provider only when they are the last messages of the conversation,
+    and deletes their items last to first, so no deleted item has a later one.
+    It goes by the messages it knows: an item it has no message for, such as
+    a reply still being spoken, can still follow an item it deletes.
+
     A transform runs on a copy of the messages. That lets this class see a
     message the transform changed in place, and keeps the ``LLMContext`` as
     it is until the assistant aggregator applies the patch. So a transform
@@ -232,7 +240,12 @@ class RealtimeContextSync(BaseObject):
     """
 
     def __init__(
-        self, *, service_name: str, function_call_results_trigger_response: bool = False, **kwargs
+        self,
+        *,
+        service_name: str,
+        function_call_results_trigger_response: bool = False,
+        removes_from_end_only: bool = False,
+        **kwargs,
     ):
         """Initialize the context sync.
 
@@ -243,11 +256,16 @@ class RealtimeContextSync(BaseObject):
                 starts a response by itself when it receives a function call
                 result. When False, a result is unanswered content, which
                 the provider answers once the service requests a response.
+            removes_from_end_only: Whether the provider's conversation can
+                only lose its last items safely. When True, an update or a
+                transform that removes a message from anywhere else changes
+                the context only.
             **kwargs: Additional arguments passed to the parent class.
         """
         super().__init__(**kwargs)
         self._service_name = service_name
         self._function_call_results_trigger_response = function_call_results_trigger_response
+        self._removes_from_end_only = removes_from_end_only
         self._context: LLMContext | None = None
         # The context as an LLMContextRealtimePreSeedFrame brought it, to work
         # out a change that passes before the session is seeded.
@@ -644,7 +662,7 @@ class RealtimeContextSync(BaseObject):
         messages: list[LLMContextMessage],
         item_messages: dict[str, list[LLMContextMessage]],
     ) -> list[str]:
-        """List the items that stand for the messages a patch removes.
+        """List the items that stand for the messages a patch removes, in the order to delete them.
 
         Args:
             patch: The patch.
@@ -661,6 +679,13 @@ class RealtimeContextSync(BaseObject):
             raise _ConversationEditError("this service can't remove messages at the provider")
 
         kept_messages = [m for m in messages if not _holds(patch.removals, m)]
+        if self._removes_from_end_only and any(
+            _holds(kept_messages, m) for m in messages[len(kept_messages) :]
+        ):
+            raise _ConversationEditError(
+                "this service can only remove messages from the end of the provider's conversation"
+            )
+
         item_ids: list[str] = []
         for message in patch.removals:
             message_item_ids = _items_of(message, item_messages)
@@ -682,7 +707,7 @@ class RealtimeContextSync(BaseObject):
                         "messages it keeps"
                     )
                 item_ids.append(item_id)
-        return item_ids
+        return item_ids[::-1] if self._removes_from_end_only else item_ids
 
     def _item_to_insert_after(
         self,

@@ -955,5 +955,89 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("can't remove messages", self.warnings[0])
 
 
+class RealtimeContextSyncEndRemovalTests(unittest.IsolatedAsyncioTestCase):
+    """A service can say its provider's conversation only loses its last items safely.
+
+    These tests stand in for a service whose provider changes other items
+    when an item between them is deleted.
+    """
+
+    def setUp(self):
+        self.context_sync = RealtimeContextSync(
+            service_name="RealtimeService#0", removes_from_end_only=True
+        )
+        self.first = _message("What's the weather?")
+        self.second = _message("It's sunny.", role="assistant")
+        self.third = _message("And tomorrow?")
+        self.context = LLMContext([self.first, self.second, self.third])
+        self.sent: list[tuple] = []
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _set_up(self):
+        async def append_messages(context_sync, messages, run_llm):
+            self.sent.append(("append", [m["content"] for m in messages]))
+
+        async def delete_item(context_sync, item_id):
+            self.sent.append(("delete", item_id))
+
+        self.context_sync.add_event_handler("on_append_messages", append_messages)
+        self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        self.context_sync.record_provider_item("item_first", self.first)
+        self.context_sync.record_provider_item("item_second", self.second)
+        self.context_sync.record_provider_item("item_third", self.third)
+        self.context_sync.conversation_set_up()
+
+    async def _update(self, messages) -> LLMMessagesUpdateFrame:
+        frame = LLMMessagesUpdateFrame(messages=messages)
+        await self.context_sync.handle_messages_update(frame)
+        return frame
+
+    async def test_the_last_messages_are_deleted_last_to_first(self):
+        await self._set_up()
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [("delete", "item_third"), ("delete", "item_second")])
+        self.assertEqual(self.warnings, [])
+
+    async def test_every_message_is_deleted_last_to_first(self):
+        await self._set_up()
+
+        await self._update([])
+
+        self.assertEqual(
+            self.sent,
+            [("delete", "item_third"), ("delete", "item_second"), ("delete", "item_first")],
+        )
+
+    async def test_a_message_removed_from_anywhere_else_sends_nothing(self):
+        await self._set_up()
+
+        frame = await self._update([self.first, self.third])
+
+        self.assertEqual(frame.realtime_patch.removals, [self.second])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("can only remove messages from the end", self.warnings[0])
+
+    async def test_the_last_message_and_an_earlier_one_removed_together_send_nothing(self):
+        await self._set_up()
+
+        await self._update([self.second])
+
+        self.assertEqual(self.sent, [])
+        self.assertIn("can only remove messages from the end", self.warnings[0])
+
+    async def test_a_replaced_last_message_is_deleted_and_appended(self):
+        await self._set_up()
+
+        await self._update([self.first, self.second, _message("And next week?")])
+
+        self.assertEqual(self.sent, [("delete", "item_third"), ("append", ["And next week?"])])
+
+
 if __name__ == "__main__":
     unittest.main()

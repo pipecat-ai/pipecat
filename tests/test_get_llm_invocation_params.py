@@ -3794,6 +3794,29 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
+    async def test_a_lone_user_message_is_the_message_its_item_stands_for(self):
+        """The system message is the session's instruction, so the item stands for the user's."""
+        question: LLMStandardMessage = {"role": "user", "content": "Hello"}
+        context = LLMContext(messages=[{"role": "system", "content": "You are helpful."}, question])
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        (item_messages,) = params["item_messages"]
+        self.assertEqual(len(item_messages), 1)
+        self.assertIs(item_messages[0], question)
+
+    async def test_a_packed_item_stands_for_every_message_packed_into_it(self):
+        """Several messages go in as one item, which stands for all of them."""
+        question: LLMStandardMessage = {"role": "user", "content": "Hello"}
+        answer: LLMStandardMessage = {"role": "assistant", "content": "Hi there."}
+        context = LLMContext(messages=[question, answer])
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        self.assertEqual(len(params["messages"]), 1)
+        (item_messages,) = params["item_messages"]
+        self.assertEqual(len(item_messages), 2)
+        self.assertIs(item_messages[0], question)
+        self.assertIs(item_messages[1], answer)
+
     async def test_developer_message_becomes_user(self):
         """Developer message is converted to user, not extracted as system instruction."""
         messages: list[LLMStandardMessage] = [
