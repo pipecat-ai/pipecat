@@ -29,6 +29,7 @@ from pipecat.bus import (
     BusEndMessage,
     BusEndWorkerMessage,
     BusJobCancelMessage,
+    BusJobInputMessage,
     BusJobRequestMessage,
     BusJobResponseMessage,
     BusJobResponseUrgentMessage,
@@ -48,6 +49,7 @@ from pipecat.bus.messages import BusFrameMessage
 from pipecat.bus.subscriber import BusSubscriber
 from pipecat.pipeline.job_context import (
     JobContext,
+    JobErrorKind,
     JobGroup,
     JobGroupContext,
     JobGroupError,
@@ -116,6 +118,26 @@ _ALWAYS_DELIVERED = (
 )
 
 
+class _CancelReason(str):
+    """A cancellation reason carrying the kind of error its requester gets.
+
+    It travels to :meth:`BaseWorker.cancel_job_group` as the reason, so the kind
+    reaches the group through any override that passes the reason on.
+    """
+
+    kind: JobErrorKind
+
+    def __new__(cls, reason: str, kind: JobErrorKind) -> Self:
+        """Create the reason with its kind."""
+        instance = super().__new__(cls, reason)
+        instance.kind = kind
+        return instance
+
+    def __getnewargs__(self) -> tuple[str, JobErrorKind]:
+        """Copy and pickle as itself, with its kind."""
+        return (str(self), self.kind)
+
+
 class BaseWorker(BaseObject, BusSubscriber):
     """Abstract base for workers in framework.
 
@@ -141,6 +163,8 @@ class BaseWorker(BaseObject, BusSubscriber):
       for a progress update.
     - ``on_job_group_created(group)``: Called when this worker creates a
       job group, before its requests go out.
+    - ``on_job_input(message)``: Called when the requester sends input to a
+      job this worker is running.
     - ``on_job_completed(result)``: Called when all workers in a job group
       have responded.
     - ``on_job_error(message)``: Called when a worker errors and the group
@@ -167,6 +191,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     - on_job_update: A worker sent a progress update.
     - on_job_update_requested: Requester asked for a progress update.
     - on_job_group_created: This worker created a job group.
+    - on_job_input: Requester sent input to a job this worker is running.
     - on_job_completed: All workers in a job group responded.
     - on_job_error: A worker errored and the group was cancelled.
     - on_job_stream_start: A worker started streaming.
@@ -241,6 +266,9 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._job_groups: dict[str, JobGroup] = {}
         self._job_handlers = _collect_job_handlers(self)
         self._job_locks: dict[str, asyncio.Lock] = {}
+        # Input for a job whose handler hasn't started, or whose held input is
+        # still being delivered, in the order it arrived.
+        self._held_job_inputs: dict[str, list[BusJobInputMessage]] = {}
 
         # Worker-ready handlers collected from @worker_ready decorated methods.
         self._worker_ready_handlers = _collect_worker_ready_handlers(self)
@@ -254,6 +282,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._register_event_handler("on_job_update")
         self._register_event_handler("on_job_update_requested")
         self._register_event_handler("on_job_group_created")
+        self._register_event_handler("on_job_input")
         self._register_event_handler("on_job_completed")
         self._register_event_handler("on_job_error")
         self._register_event_handler("on_job_stream_start")
@@ -432,7 +461,9 @@ class BaseWorker(BaseObject, BusSubscriber):
         running for them, such as one holding a long-lived job open.
         """
         for job_id in list(self._job_groups.keys()):
-            await self.cancel_job_group(job_id, reason=f"worker '{self}' stopped")
+            await self._cancel_job_group_for(
+                job_id, JobErrorKind.STOPPED, reason=f"worker '{self}' stopped"
+            )
         for job_id in list(self._active_jobs.keys()):
             await self.send_job_response(job_id, status=JobStatus.CANCELLED)
 
@@ -559,6 +590,8 @@ class BaseWorker(BaseObject, BusSubscriber):
             await self._handle_job_update(message)
         elif isinstance(message, BusJobUpdateRequestMessage):
             await self._handle_job_update_request(message)
+        elif isinstance(message, BusJobInputMessage):
+            await self._handle_job_input(message)
         elif isinstance(message, BusJobCancelMessage):
             await self._handle_job_cancel(message)
         elif isinstance(message, BusJobStreamStartMessage):
@@ -602,6 +635,16 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Called when this worker creates a job group, before its requests go out.
 
         If this raises or is cancelled, the group is cancelled.
+        """
+        pass
+
+    async def on_job_input(self, message: BusJobInputMessage) -> None:
+        """Called when the requester sends input to a job this worker is running.
+
+        Input arrives in the order it was sent, once the job's handler has
+        started (after any ``sequential`` lock is acquired): input sent before
+        then is held until then. Only called while the job is active, until
+        this worker responds or ends its stream.
         """
         pass
 
@@ -818,7 +861,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         data) from the worker while waiting.
 
         On normal completion, the result is available via ``response``.
-        On worker error or timeout, raises ``JobError``.
+        On worker error or timeout, raises ``JobError``, whose ``kind`` says which.
 
         Args:
             worker_name: Name of the worker to send the job to.
@@ -940,7 +983,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         On normal completion, results are available via ``responses``.
         On worker error (with ``cancel_on_error=True``) or timeout,
-        raises ``JobGroupError``.
+        raises ``JobGroupError``, whose ``kind`` says which.
 
         Args:
             *worker_names: Names of the workers to send the job to.
@@ -1002,12 +1045,21 @@ class BaseWorker(BaseObject, BusSubscriber):
     async def cancel_job_group(self, job_id: str, *, reason: str | None = None) -> None:
         """Cancel a running job group.
 
+        The worker's own cancellations (a timeout, ``cancel_on_error``, stopping)
+        carry the kind of the requester's error on ``reason``, so an override
+        keeps it by passing ``reason`` on. Any other reason gives the kind
+        ``cancelled``.
+
         Args:
             job_id: The job identifier to cancel.
-            reason: Optional human-readable reason for cancellation.
+            reason: Optional human-readable reason for cancellation. With one,
+                the requester's ``async with`` block raises on exit; without,
+                it exits normally.
         """
         group = self._job_groups.pop(job_id, None)
         if group:
+            kind = reason.kind if isinstance(reason, _CancelReason) else JobErrorKind.CANCELLED
+            reason = str(reason) if reason is not None else None
             # On the timeout path this runs on the timeout task itself, which is
             # already on its last statement. Cancelling it here would abandon the
             # rest of this method, leaving the group's waiter blocked forever.
@@ -1019,7 +1071,7 @@ class BaseWorker(BaseObject, BusSubscriber):
                         source=self.name, target=worker_name, job_id=job_id, reason=reason
                     )
                 )
-            group.fail(reason)
+            group.fail(reason, kind=kind)
 
     async def request_cancel_job_group(self, job_id: str, *, reason: str | None = None) -> bool:
         """Honor an externally requested cancellation, if the group allows it.
@@ -1053,6 +1105,21 @@ class BaseWorker(BaseObject, BusSubscriber):
         """
         await self.send_bus_message(
             BusJobUpdateRequestMessage(source=self.name, target=worker_name, job_id=job_id)
+        )
+
+    async def send_job_input(self, job_id: str, worker_name: str, data: dict | None = None) -> None:
+        """Send input to a worker running a job this worker requested.
+
+        The worker receives it in :meth:`on_job_input` once the job's handler
+        has started, while the job is active.
+
+        Args:
+            job_id: The job identifier.
+            worker_name: The name of the worker running the job.
+            data: Optional input data.
+        """
+        await self.send_bus_message(
+            BusJobInputMessage(source=self.name, target=worker_name, job_id=job_id, data=data)
         )
 
     async def create_job_group_and_request_job(
@@ -1100,7 +1167,8 @@ class BaseWorker(BaseObject, BusSubscriber):
             The created ``JobGroup``.
 
         Raises:
-            JobGroupError: If workers are not ready within the timeout.
+            JobGroupError: If workers are not ready within the timeout, with
+                the kind ``not_ready``.
         """
         group_params = resolve_job_params(
             params,
@@ -1116,7 +1184,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         try:
             await asyncio.wait_for(all_ready, timeout=group_params.timeout)
         except TimeoutError:
-            raise JobGroupError("workers not ready within timeout")
+            raise JobGroupError("workers not ready within timeout", kind=JobErrorKind.NOT_READY)
 
         # The timeout covers the wait for readiness too, so the job has what is left of it.
         timeout = group_params.timeout
@@ -1177,6 +1245,7 @@ class BaseWorker(BaseObject, BusSubscriber):
             )
         )
         self._active_jobs.pop(job_id, None)
+        self._held_job_inputs.pop(job_id, None)
 
     async def send_job_update(
         self, job_id: str, update: dict | None = None, *, urgent: bool = False
@@ -1273,6 +1342,7 @@ class BaseWorker(BaseObject, BusSubscriber):
             )
         )
         self._active_jobs.pop(job_id, None)
+        self._held_job_inputs.pop(job_id, None)
 
     async def _register_ready(self) -> None:
         """Register this worker as ready in the shared registry.
@@ -1413,9 +1483,11 @@ class BaseWorker(BaseObject, BusSubscriber):
         to on_job_request. The handler always runs in its own asyncio
         worker so the bus message loop is never blocked. When the matched
         handler is marked ``sequential=True``, requests with the same
-        job name are queued and run one at a time in FIFO order.
+        job name are queued and run one at a time in FIFO order. Input for
+        the job is held until its handler has started.
         """
         self._active_jobs[message.job_id] = message
+        self._held_job_inputs[message.job_id] = []
 
         handler = self._job_handlers.get(message.job_name) if message.job_name else None
         if handler is None:
@@ -1443,8 +1515,10 @@ class BaseWorker(BaseObject, BusSubscriber):
         try:
             if lock is not None:
                 async with lock:
+                    self._release_job_input(job_id)
                     await handler(message)
             else:
+                self._release_job_input(job_id)
                 await handler(message)
         except asyncio.CancelledError:
             pass
@@ -1463,7 +1537,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self, message: BusJobResponseMessage | BusJobResponseUrgentMessage
     ) -> None:
         """Handle a job response and track group completion."""
-        self._mark_worker_terminated(message.job_id, message.source)
+        self._mark_worker_terminated(message.job_id, message.source, message.status)
         await self.on_job_response(message)
         await self._call_event_handler("on_job_response", message)
 
@@ -1474,14 +1548,16 @@ class BaseWorker(BaseObject, BusSubscriber):
                 group.responses[message.source] = message.response or {}
                 await self.on_job_error(message)
                 await self._call_event_handler("on_job_error", message)
-                await self.cancel_job_group(
-                    message.job_id, reason=f"worker '{message.source}' errored"
+                await self._cancel_job_group_for(
+                    message.job_id,
+                    JobErrorKind.WORKER_ERROR,
+                    reason=f"worker '{message.source}' errored",
                 )
                 return
 
         await self._track_job_group_response(message.job_id, message.source, message.response)
 
-    def _mark_worker_terminated(self, job_id: str, worker_name: str) -> None:
+    def _mark_worker_terminated(self, job_id: str, worker_name: str, status: JobStatus) -> None:
         """Record that a worker of a group has reached a terminal state.
 
         A worker terminates either by responding or by ending its stream.
@@ -1492,6 +1568,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         group = self._job_groups.get(job_id)
         if group:
             group.terminated.add(worker_name)
+            group._statuses[worker_name] = status
 
     async def _handle_job_update(
         self, message: BusJobUpdateMessage | BusJobUpdateUrgentMessage
@@ -1508,6 +1585,43 @@ class BaseWorker(BaseObject, BusSubscriber):
         if message.job_id in self._active_jobs:
             await self.on_job_update_requested(message)
             await self._call_event_handler("on_job_update_requested", message)
+
+    async def _handle_job_input(self, message: BusJobInputMessage) -> None:
+        """Handle input from the requester, held until the job's handler has started."""
+        held = self._held_job_inputs.get(message.job_id)
+        if held is not None:
+            held.append(message)
+        else:
+            await self._deliver_job_input(message)
+
+    async def _deliver_job_input(self, message: BusJobInputMessage) -> None:
+        """Hand input to its job, if the job is still active."""
+        if message.job_id in self._active_jobs:
+            await self.on_job_input(message)
+            await self._call_event_handler("on_job_input", message)
+
+    def _release_job_input(self, job_id: str) -> None:
+        """Deliver a job's held input once its handler, about to be awaited, yields."""
+        if self._held_job_inputs.get(job_id):
+            self.create_task(self._deliver_held_job_input(job_id), f"job_input_{job_id[:8]}")
+        else:
+            self._held_job_inputs.pop(job_id, None)
+
+    async def _deliver_held_job_input(self, job_id: str) -> None:
+        """Deliver a job's held input in order, then let later input through directly.
+
+        Input that arrives meanwhile joins the held input, so none overtakes it.
+        Delivery waits one event-loop turn, so the handler reaches its first
+        ``await`` first even when tasks start eagerly.
+        """
+        await asyncio.sleep(0)
+        while held := self._held_job_inputs.get(job_id):
+            message = held.pop(0)
+            try:
+                await self._deliver_job_input(message)
+            except Exception:
+                logger.exception(f"Worker '{self}': error handling input for job '{job_id}'")
+        self._held_job_inputs.pop(job_id, None)
 
     async def _handle_job_cancel(self, message: BusJobCancelMessage) -> None:
         """Handle a job cancellation.
@@ -1546,7 +1660,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     async def _handle_job_stream_end(self, message: BusJobStreamEndMessage) -> None:
         """Handle the end of a streaming job response."""
-        self._mark_worker_terminated(message.job_id, message.source)
+        self._mark_worker_terminated(message.job_id, message.source, JobStatus.COMPLETED)
         await self.on_job_stream_end(message)
         await self._call_event_handler("on_job_stream_end", message)
         self._push_job_group_event(
@@ -1624,7 +1738,11 @@ class BaseWorker(BaseObject, BusSubscriber):
             await asyncio.sleep(timeout)
         except asyncio.CancelledError:
             return
-        await self.cancel_job_group(job_id, reason="timeout")
+        await self._cancel_job_group_for(job_id, JobErrorKind.TIMEOUT, reason="timeout")
+
+    async def _cancel_job_group_for(self, job_id: str, kind: JobErrorKind, *, reason: str) -> None:
+        """Cancel a job group, with its requester's error kind carried on the reason."""
+        await self.cancel_job_group(job_id, reason=_CancelReason(reason, kind))
 
     def _push_job_group_event(self, job_id: str, event: JobGroupEvent) -> None:
         group = self._job_groups.get(job_id)
