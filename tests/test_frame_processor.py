@@ -29,7 +29,7 @@ from pipecat.processors.frame_processor import (
     FrameDirection,
     FrameProcessor,
 )
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import QueuedFrameProcessor, SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -669,6 +669,44 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(received, ["a"])
+
+    async def test_pause_frames_until_resumes_when_ready_raises(self):
+        """A failing readiness condition must release both frame queues."""
+        failed = asyncio.Event()
+
+        def failing_ready():
+            failed.set()
+            raise RuntimeError("readiness failed")
+
+        async def failing_ready_async():
+            await asyncio.sleep(0)
+            failing_ready()
+
+        for ready in (failing_ready, failing_ready_async):
+            with self.subTest(ready=ready.__name__):
+                failed.clear()
+                received = asyncio.Queue()
+                sink = QueuedFrameProcessor(
+                    queue=received, queue_direction=FrameDirection.DOWNSTREAM, ignore_start=False
+                )
+                processor = IdentityFilter()
+                pipeline = Pipeline([processor, sink])
+                await pipeline.setup(frame_processor_setup(TaskManager()))
+                try:
+                    await pipeline.queue_frame(StartFrame())
+                    self.assertIsInstance(
+                        await asyncio.wait_for(received.get(), timeout=1.0), StartFrame
+                    )
+
+                    await processor.pause_processing_all_frames_until(ready, timeout=5.0)
+                    await asyncio.wait_for(failed.wait(), timeout=1.0)
+
+                    frames = [UserStartedSpeakingFrame(), TextFrame(text="a"), EndFrame()]
+                    for frame in frames:
+                        await pipeline.queue_frame(frame)
+                        self.assertIs(await asyncio.wait_for(received.get(), timeout=1.0), frame)
+                finally:
+                    await pipeline.cleanup()
 
     async def test_pause_frames_until_holds_both_queues(self):
         """Data frames already routed to the process queue must be held too.
