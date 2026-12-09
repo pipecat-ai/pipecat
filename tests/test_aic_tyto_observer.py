@@ -266,7 +266,7 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.collector.blocks, [])
         self.assertEqual(
             [c.args for c in audio_filter.set_pre_process_tap.call_args_list],
-            [(observer._on_filter_block,), (None,)],
+            [(observer._analysis._on_filter_block,), (None,)],
         )
 
     async def test_filter_tap_feeds_collector_and_reattaches_on_setup(self):
@@ -283,7 +283,7 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
             [(SAMPLE_RATE, 160), (SAMPLE_RATE, 160)],
         )
         self.assertEqual(len(self.collector.blocks), 4)
-        self.assertEqual(audio_filter.taps, [observer._on_filter_block, None] * 2)
+        self.assertEqual(audio_filter.taps, [observer._analysis._on_filter_block, None] * 2)
 
     async def test_filter_mode_analyzes_only_tapped_audio(self):
         audio_filter = _TapFilter()
