@@ -3271,3 +3271,24 @@ async def test_llm_response_end_of_a_reply_without_timed_words_has_no_pts():
     words = [f for f in down if isinstance(f, TTSTextFrame)]
     assert first_end.pts == words[-1].pts
     assert not second_end.pts
+
+
+class _MockPartialFailureTTSService(_MockWordTimestampHttpTTSService):
+    async def run_tts(self, text, context_id):
+        async for frame in super().run_tts(text, context_id):
+            yield frame
+        await self.append_to_audio_context(context_id, ErrorFrame("provider stream failed"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_partial_tts_context_only_completes_untimed_text_without_error(failed):
+    cls = _MockPartialFailureTTSService if failed else _MockWordTimestampHttpTTSService
+    tts = cls(word_times=[("Hello", 0.0)], stop_frame_timeout_s=0.1)
+    down, up = await run_test(
+        tts, frames_to_send=[TTSSpeakFrame("Hello there."), SleepFrame(sleep=0.3)]
+    )
+    assert sum(isinstance(f, TTSAudioRawFrame) for f in down) == 1
+    assert any(isinstance(f, ErrorFrame) for f in up) == failed
+    words = [f.text for f in down if isinstance(f, TTSTextFrame) and f.append_to_context]
+    assert words == (["Hello"] if failed else ["Hello", "there."])

@@ -23,12 +23,19 @@ from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagE
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.expressive.formatter import ExpressionFormatter
 from pipecat.frames.frames import (
+    ErrorFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
     TTSAudioRawFrame,
     TTSMetadataFrame,
     TTSSpeakFrame,
     TTSUpdateSettingsFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.elevenlabs.tts import (
     ElevenLabsHttpTTSService,
@@ -908,3 +915,40 @@ async def test_websocket_audio_at_unsupported_rate_carries_the_synthesis_rate():
 
     assert service._output_format == "pcm_24000"
     assert [f.sample_rate for f in appended if isinstance(f, TTSAudioRawFrame)] == [24000]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_elevenlabs_partial_stream(disconnect):
+    """Keep timed speech on a stream reset and preserve normal timestamp fallback."""
+
+    class Response(_StreamingHttpResponse):
+        async def _lines(self, lines):
+            for line in lines:
+                yield line
+            if disconnect:
+                raise ConnectionResetError("stream reset")
+
+    class Session:
+        def post(self, *args, **kwargs):
+            data = _http_chunk("Hello ")
+            data["audio_base64"] = base64.b64encode(bytes(48000 if disconnect else 96000)).decode()
+            return Response([data])
+
+    context = LLMContext()
+    service = ElevenLabsHttpTTSService(
+        api_key="test-key",
+        aiohttp_session=Session(),
+        settings=ElevenLabsHttpTTSService.Settings(voice="test-voice", model="eleven_v3"),
+    )
+    down, up = await run_test(
+        Pipeline([service, LLMAssistantAggregator(context)]),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello there."),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    assert sum(isinstance(f, TTSAudioRawFrame) for f in down) == 1
+    assert any(isinstance(f, ErrorFrame) for f in up) == disconnect
+    assert context.messages[-1]["content"] == ("Hello" if disconnect else "Hello there.")
