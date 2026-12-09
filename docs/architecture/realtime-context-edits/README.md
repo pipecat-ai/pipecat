@@ -39,6 +39,8 @@ conversation is unchanged, so the model still has the earlier messages.
 | OpenAI Realtime (`OpenAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Azure Realtime (`AzureRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Zoom AI Realtime (`ZoomAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
+| Gemini Live (`GeminiLiveLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | The Live API only adds to the end of its conversation, and takes no system message once a session has started. |
+| Gemini Live on Vertex AI (`GeminiLiveVertexLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | As Gemini Live. |
 
 ## Changing a service
 

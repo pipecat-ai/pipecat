@@ -351,10 +351,18 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         # The call stays open for good unless the last response closes it.
         self.assertFalse(response.will_continue)
         self.assertEqual(response.scheduling, "WHEN_IDLE")
-        self.assertIn("call_1", self.service._completed_tool_calls)
+        self.assertIn("call_1", self.service._context_sync._settled_function_calls)
+
+    async def test_a_result_is_left_for_the_model_to_answer_by_itself(self):
+        _run_on_context(self.service, LLMContext())
+        await self.service.push_frame(_result(is_final=True))
+
+        await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
+
+        self.service._session.send_client_content.assert_not_awaited()
 
     async def test_an_appended_message_goes_in_without_completing_the_turn(self):
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
 
         await self.service._handle_messages_append(_append())
 
@@ -363,7 +371,7 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_the_aggregator_asking_to_run_completes_the_turn(self):
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         await self.service._handle_messages_append(_append())
 
         await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
@@ -375,7 +383,7 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.service._session.send_client_content.call_args_list), 2)
 
     async def test_an_interruption_drops_a_reply_owed_for_appended_content(self):
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         await self.service._handle_messages_append(_append())
 
         await self.service._handle_interruption()

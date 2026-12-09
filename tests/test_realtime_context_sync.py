@@ -163,6 +163,21 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
         self.assertEqual(self.fired, [])
 
+    async def test_a_result_that_triggers_a_response_is_not_unanswered_content(self):
+        context_sync = RealtimeContextSync(
+            service_name="RealtimeService#0", function_call_results_trigger_response=True
+        )
+        context = LLMContext()
+        await context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+
+        await context_sync.handle_function_call_result(_result_frame())
+        self.assertFalse(context_sync.has_unanswered_content)
+
+        # Nor does a result the context sync finds in the context and sends.
+        context.add_message(_tool_result("call_2", "sunny"))
+        await context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        self.assertFalse(context_sync.has_unanswered_content)
+
     async def test_a_cancelled_call_is_settled_and_is_not_unanswered_content(self):
         context = await self._seed()
         await self.context_sync.handle_function_call_cancel(
