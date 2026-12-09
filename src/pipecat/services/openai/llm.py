@@ -74,22 +74,21 @@ class OpenAILLMService(BaseOpenAILLMService):
             default_settings.model = model
 
         # Handle service_tier from deprecated params
-        if params is not None and not settings and openai_is_given(params.service_tier):
+        if params is not None and openai_is_given(params.service_tier):
             service_tier = service_tier or params.service_tier
 
-        # 3. Apply params overrides — only if settings not provided
+        # 3. Apply params overrides
         if params is not None:
             self._warn_init_param_moved_to_settings("params")
-            if not settings:
-                default_settings.frequency_penalty = params.frequency_penalty
-                default_settings.presence_penalty = params.presence_penalty
-                default_settings.seed = params.seed
-                default_settings.temperature = params.temperature
-                default_settings.top_p = params.top_p
-                default_settings.max_tokens = params.max_tokens
-                default_settings.max_completion_tokens = params.max_completion_tokens
-                if isinstance(params.extra, dict):
-                    default_settings.extra = params.extra
+            default_settings.frequency_penalty = params.frequency_penalty
+            default_settings.presence_penalty = params.presence_penalty
+            default_settings.seed = params.seed
+            default_settings.temperature = params.temperature
+            default_settings.top_p = params.top_p
+            default_settings.max_tokens = params.max_tokens
+            default_settings.max_completion_tokens = params.max_completion_tokens
+            if isinstance(params.extra, dict):
+                default_settings.extra = params.extra
 
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
