@@ -15,6 +15,7 @@ must never reach this, and the index question must not return once an index exis
 import io
 import sqlite3
 import subprocess
+import sys
 
 import pytest
 from typer.testing import CliRunner
@@ -178,6 +179,46 @@ class TestIndexBuild:
         self._refresh(monkeypatch, 1, stderr="ERROR bad source ['pipecat']\n")
         _build_context_hub_index()
         assert "['pipecat']" in capsys.readouterr().out
+
+
+class TestIndexBuildCleanup:
+    @pytest.mark.parametrize("failure", [KeyboardInterrupt(), RuntimeError("progress failed")])
+    @pytest.mark.parametrize("stubborn", [False, True])
+    def test_progress_failure_stops_the_child(self, monkeypatch, failure, stubborn):
+        from pipecat.cli.commands.init import _build_context_hub_index
+
+        popen = subprocess.Popen
+        children = []
+
+        def _refresh(args, **kwargs):
+            # Windows virtualenv redirectors spawn a grandchild; test the owned process itself.
+            child = popen([sys._base_executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            children.append(child)
+            if stubborn:
+                # Exercise escalation without relying on platform-specific signal handling.
+                monkeypatch.setattr(child, "terminate", lambda: None)
+                wait = child.wait
+                monkeypatch.setattr(
+                    child, "wait", lambda timeout=None: wait(0.01 if timeout else None)
+                )
+            return child
+
+        def _fail(*args, **kwargs):
+            raise failure
+
+        monkeypatch.setattr("subprocess.Popen", _refresh)
+        monkeypatch.setattr("pipecat.cli.commands.init._latest_log_line", _fail)
+        monkeypatch.setattr("pipecat.cli.commands.init._INDEX_BUILD_POLL_SECONDS", 0)
+        try:
+            with pytest.raises(BaseException) as caught:
+                _build_context_hub_index()
+            assert children[0].poll() is not None
+            assert caught.value is failure
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
 
 
 class TestStatusLine:
