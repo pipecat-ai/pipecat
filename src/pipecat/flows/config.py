@@ -58,6 +58,7 @@ Example YAML::
 """
 
 import json
+import re
 from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -76,6 +77,67 @@ BUILT_IN_ACTIONS = BUILT_IN_ACTIONS_WITHOUT_HANDLER | {"function"}
 
 RETURN = "return"
 """The transition target that, inside a subflow, leads to the ``return_to`` of the node running it."""
+
+# A ``{{ key }}`` or ``{{ key.sub.key }}`` placeholder in a node's prompt text.
+# Only identifiers and dots are accepted, so prose braces are left alone. A
+# leading backslash escapes it: ``\{{ key }}`` renders as ``{{ key }}``.
+_PLACEHOLDER = re.compile(
+    r"(\\?)\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\}\}"
+)
+
+
+def placeholders(text: str) -> list[str]:
+    r"""The state each ``{{ key }}`` placeholder in ``text`` names, in order, each once.
+
+    A placeholder names a key of the manager's ``state``, or a path into a
+    mapping stored there, such as ``order.size``. An escaped ``\{{ key }}`` is
+    a literal and names nothing, and braces around anything but a name or a
+    dotted path are prose::
+
+        placeholders(r"Hi {{ name }}: a {{ order.size }} order, {{name}}. \{{ x }}")
+        # ["name", "order.size"]
+
+    Args:
+        text: Prompt text, as a node's ``role_message``, a task message's
+            ``content`` or a ``tts_say`` action's ``text`` holds it.
+
+    Returns:
+        The names and dotted paths, in the order they first appear.
+    """
+    return list(dict.fromkeys(match[2] for match in _PLACEHOLDER.finditer(text) if not match[1]))
+
+
+def node_placeholders(node: Mapping[str, Any]) -> list[str]:
+    """The state a node's prompts name, in order, each once.
+
+    These are the texts :class:`~pipecat.flows.FlowManager` fills from its
+    state each time it enters the node: the ``role_message``, the ``content``
+    of each of the ``task_messages``, and the ``text`` of each ``tts_say``
+    action. Entering the node fails if one of them names state that isn't set.
+
+    Args:
+        node: The node as a dict: a ``NodeConfig``, or a :class:`FlowConfig`
+            node dumped with ``model_dump()``.
+
+    Returns:
+        The names and dotted paths, in the order they first appear.
+    """
+    return list(dict.fromkeys(key for text in _rendered_texts(node) for key in placeholders(text)))
+
+
+def _rendered_texts(node: Mapping[str, Any]) -> list[str]:
+    """The texts of a node that the manager fills from its state as it enters the node."""
+    texts: list[str] = []
+    if isinstance(role := node.get("role_message"), str):
+        texts.append(role)
+    for message in node.get("task_messages") or ():
+        if isinstance(content := message.get("content"), str):
+            texts.append(content)
+    for key in ("pre_actions", "post_actions"):
+        for action in node.get(key) or ():
+            if action.get("type") == "tts_say" and isinstance(text := action.get("text"), str):
+                texts.append(text)
+    return texts
 
 
 def case_key(value: Any) -> str:
@@ -125,6 +187,51 @@ class FlowConfig(BaseModel):
     Metadata is sent to the client, so keep anything the end user should not
     see out of it.
 
+    Saving results: a function's ``save`` lists fields of its result to keep
+    in the manager's ``state`` under their own names, and ``save_as`` names a
+    key for the whole result; a ``transition_only`` function takes neither.
+    They are saved when the function returns, before its transition is read,
+    so the next node's prompts can name them::
+
+        functions:
+          - name: look_up_order
+            save: [status, eta]
+            transition_to: report
+
+    Node data: a node's optional ``data`` is a mapping of JSON values for the
+    code that runs at it, never sent to the LLM or to an RTVI client. A direct
+    function with a parameter annotated :class:`~pipecat.flows.FlowNode` is
+    handed the node, and one annotated with a
+    :class:`~pipecat.flows.NodeData` subclass the node's ``data`` read as that
+    model. A :class:`~pipecat.flows.Flow` checks the data of every node that
+    offers the function as it is built.
+
+    Hooks: a node's ``on_enter`` and ``on_leave`` name functions in the
+    handlers to run as the flow enters and leaves the node, such as to start
+    work the node waits for.
+    A hook is ``async def hook(flow_manager, ...)``, whose other parameters
+    are filled in as under "Node data" or have defaults. See
+    :class:`~pipecat.flows.FlowManager` for when each runs.
+
+    Exits: a node's ``exits`` are ways out of it that its own code takes with
+    :meth:`FlowManager.take_exit <pipecat.flows.FlowManager.take_exit>`, such
+    as when work a hook started has finished. Each leads to its
+    ``transition_to`` and may ``save`` from the result it is taken with, as a
+    function does. One marked ``later`` can still be taken after the flow has
+    left the node, while it is at a node with the same parent. One with no
+    ``transition_to`` leads nowhere: taking it does nothing::
+
+        nodes:
+          wait_for_quote:
+            on_enter: [request_quote]
+            on_leave: [cancel_quote]
+            exits:
+              quoted: {transition_to: offer, save: [price]}
+              failed: {transition_to: apologize, later: true}
+            task_messages:
+              - role: developer
+                content: Tell the caller the quote is on its way.
+
     Subflows: a set of nodes used by several flows, or several times in one,
     is written once as a subflow under ``flows``. A node runs it by naming it
     as its ``flow``, in place of prompts and functions of its own, and says
@@ -153,11 +260,25 @@ class FlowConfig(BaseModel):
     subflow's nodes cannot run subflows, and ``global_functions`` are offered
     at them too.
 
+    Running a flow: a :class:`~pipecat.flows.FlowManager` runs a
+    :class:`~pipecat.flows.Flow` built from the config when initialized with
+    it or moved to it with ``set_flow()``. The config's ``inputs`` name the
+    keys the manager's ``state`` must have by then, which it checks before it
+    enters the flow::
+
+        id: repairs
+        inputs: [caller_name]
+        initial_node: greet
+
     Parameters:
         initial_node: Name of the node the flow starts in.
         nodes: The flow's nodes, keyed by name.
         global_functions: Tools offered at every node.
         flows: Subflows the flow's nodes can run, keyed by flow id.
+        id: The flow's id, for the application to tell its flows apart.
+            Flows uses it only to name the flow in logs and errors.
+        inputs: Keys the manager's ``state`` must have when it starts on or
+            moves to the flow. See "Running a flow".
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -231,6 +352,10 @@ class FlowConfig(BaseModel):
                 ``return``; see "Subflows" in :class:`FlowConfig`.
             metadata: JSON data the application attaches to the tool. See
                 "Metadata" in :class:`FlowConfig`.
+            save: Fields of the tool's result to keep in the manager's
+                ``state``, each under its own name, if the result is a mapping
+                that has it. See "Saving results" in :class:`FlowConfig`.
+            save_as: A ``state`` key to keep the tool's whole result under.
         """
 
         model_config = ConfigDict(
@@ -242,7 +367,11 @@ class FlowConfig(BaseModel):
                 },
                 "then": {
                     "required": ["description", "transition_to"],
-                    "properties": {"transition_to": {"type": "string"}},
+                    "properties": {
+                        "transition_to": {"type": "string"},
+                        "save": {"maxItems": 0},
+                        "save_as": {"type": "null"},
+                    },
                 },
                 "else": {"not": {"required": ["description"]}},
             },
@@ -253,6 +382,8 @@ class FlowConfig(BaseModel):
         description: str | None = None
         transition_to: "str | FlowConfig.Branch | None" = None
         metadata: dict[str, JsonValue] | None = None
+        save: list[str] = Field(default_factory=list)
+        save_as: str | None = None
 
         @model_validator(mode="after")
         def _check_shape(self) -> "FlowConfig.Function":
@@ -265,6 +396,10 @@ class FlowConfig(BaseModel):
                     raise ValueError(
                         f"function '{self.name}' is transition_only and must name the node "
                         "it transitions to"
+                    )
+                if self.save or self.save_as is not None:
+                    raise ValueError(
+                        f"function '{self.name}' is transition_only, so it has no result to save"
                     )
             elif self.description is not None:
                 raise ValueError(
@@ -323,6 +458,33 @@ class FlowConfig(BaseModel):
             """The pass-through keys beyond ``type`` and ``handler``."""
             return dict(self.model_extra or {})
 
+    class Exit(BaseModel):
+        """A way out of a node that the node's own code takes.
+
+        See "Exits" in :class:`FlowConfig`.
+
+        Parameters:
+            transition_to: Node the exit leads to. Inside a subflow it may
+                also be ``return``; see "Subflows" in :class:`FlowConfig`.
+                Omitted for an exit that leads nowhere.
+            later: Whether the exit can still be taken after the flow has
+                left the node, while it is at a node with the same parent.
+            save: As a function's ``save``, for the result the exit is taken
+                with.
+            save_as: A ``state`` key to keep the whole result under.
+        """
+
+        model_config = ConfigDict(extra="forbid")
+
+        transition_to: str | None = None
+        later: bool = False
+        save: list[str] = Field(default_factory=list)
+        save_as: str | None = None
+
+        def targets(self) -> list[str]:
+            """Every node name this exit can lead to."""
+            return [self.transition_to] if self.transition_to is not None else []
+
     class Node(BaseModel):
         """One node of the flow.
 
@@ -347,6 +509,13 @@ class FlowConfig(BaseModel):
                 is entered. Defaults to True.
             metadata: JSON data the application attaches to the node. See
                 "Metadata" in :class:`FlowConfig`.
+            data: JSON data for the code that runs at the node. See "Node
+                data" in :class:`FlowConfig`.
+            on_enter: Names of hooks to run as the flow enters this node.
+                See "Hooks" in :class:`FlowConfig`.
+            on_leave: Names of hooks to run as the flow leaves this node.
+            exits: The node's exits, by name. See "Exits" in
+                :class:`FlowConfig`.
             flow: Id of the subflow this node runs, a key of the config's
                 ``flows``. A node that runs a subflow takes only
                 ``return_to`` and ``metadata`` besides.
@@ -367,6 +536,10 @@ class FlowConfig(BaseModel):
                         "post_actions": {"maxItems": 0},
                         "context_strategy": {"type": "null"},
                         "respond_immediately": {"const": True},
+                        "data": {"type": "null"},
+                        "on_enter": {"maxItems": 0},
+                        "on_leave": {"maxItems": 0},
+                        "exits": {"maxProperties": 0},
                     }
                 },
                 "else": {
@@ -384,6 +557,10 @@ class FlowConfig(BaseModel):
         context_strategy: Literal["append", "reset"] | None = None
         respond_immediately: bool = True
         metadata: dict[str, JsonValue] | None = None
+        data: dict[str, JsonValue] | None = None
+        on_enter: list[str] = Field(default_factory=list)
+        on_leave: list[str] = Field(default_factory=list)
+        exits: "dict[str, FlowConfig.Exit]" = Field(default_factory=dict)
         flow: str | None = None
         return_to: str | None = None
 
@@ -402,6 +579,10 @@ class FlowConfig(BaseModel):
                 or self.post_actions
                 or self.context_strategy is not None
                 or not self.respond_immediately
+                or self.data is not None
+                or self.on_enter
+                or self.on_leave
+                or self.exits
             ):
                 raise ValueError(
                     f"a node that runs flow '{self.flow}' takes only 'flow', 'return_to' "
@@ -448,18 +629,23 @@ class FlowConfig(BaseModel):
                     )
                 for func in node.functions:
                     _check_targets(func, targets, f"node '{node_name}'")
+                _check_exits(node, targets, f"node '{node_name}'")
             return self
 
         def returns(self) -> bool:
-            """Whether any function in the subflow transitions to ``return``."""
+            """Whether any function or exit in the subflow leads to ``return``."""
             return any(
-                RETURN in func.targets() for node in self.nodes.values() for func in node.functions
+                RETURN in way.targets()
+                for node in self.nodes.values()
+                for way in [*node.functions, *node.exits.values()]
             )
 
     initial_node: str
     nodes: dict[str, Node] = Field(min_length=1)
     global_functions: list[Function] = Field(default_factory=list)
     flows: dict[str, Subflow] = Field(default_factory=dict)
+    id: str | None = Field(default=None, min_length=1)
+    inputs: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _check_graph(self) -> "FlowConfig":
@@ -506,6 +692,7 @@ class FlowConfig(BaseModel):
         for node_name, node in self.nodes.items():
             for func in node.functions:
                 _check_targets(func, self.nodes, f"node '{node_name}'")
+            _check_exits(node, self.nodes, f"node '{node_name}'")
         for func in self.global_functions:
             _check_targets(func, self.nodes, "global_functions")
         return self
@@ -591,3 +778,10 @@ def _check_targets(func: FlowConfig.Function, targets: Collection[str], where: s
             raise ValueError(
                 f"{where} function '{func.name}' transitions to unknown node '{target}'"
             )
+
+
+def _check_exits(node: FlowConfig.Node, targets: Collection[str], where: str) -> None:
+    for name, way_out in node.exits.items():
+        for target in way_out.targets():
+            if target not in targets:
+                raise ValueError(f"{where} exit '{name}' leads to unknown node '{target}'")

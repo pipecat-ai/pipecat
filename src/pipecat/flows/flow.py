@@ -14,28 +14,29 @@ config alone, and every transition wired to the node the config names.
 
 Constructing a flow validates the references the config could not: each
 tool exists and has a valid direct-function signature, each ``function``
-action names a callable. Tool return values are checked at call time against
-the configured-flow contract: a tool returns its result, alone or as
-``(result, TRANSITION_IN_YAML)``, and the config decides the next node. A
-result of ``None`` is acknowledged to the LLM, and so is a ``NO_RESPONSE`` or
-``TRANSITION_IN_YAML`` returned alone. Any two-item tuple is read as
-``(result, next node)``, so a result that is itself a two-item tuple is
-returned as ``(result, TRANSITION_IN_YAML)``. ``{{ key }}`` placeholders in
-prompts are left in place; :class:`~pipecat.flows.FlowManager` fills them
-from its state when it enters the node.
+action names a callable, each hook is valid, and each node's data fits the
+:class:`~pipecat.flows.NodeData` its tools and hooks take. Tool return values
+are checked at call time: a tool returns its result, alone or as
+``(result, TRANSITION_IN_YAML)``, and the config decides the next node. Any
+two-item tuple is read as ``(result, next node)``, so a result that is itself
+one must be returned as ``(result, TRANSITION_IN_YAML)``. A sentinel returned
+alone has no result, and a ``None`` result is acknowledged to the LLM.
+``{{ key }}`` placeholders in prompts are left in place;
+:class:`~pipecat.flows.FlowManager` fills them from its state when it enters
+the node.
 
 A config's subflows are flattened before anything is built: a subflow's nodes
 are copied in once for each node that runs it, under the name
-``<node>.<subflow node>``, with every transition pointing at the node it
-leads to.
+``<node>.<subflow node>``, with every transition and exit pointing at the
+node it leads to.
 """
 
 import inspect
-import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
+from pydantic import ValidationError
 
 from pipecat.flows.config import RETURN, case_key
 from pipecat.flows.exceptions import FlowError, FlowProblem, FlowReferenceError
@@ -45,11 +46,14 @@ from pipecat.flows.types import (
     ActionConfig,
     ConsolidatedFunctionResult,
     ContextStrategyConfig,
+    ExitConfig,
     FlowArgs,
+    FlowNode,
     FlowsDirectFunction,
     FlowsDirectFunctionWrapper,
     FlowsFunctionSchema,
     NodeConfig,
+    _wrap_hook,
 )
 
 if TYPE_CHECKING:
@@ -60,13 +64,16 @@ if TYPE_CHECKING:
 class Flow:
     """A :class:`~pipecat.flows.FlowConfig` joined to handlers.
 
-    The flow hands ready-made node configs to
-    :class:`~pipecat.flows.FlowManager`::
+    A :class:`~pipecat.flows.FlowManager` runs it::
 
         config = FlowConfig.from_file("flow.yaml")
         flow = Flow(config, handlers=handlers)
-        flow_manager = FlowManager(..., global_functions=flow.global_functions)
-        await flow_manager.initialize(flow.initial_node)
+        flow_manager = FlowManager(...)
+        await flow_manager.initialize(flow, state={"caller_name": caller_name})
+
+    Its node configs also work with a manager set up by hand, as
+    ``FlowManager(..., global_functions=flow.global_functions)`` and
+    ``initialize(flow.initial_node)``.
     """
 
     def __init__(
@@ -99,11 +106,23 @@ class Flow:
         self._problems: list[FlowProblem] = []
 
         nodes, global_functions, self._entries, parents = _flatten(config)
+        # Each node as its code is handed it, to check the data its tools read.
+        self._flow_nodes = {
+            name: FlowNode(name, parent=parents.get(name), metadata=node.metadata, data=node.data)
+            for name, node in nodes.items()
+        }
         self._nodes: dict[str, NodeConfig] = {
             name: self._build_node(name, node) for name, node in nodes.items()
         }
         for name, parent in parents.items():
             self._nodes[name]["parent"] = parent
+        # An exit holds the node config it leads to, so every node is built first.
+        for name, node in nodes.items():
+            if node.exits:
+                self._nodes[name]["exits"] = {
+                    exit_name: self._build_exit(way_out)
+                    for exit_name, way_out in node.exits.items()
+                }
         self._global_functions = [
             schema
             for ref in global_functions
@@ -175,11 +194,21 @@ class Flow:
                 self._build_action(a, where=f"{where} post_actions", node=name)
                 for a in node.post_actions
             ]
+        if node.on_enter:
+            config["on_enter"] = self._build_hooks(
+                node.on_enter, where=f"{where} on_enter", node=name
+            )
+        if node.on_leave:
+            config["on_leave"] = self._build_hooks(
+                node.on_leave, where=f"{where} on_leave", node=name
+            )
         strategy = node.context_strategy_enum()
         if strategy is not None:
             config["context_strategy"] = ContextStrategyConfig(strategy=strategy)
         if node.metadata is not None:
             config["metadata"] = node.metadata
+        if node.data is not None:
+            config["data"] = node.data
         return config
 
     def _build_function(
@@ -199,7 +228,7 @@ class Flow:
         if function is None:
             return None
         try:
-            wrapper = FlowsDirectFunctionWrapper(function)
+            wrapper = _ConfiguredFunction(function, ref=ref, flow=self, where=where)
         except Exception as e:
             self._problem(
                 "invalid_tool",
@@ -209,6 +238,12 @@ class Flow:
             )
             return None
         _warn_if_annotated_with_node(function, ref.name, where)
+        self._check_node_data(
+            wrapper,
+            ref.name,
+            where,
+            [self._flow_nodes[node]] if node else list(self._flow_nodes.values()),
+        )
 
         # The config's name is the tool's identity: it is what the LLM sees,
         # what the config's other entries and the evals refer to, and it may
@@ -219,11 +254,22 @@ class Flow:
             description=schema.description,
             properties=schema.properties,
             required=schema.required,
-            handler=self._make_handler(ref, wrapper, where),
+            handler=wrapper if wrapper._node_parameters else _plain_handler(wrapper),
             cancel_on_interruption=wrapper.cancel_on_interruption,
             timeout_secs=wrapper.timeout_secs,
             metadata=ref.metadata,
         )
+
+    def _build_exit(self, way_out: "FlowConfig.Exit") -> ExitConfig:
+        target = way_out.transition_to
+        config: ExitConfig = {
+            "transition_to": self._nodes[target] if target is not None else None,
+            "later": way_out.later,
+            "save": list(way_out.save),
+        }
+        if way_out.save_as is not None:
+            config["save_as"] = way_out.save_as
+        return config
 
     def _build_action(self, action: "FlowConfig.Action", *, where: str, node: str) -> ActionConfig:
         config: ActionConfig = {"type": action.type}
@@ -234,6 +280,24 @@ class Flow:
         for key, value in action.extras().items():
             config[key] = value  # type: ignore[literal-required]
         return config
+
+    def _build_hooks(self, names: list[str], *, where: str, node: str) -> list[Callable]:
+        """Resolve a node's hooks, recording why any of them can't be used."""
+        hooks = []
+        for name in names:
+            hook = self._lookup(name, kind="hook", where=where, node=node)
+            if hook is None:
+                continue
+            try:
+                wrapper = _wrap_hook(hook)
+            except Exception as e:
+                self._problem(
+                    "invalid_hook", f"{where} hook '{name}' is not a valid hook: {e}", node=node
+                )
+                continue
+            self._check_node_data(wrapper, name, where, [self._flow_nodes[node]], kind="hook")
+            hooks.append(hook)
+        return hooks
 
     def _lookup(self, name: str, *, kind: str, where: str, node: str | None) -> Callable | None:
         """Resolve ``name`` in the handlers, or record why it cannot be resolved."""
@@ -276,6 +340,31 @@ class Flow:
             return None
         return target
 
+    def _check_node_data(
+        self,
+        wrapper: FlowsDirectFunctionWrapper,
+        name: str,
+        where: str,
+        nodes: list[FlowNode],
+        *,
+        kind: str = "tool",
+    ) -> None:
+        """Record each node whose data doesn't fit a :class:`NodeData` the tool or hook takes."""
+        for parameter, hint in wrapper._node_parameters.items():
+            if hint is FlowNode:
+                continue
+            for node in nodes:
+                try:
+                    hint.from_node(node)
+                except Exception as e:
+                    self._problem(
+                        "invalid_node_data",
+                        f"{where} {kind} '{name}' takes {parameter}: {hint.__name__}, which the "
+                        f"data of node '{node.name}' doesn't fit: {_one_line(e)}",
+                        node=node.name,
+                        function=name if kind == "tool" else None,
+                    )
+
     def _describe_namespace(self, index: int) -> str:
         namespace = self._handlers[index]
         name = getattr(namespace, "__name__", None)
@@ -287,20 +376,6 @@ class Flow:
         self._problems.append(FlowProblem(code, message, node=node, function=function))
 
     # Calling
-
-    def _make_handler(
-        self, ref: "FlowConfig.Function", wrapper: FlowsDirectFunctionWrapper, where: str
-    ) -> Callable[[FlowArgs, "FlowManager"], Any]:
-        async def handler(
-            args: FlowArgs, flow_manager: "FlowManager"
-        ) -> ConsolidatedFunctionResult:
-            response = await wrapper.invoke(args, flow_manager)
-            result, next_node = _check_contract(response, ref.name, where)
-            if next_node is NO_RESPONSE:
-                return result, NO_RESPONSE
-            return result, self._destination(ref, result, where)
-
-        return handler
 
     def _make_transition_handler(
         self, ref: "FlowConfig.Function"
@@ -331,6 +406,54 @@ class Flow:
             logger.debug(f"{where} tool '{ref.name}': no branch case matched, staying")
             return None
         return self._nodes[node_name]
+
+
+class _ConfiguredFunction(FlowsDirectFunctionWrapper):
+    """A tool a config names, whose next node is the one its config entry leads to.
+
+    It is the handler of a tool that takes its node, which FlowManager invokes
+    with the node it was offered at. Any other tool's handler is
+    :func:`_plain_handler` of it.
+    """
+
+    def __init__(self, function: Callable, *, ref: "FlowConfig.Function", flow: Flow, where: str):
+        self._ref = ref
+        self._flow = flow
+        self._where = where
+        super().__init__(function)
+        self.name = ref.name
+
+    async def invoke(
+        self, args: Mapping[str, Any], flow_manager: "FlowManager", *, node: FlowNode | None = None
+    ) -> ConsolidatedFunctionResult:
+        """Run the tool, then pick the next node from its result."""
+        response = await super().invoke(args, flow_manager, node=node)
+        result, next_node = _check_contract(response, self._ref.name, self._where)
+        if self._ref.save or self._ref.save_as is not None:
+            # Saved before the next node is chosen, so its prompts can name them.
+            _save(flow_manager.state, result, self._ref.save, self._ref.save_as)
+        if next_node is NO_RESPONSE:
+            return result, NO_RESPONSE
+        return result, self._flow._destination(self._ref, result, self._where)
+
+    async def __call__(
+        self, args: FlowArgs, flow_manager: "FlowManager"
+    ) -> ConsolidatedFunctionResult:
+        """Run the tool as a handler, at no node."""
+        return await self.invoke(args, flow_manager)
+
+
+def _plain_handler(function: _ConfiguredFunction) -> Callable[[FlowArgs, "FlowManager"], Any]:
+    """``function`` as a plain async function, for a tool that doesn't take its node.
+
+    A coroutine function like any other handler, which a deep copy of its node
+    config shares rather than copying the flow behind it.
+    """
+
+    async def handler(args: FlowArgs, flow_manager: "FlowManager") -> ConsolidatedFunctionResult:
+        return await function.invoke(args, flow_manager)
+
+    return handler
 
 
 def _flatten(
@@ -373,9 +496,16 @@ def _flatten(
 
 
 def _retarget_node(node: "FlowConfig.Node", resolve: Callable[[str], str]) -> "FlowConfig.Node":
-    """A copy of ``node`` with each function's transition targets passed through ``resolve``."""
-    functions = [_retarget(func, resolve) for func in node.functions]
-    return node.model_copy(update={"functions": functions})
+    """A copy of ``node`` with each function's and exit's targets passed through ``resolve``."""
+    update: dict[str, Any] = {"functions": [_retarget(func, resolve) for func in node.functions]}
+    if node.exits:
+        update["exits"] = {
+            name: way_out.model_copy(update={"transition_to": resolve(way_out.transition_to)})
+            if way_out.transition_to is not None
+            else way_out
+            for name, way_out in node.exits.items()
+        }
+    return node.model_copy(update=update)
 
 
 def _retarget(func: "FlowConfig.Function", resolve: Callable[[str], str]) -> "FlowConfig.Function":
@@ -391,6 +521,24 @@ def _retarget(func: "FlowConfig.Function", resolve: Callable[[str], str]) -> "Fl
         }
     )
     return func.model_copy(update={"transition_to": branch})
+
+
+def _save(state: dict[str, Any], result: Any, save: list[str], save_as: str | None) -> None:
+    """Keep the ``save`` fields ``result`` has in ``state``, and all of it under ``save_as``."""
+    if isinstance(result, Mapping):
+        state.update({key: result[key] for key in save if key in result})
+    if save_as is not None:
+        state[save_as] = result
+
+
+def _one_line(error: Exception) -> str:
+    """``error`` described on one line."""
+    if isinstance(error, ValidationError):
+        return "; ".join(
+            f"{'.'.join(str(part) for part in e['loc']) or 'data'}: {e['msg']}"
+            for e in error.errors()
+        )
+    return str(error)
 
 
 def _check_contract(response: Any, name: str, where: str) -> tuple[Any, Any]:
