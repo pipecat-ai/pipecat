@@ -1,0 +1,1 @@
+- `OpenAIRealtimeLLMService` documentation now names `gpt-realtime-2.1` as the example reasoning-capable Realtime model, replacing `gpt-realtime-2`, which OpenAI has deprecated with a shutdown date of 2027-06-01.

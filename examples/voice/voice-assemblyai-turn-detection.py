@@ -59,10 +59,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
        - Automatically identifies different speakers in multi-party conversations
        - TranscriptionFrame includes the speaker in `speaker` (label "A", "B", ...)
 
-    5. Language Detection (Optional, multilingual model only)
+    5. Language Detection (Optional)
        - Enable with `language_detection=True`
-       - Automatically detects spoken language
-       - Available with universal-streaming-multilingual model
+       - Reports the language detected for each turn, which the current streaming
+         models detect and code-switch between on their own
 
     For more information: https://www.assemblyai.com/docs/speech-to-text/streaming
     """
@@ -144,7 +144,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

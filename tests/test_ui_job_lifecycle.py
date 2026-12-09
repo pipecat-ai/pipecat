@@ -345,8 +345,6 @@ def _stub_job_group(worker, job_id="t1", worker_names=("w1",)):
         worker._job_groups[job_id] = group
 
         async def _finish():
-            # Yield so JobGroupContext.__aenter__ can set event_queue first.
-            await asyncio.sleep(0)
             # Each worker "responds" through the real bus-message path, so
             # response recording, group teardown, and (for BaseUIWorker)
             # envelope forwarding all run production code.

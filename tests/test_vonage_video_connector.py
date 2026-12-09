@@ -879,6 +879,28 @@ class TestVonageVideoConnectorTransport:
         assert "Could not connect to session" in str(exc_info.value)
 
     @pytest.mark.asyncio
+    async def test_vonage_client_concurrent_connects_failure(self) -> None:
+        """Test VonageClient concurrent connects all get the connection error."""
+        params = self.VonageVideoConnectorTransportParams(audio_out_enabled=True)
+        client = await self._create_client(params, setup_connect_mock=False)
+        self._setup_audio_ready_callback(client, call_ready_for_audio=False)
+
+        connect1_task = asyncio.create_task(client.connect())
+        connect2_task = asyncio.create_task(client.connect())
+        await self._wait_for_condition(lambda: self._connect_callbacks is not None)
+        assert self._connect_callbacks is not None
+
+        session = vonage_video_mock.models.Session(id="session")
+        self._connect_callbacks.on_error_cb(session, "Invalid token", 1004)
+
+        results = await asyncio.gather(connect1_task, connect2_task, return_exceptions=True)
+
+        self.mock_client_instance.connect.assert_called_once()
+        for result in results:
+            assert isinstance(result, VonageException)
+            assert "Invalid token" in str(result)
+
+    @pytest.mark.asyncio
     async def test_vonage_client_disconnect_before_connecting(self) -> None:
         """Test VonageClient disconnect method before connecting."""
         client = await self._create_client()

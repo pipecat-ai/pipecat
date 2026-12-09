@@ -41,6 +41,8 @@ class OpenRouterProviderPreferences(BaseModel):
         data_collection: "deny" restricts routing to providers that do not
             collect user data. Defaults to "allow".
         zdr: Whether to route only to zero-data-retention endpoints.
+        tee: Whether to route only to TEE endpoints, where the request is
+            encrypted to a key held inside the provider's enclave.
         enforce_distillable_text: Whether to route only to models that allow
             text distillation.
         only: Provider slugs to route to, to the exclusion of all others.
@@ -71,6 +73,7 @@ class OpenRouterProviderPreferences(BaseModel):
     require_parameters: bool | None = None
     data_collection: Literal["allow", "deny"] | str | None = None
     zdr: bool | None = None
+    tee: bool | None = None
     enforce_distillable_text: bool | None = None
     only: list[str] | None = None
     ignore: list[str] | None = None

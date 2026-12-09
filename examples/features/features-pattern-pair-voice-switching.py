@@ -174,7 +174,6 @@ Remember: Use narrator voice for EVERYTHING except the actual quoted dialogue.""
     )
 
     context = LLMContext()
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     # Create pipeline
@@ -217,7 +216,6 @@ Remember: Use narrator voice for EVERYTHING except the actual quoted dialogue.""
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

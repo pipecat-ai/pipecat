@@ -96,6 +96,7 @@ def resolve_scaffold_config(
     video_output: bool,
     deploy_to_cloud: bool,
     enable_krisp: bool,
+    min_agents: int,
     observability: bool,
     enable_eval: bool,
 ):
@@ -161,6 +162,7 @@ def resolve_scaffold_config(
         video_output = pick(video_output, "video_output", "video_output")
         deploy_to_cloud = pick(deploy_to_cloud, "deploy_to_cloud", "deploy_to_cloud")
         enable_krisp = pick(enable_krisp, "enable_krisp", "enable_krisp")
+        min_agents = pick(min_agents, "min_agents", "min_agents")
         observability = pick(
             observability, "observability", "observability", "enable_observability"
         )
@@ -187,6 +189,7 @@ def resolve_scaffold_config(
             video_output=video_output,
             deploy_to_cloud=deploy_to_cloud,
             enable_krisp=enable_krisp,
+            min_agents=min_agents,
             observability=observability,
             enable_eval=enable_eval,
         )

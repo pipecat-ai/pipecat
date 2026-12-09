@@ -1,6 +1,7 @@
 """Integration tests for project generation with different configurations."""
 
 import ast
+import re
 import shutil
 import subprocess
 import tomllib
@@ -9,6 +10,7 @@ import pytest
 
 from pipecat.cli.generators.project import ProjectGenerator
 from pipecat.cli.prompts.questions import ProjectConfig
+from pipecat.cli.registry import ServiceLoader, ServiceRegistry
 
 
 @pytest.fixture
@@ -807,6 +809,36 @@ def test_collapsed_transport_construction(temp_output_dir):
     ast.parse(bot)  # raises if the generated bot has a syntax error
 
 
+@pytest.mark.parametrize(
+    "video_input,video_output,profile",
+    [
+        (False, False, "agent-1x"),
+        (True, False, "agent-1x"),
+        (False, True, "agent-2x"),
+        (True, True, "agent-3x"),
+    ],
+)
+def test_cloud_agent_profile_follows_video(temp_output_dir, video_input, video_output, profile):
+    """The Pipecat Cloud agent profile scales with the video the bot sends and receives."""
+    name = f"profile-{int(video_input)}{int(video_output)}"
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            bot_type="web",
+            transports=["daily"],
+            mode="cascade",
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            deploy_to_cloud=True,
+            video_input=video_input,
+            video_output=video_output,
+        )
+    ).generate(output_dir=temp_output_dir)
+    toml = (temp_output_dir / name / "server" / "pcc-deploy.toml").read_text()
+    assert f'agent_profile = "{profile}"' in toml
+
+
 def test_eval_transport_needs_no_code(temp_output_dir):
     """create_transport builds the eval transport by default, so ``enable_eval`` adds
     nothing to the bot's transport code."""
@@ -1355,3 +1387,90 @@ def test_env_example_lists_selected_service_keys(temp_output_dir):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _service_configs():
+    """One cascade or realtime config per STT, LLM, TTS and realtime service."""
+    base = dict(stt_service="deepgram_stt", llm_service="openai_llm", tts_service="cartesia_tts")
+    for key, services in (
+        ("stt_service", ServiceRegistry.STT_SERVICES),
+        ("llm_service", ServiceRegistry.LLM_SERVICES),
+        ("tts_service", ServiceRegistry.TTS_SERVICES),
+    ):
+        for service in services:
+            yield service.value, dict(base, **{key: service.value}, mode="cascade")
+    for service in ServiceRegistry.REALTIME_SERVICES:
+        yield service.value, dict(realtime_service=service.value, mode="realtime")
+
+
+@pytest.mark.parametrize(("service", "services"), list(_service_configs()))
+def test_env_example_shows_each_setting_default(tmp_path, service, services):
+    """Every model and voice a service reads appears in .env.example: commented out with
+    the default the bot falls back to, or to be set when the service has none."""
+    generator = ProjectGenerator(
+        ProjectConfig(project_name="env", bot_type="web", transports=["daily"], **services)
+    )
+    generator._generate_env_example(tmp_path)
+    env = (tmp_path / ".env.example").read_text().splitlines()
+
+    for env_var, default in ServiceRegistry.SETTING_DEFAULTS.get(service, {}).items():
+        if default is None:
+            assert env_var + "=" in env
+            assert env[env.index(env_var + "=") - 1] == "# Required: the service has no default."
+        else:
+            assert f"# {env_var}={default}" in env
+
+    # A value the bot requires has its line, ready to fill in.
+    for service_value in filter(None, services.values()):
+        config = ServiceLoader.get_service_config(service_value) or ""
+        for env_var in re.findall(r'os\.environ\["(\w+)"\]', config):
+            assert env_var + "=" in env, f"{service_value} requires {env_var}"
+
+
+def test_bot_falls_back_to_the_service_default():
+    """A model or voice read from the environment falls back to the service's default,
+    also when .env leaves the variable empty."""
+    config = ServiceLoader.get_service_config("anthropic_llm")
+    assert 'model=os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6"' in config
+    assert 'voice=int(os.getenv("CAMB_VOICE_ID") or 147320)' in ServiceLoader.get_service_config(
+        "camb_tts"
+    )
+
+
+def test_required_values_read_with_os_environ():
+    """A value with no fallback is read with os.environ[...], so a missing variable
+    raises a KeyError naming it: a required constructor parameter or model field, or a
+    model or voice the service has no default for. One the service can get elsewhere,
+    such as an SDK reading its own variable, keeps os.getenv()."""
+
+    def config(service):
+        return ServiceLoader.get_service_config(service) or ""
+
+    assert 'api_key=os.environ["ANTHROPIC_API_KEY"]' in config("anthropic_llm")
+    assert 'voice=os.environ["ELEVENLABS_VOICE_ID"]' in config("elevenlabs_tts")
+    # Required fields of the model the value is passed to, not the service's own.
+    assert 'api_key=os.environ["ULTRAVOX_API_KEY"]' in config("ultravox")
+    assert 'avatar_id=os.environ["HEYGEN_AVATAR_ID"]' in config("heygen_video")
+
+    assert 'api_key=os.getenv("OPENAI_API_KEY")' in config("openai_llm")
+    assert 'system_prompt=os.getenv("ULTRAVOX_SYSTEM_PROMPT")' in config("ultravox")
+
+
+@pytest.mark.parametrize("min_agents", [0, 1])
+def test_pcc_deploy_min_agents(temp_output_dir, min_agents):
+    """pcc-deploy.toml carries the chosen warm-agent count."""
+    name = f"warm-{min_agents}"
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            bot_type="web",
+            transports=["daily"],
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            deploy_to_cloud=True,
+            min_agents=min_agents,
+        )
+    ).generate(output_dir=temp_output_dir)
+    deploy = tomllib.loads((temp_output_dir / name / "server" / "pcc-deploy.toml").read_text())
+    assert deploy["scaling"]["min_agents"] == min_agents

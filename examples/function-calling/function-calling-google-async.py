@@ -174,7 +174,6 @@ indicate you should use the get_image tool are:
             get_restaurant_recommendation,
         ]
     )
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(

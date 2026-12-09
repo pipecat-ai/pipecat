@@ -28,10 +28,11 @@ class SarvamLLMSettings(OpenAILLMSettings):
     Parameters:
         wiki_grounding: Sarvam wiki grounding toggle.
         reasoning_effort: Reasoning effort level. ``"none"`` turns reasoning off
-            on the models that allow it (``sarvam-105b``, ``gemma4`` and
-            ``deepseekv4.1-flash``); ``glm5.3`` accepts ``"low"``, ``"high"`` and
-            ``"max"``. Left unset, ``gemma4``, ``deepseekv4.1-flash`` and
-            ``glm5.3`` are sent their lowest setting (see
+            on the models that allow it (``sarvam-105b``, ``gemma4``, the
+            ``deepseekv4.1-flash`` models and ``qwen38-27b``); ``glm5.3`` and
+            ``glm5.3-flash`` always reason, and accept ``"low"``, ``"high"``
+            and ``"max"``. Left unset, every ``/v2`` model other than
+            ``sarvam-105b`` is sent its lowest setting (see
             ``use_provider_thinking_default``), while ``sarvam-105b`` keeps
             Sarvam's default and reasons. ``"none"`` makes ``sarvam-105b``
             reply sooner, but it then calls tools less reliably on some Hindi
@@ -46,13 +47,17 @@ class SarvamLLMSettings(OpenAILLMSettings):
 
 # The lowest reasoning setting each model takes on Sarvam's /v2 API, sent when
 # the caller configures no reasoning, keyed by model name. "none" turns
-# thinking off; glm5.3 always reasons, and rejects anything below "low".
-# sarvam-105b is left out: without reasoning it skips some tool calls on Hindi
-# and Hinglish requests, so it keeps Sarvam's default unless configured.
+# thinking off; the glm5.3 models always reason, and reject anything below
+# "low". sarvam-105b is left out: without reasoning it skips some tool calls on
+# Hindi and Hinglish requests, so it keeps Sarvam's default unless configured.
 _THINKING_DEFAULTS: dict[str, str] = {
     "deepseekv4.1-flash": "none",
+    "deepseekv4.1-flash-1017": "none",
+    "deepseekv4.1-flash-1017-interactive": "none",
     "gemma4": "none",
     "glm5.3": "low",
+    "glm5.3-flash": "low",
+    "qwen38-27b": "none",
 }
 
 
@@ -75,11 +80,12 @@ class SarvamLLMService(OpenAILLMService):
             "gemma4",
             "glm5.3",
             "glm5.3-flash",
+            "qwen38-27b",
             "sarvam-105b",
             "sarvam-105b-conversations",
         }
     )
-    _VISION_MODELS = frozenset({"gemma4"})
+    _VISION_MODELS = frozenset({"gemma4", "qwen38-27b"})
     _REASONING_MODELS = frozenset(
         {
             "deepseekv4.1-flash",
@@ -88,6 +94,7 @@ class SarvamLLMService(OpenAILLMService):
             "gemma4",
             "glm5.3",
             "glm5.3-flash",
+            "qwen38-27b",
             "sarvam-105b",
         }
     )

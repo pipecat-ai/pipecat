@@ -98,7 +98,7 @@ async def test_language_skipped_when_sdk_lacks_support(warnings):
     await service._connect()
 
     assert captured["model"] == LANG_MODEL
-    assert any("mistralai>=3.7.0" in str(m) for m in warnings)
+    assert any("mistralai>=3.6.0" in str(m) for m in warnings)
 
 
 @pytest.mark.asyncio
