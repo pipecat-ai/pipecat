@@ -888,6 +888,11 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
         formatter = VoiceFormatter(percentage_trailing_zeros=True)
         self.assertIn("one point zero percent", await formatter("Up 1.0%", "*"))
 
+    async def test_day_first_dates_option(self):
+        formatter = VoiceFormatter(day_first_dates=True)
+        self.assertIn("April 3rd", await formatter("Termin am 03/04/2026", "*"))
+        self.assertIn("March 4th", await VoiceFormatter()("03/04/2026", "*"))
+
     async def test_all_caps_email_not_mangled_by_acronym_expander(self):
         # email_to_speech must run before normalize_acronyms so all-caps addresses
         # like USER@EXAMPLE.COM are detected before letters are spaced out.
@@ -1255,6 +1260,29 @@ class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
         result = await normalize_dates("Meeting on 05-10-2023", "*")
         self.assertIn("May 10th", result)
         self.assertNotIn("05-10-2023", result)
+
+    async def test_default_stays_month_first(self):
+        result = await normalize_dates("Meeting on 03/04/2026", "*")
+        self.assertIn("March 4th", result)
+
+    async def test_day_first_date_slash(self):
+        result = await normalize_dates("Termin am 03/04/2026", "*", day_first=True)
+        self.assertIn("April 3rd", result)
+        self.assertNotIn("03/04/2026", result)
+
+    async def test_day_first_date_dash(self):
+        result = await normalize_dates("Policy ends 31-01-2027", "*", day_first=True)
+        self.assertIn("January 31st", result)
+        self.assertNotIn("31-01-2027", result)
+
+    async def test_day_first_invalid_date_unchanged(self):
+        # 03/31/2026 is valid month-first but not day-first, so it stays as written.
+        text = "Order 03/31/2026 shipped"
+        self.assertEqual(await normalize_dates(text, "*", day_first=True), text)
+
+    async def test_day_first_keeps_iso_dates(self):
+        result = await normalize_dates("Meeting on 2023-05-10", "*", day_first=True)
+        self.assertIn("May 10th", result)
 
     async def test_invalid_date_unchanged(self):
         # An out-of-range month/day makes datetime() raise, so the text passes
