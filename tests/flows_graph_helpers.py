@@ -199,7 +199,7 @@ HELLO = {
     "task": "Greet {{ caller }} and ask what they need.",
     "transitions": [
         {"name": "question", "description": "The caller has a question."},
-        {"name": "record", "description": "The caller wants their record."},
+        {"name": "repair", "description": "The caller asks after their repair."},
     ],
 }
 
@@ -227,7 +227,7 @@ def sample() -> dict[str, Any]:
         },
         ("start", "next", "hello"),
         ("hello", "question", "ask"),
-        ("hello", "record", "verify_first"),
+        ("hello", "repair", "verify_first"),
         ("ask", "start_over", "hello"),
         ("ask", "answer", "verify_again"),
         ("ask", "check:true", "bye"),

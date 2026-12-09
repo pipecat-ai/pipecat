@@ -32,6 +32,8 @@ from pipecat.flows.graph.node import (
     NodeSettings,
     Transition,
     _problems,
+    _role_message_setting,
+    _task_messages_setting,
     on_enter,
     outcome,
     setting,
@@ -57,6 +59,8 @@ class FlowConfigNode(Node):
 
     type = "node"
     display = NodeDisplay(title="Flows node", category="Flow")
+    # Its prompts are settings it declares itself, with every other field.
+    _prompts_as_settings = False
 
     class Settings(NodeSettings):
         """What a ``node`` node says, offers and does, in Flows' words."""
@@ -91,15 +95,8 @@ class FlowConfigNode(Node):
                     raise ValueError(_problems(error.errors())) from None
                 return self
 
-        task_messages: list[FlowConfig.Message] = setting(
-            [], title="Task messages", description="What the LLM should do at the node."
-        )
-        role_message: str | None = setting(
-            None,
-            title="Role message",
-            description="Who the agent is and how it speaks, from this node on. Left empty, "
-            "the LLM keeps the role it has.",
-        )
+        task_messages: list[FlowConfig.Message] = _task_messages_setting([])
+        role_message: str | None = _role_message_setting(None)
         functions: list[Function] = setting(
             [],
             title="Functions",
@@ -147,6 +144,8 @@ class TaskNode(Node):
 
     type = "task"
     display = NodeDisplay(title="Task", category="Flow")
+    # Its prompts are its task and role settings, filled in.
+    _prompts_as_settings = False
     role_message = "{{ settings.role }}"
     task_messages = ["{{ settings.task }}"]
 
@@ -176,6 +175,8 @@ class EndNode(Node):
 
     type = "end"
     display = NodeDisplay(title="End", category="Flow")
+    # Its prompt is its text setting, filled in.
+    _prompts_as_settings = False
     task_messages = ["Say this and nothing else: {{ settings.text }}"]
     post_actions = [{"type": "end_conversation"}]
 

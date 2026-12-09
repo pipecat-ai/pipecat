@@ -81,7 +81,7 @@ async def test_a_hook_takes_an_outcome_as_the_call_arrives():
 @pytest.mark.parametrize(
     "calls, reached",
     [
-        ([("record", {}), ("named", {})], ["verify_first.check_id", "ask"]),
+        ([("repair", {}), ("named", {})], ["verify_first.check_id", "ask"]),
         (
             [("question", {}), ("answer", {"text": "yes"}), ("named", {})],
             ["ask", "verify_again.check_id", "bye"],

@@ -75,8 +75,9 @@ def export_flow_config(document: _Document, registry: NodeRegistry) -> FlowConfi
     ``return`` node is a transition to ``return``. A ``subflow`` node runs its
     subflow, with ``return_to`` where its ``return`` exit's wire leads. The
     config's ``flows`` are the subflows some node runs, its
-    ``global_functions`` and ``inputs`` the registry's, and its ``id`` the
-    flow's graph's.
+    ``global_functions`` the registry's, its ``inputs`` the keys of the
+    registry's (``order`` for ``order.size``), and its ``id`` the flow's
+    graph's.
 
     The config holds nothing graph-only, so it can be written out as plain
     Flows YAML or JSON and run without the graph::
@@ -126,8 +127,9 @@ def _rules(document: GraphDocument, view: _NodeTypes) -> list[GraphIssue]:
         for key, graph in document.subflows.items()
     }
     globals_ = set(view.global_functions())
+    state = tuple(view.state())
     for key, graph in [(None, document.flow), *document.subflows.items()]:
-        issues.extend(_GraphRules(graph, key, view, returns, globals_).issues())
+        issues.extend(_GraphRules(graph, key, view, returns, globals_, state).issues())
     return issues
 
 
@@ -149,12 +151,14 @@ class _GraphRules:
         view: _NodeTypes,
         subflows: Mapping[str, bool],
         globals_: Collection[str],
+        state: Collection[str],
     ):
         self._graph = graph
         self._subflow = subflow
         self._view = view
         self._subflows = subflows
         self._globals = globals_
+        self._state = state
         self._issues: list[GraphIssue] = []
         # The first node of each id, resolved; None for a type the registry doesn't have.
         self._nodes: dict[str, _Resolved | None] = {}
@@ -227,6 +231,16 @@ class _GraphRules:
             and resolved.subflow not in self._subflows
         ):
             issue("missing_subflow", f"runs subflow {resolved.subflow!r}, which the document lacks")
+        if _sure(resolved):
+            known = (*self._state, *resolved.own_state)
+            for path in resolved.state:
+                if not any(path == key or path.startswith(f"{key}.") for key in known):
+                    issue(
+                        "unknown_state",
+                        f"names {{{{ {path} }}}} in a prompt, state that is none of the "
+                        "registry's inputs or state, that no function or exit saves, and "
+                        "that its type's own prompts don't name",
+                    )
 
     def _check_wire(self, wire: GraphDocument.Wire) -> None:
         def issue(code: str, message: str) -> None:
@@ -303,7 +317,7 @@ def _build(document: GraphDocument, registry: NodeRegistry) -> dict[str, Any]:
     if registry._globals:
         config["global_functions"] = [_function(f) for f in registry._globals.values()]
     if registry.inputs:
-        config["inputs"] = list(registry.inputs)
+        config["inputs"] = list(dict.fromkeys(key.partition(".")[0] for key in registry.inputs))
     return config
 
 
