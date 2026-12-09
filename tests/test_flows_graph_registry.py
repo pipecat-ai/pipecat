@@ -169,8 +169,12 @@ REFUSED = [
         {"node_types": [acting(pre={"type": "b", "handler": "ring"})]},
     ),
     ("actions name notify, which none", {"node_types": [acting(post={"type": "notify"})]}),
-    ("input 'settings' isn't a state key", {"inputs": {"settings": "Mine."}}),
-    ("input 'a.b' isn't a state key", {"inputs": {"a.b": "Nested."}}),
+    ("input 'settings' isn't state", {"inputs": {"settings": "Mine."}}),
+    ("input 'settings.shop' isn't state", {"inputs": {"settings.shop": "Mine."}}),
+    ("input 'a..b' isn't state", {"inputs": {"a..b": "Gapped."}}),
+    ("input 'a.1b' isn't state", {"inputs": {"a.1b": "Numbered."}}),
+    ("input 'a.' isn't state", {"inputs": {"a.": "Trailing."}}),
+    ("input 'shop' is described by a string", {"inputs": {"shop": 3}}),
 ]
 
 
@@ -421,6 +425,8 @@ def test_a_catalog_says_what_each_node_type_is_and_what_its_nodes_can_name():
                 "save_as": "size",
             },
         ],
+        # Its prompts are its settings, so its code writes no text of its own.
+        "texts": [],
     }
     found = {"id": "lookup", "label": "found", "function": "lookup", "required": False, **NO_SAVE}
     assert dumped == {
@@ -431,4 +437,5 @@ def test_a_catalog_says_what_each_node_type_is_and_what_its_nodes_can_name():
         "global_functions": [described("help_me", "node", "Say what you can do.")],
         "actions": [{"name": "ring_bell", "description": "Ring the shop's bell."}],
         "inputs": {"caller": "The caller's name."},
+        "state": {},
     }

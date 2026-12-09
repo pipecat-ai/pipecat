@@ -15,6 +15,9 @@ Declared text names a setting as ``{{ settings.name }}``, filled in from each
 node's settings when a graph is exported to a :class:`~pipecat.flows.FlowConfig`.
 Every other ``{{ key }}`` is Flows', filled from state, and an escaped
 ``\{{ settings.name }}`` is left for Flows to show as written.
+
+A node type's ``task_messages`` and ``role_message`` are the defaults of
+settings of the same names, so each node can say its own.
 """
 
 import builtins
@@ -22,11 +25,20 @@ import functools
 import inspect
 import re
 import typing
+import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Literal, Self, TypeVar, overload
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    create_model,
+    field_validator,
+)
 from pydantic_core import ErrorDetails, PydanticCustomError, PydanticUndefined
 
 from pipecat.flows import FlowConfig, FlowError, FlowNode, NodeData
@@ -45,6 +57,11 @@ _ROLE = "developer"
 # ``{{ settings.name }}``, maybe escaped. The whole path is captured so that
 # ``{{ settings }}`` and ``{{ settings.a.b }}`` are refused, not left to Flows.
 _SETTINGS_PLACEHOLDER = re.compile(r"(\\?)\{\{\s*settings((?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\}\}")
+
+# The settings a node type's prompts become, as core ``node`` declares them too.
+_PROMPTS = ("task_messages", "role_message")
+# What a Flows node says or is told, which only a node of kind ``node`` is exported with.
+_SAID = (*_PROMPTS, "pre_actions", "post_actions")
 
 _Code = Callable[..., Awaitable[Any]]
 _Kind = Literal["entry", "node", "subflow", "boundary"]
@@ -183,6 +200,23 @@ def setting(
 
         info.metadata.append(AfterValidator(one_of))
     return info
+
+
+def _task_messages_setting(default: Any) -> Any:
+    """The ``task_messages`` setting: core ``node``'s, and each node type's that declares them."""
+    return setting(
+        default, title="Task messages", description="What the LLM should do at the node."
+    )
+
+
+def _role_message_setting(default: Any) -> Any:
+    """The ``role_message`` setting: core ``node``'s, and each node type's that declares one."""
+    return setting(
+        default,
+        title="Role message",
+        description="Who the agent is and how it speaks, from this node on. Left empty, the "
+        "LLM keeps the role it has.",
+    )
 
 
 @dataclass(frozen=True)
@@ -531,6 +565,15 @@ class Node:
     Text in ``role_message``, ``task_messages``, the actions and transition
     descriptions may name a setting as ``{{ settings.name }}``.
 
+    A node type's ``task_messages`` and ``role_message`` are defaults: its
+    ``Settings`` gain a setting of each name, declared as core ``node``'s,
+    holding them, so a graph's node can say its own. One without either gains
+    neither. The ``Settings`` written in its body are left as they are, so
+    code annotated with them is handed a node's settings without the two; the
+    type's ``Settings`` attribute becomes a subclass of them that adds the two.
+    Core ``node``, ``task`` and ``end`` write their prompts from settings of
+    their own, and so do their subclasses, which can't declare prompts.
+
     Attributes:
         type: What a graph's node calls the node type: lower case letters,
             digits and underscores, starting with a letter. A node type must
@@ -540,9 +583,10 @@ class Node:
             subflow; ``boundary``, the way back out of one. Kinds other than
             ``node`` are for the core node types and their subclasses.
         display: A :class:`NodeDisplay`, merged over the base's.
-        task_messages: The Flows node's ``task_messages``. A string is a
-            ``developer`` message.
-        role_message: The Flows node's ``role_message``.
+        task_messages: The Flows node's ``task_messages``, unless a node's
+            settings say others. A string is a ``developer`` message.
+        role_message: The Flows node's ``role_message``, unless a node's
+            settings say another.
         functions: The node's functions, gathered from the body or listed here.
         outcomes: The node's outcomes, gathered from the body or listed here.
         hooks: The node's hooks, gathered from the body or listed here.
@@ -571,6 +615,9 @@ class Node:
     # Node types this one's code relies on, which a registry adds unless it
     # already has one of the same ``type``.
     _companions: ClassVar[Sequence[builtins.type["Node"]]] = ()
+    # Whether the class's prompts become settings: not for the core types
+    # whose prompts are written from settings they declare themselves.
+    _prompts_as_settings: ClassVar[bool] = True
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Gather the node type's declarations and check it."""
@@ -578,6 +625,7 @@ class Node:
         try:
             _gather(cls)
             _check(cls)
+            _prompt_settings(cls)
         except NodeDeclarationError as error:
             raise NodeDeclarationError(f"{cls.__module__}.{cls.__qualname__}: {error}") from None
 
@@ -589,6 +637,8 @@ class Node:
         """
         values = settings.model_dump(mode="json")
         fields = _fields(cls)
+        if cls._prompts_as_settings:
+            fields.update({name: values[name] for name in _PROMPTS if name in values})
 
         def fill(value: Any) -> Any:
             return _render(value, values) if isinstance(value, str) else value
@@ -907,6 +957,16 @@ def _check(cls: type[Node]) -> None:
             raise NodeDeclarationError("a node type describes itself in a class docstring")
     if cls.kind not in typing.get_args(_Kind):
         raise NodeDeclarationError(f"kind {cls.kind!r} isn't one of {typing.get_args(_Kind)}")
+    # Only a node of kind ``node`` is exported as a Flows node: another's prompts and actions
+    # would be offered as settings and never said. A role message is declared when it isn't
+    # None, empty or not, as that is when it becomes a setting.
+    fields = _fields(cls)
+    declared = [k for k in _SAID if (fields[k] is not None if k == "role_message" else fields[k])]
+    if cls.kind != "node" and (said := declared):
+        raise NodeDeclarationError(
+            f"a node type of kind {cls.kind!r} exports no Flows node of its own, so it can't "
+            f"declare {', '.join(said)}: only a node type of kind 'node' is said"
+        )
     _merge_display(cls)
     _check_settings(cls)
     for what, code in [
@@ -929,12 +989,8 @@ def _check(cls: type[Node]) -> None:
     ]
     for text in texts:
         for path in _settings_named(text) if isinstance(text, str) else ():
-            if len(path) != 1 or path[0] not in cls.Settings.model_fields:
-                placeholder = ".".join(["settings", *path])
-                raise NodeDeclarationError(
-                    f"{{{{ {placeholder} }}}} names none of its settings "
-                    f"({', '.join(cls.Settings.model_fields) or 'it has none'})"
-                )
+            if problem := _misnamed(path, cls.Settings):
+                raise NodeDeclarationError(problem)
 
 
 def _merge_display(cls: type[Node]) -> None:
@@ -954,7 +1010,8 @@ def _check_settings(cls: type[Node]) -> None:
     if not (isinstance(settings, type) and issubclass(settings, NodeSettings)):
         raise NodeDeclarationError(f"Settings {settings!r} isn't a NodeSettings subclass")
     for base in cls.__bases__:
-        if issubclass(base, Node) and not issubclass(settings, base.Settings):
+        # The base's code reads the class its body declared, not the one its prompts made.
+        if issubclass(base, Node) and not issubclass(settings, _declared(base.Settings)):
             raise NodeDeclarationError(
                 f"Settings must subclass {base.__qualname__}.Settings, which its code reads"
             )
@@ -1055,6 +1112,109 @@ def _misread(settings: type[NodeSettings], code: Any) -> str | None:
                     f"don't fit: {_problems(wrong)}"
                 )
     return None
+
+
+def _misnamed(path: list[str], settings: type[NodeSettings]) -> str | None:
+    """Why ``{{ settings.<path> }}`` names none of a node's settings that a prompt can, if it doesn't.
+
+    A prompt can't name the prompts, ``task_messages`` and ``role_message``.
+    """
+    named = [name for name in settings.model_fields if name not in _PROMPTS]
+    if len(path) == 1 and path[0] in named:
+        return None
+    placeholder = ".".join(["settings", *path])
+    return (
+        f"{{{{ {placeholder} }}}} names none of its settings ({', '.join(named) or 'it has none'})"
+    )
+
+
+# The ``Settings`` classes made by :func:`_prompt_settings`, which an
+# application's own can subclass but never are.
+_MADE: "weakref.WeakSet[type[NodeSettings]]" = weakref.WeakSet()
+
+
+def _declared(settings: type[NodeSettings]) -> type[NodeSettings]:
+    """The ``Settings`` a node type's body declared, under any that its prompts made."""
+    return next(owner for owner in settings.__mro__ if owner not in _MADE)
+
+
+def _prompt_settings(cls: type[Node]) -> None:
+    """Make a node type's ``task_messages`` and ``role_message`` the defaults of its settings.
+
+    Its ``Settings`` become a subclass of the declared ones with each setting
+    the type has prompts for, or its base's settings have: a subclass's
+    prompts are its own nodes' defaults.
+    """
+    if not cls._prompts_as_settings:
+        _check_core_prompts(cls)
+        return
+    declared = cls.Settings
+    for owner in declared.__mro__:
+        if owner in _MADE or not issubclass(owner, NodeSettings):
+            continue
+        if own := [name for name in _PROMPTS if name in inspect.get_annotations(owner)]:
+            raise NodeDeclarationError(
+                f"{owner.__qualname__} declares {', '.join(own)}, which are the settings a "
+                "node type's own task_messages and role_message become: declare those instead"
+            )
+    fields = _fields(cls)
+    made: dict[str, Any] = {}
+    if fields["task_messages"] or "task_messages" in declared.model_fields:
+        made["task_messages"] = (
+            list[FlowConfig.Message],
+            _task_messages_setting(fields["task_messages"]),
+        )
+    if fields["role_message"] is not None or "role_message" in declared.model_fields:
+        made["role_message"] = (str | None, _role_message_setting(fields["role_message"]))
+    if not made:
+        return
+    settings = create_model(
+        declared.__name__,
+        __base__=declared,
+        __module__=declared.__module__,
+        __doc__=declared.__doc__,
+        __validators__={"_prompts_name_settings": field_validator(*made)(_prompts_name_settings)},
+        **made,
+    )
+    settings.__qualname__ = declared.__qualname__
+    _MADE.add(settings)
+    cls.Settings = settings
+
+
+def _check_core_prompts(cls: type[Node]) -> None:
+    """Refuse prompts that a subclass of a core type writing its own from its settings declares.
+
+    Export writes such a type's prompts from the settings its core type reads,
+    so prompts its class writes, or settings of their names that its core type
+    doesn't have, would be offered and never said.
+    """
+    core = next(base for base in cls.__mro__ if "_prompts_as_settings" in vars(base))
+    if cls is core:
+        return
+    if written := [name for name in _PROMPTS if name in vars(cls)]:
+        raise NodeDeclarationError(
+            f"a subclass of {core.type!r} writes its prompts from its settings, as "
+            f"{core.type!r} does, so it can't declare {', '.join(written)}"
+        )
+    if added := [
+        name
+        for name in _PROMPTS
+        if name in cls.Settings.model_fields and name not in core.Settings.model_fields
+    ]:
+        raise NodeDeclarationError(
+            f"its Settings declare {', '.join(added)}, which {core.type!r} doesn't read: its "
+            "prompts are written from its other settings"
+        )
+
+
+def _prompts_name_settings(cls: type[NodeSettings], value: Any) -> Any:
+    """Refuse a prompt naming a setting the node hasn't, which it couldn't fill in."""
+    texts = [value] if isinstance(value, str) else [message.content for message in value or ()]
+    for text in texts:
+        for path in _settings_named(text):
+            if problem := _misnamed(path, cls):
+                raise ValueError(problem)
+    return value
 
 
 def _settings_named(text: str) -> list[list[str]]:

@@ -236,7 +236,7 @@
       "type": "object"
     },
     "GraphIssue": {
-      "description": "Something wrong with a graph's document, and where.\n\n``code`` says what kind of issue it is, one of::\n\n    invalid_document    the document doesn't parse as a GraphDocument\n    invalid_id          a node id or subflow key isn't lower case letters,\n                        digits and underscores, starting with a letter\n    reserved_id         a node is called \"return\"\n    duplicate_id        two nodes, or two wires, of a graph have one id\n    unknown_type        a node's type isn't in the registry\n    invalid_settings    a node's settings don't fit its type\n    unknown_function    a node's settings name a function the registry lacks\n    unknown_action      a node's actions name a handler the registry lacks,\n                        or are of a custom type that names none\n    duplicate_function  two of a node's functions or exits have one name, or\n                        a function has a global function's\n    entry_count         a graph doesn't have exactly one start\n    misplaced_node      a \"return\" node in the flow's graph, or a node that\n                        runs a subflow in a subflow's\n    missing_subflow     a node runs a subflow the document doesn't have\n    unknown_node        a wire's source or target isn't a node of its graph\n    unknown_exit        a wire leaves by an exit its source doesn't have\n    exit_already_wired  a second wire leaves by the same exit\n    no_entrance         a wire leads into a start\n    not_started         a start's \"next\" isn't wired\n    initial_node        a start leads straight to a \"return\" node\n    unwired_exit        an exit that has to be wired isn't\n    not_runnable        Flows refuses what the graph exports to\n\nEvery issue blocks exporting the graph.\n\nParameters:\n    code: What kind of issue it is.\n    message: What is wrong, for people.\n    subflow: The key of the subflow whose graph the issue is in, or None\n        for the flow's own graph or the document as a whole.\n    node_id: The node the issue is about. For a wire, its source.\n    exit: The exit the issue is about. For a wire, the exit it leaves by.\n    wire_id: The id of the wire the issue is about, if it has one.",
+      "description": "Something wrong with a graph's document, and where.\n\n``code`` says what kind of issue it is, one of::\n\n    invalid_document    the document doesn't parse as a GraphDocument\n    invalid_id          a node id or subflow key isn't lower case letters,\n                        digits and underscores, starting with a letter\n    reserved_id         a node is called \"return\"\n    duplicate_id        two nodes, or two wires, of a graph have one id\n    unknown_type        a node's type isn't in the registry\n    invalid_settings    a node's settings don't fit its type\n    unknown_function    a node's settings name a function the registry lacks\n    unknown_action      a node's actions name a handler the registry lacks,\n                        or are of a custom type that names none\n    duplicate_function  two of a node's functions or exits have one name, or\n                        a function has a global function's\n    entry_count         a graph doesn't have exactly one start\n    misplaced_node      a \"return\" node in the flow's graph, or a node that\n                        runs a subflow in a subflow's\n    missing_subflow     a node runs a subflow the document doesn't have\n    unknown_node        a wire's source or target isn't a node of its graph\n    unknown_exit        a wire leaves by an exit its source doesn't have\n    exit_already_wired  a second wire leaves by the same exit\n    no_entrance         a wire leads into a start\n    not_started         a start's \"next\" isn't wired\n    initial_node        a start leads straight to a \"return\" node\n    unwired_exit        an exit that has to be wired isn't\n    unknown_state       a node's prompt names state that no input or state\n                        of the registry declares, no function or exit\n                        saves, and its type's own prompts don't name\n    not_runnable        Flows refuses what the graph exports to\n\nEvery issue blocks exporting the graph.\n\nParameters:\n    code: What kind of issue it is.\n    message: What is wrong, for people.\n    subflow: The key of the subflow whose graph the issue is in, or None\n        for the flow's own graph or the document as a whole.\n    node_id: The node the issue is about. For a wire, its source.\n    exit: The exit the issue is about. For a wire, the exit it leaves by.\n    wire_id: The id of the wire the issue is about, if it has one.",
       "properties": {
         "code": {
           "title": "Code",
@@ -328,7 +328,7 @@
       "type": "object"
     },
     "NodeCatalog": {
-      "description": "A registry's node types, for an editor or a coding agent to draw graphs with.\n\n:meth:`NodeRegistry.catalog` writes it as a bot is built. It holds no\ncode: a graph drawn from it is checked and run where the registry is.\n\nA node's exits, each the ``exit`` a wire from it names, are its type's\n``exits``, then, for each setting in ``exit_settings`` in property order,\nthose its items add: for ``transitions``, a required exit named as each\nitem; for ``functions``, the same for each ``transition_only`` item, and\nthe ``exits`` of the function each other item names in ``functions``.\n\nA ``required`` exit must be wired, and so must a ``subflow`` node's\n``return`` when its subflow's graph has a ``boundary`` node. An unwired\n``edge`` exit keeps the call at its node, an unwired ``later`` outcome\nleads nowhere, and an unwired ``branch`` case goes the way of\n``default``, or stays at the node when that isn't wired either.\n\nParameters:\n    format: The catalog's format.\n    node_types: The node types, the core ones first.\n    functions: The functions a node type declares by name alone, and\n        that a ``functions`` setting's items can name.\n    global_functions: The functions offered at every node.\n    actions: The handlers a node's actions can name.\n    inputs: State keys the bot's code sets before a flow starts, each\n        with its description. A graph's prompts can name them.",
+      "description": "A registry's node types, for an editor or a coding agent to draw graphs with.\n\n:meth:`NodeRegistry.catalog` writes it as a bot is built. It holds no\ncode: a graph drawn from it is checked and run where the registry is.\n\nA node's exits, each the ``exit`` a wire from it names, are its type's\n``exits``, then, for each setting in ``exit_settings`` in property order,\nthose its items add: for ``transitions``, a required exit named as each\nitem; for ``functions``, the same for each ``transition_only`` item, and\nthe ``exits`` of the function each other item names in ``functions``.\n\nA ``required`` exit must be wired, and so must a ``subflow`` node's\n``return`` when its subflow's graph has a ``boundary`` node. An unwired\n``edge`` exit keeps the call at its node, an unwired ``later`` outcome\nleads nowhere, and an unwired ``branch`` case goes the way of\n``default``, or stays at the node when that isn't wired either.\n\nParameters:\n    format: The catalog's format.\n    node_types: The node types, the core ones first.\n    functions: The functions a node type declares by name alone, and\n        that a ``functions`` setting's items can name.\n    global_functions: The functions offered at every node.\n    actions: The handlers a node's actions can name.\n    inputs: The state the bot's code sets before a flow starts, each a\n        key or a path into a mapping under one, such as ``order.size``,\n        with its description. A graph's prompts can name them.\n    state: The state the bot's code sets during a call, in a hook, an\n        action or a function, written as ``inputs`` are. A graph's\n        prompts can name it too, at a node it is set before.",
       "properties": {
         "format": {
           "const": "1",
@@ -369,6 +369,13 @@
             "type": "string"
           },
           "title": "Inputs",
+          "type": "object"
+        },
+        "state": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "State",
           "type": "object"
         }
       },
@@ -435,7 +442,7 @@
       "type": "object"
     },
     "NodeType": {
-      "description": "A node type.\n\nParameters:\n    type: What a graph's node calls the node type.\n    kind: ``node`` (a Flows node), ``entry`` (where a graph starts),\n        ``subflow`` (runs a subflow) or ``boundary`` (the way back\n        out of one).\n    description: What the node type is, from its docstring.\n    display: How it would like an editor to offer and draw it.\n    settings: Its nodes' settings, as JSON Schema.\n    exits: The exits every node of the type has, in order.\n    exit_settings: The settings whose items add exits, each with what\n        its items are: ``transitions`` or ``functions``.\n    functions: The functions every node of the type offers.",
+      "description": "A node type.\n\nParameters:\n    type: What a graph's node calls the node type.\n    kind: ``node`` (a Flows node), ``entry`` (where a graph starts),\n        ``subflow`` (runs a subflow) or ``boundary`` (the way back\n        out of one).\n    description: What the node type is, from its docstring.\n    display: How it would like an editor to offer and draw it.\n    settings: Its nodes' settings, as JSON Schema.\n    exits: The exits every node of the type has, in order.\n    exit_settings: The settings whose items add exits, each with what\n        its items are: ``transitions`` or ``functions``.\n    functions: The functions every node of the type offers.\n    texts: The texts the type's code writes that Flows fills from\n        state on entering a node of it: its role message and task\n        messages where they aren't its settings, and the text of\n        each ``tts_say`` action it declares. Each is as written,\n        ``{{ settings.name }}`` and all, so an editor fills a\n        node's settings into it to find the state it names.",
       "properties": {
         "type": {
           "title": "Type",
@@ -486,6 +493,13 @@
             "$ref": "#/$defs/Function"
           },
           "title": "Functions",
+          "type": "array"
+        },
+        "texts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Texts",
           "type": "array"
         }
       },

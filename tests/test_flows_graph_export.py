@@ -45,7 +45,7 @@ EXPECTED = {
             "role_message": "You answer the phone for a bike shop.",
             "functions": [
                 named("question", "The caller has a question.", "ask"),
-                named("record", "The caller wants their record.", "verify_first"),
+                named("repair", "The caller asks after their repair.", "verify_first"),
             ],
             "data": {"settings": HELLO},
         },
@@ -64,7 +64,13 @@ EXPECTED = {
                     },
                 },
             ],
-            "data": {"settings": {"topic": "brakes", "tries": 2}},
+            "data": {
+                "settings": {
+                    "topic": "brakes",
+                    "tries": 2,
+                    "task_messages": task("Ask the caller about {{ settings.topic }}."),
+                }
+            },
         },
         "verify_first": {"flow": "verify", "return_to": "look"},
         "verify_again": {"flow": "verify", "return_to": "bye"},
@@ -76,7 +82,7 @@ EXPECTED = {
                 "found": {"transition_to": "ask", "save_as": "found"},
                 "gone": {"later": True},
             },
-            "data": {"settings": {}},
+            "data": {"settings": {"task_messages": task("Tell the caller what was found.")}},
         },
         "bye": {
             "task_messages": task("Say this and nothing else: Goodbye."),
