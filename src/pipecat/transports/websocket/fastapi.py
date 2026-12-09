@@ -39,6 +39,7 @@ from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.transports.websocket.protected_playback import ProtectedPlayback
 from pipecat.utils.security.allowed_origins import default_allowed_origins, is_origin_allowed
 
 try:
@@ -433,6 +434,12 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         self._transport = transport
         self._client = client
         self._params = params
+        serializer = params.serializer
+        self._protected_playback = (
+            ProtectedPlayback(self, serializer, self._write_frame)
+            if serializer and serializer.supports_playback_marks
+            else None
+        )
 
         # write_audio_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
@@ -483,6 +490,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
+        if self._protected_playback:
+            await self._protected_playback.reset()
         await self._write_frame(frame)
         await self._client.disconnect()
 
@@ -493,12 +502,16 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
+        if self._protected_playback:
+            await self._protected_playback.reset()
         await self._write_frame(frame)
         await self._client.disconnect()
 
     async def cleanup(self):
         """Clean up transport resources."""
         await super().cleanup()
+        if self._protected_playback:
+            await self._protected_playback.reset()
         await self._client.disconnect()
         await self._transport.cleanup()
 
@@ -516,7 +529,11 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._write_frame(frame)
+            if self._protected_playback:
+                if not await self._protected_playback.clear(frame):
+                    return
+            else:
+                await self._write_frame(frame)
             self._next_send_time = 0
 
     async def send_message(
@@ -560,6 +577,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         if self._client.is_closing or not self._client.is_connected:
             return False
 
+        protected = not frame.interruptible
         frame = OutputAudioRawFrame(
             audio=frame.audio,
             sample_rate=self.sample_rate,
@@ -573,7 +591,11 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if self._protected_playback:
+            written = await self._protected_playback.write_audio(frame, protected=protected)
+        else:
+            written = await self._write_frame(frame)
+        if not written:
             return False
 
         # Simulate audio playback with a sleep.
