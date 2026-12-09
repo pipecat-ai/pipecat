@@ -31,54 +31,36 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, F
 
 _DEGRADED = "From 0 to 1, higher is more degraded."
 
-_SIGNALS = {
-    "risk_score": (
-        "How likely speech models are to fail on the user's audio, from all the other "
-        f"signals. {_DEGRADED} 0.3 or more is degraded audio."
-    ),
-    "noise": f"Background noise. {_DEGRADED}",
-    "speaker_reverb": f"Distance from the microphone and room echo. {_DEGRADED}",
-    "speaker_loudness": (
-        "How loud the user speaks, from 0 to 1. A level, not a degradation: higher is louder."
-    ),
-    "interfering_speech": f"Speech of other people or devices. {_DEGRADED}",
-    "packet_loss": f"Dropouts in the audio stream. {_DEGRADED}",
-    "codec_degradation": f"Artifacts of a lossy speech codec. {_DEGRADED}",
-}
+
+def _signals(degraded_threshold: float) -> dict[str, str]:
+    return {
+        "risk_score": (
+            "How likely speech models are to fail on the user's audio, from all the other "
+            f"signals. {_DEGRADED} {degraded_threshold:g} or more is degraded audio."
+        ),
+        "noise": f"Background noise. {_DEGRADED}",
+        "speaker_reverb": f"Distance from the microphone and room echo. {_DEGRADED}",
+        "speaker_loudness": (
+            "How loud the user speaks, from 0 to 1. A level, not a degradation: higher is louder."
+        ),
+        "interfering_speech": f"Speech of other people or devices. {_DEGRADED}",
+        "packet_loss": f"Dropouts in the audio stream. {_DEGRADED}",
+        "codec_degradation": f"Artifacts of a lossy speech codec. {_DEGRADED}",
+    }
 
 
 class AICTytoPerceptionProcessor(FrameProcessor):
     """Gives the LLM the latest ai-coustics Tyto audio quality scores.
 
-    Goes between the STT service and the user aggregator. The processor scores
-    each 5 s window of the user's audio with Tyto in a background thread and
-    keeps the latest scores. It sets them, rounded to two decimals, as the
-    ``perception`` of each transcription, so the LLM reads them at the head of
-    the user's message, such as ``([risk_score value=0.42],[noise value=0.61],...)``.
-    The processor does not hold a transcription, so a reading can be up to
-    one window old. Transcriptions before the first window pass unchanged.
+    Put it between the STT service and the user aggregator, and turn on
+    ``PipelineParams(enable_expressive_conversation=True)``. Each user message
+    then starts with the latest scores, such as
+    ``([risk_score value=0.42],[noise value=0.61],...)``.
 
-    The signals are ``risk_score``, ``noise``, ``speaker_reverb``,
-    ``speaker_loudness``, ``interfering_speech``, ``packet_loss`` and
-    ``codec_degradation``. Each is from 0 to 1, and a higher value is more
-    degraded, except ``speaker_loudness``, which is a level.
-
-    Tyto must score the audio before enhancement. When :class:`AICFilter` is
-    the transport's ``audio_in_filter``, give the same filter as
-    ``audio_filter``. The filter then feeds each block to the analysis before
-    it enhances the block. A filter feeds one analysis only, so do not give
-    the same filter to an
-    :class:`~pipecat.observers.aic_tyto_observer.AICTytoObserver` too. Without
-    a filter, the processor analyzes the ``InputAudioRawFrame`` audio that the
-    STT service passes on.
-
-    A Tyto model or license that fails at setup, or an analysis that fails,
-    leaves the processor unusable. It then declares no Tyto signals and passes
-    transcriptions unchanged.
-
-    Part of expressive conversation (alpha): turn it on with
-    ``PipelineParams(enable_expressive_conversation=True)`` for the LLM to read
-    the scores.
+    When :class:`AICFilter` is the transport's ``audio_in_filter``, give the
+    same filter as ``audio_filter``, so that Tyto scores the audio before
+    enhancement. Do not give that filter to an
+    :class:`~pipecat.observers.aic_tyto_observer.AICTytoObserver` too.
 
     Example::
 
@@ -98,6 +80,7 @@ class AICTytoPerceptionProcessor(FrameProcessor):
         model_id: str | None = DEFAULT_TYTO_MODEL_ID,
         model_path: Path | None = None,
         model_download_dir: Path | None = None,
+        degraded_threshold: float = 0.3,
         audio_filter: AICFilter | None = None,
         **kwargs,
     ):
@@ -110,14 +93,22 @@ class AICTytoPerceptionProcessor(FrameProcessor):
             model_path: Optional path to a local ``.aicmodel`` file.
             model_download_dir: Directory for downloaded models. Defaults to
                 ``~/.cache/pipecat/aic-models``.
+            degraded_threshold: ``risk_score`` value at or above which the LLM
+                is told that the audio is degraded. Calibrate it against the
+                failures that you see in your application.
             audio_filter: The transport's :class:`AICFilter`. If set, the filter
                 feeds the analysis with the audio before enhancement.
             **kwargs: Additional arguments passed to the parent.
 
         Raises:
-            ValueError: If neither ``model_id`` nor ``model_path`` is set.
+            ValueError: If neither ``model_id`` nor ``model_path`` is set, or
+                if ``degraded_threshold`` is not between 0.0 and 1.0.
         """
+        if not 0.0 <= degraded_threshold <= 1.0:
+            raise ValueError("'degraded_threshold' must be between 0.0 and 1.0.")
+
         super().__init__(**kwargs)
+        self._signals = _signals(degraded_threshold)
         self._analysis = _TytoAnalysis(
             self,
             license_key=license_key,
@@ -181,7 +172,7 @@ class AICTytoPerceptionProcessor(FrameProcessor):
 
     async def _handle_result(self, scores: AICAudioQualityScores, audio_secs: float):
         self._latest = [
-            PerceptionSignal(name, value=round(getattr(scores, name), 2)) for name in _SIGNALS
+            PerceptionSignal(name, value=round(getattr(scores, name), 2)) for name in self._signals
         ]
 
     async def _handle_failure(self, error: Exception):
@@ -195,7 +186,7 @@ class AICTytoPerceptionProcessor(FrameProcessor):
         own = PerceptionCapabilities()
         if self.is_usable:
             own.signals = [
-                PerceptionTerm(name, description) for name, description in _SIGNALS.items()
+                PerceptionTerm(name, description) for name, description in self._signals.items()
             ]
         capabilities = self._declared_before.merge(own) if self._declared_before else own
         if capabilities.signals:

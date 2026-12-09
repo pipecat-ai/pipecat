@@ -148,6 +148,21 @@ async def test_declares_the_tyto_signals_as_values_after_start(manager):
 
 
 @pytest.mark.asyncio
+async def test_the_risk_score_description_gives_the_degraded_threshold(manager):
+    default, _ = await run_test(_tyto(), frames_to_send=[])
+    custom, _ = await run_test(_tyto(degraded_threshold=0.45), frames_to_send=[])
+
+    assert "0.3 or more is degraded audio" in _declarations(default)[0].signals[0].description
+    assert "0.45 or more is degraded audio" in _declarations(custom)[0].signals[0].description
+
+
+@pytest.mark.parametrize("degraded_threshold", [-0.1, 1.5])
+def test_a_degraded_threshold_outside_0_to_1_is_refused(manager, degraded_threshold):
+    with pytest.raises(ValueError):
+        _tyto(degraded_threshold=degraded_threshold)
+
+
+@pytest.mark.asyncio
 async def test_declares_the_signals_declared_before_it_too(manager):
     before = PerceptionCapabilities([PerceptionTerm("tone", labels=["neutral", "frustrated"])])
 
