@@ -290,6 +290,8 @@ suite:
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-sambanova.py
     scenarios: [scripted/weather_function_call]
+  - bot: function-calling/function-calling-scaleway.py
+    scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-sarvam.py
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-smallest.py
