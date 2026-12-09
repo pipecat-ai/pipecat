@@ -50,6 +50,7 @@ from pipecat.evals.authoring import (
     repro_path,
 )
 from pipecat.evals.discovery import DiscoveredScenario, discover, discovery_roots, resolve
+from pipecat.evals.init import ENV_FILE, JUDGE_CONFIG, write_eval_files
 from pipecat.evals.results import (
     EvalProgress,
     EvalScriptResult,
@@ -1768,6 +1769,42 @@ def compare(
 #
 # `pipecat eval list` — show the scenarios under the discovery roots.
 #
+
+
+@eval_app.command("init")
+def init(
+    directory: Path = typer.Argument(
+        None, help="Where to write the files (default: the current directory, the bot's)."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Replace existing files (never .env.eval, which holds keys)."
+    ),
+) -> None:
+    """Set up a hosted judge and simulated caller for this bot's evals.
+
+    Writes ``eval_judge.py`` (factories for TypeSafe's Jev and an OpenAI model),
+    ``eval-judge.yaml`` (a judge and simulator naming them, for ``--judge-config``),
+    ``.env.eval.example`` (the keys they need) and ``.env.eval`` (a copy to fill in),
+    and adds ``.env.eval`` to the directory's ``.gitignore``. Existing files are kept
+    unless ``--force``. Run ``pipecat eval`` from that directory so the factories import.
+    """
+    target = Path.cwd() if directory is None else directory
+    result = write_eval_files(target, force=force)
+    width = max([len(name) for name, _ in result.written] + [len(n) for n in result.kept] + [0])
+    for name, what in result.written:
+        print(f"{_green('wrote')}  {name:<{width}}  {_dim(what)}")
+    for name in result.kept:
+        why = "holds keys; never replaced" if name == ENV_FILE else "exists; --force replaces it"
+        print(f"{_dim('kept ')}  {name:<{width}}  {_dim(why)}")
+    if result.gitignored:
+        print(f"{_green('added')}  {ENV_FILE} to .gitignore")
+    elif result.gitignore_missing:
+        print(f"{_dim('note ')}  no .gitignore here: keep {ENV_FILE} out of version control")
+    where = "" if directory is None else f" (from {target})"
+    print(
+        f"\nNext: put your keys in {ENV_FILE}, then{where}:\n"
+        f"  pipecat eval convert <call>.conversation.json --judge-config {JUDGE_CONFIG}"
+    )
 
 
 @eval_app.command("list")

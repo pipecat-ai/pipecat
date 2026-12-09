@@ -43,8 +43,12 @@ pipecat eval run evals/release/manifest.yaml -p <bot-pattern> -s <scenario>
 pipecat eval compare old.py bot.py:candidate --against <scenario>
 pipecat eval compare prod.conversation.json:prod bot.py:candidate --against <simulation>
 
+# Set up a hosted judge and caller in a bot's directory: eval_judge.py, eval-judge.yaml,
+# .env.eval.example and .env.eval (gitignored); existing files are kept unless --force
+pipecat eval init [<dir>]
+
 # Draft a scenario from a conversation recording
-pipecat eval convert <stem>.conversation.json [-o scenarios/<name>.yaml]
+pipecat eval convert <stem>.conversation.json [-o scenarios/<name>.yaml] [--judge-config eval-judge.yaml]
 
 # Judge saved simulation conversations (<stem>.conversation.json) again, without the bot
 pipecat eval judge logs/*.conversation.json --against scenarios/<name>.yaml -o judged.jsonl
