@@ -66,6 +66,8 @@ jobs:
           uv run pytest -n 8 --cov --cov-report=xml
 
       - name: Upload coverage to Codecov
+        # Reports to the pipecat-ai/pipecat Codecov project, so only from that repo.
+        if: github.repository == 'pipecat-ai/pipecat'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

@@ -4216,6 +4216,17 @@
       "location": "pipecat/services/openai/image.py"
     },
     {
+      "subject": "OpenAILiveLLMSettings.store",
+      "module": "pipecat.services.openai.live.llm",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "OpenAILiveLLMService(store=...)",
+      "message": "Use ``OpenAILiveLLMService(store=...)`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/services/openai/live/llm.py"
+    },
+    {
       "subject": "OpenAILLMService.model",
       "module": "pipecat.services.openai.llm",
       "kind": "parameter",
@@ -4346,6 +4357,17 @@
       "replacement": "settings=OpenAISTTService.Settings(temperature=...)",
       "message": "Use ``settings=OpenAISTTService.Settings(temperature=...)`` instead. Will be removed in 2.0.0.",
       "location": "pipecat/services/openai/stt.py"
+    },
+    {
+      "subject": "OpenAITTSService",
+      "module": "pipecat.services.openai.tts",
+      "kind": "class",
+      "deprecated_in": "1.18.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "OpenAIRealtimeTTSService",
+      "message": "`OpenAITTSService` is deprecated since 1.18.0 and will be removed in 2.0.0. Use `OpenAIRealtimeTTSService` instead.",
+      "location": "pipecat/services/openai/tts.py"
     },
     {
       "subject": "OpenAITTSService.InputParams",

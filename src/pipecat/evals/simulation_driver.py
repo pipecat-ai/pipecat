@@ -51,6 +51,10 @@ CLOSING_REPLY_WAIT_S = 15.0
 # into a turn. The harness hears the bot stop only in the silence that follows,
 # and smart turn may wait out its 3 s silence fallback.
 BOT_ENDED_WAIT_S = 5.0
+# How long the persona's LLM has to finish a reply it was asked for. The wait is
+# the harness's, so it doesn't count as silence, and a reply that never comes
+# ends the run as the harness's error rather than the bot's.
+PERSONA_REPLY_TIMEOUT_S = 60.0
 
 
 def _call_matches(spec: EvalFunctionCall, call: EvalFunctionCall) -> bool:
@@ -131,6 +135,7 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
         # A lull is measured from the stream's last activity, which a token or
         # a spoken sentence refreshes without making an event, so a reply in
         # progress on either side is never silence, only nothing happening is.
+        # While the persona's LLM owes a reply, its own timeout applies instead.
         self._stream.touch()
         failures: list[EvalAssertionFailure] = []
         self._trace.log(
@@ -143,8 +148,8 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
         # Whether the bot hears the persona speaking, by its own reports.
         bot_hears_persona = False
         while self._ended_by is None:
-            lull_ends = self._stream.last_activity + simulation.max_silence_s
-            waits = [deadline, lull_ends] + ([closing_ends] if closing_ends is not None else [])
+            waits = [deadline, self._lull_ends()]
+            waits += [closing_ends] if closing_ends is not None else []
             try:
                 event = await self._stream.next_any(min(waits))
             except TimeoutError:
@@ -157,8 +162,16 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
                 if now >= deadline:
                     self._ended_by = "max_duration"
                     break
-                if self._stream.last_activity + simulation.max_silence_s > now:
+                if self._lull_ends() > now:
                     continue
+                if self._stream.persona_asked_at is not None:
+                    self._ended_by = "error"
+                    failures.append(
+                        self._harness_failure(
+                            f"the persona's LLM gave no reply within {PERSONA_REPLY_TIMEOUT_S:g}s"
+                        )
+                    )
+                    break
                 self._ended_by = "silence"
                 break
             self._observe_new_events()
@@ -196,8 +209,10 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
                     self._ended_by = "end_call"
         self._ended_at = self._stream.elapsed()
         # The persona has said its last word either way: nothing the bot says
-        # from here on gets an answer.
+        # from here on gets an answer, and a reply still being written never
+        # goes out.
         await self._client.hang_up()
+        await self._client.cut_off_persona()
         self._duration_s = round(time.monotonic() - started, 3)
         self._trace.log(f"persona: ended by {self._ended_by} after {self._turns} turn(s)")
         if self._ended_by == "bot":
@@ -300,6 +315,12 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
             if message["role"] == "tool_call":
                 lines.extend(EvalSimulationJudge.call_lines(message))
         return lines
+
+    def _lull_ends(self) -> float:
+        """When a lull ends the run: the persona's reply timeout while it owes one, else the silence cap."""
+        if self._stream.persona_asked_at is not None:
+            return self._stream.persona_asked_at + PERSONA_REPLY_TIMEOUT_S
+        return self._stream.last_activity + self._simulation.max_silence_s
 
     def _closing_reply_deadline(self, bot_hears_persona: bool) -> float:
         """When the closing reply wait runs out: never while either side is speaking."""

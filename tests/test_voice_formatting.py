@@ -493,6 +493,18 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await transform("0.25%", "*"), "zero point two five percent")
         self.assertEqual(await transform("50%", "*"), "fifty percent")
 
+    async def test_decimal_without_leading_zero(self):
+        # ".5%" is "0.5%", not a stray dot in front of "five percent".
+        self.assertEqual(
+            await expand_percentages()("a .5% fee", "*"), "a zero point five percent fee"
+        )
+        self.assertEqual(
+            await expand_percentages()("up .25 %", "*"), "up zero point two five percent"
+        )
+        self.assertEqual(await expand_percentages()("-.5%", "*"), "minus zero point five percent")
+        transform = expand_percentages(read_trailing_zeros=True)
+        self.assertEqual(await transform(".50%", "*"), "zero point five zero percent")
+
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
     async def test_degrees(self):
@@ -677,6 +689,17 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("Add 200g of flour", "*"), "Add 200 grams of flour")
         self.assertEqual(await expand_units("Buy 2L of milk", "*"), "Buy 2 liters of milk")
 
+    async def test_decimal_without_leading_zero(self):
+        # ".1km" is "0.1km": a decimal, so the unit takes the plural.
+        cases = {
+            "only .1km left": "only 0.1 kilometers left",
+            ".5 kg of flour": "0.5 kilograms of flour",
+            "-.5°C": "minus 0.5 degrees Celsius",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), expected)
+
 
 class TestExpandUnitsSingular(unittest.IsolatedAsyncioTestCase):
     """A quantity of exactly one takes the singular form of the unit."""
@@ -774,6 +797,20 @@ class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("1 hr", "*"), "1 hour")
         self.assertEqual(await expand_units("5 Mins", "*"), "5 minutes")
         self.assertEqual(await expand_units("2.5 hrs", "*"), "2.5 hours")
+
+    async def test_all_caps_time_abbreviations_left_as_acronyms(self):
+        for text in (
+            "Please see the Q3 HR report.",
+            "Call our 24/7 HR helpline.",
+            "Read the 2024 SEC filing.",
+            "the 2025 MIN number",
+            "Open 24 HRS",
+            "Wait 10 MINS",
+            "5 SECS",
+            "30 SEC/MIN",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), text)
 
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
@@ -1138,6 +1175,69 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "ten dollars to twenty dollars or 5 to ten percent",
         )
 
+    async def test_range_with_one_symbol(self):
+        cases = {
+            "$10-20": "ten dollars to twenty dollars",
+            "€5–8 each": "five euros to eight euros each",
+            "$1.50-2.50": "one dollar and fifty cents to two dollars and fifty cents",
+            "$5M-10M": "five million dollars to ten million dollars",
+            "$500k-1M": "five hundred thousand dollars to one million dollars",
+            # A scale written once applies to both amounts.
+            "$20-30 million": "twenty million dollars to thirty million dollars",
+            "$2-3bn": "two billion dollars to three billion dollars",
+            "₹2-3 lakh crore": "two lakh crore rupees to three lakh crore rupees",
+            "Rs 10-20": "ten rupees to twenty rupees",
+            # The second number is not a price.
+            "$10-20%": "ten dollars-20%",
+            "$50-3-day pass": "fifty dollars-3-day pass",
+            "$5–30–day pass": "five dollars–30–day pass",
+            "$3-4 million-a-year": "three dollars-4 million-a-year",
+            "$99-12 month plan": "ninety-nine dollars-12 month plan",
+            "$50 - 2 nights": "fifty dollars - 2 nights",
+            "$100-2026-01-05": "one hundred dollars-2026-01-05",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter()("It costs $10-20 a month", "*"),
+            "It costs ten dollars to twenty dollars a month",
+        )
+
+    async def test_currency_codes(self):
+        # "Rs" is how Indian amounts are written when no symbol is available.
+        self.assertEqual(await expand_currency("Rs 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs. 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs.500", "*"), "five hundred rupees")
+
+    async def test_currency_code_scales_and_subunits(self):
+        self.assertEqual(await expand_currency("Rs 2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("Rs 2.5 lakh", "*"), "two point five lakh rupees")
+        self.assertEqual(await expand_currency("Rs 42.50", "*"), "forty-two rupees and fifty paise")
+
+    async def test_currency_code_must_start_a_word(self):
+        # A code is case-sensitive and must not start inside a word: "RS232 port",
+        # "Audi RS3" and "cars" all keep their letters, not rupees.
+        for text in (
+            "cars 500",
+            "Mrs 500",
+            "Audi RS3 costs more",
+            "RS232 port",
+            "RS 500",
+            "rs 500",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), text)
+
+    async def test_currency_code_range_and_minus(self):
+        self.assertEqual(await expand_currency("Rs 10-Rs 20", "*"), "ten rupees to twenty rupees")
+        self.assertEqual(await expand_currency("-Rs 5", "*"), "minus five rupees")
+        self.assertEqual(await expand_currency("-Rs 500", "*"), "minus five hundred rupees")
+        # A code that only starts a word ("-Rsvp") or the wrong case ("-RS") is not a
+        # negative amount.
+        self.assertEqual(await expand_currency("-Rsvp now", "*"), "-Rsvp now")
+        self.assertEqual(await expand_currency("-RS 500", "*"), "-RS 500")
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):
@@ -1254,6 +1354,32 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_indian_digit_grouping(self):
+        # Indian lakh/crore grouping (2-digit groups before the last 3 digits) must
+        # be read as a single quantity, matching expand_currency, rather than split
+        # at the first comma ("1,00,000" -> "one,zero").
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "1,00,000 people": "one hundred thousand people",
+            "2,50,000": "two hundred and fifty thousand",
+            "2,50,000.50": "two hundred and fifty thousand point five zero",
+            "10,00,000": "one million",
+            "1,23,45,678": (
+                "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight"
+            ),
+            "-1,00,000": "minus one hundred thousand",
+            "1, 20, 300": "one, twenty, three hundred",
+            "1,2,3": "one,two,three",
+            "10,20,30": "ten,twenty,thirty",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter(expand_numbers=True)("Population is 1,00,000.", "*"),
+            "Population is one hundred thousand.",
+        )
+
     async def test_cutoff_is_inclusive(self):
         # The cutoff uses `>` not `>=`, so a number equal to it is still expanded.
         result = await expand_numbers(digit_cutoff=2025)("2025", "*")
@@ -1342,6 +1468,21 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_decimal_without_leading_zero(self):
+        # ".5" is "0.5": the fraction is read as a decimal, not left behind a stray dot.
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "a .5 chance": "a zero point five chance",
+            "a rate of .25": "a rate of zero point two five",
+            "(.75)": "(zero point seven five)",
+            "-.5": "minus zero point five",
+            # A dotted sequence is still left whole.
+            "version 1.2.3": "version 1.2.3",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
 
 class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
     """``expand_units`` and ``expand_numbers`` have to agree on decimal quantities.
@@ -1371,6 +1512,7 @@ class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
             "2.0km left": "two point zero kilometers left",
             "1.5km left": "one point five kilometers left",
             "1.0hz tone": "one point zero hertz tone",
+            ".1km left": "zero point one kilometers left",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):

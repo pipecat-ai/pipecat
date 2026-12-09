@@ -635,7 +635,7 @@ class TestRunnerRun(unittest.TestCase):
             output = self._capture_startup_message(args)
 
         self.assertIn(
-            "   → Mobile: pipecat://connect?url=http://192.168.1.20:7860&transport=smallwebrtc\n",
+            "   → Mobile: pipecat://connect?url=http://192.168.1.20:7860\n",
             output,
         )
         self.assertIn("▄", output)
@@ -655,13 +655,13 @@ class TestRunnerRun(unittest.TestCase):
 
         self.assertIn("   → Mobile: pipecat://connect?url=http://10.0.0.5:7860\n", output)
 
-    def test_startup_message_daily_mobile_link_names_daily(self):
+    def test_startup_message_daily_mobile_link_names_no_transport(self):
         args = argparse.Namespace(transport="daily", host="192.168.1.20", port=7860, dialin=False)
 
         with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
             output = self._capture_startup_message(args)
 
-        self.assertIn("&transport=daily\n", output)
+        self.assertIn("   → Mobile: pipecat://connect?url=http://192.168.1.20:7860\n", output)
 
     def test_startup_message_telephony_keeps_provider_endpoint_details(self):
         args = argparse.Namespace(
@@ -1285,6 +1285,55 @@ class TestDeprecatedEvalTransportOption(unittest.TestCase):
 
         uvicorn_run.assert_called_once()
         self.assertIsNone(configure.call_args.args[0].transport)
+
+
+class TestRunnerOutputEncoding(unittest.TestCase):
+    """The runner's startup output survives streams that can't encode it (Windows redirects)."""
+
+    def test_main_prints_startup_output_to_a_cp1252_stdout(self):
+        from pipecat.runner import run
+
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="backslashreplace")
+        with (
+            patch.object(sys, "argv", ["bot.py"]),
+            patch.object(sys, "stdout", stdout),
+            patch.object(sys, "stderr", stderr),
+            patch.object(run, "_configure_server_app"),
+            patch.object(run.uvicorn, "run"),
+        ):
+            run.main()
+
+        stdout.flush()
+        output = stdout.buffer.getvalue().decode("utf-8")
+        self.assertIn("ᓚᘏᗢ PIPECAT DEVELOPMENT RUNNER", output)
+        self.assertIn("🚀 Bot ready!", output)
+        self.assertEqual(stderr.encoding, "utf-8")
+        self.assertEqual(stderr.errors, "backslashreplace")
+
+    def test_utf8_streams_are_left_alone(self):
+        from pipecat.runner import run
+
+        class RecordingWrapper(io.TextIOWrapper):
+            reconfigured = False
+
+            def reconfigure(self, **kwargs):
+                self.reconfigured = True
+                super().reconfigure(**kwargs)
+
+        stdout = RecordingWrapper(io.BytesIO(), encoding="utf-8", errors="replace")
+        stderr = RecordingWrapper(io.BytesIO(), encoding="UTF8")
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            run._ensure_utf8_output()
+
+        self.assertFalse(stdout.reconfigured)
+        self.assertFalse(stderr.reconfigured)
+
+    def test_streams_that_are_not_text_wrappers_are_skipped(self):
+        from pipecat.runner import run
+
+        with patch.object(sys, "stdout", None), patch.object(sys, "stderr", io.StringIO()):
+            run._ensure_utf8_output()
 
 
 class TestAllowedOriginsUtil(unittest.TestCase):

@@ -59,8 +59,12 @@ def test_sarvam_llm_constructor_rejects_unsupported_model():
     "model",
     [
         "deepseekv4.1-flash",
+        "deepseekv4.1-flash-1017",
+        "deepseekv4.1-flash-1017-interactive",
         "gemma4",
         "glm5.3",
+        "glm5.3-flash",
+        "qwen38-27b",
         "sarvam-105b",
         "sarvam-105b-conversations",
     ],
@@ -85,8 +89,12 @@ def test_sarvam_llm_default_model_is_sarvam_105b():
     [
         ("sarvam-105b", "https://api.sarvam.ai/v2"),
         ("deepseekv4.1-flash", "https://api.sarvam.ai/v2"),
+        ("deepseekv4.1-flash-1017", "https://api.sarvam.ai/v2"),
+        ("deepseekv4.1-flash-1017-interactive", "https://api.sarvam.ai/v2"),
         ("gemma4", "https://api.sarvam.ai/v2"),
         ("glm5.3", "https://api.sarvam.ai/v2"),
+        ("glm5.3-flash", "https://api.sarvam.ai/v2"),
+        ("qwen38-27b", "https://api.sarvam.ai/v2"),
         ("sarvam-105b-conversations", "https://api.sarvam.ai/v1"),
     ],
 )
@@ -418,11 +426,12 @@ async def test_sarvam_llm_rejects_image_input_on_non_vision_model():
     assert "does not support image input" in pushed_errors[0]
 
 
-def test_sarvam_llm_accepts_image_input_on_gemma4():
+@pytest.mark.parametrize("model", ["gemma4", "qwen38-27b"])
+def test_sarvam_llm_accepts_image_input_on_vision_models(model):
     with patch.object(SarvamLLMService, "create_client"):
         service = SarvamLLMService(
             api_key="test-key",
-            settings=SarvamLLMService.Settings(model="gemma4"),
+            settings=SarvamLLMService.Settings(model=model),
         )
 
     invocation = OpenAILLMInvocationParams(
@@ -445,7 +454,7 @@ def test_sarvam_llm_accepts_image_input_on_gemma4():
         tool_choice=OPENAI_NOT_GIVEN,
     )
     built_params = service.build_chat_completion_params(invocation)
-    assert built_params["model"] == "gemma4"
+    assert built_params["model"] == model
 
 
 @pytest.mark.asyncio
@@ -1033,7 +1042,11 @@ def _thinking_service(base_url: str | None = None, **settings) -> SarvamLLMServi
     [
         ("gemma4", "none"),
         ("deepseekv4.1-flash", "none"),
+        ("deepseekv4.1-flash-1017", "none"),
+        ("deepseekv4.1-flash-1017-interactive", "none"),
         ("glm5.3", "low"),
+        ("glm5.3-flash", "low"),
+        ("qwen38-27b", "none"),
     ],
 )
 def test_sarvam_llm_sends_the_lowest_reasoning_setting_by_default(model, effort):

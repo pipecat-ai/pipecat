@@ -1,0 +1,1 @@
+- `OpenAIResponsesLLMService` and `OpenAIResponsesHttpLLMService` now send `reasoning.effort="low"`, the lowest effort these models accept, for OpenAI's healthcare model configurations (`gpt-6-astra-healthcare`, `gpt-6.1-sol-healthcare`, `gpt-6.2-astra-healthcare`, `gpt-6.2-sol-healthcare`).

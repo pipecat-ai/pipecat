@@ -380,10 +380,15 @@ class _Discard(FrameProcessor):
 class _FakeClient:
     def __init__(self, stream: EvalEventStream):
         self.hung_up = False
+        # Whether the run's end found a persona reply still owed, to cut off.
+        self.cut_off = False
         self._stream = stream
 
     async def hang_up(self):
         self.hung_up = True
+
+    async def cut_off_persona(self):
+        self.cut_off = self._stream.persona_asked_at is not None
 
     async def report_end_call(self, event: dict):
         await self._stream.append(event)
@@ -1461,6 +1466,44 @@ class TestSimulationEarlyEndings(unittest.IsolatedAsyncioTestCase):
         await task
         result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
         self.assertEqual(result.ended_by, "end_call")
+
+    async def test_waiting_on_the_persona_is_not_silence(self):
+        driver, stream, llm, client = _driver(
+            _simulation(max_silence_s=0.05, max_duration_s=5.0), _FakeConversationJudge(["yes"])
+        )
+
+        async def conversation():
+            await stream.append({"type": "llm_response", "text": "Berlin."})
+            # The persona's LLM takes longer than the silence cap to answer.
+            stream.persona_asked()
+            await asyncio.sleep(0.2)
+            stream.persona_answered()
+            await _end_call(llm, success=True, reason="done")
+
+        task = asyncio.create_task(conversation())
+        await driver.run()
+        await task
+        result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
+        self.assertEqual(result.ended_by, "end_call")
+        self.assertFalse(client.cut_off)
+
+    async def test_a_persona_reply_that_never_comes_is_the_runs_error(self):
+        driver, stream, _, client = _driver(
+            _simulation(max_silence_s=0.05, max_duration_s=5.0), _FakeConversationJudge(["yes"])
+        )
+        stream.persona_asked()
+        with patch("pipecat.evals.simulation_driver.PERSONA_REPLY_TIMEOUT_S", 0.2):
+            failures = await driver.run()
+        self.assertEqual(
+            [(f.kind, f.reason) for f in failures],
+            [("error", "the persona's LLM gave no reply within 0.2s")],
+        )
+        # The reply is cut off, so it can't reach the bot once it comes.
+        self.assertTrue(client.hung_up)
+        self.assertTrue(client.cut_off)
+        result = driver.result(failures=failures, duration_ms=0, events_seen=[], debug_log=[])
+        self.assertEqual(result.ended_by, "error")
+        self.assertFalse(result.passed)
 
     async def test_a_harness_pipeline_error_is_the_runs_error(self):
         driver, stream, _, client = _driver(_simulation(), _FakeConversationJudge(["yes"]))

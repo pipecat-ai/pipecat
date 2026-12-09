@@ -44,6 +44,7 @@ from pipecat.services.stt_latency import ASSEMBLYAI_SYNC_TTFS_P99, ASSEMBLYAI_TT
 from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
@@ -52,6 +53,7 @@ from .models import (
     AssemblyAIConnectionParams,
     BaseMessage,
     BeginMessage,
+    ErrorMessage,
     SpeakerRevisionMessage,
     SpeechStartedMessage,
     TerminationMessage,
@@ -100,6 +102,16 @@ UNASSIGNED_SPEAKER_LABELS = frozenset({"PENDING", "UNKNOWN"})
 # rejects a longer list with error 3006 and closes the session. The Sync API sets
 # no such limit, so it prepares its codes without a cap.
 MAX_LANGUAGE_CODES = 10
+
+# Categories of the codes an Error message carries; any other code is UNKNOWN.
+# 3006 and 3007 reject the session's own settings or audio, so they recur on
+# every reconnect until the configuration changes.
+ERROR_CODE_CATEGORIES = {
+    1008: ErrorCategory.AUTHENTICATION,
+    3006: ErrorCategory.INVALID_REQUEST,
+    3007: ErrorCategory.INVALID_REQUEST,
+    3009: ErrorCategory.RATE_LIMIT,
+}
 
 
 def is_u3_pro_model(model: str | None | NotGiven) -> bool:
@@ -1293,6 +1305,8 @@ class AssemblyAISTTService(WebsocketSTTService):
             return TerminationMessage.model_validate(message)
         elif msg_type == "SpeakerRevision":
             return SpeakerRevisionMessage.model_validate(message)
+        elif msg_type == "Error":
+            return ErrorMessage.model_validate(message)
         else:
             raise ValueError(f"Unknown message type: {msg_type}")
 
@@ -1316,8 +1330,22 @@ class AssemblyAISTTService(WebsocketSTTService):
                 # labels they were sent with.
                 turns = [revision.get("turn_order") for revision in parsed_message.revisions]
                 logger.debug(f"{self} speaker labels revised for turns {turns}")
+            elif isinstance(parsed_message, ErrorMessage):
+                await self._handle_error(parsed_message)
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
+
+    async def _handle_error(self, message: ErrorMessage):
+        """Report an Error message from AssemblyAI, categorized by its code."""
+        code = message.error_code
+        label = ""
+        category = ErrorCategory.UNKNOWN
+        if code is not None:
+            label = f" [{code}]"
+            category = ERROR_CODE_CATEGORIES.get(code, ErrorCategory.UNKNOWN)
+        await self.push_error(
+            error_msg=f"AssemblyAI STT error{label}: {message.error}", category=category
+        )
 
     async def _handle_speech_started(self, message: SpeechStartedMessage):
         """Handle SpeechStarted event — fast barge-in for AssemblyAI turn detection.

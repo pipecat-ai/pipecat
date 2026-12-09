@@ -1805,9 +1805,14 @@ class FunctionCallsStartedFrame(SystemFrame):
 
     Parameters:
         function_calls: Sequence of function calls that will be executed.
+        group_id: Identifier shared by the calls of one LLM response when
+            they run as a group, so the aggregator can tell which calls it
+            must wait for before running inference, even before their
+            in-progress frames arrive.
     """
 
     function_calls: Sequence[FunctionCallFromLLM]
+    group_id: str | None = None
 
 
 @dataclass

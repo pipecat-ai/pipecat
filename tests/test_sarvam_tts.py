@@ -92,6 +92,112 @@ async def _synthesize(service: SarvamHttpTTSService) -> dict:
     return service._session.payloads[-1]
 
 
+def test_websocket_service_defaults_to_v4_flash():
+    service = SarvamTTSService(api_key="test-key")
+
+    assert service._settings.model == V4_FLASH
+    assert _url_model(service) == V4_FLASH
+    assert service._settings.voice == "shubh_en_narration_gentle"
+
+
+def test_http_service_defaults_to_v4_flash():
+    service = SarvamHttpTTSService(api_key="test-key", aiohttp_session=_FakeSession())  # type: ignore[arg-type]
+
+    assert service._settings.model == V4_FLASH
+    assert service._settings.voice == "shubh_en_narration_gentle"
+
+
+def test_bulbul_v3_keeps_its_own_default_voice():
+    service = SarvamTTSService(
+        api_key="test-key", settings=SarvamTTSService.Settings(model="bulbul:v3")
+    )
+
+    assert service._settings.voice == "shubh"
+
+
+@pytest.fixture
+def warnings():
+    """Collect loguru warnings."""
+    from loguru import logger
+
+    messages = []
+    handler_id = logger.add(messages.append, level="WARNING", format="{message}")
+    yield messages
+    logger.remove(handler_id)
+
+
+def _http(**kwargs) -> SarvamHttpTTSService:
+    return SarvamHttpTTSService(api_key="test-key", aiohttp_session=_FakeSession(), **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        # As `pipecat init` generates it: `voice=os.getenv("SARVAM_VOICE_ID")`, no model.
+        lambda: SarvamTTSService(
+            api_key="test-key", settings=SarvamTTSService.Settings(voice="priya")
+        ),
+        lambda: _http(settings=SarvamHttpTTSService.Settings(voice="priya")),
+        lambda: SarvamTTSService(api_key="test-key", voice_id="priya"),
+        lambda: _http(voice_id="priya"),
+    ],
+    ids=["websocket", "http", "websocket-voice_id", "http-voice_id"],
+)
+def test_a_v3_voice_without_a_model_stays_on_v3(build, warnings):
+    """v4-flash refuses every v3 voice, so the old default model is kept."""
+    service = build()
+
+    assert service._settings.model == "bulbul:v3"
+    assert service._settings.voice == "priya"
+    assert service._config.supports_temperature is True
+    assert service._init_sample_rate == 24000
+    if isinstance(service, SarvamTTSService):
+        assert _url_model(service) == "bulbul:v3"
+    assert any("'priya'" in m and 'model="bulbul:v3"' in m for m in warnings)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: SarvamTTSService(
+            api_key="test-key", settings=SarvamTTSService.Settings(model=V4_FLASH, voice="priya")
+        ),
+        lambda: _http(settings=SarvamHttpTTSService.Settings(model=V4_FLASH, voice="priya")),
+        lambda: SarvamTTSService(api_key="test-key", model=V4_FLASH, voice_id="priya"),
+    ],
+    ids=["websocket", "http", "websocket-deprecated-model"],
+)
+def test_an_explicit_model_with_a_v3_voice_is_left_alone(build, warnings):
+    service = build()
+
+    assert service._settings.model == V4_FLASH
+    assert service._settings.voice == "priya"
+    assert not any("bulbul:v3 voice" in m for m in warnings)
+
+
+def test_a_v4_flash_voice_without_a_model_uses_v4_flash(warnings):
+    service = SarvamTTSService(
+        api_key="test-key", settings=SarvamTTSService.Settings(voice="ritu_hi_edtech")
+    )
+
+    assert service._settings.model == V4_FLASH
+    assert _url_model(service) == V4_FLASH
+    assert not any("bulbul:v3 voice" in m for m in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_v3_voice_on_v4_flash_is_left_to_the_api(warnings):
+    """Sarvam rejects the voice with a 400 that names it, so Pipecat neither switches nor warns."""
+    service = _service()
+    service._websocket = _FakeWebsocket()
+
+    await service._update_settings(SarvamTTSService.Settings(voice="priya"))
+
+    assert service._settings.model == V4_FLASH
+    assert _sent_config(service)["speaker"] == "priya"
+    assert not any("bulbul:v3 voice" in m for m in warnings)
+
+
 def test_v4_flash_defaults():
     """The service has to land on the same speaker and rate the API defaults to."""
     service = _service()
@@ -102,9 +208,10 @@ def test_v4_flash_defaults():
 
 
 @pytest.mark.asyncio
-async def test_v4_flash_sends_pitch_and_loudness():
-    """v4-flash applies both; the v3 models ignore them."""
-    service = _service(pitch=0.3, loudness=1.5, pace=1.2)
+@pytest.mark.parametrize("model", ["bulbul:v3", V4_FLASH])
+async def test_both_models_send_every_voice_control(model):
+    """Sarvam takes pace, pitch, loudness and temperature on v3 and v4-flash alike."""
+    service = _service(model=model, voice=None, pitch=0.3, loudness=1.5, pace=1.2, temperature=0.9)
     service._websocket = _FakeWebsocket()
 
     await service._send_config()
@@ -113,28 +220,17 @@ async def test_v4_flash_sends_pitch_and_loudness():
     assert config["pitch"] == 0.3
     assert config["loudness"] == 1.5
     assert config["pace"] == 1.2
+    assert config["temperature"] == 0.9
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("temperature", [0.6, 0.9])
-async def test_v4_flash_drops_temperature(temperature):
-    """The API pins it to 0.6, so sending any value would only mislead."""
-    service = _service(temperature=temperature)
-    service._websocket = _FakeWebsocket()
-
-    await service._send_config()
-
-    assert "temperature" not in _sent_config(service)
-
-
-@pytest.mark.asyncio
-async def test_v4_flash_drops_a_runtime_temperature_update():
+async def test_a_runtime_temperature_update_reaches_v4_flash():
     service = _service()
     service._websocket = _FakeWebsocket()
 
     await service._update_settings(SarvamTTSService.Settings(temperature=0.9))
 
-    assert "temperature" not in _sent_config(service)
+    assert _sent_config(service)["temperature"] == 0.9
 
 
 def test_v4_flash_clamps_pace_to_its_own_range():
@@ -190,7 +286,7 @@ async def test_an_unsupported_model_update_is_ignored(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_http_payload_carries_only_the_parameters_v4_flash_supports():
+async def test_http_payload_carries_every_voice_control():
     session = _FakeSession()
     service = _http_service(session, pitch=0.3, loudness=1.5, temperature=0.9)
 
@@ -200,7 +296,7 @@ async def test_http_payload_carries_only_the_parameters_v4_flash_supports():
     assert payload["speaker"] == "shubh_en_narration_gentle"
     assert payload["pitch"] == 0.3
     assert payload["loudness"] == 1.5
-    assert "temperature" not in payload
+    assert payload["temperature"] == 0.9
 
 
 @pytest.mark.asyncio
@@ -217,7 +313,6 @@ async def test_switching_the_http_service_to_v4_flash_takes_its_capabilities():
     assert payload["model"] == V4_FLASH
     assert payload["speaker"] == "shubh_en_narration_gentle"
     assert payload["pitch"] == 0.3
-    assert "temperature" not in payload
 
 
 class _ErroringWebsocket(_FakeWebsocket):

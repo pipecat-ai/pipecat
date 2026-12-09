@@ -27,7 +27,7 @@ CAPABILITIES = ExpressionCapabilities(
 )
 
 
-EXPRESSIVE = PipelineParams(enable_expressive_conversation=True)
+EXPRESSIVE = PipelineParams(enable_expressive_conversation=True, enable_metrics=False)
 
 
 class DeclaringAdapter(BaseExpressionAdapter):
