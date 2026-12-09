@@ -689,6 +689,25 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("Add 200g of flour", "*"), "Add 200 grams of flour")
         self.assertEqual(await expand_units("Buy 2L of milk", "*"), "Buy 2 liters of milk")
 
+    async def test_amount_of_money_is_not_a_quantity(self):
+        # The number after a currency symbol or code is a price, so a unit written
+        # straight after it is not read ("$5 centimeters").
+        cases = {
+            "It was $5cm.": "It was $5cm.",
+            "It was $5kg.": "It was $5kg.",
+            "It was $5GB.": "It was $5GB.",
+            "US$5kg": "US$5kg",
+            "Rs 5ml": "Rs 5ml",
+            "$15mm": "$15mm",
+            "$1.5km": "$1.5km",
+            # A quantity elsewhere in the sentence is still read.
+            "$10 for 5kg": "$10 for 5 kilograms",
+            "5mm screw for $2": "5 millimeters screw for $2",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), expected)
+
     async def test_decimal_without_leading_zero(self):
         # ".1km" is "0.1km": a decimal, so the unit takes the plural.
         cases = {
@@ -1111,6 +1130,22 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_indian_scale_abbreviation(self):
         self.assertEqual(await expand_currency("₹1.5cr", "*"), "one point five crore rupees")
+        # "L" is lakh after an amount, the short form of "₹5 lakh".
+        self.assertEqual(await expand_currency("₹5L", "*"), "five lakh rupees")
+        self.assertEqual(await expand_currency("Rs 2.5L", "*"), "two point five lakh rupees")
+
+    async def test_mm_is_million_after_an_amount(self):
+        # "MM" is finance shorthand for million; in the full formatter it used to be
+        # left for expand_units to read as millimeters.
+        cases = {
+            "We raised $5MM.": "We raised five million dollars.",
+            "Revenue was $3.4MM in Q2.": "Revenue was three point four million dollars in Q2.",
+            "It sold for £5MM.": "It sold for five million pounds.",
+            "The salary is ₹5L.": "The salary is five lakh rupees.",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await VoiceFormatter()(text, "*"), expected)
 
     async def test_stacked_scale_words(self):
         # Large Indian amounts stack scales: a lakh crore is 10^12.
