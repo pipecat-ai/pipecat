@@ -353,21 +353,37 @@ class MCPClient(BaseObject):
         """Open the session, with the lifecycle lock held."""
         if self._active_session:
             return
-        self._closing = asyncio.Event()
+        closing = asyncio.Event()
+        self._closing = closing
         ready: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._session_task = asyncio.create_task(
-            self._run_session(ready, self._closing), name=f"{self}::session"
-        )
+        task = asyncio.create_task(self._run_session(ready, closing), name=f"{self}::session")
+        self._session_task = task
         try:
             await ready  # resolves once connected; re-raises a connect failure
         except BaseException:
-            task, self._session_task = self._session_task, None  # retry cleanly later
-            # Cancellation reaches us as a cancelled `ready`. A session that
-            # connected releases itself. One still waiting on an unresponsive
-            # server holds the transport until this task is cancelled, and
-            # nothing else can reach this task once the handle is dropped.
-            if ready.cancelled() and self._active_session is None:
-                task.cancel()
+            if ready.done() and not ready.cancelled() and ready.exception() is None:
+                # Cancellation arrived after _run_session resolved `ready` and
+                # parked on `closing.wait()`. Signal teardown and wait on the
+                # owner task, preserving `self._session_task` if interrupted so
+                # a subsequent close() can still drain it.
+                closing.set()
+                try:
+                    await asyncio.shield(task)
+                except Exception as close_error:
+                    logger.error(
+                        f"{self}: MCP session close failed after start cancellation: {close_error}"
+                    )
+                finally:
+                    if task.done():
+                        self._session_task = None
+            else:
+                self._session_task = None  # retry cleanly later
+                # Cancellation reaches us as a cancelled `ready`. A session that
+                # connected releases itself. One still waiting on an unresponsive
+                # server holds the transport until this task is cancelled, and
+                # nothing else can reach this task once the handle is dropped.
+                if ready.cancelled() and self._active_session is None:
+                    task.cancel()
             raise
 
     async def _run_session(self, ready: asyncio.Future, closing: asyncio.Event) -> None:
