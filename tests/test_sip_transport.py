@@ -17,6 +17,7 @@ import pytest
 # isn't installed, matching CI environments that don't pull it.
 pytest.importorskip("baresip")
 
+from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
     ClientConnectedFrame,
     ErrorFrame,
@@ -580,6 +581,365 @@ async def test_sip_attended_transfer_setup_failure_leaves_active_call_alone():
     consult.disconnect.assert_awaited_once()
 
 
+TRANSFER_EVENTS = ["on_attended_transfer_answered", "on_attended_transfer_failed"]
+AGENT_PAYLOAD = {
+    "sessionId": "8",
+    "sipCallId": "agent-abc",
+    "direction": "out",
+    "origin": "sip:1001@example.com",
+    "destination": "sip:9196@example.com",
+}
+
+
+async def _started_transfer(**settings):
+    """A transport in a call, with a steered attended transfer started."""
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.flush_tx = Mock()
+    connection.attended_transfer = AsyncMock()
+    connection.resume = AsyncMock()
+    consult = _fake_consult()
+    connection.consult_connection = Mock(return_value=consult)
+    events = record_events(transport, TRANSFER_EVENTS)
+    settings = {"toEndPoint": "sip:9196@example.com", **settings}
+    assert await transport.sip_start_attended_transfer(settings) is None
+    return transport, connection, consult, events
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_calls_the_target_and_stays_with_the_caller():
+    headers = {"X-Case": "1234"}
+    transport, connection, consult, events = await _started_transfer(sipHeaders=headers)
+
+    consult.connect.assert_awaited_once()
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=headers)
+    consult.wait_established.assert_not_awaited()  # returns while the target rings
+    assert transport._media_connection() is connection
+    assert events == []
+
+    # One transfer at a time, whichever form asks.
+    busy = "an attended transfer is already in progress"
+    assert await transport.sip_start_attended_transfer({"toEndPoint": "sip:1@x.com"}) == busy
+    assert await transport.sip_attended_transfer({"toEndPoint": "sip:1@x.com"}) == busy
+    connection.consult_connection.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_refuses_bad_settings_before_calling():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.consult_connection = Mock()
+
+    start = transport.sip_start_attended_transfer
+    assert await start({}) == "Can't transfer SIP call if 'toEndPoint' is not set"
+    assert await start({"sessionId": "999", "toEndPoint": "sip:1@x.com"}) == "no such session"
+    error = await start({"toEndPoint": "sip:1@x.com", "sipHeaders": {"X-Case": "1\r\n2"}})
+    assert "single line of text" in error
+    connection.consult_connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_reports_a_call_that_cannot_be_placed():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    consult = _fake_consult()
+    consult.dial = AsyncMock(side_effect=RuntimeError("not connected"))
+    connection.consult_connection = Mock(return_value=consult)
+
+    error = await transport.sip_start_attended_transfer({"toEndPoint": "sip:9196@example.com"})
+
+    assert "not connected" in error
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_answered_is_reported_once():
+    transport, connection, consult, events = await _started_transfer()
+
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    await settle()
+
+    expected = {"sessionId": "8", "sipCallId": "agent-abc", "destination": "sip:9196@example.com"}
+    assert events == [("on_attended_transfer_answered", (expected,))]
+    assert transport._media_connection() is connection  # the bot chooses when to move
+
+
+@pytest.mark.asyncio
+async def test_brief_attended_transfer_moves_the_pipeline_to_the_target():
+    transport, connection, consult, events = await _started_transfer()
+
+    # Valid before the target answers.
+    assert await transport.sip_brief_attended_transfer() is None
+    assert transport._media_connection() is consult
+    assert transport._unheard_connection() is connection
+    connection.flush_tx.assert_called_once()  # speech queued for the caller is dropped
+
+    assert await transport.sip_brief_attended_transfer() is None  # already there
+    connection.flush_tx.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_steps_need_a_transfer_in_progress():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+
+    none = "no attended transfer is in progress"
+    assert await transport.sip_brief_attended_transfer() == none
+    assert await transport.sip_complete_attended_transfer() == none
+    assert await transport.sip_cancel_attended_transfer() == none
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_connects_the_caller_and_the_target():
+    transport, connection, consult, events = await _started_transfer()
+
+    # Not before the target has answered.
+    assert (
+        await transport.sip_complete_attended_transfer() == "the transfer target has not answered"
+    )
+    connection.attended_transfer.assert_not_awaited()
+
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    await transport.sip_brief_attended_transfer()
+
+    async def splice(agent):
+        # The target's call closes by protocol while the splice runs.
+        await transport._on_agent_closed(consult, {**AGENT_PAYLOAD, "reason": "replaced"})
+
+    connection.attended_transfer = AsyncMock(side_effect=splice)
+    assert await transport.sip_complete_attended_transfer() is None
+    await settle()
+
+    consult.wait_established.assert_awaited_once()  # answered is not yet set up
+    connection.attended_transfer.assert_awaited_once_with(consult)
+    connection.resume.assert_not_awaited()
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+    assert transport._media_connection() is connection
+    assert [name for name, _ in events] == ["on_attended_transfer_answered"]
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_refused_returns_to_the_caller():
+    transport, connection, consult, events = await _started_transfer()
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    await transport.sip_brief_attended_transfer()
+    connection.attended_transfer = AsyncMock(side_effect=RuntimeError("501 Not implemented"))
+
+    error = await transport.sip_complete_attended_transfer()
+    await settle()
+
+    assert "501 Not implemented" in error
+    connection.resume.assert_awaited_once()  # the splice left the caller on hold
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+    assert transport._media_connection() is connection
+    # The returned error is the report; no event repeats it.
+    assert [name for name, _ in events] == ["on_attended_transfer_answered"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_attended_transfer_drops_the_target_and_returns_to_the_caller():
+    transport, connection, consult, events = await _started_transfer()
+    await transport.sip_brief_attended_transfer()
+
+    assert await transport.sip_cancel_attended_transfer() is None
+    # The target's call closes because this side hung up: not a failure.
+    await transport._on_agent_closed(consult, {**AGENT_PAYLOAD, "reason": "Rejected by user"})
+    await settle()
+
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+    assert transport._media_connection() is connection
+    assert events == []
+    # A new transfer can start.
+    assert await transport.sip_start_attended_transfer({"toEndPoint": "sip:1@x.com"}) is None
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_target_not_answering_is_reported():
+    transport, connection, consult, events = await _started_transfer()
+
+    failure = {"sessionId": "8", "error": "CallBusy", "message": "486 Busy Here"}
+    await transport._on_agent_failed(consult, failure)
+    # The stack reports the same call closing afterwards.
+    await transport._on_agent_closed(consult, {"sessionId": "8", "reason": "486 Busy Here"})
+    await settle()
+
+    expected = {"sessionId": "8", "errorMsg": "486 Busy Here"}
+    assert events == [("on_attended_transfer_failed", (expected,))]
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_target_hanging_up_returns_to_the_caller():
+    transport, connection, consult, events = await _started_transfer()
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    await transport.sip_brief_attended_transfer()
+
+    await transport._on_agent_closed(consult, {**AGENT_PAYLOAD, "reason": "Connection reset"})
+    await settle()
+
+    assert [name for name, _ in events] == [
+        "on_attended_transfer_answered",
+        "on_attended_transfer_failed",
+    ]
+    assert events[1][1][0]["errorMsg"] == "Connection reset"
+    assert transport._media_connection() is connection
+    consult.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_caller_hanging_up_ends_the_call_to_the_transfer_target():
+    transport, connection, consult, events = await _started_transfer()
+    await transport.sip_brief_attended_transfer()
+    stopped = record_events(transport, ["on_dialin_stopped"])
+
+    await transport._on_call_closed(connection, {**IN_PAYLOAD, "reason": "", "established": True})
+    await settle()
+
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+    assert events == []  # the caller's own close is the report
+    assert [name for name, _ in stopped] == ["on_dialin_stopped"]
+
+
+@pytest.mark.asyncio
+async def test_leaving_ends_an_attended_transfer_in_progress():
+    transport, connection, consult, events = await _started_transfer()
+
+    await transport._before_leave()
+
+    consult.disconnect.assert_awaited_once()
+    assert transport._agent is None
+
+
+@pytest.mark.asyncio
+async def test_hold_music_plays_only_while_the_pipeline_is_with_the_target():
+    transport, connection, consult, events = await _started_transfer()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    hold = transport._output.set_hold_music
+
+    hold.assert_not_awaited()  # the bot is still talking to the caller
+    await transport.sip_brief_attended_transfer()
+    hold.assert_awaited_once_with(True)
+
+    await transport.sip_cancel_attended_transfer()
+    assert [call.args for call in hold.await_args_list] == [(True,), (False,)]
+
+    # A transfer that ends before the pipeline moved never touched the music.
+    hold.reset_mock()
+    await transport.sip_start_attended_transfer({"toEndPoint": "sip:9196@example.com"})
+    await transport._on_agent_failed(consult, {"sessionId": "8", "message": "486 Busy Here"})
+    hold.assert_not_awaited()
+
+
+class _ToneMixer(BaseAudioMixer):
+    """A mixer whose sound is a constant sample, so its audio is recognisable."""
+
+    async def start(self, sample_rate: int):
+        self.sample_rate = sample_rate
+
+    async def stop(self):
+        self.sample_rate = None
+
+    async def process_frame(self, frame):
+        pass
+
+    async def mix(self, audio: bytes) -> bytes:
+        return b"\x07\x00" * (len(audio) // 2)
+
+
+def _hold_output(**info):
+    transport, connection = make_transport(hold_mixer=_ToneMixer())
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output._sample_rate = 8000
+    connection.write_audio = Mock(side_effect=lambda audio: len(audio))
+    # One pass of the sender, then the cancellation that ends it.
+    connection.audio_info = Mock(side_effect=[tx_info(**info), asyncio.CancelledError()])
+    return output, connection
+
+
+@pytest.mark.asyncio
+async def test_hold_music_tops_up_the_callers_transmit_buffer():
+    output, connection = _hold_output(tx_sample_rate=8000)
+
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+
+    # An empty buffer takes 80 ms: four 20 ms chunks of the mixer's sound.
+    assert [call.args[0] for call in connection.write_audio.call_args_list] == [
+        b"\x07\x00" * 160
+    ] * 4
+
+    # A buffer that is already full takes nothing.
+    output, connection = _hold_output(tx_sample_rate=8000, tx_buffered=1280)
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+    connection.write_audio.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_hold_music_is_converted_to_the_callers_rate_and_channels():
+    output, connection = _hold_output(tx_sample_rate=48000, tx_channels=2)
+
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+
+    written = b"".join(call.args[0] for call in connection.write_audio.call_args_list)
+    assert len(written) > 0 and len(written) % 4 == 0
+    samples = [written[i : i + 2] for i in range(0, len(written), 2)]
+    assert samples[0::2] == samples[1::2]  # mono upmixed to both channels
+
+
+@pytest.mark.asyncio
+async def test_hold_music_waits_for_a_call_that_can_take_audio():
+    output, connection = _hold_output(tx_ready=False)
+
+    with pytest.raises(asyncio.CancelledError):
+        await output._send_hold_music()
+
+    connection.write_audio.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_hold_music_starts_and_stops_the_sender():
+    transport, connection = make_transport(hold_mixer=_ToneMixer())
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.flush_tx = Mock()
+    sender = Mock()
+    output.create_task = Mock(return_value=sender)
+    output.cancel_task = AsyncMock()
+
+    # Not before the transport has started the mixer.
+    await output.set_hold_music(True)
+    output.create_task.assert_not_called()
+
+    output._hold_mixer_started = True
+    await output.set_hold_music(True)
+    await output.set_hold_music(True)
+    output.create_task.assert_called_once()
+    output.create_task.call_args.args[0].close()  # the coroutine the mock never ran
+
+    await output.set_hold_music(False)
+    await output.set_hold_music(False)
+    output.cancel_task.assert_awaited_once_with(sender)
+    connection.flush_tx.assert_called_once()  # music still queued is dropped
+
+    # No mixer: nothing to play.
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output.create_task = Mock()
+    await output.set_hold_music(True)
+    output.create_task.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_transfer_close_reports_transferred_reason():
     # A completed transfer closes the active call; the connection flags it from the
@@ -1024,6 +1384,73 @@ async def test_receive_audio_follows_a_change_of_the_call_rate():
     frames = [call.args[0] for call in input_transport.push_audio_frame.await_args_list]
     assert len(frames) == 2
     assert all(frame.sample_rate == 16000 and len(frame.audio) > 0 for frame in frames)
+
+
+def _agent_leg(transport, **info):
+    """Give the transport a second call, to a transfer target."""
+    agent = Mock()
+    agent.audio_info = Mock(return_value=SimpleNamespace(**info))
+    agent.read_audio = Mock(return_value=b"")
+    agent.write_audio = Mock(side_effect=lambda audio: len(audio))
+    transport._agent = agent
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_receive_audio_reads_the_call_the_pipeline_is_on():
+    from pipecat.transports.sip.transport import AUDIO_IN_DISCARD_BYTES, SIPInputTransport
+
+    transport, connection = make_transport()
+    input_transport = SIPInputTransport(transport, connection, transport._params)
+    input_transport._streaming = True
+    input_transport._sample_rate = 8000
+    input_transport.push_audio_frame = AsyncMock()
+    caller_info = SimpleNamespace(rx_sample_rate=8000, rx_channels=1)
+    connection.audio_info = Mock(return_value=caller_info)
+    agent = _agent_leg(transport, rx_sample_rate=8000, rx_channels=1)
+
+    # The pipeline is with the caller: the caller's audio is pushed and the
+    # target's is read and dropped.
+    connection.read_audio = Mock(side_effect=[b"\x01\x00" * 80, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+    assert input_transport.push_audio_frame.await_args.args[0].audio == b"\x01\x00" * 80
+    agent.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
+
+    # The pipeline is with the target: the other way round.
+    transport._on_agent_leg = True
+    input_transport.push_audio_frame.reset_mock()
+    connection.read_audio = Mock(return_value=b"\x01\x00" * 80)
+    agent.read_audio = Mock(side_effect=[b"\x02\x00" * 80, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+    assert input_transport.push_audio_frame.await_args.args[0].audio == b"\x02\x00" * 80
+    connection.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
+
+
+@pytest.mark.asyncio
+async def test_write_audio_frame_and_flush_go_to_the_call_the_pipeline_is_on():
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=8000))
+    connection.write_audio = Mock(side_effect=lambda audio: len(audio))
+    connection.flush_tx = Mock()
+    agent = _agent_leg(transport, **vars(tx_info(tx_sample_rate=8000)))
+    frame = OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=8000, num_channels=1)
+
+    assert await output.write_audio_frame(frame) is True
+    connection.write_audio.assert_called_once()
+    agent.write_audio.assert_not_called()
+
+    transport._on_agent_leg = True
+    assert await output.write_audio_frame(frame) is True
+    connection.write_audio.assert_called_once()
+    agent.write_audio.assert_called_once_with(b"\x00" * 320)
+
+    with patch.object(BaseOutputTransport, "process_frame", AsyncMock()):
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+    agent.flush_tx.assert_called_once()
+    connection.flush_tx.assert_not_called()
 
 
 @pytest.mark.asyncio

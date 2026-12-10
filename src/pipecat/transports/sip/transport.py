@@ -33,9 +33,10 @@ errors and warnings carry ``errorMsg``. Daily's ``provider`` and
 ``on_connected``, ``on_left``, ``on_before_leave``, ``on_error``,
 ``on_call_state_updated``. Methods: ``start_dialout``, ``stop_dialout``,
 ``send_dtmf``, ``sip_call_transfer``, ``sip_refer``, and the SIP-only
-``sip_attended_transfer`` and ``set_hangup_headers`` — all return
-``str | None`` errors and never raise. ``on_sip_info`` is a SIP-only event:
-a SIP INFO request the far end sent on the call.
+``sip_attended_transfer``, its steered form (below) and
+``set_hangup_headers`` — all return ``str | None`` errors and never
+raise. ``on_sip_info`` is a SIP-only event: a SIP INFO request the far
+end sent on the call.
 
 **Equivalent with deltas:** ``sip_refer`` sends a true SIP REFER, and
 takes Daily's ``sipHeaders`` to carry call context to the destination;
@@ -47,6 +48,30 @@ bridging both legs, is the planned faithful implementation). Both
 (consult-then-splice, REFER with Replaces) are REFER-based, so they
 need a peer that processes REFER — a SIP PBX or registrar
 (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN trunk.
+
+**Attended transfer, steered by the bot (SIP-only).**
+``sip_attended_transfer`` connects the caller the moment the target
+answers. The steered form lets the bot speak to the target first and
+call the transfer off: ``sip_start_attended_transfer`` calls the target
+while the bot keeps talking to the caller,
+``on_attended_transfer_answered`` / ``on_attended_transfer_failed``
+report the target's call, ``sip_brief_attended_transfer`` moves the
+pipeline to the target (the caller hears ``SIPParams.hold_mixer``
+meanwhile), and ``sip_complete_attended_transfer`` or
+``sip_cancel_attended_transfer`` ends it. The pipeline is on one call
+at a time; every other method and event, DTMF included, stays with the
+caller's call. Once the pipeline is with the target, the only way back
+to the caller is to cancel: a bot that wants to tell the caller it is
+still looking cancels and starts the transfer again.
+
+The caller and the target share the bot's one LLM context. Moving the
+pipeline switches the audio at once, but a transcript arrives a second
+or two after the words were spoken. What the caller says just before
+the move can therefore reach the context after it, and read as the
+target's words. To prevent this, mute the user from the moment the bot
+announces the move until the move is done, with a user mute strategy
+on the user aggregator.
+
 ``on_connected`` fires with no payload (as on LiveKit), while Daily
 passes its join data — a cross-transport handler should accept an
 optional second argument (``on_connected(transport, data=None)``).
@@ -110,6 +135,7 @@ import asyncio
 from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
+from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.audio.utils import create_stream_resampler, mix_channels, repeat_channels
 from pipecat.frames.frames import (
     CancelFrame,
@@ -138,6 +164,12 @@ from pipecat.transports.sip.connection import SIPConnection, _validate_headers
 AUDIO_IN_POLL_SECS = 0.01
 AUDIO_IN_CATCHUP = 4
 
+# During an attended transfer the transport holds two calls and the
+# pipeline is on one of them. The other call's received audio has no
+# reader, so the input reader discards up to this much of it per poll to
+# keep that call's receive buffer from overflowing.
+AUDIO_IN_DISCARD_BYTES = 65536
+
 # The call's transmit buffer never blocks: writes return the bytes
 # accepted and reject the rest, while the native transmit clock drains
 # the buffer at exactly real time (padding silence when it runs dry).
@@ -151,6 +183,10 @@ AUDIO_IN_CATCHUP = 4
 # retry loop can land its remainder after the flush.)
 AUDIO_OUT_BUFFER_SECS = 0.08
 AUDIO_OUT_RETRY_SECS = 0.01
+
+# Hold music is produced in chunks of this length, and the sender tops the
+# caller's transmit buffer up to AUDIO_OUT_BUFFER_SECS once per chunk.
+AUDIO_HOLD_CHUNK_SECS = 0.02
 
 # WARNING: the stream resampler's quality preset directly buys or costs
 # conversational latency. Soxr primes its filter before producing any
@@ -258,6 +294,13 @@ class SIPParams(TransportParams):
         audio_out_10ms_chunks: Overrides the base default of 4 with 2,
             so outbound audio reaches the call in 20 ms buffers matching
             typical RTP packet time.
+        hold_mixer: The music a caller hears while the bot speaks to the
+            target of an attended transfer (see
+            :meth:`SIPTransport.sip_brief_attended_transfer`), for
+            example a :class:`~pipecat.audio.mixers.soundfile_mixer.SoundfileMixer`.
+            Like ``audio_out_mixer`` it is started at the transport's
+            output sample rate and its sound is mono. None leaves the
+            caller in silence.
 
     ``audio_in_channels`` and ``audio_out_channels`` (1 or 2) are the
     pipeline's side of the call. The call's own channel count comes from
@@ -271,6 +314,7 @@ class SIPParams(TransportParams):
     auto_answer: bool = True
     trunk: str | None = None
     audio_out_10ms_chunks: int = 2
+    hold_mixer: BaseAudioMixer | None = None
 
 
 class SIPInputTransport(BaseInputTransport):
@@ -375,15 +419,19 @@ class SIPInputTransport(BaseInputTransport):
         try:
             while True:
                 await asyncio.sleep(AUDIO_IN_POLL_SECS)
+                unheard = self._transport._unheard_connection()
+                if unheard is not None:
+                    unheard.read_audio(AUDIO_IN_DISCARD_BYTES)
                 if not self._streaming:
                     continue
-                info = self._connection.audio_info()
+                connection = self._transport._media_connection()
+                info = connection.audio_info()
                 if info is None or not info.rx_sample_rate:
                     continue
                 rx_rate = info.rx_sample_rate
                 rx_channels = info.rx_channels or 1
                 max_bytes = int(rx_rate * AUDIO_IN_POLL_SECS) * 2 * rx_channels * AUDIO_IN_CATCHUP
-                pcm = self._connection.read_audio(max_bytes)
+                pcm = connection.read_audio(max_bytes)
                 if not pcm:
                     continue
                 in_channels = self._params.audio_in_channels
@@ -418,6 +466,9 @@ class SIPOutputTransport(BaseOutputTransport):
         self._transport = transport
         self._connection = connection
         self._resampler = _CallResampler()
+        self._hold_mixer = params.hold_mixer
+        self._hold_music_task: asyncio.Task | None = None
+        self._hold_mixer_started = False
         connection.add_event_handler("media_restarted", self._on_media_restarted)
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -432,6 +483,9 @@ class SIPOutputTransport(BaseOutputTransport):
     async def start(self, frame: StartFrame):
         """Mark the transport ready."""
         await super().start(frame)
+        if self._hold_mixer and not self._hold_mixer_started:
+            self._hold_mixer_started = True
+            await self._hold_mixer.start(self.sample_rate)
         await self.set_transport_ready(frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -446,7 +500,7 @@ class SIPOutputTransport(BaseOutputTransport):
         # sender waking from its high-water sleep cannot write one more chunk into
         # the buffer after it is emptied.
         if isinstance(frame, InterruptionFrame):
-            self._connection.flush_tx()
+            self._transport._media_connection().flush_tx()
 
     async def stop(self, frame: EndFrame):
         """Flush the base transport and release the shared connection."""
@@ -465,11 +519,51 @@ class SIPOutputTransport(BaseOutputTransport):
 
     async def _teardown(self):
         await self._transport._before_leave()
+        await self.set_hold_music(False)
+        if self._hold_mixer and self._hold_mixer_started:
+            self._hold_mixer_started = False
+            await self._hold_mixer.stop()
         await self._connection.disconnect()
 
     async def _on_media_restarted(self, connection, kind: str):
         if kind == "audio":
             self._resampler.reset()
+
+    async def set_hold_music(self, playing: bool):
+        """Start or stop playing ``hold_mixer`` to the transport's own call."""
+        if playing:
+            if self._hold_mixer_started and self._hold_music_task is None:
+                self._hold_music_task = self.create_task(self._send_hold_music())
+        elif self._hold_music_task is not None:
+            task, self._hold_music_task = self._hold_music_task, None
+            await self.cancel_task(task)
+            # Music already written would delay the bot's first words.
+            self._connection.flush_tx()
+
+    async def _send_hold_music(self):
+        # The pipeline's own audio goes to the other call of the transfer
+        # meanwhile, so this is the only writer on the caller's call.
+        mixer = self._hold_mixer
+        if mixer is None:
+            return
+        silence = bytes(int(self.sample_rate * AUDIO_HOLD_CHUNK_SECS) * 2)
+        resampler = _CallResampler()
+        while True:
+            await asyncio.sleep(AUDIO_HOLD_CHUNK_SECS)
+            info = self._connection.audio_info()
+            if info is None or not info.tx_sample_rate or not info.tx_ready:
+                continue
+            tx_rate = info.tx_sample_rate
+            tx_channels = info.tx_channels or 1
+            bytes_per_sec = tx_rate * 2 * tx_channels
+            missing = int(AUDIO_OUT_BUFFER_SECS * bytes_per_sec) - info.tx_buffered
+            chunk_bytes = int(AUDIO_HOLD_CHUNK_SECS * bytes_per_sec)
+            for _ in range(-(-missing // chunk_bytes) if missing > 0 else 0):
+                audio = await _convert_audio(
+                    resampler, await mixer.mix(silence), self.sample_rate, 1, tx_rate, tx_channels
+                )
+                if audio:
+                    self._connection.write_audio(audio)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write one audio buffer to the call, at its rate and channel count.
@@ -482,7 +576,8 @@ class SIPOutputTransport(BaseOutputTransport):
         The frame is converted from its own rate and channel count, so a
         mono frame plays correctly whatever ``audio_out_channels`` is.
         """
-        info = self._connection.audio_info()
+        connection = self._transport._media_connection()
+        info = connection.audio_info()
         if info is None or not info.tx_sample_rate:
             return False
         tx_rate = info.tx_sample_rate
@@ -503,10 +598,10 @@ class SIPOutputTransport(BaseOutputTransport):
         if info.tx_buffered > high_water:
             await asyncio.sleep((info.tx_buffered - high_water) / bytes_per_sec)
         while audio:
-            accepted = self._connection.write_audio(audio)
+            accepted = connection.write_audio(audio)
             audio = audio[accepted:]
             if audio:
-                info = self._connection.audio_info()
+                info = connection.audio_info()
                 if info is None or not info.tx_ready:
                     return False
                 await asyncio.sleep(AUDIO_OUT_RETRY_SECS)
@@ -604,6 +699,14 @@ class SIPTransport(BaseTransport):
         self._other_participant_has_joined = False
         self._left = False
 
+        # An attended transfer with a briefing places a second call, to
+        # the transfer target. The pipeline hears and speaks to one call
+        # at a time: the caller's, or the target's while the bot briefs it.
+        self._agent: SIPConnection | None = None
+        self._agent_answered = False
+        self._on_agent_leg = False
+        self._completing_transfer = False
+
         # The call's video geometry must match what the base sender
         # produces; align the (not yet connected) connection with the
         # params — a late mismatch raises in configure_video.
@@ -639,6 +742,8 @@ class SIPTransport(BaseTransport):
         self._register_event_handler("on_participant_left")
         self._register_event_handler("on_participant_updated")
         self._register_event_handler("on_call_quality_stats")
+        self._register_event_handler("on_attended_transfer_answered")
+        self._register_event_handler("on_attended_transfer_failed")
 
         connection.add_event_handler("connected", self._on_connected)
         connection.add_event_handler("disconnected", self._on_disconnected)
@@ -665,6 +770,18 @@ class SIPTransport(BaseTransport):
         answer by itself, and call facts such as ``media_encrypted``.
         """
         return self._connection
+
+    def _media_connection(self) -> SIPConnection:
+        """The connection whose call the pipeline hears and speaks to."""
+        if self._on_agent_leg and self._agent is not None:
+            return self._agent
+        return self._connection
+
+    def _unheard_connection(self) -> SIPConnection | None:
+        """The other call of a transfer, which the pipeline is not on; None without one."""
+        if self._agent is None:
+            return None
+        return self._connection if self._on_agent_leg else self._agent
 
     def input(self) -> FrameProcessor:
         """The input frame processor, created on first use."""
@@ -898,21 +1015,9 @@ class SIPTransport(BaseTransport):
         Returns:
             An error description, or None on success.
         """
-        settings = settings or {}
-        session_id = (
-            settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
-        )
-        if not session_id:
-            return "Can't transfer SIP call if 'sessionId' is not set"
-        if session_id != self._connection.session_id:
-            return "no such session"
-        to_end_point = settings.get("toEndPoint")
-        if not to_end_point:
-            return "Can't transfer SIP call if 'toEndPoint' is not set"
-        try:
-            sip_headers = _validate_headers(settings.get("sipHeaders"))
-        except ValueError as e:
-            return str(e)
+        to_end_point, sip_headers, error = self._attended_transfer_target(settings)
+        if error:
+            return error
         # The consult leg is a sibling connection on the same account (a shared,
         # already-registered UA); it is dialed, spliced, and torn down entirely
         # within this call, so the bot never addresses it directly.
@@ -952,6 +1057,211 @@ class SIPTransport(BaseTransport):
             await consult.disconnect()
         except Exception as e:
             logger.debug(f"{self} consult leg teardown: {e}")
+
+    def _attended_transfer_target(self, settings) -> tuple[str, dict | None, str | None]:
+        """Check an attended transfer's settings: ``(toEndPoint, sipHeaders, error)``."""
+        settings = settings or {}
+        session_id = (
+            settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
+        )
+        if not session_id:
+            return "", None, "Can't transfer SIP call if 'sessionId' is not set"
+        if session_id != self._connection.session_id:
+            return "", None, "no such session"
+        to_end_point = settings.get("toEndPoint")
+        if not to_end_point:
+            return "", None, "Can't transfer SIP call if 'toEndPoint' is not set"
+        try:
+            sip_headers = _validate_headers(settings.get("sipHeaders"))
+        except ValueError as e:
+            return "", None, str(e)
+        if self._agent is not None:
+            return "", None, "an attended transfer is already in progress"
+        return to_end_point, sip_headers, None
+
+    async def sip_start_attended_transfer(self, settings) -> str | None:
+        """Start an attended transfer the bot steers: call the transfer target.
+
+        The first step of a transfer in which the bot can speak to the
+        target before the caller is connected, and can call the transfer
+        off. Unlike :meth:`sip_attended_transfer`, which runs to the end
+        by itself, the steps are the bot's to take:
+
+        1. This method places the call to the target and returns at
+           once. The pipeline stays with the caller, so the bot keeps
+           talking while the target rings.
+        2. ``on_attended_transfer_answered`` reports that the target
+           picked up; ``on_attended_transfer_failed`` that it did not,
+           or hung up later.
+        3. :meth:`sip_brief_attended_transfer` moves the pipeline to the
+           target. The caller hears hold music meanwhile.
+        4. :meth:`sip_complete_attended_transfer` connects the caller to
+           the target and ends the bot's part, or
+           :meth:`sip_cancel_attended_transfer` drops the target and
+           returns the pipeline to the caller.
+
+        A target that does not answer within the stack's 30 seconds
+        fails the transfer. A caller who hangs up ends the call to the
+        target too. Like every REFER-based transfer, completing needs a
+        far end that processes REFER with Replaces.
+
+        Args:
+            settings: ``toEndPoint`` (the target URI); optional
+                ``sessionId`` (the call to transfer; defaults to the
+                active call) and ``sipHeaders`` (header names to string
+                values), sent on the call to the target so it has the
+                call's context when it rings.
+
+        Returns:
+            An error description, or None once the target is being called.
+        """
+        to_end_point, sip_headers, error = self._attended_transfer_target(settings)
+        if error:
+            return error
+        agent = self._connection.consult_connection()
+        # Answered, not established: the target has picked up even if it has
+        # sent no audio yet, and the bot has a sentence to say before it turns
+        # to the target anyway.
+        agent.add_event_handler("call_answered", self._on_agent_answered)
+        agent.add_event_handler("call_failed", self._on_agent_failed)
+        agent.add_event_handler("call_closed", self._on_agent_closed)
+        self._agent = agent
+        self._agent_answered = False
+        try:
+            await agent.connect()
+            if sip_headers:
+                await agent.dial(to_end_point, headers=sip_headers)
+            else:
+                await agent.dial(to_end_point)
+        except Exception as e:
+            await self._end_attended_transfer()
+            return str(e)
+        return None
+
+    async def sip_brief_attended_transfer(self) -> str | None:
+        """Move the pipeline to the transfer target; the caller waits.
+
+        From here the pipeline hears and speaks to the target of the
+        transfer :meth:`sip_start_attended_transfer` started, until the
+        transfer is completed, cancelled or fails. Speech still queued
+        for the caller is dropped, so call this once the bot has
+        finished speaking to them.
+
+        Valid before the target answers: the caller waits from then on,
+        and the pipeline is already on the target's call when it picks
+        up. There is no way back to the caller that keeps the target
+        ringing; cancel the transfer and start it again.
+
+        Returns:
+            An error description, or None on success.
+        """
+        if self._agent is None:
+            return "no attended transfer is in progress"
+        if not self._on_agent_leg:
+            # Speech already written for the caller would otherwise play on.
+            self._connection.flush_tx()
+            self._on_agent_leg = True
+            if self._output:
+                await self._output.set_hold_music(True)
+        return None
+
+    async def sip_complete_attended_transfer(self) -> str | None:
+        """Connect the caller to the transfer target and leave.
+
+        Sends a REFER with a Replaces header on the caller's call. On
+        success both of the transport's calls close and the caller's
+        close is reported with reason ``"transferred"``. When the far
+        end refuses, the call to the target is dropped and the pipeline
+        is back on the caller's call.
+
+        Returns:
+            An error description, or None on success.
+        """
+        agent = self._agent
+        if agent is None:
+            return "no attended transfer is in progress"
+        if self._completing_transfer:
+            return "the attended transfer is already being completed"
+        if not self._agent_answered:
+            return "the transfer target has not answered"
+        self._completing_transfer = True
+        error = None
+        try:
+            # The target's answer is reported before its call has finished
+            # setting up, which the splice needs.
+            await agent.wait_established()
+            await self._connection.attended_transfer(agent)
+        except Exception as e:
+            error = str(e)
+            # attended_transfer holds the caller's call before the REFER; a
+            # refused splice leaves it on hold, so resume it.
+            if self._connection.has_active_call:
+                try:
+                    await self._connection.resume()
+                except Exception as resume_error:
+                    logger.debug(f"{self} resume after failed transfer: {resume_error}")
+        finally:
+            await self._end_attended_transfer()
+            self._completing_transfer = False
+        return error
+
+    async def sip_cancel_attended_transfer(self) -> str | None:
+        """Call an attended transfer off and return to the caller.
+
+        Ends the call to the transfer target, whether it has answered or
+        still rings, and puts the pipeline back on the caller's call.
+
+        Returns:
+            An error description, or None on success.
+        """
+        if self._agent is None:
+            return "no attended transfer is in progress"
+        if self._completing_transfer:
+            return "the attended transfer is already being completed"
+        await self._end_attended_transfer()
+        return None
+
+    async def _end_attended_transfer(self):
+        """Drop the call to the transfer target; the pipeline is back with the caller."""
+        agent = self._agent
+        if agent is None:
+            return
+        # Forget the target's call first: the events its teardown raises
+        # are then no longer this transfer's.
+        self._agent = None
+        self._agent_answered = False
+        if self._on_agent_leg:
+            self._on_agent_leg = False
+            if self._output:
+                await self._output.set_hold_music(False)
+        await self._teardown_consult(agent)
+
+    def _attended_transfer_data(self, data: dict) -> dict:
+        return {k: data[k] for k in ("sessionId", "sipCallId", "destination") if k in data}
+
+    async def _on_agent_answered(self, connection, data: dict):
+        if connection is not self._agent or self._agent_answered:
+            return
+        self._agent_answered = True
+        await self._call_event_handler(
+            "on_attended_transfer_answered", self._attended_transfer_data(data)
+        )
+
+    async def _on_agent_failed(self, connection, data: dict):
+        await self._fail_attended_transfer(connection, data, data.get("message", ""))
+
+    async def _on_agent_closed(self, connection, data: dict):
+        await self._fail_attended_transfer(connection, data, data.get("reason", ""))
+
+    async def _fail_attended_transfer(self, connection, data: dict, message: str):
+        # While the transfer is being completed the target's call closes by
+        # protocol, and sip_complete_attended_transfer reports the outcome.
+        if connection is not self._agent or self._completing_transfer:
+            return
+        await self._end_attended_transfer()
+        failed = self._attended_transfer_data(data)
+        failed["errorMsg"] = message
+        await self._call_event_handler("on_attended_transfer_failed", failed)
 
     async def request_keyframe(self):
         """Ask the far end for a video keyframe (SIP-only addition).
@@ -1039,6 +1349,7 @@ class SIPTransport(BaseTransport):
         return {"id": data.get("sessionId"), "info": {"userName": user_name}}
 
     async def _before_leave(self):
+        await self._end_attended_transfer()
         if self._left:
             return
         self._left = True
@@ -1097,6 +1408,9 @@ class SIPTransport(BaseTransport):
             await self._input.push_frame(ClientConnectedFrame())
 
     async def _on_call_closed(self, connection, data: dict):
+        if not self._completing_transfer:
+            # The caller is gone; nobody is left to transfer.
+            await self._end_attended_transfer()
         await self._call_event_handler("on_call_state_updated", "closed")
         # Next call on this transport gets its own on_first_participant_joined.
         self._other_participant_has_joined = False
