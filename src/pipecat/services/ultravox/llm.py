@@ -311,6 +311,10 @@ class UltravoxRealtimeLLMService(LLMService):
         # async-tool placeholder client_tool_result that unfreezes the
         # conversation while the real tool runs. See _handle_tool_invocation.
         self._started_placeholder_sent: set[str] = set()
+        # Texts sent to Ultravox that the context records through their own
+        # frames, and whose user transcripts Ultravox has yet to report. See
+        # _handle_user_transcript.
+        self._recorded_texts_awaiting_transcript: list[str] = []
 
         self._sample_rate = 48000
         self._resampler = create_stream_resampler()
@@ -474,6 +478,7 @@ class UltravoxRealtimeLLMService(LLMService):
             self._receive_task = None
         self._context_sync.session_ended()
         self._started_placeholder_sent = set()
+        self._recorded_texts_awaiting_transcript = []
 
     async def _update_settings(self, delta: Settings):
         changed = await super()._update_settings(delta)
@@ -556,6 +561,7 @@ class UltravoxRealtimeLLMService(LLMService):
                     tool_call_id=frame.tool_call_id, result=result
                 ),
                 urgency="soon" if run_llm else "later",
+                recorded_in_context=True,
             )
             return
 
@@ -650,7 +656,9 @@ class UltravoxRealtimeLLMService(LLMService):
         for message in messages:
             text = standard_message_text(message)
             if text:
-                await self._send_user_text(text, urgency="soon" if run_llm else "later")
+                await self._send_user_text(
+                    text, urgency="soon" if run_llm else "later", recorded_in_context=True
+                )
 
     async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
         """Have the context sync carry an update's changes to the call and the context.
@@ -677,7 +685,8 @@ class UltravoxRealtimeLLMService(LLMService):
         Ultravox's perspective (see ``_ASYNC_TOOL_FINAL_RESULT_TEMPLATE``).
         """
         await self._send_user_text(
-            _ASYNC_TOOL_FINAL_RESULT_TEMPLATE.format(tool_call_id=tool_call_id, result=result)
+            _ASYNC_TOOL_FINAL_RESULT_TEMPLATE.format(tool_call_id=tool_call_id, result=result),
+            recorded_in_context=True,
         )
 
     async def _send_tool_result(self, tool_call_id: str, result: str):
@@ -720,7 +729,9 @@ class UltravoxRealtimeLLMService(LLMService):
             audio = await self._resampler.resample(audio, frame.sample_rate, self._sample_rate)
         await self._send(audio)
 
-    async def _send_user_text(self, text: str, *, urgency: str | None = None):
+    async def _send_user_text(
+        self, text: str, *, urgency: str | None = None, recorded_in_context: bool = False
+    ):
         """Send user text via Ultravox Realtime.
 
         Args:
@@ -729,9 +740,14 @@ class UltravoxRealtimeLLMService(LLMService):
                 opportunity, ``"later"`` on a reply it makes anyway, so the
                 text is context rather than something to answer. Ultravox's own
                 default applies when omitted.
+            recorded_in_context: Whether the context records this text through
+                its own frame, as it does an appended message or a function
+                call result. See ``_handle_user_transcript``.
         """
         if not self._socket:
             return
+        if recorded_in_context:
+            self._recorded_texts_awaiting_transcript.append(text)
         message: dict[str, Any] = {"type": "user_text_message", "text": text}
         if urgency:
             message["urgency"] = urgency
@@ -885,6 +901,17 @@ class UltravoxRealtimeLLMService(LLMService):
         )
 
     async def _handle_user_transcript(self, text: str):
+        """Push a user transcript as a ``TranscriptionFrame``, so the context records it.
+
+        The frame is for what the context wouldn't otherwise get: what the
+        user said, and ``InputTextRawFrame`` text. Ultravox also reports every
+        other text the service sends it as a user transcript. An appended
+        message and a function call result reach the context through their
+        own frames, so no ``TranscriptionFrame`` is pushed for them.
+        """
+        if text in self._recorded_texts_awaiting_transcript:
+            self._recorded_texts_awaiting_transcript.remove(text)
+            return
         await self.push_frame(
             TranscriptionFrame(
                 user_id=self._last_user_id or "",

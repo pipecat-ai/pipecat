@@ -70,7 +70,8 @@ class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
         self.service._send_user_text.assert_awaited_once_with(
             self.mod._ASYNC_TOOL_FINAL_RESULT_TEMPLATE.format(
                 tool_call_id="call-1", result='{"temperature": 72}'
-            )
+            ),
+            recorded_in_context=True,
         )
         self.assertIn("call-1", self._settled_calls())
 
@@ -85,7 +86,8 @@ class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
         self.service._send_user_text.assert_awaited_once_with(
             self.mod._ASYNC_TOOL_FINAL_RESULT_TEMPLATE.format(
                 tool_call_id="call-1", result='{"temperature": 72}'
-            )
+            ),
+            recorded_in_context=True,
         )
 
     async def test_result_is_delivered_once_across_context_pushes(self):
