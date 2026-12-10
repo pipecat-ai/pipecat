@@ -775,6 +775,48 @@ class TestStopBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.returncode, 0)
 
 
+class TestHarnessWorkerCancel(unittest.IsolatedAsyncioTestCase):
+    """A suite cancelled while a harness worker runs does not leave the worker behind."""
+
+    def tearDown(self):
+        _restore_logger()
+
+    async def test_cancelled_suite_kills_its_harness_worker(self):
+        spawn_process = asyncio.create_subprocess_exec
+        workers: list[asyncio.subprocess.Process] = []
+
+        async def spawn(*argv, **kwargs):
+            # The harness worker runs as a module; stand in for it with one that hangs.
+            if argv[1] == "-m":
+                worker = await spawn_process(sys.executable, "-c", "import time; time.sleep(60)")
+                workers.append(worker)
+                return worker
+            return _FakeBot()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "x.yaml").touch()
+            (base / "bot.py").touch()
+            run = EvalRun(
+                bot="bot.py", scenario="x", scenario_path=base / "x.yaml", bot_path=base / "bot.py"
+            )
+            try:
+                with patch.object(asyncio, "create_subprocess_exec", new=spawn):
+                    task = asyncio.create_task(EvalSuite(_manifest([run])).run(base / "logs"))
+                    while not workers:
+                        await asyncio.sleep(0.01)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+                self.assertIsNotNone(workers[0].returncode)
+            finally:
+                for worker in workers:
+                    if worker.returncode is None:
+                        worker.kill()
+                        await worker.wait()
+
+
 # ---------------------------------------------------------------------------
 # Simulations in a manifest's scenarios: list, and their results.jsonl records.
 # ---------------------------------------------------------------------------
