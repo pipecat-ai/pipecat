@@ -8,10 +8,10 @@ import asyncio
 import unittest
 
 from pipecat.frames.frames import (
-    ClientFunctionCallRequestFrame,
     ClientFunctionCallResultFrame,
     FunctionCallCancelFrame,
     FunctionCallFromLLM,
+    FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     InterruptionFrame,
@@ -70,17 +70,64 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
     def _results(self, frames: list) -> list[FunctionCallResultFrame]:
         return [frame for frame in frames if isinstance(frame, FunctionCallResultFrame)]
 
-    async def test_call_is_sent_to_the_client(self):
-        service, _, pushed = self._service()
+    def _in_progress(self, frames: list) -> list[FunctionCallInProgressFrame]:
+        return [frame for frame in frames if isinstance(frame, FunctionCallInProgressFrame)]
+
+    async def test_call_is_marked_as_a_client_function_call(self):
+        service, broadcast, _ = self._service()
         service.register_client_function("build")
 
         await self._run_call(service, "build", {"site_id": 3})
 
-        requests = [f for f in pushed if isinstance(f, ClientFunctionCallRequestFrame)]
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0].function_name, "build")
-        self.assertEqual(requests[0].tool_call_id, "call_1")
-        self.assertEqual(requests[0].arguments, {"site_id": 3})
+        in_progress = self._in_progress(broadcast)
+        self.assertEqual(len(in_progress), 1)
+        self.assertTrue(in_progress[0].client_function)
+        self.assertEqual(in_progress[0].function_name, "build")
+        self.assertEqual(in_progress[0].arguments, {"site_id": 3})
+
+    async def test_server_call_is_not_marked_as_a_client_function_call(self):
+        service, broadcast, _ = self._service()
+
+        async def build(params):
+            await params.result_callback("built")
+
+        service.register_function("build", build)
+        await self._run_call(service, "build")
+
+        self.assertFalse(self._in_progress(broadcast)[0].client_function)
+
+    async def test_answer_arriving_before_the_handler_starts_settles_the_call(self):
+        service, broadcast, _ = self._service()
+        service.register_client_function("build")
+
+        async def answer_on_in_progress(frame_cls, **frame_kwargs):
+            frame = frame_cls(**frame_kwargs)
+            broadcast.append(frame)
+            if isinstance(frame, FunctionCallInProgressFrame):
+                service._handle_client_function_call_result(
+                    ClientFunctionCallResultFrame(tool_call_id=frame.tool_call_id, result="built")
+                )
+
+        service.broadcast_frame = answer_on_in_progress
+        await self._run_call(service, "build")
+
+        self.assertEqual(self._results(broadcast)[0].result, "built")
+
+    async def test_registering_a_server_handler_replaces_a_client_function(self):
+        service, broadcast, _ = self._service()
+
+        async def build(params):
+            await params.result_callback("built on the server")
+
+        service.register_client_function("build")
+        service.register_function("build", build)
+        await self._run_call(service, "build")
+        await self._answer(service, "built on the client")
+
+        self.assertFalse(self._in_progress(broadcast)[0].client_function)
+        results = self._results(broadcast)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].result, "built on the server")
 
     async def test_client_answer_settles_the_call(self):
         service, broadcast, _ = self._service()
@@ -98,13 +145,13 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].result, "built")
 
     async def test_catch_all_sends_every_call_to_the_client(self):
-        service, broadcast, pushed = self._service()
+        service, broadcast, _ = self._service()
         service.register_client_function(None)
 
         await self._run_call(service, "anything")
         await self._answer(service, "done")
 
-        self.assertTrue(any(isinstance(f, ClientFunctionCallRequestFrame) for f in pushed))
+        self.assertTrue(self._in_progress(broadcast)[0].client_function)
         self.assertEqual(self._results(broadcast)[0].result, "done")
 
     async def test_answer_for_an_unknown_call_is_ignored(self):

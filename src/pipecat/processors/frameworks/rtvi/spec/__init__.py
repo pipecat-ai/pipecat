@@ -654,7 +654,9 @@ MESSAGES: tuple[RTVIMessageSpec, ...] = (
             "arguments": {"city": "Lisbon"},
         },
         details=_FUNCTION_CALL_REPORT_LEVELS
-        + " A client that runs the function itself answers with llm-function-call-result.",
+        + " A call to a function the client runs always carries its name and arguments,"
+        " whatever those settings say, and the client answers it with"
+        " llm-function-call-result.",
     ),
     _server(
         RTVI.LLMFunctionCallStoppedMessage,

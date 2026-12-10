@@ -41,7 +41,6 @@ from pipecat.frames.frames import (
     BackgroundWorkFinishedFrame,
     BackgroundWorkStartedFrame,
     CancelFrame,
-    ClientFunctionCallRequestFrame,
     ClientFunctionCallResultFrame,
     EndFrame,
     ErrorFrame,
@@ -220,6 +219,8 @@ class FunctionCallRegistryItem:
             from an advertised tool set (listed in an ``LLMContext`` or
             ``LLMSetToolsFrame``). False for every explicitly registered handler —
             direct or non-direct — and for the catch-all and built-in handlers.
+        client_function: Whether the client executes the function (registered
+            with ``register_client_function``).
     """
 
     function_name: str | None
@@ -228,6 +229,7 @@ class FunctionCallRegistryItem:
     timeout_secs: float | None = None
     cancellable_by_llm: bool = False
     auto_registered: bool = False
+    client_function: bool = False
 
 
 @dataclass
@@ -1547,14 +1549,14 @@ class LLMService(AIService, Generic[TAdapter]):
         Use this when the state a tool acts on lives in the client (a game, a
         native app, a page) rather than somewhere the server can reach. The
         tool is advertised to the LLM the usual way, but instead of running a
-        handler here, the service pushes a
-        :class:`~pipecat.frames.frames.ClientFunctionCallRequestFrame`
-        downstream and waits for a
+        handler here, the service marks the call's
+        :class:`~pipecat.frames.frames.FunctionCallInProgressFrame` with
+        ``client_function`` and waits for a
         :class:`~pipecat.frames.frames.ClientFunctionCallResultFrame` with the
-        same ``tool_call_id``. With RTVI, the client learns of the call from
-        ``llm-function-call-in-progress`` (its function name must be reported,
-        see ``RTVIObserverParams.function_call_report_level``) and answers with
-        ``llm-function-call-result``.
+        same ``tool_call_id``. With RTVI, the client receives the call as
+        ``llm-function-call-in-progress`` with its name and arguments, whatever
+        ``RTVIObserverParams.function_call_report_level`` says, and answers
+        with ``llm-function-call-result``.
 
         Only calls to functions registered here can be answered by the client;
         a client result for any other call is ignored.
@@ -1607,7 +1609,9 @@ class LLMService(AIService, Generic[TAdapter]):
             )
 
         async def handler(params: FunctionCallParams):
-            result = await self._request_client_function_call(params)
+            # Registered when the call's in-progress frame went out, so an
+            # answer arriving before this handler starts isn't lost.
+            result = await self._client_function_calls[params.tool_call_id]
             if result_handler is not None:
                 await result_handler(params, result)
             elif run_llm is not None:
@@ -1623,23 +1627,7 @@ class LLMService(AIService, Generic[TAdapter]):
             cancel_on_interruption=cancel_on_interruption,
             timeout_secs=timeout_secs,
         )
-
-    async def _request_client_function_call(self, params: FunctionCallParams) -> Any:
-        """Send a call to the client and return the client's answer."""
-        future: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._client_function_calls[params.tool_call_id] = future
-        try:
-            await self.push_frame(
-                ClientFunctionCallRequestFrame(
-                    function_name=params.function_name,
-                    tool_call_id=params.tool_call_id,
-                    arguments=params.arguments,
-                )
-            )
-            result = await future
-        finally:
-            self._client_function_calls.pop(params.tool_call_id, None)
-        return result
+        self._functions[function_name].client_function = True
 
     def _handle_client_function_call_result(self, frame: ClientFunctionCallResultFrame):
         future = self._client_function_calls.get(frame.tool_call_id)
@@ -2337,6 +2325,10 @@ class LLMService(AIService, Generic[TAdapter]):
             item: The registry item the call runs with.
         """
         runner_item.in_progress_sent = True
+        if item.client_function:
+            self._client_function_calls[runner_item.tool_call_id] = (
+                asyncio.get_running_loop().create_future()
+            )
         await self.broadcast_frame(
             FunctionCallInProgressFrame,
             function_name=runner_item.function_name,
@@ -2344,6 +2336,7 @@ class LLMService(AIService, Generic[TAdapter]):
             arguments=runner_item.arguments,
             cancel_on_interruption=item.cancel_on_interruption,
             group_id=runner_item.group_id,
+            client_function=item.client_function,
         )
         if not item.cancel_on_interruption:
             await self.broadcast_frame(BackgroundWorkStartedFrame, work_id=runner_item.tool_call_id)
@@ -2509,6 +2502,7 @@ class LLMService(AIService, Generic[TAdapter]):
                 )
             )
         finally:
+            self._client_function_calls.pop(runner_item.tool_call_id, None)
             if timeout_task and not timeout_task.done():
                 await self.cancel_task(timeout_task)
 

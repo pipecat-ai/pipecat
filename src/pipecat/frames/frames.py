@@ -1970,34 +1970,14 @@ class FunctionCallCancelFrame(SystemFrame):
 
 
 @dataclass
-class ClientFunctionCallRequestFrame(SystemFrame):
-    """A function call the client executes, on its way to the client.
-
-    Pushed downstream by an LLM service for a function registered with
-    :meth:`~pipecat.services.llm_service.LLMService.register_client_function`.
-    Whatever speaks the client's protocol delivers it, and the client's answer
-    comes back as a :class:`ClientFunctionCallResultFrame` with the same
-    ``tool_call_id``.
-
-    Parameters:
-        function_name: Name of the function to call.
-        tool_call_id: Unique identifier of the call.
-        arguments: Arguments the LLM called the function with.
-    """
-
-    function_name: str
-    tool_call_id: str
-    arguments: Mapping[str, Any]
-
-
-@dataclass
 class ClientFunctionCallResultFrame(SystemFrame):
     """The client's result for a function call it executes.
 
-    Pushed toward the LLM service by whatever received the client's answer. The
-    service settles the call with ``result`` only if ``tool_call_id`` is a call
-    it sent to the client and is still waiting on; any other result is ignored,
-    so a client can't answer a call the server runs.
+    Answers a call whose :class:`FunctionCallInProgressFrame` has
+    ``client_function`` set. Pushed toward the LLM service by whatever received
+    the client's answer. The service settles the call with ``result`` only if
+    ``tool_call_id`` is a client function call it is still waiting on; any other
+    result is ignored, so a client can't answer a call the server runs.
 
     Parameters:
         tool_call_id: Identifier of the call this result answers.
@@ -2932,6 +2912,12 @@ class FunctionCallInProgressFrame(ControlFrame):
         group_id: Identifier shared by all function calls originating from the
             same LLM response batch. Used to determine when the last call in a
             group completes so the LLM can be triggered exactly once.
+        client_function: Whether the client executes the call: the function
+            was registered with
+            :meth:`~pipecat.services.llm_service.LLMService.register_client_function`.
+            Whatever speaks the client's protocol sends the client the call's
+            name, id and arguments, and returns its answer as a
+            :class:`ClientFunctionCallResultFrame`.
     """
 
     interruptible: bool = field(default=False, init=False)
@@ -2941,6 +2927,7 @@ class FunctionCallInProgressFrame(ControlFrame):
     arguments: Any
     cancel_on_interruption: bool = False
     group_id: str | None = None
+    client_function: bool = False
 
 
 @dataclass
