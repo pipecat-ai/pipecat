@@ -1,0 +1,1 @@
+- `InworldRealtimeLLMService`'s `TurnDetection` now documents that Inworld has retired `server_vad`: the type runs as `semantic_vad` with `medium` eagerness, and `threshold`, `prefix_padding_ms`, `silence_duration_ms` and `idle_timeout_ms` are ignored.

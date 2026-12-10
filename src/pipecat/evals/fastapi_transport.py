@@ -109,7 +109,7 @@ class EvalFastAPIWebsocketTransport(FastAPIWebsocketTransport):
         """
         super().__init__(
             websocket,
-            FastAPIWebsocketParams(**params.model_dump()),
+            FastAPIWebsocketParams(**params.model_dump(exclude_unset=True)),
             input_name=input_name,
             output_name=output_name,
         )

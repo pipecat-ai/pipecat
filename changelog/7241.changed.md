@@ -1,0 +1,1 @@
+- The live LLM token-usage check for `OpenAILLMService` now runs against `gpt-6.1-terra`, the model OpenAI names as the replacement for `gpt-5-mini`, which it shuts down on December 11, 2026.

@@ -1,0 +1,1 @@
+- `MistralSTTService` now accepts `context_bias` in its settings, a list of keyphrases that steers transcription toward expected names, terms and acronyms. It requires a model that supports context biasing, such as `voxtral-mini-transcribe-realtime-3`, and `mistralai>=3.6.0`.

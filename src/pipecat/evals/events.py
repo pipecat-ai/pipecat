@@ -68,6 +68,55 @@ scenario ``event:``             RTVI server message(s)
                                 ``[[pause 600]]`` for a pause. A tag the TTS can't
                                 perform is never reported
 ==========================      ==============================================
+
+Each event is a dict. Every one has ``type``, the recorded event name,
+and ``at``, the seconds from the start of the run's stream to its arrival. The
+rest depends on the type:
+
+==============================  ==============================================
+``type``                        further keys
+==============================  ==============================================
+``llm_response``                ``text``, which may be empty, as for a response
+                                that only makes a function call; and
+                                ``started_at``, when its first text message
+                                arrived (in the same seconds as ``at``), when
+                                any did
+``tts_response``                ``text``
+``response``                    ``text``; and ``stale``, ``True`` on a turn
+                                that ended before the bot's reply to the
+                                latest send or interruption began (see
+                                :meth:`EvalEventStream.bot_turn_stopped`)
+``user_transcription``          ``transcript``
+``function_call``               ``name``, the function's name as the bot
+                                reports it, or ``None``; ``args``, its
+                                arguments as reported, or ``{}``
+``function_call_stopped``       ``name``, as above; ``args``, holding
+                                ``tool_call_id`` and ``cancelled``
+``llm_marker``                  ``text``, the marker's text, which may be empty;
+                                ``kind``, as the bot reports it, or ``None``;
+                                ``raw``, the response's raw text; and
+                                ``markers``, a list
+``image``                       ``width``, ``height``, ``format``
+``metrics``                     ``data``, the measurements grouped by kind
+``server_message``              ``data``, ``text``
+``flow_node``                   ``data``, ``text``
+``bot_backchannel``             ``text``
+``user_backchannel``            ``text``
+``expression``                  ``text``
+==============================  ==============================================
+
+``bot_started_speaking``, ``bot_stopped_speaking``, ``user_started_speaking``,
+``user_stopped_speaking``, ``vad_user_started_speaking``,
+``vad_user_stopped_speaking``, ``llm_started`` and ``bot_interrupted`` have no
+further keys.
+
+The harness adds events of its own to the stream: ``bot_ended``
+when the bot closes the connection; ``harness_error``, with ``text``, the
+error, when the harness's pipeline reports one; and in a simulation
+``persona_turn``, with ``text``, the words sent to the bot, and ``end_call``,
+with ``text``, ``success`` and ``reason``, when the persona hangs up. A run's
+result keeps them all, in arrival order, as ``events_seen``, apart from
+``metrics``: those are in ``bot_metrics``, each as ``at`` and ``data``.
 """
 
 import asyncio
@@ -101,8 +150,9 @@ class EvalEventStream:
     the drivers pop events as they wait for them. One rule runs through it: what
     the bot produced before the user's latest send is not the reply to it. An
     LLM response still streaming at the send, or cut by an interruption, is
-    dropped until the bot's next ``llm-started``, and a spoken turn that began
-    before the send is dropped when it ends.
+    dropped until the bot's next ``llm-started``, and a spoken turn that ends
+    before then is ``stale``: no expectation matches it, but a simulation keeps
+    it in the conversation, since the persona heard it.
     """
 
     def __init__(self, *, bot_audio: bool, trace: EvalTrace):
@@ -140,6 +190,9 @@ class EvalEventStream:
         # When either side last did anything: an event, or a frame that only
         # buffers toward one (a bot token, a persona sentence).
         self.last_activity = self._t0
+        # When the persona's LLM was asked for a reply it has not finished
+        # (simulations): waiting on it is the harness's wait, not a lull.
+        self.persona_asked_at: float | None = None
         self._llm_text_at: float | None = None
         # The delivery the bot last reported speaking in during the current response,
         # so an ``expression`` event marks only where the delivery changes, and the
@@ -147,10 +200,11 @@ class EvalEventStream:
         self._expression_delivery: list[str] = []
         self._expression_segments: set = set()
         # The reply rule's flag: set by a send or an interruption, cleared at the
-        # bot's next llm-started. While set, LLM text is dropped: an interrupted
-        # response can still flush a trailing token after the interruption (it
-        # was generated before the interrupt propagated), and that straggler
-        # must not be attributed to the new turn.
+        # bot's next llm-started. While set, LLM text is dropped and a spoken
+        # turn that ends is stale: an interrupted response can still flush a
+        # trailing token after the interruption (it was generated before the
+        # interrupt propagated), and that straggler must not be attributed to
+        # the new turn.
         self._awaiting_reply: bool = False
         # When the driver last sent user input, and, when that send talked over
         # the bot, when the bot started speaking again (infinity until it
@@ -372,7 +426,8 @@ class EvalEventStream:
         popped until such an event arrives. Events popped on the way stay in the
         log, unclaimed: a scenario need not list every event the bot emits, and
         an expectation that looks back from an earlier point can still claim
-        them. Every event stays in :attr:`events_seen`.
+        them. A ``stale`` event is never matched (see :meth:`bot_turn_stopped`).
+        Every event stays in :attr:`events_seen`.
 
         Args:
             event_type: The event type to wait for.
@@ -395,7 +450,11 @@ class EvalEventStream:
         """
 
         def wanted(event: dict) -> bool:
-            return event.get("type") == event_type and (accept is None or accept(event))
+            return (
+                event.get("type") == event_type
+                and not event.get("stale")
+                and (accept is None or accept(event))
+            )
 
         if since is not None:
             for i in range(since, len(self._turn_log)):
@@ -454,6 +513,15 @@ class EvalEventStream:
         """Note activity that makes no event, so a lull is measured from it."""
         self.last_activity = time.monotonic()
 
+    def persona_asked(self) -> None:
+        """Note that the persona's LLM was asked for a reply; an ask still unanswered keeps its time."""
+        if self.persona_asked_at is None:
+            self.persona_asked_at = time.monotonic()
+
+    def persona_answered(self) -> None:
+        """Note that the persona's LLM finished its reply, or the reply was cut off."""
+        self.persona_asked_at = None
+
     def rtvi_message_to_event(self, message: Any) -> dict | None:
         """Translate one of the bot's RTVI messages into the event it maps to, if any.
 
@@ -489,12 +557,14 @@ class EvalEventStream:
         return self._input_sent_at
 
     async def bot_turn_stopped(self, text: str) -> None:
-        """Append the bot's finished spoken turn as a ``response``, unless it is stale.
+        """Append the bot's finished spoken turn as a ``response``.
 
         Speech the bot was saying when a send talked over it never reaches a
-        turn (the client drops it by its audio's time). A turn is still stale while the
-        bot's LLM has not restarted since the send: the bot going on with what
-        it was saying, which must not pass for the reply.
+        turn (the client drops it by its audio's time). A turn that ends while
+        the bot's LLM has not restarted since the send or an interruption is
+        ``stale``: the bot going on with what it was saying, which must not
+        pass for the reply. No expectation matches it, but a simulation keeps
+        it in the conversation, since the persona heard it.
 
         Args:
             text: The turn's transcription; nothing is appended when empty.
@@ -503,10 +573,11 @@ class EvalEventStream:
         self._update_bot_transcribed()
         if not text:
             return
+        event: dict[str, Any] = {"type": "response", "text": text}
         if self._awaiting_reply:
-            self._trace.log(f"discard: bot turn from before the reply {text!r}")
-            return
-        await self.append({"type": "response", "text": text})
+            self._trace.log(f"stale: bot turn from before the reply {text!r}")
+            event["stale"] = True
+        await self.append(event)
 
     def input_sent(self) -> None:
         """Mark the user's input as sent: the bot's reply is what it says from now on."""
@@ -549,9 +620,10 @@ class EvalEventStream:
 
         The queue is left as it is. The bot reports the user's turn starting
         just ahead of the interruption, and a driver may not have read those
-        reports yet. The interrupted response's text and spoken turn that
-        still arrive are held back until the bot's next response starts (see
-        ``_awaiting_reply``), and a send drops whatever is left before it.
+        reports yet. The interrupted response's text that still arrives is
+        dropped, and its spoken turn is stale, until the bot's next response
+        starts (see ``_awaiting_reply``), and a send drops whatever is left
+        before it.
         """
         self._text_buffer = []
         self._awaiting_reply = True

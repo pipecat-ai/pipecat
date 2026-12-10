@@ -1,0 +1,1 @@
+- `MistralTTSService.Settings` has a new `watermarking` field that asks Mistral to mark the generated audio with its audio watermark. It is unset by default, leaving the provider default in place.
