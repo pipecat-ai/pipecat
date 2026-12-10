@@ -21,6 +21,7 @@ from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
+    BotSpeakingFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
@@ -1113,6 +1114,7 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
                 [type(frame) for frame in self._written(transport)],
                 [
                     BotStartedSpeakingFrame,
+                    BotSpeakingFrame,
                     TTSAudioRawFrame,
                     TTSStoppedFrame,
                     BotStoppedSpeakingFrame,

@@ -346,7 +346,7 @@ class BaseOutputTransport(FrameProcessor):
         ``EndFrame``, ``CancelFrame`` and ``InterruptionFrame``). System frames
         arrive right away, audio and video frames and frames with a timestamp
         when they are due to play, and any other frame once the audio queued
-        before it has been sent. The bot started and stopped speaking frames
+        before it has been sent. The bot started, stopped and speaking frames
         arrive when the transport creates them. Transports override this to
         write the frames they support.
 
@@ -904,18 +904,7 @@ class BaseOutputTransport(FrameProcessor):
                 f"Bot{f' [{self._destination}]' if self._destination else ''} started speaking"
             )
 
-            downstream_frame = BotStartedSpeakingFrame()
-            downstream_frame.transport_destination = self._destination
-            upstream_frame = BotStartedSpeakingFrame()
-            upstream_frame.transport_destination = self._destination
-
-            # Setting the siblings id
-            upstream_frame.broadcast_sibling_id = downstream_frame.id
-            downstream_frame.broadcast_sibling_id = upstream_frame.id
-
-            await self._write_frame(downstream_frame)
-            await self._transport.push_frame(downstream_frame)
-            await self._transport.push_frame(upstream_frame, FrameDirection.UPSTREAM)
+            await self._write_and_broadcast(BotStartedSpeakingFrame)
 
         async def _enqueue_flushed_audio_buffer(self):
             """Queue every bit of audio still held back at the end of a speech run.
@@ -1022,18 +1011,7 @@ class BaseOutputTransport(FrameProcessor):
                 f"Bot{f' [{self._destination}]' if self._destination else ''} stopped speaking"
             )
 
-            downstream_frame = BotStoppedSpeakingFrame()
-            downstream_frame.transport_destination = self._destination
-            upstream_frame = BotStoppedSpeakingFrame()
-            upstream_frame.transport_destination = self._destination
-
-            # Setting the siblings id
-            upstream_frame.broadcast_sibling_id = downstream_frame.id
-            downstream_frame.broadcast_sibling_id = upstream_frame.id
-
-            await self._write_frame(downstream_frame)
-            await self._transport.push_frame(downstream_frame)
-            await self._transport.push_frame(upstream_frame, FrameDirection.UPSTREAM)
+            await self._write_and_broadcast(BotStoppedSpeakingFrame)
 
         async def _bot_currently_speaking(self):
             """Handle bot speaking event."""
@@ -1041,10 +1019,23 @@ class BaseOutputTransport(FrameProcessor):
 
             diff_time = time.time() - self._bot_speaking_frame_time
             if diff_time >= self._bot_speaking_frame_period:
-                await self._transport.broadcast_frame(BotSpeakingFrame)
+                await self._write_and_broadcast(BotSpeakingFrame)
                 self._bot_speaking_frame_time = time.time()
 
             self._bot_speech_last_time = time.time()
+
+        async def _write_and_broadcast(self, frame_cls: type[Frame]):
+            """Write a frame for this destination and push it upstream and downstream."""
+            downstream_frame = frame_cls()
+            downstream_frame.transport_destination = self._destination
+            upstream_frame = frame_cls()
+            upstream_frame.transport_destination = self._destination
+            upstream_frame.broadcast_sibling_id = downstream_frame.id
+            downstream_frame.broadcast_sibling_id = upstream_frame.id
+
+            await self._write_frame(downstream_frame)
+            await self._transport.push_frame(downstream_frame)
+            await self._transport.push_frame(upstream_frame, FrameDirection.UPSTREAM)
 
         async def _maybe_bot_currently_speaking(self, frame: SpeechOutputAudioRawFrame):
             if not is_silence(frame.audio):
