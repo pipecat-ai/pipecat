@@ -219,7 +219,9 @@ async def run_test(
             await runner.cancel()
             raise
 
-    runner = WorkerRunner()
+    # The host process owns its signals: a long-lived loop, such as a server
+    # running pipelines on request, would otherwise keep the runner's handler.
+    runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
     await runner.add_workers(worker)
     # Both finish before an error is raised, so the runner never outlives the test.
     for result in await asyncio.gather(push_frames(), runner.run(), return_exceptions=True):
