@@ -540,7 +540,7 @@ async def _make_wedging_transport(write_frame: AsyncMock, *, timeout: float) -> 
     params = TransportParams(
         audio_out_enabled=True,
         audio_out_end_silence_secs=0,
-        audio_out_write_timeout_secs=timeout,
+        write_timeout_secs=timeout,
     )
     transport = BaseOutputTransport(params)
     transport.push_frame = AsyncMock()
@@ -624,6 +624,32 @@ class TestBaseOutputTransportWriteTimeout(unittest.IsolatedAsyncioTestCase):
         # write, so the exact count (resampling shifts it) doesn't matter.
         self.assertGreater(write.call_count, 20)
         self.assertTrue(transport.is_usable)
+
+    async def test_a_stuck_write_of_any_frame_writes_off_the_peer(self):
+        never_returns = asyncio.Event()
+
+        async def wedged(_frame):
+            await never_returns.wait()
+            return True
+
+        write = AsyncMock(side_effect=wedged)
+        transport = await _make_wedging_transport(write, timeout=0.3)
+
+        message = OutputTransportMessageUrgentFrame(message={"hello": "world"})
+        await asyncio.wait_for(
+            transport.process_frame(message, FrameDirection.DOWNSTREAM), timeout=5.0
+        )
+        await transport.process_frame(_one_second_of_audio(), FrameDirection.DOWNSTREAM)
+        await asyncio.sleep(0.3)
+
+        write.assert_awaited_once_with(message)
+        self.assertFalse(transport.is_usable)
+
+    def test_deprecated_audio_out_write_timeout_secs_sets_write_timeout_secs(self):
+        with self.assertWarns(DeprecationWarning):
+            params = TransportParams(audio_out_write_timeout_secs=3.0)
+
+        self.assertEqual(params.write_timeout_secs, 3.0)
 
 
 class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
