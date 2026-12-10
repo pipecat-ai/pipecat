@@ -39,8 +39,10 @@ from pipecat.frames.frames import (
     OutputAudioRawFrame,
     OutputDTMFFrame,
     OutputDTMFUrgentFrame,
+    OutputImageRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
+    SpriteFrame,
     StartFrame,
     TextFrame,
     TTSAudioRawFrame,
@@ -1061,18 +1063,61 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
-    async def test_input_and_upstream_frames_are_not_written(self):
+    async def test_input_frames_are_not_written(self):
         transport = await _make_transport()
         try:
-            input_audio = InputAudioRawFrame(b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
-            error = ErrorFrame("error")
-            await transport.process_frame(input_audio, FrameDirection.DOWNSTREAM)
-            await transport.process_frame(error, FrameDirection.UPSTREAM)
+            frame = InputAudioRawFrame(b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+            await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
             await asyncio.sleep(0.1)
 
             self.assertEqual(self._written(transport), [])
-            transport.push_frame.assert_any_await(input_audio, FrameDirection.DOWNSTREAM)
-            transport.push_frame.assert_any_await(error, FrameDirection.UPSTREAM)
+            transport.push_frame.assert_any_await(frame, FrameDirection.DOWNSTREAM)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_upstream_frames_are_written_right_away_and_passed_on(self):
+        transport = await _make_transport()
+        try:
+            for frame in (ErrorFrame("error"), TextFrame("hello")):
+                with self.subTest(frame=frame.name):
+                    await transport.process_frame(frame, FrameDirection.UPSTREAM)
+                    self.assertEqual(self._written(transport).count(frame), 1)
+
+                    await asyncio.sleep(0.1)
+                    pushed = transport.push_frame.call_args_list
+                    pushes = [call.args for call in pushed if call.args[0] is frame]
+                    self.assertEqual(pushes, [(frame, FrameDirection.UPSTREAM)])
+                    self.assertEqual(self._written(transport).count(frame), 1)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_upstream_output_and_audio_control_frames_are_passed_on_unwritten(self):
+        transport = await _make_transport(
+            mixer=_PassthroughMixer(), audio_filter=_InvertingFilter()
+        )
+        try:
+            sender = transport._media_senders[None]
+            image = OutputImageRawFrame(image=b"\x00" * 12, size=(2, 2), format="RGB")
+            frames = [
+                TTSAudioRawFrame(b"\x01" * sender.audio_chunk_size, sender.sample_rate, 1),
+                image,
+                SpriteFrame(images=[image]),
+                OutputTransportMessageFrame(message={"hello": "world"}),
+                OutputDTMFFrame(button=KeypadEntry.ONE),
+                MixerEnableFrame(enable=False),
+                FilterEnableFrame(enable=False),
+                VolumeFrame(volume=0.5),
+                VolumeGainFrame(gain=0.5),
+            ]
+            for frame in frames:
+                await transport.process_frame(frame, FrameDirection.UPSTREAM)
+            await asyncio.sleep(0.1)
+
+            written = self._written(transport)
+            for frame in frames:
+                self.assertNotIn(frame, written)
+                transport.push_frame.assert_any_await(frame, FrameDirection.UPSTREAM)
+            self.assertFalse(any(isinstance(frame, BotStartedSpeakingFrame) for frame in written))
         finally:
             await transport.cancel(CancelFrame())
 
@@ -1123,15 +1168,26 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
-    async def test_mixer_control_frames_are_written(self):
-        transport = await _make_transport(mixer=_PassthroughMixer())
-        try:
-            frame = MixerEnableFrame(enable=False)
-            await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+    async def test_mixer_filter_and_volume_frames_are_not_written(self):
+        for mixer, audio_filter in ((None, None), (_PassthroughMixer(), _InvertingFilter())):
+            with self.subTest(mixer=mixer, audio_filter=audio_filter):
+                transport = await _make_transport(mixer=mixer, audio_filter=audio_filter)
+                try:
+                    frames = [
+                        MixerEnableFrame(enable=True),
+                        FilterEnableFrame(enable=True),
+                        VolumeFrame(volume=1.0),
+                        VolumeGainFrame(gain=1.0),
+                    ]
+                    for frame in frames:
+                        await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+                    await asyncio.sleep(0.1)
 
-            self.assertIn(frame, self._written(transport))
-        finally:
-            await transport.cancel(CancelFrame())
+                    written = self._written(transport)
+                    for frame in frames:
+                        self.assertNotIn(frame, written)
+                finally:
+                    await transport.cancel(CancelFrame())
 
     async def test_transport_messages_are_written(self):
         transport = await _make_transport()

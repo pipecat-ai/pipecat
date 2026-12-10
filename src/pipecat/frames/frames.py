@@ -341,7 +341,7 @@ class URLImageRawFrame(OutputImageRawFrame):
 
 
 @dataclass
-class SpriteFrame(DataFrame):
+class SpriteFrame(DataFrame, OutputFrame):
     """Animated sprite frame containing multiple images.
 
     An animated sprite that will be shown by the transport if the transport's

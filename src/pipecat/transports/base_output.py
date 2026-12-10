@@ -40,6 +40,7 @@ from pipecat.frames.frames import (
     OutputAudioRawFrame,
     OutputDTMFFrame,
     OutputDTMFUrgentFrame,
+    OutputFrame,
     OutputImageRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
@@ -341,15 +342,17 @@ class BaseOutputTransport(FrameProcessor):
     async def write_frame(self, frame: Frame) -> bool:
         """Write a frame to the transport.
 
-        Every downstream frame the transport receives arrives here, except
-        input frames and the frames the transport acts on itself (``StartFrame``,
-        ``EndFrame``, ``CancelFrame`` and ``InterruptionFrame``), and so do
-        urgent transport messages and DTMF that come from upstream. System frames
-        arrive right away, audio and video frames and frames with a timestamp
-        when they are due to play, and any other frame once the audio queued
-        before it has been sent. The bot started, stopped and speaking frames
-        arrive when the transport creates them. Transports override this to
-        write the frames they support.
+        Every frame the transport receives arrives here, from either direction,
+        except input frames and the frames the transport acts on itself
+        (``StartFrame``, ``EndFrame``, ``CancelFrame``, ``InterruptionFrame`` and
+        the mixer, filter and volume control frames). Output frames from upstream
+        arrive only if they are system frames, such as urgent transport messages
+        and DTMF: the others are written in order with the audio going downstream.
+        System frames and frames from upstream arrive right away, audio and video
+        frames and frames with a timestamp when they are due to play, and any
+        other frame once the audio queued before it has been sent. The bot
+        started, stopped and speaking frames arrive when the transport creates
+        them. Transports override this to write the frames they support.
 
         Args:
             frame: The frame to write.
@@ -526,12 +529,15 @@ class BaseOutputTransport(FrameProcessor):
         elif isinstance(frame, InterruptionFrame):
             await self.push_frame(frame, direction)
             await self._handle_frame(frame)
-        elif isinstance(frame, (OutputTransportMessageUrgentFrame, OutputDTMFUrgentFrame)):
+        elif isinstance(frame, OutputFrame) and isinstance(frame, SystemFrame):
             # Written from either direction, so a processor after the transport
-            # can reach it by pushing one upstream. Neither goes any further.
+            # can reach it by pushing one upstream. It goes no further.
             await self._handle_frame(frame)
-        elif isinstance(frame, InputFrame) or direction == FrameDirection.UPSTREAM:
+        elif isinstance(frame, InputFrame):
             await self.push_frame(frame, direction)
+        elif direction == FrameDirection.UPSTREAM:
+            await self.push_frame(frame, direction)
+            await self._handle_upstream_frame(frame)
         elif isinstance(frame, SystemFrame):
             await self.push_frame(frame, direction)
             await self._handle_frame(frame)
@@ -540,18 +546,14 @@ class BaseOutputTransport(FrameProcessor):
 
     async def _handle_frame(self, frame: Frame):
         """Handle frames by routing them to appropriate media senders."""
-        if frame.transport_destination not in self._media_senders:
-            logger.warning(
-                f"{self} destination [{frame.transport_destination}] not registered for frame {frame}"
-            )
+        sender = self._media_sender(frame)
+        if not sender:
             return
-
-        sender = self._media_senders[frame.transport_destination]
 
         if isinstance(frame, InterruptionFrame):
             await sender.handle_interruptions(frame)
         elif isinstance(frame, SystemFrame):
-            await sender.handle_system_frame(frame)
+            await sender.handle_immediate_frame(frame)
         elif isinstance(frame, OutputAudioRawFrame):
             await sender.handle_audio_frame(frame)
         elif isinstance(frame, (OutputImageRawFrame, SpriteFrame)):
@@ -568,6 +570,34 @@ class BaseOutputTransport(FrameProcessor):
             await sender.handle_timed_frame(frame)
         else:
             await sender.handle_sync_frame(frame)
+
+    async def _handle_upstream_frame(self, frame: Frame):
+        """Write a frame from upstream right away, ahead of anything queued.
+
+        Output frames and the transport's own mixer, filter and volume control
+        frames are not written. An output frame is written in its place among
+        the frames going downstream, and an upstream frame has no such place.
+        """
+        if isinstance(
+            frame,
+            (OutputFrame, MixerControlFrame, FilterControlFrame, VolumeFrame, VolumeGainFrame),
+        ):
+            return
+
+        sender = self._media_sender(frame)
+        if not sender:
+            return
+
+        await sender.handle_immediate_frame(frame)
+
+    def _media_sender(self, frame: Frame) -> "BaseOutputTransport.MediaSender | None":
+        """Return the media sender for the frame's destination, if it has one."""
+        sender = self._media_senders.get(frame.transport_destination)
+        if not sender:
+            logger.warning(
+                f"{self} destination [{frame.transport_destination}] not registered for frame {frame}"
+            )
+        return sender
 
     #
     # Media Sender
@@ -787,11 +817,11 @@ class BaseOutputTransport(FrameProcessor):
             if not (self._audio_runs or self._audio_queue.has_frame(OutputAudioRawFrame)):
                 await self._bot_stopped_speaking()
 
-        async def handle_system_frame(self, frame: SystemFrame):
-            """Write a system frame right away, ahead of anything queued.
+        async def handle_immediate_frame(self, frame: Frame):
+            """Write a frame right away, ahead of anything queued.
 
             Args:
-                frame: The system frame to write.
+                frame: The frame to write.
             """
             await self._write_frame(frame)
 
@@ -880,7 +910,6 @@ class BaseOutputTransport(FrameProcessor):
             """
             if self._mixer:
                 await self._mixer.process_frame(frame)
-            await self._write_frame(frame)
 
         #
         # Audio handling
@@ -1073,21 +1102,22 @@ class BaseOutputTransport(FrameProcessor):
                 await self._set_video_image(frame)
             elif isinstance(frame, SpriteFrame):
                 await self._set_video_images(frame.images)
-            else:
+            elif isinstance(frame, TTSStoppedFrame):
                 await self._write_frame(frame)
-
-            if isinstance(frame, TTSStoppedFrame):
                 # We will only trigger bot stopped speaking based on the TTSStoppedFrame,
                 # if we have received audio from TTS
                 if self._tts_audio_received:
                     logger.debug("Bot stopped speaking based on TTSStoppedFrame")
                     await self._bot_stopped_speaking()
-            elif isinstance(frame, FilterControlFrame) and self._filter:
-                await self._filter.process_frame(frame)
+            elif isinstance(frame, FilterControlFrame):
+                if self._filter:
+                    await self._filter.process_frame(frame)
             elif isinstance(frame, VolumeFrame):
                 self._volume = frame.volume
             elif isinstance(frame, VolumeGainFrame):
                 self._volume_gain = frame.gain
+            else:
+                await self._write_frame(frame)
 
         async def _write_frame(self, frame: Frame):
             """Write a frame to the transport, playing DTMF as tones without native DTMF."""
