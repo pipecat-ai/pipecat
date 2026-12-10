@@ -62,6 +62,7 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
     LLMTextFrame,
     OutputAudioRawFrame,
     OutputTransportMessageFrame,
@@ -826,6 +827,7 @@ class ConnectA2ATurnProcessor(FrameProcessor):
         self._tts_text: list[str] = []
         self._running_tools: dict[str, dict[str, Any]] = {}
         self._tools: list[dict[str, Any]] = []
+        self._followup_expected = False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Forward the frame and close the response when it ends.
@@ -862,8 +864,17 @@ class ConnectA2ATurnProcessor(FrameProcessor):
             await self.push_frame(OutputTransportMessageFrame(message={_TEXT: frame.text}))
         elif isinstance(frame, TTSStoppedFrame):
             await self._close_response(_TURN_END, " ".join(self._tts_text))
+        elif isinstance(frame, LLMFullResponseStartFrame):
+            self._followup_expected = False
         elif isinstance(frame, LLMFullResponseEndFrame) and not self._tts_text:
             # With a TTS service the response closes when the speech ends instead.
+            if self._running_tools or self._followup_expected:
+                # The LLM answers again once its tool calls return, and that answer belongs to
+                # this response: Connect ends the conversation turn when the response closes.
+                if self._llm_text:
+                    self._llm_text.append(" ")
+                    await self.push_frame(OutputTransportMessageFrame(message={_TEXT: " "}))
+                return
             await self._close_response(_TEXT_END, "".join(self._llm_text))
 
     def _track_tool_call(self, frame: Frame):
@@ -889,6 +900,7 @@ class ConnectA2ATurnProcessor(FrameProcessor):
             }
             tool.update(result=frame.result, error=frame.error, end_ns=now)
             self._tools.append(tool)
+            self._followup_expected = self._followup_expected or frame.run_llm is not False
 
     def _take_transcripts(self, agent_text: str) -> dict[str, Any]:
         transcripts = {

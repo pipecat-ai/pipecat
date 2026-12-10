@@ -712,3 +712,65 @@ class TestToolSpans:
 
         trace = pushed[-1].message["connect_a2a_finish"]["trace"]
         assert [t["name"] for t in trace["tools"]] == ["end_call"]
+
+
+class TestToolCallFollowUp:
+    async def run(self, frames):
+        processor = ConnectA2ATurnProcessor()
+        pushed = []
+
+        async def capture(frame, direction=FrameDirection.DOWNSTREAM):
+            pushed.append(frame)
+
+        processor.push_frame = capture
+        for frame in frames:
+            await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        return pushed
+
+    def closes(self, pushed):
+        return [
+            f.message
+            for f in pushed
+            if isinstance(f, OutputTransportMessageFrame) and "connect_a2a_text_end" in f.message
+        ]
+
+    @pytest.mark.asyncio
+    async def test_chat_response_stays_open_for_the_answer_after_a_tool_call(self):
+        from pipecat.frames.frames import (
+            FunctionCallInProgressFrame,
+            FunctionCallResultFrame,
+            LLMFullResponseStartFrame,
+        )
+
+        pushed = await self.run(
+            [
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Checking."),
+                FunctionCallInProgressFrame("weather", "c1", {"city": "Seattle"}),
+                LLMFullResponseEndFrame(),
+                FunctionCallResultFrame(
+                    "weather", "c1", {"city": "Seattle"}, "sunny", run_llm=True
+                ),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("It is sunny."),
+                LLMFullResponseEndFrame(),
+            ]
+        )
+
+        (close,) = self.closes(pushed)
+        assert close["connect_a2a_text_end"]["agent"] == "Checking. It is sunny."
+        assert [t["name"] for t in close["connect_a2a_text_end"]["tools"]] == ["weather"]
+
+    @pytest.mark.asyncio
+    async def test_chat_response_closes_when_the_tool_result_needs_no_answer(self):
+        from pipecat.frames.frames import FunctionCallInProgressFrame, FunctionCallResultFrame
+
+        pushed = await self.run(
+            [
+                FunctionCallInProgressFrame("end_call", "c1", {}),
+                FunctionCallResultFrame("end_call", "c1", {}, "ok", run_llm=False),
+                LLMFullResponseEndFrame(),
+            ]
+        )
+
+        assert len(self.closes(pushed)) == 1
