@@ -7,13 +7,17 @@
 """Tests for the WebSocket client transport."""
 
 import asyncio
+import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import websockets
 
 import pipecat.transports.websocket.client as websocket_client
-from pipecat.frames.frames import Frame, OutputAudioRawFrame
+from pipecat.clocks.system_clock import SystemClock
+from pipecat.frames.frames import Frame, InterruptionFrame, OutputAudioRawFrame
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.transports.websocket.client import (
     WebsocketClientCallbacks,
@@ -145,3 +149,50 @@ async def test_every_frame_is_paced_when_payloads_are_coalesced():
     assert written == [True] * 9
     assert output._write_audio_sleep.await_count == 9
     assert connection.send.await_count == 3
+
+
+class _RecordingSerializer(FrameSerializer):
+    """Serializes every frame it is given to its class name."""
+
+    def __init__(self):
+        super().__init__()
+        self.frames: list[Frame] = []
+
+    async def serialize(self, frame: Frame) -> str | bytes | None:
+        """Record the frame and emit its class name."""
+        self.frames.append(frame)
+        return type(frame).__name__
+
+    async def deserialize(self, data: str | bytes) -> Frame | None:
+        """Unused; only the output transport is exercised here."""
+        return None
+
+
+@pytest.mark.asyncio
+async def test_interruption_is_sent_and_resets_pacing():
+    """An interruption reaches the serializer, so the server can drop the audio it
+    still holds, and the pacing clock restarts instead of waiting out audio
+    that was discarded. The server and FastAPI transports already do both."""
+    serializer = _RecordingSerializer()
+    params = WebsocketClientParams(serializer=serializer, audio_out_enabled=True)
+    output = WebsocketClientTransport(uri="ws://localhost:1", params=params).output()
+    output._session.connect = AsyncMock()
+
+    await output.setup(
+        FrameProcessorSetup(
+            clock=SystemClock(),
+            task_manager=TaskManager(),
+            pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
+        )
+    )
+
+    connection = AsyncMock()
+    connection.state = websockets.State.OPEN
+    output._session._websocket = connection
+    output._next_send_time = time.monotonic() + 10
+
+    await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    assert [type(f) for f in serializer.frames] == [InterruptionFrame]
+    connection.send.assert_awaited_once_with("InterruptionFrame")
+    assert output._next_send_time == 0
