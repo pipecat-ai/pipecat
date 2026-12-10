@@ -5459,6 +5459,17 @@
       "location": "pipecat/transports/base_transport.py"
     },
     {
+      "subject": "TransportParams.audio_out_write_timeout_secs",
+      "module": "pipecat.transports.base_transport",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_timeout_secs",
+      "message": "Use ``write_timeout_secs`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/base_transport.py"
+    },
+    {
       "subject": "TransportParams.video_out_bitrate",
       "module": "pipecat.transports.base_transport",
       "kind": "parameter",

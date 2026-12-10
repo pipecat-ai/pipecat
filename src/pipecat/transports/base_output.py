@@ -1123,15 +1123,49 @@ class BaseOutputTransport(FrameProcessor):
             else:
                 await self._write_frame(frame)
 
-        async def _write_frame(self, frame: Frame):
-            """Write a frame to the transport, playing DTMF as tones without native DTMF."""
+        async def _write_frame(self, frame: Frame) -> bool:
+            """Write a frame to the transport, giving up if the write never returns.
+
+            A client that stops reading is the common way to get there: the
+            connection stays up and nothing fails, so the transport has neither
+            an error to report nor state to check. That leaves how long the
+            write takes as the only signal available.
+
+            Args:
+                frame: The frame to write.
+
+            Returns:
+                Whether the transport took the frame.
+            """
+            # Reporting the timeout below costs the transport its usability, so
+            # a peer is only written off once however much is still queued.
+            if not self._transport.is_usable:
+                return False
+
+            timeout = self._params.write_timeout_secs
+            try:
+                return await asyncio.wait_for(self._route_write(frame), timeout=timeout)
+            except TimeoutError as e:
+                await self._transport.push_error(
+                    f"{self._transport} timed out after {timeout}s writing {frame.name} to the "
+                    "transport; the peer has stopped reading",
+                    exception=e,
+                    force_treat_as_permanent=True,
+                )
+                return False
+
+        async def _route_write(self, frame: Frame) -> bool:
+            """Write a frame through DTMF handling, a deprecated override or write_frame()."""
             is_dtmf = isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame))
             if is_dtmf and self._transport._overrides_write_dtmf:
                 await self._transport.write_dtmf(frame)
+                written = True
             elif is_dtmf:
                 await self._transport._handle_dtmf_frame(frame)
+                written = True
             else:
-                await self._transport._write_frame_or_override(frame)
+                written = await self._transport._write_frame_or_override(frame)
+            return written
 
         async def _filter_audio(self, frame: Frame):
             """Run the output filter over a frame taken from the audio queue.
@@ -1224,7 +1258,7 @@ class BaseOutputTransport(FrameProcessor):
             silence_frame = OutputAudioRawFrame(
                 audio=silence, sample_rate=self.sample_rate, num_channels=1
             )
-            await self._internal_write_audio_frame(silence_frame)
+            await self._write_frame(silence_frame)
 
         async def _audio_task_handler(self):
             """Main audio processing task handler."""
@@ -1249,7 +1283,7 @@ class BaseOutputTransport(FrameProcessor):
                 # Try to send audio to the transport.
                 try:
                     if isinstance(frame, OutputAudioRawFrame):
-                        push_downstream = await self._internal_write_audio_frame(frame)
+                        push_downstream = await self._write_frame(frame)
                 except Exception as e:
                     logger.error(f"{self} Error writing {frame} to transport: {e}")
                     push_downstream = False
@@ -1258,36 +1292,6 @@ class BaseOutputTransport(FrameProcessor):
                 # downstream in case anyone else needs it.
                 if push_downstream:
                     await self._transport.push_frame(frame)
-
-        async def _internal_write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
-            """Write a frame to the transport, giving up if the write never returns.
-
-            A client that stops reading is the common way to get there: the
-            connection stays up and nothing fails, so the transport has neither
-            an error to report nor state to check. That leaves how long the
-            write takes as the only signal available.
-
-            Returns:
-                Whether the transport took the frame.
-            """
-            # Reporting the timeout below costs the transport its usability, so
-            # a peer is only written off once however much audio is still queued.
-            if not self._transport.is_usable:
-                return False
-
-            timeout = self._params.audio_out_write_timeout_secs
-            try:
-                return await asyncio.wait_for(
-                    self._transport._write_frame_or_override(frame), timeout=timeout
-                )
-            except TimeoutError as e:
-                await self._transport.push_error(
-                    f"{self._transport} timed out after {timeout}s writing audio to the "
-                    "transport; the peer has stopped reading",
-                    exception=e,
-                    force_treat_as_permanent=True,
-                )
-                return False
 
         #
         # Video handling
@@ -1395,7 +1399,7 @@ class BaseOutputTransport(FrameProcessor):
             frame = await self._transport.get_event_loop().run_in_executor(
                 self._executor, resize_frame, frame
             )
-            await self._transport._write_frame_or_override(frame)
+            await self._write_frame(frame)
 
         #
         # Clock handling
