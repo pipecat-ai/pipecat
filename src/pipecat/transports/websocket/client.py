@@ -351,7 +351,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         self._session = session
         self._params = params
 
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
@@ -421,7 +421,21 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         """
         await self._send_frame(frame)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames to the WebSocket.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with optional WAV header.
 
         Args:

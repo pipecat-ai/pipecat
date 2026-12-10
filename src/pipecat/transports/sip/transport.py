@@ -471,7 +471,23 @@ class SIPOutputTransport(BaseOutputTransport):
         if kind == "audio":
             self._resampler.reset()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames to the call.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write one audio buffer to the call, at its rate and channel count.
 
         The call's transmit buffer never blocks and rejects what it
@@ -512,7 +528,7 @@ class SIPOutputTransport(BaseOutputTransport):
                 await asyncio.sleep(AUDIO_OUT_RETRY_SECS)
         return True
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write one video frame to the call, converting RGB to I420.
 
         The base sender has already resized the frame to

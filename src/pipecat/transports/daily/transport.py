@@ -2367,7 +2367,28 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         await self._client.register_audio_destination(destination)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames to the Daily call.
+
+        SIP transfer, SIP refer and remote participant update frames are carried
+        out once the audio before them has been sent.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        else:
+            await self._write_transport_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the Daily call.
 
         Args:
@@ -2378,7 +2399,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_audio_frame(frame)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the Daily call.
 
         Args:
@@ -2389,7 +2410,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_video_frame(frame)
 
-    async def write_transport_frame(self, frame: Frame):
+    async def _write_transport_frame(self, frame: Frame):
         """Handle queued SIP frames after preceding audio has been sent.
 
         Args:

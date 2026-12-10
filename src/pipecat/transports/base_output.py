@@ -55,7 +55,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.transports.base_transport import TransportParams
-from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.frame_queue import FramePriorityQueue, FrameQueue
 from pipecat.utils.time import nanoseconds_to_seconds
@@ -72,6 +72,10 @@ class BaseOutputTransport(FrameProcessor):
     timing coordination, and media streaming. Supports multiple output destinations
     and provides interruption handling for real-time communication.
     """
+
+    _overrides_write_audio_frame = False
+    _overrides_write_video_frame = False
+    _overrides_write_transport_frame = False
 
     def __init__(self, params: TransportParams, **kwargs):
         """Initialize the base output transport.
@@ -107,6 +111,39 @@ class BaseOutputTransport(FrameProcessor):
                 "`TransportParams.video_out_bitrate` is deprecated since 1.1.0 and will be "
                 "removed in 2.0.0. Use provider-specific settings instead.",
                 stacklevel=2,
+            )
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # A subclass that still overrides a deprecated write method gets its
+        # frames through it. stacklevel=3 steps past ABCMeta.__new__, which
+        # calls this hook, so each warning points at the subclass's definition.
+        cls._overrides_write_audio_frame = (
+            cls.write_audio_frame is not BaseOutputTransport.write_audio_frame
+        )
+        if cls._overrides_write_audio_frame:
+            warn_deprecated(
+                f"`{cls.__name__}.write_audio_frame` is deprecated since 1.19.0 and will be "
+                "removed in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
+            )
+        cls._overrides_write_video_frame = (
+            cls.write_video_frame is not BaseOutputTransport.write_video_frame
+        )
+        if cls._overrides_write_video_frame:
+            warn_deprecated(
+                f"`{cls.__name__}.write_video_frame` is deprecated since 1.19.0 and will be "
+                "removed in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
+            )
+        cls._overrides_write_transport_frame = (
+            cls.write_transport_frame is not BaseOutputTransport.write_transport_frame
+        )
+        if cls._overrides_write_transport_frame:
+            warn_deprecated(
+                f"`{cls.__name__}.write_transport_frame` is deprecated since 1.19.0 and will "
+                "be removed in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
             )
 
     @property
@@ -277,8 +314,31 @@ class BaseOutputTransport(FrameProcessor):
         """
         pass
 
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame to the transport.
+
+        Audio and video frames arrive when they are due to play. Any other
+        frame queued with audio arrives once the audio before it has been
+        sent. Transports override this to write the frames they support.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame. A serializer that emits no
+            payload has still taken it; see :meth:`FrameSerializer.serialize`.
+        """
+        return False
+
+    @deprecated(
+        "`BaseOutputTransport.write_video_frame` is deprecated since 1.19.0 and will be "
+        "removed in 2.0.0. Use `write_frame` instead."
+    )
     async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the transport.
+
+        .. deprecated:: 1.19.0
+            Use :meth:`write_frame` instead. Will be removed in 2.0.0.
 
         Args:
             frame: The output video frame to write.
@@ -286,19 +346,25 @@ class BaseOutputTransport(FrameProcessor):
         Returns:
             True if the video frame was written successfully, False otherwise.
         """
-        return False
+        return await self.write_frame(frame)
 
+    @deprecated(
+        "`BaseOutputTransport.write_audio_frame` is deprecated since 1.19.0 and will be "
+        "removed in 2.0.0. Use `write_frame` instead."
+    )
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the transport.
+
+        .. deprecated:: 1.19.0
+            Use :meth:`write_frame` instead. Will be removed in 2.0.0.
 
         Args:
             frame: The output audio frame to write.
 
         Returns:
-            Whether the transport took the frame. A serializer that emits no
-            payload has still taken it; see :meth:`FrameSerializer.serialize`.
+            Whether the transport took the frame.
         """
-        return False
+        return await self.write_frame(frame)
 
     async def write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Write a DTMF tone using the transport's preferred method.
@@ -311,17 +377,35 @@ class BaseOutputTransport(FrameProcessor):
         else:
             await self._write_dtmf_audio(frame)
 
+    @deprecated(
+        "`BaseOutputTransport.write_transport_frame` is deprecated since 1.19.0 and will be "
+        "removed in 2.0.0. Use `write_frame` instead."
+    )
     async def write_transport_frame(self, frame: Frame):
         """Handle a queued frame after preceding audio has been sent.
 
-        Override in transport subclasses to handle custom frame types that
-        flow through the audio queue. Called by the media sender after the
-        frame has waited for any preceding audio to finish.
+        .. deprecated:: 1.19.0
+            Use :meth:`write_frame` instead. Will be removed in 2.0.0.
 
         Args:
             frame: The frame to handle.
         """
-        pass
+        await self.write_frame(frame)
+
+    async def _write_frame_or_override(self, frame: Frame) -> bool:
+        """Write a frame through the subclass's deprecated override, or write_frame()."""
+        is_audio = isinstance(frame, OutputAudioRawFrame)
+        is_video = isinstance(frame, OutputImageRawFrame)
+        if is_audio and self._overrides_write_audio_frame:
+            written = await self.write_audio_frame(frame)
+        elif is_video and self._overrides_write_video_frame:
+            written = await self.write_video_frame(frame)
+        elif not is_audio and not is_video and self._overrides_write_transport_frame:
+            await self.write_transport_frame(frame)
+            written = True
+        else:
+            written = await self.write_frame(frame)
+        return written
 
     def _supports_native_dtmf(self) -> bool:
         """Override in transport implementations that support native DTMF.
@@ -352,7 +436,7 @@ class BaseOutputTransport(FrameProcessor):
             dtmf_audio_frame = OutputAudioRawFrame(
                 audio=dtmf_audio, sample_rate=self._sample_rate, num_channels=1
             )
-            await self.write_audio_frame(dtmf_audio_frame)
+            await self._write_frame_or_override(dtmf_audio_frame)
 
     async def send_audio(self, frame: OutputAudioRawFrame):
         """Send an audio frame downstream.
@@ -957,7 +1041,7 @@ class BaseOutputTransport(FrameProcessor):
             elif isinstance(frame, VolumeGainFrame):
                 self._volume_gain = frame.gain
             else:
-                await self._transport.write_transport_frame(frame)
+                await self._transport._write_frame_or_override(frame)
 
         async def _filter_audio(self, frame: Frame):
             """Run the output filter over a frame taken from the audio queue.
@@ -1104,7 +1188,7 @@ class BaseOutputTransport(FrameProcessor):
             timeout = self._params.audio_out_write_timeout_secs
             try:
                 return await asyncio.wait_for(
-                    self._transport.write_audio_frame(frame), timeout=timeout
+                    self._transport._write_frame_or_override(frame), timeout=timeout
                 )
             except TimeoutError as e:
                 await self._transport.push_error(
@@ -1221,7 +1305,7 @@ class BaseOutputTransport(FrameProcessor):
             frame = await self._transport.get_event_loop().run_in_executor(
                 self._executor, resize_frame, frame
             )
-            await self._transport.write_video_frame(frame)
+            await self._transport._write_frame_or_override(frame)
 
         #
         # Clock handling

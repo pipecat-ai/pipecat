@@ -33,6 +33,7 @@ from pipecat.frames.frames import (
     MixerControlFrame,
     OutputAudioRawFrame,
     StartFrame,
+    TextFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
@@ -116,8 +117,12 @@ async def _make_transport(
     )
     transport = BaseOutputTransport(params)
     transport.push_frame = AsyncMock()
-    transport.write_audio_frame = AsyncMock(return_value=True)
+    transport.write_frame = AsyncMock(return_value=True)
+    await _start_transport(transport)
+    return transport
 
+
+async def _start_transport(transport: BaseOutputTransport):
     task_manager = TaskManager()
     await transport.setup(
         FrameProcessorSetup(
@@ -129,7 +134,6 @@ async def _make_transport(
     start_frame = StartFrame(audio_out_sample_rate=16000)
     await transport.process_frame(start_frame, FrameDirection.DOWNSTREAM)
     await transport.set_transport_ready(start_frame)
-    return transport
 
 
 class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
@@ -148,7 +152,7 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
             finished.set()
             return True
 
-        transport.write_audio_frame.side_effect = write
+        transport.write_frame.side_effect = write
         try:
             sender = transport._media_senders[None]
             frame = TTSAudioRawFrame(b"\x01" * sender.audio_chunk_size, sender.sample_rate, 1)
@@ -224,9 +228,7 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
             await transport.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
             await asyncio.sleep(0.05)
 
-            written = b"".join(
-                call.args[0].audio for call in transport.write_audio_frame.call_args_list
-            )
+            written = b"".join(call.args[0].audio for call in transport.write_frame.call_args_list)
             self.assertEqual(written, uninterruptible.audio + b"\x00" * (chunk_size // 2))
             pushed = [type(call.args[0]) for call in transport.push_frame.call_args_list]
             self.assertIn(BotStoppedSpeakingFrame, pushed)
@@ -241,7 +243,7 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return True
 
-        transport.write_audio_frame.side_effect = write
+        transport.write_frame.side_effect = write
         try:
             sender = transport._media_senders[None]
 
@@ -276,7 +278,7 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
 
             # Mixer-only frames flow while the queue is empty.
             await asyncio.sleep(0.1)
-            self.assertGreater(transport.write_audio_frame.call_count, 0)
+            self.assertGreater(transport.write_frame.call_count, 0)
 
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
 
@@ -285,9 +287,9 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(task_before.cancelled())
 
             # Mixer frames keep flowing across the interruption.
-            count_after_interruption = transport.write_audio_frame.call_count
+            count_after_interruption = transport.write_frame.call_count
             await asyncio.sleep(0.1)
-            self.assertGreater(transport.write_audio_frame.call_count, count_after_interruption)
+            self.assertGreater(transport.write_frame.call_count, count_after_interruption)
         finally:
             await transport.cancel(CancelFrame())
 
@@ -309,7 +311,7 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
         try:
             sender = transport._media_senders[None]
 
-            # Pause the audio task by patching write_audio_frame with a slow
+            # Pause the audio task by patching write_frame with a slow
             # write, so the queued bot audio can't be consumed before the
             # interruption arrives.
             write_started = asyncio.Event()
@@ -320,7 +322,7 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
                 await release_write.wait()
                 return True
 
-            transport.write_audio_frame = AsyncMock(side_effect=slow_write)
+            transport.write_frame = AsyncMock(side_effect=slow_write)
             await write_started.wait()
 
             # Queue bot audio (one full chunk) behind the in-flight write.
@@ -369,7 +371,7 @@ class TestBaseOutputTransportChunkInterruptibility(unittest.IsolatedAsyncioTestC
                 await transport.process_frame(f, FrameDirection.DOWNSTREAM)
             await asyncio.sleep(0.1)
 
-            written = [call.args[0] for call in transport.write_audio_frame.call_args_list]
+            written = [call.args[0] for call in transport.write_frame.call_args_list]
             self.assertEqual([w.interruptible for w in written], [False, False, True])
         finally:
             await transport.cancel(CancelFrame())
@@ -404,9 +406,7 @@ class TestBaseOutputTransportAudioBuffering(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             self.assertTrue(sender._bot_speaking)
 
-            written = b"".join(
-                call.args[0].audio for call in transport.write_audio_frame.call_args_list
-            )
+            written = b"".join(call.args[0].audio for call in transport.write_frame.call_args_list)
             self.assertEqual(written, full_audio)
 
             # Trailing audio that doesn't fill up a whole chunk, like the last
@@ -434,9 +434,7 @@ class TestBaseOutputTransportAudioBuffering(unittest.IsolatedAsyncioTestCase):
             # Everything written to the transport across both calls: the
             # first full chunk, followed by the flushed partial chunk once
             # it's been padded out to `chunk_size` with silence.
-            written = b"".join(
-                call.args[0].audio for call in transport.write_audio_frame.call_args_list
-            )
+            written = b"".join(call.args[0].audio for call in transport.write_frame.call_args_list)
             silence_padding = b"\x00" * (chunk_size - partial_len)
             expected = full_audio + partial_audio + silence_padding
             self.assertEqual(written, expected)
@@ -465,7 +463,7 @@ class TestBaseOutputTransportAudioBuffering(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.sleep(0.1)
 
-            written = [call.args[0] for call in transport.write_audio_frame.call_args_list]
+            written = [call.args[0] for call in transport.write_frame.call_args_list]
             self.assertEqual([len(frame.audio) for frame in written], [chunk_size, chunk_size])
             self.assertEqual([frame.num_channels for frame in written], [1, 1])
         finally:
@@ -504,7 +502,7 @@ class TestBaseOutputTransportAudioBuffering(unittest.IsolatedAsyncioTestCase):
             # The flushed frame must be written as the buffered frame's
             # original type, not a generic `OutputAudioRawFrame`, so that bot
             # speaking tracking (which dispatches on frame type) recognizes it.
-            written_frame = transport.write_audio_frame.call_args_list[0].args[0]
+            written_frame = transport.write_frame.call_args_list[0].args[0]
             self.assertIsInstance(written_frame, TTSAudioRawFrame)
             silence_padding = b"\x00" * (chunk_size - len(partial_audio))
             self.assertEqual(written_frame.audio, partial_audio + silence_padding)
@@ -518,9 +516,7 @@ class TestBaseOutputTransportAudioBuffering(unittest.IsolatedAsyncioTestCase):
             await transport.cancel(CancelFrame())
 
 
-async def _make_wedging_transport(
-    write_audio_frame: AsyncMock, *, timeout: float
-) -> BaseOutputTransport:
+async def _make_wedging_transport(write_frame: AsyncMock, *, timeout: float) -> BaseOutputTransport:
     params = TransportParams(
         audio_out_enabled=True,
         audio_out_end_silence_secs=0,
@@ -528,7 +524,7 @@ async def _make_wedging_transport(
     )
     transport = BaseOutputTransport(params)
     transport.push_frame = AsyncMock()
-    transport.write_audio_frame = write_audio_frame
+    transport.write_frame = write_frame
 
     await transport.setup(
         FrameProcessorSetup(
@@ -653,7 +649,8 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         ]
 
     def _written(self, transport) -> bytes:
-        return b"".join(call.args[0].audio for call in transport.write_audio_frame.call_args_list)
+        frames = [call.args[0] for call in transport.write_frame.call_args_list]
+        return b"".join(f.audio for f in frames if isinstance(f, OutputAudioRawFrame))
 
     async def test_delivery_pause_does_not_drop_audio(self):
         """A pause between TTS chunks must not cost any audio.
@@ -702,7 +699,7 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
             await asyncio.sleep(0.1)
-            already_written = len(transport.write_audio_frame.call_args_list)
+            already_written = len(transport.write_frame.call_args_list)
 
             # The next turn is entirely negative. The resampler's filter rings
             # by up to about a tenth of a sudden step, while audio left over
@@ -716,7 +713,7 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             after = b"".join(
                 call.args[0].audio
-                for call in transport.write_audio_frame.call_args_list[already_written:]
+                for call in transport.write_frame.call_args_list[already_written:]
             )
             samples = np.frombuffer(after, dtype=np.int16)
             self.assertGreater(len(samples), 0)
@@ -738,7 +735,7 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
                 TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
             )
             await asyncio.sleep(0.8)
-            written = len(transport.write_audio_frame.call_args_list)
+            written = self._written(transport)
             pushed = len(transport.push_frame.call_args_list)
 
             await transport.process_frame(
@@ -749,7 +746,7 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             )
             await asyncio.sleep(0.8)
 
-            self.assertEqual(len(transport.write_audio_frame.call_args_list), written)
+            self.assertEqual(self._written(transport), written)
             bot_frames = [
                 call.args[0]
                 for call in transport.push_frame.call_args_list[pushed:]
@@ -807,7 +804,7 @@ class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
         )
 
     def _written(self, transport: BaseOutputTransport) -> list[str]:
-        calls = transport.write_audio_frame.call_args_list
+        calls = transport.write_frame.call_args_list
         return [_fingerprint(call.args[0].audio) for call in calls]
 
     async def test_transport_writes_the_filtered_audio(self):
@@ -867,7 +864,7 @@ class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
                 await release_write.wait()
                 return True
 
-            transport.write_audio_frame = AsyncMock(side_effect=held_write)
+            transport.write_frame = AsyncMock(side_effect=held_write)
             first, second, third = (self._audio(transport, fill) for fill in (1, 2, 3))
             audio = [_fingerprint(frame.audio) for frame in (first, second, third)]
             controls = [FilterEnableFrame(enable=False), FilterUpdateSettingsFrame(settings={})]
@@ -947,7 +944,7 @@ class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):
 
     def _written(self, transport: BaseOutputTransport) -> list[int]:
         """The first sample of each chunk written, in order."""
-        calls = transport.write_audio_frame.call_args_list
+        calls = transport.write_frame.call_args_list
         return [int(np.frombuffer(call.args[0].audio, dtype=np.int16)[0]) for call in calls]
 
     async def test_transport_writes_audio_at_its_volume(self):
@@ -989,7 +986,7 @@ class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):
                 await release_write.wait()
                 return True
 
-            transport.write_audio_frame = AsyncMock(side_effect=held_write)
+            transport.write_frame = AsyncMock(side_effect=held_write)
 
             # The first chunk holds the write, so the gain frames and the quiet
             # chunk between them are still queued when the user interrupts.
@@ -1022,3 +1019,92 @@ class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self._written(transport), [32767])
         finally:
             await transport.cancel(CancelFrame())
+
+
+class TestBaseOutputTransportDeprecatedWrites(unittest.IsolatedAsyncioTestCase):
+    """Transports that override the deprecated write methods keep working."""
+
+    async def _start(self, transport: BaseOutputTransport) -> BaseOutputTransport:
+        transport.push_frame = AsyncMock()
+        await _start_transport(transport)
+        return transport
+
+    def _params(self) -> TransportParams:
+        return TransportParams(audio_out_enabled=True, audio_out_end_silence_secs=0)
+
+    async def test_audio_reaches_an_override_of_write_audio_frame(self):
+        written = []
+
+        with self.assertWarns(DeprecationWarning):
+
+            class _Transport(BaseOutputTransport):
+                async def write_audio_frame(self, frame):
+                    written.append(frame)
+                    return True
+
+        transport = await self._start(_Transport(self._params()))
+        try:
+            await transport.process_frame(_one_second_of_audio(), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertTrue(written)
+            pushed = [call.args[0] for call in transport.push_frame.call_args_list]
+            self.assertIn(written[0], pushed)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_other_frames_reach_an_override_of_write_transport_frame(self):
+        handled = []
+
+        with self.assertWarns(DeprecationWarning):
+
+            class _Transport(BaseOutputTransport):
+                async def write_transport_frame(self, frame):
+                    handled.append(frame)
+
+        transport = await self._start(_Transport(self._params()))
+        try:
+            text = TextFrame(text="hello")
+            await transport.process_frame(text, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(handled, [text])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_an_override_calling_super_reaches_write_frame(self):
+        class _Transport(BaseOutputTransport):
+            written = []
+
+            async def write_frame(self, frame):
+                self.written.append(frame)
+                return True
+
+        with self.assertWarns(DeprecationWarning):
+
+            class _Wrapper(_Transport):
+                wrapped = []
+
+                async def write_audio_frame(self, frame):
+                    self.wrapped.append(frame)
+                    return await super().write_audio_frame(frame)
+
+        transport = await self._start(_Wrapper(self._params()))
+        try:
+            await transport.process_frame(_one_second_of_audio(), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertTrue(transport.wrapped)
+            self.assertEqual(transport.written, transport.wrapped)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_calling_write_audio_frame_writes_through_write_frame(self):
+        transport = BaseOutputTransport(self._params())
+        transport.write_frame = AsyncMock(return_value=True)
+        frame = _one_second_of_audio()
+
+        with self.assertWarns(DeprecationWarning):
+            self.assertTrue(await transport.write_audio_frame(frame))
+
+        transport.write_frame.assert_awaited_once_with(frame)

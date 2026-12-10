@@ -83,8 +83,9 @@ class _PacedOutputTransport(BaseOutputTransport):
         await super().start(frame)
         await self.set_transport_ready(frame)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
-        await asyncio.sleep(len(frame.audio) / (frame.sample_rate * 2))
+    async def write_frame(self, frame: Frame) -> bool:
+        if isinstance(frame, OutputAudioRawFrame):
+            await asyncio.sleep(len(frame.audio) / (frame.sample_rate * 2))
         return True
 
 

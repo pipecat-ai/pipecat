@@ -89,7 +89,7 @@ async def test_the_transport_sends_the_resampler_tail_before_ending_the_speech()
     transport = HeyGenOutputTransport(client, HeyGenParams())
     clip = _tone(16000, 1600)
     transport._event_id = "event"
-    await transport.write_audio_frame(OutputAudioRawFrame(clip, 16000, 1))
+    await transport.write_frame(OutputAudioRawFrame(clip, 16000, 1))
 
     await transport._send_resampler_tail("event")
 

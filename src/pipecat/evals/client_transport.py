@@ -230,7 +230,7 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
             self._pending.clear()
         await super().process_frame(frame, direction)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Queue the user audio for the send task.
 
         Returns False so the media sender does not push this un-paced frame

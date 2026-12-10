@@ -2213,7 +2213,7 @@ class TestVonageVideoConnectorTransport:
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_audio_frame(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_audio_frame method."""
+        """Test VonageVideoConnectorOutputTransport writing an audio frame."""
 
         params = self.VonageVideoConnectorTransportParams(
             audio_out_sample_rate=48000, audio_out_channels=2, audio_out_enabled=True
@@ -2230,14 +2230,14 @@ class TestVonageVideoConnectorTransport:
                 audio=b"\x00\x01\x02\x03", sample_rate=16000, num_channels=1
             )
 
-            await transport.write_audio_frame(audio_frame)
+            await transport.write_frame(audio_frame)
 
             # Verify audio was written to client
             client_write_audio_mock.assert_called_once_with(audio_frame)
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_not_connected(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame method."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame when not connected."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(video_out_enabled=True)
         )
@@ -2256,7 +2256,7 @@ class TestVonageVideoConnectorTransport:
 
         with patch.object(client, "write_video", AsyncMock(return_value=True)) as write_video_mock:
             await transport.stop(EndFrame())
-            result = await transport.write_video_frame(video_frame)
+            result = await transport.write_frame(video_frame)
 
             # Should return False when not connected
             assert result is False
@@ -2264,7 +2264,7 @@ class TestVonageVideoConnectorTransport:
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_connected(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame method when connected."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame when connected."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(
                 video_out_enabled=True,
@@ -2288,7 +2288,7 @@ class TestVonageVideoConnectorTransport:
 
         with patch.object(client, "write_video", AsyncMock(return_value=True)) as write_video_mock:
             transport._connected = True
-            result = await transport.write_video_frame(video_frame)
+            result = await transport.write_frame(video_frame)
 
             # Should return True and call write_video when connected
             assert result is True
@@ -2296,7 +2296,7 @@ class TestVonageVideoConnectorTransport:
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_invalid_size(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame with invalid frame size."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame with invalid size."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(
                 video_out_enabled=True,
@@ -2315,14 +2315,14 @@ class TestVonageVideoConnectorTransport:
         )
 
         transport._connected = True
-        result = await transport.write_video_frame(video_frame)
+        result = await transport.write_frame(video_frame)
 
         # Should return False for invalid size
         assert result is False
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_invalid_format(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame with invalid color format."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame with invalid format."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(
                 video_out_enabled=True,
@@ -2341,7 +2341,7 @@ class TestVonageVideoConnectorTransport:
         )
 
         transport._connected = True
-        result = await transport.write_video_frame(video_frame)
+        result = await transport.write_frame(video_frame)
 
         # Should return False for invalid size
         assert result is False
