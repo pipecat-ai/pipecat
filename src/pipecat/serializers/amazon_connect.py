@@ -72,6 +72,7 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
     TTSTextFrame,
 )
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.serializers.base_serializer import FrameSerializer
 
@@ -816,13 +817,18 @@ class ConnectA2ATurnProcessor(FrameProcessor):
     and agent text that the span records.
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, context: LLMContext | None = None, **kwargs):
         """Initialize the ConnectA2ATurnProcessor.
 
         Args:
+            context: The LLM context of the conversation. The trace records the customer's
+                latest message from it, since transcripts don't reach a processor placed after
+                the LLM.
             **kwargs: Additional arguments passed to the parent FrameProcessor.
         """
         super().__init__(**kwargs)
+        self._context = context
+        self._reported_user_text = ""
         self._user_text: list[str] = []
         self._llm_text: list[str] = []
         self._tts_text: list[str] = []
@@ -914,9 +920,26 @@ class ConnectA2ATurnProcessor(FrameProcessor):
             self._pending_calls.discard(frame.tool_call_id)
             self._followup_expected = self._followup_expected or frame.run_llm is not False
 
+    def _new_user_text_from_context(self) -> str:
+        """The customer's latest message, unless an earlier trace already reported it."""
+        if self._context is None:
+            return ""
+        text = ""
+        for message in reversed(self._context.messages):
+            if isinstance(message, dict) and message.get("role") == "user":
+                content = message.get("content")
+                if isinstance(content, list):
+                    content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+                text = content if isinstance(content, str) else ""
+                break
+        if text == self._reported_user_text:
+            return ""
+        self._reported_user_text = text
+        return text
+
     def _take_transcripts(self, agent_text: str) -> dict[str, Any]:
         transcripts = {
-            "user": " ".join(self._user_text),
+            "user": " ".join(self._user_text) or self._new_user_text_from_context(),
             "agent": agent_text,
             "tools": self._tools,
         }

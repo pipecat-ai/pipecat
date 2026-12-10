@@ -971,3 +971,61 @@ class TestProcessorEdgeCases:
             ]
         )
         assert pushed[-1].message["connect_a2a_turn_end"]["tools"] == []
+
+
+class TestUserTextFromContext:
+    async def close(self, processor, frames):
+        pushed = []
+
+        async def capture(frame, direction=FrameDirection.DOWNSTREAM):
+            pushed.append(frame)
+
+        processor.push_frame = capture
+        for frame in frames:
+            await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        return pushed[-1].message["connect_a2a_turn_end"]
+
+    @pytest.mark.asyncio
+    async def test_the_trace_records_the_latest_user_message_from_the_context(self):
+        from pipecat.processors.aggregators.llm_context import LLMContext
+
+        context = LLMContext([{"role": "user", "content": "what is my balance"}])
+        processor = ConnectA2ATurnProcessor(context)
+        end = await self.close(processor, [TTSTextFrame("Ten dollars.", "t"), TTSStoppedFrame()])
+        assert end["user"] == "what is my balance"
+
+    @pytest.mark.asyncio
+    async def test_a_message_is_reported_once(self):
+        from pipecat.processors.aggregators.llm_context import LLMContext
+
+        context = LLMContext([{"role": "user", "content": "hello"}])
+        processor = ConnectA2ATurnProcessor(context)
+        await self.close(processor, [TTSTextFrame("Hi.", "t"), TTSStoppedFrame()])
+        end = await self.close(processor, [TTSTextFrame("Anything else?", "t"), TTSStoppedFrame()])
+        assert end["user"] == ""
+
+    @pytest.mark.asyncio
+    async def test_a_new_user_message_is_reported_on_the_next_turn(self):
+        from pipecat.processors.aggregators.llm_context import LLMContext
+
+        context = LLMContext([{"role": "user", "content": "first"}])
+        processor = ConnectA2ATurnProcessor(context)
+        await self.close(processor, [TTSTextFrame("One.", "t"), TTSStoppedFrame()])
+        context.add_message({"role": "assistant", "content": "One."})
+        context.add_message({"role": "user", "content": "second"})
+        end = await self.close(processor, [TTSTextFrame("Two.", "t"), TTSStoppedFrame()])
+        assert end["user"] == "second"
+
+    @pytest.mark.asyncio
+    async def test_message_parts_are_joined_and_no_context_gives_no_text(self):
+        from pipecat.processors.aggregators.llm_context import LLMContext
+
+        context = LLMContext([{"role": "user", "content": [{"type": "text", "text": "two parts"}]}])
+        end = await self.close(
+            ConnectA2ATurnProcessor(context), [TTSTextFrame("Ok.", "t"), TTSStoppedFrame()]
+        )
+        assert end["user"] == "two parts"
+        end = await self.close(
+            ConnectA2ATurnProcessor(), [TTSTextFrame("Ok.", "t"), TTSStoppedFrame()]
+        )
+        assert end["user"] == ""
