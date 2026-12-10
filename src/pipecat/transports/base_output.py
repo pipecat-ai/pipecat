@@ -358,8 +358,11 @@ class BaseOutputTransport(FrameProcessor):
             frame: The frame to write.
 
         Returns:
-            Whether the transport took the frame. A serializer that emits no
-            payload has still taken it; see :meth:`FrameSerializer.serialize`.
+            Whether the transport wrote the frame. The transport passes an audio
+            frame on only if it was written, and warns when native DTMF isn't;
+            the result is ignored for other frames. A frame a serializer emits
+            no payload for still counts as written; see
+            :meth:`FrameSerializer.serialize`.
         """
         return False
 
@@ -468,7 +471,8 @@ class BaseOutputTransport(FrameProcessor):
 
     async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Write a DTMF frame with the transport's native DTMF, through write_frame()."""
-        await self.write_frame(frame)
+        if not await self.write_frame(frame):
+            logger.warning(f"{self} supports native DTMF, but write_frame() didn't write {frame}")
 
     async def _write_dtmf_audio(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Generate and send audio tones for DTMF.

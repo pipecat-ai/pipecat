@@ -1238,6 +1238,20 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_native_dtmf_that_write_frame_does_not_take_is_logged(self):
+        sink = io.StringIO()
+        handler_id = logger.add(sink, level="WARNING", format="{message}")
+        transport = await self._start_native_dtmf_transport()
+        transport.write_frame.return_value = False
+        try:
+            dtmf = OutputDTMFUrgentFrame(button=KeypadEntry.ONE)
+            await transport.process_frame(dtmf, FrameDirection.DOWNSTREAM)
+
+            self.assertIn("supports native DTMF, but write_frame() didn't write", sink.getvalue())
+        finally:
+            logger.remove(handler_id)
+            await transport.cancel(CancelFrame())
+
     async def test_dtmf_is_written_as_tones_without_native_dtmf(self):
         transport = await _make_transport()
         try:
