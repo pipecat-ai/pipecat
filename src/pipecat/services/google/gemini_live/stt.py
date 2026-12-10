@@ -7,7 +7,7 @@
 """Gemini Live speech-to-text service for Pipecat.
 
 ``GeminiSTTService`` streams audio to a Gemini Live transcription model (e.g.
-``gemini-3.5-transcribe-live``) over the Gemini Live API, with automatic
+``gemini-transcribe-live-1``) over the Gemini Live API, with automatic
 language detection, language hints, adaptation phrases, and a choice of
 verbatim or smart transcription.
 """
@@ -116,7 +116,7 @@ class GeminiSTTService(STTService):
     """Streaming speech-to-text service using Gemini Live transcription models.
 
     Streams raw PCM audio to a Gemini Live transcription model (e.g.
-    ``gemini-3.5-transcribe-live``) over the Gemini Live API and pushes
+    ``gemini-transcribe-live-1``) over the Gemini Live API and pushes
     interim and final transcription frames as results arrive. Supports
     automatic language detection, language hints, adaptation phrases, and a
     choice of verbatim or smart transcription.
@@ -153,7 +153,7 @@ class GeminiSTTService(STTService):
             sample_rate: The sample rate for audio input. If None, will be
                 determined from the start frame.
             settings: Runtime-updatable settings. Defaults to the
-                ``gemini-3.5-transcribe-live`` model with automatic
+                ``gemini-transcribe-live-1`` model with automatic
                 language detection.
             ttfs_p99_latency: P99 latency from speech end to final transcript in
                 seconds. Override for your deployment. See
@@ -170,7 +170,7 @@ class GeminiSTTService(STTService):
             )
 
         default_settings = self.Settings(
-            model="gemini-3.5-transcribe-live",
+            model="gemini-transcribe-live-1",
             language=None,
             languages=[],
             language_auto=None,
