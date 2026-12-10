@@ -11,11 +11,13 @@ of audio from both user input and bot output sources, with support for various a
 configurations and event-driven processing.
 """
 
+import asyncio
 import time
 from dataclasses import dataclass
 
 from loguru import logger
 
+from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
 from pipecat.audio.utils import (
     create_stream_resampler,
     interleave_stereo_audio,
@@ -81,7 +83,8 @@ class AudioBufferProcessor(FrameProcessor):
     - on_bot_turn_audio: Triggered when a turn ends, providing a :class:`TurnAudioData` with
       everything the bot said during it
     - on_recording_started: Triggered when recording starts (state transitions to active)
-    - on_recording_stopped: Triggered after recording stops and the final audio has been emitted
+    - on_recording_stopped: Triggered after recording stops and the final audio has been
+      emitted and, with ``storage``, stored
     - on_user_turn_audio_data: Triggered when the user stops speaking, providing that run of
       speech
 
@@ -93,6 +96,16 @@ class AudioBufferProcessor(FrameProcessor):
 
       .. deprecated:: 1.8.0
           Use ``on_bot_turn_audio`` instead. Will be removed in 2.0.0.
+
+    Storage:
+
+    Given a ``storage``, such as
+    :class:`~pipecat.audio.recording.s3.S3RecordingStorage`, the processor
+    stores each recording while the call runs: from when recording starts
+    until it stops, including when the pipeline ends or is cancelled. Audio
+    is handed to the storage every ``buffer_size`` bytes, or every second when
+    ``buffer_size`` is 0. If the storage fails, the recording is discarded and
+    a non-fatal error is pushed upstream.
 
     Audio handling:
 
@@ -111,6 +124,7 @@ class AudioBufferProcessor(FrameProcessor):
         buffer_size: int = 0,
         enable_turn_audio: bool = False,
         auto_start_recording: bool = False,
+        storage: BaseRecordingStorage | None = None,
         **kwargs,
     ):
         """Initialize the audio buffer processor.
@@ -123,6 +137,7 @@ class AudioBufferProcessor(FrameProcessor):
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to
                 :meth:`start_recording` or an ``AudioBufferStartRecordingFrame``.
+            storage: Where to store each recording while the call runs.
             **kwargs: Additional arguments passed to parent class.
         """
         super().__init__(**kwargs)
@@ -133,6 +148,9 @@ class AudioBufferProcessor(FrameProcessor):
         self._buffer_size = buffer_size
         self._enable_turn_audio = enable_turn_audio
         self._auto_start_recording = auto_start_recording
+        self._storage = storage
+        self._storage_queue: asyncio.Queue[bytes | None] | None = None
+        self._storage_task: asyncio.Task | None = None
 
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
@@ -235,6 +253,10 @@ class AudioBufferProcessor(FrameProcessor):
         await super().setup(setup)
         self._sample_rate = self._init_sample_rate or setup.audio_out_sample_rate
         self._audio_buffer_size_1s = self._sample_rate * 2
+        if self._storage and self._buffer_size == 0:
+            # Without a buffer size, audio is emitted only when recording
+            # stops, so storage would receive the whole call at once.
+            self._buffer_size = self._audio_buffer_size_1s
 
     async def start_recording(self):
         """Start recording audio from both user and bot.
@@ -249,6 +271,11 @@ class AudioBufferProcessor(FrameProcessor):
         self._reset_recording()
         await self._input_resampler.reset()
         await self._output_resampler.reset()
+        if self._storage:
+            self._storage_queue = asyncio.Queue()
+            self._storage_task = self.create_task(
+                self._store_recording(self._storage, self._storage_queue), "recording_storage"
+            )
         await self._call_event_handler("on_recording_started")
 
     async def stop_recording(self):
@@ -267,6 +294,7 @@ class AudioBufferProcessor(FrameProcessor):
         await self._call_on_audio_data_handler()
         self._reset_recording(clear_turn_audio=False)
         self._recording = False
+        await self._finish_storage()
         await self._call_event_handler("on_recording_stopped")
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -546,6 +574,8 @@ class AudioBufferProcessor(FrameProcessor):
 
         # Call original handler with merged audio
         merged_audio = self.merge_audio_buffers()
+        if self._storage_queue is not None:
+            self._storage_queue.put_nowait(merged_audio)
         await self._call_event_handler(
             "on_audio_data", merged_audio, self._sample_rate, self._num_channels
         )
@@ -558,6 +588,38 @@ class AudioBufferProcessor(FrameProcessor):
             self._sample_rate,
             self._num_channels,
         )
+
+    async def _store_recording(
+        self, storage: BaseRecordingStorage, queue: asyncio.Queue[bytes | None]
+    ):
+        """Hand a recording's audio to storage, in order, until it ends (None)."""
+        started = False
+        try:
+            while (audio := await queue.get()) is not None:
+                if not started:
+                    await storage.start(self._sample_rate, self._num_channels)
+                    started = True
+                await storage.write(audio)
+            if started:
+                await storage.finish()
+        except asyncio.CancelledError:
+            await storage.abort()
+            raise
+        except Exception as e:
+            # Stop queueing audio nobody will read.
+            if self._storage_queue is queue:
+                self._storage_queue = None
+            await storage.abort()
+            await self.push_error(f"Recording storage failed: {e}", e)
+
+    async def _finish_storage(self):
+        """Wait for the current recording to be stored."""
+        if self._storage_queue is not None:
+            self._storage_queue.put_nowait(None)
+        if self._storage_task:
+            await self._storage_task
+        self._storage_queue = None
+        self._storage_task = None
 
     def _buffer_has_audio(self, buffer: bytearray) -> bool:
         """Check if a buffer contains audio data."""
