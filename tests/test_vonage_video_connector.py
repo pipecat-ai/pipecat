@@ -131,6 +131,7 @@ class MockPublisherSettings:
     name: str
     has_audio: bool
     has_video: bool
+    enable_captions: bool = False
     audio_settings: MockPublisherAudioSettings | None = None
 
 
@@ -303,6 +304,7 @@ class TestVonageVideoConnectorTransport:
         params = self.VonageVideoConnectorTransportParams()
         assert params.publisher_name == "Bot"
         assert params.publisher_enable_opus_dtx is False
+        assert params.publisher_enable_captions is False
         assert params.session_enable_migration is False
 
     def test_vonage_client_initialization(self) -> None:
@@ -691,6 +693,7 @@ class TestVonageVideoConnectorTransport:
         params.video_out_enabled = has_video
         params.audio_out_channels = 2 if has_video else 1
         params.publisher_enable_opus_dtx = not has_video
+        params.publisher_enable_captions = has_audio
         params.publisher_name = "test-audio" if has_audio else "test-video"
 
         client = await self._create_client(params)
@@ -720,6 +723,7 @@ class TestVonageVideoConnectorTransport:
             ),
             has_audio=has_audio,
             has_video=has_video,
+            enable_captions=params.publisher_enable_captions,
         )
         assert call_args[1]["on_error_cb"] == client._on_publisher_error_cb
         assert call_args[1]["on_stream_created_cb"] == client._on_publisher_stream_created_cb
