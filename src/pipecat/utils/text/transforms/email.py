@@ -10,7 +10,8 @@ import re
 
 from pipecat.frames.frames import TextType
 
-_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
+# Match apostrophes inside the local part while leaving surrounding quotes in prose.
+_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+(?:'+[a-zA-Z0-9._%+\-]+)*@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 
 
 def _email_to_spoken(match: re.Match) -> str:
@@ -21,9 +22,11 @@ def _email_to_spoken(match: re.Match) -> str:
         .replace("_", " underscore ")
         .replace("-", " dash ")
         .replace("+", " plus ")
+        .replace("%", " percent ")
+        .replace("'", " apostrophe ")
     )
     domain_spoken = domain.replace(".", " dot ").replace("-", " dash ")
-    return f"{local_spoken} at {domain_spoken}"
+    return f"{local_spoken.rstrip()} at {domain_spoken}"
 
 
 async def email_to_speech(text: str, text_type: str | TextType) -> str:

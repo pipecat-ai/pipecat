@@ -830,6 +830,25 @@ class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
 
 
 class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
+    async def test_email_with_internal_apostrophes(self):
+        result = await VoiceFormatter()("Email o'connor@example.com.", "*")
+        self.assertEqual(result, "Email o apostrophe connor at example dot com.")
+
+    async def test_email_with_percent_sign(self):
+        formatter = VoiceFormatter()
+        cases = {
+            "Email sales%west@example.com.": "Email sales percent west at example dot com.",
+            "Email code50%@example.com.": "Email code50 percent at example dot com.",
+            "Discount is 50% today.": "Discount is fifty percent today.",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await formatter(text, "*"), expected)
+
+    async def test_email_surrounded_by_single_quotes(self):
+        result = await VoiceFormatter()("Email 'user@example.com'.", "*")
+        self.assertEqual(result, "Email 'user at example dot com'.")
+
     async def test_default_strips_markdown(self):
         formatter = VoiceFormatter()
         result = await formatter("**Hello** world", "*")
