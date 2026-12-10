@@ -492,7 +492,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         await self._client.disconnect()
 
     async def cancel(self, frame: CancelFrame):
@@ -502,7 +502,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         await self._client.disconnect()
 
     async def cleanup(self):
@@ -525,7 +525,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._write_frame(frame)
+            await self._send_frame(frame)
             self._next_send_time = 0
 
     async def send_message(
@@ -536,7 +536,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         Args:
             frame: The transport message frame to send.
         """
-        await self._write_frame(frame)
+        await self._send_frame(frame)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with timing simulation.
@@ -563,7 +563,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if not await self._send_frame(frame):
             return False
 
         # Simulate audio playback with a sleep.
@@ -571,7 +571,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_frame(self, frame: Frame) -> bool:
+    async def _send_frame(self, frame: Frame) -> bool:
         """Serialize and send a frame through the WebSocket.
 
         Returns:

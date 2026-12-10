@@ -403,7 +403,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         # All pending output has been written; release our hold on the shared
         # server. Since the input released its hold as soon as the EndFrame
         # passed it, this last release drives the graceful drain — the client
@@ -417,7 +417,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
 
     async def cleanup(self):
         """Cleanup resources and parent transport."""
@@ -434,7 +434,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InterruptionFrame):
-            await self._write_frame(frame)
+            await self._send_frame(frame)
             self._next_send_time = 0
 
     async def send_message(
@@ -445,7 +445,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         Args:
             frame: The transport message frame to send.
         """
-        await self._write_frame(frame)
+        await self._send_frame(frame)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket client with timing control.
@@ -472,7 +472,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if not await self._send_frame(frame):
             return False
 
         # Simulate audio playback with a sleep.
@@ -480,7 +480,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_frame(self, frame: Frame) -> bool:
+    async def _send_frame(self, frame: Frame) -> bool:
         """Serialize and send a frame to the WebSocket client.
 
         Returns:

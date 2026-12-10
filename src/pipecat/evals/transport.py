@@ -113,7 +113,7 @@ class EvalOutputTransport(SingleClientWebsocketServerOutputTransport):
         """Report output images; otherwise behave like the base output transport."""
         await super().process_frame(frame, direction)
         if isinstance(frame, OutputImageRawFrame):
-            await self._write_frame(frame)
+            await self._send_frame(frame)
 
 
 @deprecated(

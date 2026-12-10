@@ -419,7 +419,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         Args:
             frame: The transport message frame to send.
         """
-        await self._write_frame(frame)
+        await self._send_frame(frame)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with optional WAV header.
@@ -446,7 +446,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if not await self._send_frame(frame):
             return False
 
         # Simulate audio playback with a sleep.
@@ -454,7 +454,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_frame(self, frame: Frame) -> bool:
+    async def _send_frame(self, frame: Frame) -> bool:
         """Write a frame to the WebSocket after serialization.
 
         Returns:
