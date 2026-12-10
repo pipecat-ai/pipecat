@@ -382,7 +382,7 @@ class ConnectA2ASerializer(FrameSerializer):
             last=last,
         )
 
-    async def _end_turn(self, transcripts: dict[str, str]) -> str | None:
+    async def _end_turn(self, transcripts: dict[str, Any]) -> str | None:
         if self._task_id is None:
             return None
         if self._audio_session:
@@ -436,7 +436,7 @@ class ConnectA2ASerializer(FrameSerializer):
         self._pending_text = None
         return status
 
-    async def _finish(self, spec: dict[str, str]) -> str | None:
+    async def _finish(self, spec: dict[str, Any]) -> str | None:
         finish_type = spec["type"]
         if self._supported_finish_types and finish_type not in self._supported_finish_types:
             logger.warning(
