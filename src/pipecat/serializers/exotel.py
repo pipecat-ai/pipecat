@@ -15,11 +15,11 @@ from pydantic import model_validator
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -118,7 +118,7 @@ class ExotelFrameSerializer(FrameSerializer):
             await self._reset_audio_out()
             answer = {"event": "clear", "stream_sid": self._stream_sid}
             return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
+        elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
                 return None

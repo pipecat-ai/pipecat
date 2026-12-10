@@ -14,7 +14,7 @@ import warnings
 import numpy as np
 
 from pipecat.audio import g711
-from pipecat.frames.frames import InterruptionFrame, OutputAudioRawFrame
+from pipecat.frames.frames import InputAudioRawFrame, InterruptionFrame, OutputAudioRawFrame
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.exotel import ExotelFrameSerializer
 from pipecat.serializers.genesys import GenesysAudioHookSerializer
@@ -145,6 +145,10 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         received = sum(len(frame.audio) // 2 for frame in frames)
         self.assertGreater(received, 0.9 * self.CHUNKS * 320)
         self.assertLessEqual(received, self.CHUNKS * 320)
+
+    async def test_input_audio_is_not_sent(self):
+        frame = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+        self.assertIsNone(await self.serializer.serialize(frame))
 
     async def test_an_interruption_discards_the_cut_off_audio(self):
         loud = OutputAudioRawFrame(audio=b"\x00\x40" * 480, sample_rate=24000, num_channels=1)

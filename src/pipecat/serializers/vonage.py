@@ -14,11 +14,11 @@ from pydantic import model_validator
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -113,7 +113,7 @@ class VonageFrameSerializer(FrameSerializer):
             # Clear the audio buffer to stop playback immediately
             answer = {"action": "clear"}
             return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
+        elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
                 return None

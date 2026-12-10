@@ -32,13 +32,13 @@ from pydantic import model_validator
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -654,7 +654,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
         """Serializes a Pipecat frame to Genesys AudioHook format.
 
         Handles conversion of various frame types to AudioHook messages:
-        - AudioRawFrame -> Binary PCMU audio data
+        - OutputAudioRawFrame -> Binary PCMU audio data
         - EndFrame/CancelFrame -> Disconnect message (JSON)
         - InterruptionFrame -> Barge-in event (JSON)
         - OutputTransportMessageFrame -> Pass-through JSON
@@ -673,7 +673,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
                 )
             )
 
-        elif isinstance(frame, AudioRawFrame):
+        elif isinstance(frame, OutputAudioRawFrame):
             if not self._is_open or self._is_paused:
                 return None
 
