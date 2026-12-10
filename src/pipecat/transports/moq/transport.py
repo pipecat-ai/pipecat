@@ -539,7 +539,7 @@ class MOQParams(TransportParams):
             warn_deprecated(
                 "`MOQParams.serve_bind` is deprecated since 1.8.0 and will be removed in "
                 "2.0.0. Use `MOQParams.bind` instead.",
-                stacklevel=4,
+                stacklevel=3,
             )
             if data.get("bind") is None:
                 data["bind"] = data["serve_bind"]
