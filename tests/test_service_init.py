@@ -144,6 +144,10 @@ _OFFLINE_SERVICES = {
         ],
         lambda cls: {},
     ),
+    "pipecat.services.moondream.vision.MoondreamService": (
+        [patch("pipecat.services.moondream.vision.load_model", return_value=object())],
+        lambda cls: {},
+    ),
 }
 
 
