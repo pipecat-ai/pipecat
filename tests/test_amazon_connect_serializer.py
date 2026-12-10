@@ -466,8 +466,8 @@ class TestFinishAndFailure:
         serializer, wire, _ = await make(VOICE_INIT)
         await ready(serializer)
         out = await send(serializer, wire, finish_message("ESCALATE", "wants a person"))
-        message = out[0]["statusUpdate"]["status"]["message"]
-        assert out[0]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
+        message = out[-1]["statusUpdate"]["status"]["message"]
+        assert out[-1]["statusUpdate"]["status"]["state"] == "TASK_STATE_COMPLETED"
         assert message["metadata"][EVENT] == "FINISH"
         assert message["parts"][0]["data"]["finish"] == {
             "type": "ESCALATE",
@@ -550,7 +550,11 @@ class TestTurnProcessor:
             if isinstance(f, OutputTransportMessageFrame) and "connect_a2a_text_chunk" in f.message
         ]
         assert chunks == ["Hel", "lo"]
-        assert pushed[-1].message["connect_a2a_text_end"] == {"user": "hi", "agent": "Hello"}
+        assert pushed[-1].message["connect_a2a_text_end"] == {
+            "user": "hi",
+            "agent": "Hello",
+            "tools": [],
+        }
 
     @pytest.mark.asyncio
     async def test_voice_response_does_not_close_on_the_end_of_the_llm_response(self):
@@ -559,3 +563,152 @@ class TestTurnProcessor:
             isinstance(f, OutputTransportMessageFrame) and "connect_a2a_text_end" in f.message
             for f in pushed
         )
+
+
+def tool_call(name="lookup", tool_id="call-1", arguments=None, result="ok", error=None):
+    return {
+        "id": tool_id,
+        "name": name,
+        "arguments": arguments or {"order": 7},
+        "result": result,
+        "error": error,
+        "start_ns": 1_000,
+        "end_ns": 5_000,
+    }
+
+
+def spans_of(out):
+    trace = next(r for r in out if "artifactUpdate" in r and event_of(r) == "TRACING_SPAN")
+    data = trace["artifactUpdate"]["artifact"]["parts"][0]["data"]["tracingSpan"]
+    return data["otlp"]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+
+
+def attrs(item):
+    return {a["key"]: a["value"]["stringValue"] for a in item["attributes"]}
+
+
+class TestToolSpans:
+    async def respond(self, tools, init=VOICE_INIT):
+        serializer, wire, _ = await make(init)
+        await ready(serializer)
+        out = await send(serializer, wire, OutputAudioRawFrame(b"\x01\x00" * 320, 16000, 1))
+        out += await send(
+            serializer,
+            wire,
+            OutputTransportMessageFrame(
+                message={"connect_a2a_turn_end": {"user": "q", "agent": "a", "tools": tools}}
+            ),
+        )
+        return out
+
+    @pytest.mark.asyncio
+    async def test_each_tool_call_is_a_child_span_with_input_and_result(self):
+        spans = spans_of(await self.respond([tool_call()]))
+
+        root, tool = spans
+        assert tool["name"] == "execute_tool lookup"
+        assert tool["parentSpanId"] == root["spanId"]
+        assert tool["traceId"] == root["traceId"]
+        assert (tool["startTimeUnixNano"], tool["endTimeUnixNano"]) == ("1000", "5000")
+        assert attrs(tool)["aws.connect.span.message.tool_id"] == "call-1"
+        assert attrs(tool)["gen_ai.tool.name"] == "lookup"
+        assert tool["status"] == {"code": 1}
+        roles = {attrs(e)["aws.connect.span.message.role"]: e for e in tool["events"]}
+        assert json.loads(attrs(roles["input"])["aws.connect.span.message.content"]) == {"order": 7}
+        assert attrs(roles["output"])["aws.connect.span.message.content"] == "ok"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_tool_call_marks_its_span_as_an_error(self):
+        spans = spans_of(await self.respond([tool_call(error="timed out")]))
+
+        assert spans[1]["status"] == {"code": 2, "message": "timed out"}
+        assert attrs(spans[1])["aws.connect.error.type"] == "TOOL_ERROR"
+
+    @pytest.mark.asyncio
+    async def test_a_response_without_tool_calls_has_only_the_root_span(self):
+        assert len(spans_of(await self.respond([]))) == 1
+
+    @pytest.mark.asyncio
+    async def test_chat_responses_carry_tool_spans_too(self):
+        serializer, wire, _ = await make(CHAT_INIT)
+        await ready(serializer)
+        out = await send(
+            serializer, wire, OutputTransportMessageFrame(message={"connect_a2a_text_chunk": "hi"})
+        )
+        out += await send(
+            serializer,
+            wire,
+            OutputTransportMessageFrame(
+                message={
+                    "connect_a2a_text_end": {"user": "q", "agent": "hi", "tools": [tool_call()]}
+                }
+            ),
+        )
+        assert len(spans_of(out)) == 2
+
+    @pytest.mark.asyncio
+    async def test_finish_is_traced_before_its_status(self):
+        serializer, wire, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        frame = finish_message("COMPLETE", "done")
+        frame.message["connect_a2a_finish"]["trace"] = {
+            "user": "bye",
+            "agent": "",
+            "tools": [tool_call(name="end_call")],
+        }
+        out = await send(serializer, wire, frame)
+
+        assert [event_of(r) for r in out] == ["TRACING_SPAN", "TASK_STATE_COMPLETED"]
+        assert out[0]["artifactUpdate"]["taskId"] == out[1]["statusUpdate"]["taskId"]
+        assert spans_of(out)[1]["name"] == "execute_tool end_call"
+
+    @pytest.mark.asyncio
+    async def test_processor_records_tool_calls_for_the_response(self):
+        from pipecat.frames.frames import (
+            FunctionCallInProgressFrame,
+            FunctionCallResultFrame,
+        )
+
+        processor = ConnectA2ATurnProcessor()
+        pushed = []
+
+        async def capture(frame, direction=FrameDirection.DOWNSTREAM):
+            pushed.append(frame)
+
+        processor.push_frame = capture
+        for frame in [
+            FunctionCallInProgressFrame("lookup", "c1", {"order": 7}),
+            FunctionCallResultFrame("lookup", "c1", {"order": 7}, "shipped"),
+            TTSTextFrame("It shipped.", "t"),
+            TTSStoppedFrame(),
+        ]:
+            await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+        (tool,) = pushed[-1].message["connect_a2a_turn_end"]["tools"]
+        assert (tool["name"], tool["arguments"], tool["result"]) == (
+            "lookup",
+            {"order": 7},
+            "shipped",
+        )
+        assert tool["end_ns"] >= tool["start_ns"] > 0
+
+    @pytest.mark.asyncio
+    async def test_processor_attaches_the_trace_to_a_finish(self):
+        from pipecat.frames.frames import FunctionCallInProgressFrame, FunctionCallResultFrame
+
+        processor = ConnectA2ATurnProcessor()
+        pushed = []
+
+        async def capture(frame, direction=FrameDirection.DOWNSTREAM):
+            pushed.append(frame)
+
+        processor.push_frame = capture
+        for frame in [
+            FunctionCallInProgressFrame("end_call", "c9", {}),
+            FunctionCallResultFrame("end_call", "c9", {}, {"status": "handing back"}),
+            finish_message("COMPLETE", "done"),
+        ]:
+            await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+        trace = pushed[-1].message["connect_a2a_finish"]["trace"]
+        assert [t["name"] for t in trace["tools"]] == ["end_call"]

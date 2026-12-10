@@ -55,6 +55,9 @@ from loguru import logger
 
 from pipecat.frames.frames import (
     Frame,
+    FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
+    FunctionCallResultFrame,
     InputAudioRawFrame,
     InputTransportMessageFrame,
     InterruptionFrame,
@@ -128,12 +131,17 @@ def _attr(key: str, value: str) -> dict:
     return {"key": key, "value": {"stringValue": value}}
 
 
+def _json_text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, default=str)
+
+
 class ConnectA2ASerializer(FrameSerializer):
     """Serializer for Amazon Connect's A2A protocol, for voice (audio streaming) and chat.
 
     Handles session initialization and audio-format negotiation, holds output until Connect
     reports the channel ready, converts audio in both directions, closes interrupted and
-    completed responses, and emits the tracing span that Connect requires for each response.
+    completed responses, and emits the tracing span that Connect requires for each response,
+    with a child span for every tool call the response made.
 
     Event handlers available:
 
@@ -390,7 +398,10 @@ class ConnectA2ASerializer(FrameSerializer):
         # Traces follow the response and precede the terminal status.
         await self._emit(
             self._trace(
-                transcripts.get("user", ""), transcripts.get("agent", ""), self._turn_started_ns
+                transcripts.get("user", ""),
+                transcripts.get("agent", ""),
+                self._turn_started_ns,
+                transcripts.get("tools", []),
             )
         )
         status = self._status("TASK_STATE_COMPLETED")
@@ -431,10 +442,22 @@ class ConnectA2ASerializer(FrameSerializer):
                 f"{self._supported_finish_types}"
             )
             return None
+        transcripts = spec.get("trace") or {}
         if self._task_id is not None:
-            closing_status = await self._end_turn({})
+            closing_status = await self._end_turn(transcripts)
             if closing_status:
                 await self._emit(closing_status)
+        else:
+            # The finishing turn is traced like any other.
+            self._open_turn("finish")
+            await self._emit(
+                self._trace(
+                    transcripts.get("user", ""),
+                    transcripts.get("agent", ""),
+                    self._turn_started_ns,
+                    transcripts.get("tools", []),
+                )
+            )
         self._open_turn("finish")
         status = self._status(
             "TASK_STATE_COMPLETED", finish={"type": finish_type, "reason": spec["reason"]}
@@ -665,7 +688,52 @@ class ConnectA2ASerializer(FrameSerializer):
             }
         )
 
-    def _trace(self, user_text: str, agent_text: str, start_ns: int) -> str:
+    def _tool_span(
+        self, tool: dict[str, Any], trace_id: str, parent_span_id: str, message_event
+    ) -> dict[str, Any]:
+        """A child span for one tool call, carrying its input and its result."""
+        name, tool_id = tool["name"], tool["id"]
+
+        def event(role: str, message_type: str, participant: str, content: Any, timestamp: int):
+            built = message_event(role, participant, _json_text(content), timestamp)
+            built["attributes"][1]["value"]["stringValue"] = message_type
+            built["attributes"].append(_attr("aws.connect.span.message.tool_id", tool_id))
+            return built
+
+        error = tool.get("error")
+        attributes = [
+            _attr("gen_ai.operation.name", "execute_tool"),
+            _attr("gen_ai.tool.name", name),
+            _attr("aws.connect.span.message.tool_id", tool_id),
+            _attr("aws.connect.span.message.tool_type", "function"),
+        ]
+        status: dict[str, Any] = {"code": 1}
+        if error:
+            attributes.append(_attr("aws.connect.error.type", "TOOL_ERROR"))
+            status = {"code": 2, "message": error}
+        return {
+            "traceId": trace_id,
+            "spanId": uuid.uuid4().hex[:16],
+            "parentSpanId": parent_span_id,
+            "name": f"execute_tool {name}",
+            "kind": 3,
+            "startTimeUnixNano": str(tool["start_ns"]),
+            "endTimeUnixNano": str(tool["end_ns"]),
+            "attributes": attributes,
+            "events": [
+                event("input", "TOOL_USE", "assistant", tool["arguments"], tool["start_ns"]),
+                event("output", "TOOL_RESULT", "tool", tool["result"], tool["end_ns"]),
+            ],
+            "status": status,
+        }
+
+    def _trace(
+        self,
+        user_text: str,
+        agent_text: str,
+        start_ns: int,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> str:
         end_ns = time.time_ns()
         trace_id, parent_span_id = uuid.uuid4().hex, None
         if self._traceparent:
@@ -707,6 +775,9 @@ class ConnectA2ASerializer(FrameSerializer):
         }
         if parent_span_id:
             span["parentSpanId"] = parent_span_id
+        spans = [span] + [
+            self._tool_span(tool, trace_id, span["spanId"], message_event) for tool in tools or []
+        ]
         tracing_span = {
             "otlp": {
                 "resourceSpans": [
@@ -717,7 +788,7 @@ class ConnectA2ASerializer(FrameSerializer):
                         "scopeSpans": [
                             {
                                 "scope": {"name": "pipecat.amazon_connect", "version": "1"},
-                                "spans": [span],
+                                "spans": spans,
                             }
                         ],
                     }
@@ -753,6 +824,8 @@ class ConnectA2ATurnProcessor(FrameProcessor):
         self._user_text: list[str] = []
         self._llm_text: list[str] = []
         self._tts_text: list[str] = []
+        self._running_tools: dict[str, dict[str, Any]] = {}
+        self._tools: list[dict[str, Any]] = []
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Forward the frame and close the response when it ends.
@@ -769,6 +842,17 @@ class ConnectA2ATurnProcessor(FrameProcessor):
             if isinstance(message, dict) and message.get("type") == TEXT_INPUT_MESSAGE_TYPE:
                 self._user_text.append(message["text"])
 
+        self._track_tool_call(frame)
+        if (
+            isinstance(frame, OutputTransportMessageFrame)
+            and isinstance(frame.message, dict)
+            and _FINISH in frame.message
+        ):
+            # Hand-back ends a turn too, so it carries the turn's transcripts and tool calls.
+            frame.message[_FINISH]["trace"] = self._take_transcripts(
+                " ".join(self._tts_text) or "".join(self._llm_text)
+            )
+
         await self.push_frame(frame, direction)
 
         if isinstance(frame, TTSTextFrame):
@@ -782,7 +866,39 @@ class ConnectA2ATurnProcessor(FrameProcessor):
             # With a TTS service the response closes when the speech ends instead.
             await self._close_response(_TEXT_END, "".join(self._llm_text))
 
+    def _track_tool_call(self, frame: Frame):
+        """Record each tool call's input, result and timing for the response's trace."""
+        if isinstance(frame, FunctionCallInProgressFrame):
+            self._running_tools[frame.tool_call_id] = {
+                "id": frame.tool_call_id,
+                "name": frame.function_name,
+                "arguments": frame.arguments,
+                "start_ns": time.time_ns(),
+            }
+        elif isinstance(frame, FunctionCallCancelFrame):
+            self._running_tools.pop(frame.tool_call_id, None)
+        elif isinstance(frame, FunctionCallResultFrame):
+            if not getattr(frame.properties, "is_final", True):
+                return  # An intermediate update of an asynchronous call.
+            now = time.time_ns()
+            tool = self._running_tools.pop(frame.tool_call_id, None) or {
+                "id": frame.tool_call_id,
+                "name": frame.function_name,
+                "arguments": frame.arguments,
+                "start_ns": now,
+            }
+            tool.update(result=frame.result, error=frame.error, end_ns=now)
+            self._tools.append(tool)
+
+    def _take_transcripts(self, agent_text: str) -> dict[str, Any]:
+        transcripts = {
+            "user": " ".join(self._user_text),
+            "agent": agent_text,
+            "tools": self._tools,
+        }
+        self._user_text, self._llm_text, self._tts_text, self._tools = [], [], [], []
+        return transcripts
+
     async def _close_response(self, key: str, agent_text: str):
-        transcripts = {"user": " ".join(self._user_text), "agent": agent_text}
-        self._user_text, self._llm_text, self._tts_text = [], [], []
+        transcripts = self._take_transcripts(agent_text)
         await self.push_frame(OutputTransportMessageFrame(message={key: transcripts}))
