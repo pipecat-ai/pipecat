@@ -58,6 +58,7 @@ from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
+    FunctionCallsStartedFrame,
     InputAudioRawFrame,
     InputTransportMessageFrame,
     InterruptionFrame,
@@ -827,7 +828,9 @@ class ConnectA2ATurnProcessor(FrameProcessor):
         self._tts_text: list[str] = []
         self._running_tools: dict[str, dict[str, Any]] = {}
         self._tools: list[dict[str, Any]] = []
+        self._pending_calls: set[str] = set()
         self._followup_expected = False
+        self._end_deferred = False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Forward the frame and close the response when it ends.
@@ -864,18 +867,26 @@ class ConnectA2ATurnProcessor(FrameProcessor):
             await self.push_frame(OutputTransportMessageFrame(message={_TEXT: frame.text}))
         elif isinstance(frame, TTSStoppedFrame):
             await self._close_response(_TURN_END, " ".join(self._tts_text))
+        elif isinstance(frame, FunctionCallsStartedFrame):
+            self._pending_calls.update(call.tool_call_id for call in frame.function_calls)
         elif isinstance(frame, LLMFullResponseStartFrame):
-            self._followup_expected = False
+            self._followup_expected = self._end_deferred = False
         elif isinstance(frame, LLMFullResponseEndFrame) and not self._tts_text:
             # With a TTS service the response closes when the speech ends instead.
-            if self._running_tools or self._followup_expected:
+            if self._pending_calls or self._followup_expected:
                 # The LLM answers again once its tool calls return, and that answer belongs to
                 # this response: Connect ends the conversation turn when the response closes.
+                self._end_deferred = True
                 if self._llm_text:
                     self._llm_text.append(" ")
                     await self.push_frame(OutputTransportMessageFrame(message={_TEXT: " "}))
                 return
             await self._close_response(_TEXT_END, "".join(self._llm_text))
+        elif isinstance(frame, FunctionCallResultFrame) and self._end_deferred:
+            # The response ended while its tool calls ran, and no answer follows them.
+            if not self._pending_calls and not self._followup_expected:
+                self._end_deferred = False
+                await self._close_response(_TEXT_END, "".join(self._llm_text))
 
     def _track_tool_call(self, frame: Frame):
         """Record each tool call's input, result and timing for the response's trace."""
@@ -900,6 +911,7 @@ class ConnectA2ATurnProcessor(FrameProcessor):
             }
             tool.update(result=frame.result, error=frame.error, end_ns=now)
             self._tools.append(tool)
+            self._pending_calls.discard(frame.tool_call_id)
             self._followup_expected = self._followup_expected or frame.run_llm is not False
 
     def _take_transcripts(self, agent_text: str) -> dict[str, Any]:

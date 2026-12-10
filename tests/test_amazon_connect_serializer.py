@@ -714,6 +714,12 @@ class TestToolSpans:
         assert [t["name"] for t in trace["tools"]] == ["end_call"]
 
 
+def call(name, tool_id):
+    from pipecat.services.llm_service import FunctionCallFromLLM
+
+    return FunctionCallFromLLM(context=None, tool_call_id=tool_id, function_name=name, arguments={})
+
+
 class TestToolCallFollowUp:
     async def run(self, frames):
         processor = ConnectA2ATurnProcessor()
@@ -739,6 +745,7 @@ class TestToolCallFollowUp:
         from pipecat.frames.frames import (
             FunctionCallInProgressFrame,
             FunctionCallResultFrame,
+            FunctionCallsStartedFrame,
             LLMFullResponseStartFrame,
         )
 
@@ -746,6 +753,7 @@ class TestToolCallFollowUp:
             [
                 LLMFullResponseStartFrame(),
                 LLMTextFrame("Checking."),
+                FunctionCallsStartedFrame([call("weather", "c1")]),
                 FunctionCallInProgressFrame("weather", "c1", {"city": "Seattle"}),
                 LLMFullResponseEndFrame(),
                 FunctionCallResultFrame(
@@ -763,14 +771,203 @@ class TestToolCallFollowUp:
 
     @pytest.mark.asyncio
     async def test_chat_response_closes_when_the_tool_result_needs_no_answer(self):
-        from pipecat.frames.frames import FunctionCallInProgressFrame, FunctionCallResultFrame
+        from pipecat.frames.frames import (
+            FunctionCallInProgressFrame,
+            FunctionCallResultFrame,
+            FunctionCallsStartedFrame,
+        )
 
         pushed = await self.run(
             [
+                LLMTextFrame("Bye."),
+                FunctionCallsStartedFrame([call("end_call", "c1")]),
                 FunctionCallInProgressFrame("end_call", "c1", {}),
-                FunctionCallResultFrame("end_call", "c1", {}, "ok", run_llm=False),
                 LLMFullResponseEndFrame(),
+                FunctionCallResultFrame("end_call", "c1", {}, "ok", run_llm=False),
             ]
         )
 
-        assert len(self.closes(pushed)) == 1
+        (close,) = self.closes(pushed)
+        assert close["connect_a2a_text_end"]["agent"] == "Bye. "
+
+
+class TestSessionAccessors:
+    @pytest.mark.asyncio
+    async def test_init_details_are_exposed(self):
+        init = {
+            "initSession": {
+                **VOICE_INIT["initSession"],
+                "contactContext": {"channel": "VOICE"},
+                "history": [{"messageId": "h", "role": "ROLE_USER", "parts": [{"text": "hi"}]}],
+            }
+        }
+        serializer, _, _ = await make(init)
+
+        assert serializer.instance_arn == "arn:instance"
+        assert serializer.contact_context == {"channel": "VOICE"}
+        assert serializer.history[0]["messageId"] == "h"
+
+
+class TestInboundEdgeCases:
+    @pytest.mark.asyncio
+    async def test_interruption_and_error_events_reach_their_handlers(self):
+        serializer, _, _ = await make(VOICE_INIT)
+        seen = []
+
+        @serializer.event_handler("on_interruption")
+        async def on_interruption(_, interruption):
+            seen.append(("interruption", interruption["type"]))
+
+        @serializer.event_handler("on_error")
+        async def on_error(_, error):
+            seen.append(("error", error["error"]["errorCode"]))
+
+        await serializer.deserialize(
+            request("INTERRUPTION", {"interruption": {"type": "DTMF_INPUT", "reason": "keypress"}})
+        )
+        await serializer.deserialize(
+            request("ERROR", {"error": {"errorCode": 408, "errorCategory": "TIMEOUT"}})
+        )
+        await asyncio.sleep(0.05)
+
+        assert sorted(seen) == [("error", 408), ("interruption", "DTMF_INPUT")]
+
+    @pytest.mark.asyncio
+    async def test_a_json_value_that_is_not_an_object_gets_a_parse_error(self):
+        serializer, _, _ = await make(CHAT_INIT)
+        reply = json.loads(serializer.take_raw_reply(await serializer.deserialize("[1, 2]")))
+        assert reply["error"]["code"] == -32700
+
+    @pytest.mark.asyncio
+    async def test_a_json_rpc_error_from_connect_is_not_answered(self):
+        serializer, _, _ = await make(CHAT_INIT)
+        error = json.dumps({"jsonrpc": "2.0", "id": "1", "error": {"code": -1, "message": "x"}})
+        assert await serializer.deserialize(error) is None
+
+    @pytest.mark.asyncio
+    async def test_a_message_without_content_is_ignored(self):
+        serializer, _, _ = await make(CHAT_INIT)
+        assert await serializer.deserialize(request(None, parts=[{"mediaType": "x"}])) is None
+
+    @pytest.mark.asyncio
+    async def test_empty_caller_audio_produces_no_frame(self):
+        serializer, _, _ = await make(VOICE_INIT)
+        empty = request(None, parts=[{"raw": "", "mediaType": "audio/lpcm"}])
+        assert await serializer.deserialize(empty) is None
+
+    @pytest.mark.asyncio
+    async def test_take_raw_reply_ignores_other_frames(self):
+        assert ConnectA2ASerializer.take_raw_reply(None) is None
+        assert ConnectA2ASerializer.take_raw_reply(InterruptionFrame()) is None
+
+
+class TestOutboundEdgeCases:
+    @pytest.mark.asyncio
+    async def test_unrelated_transport_messages_produce_nothing(self):
+        serializer, wire, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        assert await send(serializer, wire, OutputTransportMessageFrame(message={"x": 1})) == []
+        assert await send(serializer, wire, OutputTransportMessageFrame(message="text")) == []
+
+    @pytest.mark.asyncio
+    async def test_a_turn_end_with_no_open_response_sends_nothing(self):
+        serializer, wire, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        end = OutputTransportMessageFrame(message={"connect_a2a_turn_end": {}})
+        assert await send(serializer, wire, end) == []
+
+    @pytest.mark.asyncio
+    async def test_protocol_replies_pass_through_even_after_a_finish(self):
+        serializer, wire, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        await send(serializer, wire, finish_message("COMPLETE", "done"))
+        reply = OutputTransportMessageFrame(message={"connect_a2a_raw": "{}"})
+        assert await serializer.serialize(reply) == "{}"
+
+    @pytest.mark.asyncio
+    async def test_frames_are_dropped_without_a_sender(self):
+        serializer = ConnectA2ASerializer()
+        serializer._sample_rate = 16000
+        await serializer.deserialize(request("INIT_SESSION", VOICE_INIT))
+        await ready(serializer)
+        big = OutputAudioRawFrame(b"\x01\x00" * 20000, 16000, 1)  # several chunks, one sender-less
+        assert await serializer.serialize(big)  # the last chunk is still returned
+
+    @pytest.mark.asyncio
+    async def test_silent_audio_after_a_resample_to_nothing_is_dropped(self):
+        serializer, wire, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        assert await send(serializer, wire, OutputAudioRawFrame(b"", 16000, 1)) == []
+
+    @pytest.mark.asyncio
+    async def test_other_frames_are_ignored(self):
+        serializer, wire, _ = await make(VOICE_INIT)
+        assert await send(serializer, wire, InputAudioRawFrame(b"\x00\x00", 16000, 1)) == []
+
+
+class TestProcessorEdgeCases:
+    async def run(self, frames):
+        processor = ConnectA2ATurnProcessor()
+        pushed = []
+
+        async def capture(frame, direction=FrameDirection.DOWNSTREAM):
+            pushed.append(frame)
+
+        processor.push_frame = capture
+        for frame in frames:
+            await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        return pushed
+
+    @pytest.mark.asyncio
+    async def test_caller_transcripts_go_into_the_trace(self):
+        from pipecat.frames.frames import TranscriptionFrame
+
+        pushed = await self.run(
+            [
+                TranscriptionFrame("what is my balance", "user", "2026-01-01T00:00:00Z"),
+                TTSTextFrame("It is ten dollars.", "t"),
+                TTSStoppedFrame(),
+            ]
+        )
+        assert pushed[-1].message["connect_a2a_turn_end"]["user"] == "what is my balance"
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_tool_call_is_not_traced(self):
+        from pipecat.frames.frames import (
+            FunctionCallCancelFrame,
+            FunctionCallInProgressFrame,
+        )
+
+        pushed = await self.run(
+            [
+                FunctionCallInProgressFrame("slow", "c1", {}),
+                FunctionCallCancelFrame("slow", "c1"),
+                TTSTextFrame("Never mind.", "t"),
+                TTSStoppedFrame(),
+            ]
+        )
+        assert pushed[-1].message["connect_a2a_turn_end"]["tools"] == []
+
+    @pytest.mark.asyncio
+    async def test_an_intermediate_async_result_is_not_a_finished_call(self):
+        from pipecat.frames.frames import (
+            FunctionCallInProgressFrame,
+            FunctionCallResultFrame,
+            FunctionCallResultProperties,
+        )
+
+        pushed = await self.run(
+            [
+                FunctionCallInProgressFrame("slow", "c1", {}),
+                FunctionCallResultFrame(
+                    "slow",
+                    "c1",
+                    {},
+                    "working",
+                    properties=FunctionCallResultProperties(is_final=False),
+                ),
+                TTSTextFrame("One moment.", "t"),
+                TTSStoppedFrame(),
+            ]
+        )
+        assert pushed[-1].message["connect_a2a_turn_end"]["tools"] == []
