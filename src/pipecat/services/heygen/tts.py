@@ -16,10 +16,8 @@ Provides two TTS services against HeyGen Voice:
 See https://developers.heygen.com/docs/voices/heygen-voice-speech.
 """
 
-import asyncio
 import base64
 import json
-import time
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -483,8 +481,6 @@ class HeyGenTTSService(WebsocketTTSService):
         self._receive_task = None
         # HeyGen's synthesis rate, resolved in setup().
         self._synthesis_sample_rate = _FALLBACK_SAMPLE_RATE
-        # The monotonic time before which a refused handshake asked for no other.
-        self._connect_not_before = 0.0
         # Open contexts. A message that names any other context opens it at HeyGen.
         self._open_contexts: set[str] = set()
         self._word_clocks: dict[str, _WordClock] = {}
@@ -595,9 +591,6 @@ class HeyGenTTSService(WebsocketTTSService):
                 # The response holds the reason for the refusal.
                 if e.response.body:
                     error += f": {_error_detail(e.response.body.decode(errors='replace'))}"
-                retry_after = e.response.headers.get("Retry-After", "")
-                if retry_after.isdigit():
-                    self._connect_not_before = time.monotonic() + int(retry_after)
             await self.push_error(error_msg=f"Error connecting to HeyGen: {error}", exception=e)
             await self._call_event_handler("on_connection_error", error)
 
@@ -616,16 +609,14 @@ class HeyGenTTSService(WebsocketTTSService):
             await self._call_event_handler("on_disconnected")
 
     async def _reconnect_websocket(self, attempt_number: int) -> bool:
-        """Reconnect, first waiting as long as the last refused handshake asked.
+        """Reconnect, first ending the open contexts if the reconnect must wait.
 
-        Every handshake spends HeyGen's rate limit, so one made before that time
-        is refused and only delays recovery.
+        Every handshake spends HeyGen's rate limit, so the reconnect waits as
+        long as a refused handshake's ``Retry-After`` asked. The contexts on the
+        lost connection won't get their audio, so they end before that wait.
         """
-        delay = self._connect_not_before - time.monotonic()
-        if delay > 0:
+        if self._handshake_wait:
             await self._close_connection_contexts()
-            logger.debug(f"{self}: waiting {delay} s before reconnecting, as HeyGen asked")
-            await asyncio.sleep(delay)
         return await super()._reconnect_websocket(attempt_number)
 
     def _get_websocket(self):
@@ -770,12 +761,12 @@ class HeyGenTTSService(WebsocketTTSService):
             Frame: Nothing directly; audio arrives on the receive task.
         """
         try:
-            # A handshake during a reconnect, or before the time HeyGen asked for,
-            # spends the rate limit.
+            # A handshake during a reconnect, or while failed handshakes hold
+            # back another, spends the rate limit.
             if (
                 not self._is_connected
                 and not self._reconnect_in_progress
-                and time.monotonic() >= self._connect_not_before
+                and not self._connect_held_back
             ):
                 await self._connect()
             try:
