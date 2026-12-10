@@ -18,6 +18,7 @@ The tests use unittest.IsolatedAsyncioTestCase for async support and
 include mocked dependencies for PipelineTask and LLM services.
 """
 
+import asyncio
 import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -337,6 +338,69 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
 
         # Verify flow manager remains initialized despite error
         self.assertTrue(flow_manager._initialized)
+
+    async def test_initialize_can_retry_after_pre_action_cancellation(self):
+        """Cancellation before the first node is entered allows another attempt."""
+        flow_manager = FlowManager(
+            worker=self.mock_worker,
+            llm=self.mock_llm,
+            context_aggregator=self.mock_context_aggregator,
+        )
+        action_started = asyncio.Event()
+        release_action = asyncio.Event()
+
+        async def wait_for_ready(_action, _flow_manager):
+            action_started.set()
+            await release_action.wait()
+
+        flow_manager.register_action("wait_for_ready", wait_for_ready)
+        first_node = {
+            **self.sample_node,
+            "name": "first",
+            "pre_actions": [{"type": "wait_for_ready"}],
+        }
+        first_attempt = asyncio.create_task(flow_manager.initialize(first_node))
+        await asyncio.wait_for(action_started.wait(), timeout=1)
+        first_attempt.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first_attempt
+
+        self.assertIsNone(flow_manager.current_node)
+        self.mock_worker.queue_frames.assert_not_awaited()
+        release_action.set()
+        await flow_manager.initialize(first_node)
+
+        self.assertEqual(flow_manager.current_node, "first")
+        self.mock_worker.queue_frames.assert_awaited()
+
+    async def test_initialize_preserves_entered_node_after_cancellation(self):
+        """Cancellation after the first node is entered keeps its initialized state."""
+        flow_manager = FlowManager(
+            worker=self.mock_worker,
+            llm=self.mock_llm,
+            context_aggregator=self.mock_context_aggregator,
+        )
+        first_node = {**self.sample_node, "name": "first"}
+        node_entered = asyncio.Event()
+        release_handler = asyncio.Event()
+
+        @flow_manager.event_handler("on_node_entered")
+        async def wait_in_handler(_flow_manager, _entered):
+            node_entered.set()
+            await release_handler.wait()
+
+        first_attempt = asyncio.create_task(flow_manager.initialize(first_node))
+        await asyncio.wait_for(node_entered.wait(), timeout=1)
+        first_attempt.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first_attempt
+
+        self.assertEqual(flow_manager.current_node, "first")
+        self.mock_worker.queue_frames.assert_awaited_once()
+        release_handler.set()
+        await flow_manager.initialize(first_node)
+
+        self.mock_worker.queue_frames.assert_awaited_once()
 
     async def test_state_management(self):
         """Test state management across nodes."""
