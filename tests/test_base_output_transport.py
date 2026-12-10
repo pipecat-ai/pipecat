@@ -1293,3 +1293,42 @@ class TestBaseOutputTransportDeprecatedWrites(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await transport.write_audio_frame(frame))
 
         transport.write_frame.assert_awaited_once_with(frame)
+
+    async def test_dtmf_reaches_an_override_of_write_dtmf_calling_super(self):
+        handled = []
+
+        with self.assertWarns(DeprecationWarning):
+
+            class _Transport(BaseOutputTransport):
+                async def write_dtmf(self, frame):
+                    handled.append(frame)
+                    await super().write_dtmf(frame)
+
+        transport = _Transport(self._params())
+        transport.write_frame = AsyncMock(return_value=True)
+        await self._start(transport)
+        try:
+            queued = OutputDTMFFrame(button=KeypadEntry.ONE)
+            urgent = OutputDTMFUrgentFrame(button=KeypadEntry.TWO)
+            await transport.process_frame(queued, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(urgent, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertCountEqual(handled, [queued, urgent])
+            self.assertTrue(_written_audio(transport))
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_calling_write_dtmf_writes_through_write_frame(self):
+        class _Transport(BaseOutputTransport):
+            def _supports_native_dtmf(self) -> bool:
+                return True
+
+        transport = _Transport(self._params())
+        transport.write_frame = AsyncMock(return_value=True)
+        frame = OutputDTMFUrgentFrame(button=KeypadEntry.ONE)
+
+        with self.assertWarns(DeprecationWarning):
+            await transport.write_dtmf(frame)
+
+        transport.write_frame.assert_awaited_once_with(frame)

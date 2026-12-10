@@ -5415,6 +5415,17 @@
       "location": "pipecat/transports/base_output.py"
     },
     {
+      "subject": "BaseOutputTransport.write_dtmf",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "OutputDTMFUrgentFrame",
+      "message": "`BaseOutputTransport.write_dtmf` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `OutputDTMFUrgentFrame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
       "subject": "BaseOutputTransport.write_transport_frame",
       "module": "pipecat.transports.base_output",
       "kind": "method",

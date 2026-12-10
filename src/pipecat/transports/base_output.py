@@ -78,6 +78,7 @@ class BaseOutputTransport(FrameProcessor):
     _overrides_write_video_frame = False
     _overrides_write_transport_frame = False
     _overrides_send_message = False
+    _overrides_write_dtmf = False
 
     def __init__(self, params: TransportParams, **kwargs):
         """Initialize the base output transport.
@@ -151,6 +152,13 @@ class BaseOutputTransport(FrameProcessor):
         if cls._overrides_send_message:
             warn_deprecated(
                 f"`{cls.__name__}.send_message` is deprecated since 1.19.0 and will be removed "
+                "in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
+            )
+        cls._overrides_write_dtmf = cls.write_dtmf is not BaseOutputTransport.write_dtmf
+        if cls._overrides_write_dtmf:
+            warn_deprecated(
+                f"`{cls.__name__}.write_dtmf` is deprecated since 1.19.0 and will be removed "
                 "in 2.0.0. Use `write_frame` instead.",
                 stacklevel=3,
             )
@@ -387,16 +395,21 @@ class BaseOutputTransport(FrameProcessor):
         """
         return await self.write_frame(frame)
 
+    @deprecated(
+        "`BaseOutputTransport.write_dtmf` is deprecated since 1.19.0 and will be removed in "
+        "2.0.0. Use `OutputDTMFUrgentFrame` instead."
+    )
     async def write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Write a DTMF tone using the transport's preferred method.
+
+        .. deprecated:: 1.19.0
+            Use :class:`~pipecat.frames.frames.OutputDTMFUrgentFrame` instead. Will be
+            removed in 2.0.0.
 
         Args:
             frame: The DTMF frame to write.
         """
-        if self._supports_native_dtmf():
-            await self._write_dtmf_native(frame)
-        else:
-            await self._write_dtmf_audio(frame)
+        await self._handle_dtmf_frame(frame)
 
     @deprecated(
         "`BaseOutputTransport.write_transport_frame` is deprecated since 1.19.0 and will be "
@@ -433,6 +446,13 @@ class BaseOutputTransport(FrameProcessor):
         else:
             written = await self.write_frame(frame)
         return written
+
+    async def _handle_dtmf_frame(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+        """Write a DTMF frame with native DTMF if the transport has it, or as tones."""
+        if self._supports_native_dtmf():
+            await self._write_dtmf_native(frame)
+        else:
+            await self._write_dtmf_audio(frame)
 
     def _supports_native_dtmf(self) -> bool:
         """Override in transport implementations that support native DTMF.
@@ -1075,8 +1095,11 @@ class BaseOutputTransport(FrameProcessor):
 
         async def _write_frame(self, frame: Frame):
             """Write a frame to the transport, playing DTMF as tones without native DTMF."""
-            if isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            is_dtmf = isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame))
+            if is_dtmf and self._transport._overrides_write_dtmf:
                 await self._transport.write_dtmf(frame)
+            elif is_dtmf:
+                await self._transport._handle_dtmf_frame(frame)
             else:
                 await self._transport._write_frame_or_override(frame)
 
