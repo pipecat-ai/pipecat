@@ -2026,12 +2026,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         )
         self._params = params
 
-        # The two facts about the LLM service, mirroring the user half (see
-        # LLMUserAggregator.__init__): set by an explicit
+        # Whether the LLM service hears the user's audio itself, mirroring the
+        # user half (see LLMUserAggregator.__init__): set by an explicit
         # realtime_service_mode, and otherwise by the LLM service's metadata.
         self._realtime_service_mode = _realtime_service_mode
         self._llm_hears_user_audio = bool(_realtime_service_mode)
-        self._llm_keeps_own_conversation_history = bool(_realtime_service_mode)
         self._paired_user_aggregator = _paired_user_aggregator
 
         self._function_calls_in_progress: dict[str, FunctionCallInProgressFrame | None] = {}
@@ -2051,9 +2050,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._bot_speaking: bool = False
 
         # A context push is being held until the bot stops speaking. A function call result or a
-        # context edit that asks to run the LLM while the bot is speaking sets this, and
-        # `BotStoppedSpeakingFrame` makes the push. Several arriving in the same stretch of
-        # speech share the one push.
+        # context edit (an append, update or transform of the messages) that asks to run the LLM
+        # while the bot is speaking sets this, and `BotStoppedSpeakingFrame` makes the push.
+        # Several arriving in the same stretch of speech share the one push.
         self._push_context_on_bot_stopped_speaking: bool = False
 
         # A function call result or a context edit asked to run the LLM and the push hasn't
@@ -2246,12 +2245,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 await self.push_context_frame(FrameDirection.UPSTREAM)
         elif isinstance(frame, LLMServiceMetadataFrame):
             # Auto-configure the assistant half too — the broadcast reaches
-            # both halves. The assistant needs the facts for its trailing
-            # flush and for when it runs the LLM after a context edit; the
-            # user half owns the strategy mutations.
+            # both halves. The assistant only needs the fact for its trailing
+            # flush; the user half owns the strategy mutations.
             if frame.hears_user_audio and self._realtime_service_mode is None:
                 self._llm_hears_user_audio = True
-                self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
                 # The trailing flush needs the back-reference to the user half
                 # (always wired by the pair — this surfaces unsupported direct
                 # construction instead of silently dropping user messages).
@@ -2380,21 +2377,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
             self.set_messages(frame.messages)
-        await self._push_context_for_messages_change(frame.run_llm)
+        await self._push_context_when_its_turn(frame.run_llm)
 
     async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
             self.transform_messages(frame.transform)
-        await self._push_context_for_messages_change(frame.run_llm)
-
-    async def _push_context_for_messages_change(self, run_llm: bool | None):
-        """Push a context frame for an update or transform that asks to run the LLM."""
-        if self._llm_keeps_own_conversation_history:
-            await self._push_context_when_its_turn(run_llm)
-        elif run_llm:
-            await self.push_context_frame(FrameDirection.UPSTREAM)
+        await self._push_context_when_its_turn(frame.run_llm)
 
     async def _push_context_when_its_turn(self, run_llm: bool | None):
         """Push a context frame for a context edit once the bot and the user are done talking.
@@ -2582,14 +2572,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
     def _has_queued_context_push(self) -> bool:
         """Report whether a queued frame's handler makes a context push that is owed."""
-        if self.has_queued_frame(FunctionCallResultFrame) or self.has_queued_frame(
-            LLMMessagesAppendFrame
-        ):
-            return True
-        # In a cascade pipeline, an update or a transform pushes only for itself.
-        return self._llm_keeps_own_conversation_history and (
-            self.has_queued_frame(LLMMessagesUpdateFrame)
-            or self.has_queued_frame(LLMMessagesTransformFrame)
+        return any(
+            self.has_queued_frame(frame_type)
+            for frame_type in (
+                FunctionCallResultFrame,
+                LLMMessagesAppendFrame,
+                LLMMessagesUpdateFrame,
+                LLMMessagesTransformFrame,
+            )
         )
 
     async def _maybe_push_context(self) -> None:
