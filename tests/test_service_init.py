@@ -34,7 +34,9 @@ new services are covered automatically with no per-service maintenance.
 import importlib
 import inspect
 import pkgutil
+from contextlib import ExitStack
 from dataclasses import fields
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -93,25 +95,62 @@ assert ALL_SETTINGS_CLASSES, "No settings classes discovered"
 # ---------------------------------------------------------------------------
 
 
-def _try_instantiate(cls):
+def _try_instantiate(cls, **overrides):
     """Try to instantiate a service with dummy values for required args.
 
     Inspects the __init__ signature and passes "test" for every required
     keyword-only parameter.  Services that need non-string required args
     or fail for other reasons will raise and be skipped by the test.
+    ``overrides`` are passed as given.
     """
     sig = inspect.signature(cls.__init__)
-    kwargs = {}
+    kwargs = dict(overrides)
     for name, param in sig.parameters.items():
         if name == "self":
             continue
         if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
             continue
-        if param.default is not param.empty:
+        if param.default is not param.empty or name in kwargs:
             continue
         # Required parameter — pass a dummy string
         kwargs[name] = "test"
     return cls(**kwargs)
+
+
+# Services that load models or files in their constructor.  Each entry, keyed
+# by "module.QualName", holds the patches that keep construction offline and the
+# constructor kwargs that make it succeed.  The real settings checks still run.
+_OFFLINE_SERVICES = {
+    "pipecat.services.kokoro.tts.KokoroTTSService": (
+        [
+            patch("pipecat.services.kokoro.tts._ensure_model_files"),
+            patch(
+                "pipecat.services.kokoro.tts.Kokoro",
+                return_value=SimpleNamespace(voices={"af_heart"}),
+            ),
+        ],
+        lambda cls: {"settings": cls.Settings(voice="af_heart")},
+    ),
+    "pipecat.services.moonshine.stt.MoonshineSTTService": (
+        [patch("pipecat.services.moonshine.stt.MoonshineSTTService._load", return_value=None)],
+        lambda cls: {},
+    ),
+}
+
+
+def _instantiate(cls):
+    """Instantiate a service, offline where it needs a stub, else skip if it can't be built."""
+    key = f"{cls.__module__}.{cls.__qualname__}"
+    patches, kwargs = _OFFLINE_SERVICES.get(key, ([], lambda cls: {}))
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        try:
+            return _try_instantiate(cls, **kwargs(cls))
+        except Exception:
+            if key in _OFFLINE_SERVICES:
+                raise
+            pytest.skip("Cannot instantiate with dummy args (needs real args or credentials)")
 
 
 def _concrete_service_classes():
@@ -171,21 +210,7 @@ def test_service_settings_complete(service_cls):
     This is what validate_complete() checks in start().  Catching it
     here means we don't need a running pipeline to find missing defaults.
     """
-    if service_cls.__name__ == "KokoroTTSService":
-        with (
-            patch("pipecat.services.kokoro.tts._ensure_model_files"),
-            patch("pipecat.services.kokoro.tts.Kokoro") as kokoro,
-        ):
-            kokoro.return_value.voices = {"af_heart"}
-            svc = service_cls(settings=service_cls.Settings(voice="af_heart"))
-    elif service_cls.__name__ == "MoonshineSTTService":
-        with patch.object(service_cls, "_load", return_value=None):
-            svc = service_cls()
-    else:
-        try:
-            svc = _try_instantiate(service_cls)
-        except Exception:
-            pytest.skip("Cannot instantiate with dummy args (needs real args or credentials)")
+    svc = _instantiate(service_cls)
     if not hasattr(svc, "_settings"):
         pytest.skip("Service has no _settings")
     for f in fields(svc._settings):
