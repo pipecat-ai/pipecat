@@ -107,7 +107,7 @@ class TwilioFrameSerializer(FrameSerializer):
                     "`TwilioFrameSerializer.InputParams.twilio_sample_rate` is deprecated since "
                     "1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
                     "`audio_out_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
                 data.setdefault("audio_in_sample_rate", data["twilio_sample_rate"])
                 data.setdefault("audio_out_sample_rate", data["twilio_sample_rate"])
@@ -116,7 +116,7 @@ class TwilioFrameSerializer(FrameSerializer):
                     "`TwilioFrameSerializer.InputParams.sample_rate` is deprecated since 1.16.0 "
                     "and will be removed in 2.0.0. Use `PipelineParams.audio_in_sample_rate` "
                     "instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
