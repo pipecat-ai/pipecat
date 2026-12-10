@@ -337,7 +337,11 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
 
             if failure:
                 failures.append(failure)
-                resolved.append(EvalExpectationResult(exp_idx, expectation.event, passed=False))
+                resolved.append(
+                    EvalExpectationResult(
+                        exp_idx, expectation.event, passed=False, confidence=failure.confidence
+                    )
+                )
                 self._trace.log(f"FAIL: {expectation.event}: {failure.reason}")
                 await self._progress(
                     EvalScriptTurnProgress(
@@ -347,7 +351,13 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
             else:
                 matched = self._matcher.last_match_text
                 resolved.append(
-                    EvalExpectationResult(exp_idx, expectation.event, passed=True, matched=matched)
+                    EvalExpectationResult(
+                        exp_idx,
+                        expectation.event,
+                        passed=True,
+                        matched=matched,
+                        confidence=self._matcher.last_match_confidence,
+                    )
                 )
                 await self._progress(
                     EvalScriptTurnProgress(turn_idx, exp_idx, expectation.event, "matched", matched)
@@ -363,8 +373,10 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
         kind: str = "timeout",
     ) -> EvalAssertionFailure:
         """Record an expectation whose event never arrived, and return its failure."""
+        # The judge may have ruled on part of a reply, or on some of the calls.
+        confidence = self._matcher.last_match_confidence
         self.turns[turn_idx].expectations.append(
-            EvalExpectationResult(exp_idx, expectation.event, passed=False)
+            EvalExpectationResult(exp_idx, expectation.event, passed=False, confidence=confidence)
         )
         self._trace.log(f"FAIL: {expectation.event}: {reason}")
         status = "timeout" if kind == "timeout" else "failed"
@@ -377,4 +389,5 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
             event_name=expectation.event,
             reason=reason,
             kind=kind,
+            confidence=confidence,
         )
