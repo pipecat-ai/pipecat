@@ -133,6 +133,10 @@ class FrameSerializer(BaseObject):
     async def serialize(self, frame: Frame) -> str | bytes | None:
         """Convert a frame to its serialized representation.
 
+        The output transport hands over every frame it writes, and the
+        ``EndFrame``, ``CancelFrame`` and ``InterruptionFrame`` it acts on, so
+        most frames have nothing to send.
+
         Args:
             frame: The frame to serialize.
 

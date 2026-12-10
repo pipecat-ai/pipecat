@@ -97,7 +97,6 @@ class ProtobufFrameSerializer(FrameSerializer):
 
         proto_frame = frame_protos.Frame()  # type: ignore[attr-defined]
         if type(serializable) not in self.SERIALIZABLE_TYPES:
-            logger.warning(f"Frame type {type(serializable)} is not serializable")
             return None
 
         # ignoring linter errors; we check that type(frame) is in this dict above
