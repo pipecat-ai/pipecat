@@ -178,17 +178,29 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         await context_sync.handle_context(context, FrameDirection.UPSTREAM)
         self.assertFalse(context_sync.has_unanswered_content)
 
-    async def test_a_cancelled_call_is_settled_and_is_not_unanswered_content(self):
+    async def test_a_cancelled_call_is_settled_and_is_unanswered_content(self):
         context = await self._seed()
         await self.context_sync.handle_function_call_cancel(
             FunctionCallCancelFrame(function_name="get_weather", tool_call_id="call_1")
         )
         self.assertEqual(self.fired, [("on_settle_function_call", "call_1", "CANCELLED")])
-        self.assertFalse(self.context_sync.has_unanswered_content)
+        self.assertTrue(self.context_sync.has_unanswered_content)
         # The cancellation the context records is not sent a second time.
         context.add_message(_tool_result("call_1", "CANCELLED"))
         await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
         self.assertEqual(self.fired, [("on_settle_function_call", "call_1", "CANCELLED")])
+
+    async def test_a_call_cancelled_by_its_timeout_is_answered_when_asked(self):
+        context = await self._seed()
+        await self.context_sync.handle_function_call_cancel(
+            FunctionCallCancelFrame(
+                function_name="get_weather", tool_call_id="call_1", run_llm=True
+            )
+        )
+        self.fired.clear()
+        # The assistant aggregator asks, as the cancellation's run_llm tells it to.
+        await self.context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        self.assertEqual(self.fired, [("on_request_response",)])
 
     async def test_a_result_written_into_the_context_is_sent_once_and_answered(self):
         context = await self._seed()

@@ -518,11 +518,14 @@ class RealtimeContextSync(BaseObject):
     async def handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
         """Tell the provider a function call was cancelled, so it stops waiting for a result.
 
+        A cancellation is content for the model to answer, as a result is. A
+        call cancelled by its own timeout asks the LLM to run, so that the
+        model can tell the user the call didn't complete.
+
         Args:
             frame: The cancellation the service is pushing downstream.
         """
-        await self._call_event_handler("on_settle_function_call", frame.tool_call_id, "CANCELLED")
-        self._settled_function_calls.add(frame.tool_call_id)
+        await self._settle_function_call(frame.tool_call_id, "CANCELLED", send=True)
 
     async def settle_context_function_calls(self, *, send_new_results: bool):
         """Settle every function call that has a result in the current context.
