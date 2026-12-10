@@ -8,7 +8,7 @@
 
 import asyncio
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from websockets.datastructures import Headers
@@ -224,6 +224,48 @@ async def test_connect_and_disconnect_cycles_do_not_start_the_count_over():
             await asyncio.sleep(WAIT)
 
     assert len(handshakes.times) == WebsocketService._connect_max_failures
+
+
+@pytest.mark.asyncio
+async def test_connect_held_back_follows_the_gate():
+    service = _Service()
+    handshakes = _Handshakes(failures=WebsocketService._connect_max_failures)
+
+    with _patch_handshakes(handshakes):
+        assert not service._connect_held_back
+        await _try_connect(service)
+        assert not service._connect_held_back
+        await _try_connect(service)
+        assert service._connect_held_back
+        await asyncio.sleep(WAIT)
+        assert not service._connect_held_back
+
+        for _ in range(2):
+            await _try_connect(service)
+            await asyncio.sleep(WAIT)
+        assert service._connect_held_back
+
+        await service.set_usable(True)
+        assert not service._connect_held_back
+
+
+@pytest.mark.asyncio
+async def test_a_receive_loop_reconnect_waits_out_a_retry_after():
+    service = _Service()
+    handshakes = _Handshakes(failures=1, error_factory=lambda: _refused("5"))
+
+    with _patch_handshakes(handshakes):
+        await _try_connect(service)
+        # Set by the receive loop around its reconnects.
+        service._reconnect_in_progress = True
+        with patch(
+            "pipecat.services.websocket_service.asyncio.sleep", new_callable=AsyncMock
+        ) as sleep:
+            await service._reconnect_websocket(1)
+
+    (wait,), _ = sleep.await_args
+    assert 4.9 < wait <= 5
+    assert len(handshakes.times) == 2
 
 
 class _OnDemandTTSService(WebsocketTTSService):

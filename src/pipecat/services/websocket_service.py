@@ -336,6 +336,23 @@ class WebsocketService(ABC):
             websocket.send_timeout = self._ws_send_timeout
         return websocket
 
+    @property
+    def _handshake_wait(self) -> float:
+        """Seconds left before failed handshakes allow another, or 0."""
+        return max(self._handshake_not_before - time.monotonic(), 0.0)
+
+    @property
+    def _connect_held_back(self) -> bool:
+        """Whether failed handshakes hold back a new one.
+
+        A service that connects on demand can check this to skip connecting
+        quietly, rather than have :meth:`_websocket_connect` raise
+        :class:`WebsocketConnectDeferredError`.
+        """
+        if self._handshake_failures >= self._connect_max_failures:
+            return not self._is_service_usable
+        return self._handshake_wait > 0
+
     def _check_connect_allowed(self):
         """Raise if failed handshakes hold back a new one."""
         if self._handshake_failures >= self._connect_max_failures:
@@ -349,7 +366,7 @@ class WebsocketService(ABC):
             self._handshake_not_before = 0.0
             return
 
-        remaining = self._handshake_not_before - time.monotonic()
+        remaining = self._handshake_wait
         if remaining > 0 and not self._reconnect_in_progress:
             raise WebsocketConnectDeferredError(
                 f"{self} not connecting for another {remaining:.1f}s after "
@@ -416,12 +433,19 @@ class WebsocketService(ABC):
     async def _reconnect_websocket(self, attempt_number: int) -> bool:
         """Reconnect the websocket with the current attempt number.
 
+        Waits first while failed handshakes still hold back a new one, as when a
+        refused handshake's ``Retry-After`` asks for longer than the receive
+        loop's own backoff.
+
         Args:
             attempt_number: Current retry attempt number for logging.
 
         Returns:
             True if reconnection and verification successful, False otherwise.
         """
+        if wait := self._handshake_wait:
+            logger.debug(f"{self} waiting {wait:.1f}s before reconnecting")
+            await asyncio.sleep(wait)
         logger.warning(f"{self} reconnecting (attempt: {attempt_number})")
         await self._disconnect_websocket()
         await self._connect_websocket()
