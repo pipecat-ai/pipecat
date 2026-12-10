@@ -608,17 +608,6 @@ class HeyGenTTSService(WebsocketTTSService):
             self._open_contexts.clear()
             await self._call_event_handler("on_disconnected")
 
-    async def _reconnect_websocket(self, attempt_number: int) -> bool:
-        """Reconnect, first ending the open contexts if the reconnect must wait.
-
-        Every handshake spends HeyGen's rate limit, so the reconnect waits as
-        long as a refused handshake's ``Retry-After`` asked. The contexts on the
-        lost connection won't get their audio, so they end before that wait.
-        """
-        if self._handshake_wait:
-            await self._close_connection_contexts()
-        return await super()._reconnect_websocket(attempt_number)
-
     def _get_websocket(self):
         if self._websocket:
             return self._websocket
