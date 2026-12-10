@@ -8,7 +8,8 @@ import asyncio
 import unittest
 
 from websockets.datastructures import Headers
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
+from websockets.frames import Close, CloseCode
 from websockets.http11 import Response
 
 from pipecat.frames.frames import ErrorFrame, Frame, TextFrame
@@ -87,6 +88,23 @@ class TestErrorClassification(unittest.TestCase):
         self.assertEqual(classify_http_exception(ConnectionError()), ErrorCategory.CONNECTIVITY)
         self.assertEqual(classify_http_exception(TimeoutError()), ErrorCategory.CONNECTIVITY)
         self.assertEqual(classify_http_exception(OSError()), ErrorCategory.UNKNOWN)
+
+    def test_websocket_closes_are_classified_by_close_code(self):
+        def closed(code: int | None) -> ConnectionClosedError:
+            received = Close(code, "") if code is not None else None
+            return ConnectionClosedError(received, None)
+
+        cases = {
+            None: ErrorCategory.CONNECTIVITY,
+            CloseCode.GOING_AWAY: ErrorCategory.CONNECTIVITY,
+            CloseCode.INTERNAL_ERROR: ErrorCategory.SERVER,
+            CloseCode.TRY_AGAIN_LATER: ErrorCategory.SERVER,
+            CloseCode.POLICY_VIOLATION: ErrorCategory.UNKNOWN,
+            4001: ErrorCategory.UNKNOWN,
+        }
+        for code, category in cases.items():
+            with self.subTest(code=code):
+                self.assertEqual(classify_http_exception(closed(code)), category)
 
     def test_permanent_categories(self):
         for category in (

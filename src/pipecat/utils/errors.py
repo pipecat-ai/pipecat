@@ -14,6 +14,9 @@ callers can tell a transient failure (worth retrying) from a permanent one
 import socket
 from enum import Enum
 
+from websockets.exceptions import ConnectionClosed
+from websockets.frames import CloseCode
+
 __all__ = [
     "ErrorCategory",
     "classify_http_exception",
@@ -87,6 +90,17 @@ _HTTP_STATUS_CODE_CATEGORIES = {
 
 _CONNECTIVITY_EXCEPTIONS = (ConnectionError, TimeoutError, socket.gaierror)
 
+# Other close codes stay unclassified: policy and protocol codes mean
+# different things per provider, and 4000-4999 are each provider's own.
+_WEBSOCKET_CLOSE_CODE_CATEGORIES = {
+    CloseCode.GOING_AWAY: ErrorCategory.CONNECTIVITY,
+    CloseCode.ABNORMAL_CLOSURE: ErrorCategory.CONNECTIVITY,
+    CloseCode.INTERNAL_ERROR: ErrorCategory.SERVER,
+    CloseCode.SERVICE_RESTART: ErrorCategory.SERVER,
+    CloseCode.TRY_AGAIN_LATER: ErrorCategory.SERVER,
+    CloseCode.BAD_GATEWAY: ErrorCategory.SERVER,
+}
+
 
 def classify_http_status_code(status_code: int) -> ErrorCategory:
     """Classify an HTTP status code.
@@ -136,6 +150,10 @@ def extract_http_status_code(exception: BaseException) -> int | None:
 def classify_http_exception(exception: BaseException) -> ErrorCategory:
     """Classify an exception by the HTTP status code it carries.
 
+    A closed websocket is classified by its close code: a dropped connection
+    or a peer going away is connectivity, a server failure or restart is
+    server, and any other code is unknown.
+
     Args:
         exception: The exception to classify.
 
@@ -149,4 +167,16 @@ def classify_http_exception(exception: BaseException) -> ErrorCategory:
         return classify_http_status_code(status_code)
     if isinstance(exception, _CONNECTIVITY_EXCEPTIONS):
         return ErrorCategory.CONNECTIVITY
+    if isinstance(exception, ConnectionClosed):
+        return _classify_websocket_close(exception)
     return ErrorCategory.UNKNOWN
+
+
+def _classify_websocket_close(exception: ConnectionClosed) -> ErrorCategory:
+    """Classify a closed websocket by the close frame the peer sent.
+
+    No close frame from the peer means the connection dropped.
+    """
+    if exception.rcvd is None:
+        return ErrorCategory.CONNECTIVITY
+    return _WEBSOCKET_CLOSE_CODE_CATEGORIES.get(exception.rcvd.code, ErrorCategory.UNKNOWN)

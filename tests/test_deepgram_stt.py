@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from deepgram.core import ApiError
 from loguru import logger
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close, CloseCode
 
 from pipecat.frames.frames import TranscriptionSpeaker
 from pipecat.services.deepgram.stt import DeepgramSTTService, _derive_deepgram_urls
@@ -144,6 +146,17 @@ async def test_run_stt_skips_send_when_connection_is_none():
         pass
 
     assert service._connection is None
+
+
+@pytest.mark.asyncio
+async def test_a_stream_error_is_reported_with_its_exception_so_it_can_be_classified():
+    service = _make_bare_service()
+    service.stop_all_metrics = AsyncMock()
+    closed = ConnectionClosedError(Close(CloseCode.INTERNAL_ERROR, "internal error"), None)
+
+    await service._on_error(closed)
+
+    assert service.push_error.await_args.kwargs["exception"] is closed
 
 
 @pytest.mark.asyncio

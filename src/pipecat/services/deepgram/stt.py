@@ -779,7 +779,7 @@ class DeepgramSTTService(STTService):
 
     async def _on_error(self, error):
         logger.warning(f"{self} connection error, will retry: {error}")
-        await self.push_error(error_msg=f"{error}")
+        await self.push_error(error_msg=f"{error}", exception=error)
         await self.stop_all_metrics()
         # Reconnection is handled automatically by the retry loop in
         # _connection_handler once start_listening() exits after the error.
