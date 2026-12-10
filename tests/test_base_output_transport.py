@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import numpy as np
 from loguru import logger
 
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.clocks.system_clock import SystemClock
@@ -28,10 +29,15 @@ from pipecat.frames.frames import (
     FilterControlFrame,
     FilterEnableFrame,
     FilterUpdateSettingsFrame,
+    Frame,
     FunctionCallInProgressFrame,
     InterruptionFrame,
     MixerControlFrame,
     OutputAudioRawFrame,
+    OutputDTMFFrame,
+    OutputDTMFUrgentFrame,
+    OutputTransportMessageFrame,
+    OutputTransportMessageUrgentFrame,
     StartFrame,
     TextFrame,
     TTSAudioRawFrame,
@@ -1021,6 +1027,67 @@ class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):
             await transport.cancel(CancelFrame())
 
 
+class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
+    """Frames reach ``write_frame`` when they take effect."""
+
+    def _written(self, transport: BaseOutputTransport) -> list[Frame]:
+        return [call.args[0] for call in transport.write_frame.call_args_list]
+
+    async def _start_native_dtmf_transport(self) -> BaseOutputTransport:
+        class _Transport(BaseOutputTransport):
+            def _supports_native_dtmf(self) -> bool:
+                return True
+
+        transport = _Transport(TransportParams(audio_out_enabled=True))
+        transport.push_frame = AsyncMock()
+        transport.write_frame = AsyncMock(return_value=True)
+        await _start_transport(transport)
+        return transport
+
+    async def test_transport_messages_are_written(self):
+        transport = await _make_transport()
+        try:
+            queued = OutputTransportMessageFrame(message={"urgent": False})
+            urgent = OutputTransportMessageUrgentFrame(message={"urgent": True})
+            await transport.process_frame(queued, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(urgent, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            written = self._written(transport)
+            self.assertIn(queued, written)
+            self.assertIn(urgent, written)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_dtmf_is_written_with_native_dtmf(self):
+        transport = await self._start_native_dtmf_transport()
+        try:
+            queued = OutputDTMFFrame(button=KeypadEntry.ONE)
+            urgent = OutputDTMFUrgentFrame(button=KeypadEntry.TWO)
+            await transport.process_frame(queued, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(urgent, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            written = self._written(transport)
+            self.assertIn(queued, written)
+            self.assertIn(urgent, written)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_dtmf_is_written_as_tones_without_native_dtmf(self):
+        transport = await _make_transport()
+        try:
+            dtmf = OutputDTMFUrgentFrame(button=KeypadEntry.ONE)
+            await transport.process_frame(dtmf, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            written = self._written(transport)
+            self.assertNotIn(dtmf, written)
+            self.assertTrue(any(isinstance(frame, OutputAudioRawFrame) for frame in written))
+        finally:
+            await transport.cancel(CancelFrame())
+
+
 class TestBaseOutputTransportDeprecatedWrites(unittest.IsolatedAsyncioTestCase):
     """Transports that override the deprecated write methods keep working."""
 
@@ -1098,6 +1165,37 @@ class TestBaseOutputTransportDeprecatedWrites(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(transport.written, transport.wrapped)
         finally:
             await transport.cancel(CancelFrame())
+
+    async def test_messages_reach_an_override_of_send_message(self):
+        sent = []
+
+        with self.assertWarns(DeprecationWarning):
+
+            class _Transport(BaseOutputTransport):
+                async def send_message(self, frame):
+                    sent.append(frame)
+
+        transport = await self._start(_Transport(self._params()))
+        try:
+            queued = OutputTransportMessageFrame(message={"urgent": False})
+            urgent = OutputTransportMessageUrgentFrame(message={"urgent": True})
+            await transport.process_frame(queued, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(urgent, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertCountEqual(sent, [queued, urgent])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_calling_send_message_writes_through_write_frame(self):
+        transport = BaseOutputTransport(self._params())
+        transport.write_frame = AsyncMock(return_value=True)
+        frame = OutputTransportMessageUrgentFrame(message={"hello": "world"})
+
+        with self.assertWarns(DeprecationWarning):
+            await transport.send_message(frame)
+
+        transport.write_frame.assert_awaited_once_with(frame)
 
     async def test_calling_write_audio_frame_writes_through_write_frame(self):
         transport = BaseOutputTransport(self._params())

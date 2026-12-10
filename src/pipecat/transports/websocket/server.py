@@ -437,7 +437,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             await self._send_frame(frame)
             self._next_send_time = 0
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message frame to the client.
@@ -448,7 +448,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         await self._send_frame(frame)
 
     async def write_frame(self, frame: Frame) -> bool:
-        """Write audio frames to the WebSocket client.
+        """Write audio frames and transport messages to the WebSocket client.
 
         Args:
             frame: The frame to write.
@@ -459,6 +459,9 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         written = False
         if isinstance(frame, OutputAudioRawFrame):
             written = await self._write_audio_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
         return written
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:

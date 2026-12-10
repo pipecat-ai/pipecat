@@ -1466,7 +1466,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         if isinstance(frame, InterruptionFrame) and self._client._audio_source is not None:
             self._client._audio_source.clear_queue()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message to participants.
@@ -1486,7 +1486,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
             await self._client.send_data(message.encode())
 
     async def write_frame(self, frame: Frame) -> bool:
-        """Write audio and video frames to the LiveKit room.
+        """Write audio and video frames, transport messages and DTMF to the LiveKit room.
 
         Args:
             frame: The frame to write.
@@ -1499,6 +1499,12 @@ class LiveKitOutputTransport(BaseOutputTransport):
             written = await self._write_audio_frame(frame)
         elif isinstance(frame, OutputImageRawFrame):
             written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
         return written
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
@@ -1541,7 +1547,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         """
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Use LiveKit's native publish_dtmf method for telephone events.
 
         LiveKit's DTMF API sends a single tone per call, so each button is
@@ -1981,7 +1987,7 @@ class LiveKitTransport(BaseTransport):
             frame = LiveKitOutputTransportMessageFrame(
                 message=message, participant_id=participant_id
             )
-            await self._output.send_message(frame)
+            await self._output.write_frame(frame)
 
     async def send_message_urgent(self, message: str, participant_id: str | None = None):
         """Send an urgent message to participants in the room.
@@ -1994,7 +2000,7 @@ class LiveKitTransport(BaseTransport):
             frame = LiveKitOutputTransportMessageUrgentFrame(
                 message=message, participant_id=participant_id
             )
-            await self._output.send_message(frame)
+            await self._output.write_frame(frame)
 
     async def on_room_event(self, event):
         """Handle room events.

@@ -925,13 +925,13 @@ async def test_dialout_failure_fires_dialout_error():
 
 
 @pytest.mark.asyncio
-async def test_write_dtmf_native_without_call_does_not_raise():
+async def test_write_dtmf_without_call_does_not_raise():
     # A DTMF frame can arrive with no active call (queued across a
     # hangup); raising would kill the media sender task for the session.
     transport, connection = make_transport()
     output = transport.output()
 
-    await output._write_dtmf_native(OutputDTMFFrame(button=KeypadEntry.ONE))
+    await output.write_frame(OutputDTMFFrame(button=KeypadEntry.ONE))
 
     connection.send_dtmf.assert_not_awaited()
 

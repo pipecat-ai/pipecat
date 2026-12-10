@@ -961,7 +961,7 @@ class TavusOutputTransport(BaseOutputTransport):
         await super().cancel(frame)
         await self._client.stop()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a message to participants.
@@ -994,7 +994,7 @@ class TavusOutputTransport(BaseOutputTransport):
             await self._client.send_interrupt_message()
 
     async def write_frame(self, frame: Frame) -> bool:
-        """Write audio frames to Tavus.
+        """Write audio frames and transport messages to Tavus.
 
         Args:
             frame: The frame to write.
@@ -1005,6 +1005,9 @@ class TavusOutputTransport(BaseOutputTransport):
         written = False
         if isinstance(frame, OutputAudioRawFrame):
             written = await self._write_audio_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
         return written
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:

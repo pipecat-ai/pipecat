@@ -1008,7 +1008,7 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
         await super().cancel(frame)
         await self._teardown()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message through the WebRTC connection.
@@ -1019,7 +1019,7 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
         await self._client.send_message(frame)
 
     async def write_frame(self, frame: Frame) -> bool:
-        """Write audio and video frames to the WebRTC connection.
+        """Write audio and video frames and transport messages to the WebRTC connection.
 
         Args:
             frame: The frame to write.
@@ -1032,6 +1032,9 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
             written = await self._write_audio_frame(frame)
         elif isinstance(frame, OutputImageRawFrame):
             written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
         return written
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
