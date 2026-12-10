@@ -135,6 +135,15 @@ _OFFLINE_SERVICES = {
         [patch("pipecat.services.moonshine.stt.MoonshineSTTService._load", return_value=None)],
         lambda cls: {},
     ),
+    "pipecat.services.whisper.stt.WhisperSTTService": (
+        [
+            patch(
+                "pipecat.services.whisper.stt.WhisperModel",
+                return_value=SimpleNamespace(supported_languages=["en"]),
+            )
+        ],
+        lambda cls: {},
+    ),
 }
 
 
