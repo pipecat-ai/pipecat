@@ -113,6 +113,7 @@ async def _make_transport(
         audio_out_filter=audio_filter,
         audio_out_sample_rate=audio_out_sample_rate,
         audio_out_volume=audio_out_volume,
+        audio_out_channels=audio_out_channels,
     )
     transport = BaseOutputTransport(params)
     transport.push_frame = AsyncMock()
@@ -654,6 +655,33 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
     def _written(self, transport) -> bytes:
         return b"".join(call.args[0].audio for call in transport.write_audio_frame.call_args_list)
+
+    async def test_resamples_stereo_channels_independently(self):
+        """The two channels must not be filtered together as one mono waveform."""
+        transport = await _make_transport(audio_out_sample_rate=24000, audio_out_channels=2)
+        try:
+            packet = np.tile(np.array([14000, -7000], dtype=np.int16), 2400).tobytes()
+            for _ in range(2):
+                await transport.process_frame(
+                    TTSAudioRawFrame(packet, sample_rate=48000, num_channels=2, context_id="ctx1"),
+                    FrameDirection.DOWNSTREAM,
+                )
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await transport.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+
+            audio = b"".join(
+                call.args[0].audio
+                for call in transport.write_audio_frame.await_args_list
+                if isinstance(call.args[0], TTSAudioRawFrame)
+            )
+            steady = np.frombuffer(audio, dtype=np.int16).reshape(-1, 2)[480:1920]
+            self.assertEqual(len(steady), 1440)
+            np.testing.assert_allclose(steady[:, 0], 14000, atol=5)
+            np.testing.assert_allclose(steady[:, 1], -7000, atol=5)
+        finally:
+            await transport.cleanup()
 
     async def test_delivery_pause_does_not_drop_audio(self):
         """A pause between TTS chunks must not cost any audio.

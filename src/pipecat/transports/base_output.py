@@ -820,7 +820,7 @@ class BaseOutputTransport(FrameProcessor):
                     f"{self._transport}{destination}: resampling output audio from "
                     f"{frame.sample_rate} Hz to {self._sample_rate} Hz"
                 )
-                self._resampler = create_stream_resampler()
+                self._resampler = create_stream_resampler(channels=frame.num_channels)
             return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
 
         @property
