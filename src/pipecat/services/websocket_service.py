@@ -15,12 +15,21 @@ from typing import Protocol
 from loguru import logger
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as websocket_connect
-from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
 from websockets.protocol import State
 
 from pipecat.frames.frames import ErrorFrame
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.network import QuickFailureTracker, exponential_backoff_time
+
+
+class WebsocketConnectDeferredError(ConnectionError):
+    """Raised instead of opening a connection while failed attempts hold it back.
+
+    :meth:`WebsocketService._websocket_connect` raises it without a handshake,
+    either during the wait that follows a failed one or once the service has
+    given up connecting.
+    """
 
 
 class WebsocketConnection(Protocol):
@@ -185,7 +194,25 @@ class WebsocketService(ABC):
     ``force_treat_as_permanent`` flag as
     :meth:`~pipecat.processors.frame_processor.FrameProcessor.push_error_frame`,
     so that giving up and saying so are the same act.
+
+    Opening a connection is held back after failed handshakes, wherever the
+    attempt comes from: a service that connects on demand, for example on each
+    text to speak, doesn't make a new handshake each time. The first failure
+    is retried on the next attempt, since a one-off failure shouldn't cost the
+    next request. After a second failure in a row, :meth:`_websocket_connect`
+    raises :class:`WebsocketConnectDeferredError` instead of connecting until
+    the reconnect backoff has passed. A refused handshake's ``Retry-After`` can
+    ask for a longer wait after any failure. After ``_connect_max_failures``
+    failed handshakes in a row it reports the error as permanent and stops
+    connecting until the service is made usable again. The receive loop's
+    reconnects wait out their own backoff, so they aren't held back, but their
+    failures count toward the same limit.
     """
+
+    # Failed handshakes in a row after which the service stops connecting.
+    _connect_max_failures = 4
+    # The longest wait, in seconds, a refused handshake's ``Retry-After`` gets.
+    _connect_max_retry_after = 30.0
 
     def __init__(
         self,
@@ -231,6 +258,10 @@ class WebsocketService(ABC):
         # survives after being established.
         self._quick_failure_tracker = QuickFailureTracker()
         self._last_connect_time: float = 0.0
+        # Failed handshakes in a row, and the monotonic time before which no
+        # other handshake starts.
+        self._handshake_failures = 0
+        self._handshake_not_before = 0.0
 
     # Class-level default so `_websocket` reads None before `__init__` runs:
     # some subclasses initialize their other bases first.
@@ -277,7 +308,8 @@ class WebsocketService(ABC):
         Wraps :func:`websockets.asyncio.client.connect`, defaulting
         ``close_timeout`` to ``ws_close_timeout`` and bounding each send by
         ``ws_send_timeout``. Pass ``close_timeout`` explicitly to override it
-        for a service whose peer needs different closing behavior.
+        for a service whose peer needs different closing behavior. Failed
+        handshakes hold back the next ones, as the class describes.
 
         Args:
             uri: The websocket URI to connect to.
@@ -285,13 +317,86 @@ class WebsocketService(ABC):
 
         Returns:
             The connected websocket.
+
+        Raises:
+            WebsocketConnectDeferredError: If failed handshakes hold this one
+                back.
         """
+        self._check_connect_allowed()
         kwargs.setdefault("close_timeout", self._ws_close_timeout)
         kwargs.setdefault("create_connection", _BoundedConnection)
-        websocket = await websocket_connect(uri, **kwargs)
+        try:
+            websocket = await websocket_connect(uri, **kwargs)
+        except Exception as e:
+            await self._record_connect_failure(e)
+            raise
+        self._handshake_failures = 0
+        self._handshake_not_before = 0.0
         if isinstance(websocket, _BoundedConnection):
             websocket.send_timeout = self._ws_send_timeout
         return websocket
+
+    def _check_connect_allowed(self):
+        """Raise if failed handshakes hold back a new one."""
+        if self._handshake_failures >= self._connect_max_failures:
+            if not self._is_service_usable:
+                raise WebsocketConnectDeferredError(
+                    f"{self} not connecting: gave up after "
+                    f"{self._handshake_failures} failed attempts"
+                )
+            # Made usable again since giving up, so the attempts start over.
+            self._handshake_failures = 0
+            self._handshake_not_before = 0.0
+            return
+
+        remaining = self._handshake_not_before - time.monotonic()
+        if remaining > 0 and not self._reconnect_in_progress:
+            raise WebsocketConnectDeferredError(
+                f"{self} not connecting for another {remaining:.1f}s after "
+                f"{self._handshake_failures} failed attempts"
+            )
+
+    async def _record_connect_failure(self, error: Exception):
+        """Count a failed handshake, then hold the next one back or give up.
+
+        Args:
+            error: The exception the handshake failed with.
+        """
+        self._handshake_failures += 1
+        if self._handshake_failures >= self._connect_max_failures:
+            msg = f"{self} failed to connect {self._handshake_failures} times in a row: {error}"
+            await self._report_error(
+                ErrorFrame(msg, exception=error), force_treat_as_permanent=True
+            )
+            return
+
+        if self._handshake_failures == 1:
+            wait = 0.0
+        else:
+            wait = exponential_backoff_time(
+                self._handshake_failures - 1,
+                min_wait=self._reconnect_backoff_min_wait,
+                max_wait=self._reconnect_backoff_max_wait,
+            )
+        retry_after = _retry_after(error)
+        if retry_after is not None:
+            wait = max(wait, min(retry_after, self._connect_max_retry_after))
+        self._handshake_not_before = time.monotonic() + wait
+        logger.warning(
+            f"{self} connection attempt {self._handshake_failures} failed, "
+            f"next one in {wait:.1f}s: {error}"
+        )
+
+    async def _report_error(self, error: ErrorFrame, force_treat_as_permanent: bool = False):
+        """Report a connection error.
+
+        Services override this to push the error. This default only logs it.
+
+        Args:
+            error: The error to report.
+            force_treat_as_permanent: Whether the error leaves the service unusable.
+        """
+        logger.error(f"{self} {error.error}")
 
     async def _verify_connection(self) -> bool:
         """Verify the websocket connection is active and responsive.
@@ -601,3 +706,21 @@ class WebsocketService(ABC):
         from the websocket connection. Called continuously by the receive task handler.
         """
         pass
+
+
+def _retry_after(error: Exception) -> float | None:
+    """The seconds a refused handshake's ``Retry-After`` header asks to wait, if any.
+
+    A websocket handshake is an HTTP request, so a provider that refuses one
+    (a ``429`` at its rate or concurrency limit, a ``503`` while it is down)
+    answers with an HTTP response, and ``Retry-After`` is the standard HTTP
+    header (RFC 9110) for saying how long to wait before trying again. It is
+    read here for every provider since it is part of HTTP, not of any
+    provider's protocol; providers that don't send it get the normal backoff.
+
+    Only the delay-seconds form is read; an HTTP date is ignored.
+    """
+    if not isinstance(error, InvalidStatus):
+        return None
+    value = error.response.headers.get("Retry-After", "").strip()
+    return float(value) if value.isdigit() else None

@@ -965,10 +965,11 @@ async def test_interruption_on_a_lost_connection(plivo, logged):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "refusal, connects, reason",
+    "refusal, connects, reports, reason",
     [
         pytest.param(
             InvalidStatus(Response(401, "", Headers(), b'{"code": "unauthorized"}')),
+            1,
             1,
             '{"code": "unauthorized"}',
             id="401",
@@ -978,14 +979,17 @@ async def test_interruption_on_a_lost_connection(plivo, logged):
                 Response(429, "", Headers({"Retry-After": "60"}), b'{"code": "concurrency_limit"}')
             ),
             1,
+            1,
             '{"code": "concurrency_limit"}',
             id="429 with Retry-After",
         ),
-        pytest.param(EOFError(), 4, "", id="EOFError"),
+        # The first text retries at once; the two after it fall within the
+        # backoff, so each is refused without a handshake.
+        pytest.param(EOFError(), 2, 4, "", id="EOFError"),
     ],
 )
-async def test_refused_handshake_reports_its_reason(plivo, refusal, connects, reason):
-    """A text tries to connect again, but not after a 401 or before the Retry-After time."""
+async def test_refused_handshake_reports_its_reason(plivo, refusal, connects, reports, reason):
+    """A text connects again only once a failed handshake's wait is over, and never after a 401."""
     plivo.refusals = itertools.repeat(refusal)
     # The turn gets no audio, and a short idle timeout ends its audio context.
     service = _make_service(stop_frame_timeout_s=0.05)
@@ -999,8 +1003,8 @@ async def test_refused_handshake_reports_its_reason(plivo, refusal, connects, re
 
     assert len(plivo.connects) == connects
     refusals = _errors(up, "Error connecting to Plivo")
-    assert len(refusals) == connects and all(reason in refusal for refusal in refusals)
-    assert len(events) == connects and all(reason in event for event in events)
+    assert len(refusals) == reports and all(reason in refusal for refusal in refusals)
+    assert len(events) == reports and all(reason in event for event in events)
     assert _errors(up, "processing frame") == []
 
 
