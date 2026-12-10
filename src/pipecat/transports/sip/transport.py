@@ -471,7 +471,26 @@ class SIPOutputTransport(BaseOutputTransport):
         if kind == "audio":
             self._resampler.reset()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames and DTMF to the call.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write one audio buffer to the call, at its rate and channel count.
 
         The call's transmit buffer never blocks and rejects what it
@@ -512,7 +531,7 @@ class SIPOutputTransport(BaseOutputTransport):
                 await asyncio.sleep(AUDIO_OUT_RETRY_SECS)
         return True
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write one video frame to the call, converting RGB to I420.
 
         The base sender has already resized the frame to
@@ -534,7 +553,7 @@ class SIPOutputTransport(BaseOutputTransport):
     def _supports_native_dtmf(self) -> bool:
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         if not frame.buttons:
             return
         # Route through the transport's never-raise surface: a DTMF frame

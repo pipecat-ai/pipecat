@@ -290,7 +290,23 @@ class VonageVideoConnectorOutputTransport(BaseOutputTransport):
             logger.info("Clearing Vonage media buffers due to interruption frame")
             self._client.clear_media_buffers()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames to the Vonage session.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the Vonage session.
 
         Args:
@@ -302,7 +318,7 @@ class VonageVideoConnectorOutputTransport(BaseOutputTransport):
 
         return result
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the transport.
 
         Args:

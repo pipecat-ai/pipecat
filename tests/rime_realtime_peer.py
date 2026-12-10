@@ -18,6 +18,7 @@ from pipecat.frames.frames import (
     EndFrame,
     LLMRunFrame,
     LLMServiceMetadataFrame,
+    OutputAudioRawFrame,
     StartFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
@@ -275,8 +276,9 @@ class Output(BaseOutputTransport):
     async def start(self, frame: StartFrame):
         await self.set_transport_ready(frame)
 
-    async def write_audio_frame(self, frame):
-        self.writes.append(frame)
+    async def write_frame(self, frame):
+        if isinstance(frame, OutputAudioRawFrame):
+            self.writes.append(frame)
         return True
 
 
