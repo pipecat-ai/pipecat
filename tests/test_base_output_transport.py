@@ -1163,6 +1163,25 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_urgent_frames_are_written_from_either_direction_and_go_no_further(self):
+        transport = await self._start_native_dtmf_transport()
+        try:
+            for direction in (FrameDirection.DOWNSTREAM, FrameDirection.UPSTREAM):
+                with self.subTest(direction=direction.name):
+                    message = OutputTransportMessageUrgentFrame(message={"hello": "world"})
+                    dtmf = OutputDTMFUrgentFrame(button=KeypadEntry.ONE)
+                    await transport.process_frame(message, direction)
+                    await transport.process_frame(dtmf, direction)
+
+                    written = self._written(transport)
+                    pushed = [call.args[0] for call in transport.push_frame.call_args_list]
+                    self.assertIn(message, written)
+                    self.assertIn(dtmf, written)
+                    self.assertNotIn(message, pushed)
+                    self.assertNotIn(dtmf, pushed)
+        finally:
+            await transport.cancel(CancelFrame())
+
     async def test_dtmf_is_written_as_tones_without_native_dtmf(self):
         transport = await _make_transport()
         try:

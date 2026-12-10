@@ -343,7 +343,8 @@ class BaseOutputTransport(FrameProcessor):
 
         Every downstream frame the transport receives arrives here, except
         input frames and the frames the transport acts on itself (``StartFrame``,
-        ``EndFrame``, ``CancelFrame`` and ``InterruptionFrame``). System frames
+        ``EndFrame``, ``CancelFrame`` and ``InterruptionFrame``), and so do
+        urgent transport messages and DTMF that come from upstream. System frames
         arrive right away, audio and video frames and frames with a timestamp
         when they are due to play, and any other frame once the audio queued
         before it has been sent. The bot started, stopped and speaking frames
@@ -524,6 +525,10 @@ class BaseOutputTransport(FrameProcessor):
             await self.push_frame(frame, direction)
         elif isinstance(frame, InterruptionFrame):
             await self.push_frame(frame, direction)
+            await self._handle_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageUrgentFrame, OutputDTMFUrgentFrame)):
+            # Written from either direction, so a processor after the transport
+            # can reach it by pushing one upstream. Neither goes any further.
             await self._handle_frame(frame)
         elif isinstance(frame, InputFrame) or direction == FrameDirection.UPSTREAM:
             await self.push_frame(frame, direction)
