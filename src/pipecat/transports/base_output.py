@@ -34,6 +34,7 @@ from pipecat.frames.frames import (
     EndFrame,
     FilterControlFrame,
     Frame,
+    HeartbeatFrame,
     InterruptionFrame,
     MixerControlFrame,
     OutputAudioRawFrame,
@@ -402,7 +403,8 @@ class BaseOutputTransport(FrameProcessor):
             await self.send_message(frame)
         elif isinstance(frame, OutputDTMFUrgentFrame):
             await self.write_dtmf(frame)
-        elif isinstance(frame, SystemFrame):
+        elif isinstance(frame, (SystemFrame, HeartbeatFrame)):
+            # Heartbeats check processor liveness independently of media playout.
             await self.push_frame(frame, direction)
         elif direction == FrameDirection.UPSTREAM:
             await self.push_frame(frame, direction)

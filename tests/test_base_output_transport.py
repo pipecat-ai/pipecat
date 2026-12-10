@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     FilterEnableFrame,
     FilterUpdateSettingsFrame,
     FunctionCallInProgressFrame,
+    HeartbeatFrame,
     InterruptionFrame,
     MixerControlFrame,
     OutputAudioRawFrame,
@@ -546,6 +547,26 @@ async def _make_wedging_transport(
 def _one_second_of_audio() -> OutputAudioRawFrame:
     # 16kHz, 16-bit mono, which the sender splits into 40ms chunks.
     return OutputAudioRawFrame(audio=b"\x00" * 16000 * 2, sample_rate=16000, num_channels=1)
+
+
+class TestBaseOutputTransportHeartbeats(unittest.IsolatedAsyncioTestCase):
+    async def test_heartbeat_reaches_downstream_during_playout(self):
+        transport = await _make_transport(audio_out_sample_rate=16000)
+        self.addAsyncCleanup(transport.cleanup)
+        write_started = asyncio.Event()
+        release_write = asyncio.Event()
+
+        async def write(_frame: OutputAudioRawFrame) -> bool:
+            write_started.set()
+            await release_write.wait()
+            return True
+
+        transport.write_audio_frame.side_effect = write
+        await transport.process_frame(_one_second_of_audio(), FrameDirection.DOWNSTREAM)
+        await asyncio.wait_for(write_started.wait(), timeout=1)
+        heartbeat = HeartbeatFrame(timestamp=transport.get_clock().get_time())
+        await transport.process_frame(heartbeat, FrameDirection.DOWNSTREAM)
+        transport.push_frame.assert_any_await(heartbeat, FrameDirection.DOWNSTREAM)
 
 
 class TestBaseOutputTransportWriteTimeout(unittest.IsolatedAsyncioTestCase):
