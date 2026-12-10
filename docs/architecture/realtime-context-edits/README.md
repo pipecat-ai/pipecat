@@ -40,6 +40,7 @@ conversation is unchanged, so the model still has the earlier messages.
 | Azure Realtime (`AzureRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Zoom AI Realtime (`ZoomAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Inworld Realtime (`InworldRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
+| Rime Prism (`RimeRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | Prism keeps a reply directly after the user message it answers, so a message added between the two lands after the reply. |
 | Azure Voice Live (`AzureVoiceLiveLLMService`) with `gpt-realtime`, `gpt-realtime-mini` or `gpt-realtime-1.5` | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Azure Voice Live (`AzureVoiceLiveLLMService`) with any other model | Yes | Kept (though "developer" becomes "system") | Yes | No | Yes | The API puts every new item at the end of the conversation, whatever place the request names. |
 | Grok Realtime (`GrokRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Only the conversation's last messages | No | Yes | When a deletion leaves two items of the same role next to each other, the xAI API merges them into one and no event reports it. Removing from the end never leaves two such items. The API can insert an item after another one; the service adds at the end only. |
