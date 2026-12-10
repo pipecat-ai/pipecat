@@ -1201,6 +1201,13 @@ class EvalSuite(BaseObject):
             await worker.wait()
             run.error = f"error: harness worker timed out after {WORKER_SAFETY_TIMEOUT_S:.0f}s"
             return worker
+        except asyncio.CancelledError:
+            # The worker is not returned to the caller on cancellation, so it is stopped here.
+            if worker.returncode is None:
+                worker.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    await worker.wait()
+            raise
         if worker.returncode != 0 or not files.result.exists():
             # The worker crashed before writing a result; its traceback is in the harness log.
             run.error = (

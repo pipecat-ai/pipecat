@@ -577,6 +577,63 @@ class TestStopBot(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proc.returncode, 0)
 
 
+class TestHarnessWorkerCancel(unittest.IsolatedAsyncioTestCase):
+    """A run cancelled while its harness worker runs does not leave the worker behind."""
+
+    async def test_cancelled_run_kills_its_harness_worker(self):
+        from unittest import mock
+
+        from pipecat.evals.session import EvalSessionParams
+        from pipecat.evals.suite import _RunFiles
+
+        create_subprocess_exec = asyncio.create_subprocess_exec
+        workers: list[asyncio.subprocess.Process] = []
+
+        async def spawn_sleeping_worker(*args, **kwargs):
+            worker = await create_subprocess_exec(
+                sys.executable, "-c", "import time; time.sleep(60)", **kwargs
+            )
+            workers.append(worker)
+            return worker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            run = EvalRun(bot="bot.py", scenario="x", scenario_path=base / "x.yaml")
+            suite = EvalSuite(
+                EvalManifest(
+                    runs=[run],
+                    spawn=DEFAULT_SPAWN,
+                    python=sys.executable,
+                    concurrency=1,
+                    repeat=1,
+                    base_port=7900,
+                    runs_dir=None,
+                    record=False,
+                    cache_dir=None,
+                )
+            )
+            files = _RunFiles.for_run(run, base, None)
+            try:
+                with mock.patch.object(asyncio, "create_subprocess_exec", spawn_sleeping_worker):
+                    task = asyncio.create_task(
+                        suite._run_harness(
+                            run, 7900, files, debug=False, params=EvalSessionParams()
+                        )
+                    )
+                    while not workers:
+                        await asyncio.sleep(0.01)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+                self.assertIsNotNone(workers[0].returncode)
+            finally:
+                for worker in workers:
+                    if worker.returncode is None:
+                        worker.kill()
+                        await worker.wait()
+
+
 if __name__ == "__main__":
     unittest.main()
 
