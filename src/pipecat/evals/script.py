@@ -157,8 +157,9 @@ Supported expectation fields (per event):
     required — event type name
 
 ``within_ms: <int>``
-    latency budget from the most recent anchor (optional; defaults to 60s when
-    omitted)
+    latency budget, measured from the turn's send (optional; defaults to 60s
+    when omitted). A turn's expectations share that one anchor, except an
+    ``absent: true`` one, whose quiet window starts when it begins waiting
 
 ``text_contains: <str>``
     substring check on the event's text content, ignoring whitespace differences
@@ -236,7 +237,9 @@ Supported expectation fields (per event):
 ``absent: true``
     invert the expectation: assert that NO event of this type arrives before the
     ``within_ms`` budget expires (default 60s — set ``within_ms`` explicitly to
-    keep the quiet-window wait short). Matches on event type only, so it cannot
+    keep the quiet-window wait short). The window starts when the expectation
+    begins waiting, so after another expectation it runs from that one's match,
+    not from the turn's send. Matches on event type only, so it cannot
     be combined with ``text_contains``, ``eval:``, or ``calls:``. A ``response``
     that continues the reply an earlier expectation matched is not a new one;
     only a reply the bot began after that match counts. Used for
@@ -471,8 +474,9 @@ class EvalExpectation:
             all of a turn's expectations share that one anchor, so a stalled turn
             fails within a single budget rather than one per expectation. For audio
             turns the anchor is when the utterance was *sent*, not when it finishes
-            streaming to the bot. Defaults to 60s when omitted, so timing isn't
-            asserted unless set explicitly.
+            streaming to the bot. An ``absent`` expectation is the exception: its
+            budget is a quiet window that starts when it begins waiting. Defaults
+            to 60s when omitted, so timing isn't asserted unless set explicitly.
         text_contains: Optional substring check on the event's text content
             (``llm_response.text`` or ``user_transcription.transcript``).
         text_excludes: Optional substring the event's text content must not
@@ -515,7 +519,8 @@ class EvalExpectation:
             rather than skipping it.
         absent: When True, the expectation is inverted: it passes only when NO
             event of this type arrives before the ``within_ms`` budget expires,
-            and fails as soon as one does. Matches on event type only;
+            and fails as soon as one does. The budget runs from when the
+            expectation begins waiting. Matches on event type only;
             ``text_contains``, ``text_excludes``, ``text_matches``, ``eval``,
             ``calls`` and the marker checks are not allowed alongside it.
     """

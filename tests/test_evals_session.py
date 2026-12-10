@@ -1398,6 +1398,25 @@ class TestMatchAbsent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.expectation_index, 2)
         self.assertIn("I repeat myself", failure.reason)
 
+    async def test_absent_window_starts_when_the_expectation_does(self):
+        import time
+
+        s = _matcher()
+        # The turn's send is further back than the budget, as it is once an
+        # earlier expectation has waited out a long utterance.
+        anchor = time.monotonic() - 1.0
+
+        async def arrive():
+            await asyncio.sleep(0.05)
+            await s._stream.append({"type": "user_stopped_speaking"})
+
+        task = asyncio.create_task(arrive())
+        expectation = EvalExpectation(event="user_stopped_speaking", absent=True)
+        failure = await s.match(expectation, anchor, 300, 0, 1)
+        await task
+        self.assertIsNotNone(failure)
+        self.assertEqual(failure.kind, "unexpected_event")
+
     async def test_absent_ignores_the_rest_of_the_matched_reply(self):
         import time
 
