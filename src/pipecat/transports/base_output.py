@@ -566,8 +566,6 @@ class BaseOutputTransport(FrameProcessor):
                 # This will push it further, to be handled by the assistant
                 # aggregator, say
                 await sender.handle_sync_frame(frame)
-        elif isinstance(frame, MixerControlFrame):
-            await sender.handle_mixer_control_frame(frame)
         elif isinstance(frame, TTSStoppedFrame):
             await sender.handle_tts_stopped(frame)
         elif frame.pts:
@@ -906,15 +904,6 @@ class BaseOutputTransport(FrameProcessor):
             await self._enqueue_flushed_audio_buffer()
             await self._audio_queue.put(frame)
 
-        async def handle_mixer_control_frame(self, frame: MixerControlFrame):
-            """Handle audio mixer control frames.
-
-            Args:
-                frame: The mixer control frame to handle.
-            """
-            if self._mixer:
-                await self._mixer.process_frame(frame)
-
         #
         # Audio handling
         #
@@ -1116,6 +1105,9 @@ class BaseOutputTransport(FrameProcessor):
             elif isinstance(frame, FilterControlFrame):
                 if self._filter:
                     await self._filter.process_frame(frame)
+            elif isinstance(frame, MixerControlFrame):
+                if self._mixer:
+                    await self._mixer.process_frame(frame)
             elif isinstance(frame, VolumeFrame):
                 self._volume = frame.volume
             elif isinstance(frame, VolumeGainFrame):
