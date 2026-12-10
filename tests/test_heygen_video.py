@@ -14,9 +14,17 @@ import pytest
 
 import pipecat.services.heygen.video as heygen_video
 from pipecat.audio.utils import create_stream_resampler
-from pipecat.frames.frames import OutputAudioRawFrame, SpeechOutputAudioRawFrame, TTSAudioRawFrame
+from pipecat.frames.frames import (
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    SpeechOutputAudioRawFrame,
+    TTSAudioRawFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+)
 from pipecat.services.heygen.client import HEY_GEN_SAMPLE_RATE
 from pipecat.services.heygen.video import HeyGenVideoService
+from pipecat.tests.utils import run_test
 from pipecat.transports.heygen.transport import HeyGenOutputTransport, HeyGenParams
 
 
@@ -117,3 +125,29 @@ async def test_the_bot_voice_reaches_the_avatar_instead_of_downstream(frame_type
 
     assert b"".join(spoken) == await _resampled(clip, HEY_GEN_SAMPLE_RATE)
     service.push_frame.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_transport_pushes_user_and_interruption_frames_once():
+    client, _ = _fake_client()
+    client.setup = AsyncMock()
+    client.stop = AsyncMock()
+    client.stop_agent_listening = AsyncMock()
+    transport = HeyGenOutputTransport(client, HeyGenParams())
+
+    await run_test(
+        transport,
+        frames_to_send=[
+            InterruptionFrame(),
+            UserStartedSpeakingFrame(),
+            UserStoppedSpeakingFrame(),
+        ],
+        expected_down_frames=[
+            InterruptionFrame,
+            UserStartedSpeakingFrame,
+            UserStoppedSpeakingFrame,
+        ],
+    )
+
+    client.start_agent_listening.assert_awaited_once()
+    client.stop_agent_listening.assert_awaited_once()
