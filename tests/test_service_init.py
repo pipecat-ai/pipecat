@@ -148,6 +148,10 @@ _OFFLINE_SERVICES = {
         [patch("pipecat.services.moondream.vision.load_model", return_value=object())],
         lambda cls: {},
     ),
+    "pipecat.services.funasr.stt.FunASRSTTService": (
+        [patch("pipecat.services.funasr.stt.AutoModel")],
+        lambda cls: {},
+    ),
 }
 
 
