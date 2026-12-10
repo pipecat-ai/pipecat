@@ -152,6 +152,10 @@ _OFFLINE_SERVICES = {
         [patch("pipecat.services.funasr.stt.AutoModel")],
         lambda cls: {},
     ),
+    "pipecat.services.pocket_tts.tts.PocketTTSService": (
+        [patch("pipecat.services.pocket_tts.tts.TTSModel.load_model")],
+        lambda cls: {},
+    ),
 }
 
 
