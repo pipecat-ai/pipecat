@@ -582,6 +582,23 @@ class TestPatternPairAggregatorTokenMode(unittest.IsolatedAsyncioTestCase):
         texts = [r.text for r in results]
         self.assertEqual(texts, ["very ", "<em>excited</em> today"])
 
+    async def test_token_same_delimiter_keep_end_not_held_back(self):
+        """A closed KEEP pattern whose end delimiter is the same as its start,
+        such as ``^^``, is yielded whole: its end is not taken for a partial
+        start delimiter.
+        """
+        self.aggregator.add_pattern(
+            type="stress", start_pattern="^^", end_pattern="^^", action=MatchAction.KEEP
+        )
+
+        results = []
+        for token in ["It's ", "^^back^^", " up. ", "^^a^^", "^^b^", "^", " done"]:
+            async for r in self.aggregator.aggregate(token):
+                results.append(r)
+
+        texts = [r.text for r in results]
+        self.assertEqual(texts, ["It's ", "^^back^^", " up. ", "^^a^^", "^^b^^", " done"])
+
 
 if __name__ == "__main__":
     unittest.main()
