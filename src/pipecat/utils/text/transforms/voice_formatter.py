@@ -128,7 +128,7 @@ class VoiceFormatter:
         if expand_units:
             from pipecat.utils.text.transforms.units import expand_units as _expand_units
 
-            self._transforms.append(_expand_units)
+            self._transforms.append(_expand_units())
 
         if normalize_acronyms:
             from pipecat.utils.text.transforms.acronyms import (
