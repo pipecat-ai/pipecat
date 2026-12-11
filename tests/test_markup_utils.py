@@ -6,8 +6,15 @@
 
 import unittest
 
-from pipecat.utils.text.alnum_utils import alnum_only, has_alnum
+from pipecat.utils.text.alnum_utils import (
+    advance_by_alnums,
+    advance_by_chars,
+    alnum_only,
+    has_alnum,
+)
 from pipecat.utils.text.markup_utils import (
+    LLM_MARKUP_MASK,
+    markup_end,
     raw_offset_after_clean_chars,
     split_markup_runs,
     strip_complete_markup,
@@ -74,6 +81,24 @@ class TestStripCompleteMarkupHelper(unittest.TestCase):
     def test_strip_complete_markup_keeps_emoticon(self):
         self.assertEqual(strip_complete_markup("I love you <3 always"), "I love you <3 always")
 
+    def test_strip_complete_markup_keeps_comparisons(self):
+        self.assertEqual(strip_complete_markup("Is 3 < 5 and 7 > 2?"), "Is 3 < 5 and 7 > 2?")
+
+    def test_strip_complete_markup_keeps_unspaced_comparisons(self):
+        for text in ["Is 3<5 and 7>2?", "Is a <= b and c >= d?", "I love you <3 and you > me"]:
+            self.assertEqual(strip_complete_markup(text), text)
+
+    def test_strip_complete_markup_strips_numeric_pause_tag(self):
+        self.assertEqual(strip_complete_markup("Hello <500.0> world"), "Hello  world")
+        self.assertEqual(strip_complete_markup("Hello <500> world"), "Hello  world")
+        self.assertEqual(strip_complete_markup("<400ms> <cheerful> Bye!"), "  Bye!")
+
+    def test_strip_complete_markup_strips_minimax_pause_tag(self):
+        self.assertEqual(strip_complete_markup("Sure <#0.5#> one moment"), "Sure  one moment")
+
+    def test_strip_complete_markup_strips_closing_tag_and_comment(self):
+        self.assertEqual(strip_complete_markup("a <!-- note --> b </spell>"), "a  b ")
+
 
 class TestSplitMarkupRuns(unittest.TestCase):
     """split_markup_runs() gives a tag its own run so TextSegmentMap._build can
@@ -100,6 +125,13 @@ class TestSplitMarkupRuns(unittest.TestCase):
     def test_lone_angle_bracket_is_content(self):
         self.assertEqual(split_markup_runs("5 < 10 always"), ["5 < 10 always"])
 
+    def test_comparisons_are_content(self):
+        self.assertEqual(split_markup_runs("Is 3 < 5 and 7 > 2?"), ["Is 3 < 5 and 7 > 2?"])
+        self.assertEqual(split_markup_runs("Is 3<5 and 7>2?"), ["Is 3<5 and 7>2?"])
+
+    def test_numeric_pause_tag_gets_its_own_run(self):
+        self.assertEqual(split_markup_runs("Hello <500.0> world"), ["Hello ", "<500.0>", " world"])
+
     def test_runs_concatenate_back_to_the_input(self):
         for text in [
             "I love to count <spell>1234</spell>.",
@@ -123,3 +155,49 @@ class TestHasAlnum(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOneTagRule(unittest.TestCase):
+    """Every helper that decides what a tag is agrees on the same text."""
+
+    COMPARISONS = "Is 3 < 5 and 7 > 2?"
+
+    def test_markup_end(self):
+        self.assertEqual(markup_end("a <break/> b", 2), 10)
+        self.assertEqual(markup_end("a <#0.5#> b", 2), 9)
+        self.assertIsNone(markup_end(self.COMPARISONS, 5))
+        self.assertIsNone(markup_end("3<5 and 7>2", 1))
+        self.assertIsNone(markup_end("I love you <3", 11))
+        self.assertIsNone(markup_end("a", 0))
+
+    def test_markup_end_fragment_runs_an_open_tag_to_the_end(self):
+        self.assertEqual(markup_end("Hi <brea", 3, fragment=True), 8)
+        self.assertEqual(markup_end("Hi <", 3, fragment=True), 4)
+        self.assertIsNone(markup_end("Hi < 5", 3, fragment=True))
+
+    def test_markup_end_crosses_a_masked_run(self):
+        text = "a" + LLM_MARKUP_MASK * 3 + "b"
+        self.assertEqual(markup_end(text, 1), 4)
+
+    def test_comparisons_are_content_everywhere(self):
+        text = self.COMPARISONS
+        self.assertEqual(strip_markup(text), text)
+        self.assertEqual(strip_complete_markup(text), text)
+        self.assertEqual(alnum_only(text), "is35and72")
+        # "Is 3" is four characters / three letters and digits: no cursor
+        # reaches into the comparison.
+        self.assertEqual(advance_by_chars(text, 0, 4), 4)
+        self.assertEqual(advance_by_alnums(text, 0, 3), 4)
+        self.assertEqual(advance_by_alnums(text, 4, 1), 8)
+
+    def test_unclosed_tag_is_not_taken_as_punctuation(self):
+        self.assertEqual(advance_by_alnums("Hi<break", 0, 2), 2)
+        self.assertEqual(advance_by_alnums("3<5 and", 0, 1), 2)
+
+    def test_minimax_pause_tag_is_markup_everywhere(self):
+        text = "Sure <#0.5#> one"
+        self.assertEqual(strip_markup(text), "Sure  one")
+        self.assertEqual(strip_complete_markup(text), "Sure  one")
+        self.assertEqual(alnum_only(text), "sureone")
+        self.assertEqual(advance_by_chars(text, 5, 1), 13)
+        self.assertEqual(advance_by_alnums(text, 0, 5), len(text) - 2)

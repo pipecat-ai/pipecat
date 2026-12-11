@@ -6,17 +6,24 @@
 
 """Shared XML/SSML markup utilities for text matching and cursor advancement.
 
-Two notions of "what is markup" live here, and they differ on a single point --
-a ``'<'`` with no later ``'>'``:
+What counts as a tag is decided in one place, :func:`markup_end`, by the
+character right after the ``'<'``: a tag opens with a letter, ``'/'``, ``'!'``
+or ``'?'`` (``<break/>``, ``</spell>``, ``<!-- -->``), or is a single
+digit- or ``'#'``-led word such as Rime's ``<500.0>``, ``<400ms>`` or MiniMax's
+``<#0.5#>``. Any other ``'<'`` is content, so comparisons like
+``"3 < 5 and 7 > 2"`` or ``"a <= b"`` are left alone.
+
+Two views of markup are built on that rule, and they differ on a single point
+-- a ``'<'`` that could open a tag but has no ``'>'`` yet:
 
 - :func:`strip_markup` treats it as an open tag and swallows the rest of the
   string. Correct for a *fragment* that may have been cut mid-tag, such as a
   single token from a TTS word-timestamp stream.
 - :func:`strip_complete_markup` treats it as content. Correct for a *complete*
-  text, where a lone ``'<'`` is real (``"5 < 10"``, ``"<3"``).
+  text, where an unclosed ``'<'`` is real (``"<3"``).
 
-Every markup decision in the word-timestamp path routes through one of the two,
-so the callers can't disagree about which characters are a tag.
+Every markup decision in the word-timestamp path routes through these, so the
+callers can't disagree about which characters are a tag.
 """
 
 import re
@@ -26,29 +33,27 @@ from collections.abc import Iterator
 def _iter_clean_chars(text: str) -> Iterator[tuple[int, str]]:
     """Yield ``(raw_index, char)`` for each character of *text* outside markup.
 
-    The fragment-tolerant definition of markup -- anything between '<' and '>',
-    syntax-based and tag-name independent -- shared by :func:`strip_markup` and
-    :func:`raw_offset_after_clean_chars` so the two can't disagree. An unclosed '<'
-    swallows the rest of the string.
+    The fragment-tolerant view of markup shared by :func:`strip_markup` and
+    :func:`raw_offset_after_clean_chars`, so the two can't disagree. A tag still
+    open at the end of *text* swallows the rest of it.
     """
-    in_tag = False
-    for i, ch in enumerate(text):
-        if in_tag:
-            if ch == ">":
-                in_tag = False
-        elif ch == "<":
-            in_tag = True
+    pos = 0
+    while pos < len(text):
+        end = markup_end(text, pos, fragment=True)
+        if end is not None:
+            pos = end
         else:
-            yield i, ch
+            yield pos, text[pos]
+            pos += 1
 
 
 def strip_markup(text: str) -> str:
     """Remove XML/SSML-like markup from a possibly-truncated text fragment.
 
-    Syntax-based, not tag-name based: treats anything between '<' and '>' as
-    markup and preserves text outside it. An unclosed '<' swallows the rest of
-    *text*, matching how a raw word-timestamp token can arrive mid-tag (see
-    :func:`_iter_clean_chars`).
+    Syntax-based, not tag-name based: removes every tag :func:`markup_end`
+    recognizes and preserves text outside them. A tag still open at the end
+    swallows the rest of *text*, matching how a raw word-timestamp token can
+    arrive mid-tag (see :func:`_iter_clean_chars`).
 
     For a *complete* text, use :func:`strip_complete_markup` instead.
 
@@ -59,22 +64,69 @@ def strip_markup(text: str) -> str:
     return "".join(ch for _, ch in _iter_clean_chars(text))
 
 
-_COMPLETE_MARKUP_RE = re.compile(r"<[^>]+>")
-"""Matched '<...>' pairs in a complete text.
+_TAG_BODY = r"(?:[A-Za-z/!?][^>]*|[\d#][^>\s]*)"
+"""What may follow a tag's ``'<'``: a letter, ``'/'``, ``'!'`` or ``'?'`` and
+then anything up to the ``'>'``, or a digit- or ``'#'``-led word with no spaces."""
 
-The definition of markup for a static text, shared by
-:func:`strip_complete_markup` and :func:`split_markup_runs` so the two can't
-disagree about which characters a segment split may treat as a tag.
+_COMPLETE_MARKUP_RE = re.compile(rf"<{_TAG_BODY}>")
+"""A complete tag, from its ``'<'`` to its ``'>'``."""
+
+_OPEN_MARKUP_RE = re.compile(rf"<{_TAG_BODY}?\Z")
+"""A ``'<'`` at the end of a fragment that could still become a tag."""
+
+LLM_MARKUP_MASK = "\x00"
+"""Fills a span the caller has marked as markup, for text no one reads.
+
+A run of it counts as a tag in :func:`markup_end`, and so is crossed for free by
+:func:`~pipecat.utils.text.alnum_utils.advance_by_chars` and
+:func:`~pipecat.utils.text.alnum_utils.advance_by_alnums`.
 """
+
+
+def markup_end(text: str, pos: int, *, fragment: bool = False) -> int | None:
+    """Return the position just past the tag that starts at *pos*, or None.
+
+    The single definition of a tag in the word-timestamp path (see the module
+    docstring). A run of :data:`LLM_MARKUP_MASK` also counts as one.
+
+    Args:
+        text: The text to look in.
+        pos: Where the tag would start.
+        fragment: Whether *text* may end mid-tag. If so, a ``'<'`` that could
+            still open a tag but has no ``'>'`` runs to the end of *text*.
+
+    Returns:
+        The position just past the tag, or None when no tag starts at *pos*.
+    """
+    if pos >= len(text):
+        return None
+    if text[pos] == LLM_MARKUP_MASK:
+        end = pos
+        while end < len(text) and text[end] == LLM_MARKUP_MASK:
+            end += 1
+        return end
+    if text[pos] != "<":
+        return None
+    match = _COMPLETE_MARKUP_RE.match(text, pos)
+    if match:
+        return match.end()
+    if fragment and _OPEN_MARKUP_RE.match(text, pos):
+        return len(text)
+    return None
+
+
+def has_markup(text: str) -> bool:
+    """Return True if *text* holds a tag, or a ``'<'`` that could still open one."""
+    return any(markup_end(text, i, fragment=True) is not None for i in range(len(text)))
 
 
 def strip_complete_markup(text: str) -> str:
     """Remove well-formed '<...>' markup from a complete, static text.
 
-    Unlike :func:`strip_markup`, only strips matched '<...>' pairs -- a lone
-    '<' with no later '>' is left in place as real content rather than
-    swallowing the rest of *text*, since there is no streamed fragment here
-    that could be mid-tag.
+    Unlike :func:`strip_markup`, only strips complete tags -- a ``'<'`` with no
+    later ``'>'`` is left in place as real content rather than swallowing the
+    rest of *text*, since there is no streamed fragment here that could be
+    mid-tag.
 
     Used by
     :attr:`~pipecat.utils.context.text_segment_map.TextSegment.is_transformed`,
