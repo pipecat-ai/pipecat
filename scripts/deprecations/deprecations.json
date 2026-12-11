@@ -3127,6 +3127,50 @@
       "location": "pipecat/services/google/gemini_live/llm.py"
     },
     {
+      "subject": "GeminiTTSService.InputParams",
+      "module": "pipecat.services.google.gemini_live.tts",
+      "kind": "class",
+      "deprecated_in": "0.0.105",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "GeminiTTSService.Settings",
+      "message": "`GeminiTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use `GeminiTTSService.Settings` instead.",
+      "location": "pipecat/services/google/gemini_live/tts.py"
+    },
+    {
+      "subject": "GeminiTTSService.model",
+      "module": "pipecat.services.google.gemini_live.tts",
+      "kind": "parameter",
+      "deprecated_in": "0.0.105",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "settings=GeminiTTSService.Settings(model=...)",
+      "message": "Use ``settings=GeminiTTSService.Settings(model=...)`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/services/google/gemini_live/tts.py"
+    },
+    {
+      "subject": "GeminiTTSService.params",
+      "module": "pipecat.services.google.gemini_live.tts",
+      "kind": "parameter",
+      "deprecated_in": "0.0.105",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "settings=GeminiTTSService.Settings(...)",
+      "message": "Use ``settings=GeminiTTSService.Settings(...)`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/services/google/gemini_live/tts.py"
+    },
+    {
+      "subject": "GeminiTTSService.voice_id",
+      "module": "pipecat.services.google.gemini_live.tts",
+      "kind": "parameter",
+      "deprecated_in": "0.0.105",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "settings=GeminiTTSService.Settings(voice=...)",
+      "message": "Use ``settings=GeminiTTSService.Settings(voice=...)`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/services/google/gemini_live/tts.py"
+    },
+    {
       "subject": "GeminiLiveVertexLLMService.model",
       "module": "pipecat.services.google.gemini_live.vertex.llm",
       "kind": "parameter",
@@ -3290,50 +3334,6 @@
       "replacement": "languages",
       "message": "Use ``languages`` instead. If both are provided, ``languages`` takes precedence. This field is here just for backward compatibility with dict-based settings updates. Will be removed in 2.0.0.",
       "location": "pipecat/services/google/stt.py"
-    },
-    {
-      "subject": "GeminiTTSService.InputParams",
-      "module": "pipecat.services.google.tts",
-      "kind": "class",
-      "deprecated_in": "0.0.105",
-      "removed_in": "2.0.0",
-      "relation": "use_existing",
-      "replacement": "GeminiTTSService.Settings",
-      "message": "`GeminiTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use `GeminiTTSService.Settings` instead.",
-      "location": "pipecat/services/google/tts.py"
-    },
-    {
-      "subject": "GeminiTTSService.model",
-      "module": "pipecat.services.google.tts",
-      "kind": "parameter",
-      "deprecated_in": "0.0.105",
-      "removed_in": "2.0.0",
-      "relation": "use_existing",
-      "replacement": "settings=GeminiTTSService.Settings(model=...)",
-      "message": "Use ``settings=GeminiTTSService.Settings(model=...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/google/tts.py"
-    },
-    {
-      "subject": "GeminiTTSService.params",
-      "module": "pipecat.services.google.tts",
-      "kind": "parameter",
-      "deprecated_in": "0.0.105",
-      "removed_in": "2.0.0",
-      "relation": "use_existing",
-      "replacement": "settings=GeminiTTSService.Settings(...)",
-      "message": "Use ``settings=GeminiTTSService.Settings(...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/google/tts.py"
-    },
-    {
-      "subject": "GeminiTTSService.voice_id",
-      "module": "pipecat.services.google.tts",
-      "kind": "parameter",
-      "deprecated_in": "0.0.105",
-      "removed_in": "2.0.0",
-      "relation": "use_existing",
-      "replacement": "settings=GeminiTTSService.Settings(voice=...)",
-      "message": "Use ``settings=GeminiTTSService.Settings(voice=...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/google/tts.py"
     },
     {
       "subject": "GoogleHttpTTSService.InputParams",

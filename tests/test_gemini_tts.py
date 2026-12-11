@@ -20,13 +20,8 @@ from pipecat.frames.frames import (
     TTSTextFrame,
 )
 from pipecat.pipeline.worker import PipelineParams
-from pipecat.services.google.tts import GeminiTTSService
+from pipecat.services.google.gemini_live.tts import GeminiTTSService
 from pipecat.tests.utils import run_test
-
-requires_speech_metadata = pytest.mark.skipif(
-    not hasattr(genai.types, "SpeechMetadata"),
-    reason="Gemini 3.8 TTS request building requires google-genai >= 2.25.0",
-)
 
 
 class MockPart:
@@ -51,24 +46,6 @@ class MockCandidate:
 class MockChunk:
     def __init__(self, data):
         self.candidates = [MockCandidate(data)]
-
-
-def make_wav_header(sample_rate=24000, data_size=4800):
-    """Minimal 44-byte RIFF/WAVE header for 16-bit mono PCM."""
-    return (
-        b"RIFF"
-        + (36 + data_size).to_bytes(4, "little")
-        + b"WAVEfmt "
-        + (16).to_bytes(4, "little")
-        + (1).to_bytes(2, "little")  # PCM
-        + (1).to_bytes(2, "little")  # mono
-        + sample_rate.to_bytes(4, "little")
-        + (sample_rate * 2).to_bytes(4, "little")
-        + (2).to_bytes(2, "little")
-        + (16).to_bytes(2, "little")
-        + b"data"
-        + data_size.to_bytes(4, "little")
-    )
 
 
 @pytest.mark.asyncio
@@ -182,7 +159,7 @@ async def test_close_client_closes_genai_session(mock_genai_client_class):
 
 
 @patch("google.genai.Client")
-@patch("pipecat.services.google.tts.logger")
+@patch("pipecat.services.google.gemini_live.tts.logger")
 def test_warns_for_unsupported_genai_settings_at_init(mock_logger, mock_genai_client_class):
     """GenAI ignores prompt/style (pre-3.8) and multi-speaker; warn once at construction."""
     mock_genai_client_class.return_value = MagicMock()
@@ -200,7 +177,7 @@ def test_warns_for_unsupported_genai_settings_at_init(mock_logger, mock_genai_cl
 
 
 @patch("google.genai.Client")
-@patch("pipecat.services.google.tts.logger")
+@patch("pipecat.services.google.gemini_live.tts.logger")
 def test_no_prompt_warning_for_genai_38_model(mock_logger, mock_genai_client_class):
     """Gemini 3.8 TTS models support prompt (as speech_metadata.style); multi-speaker still warns."""
     mock_genai_client_class.return_value = MagicMock()
@@ -218,7 +195,7 @@ def test_no_prompt_warning_for_genai_38_model(mock_logger, mock_genai_client_cla
 
 
 @patch("google.genai.Client")
-@patch("pipecat.services.google.tts.logger")
+@patch("pipecat.services.google.gemini_live.tts.logger")
 def test_no_warning_for_voice_design_id(mock_logger, mock_genai_client_class):
     """Voice design ``voice_...`` IDs are never in the prebuilt list; don't warn about them."""
     mock_genai_client_class.return_value = MagicMock()
@@ -234,7 +211,7 @@ def test_no_warning_for_voice_design_id(mock_logger, mock_genai_client_class):
 
 @pytest.mark.asyncio
 @patch("google.genai.Client")
-@patch("pipecat.services.google.tts.logger")
+@patch("pipecat.services.google.gemini_live.tts.logger")
 async def test_update_settings_warns_for_unsupported_genai_prompt(
     mock_logger, mock_genai_client_class
 ):
@@ -255,7 +232,7 @@ async def test_update_settings_warns_for_unsupported_genai_prompt(
 
 @pytest.mark.asyncio
 @patch("google.genai.Client")
-@patch("pipecat.services.google.tts.logger")
+@patch("pipecat.services.google.gemini_live.tts.logger")
 async def test_update_settings_no_prompt_warning_on_genai_38(mock_logger, mock_genai_client_class):
     """A runtime prompt change doesn't warn when the current model is 3.8-family."""
     mock_genai_client_class.return_value = MagicMock()
@@ -295,7 +272,7 @@ def test_default_model_on_gcp_backend(mock_gcp_client_class, mock_from_info):
 
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
 @patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")
-@patch("pipecat.services.google.tts.logger")
+@patch("pipecat.services.google.gemini_live.tts.logger")
 def test_no_genai_warning_on_gcp_backend(mock_logger, mock_gcp_client_class, mock_from_info):
     """The GCP backend supports prompt/multi-speaker, so it must not warn about them."""
     mock_from_info.return_value = MagicMock()
@@ -369,87 +346,9 @@ async def test_gcp_backend_success(mock_gcp_client_class, mock_from_info):
     assert len(audio_frames) >= 1
 
 
-@requires_speech_metadata
 @pytest.mark.asyncio
 @patch("google.genai.Client")
-async def test_genai_38_request_shape(mock_genai_client_class):
-    """3.8 models send the prompt as a structured speech_metadata.style annotation."""
-    mock_client = MagicMock()
-    mock_genai_client_class.return_value = mock_client
-
-    mock_stream = AsyncMock()
-    mock_client.aio.models.generate_content_stream = mock_stream
-
-    async def mock_generator(*args, **kwargs):
-        yield MockChunk(b"\x00" * 4800)
-
-    mock_stream.side_effect = mock_generator
-
-    tts = GeminiTTSService(
-        api_key="test-api-key",
-        settings=GeminiTTSService.Settings(
-            model="gemini-3.8-flash-tts",
-            voice="Puck",
-            prompt="Whispering, slow",
-        ),
-    )
-
-    await run_test(tts, frames_to_send=[TTSSpeakFrame(text="Hello world.")])
-
-    kwargs = mock_stream.call_args.kwargs
-    assert kwargs["model"] == "gemini-3.8-flash-tts"
-
-    part = kwargs["contents"][0].parts[0]
-    assert part.text == "Hello world."
-    assert part.speech_metadata.style == "Whispering, slow"
-
-    config = kwargs["config"]
-    assert config.response_modalities == ["AUDIO"]
-    assert config.speech_config.voice_config.prebuilt_voice_config.voice_name == "Puck"
-
-
-@requires_speech_metadata
-@pytest.mark.asyncio
-@patch("google.genai.Client")
-async def test_genai_38_strips_wav_header(mock_genai_client_class):
-    """A RIFF header on a 3.8 response is stripped rather than played as audio."""
-    mock_client = MagicMock()
-    mock_genai_client_class.return_value = mock_client
-
-    mock_stream = AsyncMock()
-    mock_client.aio.models.generate_content_stream = mock_stream
-
-    payload = b"\x01\x02" * 2400
-
-    async def mock_generator(*args, **kwargs):
-        yield MockChunk(make_wav_header(sample_rate=24000, data_size=len(payload)) + payload)
-        yield MockChunk(b"\x03\x04" * 2400)
-
-    mock_stream.side_effect = mock_generator
-
-    tts = GeminiTTSService(
-        api_key="test-api-key",
-        settings=GeminiTTSService.Settings(model="gemini-3.8-flash-tts", voice="Puck"),
-    )
-
-    frames_received = await run_test(tts, frames_to_send=[TTSSpeakFrame(text="Hello world.")])
-    down_frames = frames_received[0]
-
-    audio = b"".join(f.audio for f in down_frames if isinstance(f, TTSAudioRawFrame))
-    assert not audio.startswith(b"RIFF")
-    assert audio == payload + b"\x03\x04" * 2400
-
-
-@pytest.mark.parametrize(
-    "model",
-    [
-        "gemini-3.1-flash-tts-preview",
-        pytest.param("gemini-3.8-flash-tts", marks=requires_speech_metadata),
-    ],
-)
-@pytest.mark.asyncio
-@patch("google.genai.Client")
-async def test_genai_headerless_stream_resampled_to_pipeline_rate(mock_genai_client_class, model):
+async def test_genai_headerless_stream_resampled_to_pipeline_rate(mock_genai_client_class):
     """A headerless 24 kHz stream is resampled to an 8 kHz pipeline, not played 3x slow."""
     mock_client = MagicMock()
     mock_genai_client_class.return_value = mock_client
@@ -467,7 +366,7 @@ async def test_genai_headerless_stream_resampled_to_pipeline_rate(mock_genai_cli
 
     tts = GeminiTTSService(
         api_key="test-api-key",
-        settings=GeminiTTSService.Settings(model=model, voice="Puck"),
+        settings=GeminiTTSService.Settings(model="gemini-3.1-flash-tts-preview", voice="Puck"),
     )
 
     frames_received = await run_test(

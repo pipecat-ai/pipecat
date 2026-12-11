@@ -126,7 +126,7 @@ IMPORTS = {
         "from pipecat.services.elevenlabs.dialogue.tts import ElevenLabsDialogueTTSService"
     ],
     "fish_tts": ["from pipecat.services.fish.tts import FishAudioTTSService"],
-    "gemini_tts": ["from pipecat.services.google.tts import GeminiTTSService"],
+    "gemini_tts": ["from pipecat.services.google.gemini_live.tts import GeminiTTSService"],
     "google_tts": ["from pipecat.services.google.tts import GoogleTTSService"],
     "gradium_tts": ["from pipecat.services.gradium.tts import GradiumTTSService"],
     "groq_tts": ["from pipecat.services.groq.tts import GroqTTSService"],
