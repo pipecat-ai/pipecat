@@ -1686,7 +1686,7 @@ class SIPConnection(BaseObject):
         except BaresipError as e:
             if self._hangup_requested:
                 return
-            failed = {
+            failed: dict = {
                 "sessionId": str(call.handle),
                 "error": type(e).__name__,
                 "message": str(e),
