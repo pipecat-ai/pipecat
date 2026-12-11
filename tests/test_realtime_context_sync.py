@@ -749,6 +749,22 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         )
         self.assertEqual(self.warnings, [])
 
+    async def test_a_message_goes_in_after_one_an_earlier_update_added_to_the_context_only(self):
+        await self._set_up()
+        # A message with no known item makes the update that removes it change the context only.
+        unknown = _message("And tomorrow?")
+        self.context.add_message(unknown)
+        added = _message("A")
+        frame = await self._update([self.first, added, self.second])
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        (warning,) = self.warnings
+        self.assertEqual(self.sent, [])
+
+        await self._update([self.first, added, _message("B"), self.second])
+
+        self.assertEqual(self.sent, [("insert", "item_B", "item_first")])
+        self.assertEqual(self.warnings, [warning])
+
     async def test_a_system_message_added_anywhere_else_gets_an_item(self):
         await self._set_up()
 
@@ -1085,6 +1101,18 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [("append", ["C", "D"], True)])
         self.assertEqual(self.warnings, [])
         self.assertEqual(len(frame.realtime_patch.insertions), 1)
+
+    async def test_a_message_an_earlier_update_added_to_the_context_only_can_be_removed(self):
+        await self._set_up(deletes_items=True)
+        added = _message("C")
+        frame = await self._update([self.first, added, self.second])
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        (warning,) = self.warnings
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [("delete", "item_second")])
+        self.assertEqual(self.warnings, [warning])
 
     async def test_a_function_call_result_an_append_adds_is_not_sent_again(self):
         async def settle_function_call(context_sync, tool_call_id, result):

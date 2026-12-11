@@ -128,17 +128,21 @@ reason.
     where a `function_call_output` item would answer the call the session started with.
   - Why: the service answers with a `function_call_output` item only a call the model made in
     the session that is running. Recognizing a call a session started with isn't built.
-- **A message the provider never got.**
-  - What happens: an edit that removes such a message, or adds one right after it, changes the
-    `LLMContext` only, because the service knows no item for it. This covers a message that
-    code wrote straight into the `LLMContext` without a frame, and a message that an earlier
-    edit added to the `LLMContext` only. So once an edit has changed the `LLMContext` only, a
-    later edit that removes what it added does too, a later update that clears the context
-    included. The messages that the earlier edit removed stay in the provider's conversation
-    until the session is set up again.
-  - Why: `RealtimeContextSync` makes an edit only when it knows the item of every message the
-    edit touches. It can't tell a message the provider never got from one whose item it was
-    never told about, which is still at the provider.
+- **After an edit that changed the `LLMContext` only.**
+  - What happens: the `LLMContext` and the provider's conversation differ until the session is
+    set up again, after a reconnect. The messages the edit removed stay in the provider's
+    conversation, and the provider doesn't have the messages it added. Later edits are still
+    made at the provider: removing a message that the earlier edit added changes nothing
+    there, and a message added after one goes after the item before it.
+  - Why: a service makes an edit whole or not at all, and nothing sends the provider an edit's
+    changes later.
+- **A message written straight into the `LLMContext`.**
+  - What happens: the provider doesn't get a message that code adds to the `LLMContext`
+    without a frame. An edit that removes such a message, or adds one right after it, changes
+    the `LLMContext` only.
+  - Why: a service acts on frames. `RealtimeContextSync` makes an edit only when it knows what
+    every message the edit touches is at the provider, and it can't tell a message the
+    provider never got from one whose item it was never told about.
 - **Speech that the `LLMContext` has yet to record.**
   - What happens: a reply the bot is still speaking, or a user turn with no transcript yet, is
     an item at the provider and no message in the `LLMContext`. An edit leaves it in the

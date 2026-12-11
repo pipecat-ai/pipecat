@@ -165,15 +165,17 @@ class RealtimeContextSync(BaseObject):
     service still gets the messages a patch adds at the end of the
     conversation, through ``on_append_messages``.
 
-    A service makes no provider item for some messages, such as a message
-    with no text. This class notes which messages
-    the service has handled and recorded no item for. Removing one changes
-    nothing at the provider, and a message added after one goes after the
-    item before it. (Two groups of messages that a patch adds on either side
-    of such a message go after the same item, so the provider gets them in
-    the opposite order.) A message this class knows no item for and the
-    service never handled, such as a reply the provider is still speaking, is
-    different: its item exists, so a patch that touches it isn't made.
+    Some context messages have no provider item. A service makes none for a
+    message with no text, for example, and the provider never gets the
+    messages of a patch that changed the ``LLMContext`` only. This class notes
+    both: the messages the service has handled and recorded no item for, and
+    the messages such a patch added. Removing one changes nothing at the
+    provider, and a message added after one goes after the item before it.
+    (Two groups of messages that a patch adds on either side of such a
+    message go after the same item, so the provider gets them in the opposite
+    order.) Any other message this class knows no item for, such as one that
+    code wrote straight into the ``LLMContext``, is different: its item may
+    exist, so a patch that touches it isn't made.
 
     A system message at the start of the context is a deprecated way to give
     a session its instructions, which ``system_instruction`` on the LLM
@@ -330,8 +332,9 @@ class RealtimeContextSync(BaseObject):
         # service recorded them: context messages, or the id of the function
         # call whose messages it stands for.
         self._provider_items: dict[str, list[LLMContextMessage] | str] = {}
-        # The context messages the service has handled and recorded no
-        # provider item for.
+        # The context messages known to have no provider item: the ones the
+        # service has handled and recorded none for, and the ones a patch
+        # added to the context only.
         self._messages_without_provider_item: list[LLMContextMessage] = []
         self._register_event_handler("on_seed_session", sync=True)
         self._register_event_handler("on_append_messages", sync=True)
@@ -702,6 +705,11 @@ class RealtimeContextSync(BaseObject):
                 )
         except _ConversationEditError as e:
             self._warn_context_only(frame, e)
+            # The context gets the messages the patch adds, and the provider
+            # doesn't.
+            self._messages_without_provider_item.extend(
+                message for insertion in patch.insertions for message in insertion.messages
+            )
             return
         finally:
             # The context loses the patch's removals either way.
