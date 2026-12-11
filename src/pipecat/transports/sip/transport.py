@@ -63,6 +63,9 @@ from Daily:
   development runner does). A process that exits ends the call, and so
   does a deploy or a session limit that stops the process. On Pipecat
   Cloud the session stays occupied for as long as the call lasts.
+  A connected call is two calls in the process: one that hosts several
+  transports raises the connections' ``max_concurrent_calls`` to allow
+  for them, or a new caller is refused as busy while transfers are up.
 - The outcome is reported by events, where Daily sends webhooks:
   ``on_call_transfer_initiated`` (the target is being called),
   ``on_call_transfer_answered`` (the two calls are bridged) and
