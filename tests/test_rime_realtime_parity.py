@@ -31,6 +31,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMUsageMetricsData
 from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService, RimeStartupParams
 from pipecat.tests.utils import SleepFrame, run_test
@@ -379,12 +380,51 @@ async def test_tool_failure_settles_once_without_repeat_execution(mode):
             )
             items = [e["item"] for e in sent(peer, "conversation.item.create")]
             assert [item.get("output") for item in items if item["type"] != "message"] == [
-                "CANCELLED"
+                async_tool_messages.CANCELLED_CALL_RESULT
             ]
             settled = json.loads(items[-1]["text"])
             assert settled["result"].startswith("CANCELLED: this tool call was cancelled")
         assert calls == [True]
         assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_tool_settles_with_what_its_handler_reported():
+    async def lookup(params):
+        await params.result_callback(
+            "Working", properties=FunctionCallResultProperties(is_final=False, run_llm=False)
+        )
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await params.result_callback({"status": "submitted"})
+            raise
+
+    async with conversation(settings=RimeRealtimeLLMService.Settings(tools=[lookup])) as (
+        peer,
+        service,
+        worker,
+        context,
+        _,
+        upstream,
+        __,
+    ):
+        service.register_function("lookup", lookup, cancel_on_interruption=False, timeout_secs=0.05)
+        parent = await peer.start()
+        await call(peer, parent)
+        await peer.end(parent)
+        await until(
+            lambda: any(
+                '"status": "finished"' in (e["item"].get("text") or "")
+                for e in sent(peer, "conversation.item.create")
+            )
+        )
+        items = [e["item"] for e in sent(peer, "conversation.item.create")]
+        assert [item.get("output") for item in items if item["type"] != "message"] == [
+            '{"status": "submitted"}'
+        ]
+        settled = json.loads(items[-1]["text"])
+        assert settled["result"] == '{"status": "submitted"}'
 
 
 @pytest.mark.asyncio
