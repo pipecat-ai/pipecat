@@ -1,0 +1,1 @@
+- `SarvamLLMService` now accepts `qwen38-27b`, which Sarvam serves on any API key. The model takes image input and runs with thinking off unless `reasoning_effort` is set.

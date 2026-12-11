@@ -422,7 +422,7 @@ class DailyCallbacks(BaseModel):
     on_client_connected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_client_disconnected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_dialin_connected: Callable[[Any], Awaitable[None]]
-    on_dialin_ready: Callable[[str], Awaitable[None]]
+    on_dialin_ready: Callable[[Mapping[str, Any] | str], Awaitable[None]]
     on_dialin_stopped: Callable[[Any], Awaitable[None]]
     on_dialin_error: Callable[[Any], Awaitable[None]]
     on_dialin_warning: Callable[[Any], Awaitable[None]]
@@ -1611,13 +1611,15 @@ class DailyTransportClient(EventHandler):
         self._dial_in_session_id = data["sessionId"] if "sessionId" in data else ""
         self._call_event_callback(self._callbacks.on_dialin_connected, data)
 
-    def on_dialin_ready(self, sip_endpoint: str):
+    def on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events.
 
         Args:
-            sip_endpoint: The SIP endpoint for dial-in.
+            data: The dial-in ready data. Newer `daily-python` versions send a
+                mapping with a `sipEndpoint` key, older ones send the SIP
+                endpoint string.
         """
-        self._call_event_callback(self._callbacks.on_dialin_ready, sip_endpoint)
+        self._call_event_callback(self._callbacks.on_dialin_ready, data)
 
     def on_dialin_stopped(self, data: Any):
         """Handle dial-in stopped events.
@@ -2331,7 +2333,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         await self._client.leave()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message to participants.
@@ -2365,7 +2367,34 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         await self._client.register_audio_destination(destination)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames, transport messages and DTMF to the Daily call.
+
+        SIP transfer, SIP refer and remote participant update frames are carried
+        out once the audio before them has been sent.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        else:
+            await self._write_transport_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the Daily call.
 
         Args:
@@ -2376,7 +2405,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_audio_frame(frame)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the Daily call.
 
         Args:
@@ -2387,7 +2416,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_video_frame(frame)
 
-    async def write_transport_frame(self, frame: Frame):
+    async def _write_transport_frame(self, frame: Frame):
         """Handle queued SIP frames after preceding audio has been sent.
 
         Args:
@@ -2414,7 +2443,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Use Daily's native send_dtmf method for telephone events.
 
         Args:
@@ -3133,9 +3162,15 @@ class DailyTransport(BaseTransport):
         logger.debug(f"{self} dial-in connected: {data}")
         await self._call_event_handler("on_dialin_connected", data)
 
-    async def _on_dialin_ready(self, sip_endpoint):
+    async def _on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events."""
-        logger.debug(f"{self} dial-in ready: {sip_endpoint}")
+        logger.debug(f"{self} dial-in ready: {data}")
+        # Newer `daily-python` versions send a mapping with the SIP endpoint,
+        # older ones send the SIP endpoint string.
+        sip_endpoint = data.get("sipEndpoint", "") if isinstance(data, Mapping) else data
+        if not sip_endpoint:
+            await self._on_error(f"Dial-in ready event has no SIP endpoint: {data}")
+            return
         if self._params.dialin_settings:
             await self._handle_dialin_ready(sip_endpoint)
         await self._call_event_handler("on_dialin_ready", sip_endpoint)

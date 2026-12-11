@@ -27,13 +27,38 @@ class SarvamLLMSettings(OpenAILLMSettings):
 
     Parameters:
         wiki_grounding: Sarvam wiki grounding toggle.
-        reasoning_effort: Reasoning effort level (low, medium, high).
+        reasoning_effort: Reasoning effort level. ``"none"`` turns reasoning off
+            on the models that allow it (``sarvam-105b``, ``gemma4``, the
+            ``deepseekv4.1-flash`` models and ``qwen38-27b``); ``glm5.3`` and
+            ``glm5.3-flash`` always reason, and accept ``"low"``, ``"high"``
+            and ``"max"``. Left unset, every ``/v2`` model other than
+            ``sarvam-105b`` is sent its lowest setting (see
+            ``use_provider_thinking_default``), while ``sarvam-105b`` keeps
+            Sarvam's default and reasons. ``"none"`` makes ``sarvam-105b``
+            reply sooner, but it then calls tools less reliably on some Hindi
+            and Hinglish requests, answering in text instead.
     """
 
     wiki_grounding: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    reasoning_effort: Literal["low", "medium", "high"] | None | NotGiven = field(
+    reasoning_effort: Literal["none", "low", "medium", "high", "max"] | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+
+
+# The lowest reasoning setting each model takes on Sarvam's /v2 API, sent when
+# the caller configures no reasoning, keyed by model name. "none" turns
+# thinking off; the glm5.3 models always reason, and reject anything below
+# "low". sarvam-105b is left out: without reasoning it skips some tool calls on
+# Hindi and Hinglish requests, so it keeps Sarvam's default unless configured.
+_THINKING_DEFAULTS: dict[str, str] = {
+    "deepseekv4.1-flash": "none",
+    "deepseekv4.1-flash-1017": "none",
+    "deepseekv4.1-flash-1017-interactive": "none",
+    "gemma4": "none",
+    "glm5.3": "low",
+    "glm5.3-flash": "low",
+    "qwen38-27b": "none",
+}
 
 
 class SarvamLLMService(OpenAILLMService):
@@ -48,10 +73,31 @@ class SarvamLLMService(OpenAILLMService):
     supports_developer_role = False
 
     _SUPPORTED_MODELS = frozenset(
-        {"deepseekv4.1-flash", "gemma4", "glm5.3", "sarvam-105b", "sarvam-105b-conversations"}
+        {
+            "deepseekv4.1-flash",
+            "deepseekv4.1-flash-1017",
+            "deepseekv4.1-flash-1017-interactive",
+            "gemma4",
+            "glm5.3",
+            "glm5.3-flash",
+            "qwen38-27b",
+            "sarvam-105b",
+            "sarvam-105b-conversations",
+        }
     )
-    _VISION_MODELS = frozenset({"gemma4"})
-    _REASONING_MODELS = frozenset({"deepseekv4.1-flash", "gemma4", "glm5.3", "sarvam-105b"})
+    _VISION_MODELS = frozenset({"gemma4", "qwen38-27b"})
+    _REASONING_MODELS = frozenset(
+        {
+            "deepseekv4.1-flash",
+            "deepseekv4.1-flash-1017",
+            "deepseekv4.1-flash-1017-interactive",
+            "gemma4",
+            "glm5.3",
+            "glm5.3-flash",
+            "qwen38-27b",
+            "sarvam-105b",
+        }
+    )
     _WIKI_GROUNDING_MODELS = frozenset({"gemma4", "sarvam-105b"})
     _V1_MODELS = frozenset({"sarvam-105b-conversations"})
     Settings = SarvamLLMSettings
@@ -108,6 +154,8 @@ class SarvamLLMService(OpenAILLMService):
             default_headers=default_headers,
             **kwargs,
         )
+        # The /v2 defaults don't apply on /v1, which accepts only low/medium/high.
+        self._uses_v1_api = base_url.rstrip("/").endswith("/v1")
 
     def create_client(
         self,
@@ -226,7 +274,38 @@ class SarvamLLMService(OpenAILLMService):
         ):
             params["reasoning_effort"] = self._settings.reasoning_effort
 
+        self._maybe_apply_thinking_default(params)
+
         return params
+
+    def _maybe_apply_thinking_default(self, params: dict[str, Any]):
+        """Send the model's lowest reasoning setting when no reasoning is configured.
+
+        Applies the model's entry in ``_THINKING_DEFAULTS``, if it has one. A
+        request that already sets ``reasoning_effort``, from the settings or from
+        ``extra``, is left as it is. So is every request when
+        ``use_provider_thinking_default`` is set. No default is sent to Sarvam's
+        ``/v1`` API, which accepts only ``low``, ``medium`` and ``high``. The first
+        request for each model logs the setting sent, or that the model runs at
+        Sarvam's default.
+
+        Args:
+            params: The chat completion params dict (modified in place).
+        """
+        if "reasoning_effort" in params or "reasoning_effort" in params.get("extra_body", {}):
+            return
+        model = assert_given(self._settings.model) or ""
+        default: dict[str, dict[str, Any]] | None = None
+        if not self._uses_v1_api and (effort := _THINKING_DEFAULTS.get(model)) is not None:
+            default = {"extra_body": {"reasoning_effort": effort}}
+        self._apply_thinking_default(
+            params,
+            model,
+            default,
+            can_think=model in self._REASONING_MODELS,
+            provider="Sarvam",
+            settings_fields="`reasoning_effort`",
+        )
 
     def _validate_request(self, params_from_context: OpenAILLMInvocationParams) -> str | None:
         """Run all pre-request validations, returning an error message or None.

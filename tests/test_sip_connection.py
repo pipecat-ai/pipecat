@@ -8,6 +8,7 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -16,11 +17,19 @@ import pytest
 # isn't installed, matching CI environments that don't pull it.
 pytest.importorskip("baresip")
 
-from baresip import BaresipError, CallBusy, CallFailed, CallState, Config  # noqa: E402
+from baresip import (  # noqa: E402
+    BaresipError,
+    CallBusy,
+    CallFailed,
+    CallState,
+    CloseCause,
+    Config,
+)
 from baresip.events import Event, StackEvent  # noqa: E402
 
 import pipecat.transports.sip.connection as sip_connection  # noqa: E402
 from pipecat.transports.sip.connection import SIPConnection, _SharedRuntime  # noqa: E402
+from pipecat.transports.sip.media_encryption import SIPMediaEncryption  # noqa: E402
 
 EVENT_TIMEOUT = 2.0
 
@@ -33,9 +42,11 @@ def make_fake_call(handle=0x1, peer="sip:2002@example.com", headers=None):
     call.headers = headers or {}
     call.state = CallState.OUTGOING
     call.final_stats = None
+    call.close_cause = None
     call.answer = AsyncMock()
     call.reject = AsyncMock()
     call.hangup = AsyncMock()
+    call.set_hangup_headers = AsyncMock()
     call.wait_established = AsyncMock()
     call.send_dtmf = AsyncMock()
     call.hold = AsyncMock()
@@ -47,6 +58,8 @@ def make_fake_call(handle=0x1, peer="sip:2002@example.com", headers=None):
     call.off = Mock()
     call.on_dtmf = Mock()
     call.off_dtmf = Mock()
+    call.on_info = Mock()
+    call.off_info = Mock()
     call.on_audio_warning = Mock()
     call.off_audio_warning = Mock()
     return call
@@ -120,6 +133,16 @@ async def test_connect_registers_and_emits_registered(env):
     await asyncio.wait_for(arrived.wait(), EVENT_TIMEOUT)
     assert payloads == ["sip:1001@example.com"]
     assert connection.is_connected
+
+
+@pytest.mark.asyncio
+async def test_rtp_timeout_defaults_to_thirty_seconds(env):
+    connection = make_connection()
+
+    await connection.connect()
+
+    (config,) = env.runtime.start.await_args.args
+    assert config.rtp_timeout == 30
 
 
 @pytest.mark.asyncio
@@ -241,6 +264,87 @@ async def test_conflicting_jitter_buffers_raise(env):
         await second.connect()
 
 
+@pytest.mark.asyncio
+async def test_sip_port_renders_into_config(env):
+    connection = make_connection(reg_interval=0, sip_port=5060)
+
+    await connection.connect()
+
+    (config,) = env.runtime.start.await_args.args
+    assert config.extra_config_text == (
+        "sip_listen 0.0.0.0:5060\naudio_jitter_buffer_type fixed\naudio_jitter_buffer_ms 40-60\n"
+    )
+
+
+@pytest.mark.parametrize("port", [1, 5060, 65535])
+def test_sip_port_accepts_valid_ports(port):
+    connection = make_connection(sip_port=port)
+
+    assert connection._settings.sip_port == port
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536, "5060", 5060.0, True])
+def test_sip_port_rejects_invalid_values(port):
+    with pytest.raises(ValueError):
+        make_connection(sip_port=port)
+
+
+@pytest.mark.asyncio
+async def test_conflicting_sip_port_raise(env):
+    # One stack per process owns the listen socket.
+    first = make_connection(reg_interval=0, sip_port=5060)
+    second = make_connection(user="1002", reg_interval=0, sip_port=5070)
+
+    await first.connect()
+    with pytest.raises(ValueError):
+        await second.connect()
+
+
+@pytest.mark.asyncio
+async def test_extra_config_unset_leaves_the_config_text_as_before(env):
+    connection = make_connection(sip_port=5060)
+
+    await connection.connect()
+
+    (config,) = env.runtime.start.await_args.args
+    assert config.extra_config_text == (
+        "sip_listen 0.0.0.0:5060\naudio_jitter_buffer_type fixed\naudio_jitter_buffer_ms 40-60\n"
+    )
+
+
+@pytest.mark.asyncio
+async def test_extra_config_lines_follow_the_transports_own(env):
+    connection = make_connection(
+        sip_port=5060, extra_config=("sip_verify_server no", "rtp_ports 20000-20100")
+    )
+
+    await connection.connect()
+
+    (config,) = env.runtime.start.await_args.args
+    assert config.extra_config_text == (
+        "sip_listen 0.0.0.0:5060\naudio_jitter_buffer_type fixed\naudio_jitter_buffer_ms 40-60\n"
+        "sip_verify_server no\nrtp_ports 20000-20100\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_config", ["sip_verify_server no", ("",), ("a b\nc d",), ("a\x00b",), (5,)]
+)
+def test_extra_config_rejects_malformed_values(extra_config):
+    with pytest.raises(ValueError, match="extra_config"):
+        make_connection(extra_config=extra_config)
+
+
+@pytest.mark.asyncio
+async def test_conflicting_extra_config_raises(env):
+    first = make_connection()
+    await first.connect()
+
+    second = make_connection(user="1002", extra_config=("sip_verify_server no",))
+    with pytest.raises(ValueError, match="extra_config"):
+        await second.connect()
+
+
 def test_extra_params_render_into_the_account_aor():
     connection = make_connection(
         extra_params=("medianat=ice", "stunserver=stun:stun.example.com:3478")
@@ -253,6 +357,106 @@ def test_extra_params_render_into_the_account_aor():
     aor = connection._account.aor()
     assert "medianat=ice" in aor
     assert "stunserver=stun:stun.example.com:3478" in aor
+
+
+def test_media_encryption_defaults_to_none_and_leaves_the_account_as_before():
+    connection = make_connection()
+
+    assert connection._account.media_encryption == "none"
+    assert connection._account.requires_srtp is False
+    assert "mediaenc" not in connection._account.aor()
+    assert connection._account_kwargs["media_encryption"] is SIPMediaEncryption.NONE
+
+
+@pytest.mark.parametrize(
+    "domain, transport, registrar",
+    [
+        ("example.com", "udp", "sip:example.com;transport=udp"),
+        ("example.com", "tls", "sip:example.com;transport=tls"),
+        ("example.com:5061", "tls", "sip:example.com:5061;transport=tls"),
+    ],
+)
+def test_registrar_defaults_to_the_domain_of_a_registering_account(domain, transport, registrar):
+    connection = make_connection(domain=domain, transport=transport)
+
+    assert connection._account.registrar == registrar
+    assert f'outbound="{registrar}"' in connection._account.aor()
+
+
+def test_registrar_is_not_defaulted_for_an_account_that_does_not_register():
+    connection = make_connection(reg_interval=0)
+
+    assert connection._account.registrar is None
+    assert "outbound" not in connection._account.aor()
+
+
+def test_registrar_given_is_used_as_given():
+    connection = make_connection(registrar="sbc.example.com;transport=tcp")
+
+    assert connection._account.registrar == "sbc.example.com;transport=tcp"
+    # An address given is used in trunk mode too.
+    trunk = make_connection(registrar="sbc.example.com", reg_interval=0)
+    assert trunk._account.registrar == "sbc.example.com"
+
+
+@pytest.mark.parametrize("param", ['outbound="sip:sbc.example.com"', "outbound1=sip:a.example.com"])
+def test_registrar_is_not_defaulted_over_an_outbound_in_extra_params(param):
+    connection = make_connection(extra_params=("medianat=stun", param))
+
+    assert connection._account.registrar is None
+    assert connection._account.aor().count("outbound") == 1
+
+
+@pytest.mark.asyncio
+async def test_unregistered_sibling_shares_a_registering_account(env):
+    # The consult leg of a transfer does not register; it has to agree with
+    # the registered connection whose user agent it places its call on.
+    connection = make_connection()
+    await connection.connect()
+
+    sibling = connection.consult_connection()
+    assert sibling._account_kwargs == connection._account_kwargs
+    await sibling.connect()
+
+
+@pytest.mark.parametrize("value", [SIPMediaEncryption.SRTP, "srtp", "SRTP"])
+def test_media_encryption_srtp_reaches_the_account(value):
+    connection = make_connection(media_encryption=value)
+
+    assert connection._account.media_encryption == "srtp"
+    assert connection._account.requires_srtp is True
+    assert connection._account_kwargs["media_encryption"] is SIPMediaEncryption.SRTP
+    # The consult leg of a transfer is on the same account, so it encrypts too.
+    assert connection.consult_connection()._account.media_encryption == "srtp"
+
+
+@pytest.mark.parametrize("value", ["dtls", "", None, 0, True])
+def test_media_encryption_rejects_an_unknown_value(value):
+    with pytest.raises(ValueError, match="media encryption must be one of 'none', 'srtp'"):
+        make_connection(media_encryption=value)
+
+
+@pytest.mark.asyncio
+async def test_conflicting_media_encryption_on_one_account_raises(env):
+    first = make_connection()
+    await first.connect()
+
+    second = make_connection(media_encryption=SIPMediaEncryption.SRTP)
+    with pytest.raises(ValueError, match="media_encryption"):
+        await second.connect()
+
+
+@pytest.mark.asyncio
+async def test_media_encrypted_follows_the_active_call(env):
+    connection = make_connection()
+    await connection.connect()
+    assert connection.media_encrypted is False  # no call
+
+    call = await _answered_outbound_call(env, connection)
+    call.media_encrypted = False
+    assert connection.media_encrypted is False
+    call.media_encrypted = True
+    assert connection.media_encrypted is True
 
 
 @pytest.mark.asyncio
@@ -454,7 +658,7 @@ async def test_local_hangup_of_ringing_dial_does_not_emit_call_failed(env):
         raise CallFailed("hangup")
 
     call.wait_established = wait_established
-    call.hangup = AsyncMock(side_effect=lambda: hung_up.set())
+    call.hangup = AsyncMock(side_effect=lambda **_: hung_up.set())
     env.ua.dial.return_value = call
     payloads, arrived = capture(connection, "call_failed")
 
@@ -495,10 +699,7 @@ async def test_call_events_relay_established_and_closed(env):
 
 
 @pytest.mark.asyncio
-async def test_call_closed_flags_transfer_from_reason(env):
-    # The connection derives a `transferred` flag from the stack's exact
-    # transfer-success close reason, so a completed transfer (blind or Replaces)
-    # is told apart from a hangup on the close.
+async def test_call_closed_by_the_rtp_timeout_reports_rtp_timeout(env):
     connection = make_connection()
     await connection.connect()
     call = make_fake_call()
@@ -508,6 +709,27 @@ async def test_call_closed_flags_transfer_from_reason(env):
     await connection.dial("sip:9196@example.com")
     listener = call.listeners[0]
 
+    call.close_cause = CloseCause.TIMEOUT
+    listener(StackEvent(event=Event.CALL_CLOSED, call=call.handle, text="rtp stream error"))
+    await asyncio.wait_for(closed.wait(), EVENT_TIMEOUT)
+    assert closed_payloads[0]["reason"] == "rtp timeout"
+    assert closed_payloads[0]["transferred"] is False
+
+
+@pytest.mark.asyncio
+async def test_call_closed_flags_transfer_from_close_cause(env):
+    # A completed transfer (blind or Replaces) is told apart from a hangup by
+    # the call's close cause.
+    connection = make_connection()
+    await connection.connect()
+    call = make_fake_call()
+    env.ua.dial.return_value = call
+    closed_payloads, closed = capture(connection, "call_closed")
+
+    await connection.dial("sip:9196@example.com")
+    listener = call.listeners[0]
+
+    call.close_cause = CloseCause.TRANSFERRED
     listener(StackEvent(event=Event.CALL_CLOSED, call=call.handle, text="Call transfered"))
     await asyncio.wait_for(closed.wait(), EVENT_TIMEOUT)
     assert closed_payloads[0]["reason"] == "Call transfered"
@@ -625,6 +847,143 @@ async def test_renegotiated_fires_only_once_established(env):
 
 
 @pytest.mark.asyncio
+async def test_shared_account_registers_once(env):
+    release = asyncio.Event()
+
+    async def register():
+        await release.wait()
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+    registered = [capture(connection, "registered") for connection in connections]
+
+    connecting = asyncio.gather(*(connection.connect() for connection in connections))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(connecting, EVENT_TIMEOUT)
+
+    late = make_connection()
+    await late.connect()
+
+    env.ua.register.assert_awaited_once()
+    for payloads, arrived in registered:
+        await asyncio.wait_for(arrived.wait(), EVENT_TIMEOUT)
+        assert payloads == ["sip:1001@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_failed_shared_registration_is_retried(env):
+    env.ua.register = AsyncMock(side_effect=[RuntimeError("408"), None])
+    first = make_connection()
+    second = make_connection()
+
+    with pytest.raises(RuntimeError):
+        await first.connect()
+    await second.connect()
+
+    assert env.ua.register.await_count == 2
+    assert second.is_connected
+
+
+@pytest.mark.asyncio
+async def test_shared_registration_failure_reaches_every_waiter_and_is_retried(env):
+    release = asyncio.Event()
+    outcomes = [RuntimeError("408"), None]
+
+    async def register():
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            await release.wait()
+            raise outcome
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+
+    connecting = asyncio.gather(
+        *(connection.connect() for connection in connections), return_exceptions=True
+    )
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.wait_for(connecting, EVENT_TIMEOUT)
+
+    assert [type(result) for result in results] == [RuntimeError] * 3
+    assert not any(connection.is_connected for connection in connections)
+    env.ua.register.assert_awaited_once()
+
+    late = make_connection()
+    await late.connect()
+
+    assert env.ua.register.await_count == 2
+    assert late.is_connected
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_leaves_the_shared_registration_running(env):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def register():
+        started.set()
+        await release.wait()
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+    tasks = [asyncio.create_task(connection.connect()) for connection in connections]
+    await asyncio.wait_for(started.wait(), EVENT_TIMEOUT)
+    await asyncio.sleep(0)
+
+    # The first connection is the one that started the registration.
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks[1:]), EVENT_TIMEOUT)
+
+    env.ua.register.assert_awaited_once()
+    assert not connections[0].is_connected
+    assert all(connection.is_connected for connection in connections[1:])
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sole_connect_cancels_the_registration(env):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def register():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connection = make_connection()
+    connecting = asyncio.create_task(connection.connect())
+    await asyncio.wait_for(started.wait(), EVENT_TIMEOUT)
+
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+
+    await asyncio.wait_for(cancelled.wait(), EVENT_TIMEOUT)
+    assert not connection.is_connected
+    env.runtime.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_account_registers_again_after_its_last_connection(env):
+    first = make_connection()
+    await first.connect()
+    await first.disconnect()
+
+    second = make_connection()
+    await second.connect()
+
+    assert env.ua.register.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_disconnect_unregisters_the_account(env):
     connection = make_connection()
     await connection.connect()
@@ -675,6 +1034,217 @@ async def test_disconnect_hangs_up_active_call(env):
     env.runtime.close.assert_awaited_once()
     assert not connection.has_active_call
     assert not connection.is_connected
+
+
+async def _answered_outbound_call(env, connection):
+    """Dial and report the far end's answer; returns the fake call."""
+    call = make_fake_call()
+    env.ua.dial.return_value = call
+    await connection.dial("sip:9196@example.com")
+    call.listeners[0](StackEvent(event=Event.CALL_ANSWERED, call=call.handle))
+    return call
+
+
+@pytest.mark.asyncio
+async def test_hangup_headers_are_handed_to_the_stack_when_set(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    await connection.set_hangup_headers({"X-RouteType": "queue", "X-RouteValue": 7})
+
+    call.set_hangup_headers.assert_awaited_once_with({"X-RouteType": "queue", "X-RouteValue": "7"})
+
+
+@pytest.mark.parametrize("end", ["hangup", "disconnect"])
+@pytest.mark.asyncio
+async def test_ending_the_call_leaves_the_headers_to_the_stack(env, end):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    await connection.set_hangup_headers({"X-RouteType": "queue"})
+    await getattr(connection, end)()
+
+    # The stack sends the headers it was handed; the hang-up names none.
+    call.hangup.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_hangup_headers_are_replaced_and_cleared(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    await connection.set_hangup_headers({"X-RouteType": "queue"})
+    await connection.set_hangup_headers({"X-RouteType": "agent"})
+    await connection.set_hangup_headers(None)
+
+    assert [c.args for c in call.set_hangup_headers.await_args_list] == [
+        ({"X-RouteType": "queue"},),
+        ({"X-RouteType": "agent"},),
+        (None,),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hangup_headers_need_an_answered_call(env):
+    connection = make_connection()
+    await connection.connect()
+    with pytest.raises(RuntimeError, match="no active call"):
+        await connection.set_hangup_headers({"X-RouteType": "queue"})
+
+    call = make_fake_call()
+    env.ua.dial.return_value = call
+    await connection.dial("sip:9196@example.com")
+    with pytest.raises(RuntimeError, match="answered"):
+        await connection.set_hangup_headers({"X-RouteType": "queue"})
+    call.set_hangup_headers.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"": "v"},
+        {"X Bad": "v"},
+        {"X-Bad:": "v"},
+        {"X-Bad\n": "v"},
+        {"X-Ok": "a\r\nInjected: 1"},
+        {"X-Ok": "a\0b"},
+        {"X-Ok": None},
+        {"Content-Length": "0"},
+        {"call-id": "abc"},
+        "X-Ok: 1",
+    ],
+)
+@pytest.mark.asyncio
+async def test_hangup_headers_are_checked_when_set(env, headers):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    with pytest.raises(ValueError):
+        await connection.set_hangup_headers(headers)
+    call.set_hangup_headers.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hangup_headers_too_long_for_the_stack_are_refused_when_set(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    # "X-Fits: <value>\r\n" is the value plus ten bytes; 2048 is one too many.
+    with pytest.raises(ValueError, match="less than 2048 bytes, got 2048"):
+        await connection.set_hangup_headers({"X-Fits": "a" * 2038})
+    call.set_hangup_headers.assert_not_awaited()
+
+    await connection.set_hangup_headers({"X-Fits": "a" * 2037})
+    call.set_hangup_headers.assert_awaited_once_with({"X-Fits": "a" * 2037})
+
+
+@pytest.mark.asyncio
+async def test_sip_info_is_emitted_with_its_content_type_and_body(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+    payloads, arrived = capture(connection, "info")
+
+    (on_info,) = call.on_info.call_args.args
+    on_info(SimpleNamespace(content_type="application/json", body=b'{"event":"hold"}'))
+
+    await asyncio.wait_for(arrived.wait(), EVENT_TIMEOUT)
+    assert payloads == [
+        {"sessionId": "1", "contentType": "application/json", "body": b'{"event":"hold"}'}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sip_info_listener_is_removed_when_the_call_closes(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+    (on_info,) = call.on_info.call_args.args
+
+    call.listeners[0](StackEvent(event=Event.CALL_CLOSED, call=call.handle, text="hangup"))
+
+    call.off_info.assert_called_once_with(on_info)
+
+
+@pytest.mark.asyncio
+async def test_transfer_without_headers_sends_none(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    await connection.transfer("sip:9197@example.com")
+
+    call.transfer.assert_awaited_once_with("sip:9197@example.com", headers=None)
+
+
+@pytest.mark.asyncio
+async def test_transfer_passes_headers_through(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    await connection.transfer("sip:9197@example.com", headers={"User-to-User": "56a3;encoding=hex"})
+
+    call.transfer.assert_awaited_once_with(
+        "sip:9197@example.com", headers={"User-to-User": "56a3;encoding=hex"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_transfer_checks_headers_like_every_other_path(env):
+    connection = make_connection()
+    await connection.connect()
+    call = await _answered_outbound_call(env, connection)
+
+    with pytest.raises(ValueError, match="invalid SIP header name"):
+        await connection.transfer("sip:9197@example.com", headers={"X Case": "1"})
+    call.transfer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reject_defaults_to_busy_here(env):
+    connection = make_connection()
+    await connection.connect()
+    call = make_fake_call()
+    env.ua.incoming_callbacks[0](call)
+
+    await connection.reject()
+
+    call.reject.assert_awaited_once_with(status=486, reason=None, headers=None)
+
+
+@pytest.mark.asyncio
+async def test_reject_passes_status_reason_and_headers_through(env):
+    connection = make_connection()
+    await connection.connect()
+    call = make_fake_call()
+    env.ua.incoming_callbacks[0](call)
+
+    await connection.reject(503, reason="Try Elsewhere", headers={"Retry-After": "30"})
+
+    call.reject.assert_awaited_once_with(
+        status=503, reason="Try Elsewhere", headers={"Retry-After": "30"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_reject_checks_headers_like_every_other_path(env):
+    connection = make_connection()
+    await connection.connect()
+    call = make_fake_call()
+    env.ua.incoming_callbacks[0](call)
+
+    with pytest.raises(ValueError, match="written by the SIP stack"):
+        await connection.reject(503, headers={"Content-Length": "0"})
+    call.reject.assert_not_awaited()
+
+    await connection.reject(503, headers={"Retry-After": 30})
+    call.reject.assert_awaited_once_with(status=503, reason=None, headers={"Retry-After": "30"})
 
 
 @pytest.mark.asyncio

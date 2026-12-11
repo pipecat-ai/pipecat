@@ -1,8 +1,10 @@
 """Tests for interactive prompts and question flow."""
 
+import pytest
 from questionary import Choice
 
-from pipecat.cli.prompts.questions import ProjectConfig
+import pipecat.cli.prompts.questions as questions_mod
+from pipecat.cli.prompts.questions import ProjectConfig, ask_project_questions
 from pipecat.cli.registry import ServiceLoader, ServiceRegistry
 
 
@@ -161,3 +163,50 @@ class TestServiceDefinitionChoiceCreation:
             assert isinstance(service.value, str), f"Service value not a string: {service}"
             assert len(service.label) > 0, f"Service has empty label: {service}"
             assert len(service.value) > 0, f"Service has empty value: {service}"
+
+
+class _Answer:
+    def __init__(self, value):
+        self._value = value
+
+    def ask(self):
+        return self._value
+
+
+VIDEO_PROMPTS = {"Use video avatar service?", "Video input?", "Video output?"}
+
+
+def _run_wizard(monkeypatch, bot_type, transport):
+    """Run the wizard with scripted answers and return the yes/no prompts it asked.
+
+    Every feature question is offered by answering yes to customizing features;
+    select prompts other than bot type and transport take their first choice.
+    """
+    asked = []
+    selections = {"Bot type:": bot_type, "Transport:": transport}
+
+    def select(message, choices, **kwargs):
+        first = choices[0]
+        return _Answer(selections.get(message, getattr(first, "value", first)))
+
+    def confirm(message, **kwargs):
+        asked.append(message)
+        return _Answer(message == "Customize feature settings?")
+
+    monkeypatch.setattr(questions_mod.questionary, "text", lambda *a, **k: _Answer("demo"))
+    monkeypatch.setattr(questions_mod.questionary, "select", select)
+    monkeypatch.setattr(questions_mod.questionary, "confirm", confirm)
+    monkeypatch.setattr(questions_mod, "replace_question_with_answer", lambda *a: None)
+    ask_project_questions()
+    return set(asked)
+
+
+@pytest.mark.parametrize("transport", sorted(ServiceRegistry.VIDEO_TRANSPORTS))
+def test_video_questions_offered_for_video_transports(monkeypatch, transport):
+    assert VIDEO_PROMPTS <= _run_wizard(monkeypatch, "web", transport)
+
+
+@pytest.mark.parametrize(("bot_type", "transport"), [("web", "websocket"), ("telephony", "twilio")])
+def test_video_questions_skipped_for_audio_only_transports(monkeypatch, bot_type, transport):
+    """WebSocket and telephony transports carry audio only, so no video option is offered."""
+    assert not VIDEO_PROMPTS & _run_wizard(monkeypatch, bot_type, transport)

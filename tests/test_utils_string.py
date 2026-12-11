@@ -127,11 +127,12 @@ class TestUtilsString(unittest.IsolatedAsyncioTestCase):
         for sentence in tamil_sentences:
             assert match_endofsentence(sentence), f"Failed for Tamil: {sentence}"
 
-        # Armenian
+        # Armenian: the full stop ends the sentence, and the question and
+        # exclamation marks sit over a vowel inside a word.
         armenian_sentences = [
             "Բարև։",  # Armenian full stop
-            "Ինչպես եք՞",  # Armenian question mark
-            "Շնորհակալություն՜",  # Armenian exclamation
+            "Ինչպե՞ս եք։",  # Armenian question mark
+            "Ի՜նչ գեղեցիկ է։",  # Armenian exclamation mark
         ]
         for sentence in armenian_sentences:
             assert match_endofsentence(sentence), f"Failed for Armenian: {sentence}"
@@ -156,6 +157,22 @@ class TestUtilsString(unittest.IsolatedAsyncioTestCase):
         ]
         for sentence in latin_script_sentences:
             assert match_endofsentence(sentence), f"Failed for Latin script: {sentence}"
+
+    async def test_endofsentence_ignores_marks_inside_words(self):
+        """A mark written inside a word doesn't end a sentence there."""
+        # Armenian question and exclamation marks sit over the stressed vowel.
+        for language in (None, "hy"):
+            with self.subTest(language=language):
+                assert match_endofsentence("Ո՞վ", language=language) == 0
+                assert match_endofsentence("Ինչո՞", language=language) == 0
+                assert match_endofsentence("Ի՜նչ", language=language) == 0
+                assert match_endofsentence("Ո՞վ է նա։ Նա", language=language) == 9
+                assert match_endofsentence("Ի՜նչ գեղեցիկ է։ Նա", language=language) == 15
+
+        # The Lao cancellation mark silences the consonant it sits on.
+        for language in (None, "lo"):
+            with self.subTest(language=language):
+                assert match_endofsentence("ໃຊ້ໄຟລ໌ນີ້", language=language) == 0
 
     async def test_endofsentence_cjk_with_lookahead(self):
         """Test sentence detection for CJK text with lookahead characters.
@@ -234,6 +251,20 @@ class TestUtilsString(unittest.IsolatedAsyncioTestCase):
         for language, first, rest in cases:
             with self.subTest(language=language, text=first + rest):
                 assert match_endofsentence(first + rest, language=language) == len(first)
+
+    async def test_endofsentence_emphasis_closer(self):
+        assert match_endofsentence("**Great question!** Let") == 19
+        assert match_endofsentence("**_Wow!_** That") == 10
+        assert match_endofsentence("*Wow **really**!* Next") == 17
+        assert match_endofsentence("**Note: _this matters!_** Next") == 25
+        assert match_endofsentence("**Bold *and italic!*** Next") == 22
+        assert match_endofsentence("_Set my_var to 2*3!_ Next") == 20
+        assert match_endofsentence("I loved *Oklahoma!*. It") == 20
+        assert match_endofsentence("**नमस्ते!**। आप", language="hi") == 12
+        # Markers that close no span opened in the sentence stay.
+        assert match_endofsentence("*Prices\nvary* by store.* Terms") == 23
+        assert match_endofsentence("Our **best** plan is free.* Terms") == 26
+        assert match_endofsentence("* Free shipping on orders.* Some") == 26
 
     async def test_endofsentence_streaming_tokens(self):
         """Test the specific use case of streaming LLM tokens."""

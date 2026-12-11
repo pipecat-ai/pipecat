@@ -1,0 +1,1 @@
+- Fixed the development runner crashing at startup with `UnicodeEncodeError` on Windows when its output is redirected to a file or pipe. Redirected streams there use the ANSI code page (e.g. cp1252), which can't encode the runner's banner, so `main()` now switches stdout and stderr to UTF-8 when they use another encoding.

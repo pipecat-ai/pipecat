@@ -475,7 +475,7 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
         """Pacing follows the frames taken, not the payloads that go out."""
         output, mock_ws = self._make_output(_CoalescingSerializer())
 
-        written = [await output.write_audio_frame(self._audio_frame()) for _ in range(9)]
+        written = [await output.write_frame(self._audio_frame()) for _ in range(9)]
 
         self.assertEqual(written, [True] * 9)
         self.assertEqual(output._write_audio_sleep.await_count, 9)
@@ -487,7 +487,7 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
         serializer.serialize = AsyncMock(side_effect=RuntimeError("cannot serialize"))
         output, _ = self._make_output(serializer)
 
-        written = await output.write_audio_frame(self._audio_frame())
+        written = await output.write_frame(self._audio_frame())
 
         self.assertFalse(written)
         output._write_audio_sleep.assert_not_awaited()

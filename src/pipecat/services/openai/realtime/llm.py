@@ -1486,11 +1486,17 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
     async def _send_message_item(self, text: str, role: str = "system"):
         """Put text into the conversation for the model to take in, without answering it."""
+        # An assistant message's text is output_text. Any other message's is
+        # input_text.
+        content_type = "output_text" if role == "assistant" else "input_text"
         item = events.ConversationItem(
             type="message",
             role=role,  # type: ignore[arg-type]
-            content=[events.ItemContent(type="input_text", text=text)],
+            content=[events.ItemContent(type=content_type, text=text)],
         )
+        # The API will report the item back as added. Make sure we don't treat
+        # that as the model starting a response.
+        self._messages_added_manually[item.id] = True
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):

@@ -7,6 +7,1691 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- towncrier release notes start -->
 
+## [1.18.0] - 2026-12-04
+
+### Added
+
+- `expand_percentages()` now returns the transform, like `expand_numbers()`,
+  and takes a `read_trailing_zeros` option, with a matching
+  `percentage_trailing_zeros` option on `VoiceFormatter`. When set, a
+  percentage's fraction is read one digit at a time like `expand_numbers`, so
+  "1.10%" reads as "one point one zero percent". The default is unchanged
+  ("1.10%" still reads as "one point one percent").
+  (PR [#5901](https://github.com/pipecat-ai/pipecat/pull/5901))
+
+- Added `mix_channels()` to `pipecat.audio.utils`, which mixes interleaved
+  16-bit PCM channels down to mono by averaging them.
+  (PR [#6685](https://github.com/pipecat-ai/pipecat/pull/6685))
+
+- `SarvamLLMService.Settings.reasoning_effort` accepts `"none"`, which turns
+  reasoning off on the models that allow it, and `"max"`, which `glm5.3` takes.
+  (PR [#6762](https://github.com/pipecat-ai/pipecat/pull/6762))
+
+- Added `sip_port` to `SIPConnection` (and `SIP_PORT` to the development
+  runner) to listen on a fixed local SIP port, so a registration-less (trunk
+  mode) bot can receive calls a carrier routes to a fixed `host:port`.
+  (PR [#6877](https://github.com/pipecat-ai/pipecat/pull/6877))
+
+- Added a `dict_id` setting to `SarvamTTSService` and `SarvamHttpTTSService` to
+  apply a Sarvam pronunciation dictionary during synthesis.
+  (PR [#6900](https://github.com/pipecat-ai/pipecat/pull/6900))
+
+- Added `repeat_channels()` to `pipecat.audio.utils`, which repeats 16-bit mono
+  PCM across interleaved channels, the counterpart of `mix_channels()`.
+  (PR [#6903](https://github.com/pipecat-ai/pipecat/pull/6903))
+
+- Added `DeepgramLLMService`, which runs Deepgram-hosted LLMs (default model
+  `think-fast`) through Deepgram's OpenAI-compatible `/v1/think` endpoint. It
+  supports tool calling, a `reasoning_effort` setting, and a `mip_opt_out`
+  constructor argument for the Deepgram Model Improvement Program. `pipecat
+  init` offers it as an LLM choice.
+  (PR [#6918](https://github.com/pipecat-ai/pipecat/pull/6918))
+
+- Added `EvalSessionParams.function_call_report_level` (`name` or `full`), so a
+  scripted eval run can ask the bot to report its function calls' names, or
+  names and arguments, in `events_seen`, whatever the scenario asserts.
+  (PR [#6953](https://github.com/pipecat-ai/pipecat/pull/6953))
+
+- Added a `redact_usage` setting to the Deepgram STT services, which stores
+  `keyterm`, `keywords`, `replace`, `search` and `extra` (plus `custom_topic`
+  and `custom_intent` on pre-recorded requests) as `[REDACTED]` in Deepgram's
+  usage records. `DeepgramSTTService` needs deepgram-sdk 7.19.0 or later for
+  it.
+  (PR [#6963](https://github.com/pipecat-ai/pipecat/pull/6963))
+
+- `HeyGenHttpTTSService` settings now include HeyGen's
+  `apply_text_normalization`, `expressiveness_boost`, `speed`, `pitch_shift`,
+  `pitch_variance` and `seed` controls.
+  (PR [#6969](https://github.com/pipecat-ai/pipecat/pull/6969))
+
+- Added `PlivoTTSService` and `PlivoHttpTTSService`, text-to-speech with
+  [Koyal](https://www.plivo.com/docs/models/text-to-speech/overview), Plivo's
+  TTS model. `PlivoTTSService` streams over Plivo's Realtime API on one
+  WebSocket, with one context per turn and word timestamps;
+  `PlivoHttpTTSService` sends one Batch API request per sentence. Install with
+  `pipecat-ai[plivo]`.
+  (PR [#6987](https://github.com/pipecat-ai/pipecat/pull/6987))
+
+- The development runner now prints a `pipecat://connect` link and a QR code of
+  it when it listens on a network address (e.g. `--host 0.0.0.0`) with the
+  WebRTC or Daily transport enabled. Scanning the code with a phone opens the
+  Pipecat Playground app connected to the bot. The QR code needs `segno`, which
+  the `runner` extra now installs; without it, only the link is printed.
+  (PR [#6993](https://github.com/pipecat-ai/pipecat/pull/6993))
+
+- Added two kinds of new affordances to LLM extensions (`BaseLLMExtension`):
+    - **Filtering function calls.** `filter_function_calls()` takes the function
+      calls the service is about to run and returns the ones to run. A call it
+      drops is not run, and nothing of it reaches the context or the pipeline.
+    - **New ways of asking the service to act**, akin to how an extension asks
+      it to push a frame:
+      - `run_function_calls()` runs function calls of the extension's own.
+      - `queue_frame()` queues a frame for the service to process.
+      - `cancel_inference_in_progress()` cancels the service's inference for a
+        context frame, if it is the one in progress.
+  (PR [#6995](https://github.com/pipecat-ai/pipecat/pull/6995))
+
+- Added `enable_reconnect` to `SonioxSTTService.Settings`, supporting [Soniox
+  stream reconnect](https://docs.soniox.com/stt/rt/stream-reconnect): a dropped
+  connection resumes the same stream, so no audio or transcript is lost. Off by
+  default, since Soniox bills the up to 20 s a dropped stream waits for the
+  reconnect.
+  (PR [#7001](https://github.com/pipecat-ai/pipecat/pull/7001))
+
+- Added `DeepgramFluxHttpTTSService`, which synthesizes Deepgram Flux TTS
+  voices over HTTP (`POST /v2/speak`). Use it where a websocket TTS service
+  does not fit, such as the caller voice in evals, including for languages that
+  only have Flux voices, like Hindi.
+  (PR [#7006](https://github.com/pipecat-ai/pipecat/pull/7006))
+
+- `pipecat init` offers ten more services: FunASR, Sarvam Realtime and Together
+  for STT; Nebius for LLM; Rime WebSocket v1, Speechmatics and Together for
+  TTS; and Inworld Realtime, OpenAI Live and Rime Realtime for realtime
+  speech-to-speech.
+  (PR [#7028](https://github.com/pipecat-ai/pipecat/pull/7028))
+
+- Added `SIPConnection(media_encryption=SIPMediaEncryption.SRTP)` and the
+  runner's `SIP_MEDIA_ENCRYPTION`, which encrypt every call with SRTP and
+  refuse a received call that offers none. `SIPConnection.media_encrypted`
+  reports whether the active call is encrypted.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- Added `SIPConnection(extra_config=...)` and the runner's `SIP_EXTRA_CONFIG`:
+  raw lines for the SIP stack's configuration, for settings pipecat does not
+  model. `sip_verify_server no` turns TLS verification off for a development
+  server.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- Added `SIPTransport.connection`, the `SIPConnection` the call runs over. A
+  bot whose transport came from `create_transport()` can now answer or refuse a
+  ringing call itself: set `SIPParams(auto_answer=False)`, handle the
+  connection's `incoming` event, and call `connection.answer()` or
+  `connection.reject()`.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- Added the `on_sip_info` event to `SIPTransport` (`info` on `SIPConnection`):
+  a SIP INFO request the far end sent on the call, with its content type and
+  raw body.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- Added `sipHeaders` to `SIPTransport.sip_refer()` settings, and `headers` to
+  `SIPConnection.transfer()`, to carry call context such as `User-to-User` to
+  the party a caller is transferred to. `SIPTransport.sip_attended_transfer()`
+  takes `sipHeaders` too, and sends them on the consultation call to the
+  target.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- `SIPConnection.reject()` now takes a `status`, a `reason` and `headers`, so a
+  bot can refuse a call with 503 or 603 instead of `486 Busy Here`.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- Added `SIPTransport.set_hangup_headers()` and
+  `SIPConnection.set_hangup_headers()`: custom headers for the BYE that ends a
+  SIP call, sent whichever way the bot ends it (`EndFrame`, `stop_dialout()` or
+  `hangup()`). A contact-center platform reads its routing instructions from
+  that BYE.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- Added `group_id` to `FunctionCallsStartedFrame`. It is the identifier shared
+  by the tool calls of one LLM response when `group_parallel_tools` is enabled,
+  and `None` otherwise.
+  (PR [#7067](https://github.com/pipecat-ai/pipecat/pull/7067))
+
+- Added `OpenAIRealtimeTTSService`, which speaks text through OpenAI's Realtime
+  API with `gpt-realtime-2.1-mini` by default. Each sentence is sent as an
+  out-of-band response the model reads aloud word for word, so it keeps working
+  after OpenAI shuts down its Speech API models. Settings include `voice`,
+  delivery `instructions`, `speed` and `reasoning_effort` (`"minimal"` by
+  default).
+  (PR [#7153](https://github.com/pipecat-ai/pipecat/pull/7153))
+
+- Added `BaseWorker.on_job_group_created()` and the `on_job_group_created`
+  event, fired when a worker creates a job group, before the group's job
+  requests go out. The group is cancelled if the method raises or is cancelled.
+  `UIWorker` announces a job group to the client from it, so the client sees
+  the group start before any of its workers report back.
+  (PR [#7160](https://github.com/pipecat-ai/pipecat/pull/7160))
+
+### Changed
+
+- `SarvamLLMService` now sends `gemma4`, `deepseekv4.1-flash` and `glm5.3` the
+  lowest reasoning setting Sarvam's `/v2` API accepts for each, unless
+  `reasoning_effort` is configured: `"none"` for the first two and `"low"` for
+  `glm5.3`. `sarvam-105b`, the default model, still reasons by default; set
+  `reasoning_effort="none"` for faster replies, at some cost to tool calling in
+  Hindi and Hinglish. Set `use_provider_thinking_default=True` to keep Sarvam's
+  defaults for every model.
+  (PR [#6762](https://github.com/pipecat-ai/pipecat/pull/6762))
+
+- Google's Gemini services now send `gemini-4-carbon`, `gemini-4-hydrogen` and
+  `gemini-4-neon` the lowest thinking level Google documents for them, `low`,
+  as they already do for `gemini-4-argon`.
+  (PR [#6962](https://github.com/pipecat-ai/pipecat/pull/6962))
+
+- Google LLM services now send `thinking_level: low`, the lowest level each
+  accepts, to `gemini-4-carbon`, `gemini-4-hydrogen` and `gemini-4-neon`, which
+  otherwise run at Google's higher default.
+  (PR [#6967](https://github.com/pipecat-ai/pipecat/pull/6967))
+
+- `InworldRealtimeLLMService` session properties now carry Inworld's generation
+  controls: `max_output_tokens`, `tool_choice`, `truncation` and
+  `text_generation_config` (reasoning effort, top-p, penalties and token
+  ceilings).
+  (PR [#6970](https://github.com/pipecat-ai/pipecat/pull/6970))
+
+- `NvidiaSegmentedSTTService` now defaults to
+  `parakeet-1.1b-rnnt-multilingual`, since NVIDIA retired the hosted
+  `canary-1b-asr` API on 2026-11-23.
+  (PR [#6971](https://github.com/pipecat-ai/pipecat/pull/6971))
+
+- `TurnDetection` for OpenAI Realtime now takes `idle_timeout_ms`, so the model
+  prompts a user who has gone silent for that long.
+  (PR [#6972](https://github.com/pipecat-ai/pipecat/pull/6972))
+
+- `OpenAIResponsesLLMService` and `OpenAIResponsesHttpLLMService` now send
+  `reasoning.effort="low"`, the lowest effort OpenAI documents, for
+  `gpt-6.2-astra` and `gpt-6.2-sol`.
+  (PR [#6973](https://github.com/pipecat-ai/pipecat/pull/6973))
+
+- `RimeTTSService` and `RimeHttpTTSService` now send the `timeScaleFactor`
+  setting for every model, so Mist v3 requests can use the speed control Rime
+  documents for it.
+  (PR [#6974](https://github.com/pipecat-ai/pipecat/pull/6974))
+
+- `SarvamLLMService` now accepts `deepseekv4.1-flash-1017`,
+  `deepseekv4.1-flash-1017-interactive` and `glm5.3-flash`, the models Sarvam
+  serves on its chat completions API.
+  (PR [#6975](https://github.com/pipecat-ai/pipecat/pull/6975))
+
+- `SmallestTTSService.Settings` gained `complete_backoff_ms`, Waves' control
+  over how long the server waits after the last audio chunk before sending the
+  `complete` status that ends the service's metrics.
+  (PR [#6977](https://github.com/pipecat-ai/pipecat/pull/6977))
+
+- `TogetherTTSService` now resolves German, Korean and Russian to verified
+  Together language codes, the languages Qwen3-TTS adds over the service's
+  previous set.
+  (PR [#6980](https://github.com/pipecat-ai/pipecat/pull/6980))
+
+- `XAITTSService` now has a `replace` setting that sends xAI's pronunciation
+  map to the streaming WebSocket endpoint, matching `XAIHttpTTSService`.
+  (PR [#6981](https://github.com/pipecat-ai/pipecat/pull/6981))
+
+- `PredictiveDelegation` now runs its race between the classifier and the
+  frontend's inference as a `PredictiveDelegationRaceLLMExtension` on the
+  frontend, the LLM extension "closest" to it. Predictive delegation behaves as
+  before.
+  (PR [#6995](https://github.com/pipecat-ai/pipecat/pull/6995))
+
+- `AssemblyAISTTService` now uses AssemblyAI's manual turn mode by default with
+  `vad_force_turn_endpoint=True` (the default) and the
+  `assemblyai-stt-3-7-realtime-agent` model (the default). AssemblyAI then ends
+  no turns on its own: each VAD stop sends a ForceEndpoint and gets one final
+  transcript for the whole turn, so pauses shorter than the VAD's `stop_secs`
+  (inside a phone number, for example) no longer split it into several finals.
+  Manual mode isn't used with `speaker_labels`, and `mode="manual"` can also be
+  set explicitly. To keep AssemblyAI's turn detection running under the VAD's
+  ForceEndpoint, set a preset:
+    ```python
+    stt = AssemblyAISTTService(
+        api_key=os.environ["ASSEMBLYAI_API_KEY"],
+        settings=AssemblyAISTTService.Settings(mode="balanced"),
+    )
+    ```
+  (PR [#6996](https://github.com/pipecat-ai/pipecat/pull/6996))
+
+- Since 1.17.0, `SarvamRealtimeSTTService` defaults to `saaras:v4` (previously
+  `saaras:v3-realtime`); the 1.17.0 notes didn't mention it.
+  `saaras:v3-realtime` is in beta and Sarvam refuses it for API keys not
+  enrolled in the beta. Select it with `Settings(model="saaras:v3-realtime")`
+  to keep using it.
+  (PR [#7007](https://github.com/pipecat-ai/pipecat/pull/7007))
+
+- The `runner` extra now requires `pipecat-ai-prebuilt>=1.5.0`.
+  (PR [#7009](https://github.com/pipecat-ai/pipecat/pull/7009))
+
+- ⚠️ A SIP call closed by `rtp_timeout` (`SIP_RTP_TIMEOUT` in the runner) now
+  reports the close reason `"rtp timeout"` instead of `"rtp stream error"`, and
+  logs a warning naming the timeout.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- ⚠️ The SIP transport now requires `baresip-python>=0.7.0`, which verifies TLS
+  servers: a `transport="tls"` account fails to register when the server's
+  certificate does not chain to a trusted CA or does not name the host
+  connected to. For a server with a private or self-signed certificate, point
+  `SIP_CA_FILE` at its CA certificate; a server reached by IP address needs a
+  certificate that carries that address. With the new version a received call
+  that offers SRTP is answered and encrypted where it was refused with 488, a
+  blind transfer sends its target in angle brackets, and calls routed through
+  `sips:` addresses complete.
+  (PR [#7037](https://github.com/pipecat-ai/pipecat/pull/7037))
+
+- ⚠️ A SIP account that registers now sends its calls through its registrar, on
+  the connection the registration keeps alive, so a far-end hang-up reaches the
+  bot on a long call. `SIPConnection(registrar=...)` defaults to the account's
+  own domain. The far end sees the registrar's address, not the bot's, and a
+  registrar that does not relay calls to other domains refuses them; use a
+  connection with `reg_interval=0`, addressed at that domain, to call it
+  directly.
+  (PR [#7045](https://github.com/pipecat-ai/pipecat/pull/7045))
+
+- AI services now log a warning when a setting is passed straight to the
+  constructor, such as `CartesiaTTSService(voice="x")` or
+  `OpenAILLMService(system_instruction="...")`. The value is still ignored, as
+  before, and the warning names the field to use instead, such as
+  `settings=CartesiaTTSService.Settings(voice=...)`. Provider-specific names
+  that are `Settings` aliases, such as Sarvam's `speaker`, are reported with
+  the field they map to. Constructor parameters a service still accepts as
+  deprecated, such as `voice_id`, keep working as they did.
+  (PR [#7101](https://github.com/pipecat-ai/pipecat/pull/7101))
+
+- The ElevenLabs examples no longer fall back to the Alice and Roger voices,
+  which ElevenLabs retires on December 31, 2026 and which accounts created
+  after March 2026 can't use. They use Alicia and Darian, ElevenLabs' listed
+  replacements.
+  (PR [#7104](https://github.com/pipecat-ai/pipecat/pull/7104))
+
+- `AICFilter`, `KoalaFilter` and `RNNoiseFilter` raise from `start()` when they
+  can't start, so the transport reports the error with an `ErrorFrame` instead
+  of the filter only logging it. This covers a rejected ai-coustics license
+  key, a sample rate other than Koala's, and a missing or failing `pyrnnoise`.
+  (PR [#7149](https://github.com/pipecat-ai/pipecat/pull/7149))
+
+- An audio filter that fails no longer stops the transport's audio or makes the
+  transport unusable. When `audio_in_filter` or `audio_out_filter` raises from
+  `start()` or `filter()`, the transport pushes a non-fatal `ErrorFrame`
+  (handled in `on_pipeline_error`) and passes audio through unfiltered for the
+  rest of the session.
+  (PR [#7149](https://github.com/pipecat-ai/pipecat/pull/7149))
+
+- `pipecat init` now generates `OpenAIRealtimeTTSService` when OpenAI TTS is
+  chosen.
+  (PR [#7153](https://github.com/pipecat-ai/pipecat/pull/7153))
+
+- `NovitaLLMService` now defaults to `deepseek/deepseek-v4.1-flash`, since
+  Novita no longer serves `moonshotai/kimi-k2.5`.
+  (PR [#7189](https://github.com/pipecat-ai/pipecat/pull/7189))
+
+- `SambaNovaLLMService` now defaults to `gemma-4-31B-it`, since SambaNova
+  retired `Meta-Llama-3.3-70B-Instruct`.
+  (PR [#7189](https://github.com/pipecat-ai/pipecat/pull/7189))
+
+### Deprecated
+
+- Passing `expand_percentages` itself as a text transform is deprecated and
+  will be removed in 2.0.0. Call it to get the transform instead:
+  `expand_percentages()`, or `expand_percentages(read_trailing_zeros=True)`.
+  The old form keeps its output and emits a `DeprecationWarning`.
+  (PR [#5901](https://github.com/pipecat-ai/pipecat/pull/5901))
+
+- `OpenAITTSService` is deprecated and will be removed in 2.0.0 or in the first
+  release after January 6, 2027, whichever comes first. Use
+  `OpenAIRealtimeTTSService` instead. OpenAI shuts down every model the Speech
+  API serves (`gpt-4o-mini-tts`, `tts-1` and `tts-1-hd`) on January 6, 2027,
+  after which `OpenAITTSService` can no longer synthesize speech.
+  (PR [#7153](https://github.com/pipecat-ai/pipecat/pull/7153))
+
+### Removed
+
+- `pipecat init` no longer offers the deprecated Inception LLM and XTTS TTS
+  services. Both services remain in Pipecat until 2.0.0.
+  (PR [#7028](https://github.com/pipecat-ai/pipecat/pull/7028))
+
+### Fixed
+
+- Fixed `GeminiLiveLLMService` failing with a `1007` error on the first audio
+  turn after text input when `inference_on_context_initialization=False` on
+  Gemini 2.5.
+  (PR [#4427](https://github.com/pipecat-ai/pipecat/pull/4427))
+
+- Fixed `GoogleSTTService` losing the utterance in progress when STT settings
+  changed mid-speech. A settings update tore the recognition stream down the
+  moment it arrived, and the audio already sent for that utterance was never
+  transcribed. The reconnect now goes through the shared `STTService` reconnect
+  handling: it waits until the user stops speaking, and audio arriving while
+  the new stream is established is buffered and replayed.
+  (PR [#5590](https://github.com/pipecat-ai/pipecat/pull/5590))
+
+- Fixed TTS services in `TextAggregationMode.TOKEN` (the default for
+  `DeepgramFluxTTSService`, `DeepgramFluxSageMakerTTSService` and
+  `BlandTTSService`) not reporting usage metrics for text already sent for
+  synthesis when an interruption or a `CancelFrame` arrived before the
+  `LLMFullResponseEndFrame` or `EndFrame` that reports it.
+  (PR [#5615](https://github.com/pipecat-ai/pipecat/pull/5615))
+
+- Fixed Flows actions never finishing when the user interrupted a `tts_say` or
+  `function` action before it reached the end of the pipeline. The interruption
+  dropped the frame that ends the action, so `execute_actions()` hung (stalling
+  the node transition for `pre_actions`) and deferred post-actions stopped
+  running for the rest of the session. A `function` action queued behind
+  interrupted speech now still runs, and a `function` action whose handler
+  raises now ends too.
+  (PR [#5912](https://github.com/pipecat-ai/pipecat/pull/5912))
+
+- Fixed `LLMContextSummarizer`'s `max_context_tokens` trigger ignoring audio in
+  the context. `LLMContextSummarizationUtil.estimate_context_tokens()` now
+  estimates the WAV audio in `input_audio` parts, such as those added by
+  `LLMContext.add_audio_frames_message()`, from its duration.
+  (PR [#5923](https://github.com/pipecat-ai/pipecat/pull/5923))
+
+- Fixed `MCPClient` replacing a successful call's `tools_output_filters` output
+  with `Sorry, could not call the MCP tool` when the filter returned a
+  non-string value or the empty string. Filter output is now delivered to the
+  model as-is; a failed call or a filter that raises still reports the error.
+  (PR [#6111](https://github.com/pipecat-ai/pipecat/pull/6111))
+
+- `SarvamTTSService` reports a Sarvam error once and ends the turn it cut short
+  right away, instead of reporting it twice and holding up the next turn for
+  `stop_frame_timeout_s`.
+  (PR [#6244](https://github.com/pipecat-ai/pipecat/pull/6244))
+
+- Fixed OpenAI-compatible LLM services leaving their HTTP client open after
+  cleanup.
+  (PR [#6284](https://github.com/pipecat-ai/pipecat/pull/6284))
+
+- Pronunciation transforms preserve case-insensitive Unicode matches without
+  raising a lookup error.
+  (PR [#6360](https://github.com/pipecat-ai/pipecat/pull/6360))
+
+- StripMarkdown removes closing ATX heading markers while preserving heading
+  text and line breaks.
+  (PR [#6388](https://github.com/pipecat-ai/pipecat/pull/6388))
+
+- Fixed `MCPClient` dropping a tool schema's `$defs`, which the MCP Python SDK
+  writes for model and enum arguments, so each `$ref` into them pointed at
+  nothing. Gemini rejected every request carrying such a tool, so
+  `GoogleLLMService` never replied and `GeminiLiveLLMService` never got the
+  tools. The definitions are now inlined; where a model refers to itself, any
+  value is accepted.
+  (PR [#6420](https://github.com/pipecat-ai/pipecat/pull/6420))
+
+- Fixed `AudioBufferProcessor` recordings treating interleaved multi-channel
+  input as mono audio.
+  (PR [#6685](https://github.com/pipecat-ai/pipecat/pull/6685))
+
+- Fixed `expand_units` expanding only the part of a rate before the slash: `100
+  km/h` read "100 kilometers/h" and `9.8 m/s` read "9.8 meters/s". A unit
+  followed by a time unit after a slash (`/h`, `/hr`, `/s`, `/sec`, `/min`,
+  ...) now reads as a rate, e.g. "100 kilometers per hour" and "100 megabytes
+  per second".
+  (PR [#6756](https://github.com/pipecat-ai/pipecat/pull/6756))
+
+- Fixed `expand_units` leaving the degree sign for the TTS engine: `25°C`,
+  `25°c`, `98.6°F`, and `90°` now read "25 degrees Celsius", "98.6 degrees
+  Fahrenheit", and "90 degrees". A lowercase scale letter (`72°f`, `72 °f`) is
+  the same unit. A degree sign followed by another letter or a digit (`40°N`,
+  `40°30′`) is unchanged.
+  (PR [#6757](https://github.com/pipecat-ai/pipecat/pull/6757))
+
+- Fixed `SarvamRealtimeSTTService` retrying connections that Sarvam refused for
+  good. An invalid API key, a model the account can't use, or a rejected
+  setting now gets the matching error category from Sarvam's `error` event, so
+  the service stops after one attempt and becomes unusable instead of
+  reconnecting until its retry limit. A rate limit or exhausted credits is
+  still retried.
+  (PR [#6761](https://github.com/pipecat-ai/pipecat/pull/6761))
+
+- Fixed `expand_percentages` leaving the dash of a range and a leading minus
+  sign next to the spoken words. "5-10%" now reads as "5 to ten percent" and
+  "-5%" as "minus five percent".
+  (PR [#6779](https://github.com/pipecat-ai/pipecat/pull/6779))
+
+- Fixed `expand_currency` and `expand_numbers` leaving a leading minus sign
+  next to the spoken amount. "-$5" now reads as "minus five dollars" and "-5"
+  as "minus five". The sign must touch the amount, so ranges ("$10-$20",
+  "5-10"), phone numbers, dates, "COVID-19" and spaced dashes ("Latte - $4.50",
+  "10 - 5") are unchanged.
+  (PR [#6780](https://github.com/pipecat-ai/pipecat/pull/6780))
+
+- Fixed `StripMarkdown` leaving list bullets, headers and horizontal rules
+  inside a blockquote (`"> - item"` became `"- item"`) and a marker of a nested
+  blockquote (`"> > text"` became `"> text"`).
+  (PR [#6785](https://github.com/pipecat-ai/pipecat/pull/6785))
+
+- Fixed `expand_numbers` garbling dotted number sequences such as versions and
+  IP addresses (`"1.2.3"` became `"one point two.three"`). Like
+  `expand_currency`, it now leaves such a sequence whole.
+  (PR [#6786](https://github.com/pipecat-ai/pipecat/pull/6786))
+
+- Reject non-finite values for `max_duration_s` and `max_silence_s` when
+  loading a simulation eval.
+  (PR [#6792](https://github.com/pipecat-ai/pipecat/pull/6792))
+
+- Fixed TTS services reporting a context as having no audio, and pushing its
+  `TTSStoppedFrame` ahead of the audio, when `run_tts` took longer than
+  `stop_frame_timeout_s` to produce its first audio. Services with word
+  timestamps also left that text out of the LLM context.
+  (PR [#6805](https://github.com/pipecat-ai/pipecat/pull/6805))
+
+- Fixed `LangchainProcessor` pushing the Python repr of a chat model's content
+  blocks instead of their text, which made TTS speak things like `[{'type':
+  'text', 'text': 'Hello'}]` and stored them in the context. This affected
+  models that stream list content, such as Gemini 3, `ChatBedrockConverse` and
+  `ChatOpenAI` on the Responses API.
+  (PR [#6825](https://github.com/pipecat-ai/pipecat/pull/6825))
+
+- Fixed Pipecat Flows' built-in `tts_say`, `end_conversation` and `function`
+  actions printing the `DeprecationWarning` for single-argument action
+  handlers, though the application registered no such handler.
+  (PR [#6832](https://github.com/pipecat-ai/pipecat/pull/6832))
+
+- `expand_currency` reads amounts written with Indian lakh/crore digit grouping
+  as one number, so "₹1,00,000" is spoken as "one hundred thousand rupees".
+  (PR [#6843](https://github.com/pipecat-ai/pipecat/pull/6843))
+
+- Fixed `strip_markdown` and `VoiceFormatter` sending `*`, `**`, `_` or `__` to
+  the TTS when an emphasized span ends in sentence punctuation, as in `**Great
+  question!** Let me explain.` The closing marker now stays with its sentence,
+  so the assistant context also keeps the span as written.
+  (PR [#6857](https://github.com/pipecat-ai/pipecat/pull/6857))
+
+- Fixed `AssemblyAITTSService` going silent after an interruption when the
+  server skips `flush_id`s after `Cancel`. Requests sent after `Cancel` now
+  take their IDs from the server's first `Audio` or `FlushDone`.
+  (PR [#6898](https://github.com/pipecat-ai/pipecat/pull/6898))
+
+- Fixed user turns with `ZoomAISTTService` and `vad_force_turn_endpoint=True`
+  ending late, after the STT timeout, when the user's last sound had no words,
+  such as a breath or a cough.
+  (PR [#6902](https://github.com/pipecat-ai/pipecat/pull/6902))
+
+- Fixed `expand_currency` dropping the part of an amount below one cent:
+  `$0.0085` was read as "zero dollars" and `$1.005` as "one dollar". Such an
+  amount is now read as a decimal, e.g. "zero point zero zero eight five
+  dollars".
+  (PR [#6943](https://github.com/pipecat-ai/pipecat/pull/6943))
+
+- `StripMarkdown` now keeps a backslash-escaped character (`\_`, `\#`, `\[`) as
+  plain text without its backslash, instead of passing the backslash to TTS or
+  reading escaped underscores as emphasis.
+  (PR [#6945](https://github.com/pipecat-ai/pipecat/pull/6945))
+
+- Fixed `OpenAIResponsesLLMService`, `OpenAIResponsesHttpLLMService` and
+  `PerplexityAgentHttpLLMService` leaving their HTTP client open after cleanup.
+  (PR [#6947](https://github.com/pipecat-ai/pipecat/pull/6947))
+
+- `GladiaSTTService` now converts Burmese (`Language.MY`, `Language.MY_MR`) to
+  `my`, the language code Gladia accepts; `mymr` was rejected with a 400 at
+  session init.
+  (PR [#6961](https://github.com/pipecat-ai/pipecat/pull/6961))
+
+- `GeminiLiveLLMService` now sends its default `thinking_level` as a
+  `ThinkingLevel`, so connecting a Gemini Live thinking model no longer emits a
+  Pydantic serializer warning.
+  (PR [#6965](https://github.com/pipecat-ai/pipecat/pull/6965))
+
+- `SarvamTTSService` and `SarvamHttpTTSService` now send `pitch`, `loudness`
+  and `temperature` on both `bulbul:v3` and `bulbul:v4-flash`, which Sarvam
+  documents as supporting all four voice controls; previously each model
+  silently dropped some of them.
+  (PR [#6976](https://github.com/pipecat-ai/pipecat/pull/6976))
+
+- `TogetherSTTService` now resamples input audio to the 16 kHz Together AI's
+  transcription endpoint takes, so pipelines running at another rate transcribe
+  correctly.
+  (PR [#6979](https://github.com/pipecat-ai/pipecat/pull/6979))
+
+- Fixed `STTService` `text_transforms` not applying to the eager transcript
+  (`EagerTranscriptionFrame`) that `DeepgramFluxSTTService`,
+  `DeepgramFluxSageMakerSTTService` and `CartesiaTurnsSTTService` push with
+  `enable_eager_end_of_turn=True`. Its untransformed text reached the
+  speculative LLM context and RTVI `user-llm-text`, and a transform that
+  changed words made the speculative response miss, so a second inference ran.
+  It is now rewritten with the transforms for a final transcript.
+  (PR [#6984](https://github.com/pipecat-ai/pipecat/pull/6984))
+
+- Deepgram Flux STT now keeps updated turn detection settings when the
+  WebSocket reconnects.
+  (PR [#6988](https://github.com/pipecat-ai/pipecat/pull/6988))
+
+- Fixed the user turn waiting for the STT timeout when `AssemblyAISTTService`
+  (with `vad_force_turn_endpoint=True`) returns an empty final transcript
+  because nothing was said; the turn now ends as soon as the empty final
+  arrives.
+  (PR [#6996](https://github.com/pipecat-ai/pipecat/pull/6996))
+
+- Fixed `AssemblyAISTTService` sometimes ending the session with error 3007 on
+  disconnect: the audio left in its buffer could be shorter than the 20 ms
+  AssemblyAI accepts, and is now padded with silence.
+  (PR [#6996](https://github.com/pipecat-ai/pipecat/pull/6996))
+
+- Fixed `EvalJudge` ignoring `max_tokens` when its explainer explains a whole
+  conversation. That call now gets `max_tokens` when it is larger than the
+  budget sized from the number of verdicts, so an explainer that thinks before
+  answering can be given room to write its reasons.
+  (PR [#6998](https://github.com/pipecat-ai/pipecat/pull/6998))
+
+- Fixed `FunctionFilter` calling its filter function on frames it passes
+  through unfiltered (lifecycle frames, system frames when
+  `filter_system_frames` is off, and frames moving in the other direction).
+  (PR [#6999](https://github.com/pipecat-ai/pipecat/pull/6999))
+
+- Fixed installation failing on Apple Silicon Macs running macOS 15 or earlier
+  when the `rnnoise` extra is included: on macOS, `pyrnnoise` is pinned to
+  0.4.3, the last release whose macOS wheel does not require macOS 26, along
+  with the `audiolab` and `av` versions it works with. Other platforms keep
+  `pyrnnoise` 0.4.5+.
+  (PR [#7000](https://github.com/pipecat-ai/pipecat/pull/7000))
+
+- `SegmentedSTTService` (Whisper, fal, Moonshine and the other segmented STT
+  services) drops audio received while muted with `STTMuteFrame`, as streaming
+  STT services do, instead of transcribing it when the user stops speaking.
+  (PR [#7021](https://github.com/pipecat-ai/pipecat/pull/7021))
+
+- `CartesiaTTSService` records Thai in the assistant transcript and word frames
+  as it was written, instead of one character per word (`ส วั ส ดี`). Each Thai
+  vowel, tone mark and punctuation mark joins the character before it, as in
+  Chinese and Japanese, and the spaces between phrases are kept.
+  (PR [#7027](https://github.com/pipecat-ai/pipecat/pull/7027))
+
+- Word-timestamp TTS services whose words carry their own spacing
+  (`includes_inter_frame_spaces`), such as Chinese and Japanese, keep the
+  spaces the text has in the assistant transcript and in `TTSTextFrame`s,
+  instead of dropping them.
+  (PR [#7027](https://github.com/pipecat-ai/pipecat/pull/7027))
+
+- Fixed `pipecat init` projects using HeyGen video ignoring `HEYGEN_AVATAR_ID`
+  from `.env`: the generated bot passed the literal string `"HEYGEN_AVATAR_ID"`
+  as the avatar ID.
+  (PR [#7028](https://github.com/pipecat-ai/pipecat/pull/7028))
+
+- Fixed `expand_units` leaving the dash of a range and a leading minus sign
+  next to the spoken unit. "5-10km" now reads as "5 to 10 kilometers",
+  "20-25°C" as "20 to 25 degrees Celsius", and "-5°C" as "minus 5 degrees
+  Celsius".
+  (PR [#7031](https://github.com/pipecat-ai/pipecat/pull/7031))
+
+- Fixed `expand_units` reading a rate with spaces around the slash as just the
+  unit before it. "100 km / h" now reads as "100 kilometers per hour" and "9.8
+  m / s" as "9.8 meters per second", matching the compact "km/h" and "m/s"
+  forms.
+  (PR [#7032](https://github.com/pipecat-ai/pipecat/pull/7032))
+
+- Fixed `expand_units` leaving the pound abbreviation `lbs` unexpanded: `10
+  lbs` now reads "10 pounds", like `10 lb`.
+  (PR [#7033](https://github.com/pipecat-ai/pipecat/pull/7033))
+
+- Fixed the last audio chunk of a bot turn playing at half length on a SIP call
+  with two audio channels. The chunk was labelled with `audio_out_channels`
+  instead of the channel count of its audio, so the SIP transport wrote mono
+  TTS audio as if it were already stereo.
+  (PR [#7036](https://github.com/pipecat-ai/pipecat/pull/7036))
+
+- Fixed `expand_currency` leaving the dash of a price range between the spoken
+  amounts. "$10-$20" now reads as "ten dollars to twenty dollars", like a
+  percentage range.
+  (PR [#7039](https://github.com/pipecat-ai/pipecat/pull/7039))
+
+- Fixed the SIP transport going deaf when a call's codec changed in mid-call. A
+  far end that renegotiated the call to another sample rate, such as a
+  softphone resuming a held call on opus instead of PCMU, stopped the bot's
+  audio reader for the rest of the call; sending failed the same way.
+  (PR [#7050](https://github.com/pipecat-ai/pipecat/pull/7050))
+
+- Fixed a tool call staying "in progress" for the rest of the session when the
+  user interrupted the speech before the call, or the call timed out while that
+  speech played. `has_function_calls_in_progress` stayed `True`, so a Pipecat
+  Flows transition waiting for its function calls never ran. The call is now
+  recorded as cancelled, and a timeout runs inference so the LLM learns the
+  call timed out.
+  (PR [#7067](https://github.com/pipecat-ai/pipecat/pull/7067))
+
+- Fixed an interruption replacing a tool call's result with "CANCELLED" when
+  the handler had already reported its final result but was still running, for
+  instance cleaning up. Such a call is no longer cancelled: its handler runs to
+  completion, its result reaches the context, and `on_function_calls_cancelled`
+  doesn't fire for it.
+  (PR [#7067](https://github.com/pipecat-ai/pipecat/pull/7067))
+
+- Fixed `group_parallel_tools` not grouping the tool calls of one LLM response
+  when they finished at different times. The bot could reply twice, or reply
+  before every result was in, whenever a call's result reached the context
+  aggregator before another call of the same response had started. This
+  happened with `run_in_parallel=False`, where `group_parallel_tools`
+  effectively had no effect, and with parallel handlers that answered without
+  yielding. The aggregator now holds inference until every call in the response
+  has settled, whether the calls run at the same time or one after another. It
+  learns which calls belong to the response from the `group_id` that
+  `FunctionCallsStartedFrame` now carries.
+  (PR [#7067](https://github.com/pipecat-ai/pipecat/pull/7067))
+
+- Fixed Daily pinless dial-in with newer `daily-python` versions.
+  `DailyTransport` now reads the SIP endpoint from the `on_dialin_ready` data
+  when it is a mapping, so the caller is no longer left on hold after Daily
+  rejects the `pinlessCallUpdate` request with a 400.
+  (PR [#7079](https://github.com/pipecat-ai/pipecat/pull/7079))
+
+- Fixed eval simulations leaving a bot line that an interruption cut short out
+  of the judged conversation. The persona heard and answered the line, but the
+  judge never saw it.
+  (PR [#7085](https://github.com/pipecat-ai/pipecat/pull/7085))
+
+- Fixed `expand_numbers` reading numbers written with thousand separators digit
+  by digit when they are above `digit_cutoff` (`"5,000 people"` became `"5 0 0
+  0 people"`). A grouped number is a quantity, so it is now read as words;
+  ungrouped numbers above the cutoff are still read digit by digit.
+  (PR [#7089](https://github.com/pipecat-ai/pipecat/pull/7089))
+
+- Fixed observers added to a running `PipelineWorker` with `add_observer()`
+  never being set up. They are now set up with the worker's task manager before
+  they get any event, and adding an observer that is already added has no
+  effect.
+  (PR [#7093](https://github.com/pipecat-ai/pipecat/pull/7093))
+
+- `expand_currency` reads an amount followed by lakh or crore scale words as
+  one amount, so "₹1.5 crore" is spoken as "one point five crore rupees" and
+  "₹2 lakh crore" as "two lakh crore rupees".
+  (PR [#7096](https://github.com/pipecat-ai/pipecat/pull/7096))
+
+- `expand_units` reads plural unit abbreviations ("kgs", "kms", "hrs", "mins",
+  "secs") and bare time abbreviations ("30 sec", "5 min", "2 hr") as their
+  spoken form.
+  (PR [#7097](https://github.com/pipecat-ai/pipecat/pull/7097))
+
+- Fixed `expand_numbers` reading clock times and ratios as separate numbers
+  (`"9:05"` became `"nine:five"`, which TTS speaks as "nine five"). Like a
+  dotted version number, a time or ratio is now left whole for the TTS engine
+  to read.
+  (PR [#7106](https://github.com/pipecat-ai/pipecat/pull/7106))
+
+- Fixed `expand_numbers` and `expand_percentages` leaving the dot in front of a
+  decimal written without a leading zero: ".5" now reads as "zero point five"
+  instead of ".five". `expand_units` writes the zero too, so ".1km" reads as
+  "0.1 kilometers" instead of ".1 kilometer".
+  (PR [#7113](https://github.com/pipecat-ai/pipecat/pull/7113))
+
+- Fixed `expand_currency` leaving an amount written without a leading zero,
+  such as "$.99", unread. It now reads like "$0.99".
+  (PR [#7115](https://github.com/pipecat-ai/pipecat/pull/7115))
+
+- `expand_currency` reads an amount written with the `Rs` code as rupees, so
+  "Rs 500" and "Rs 42.50" are spoken instead of being left as written.
+  (PR [#7122](https://github.com/pipecat-ai/pipecat/pull/7122))
+
+- Fixed `AICFilter` ending the input transport's audio task when the
+  ai-coustics SDK raised during processing (e.g. `ProcessingNotAllowedError`
+  from a license check). The transport now reports the error and passes audio
+  through unfiltered for the rest of the session.
+  (PR [#7133](https://github.com/pipecat-ai/pipecat/pull/7133))
+
+- Fixed `expand_currency` leaving the second amount of a price range unread
+  when the symbol is written once. "$10-20" now reads as "ten dollars to twenty
+  dollars", and "$20-30 million" as "twenty million dollars to thirty million
+  dollars".
+  (PR [#7135](https://github.com/pipecat-ai/pipecat/pull/7135))
+
+- Fixed `KoalaFilter` passing audio through unfiltered after a restart at the
+  right sample rate, when an earlier start had used the wrong one.
+  (PR [#7149](https://github.com/pipecat-ai/pipecat/pull/7149))
+
+- Fixed `KrispVivaFilter` dropping buffered audio, repeating part of the
+  current chunk, and logging a traceback for every chunk when Krisp processing
+  failed. The error is now reported once by the transport, which then passes
+  audio through.
+  (PR [#7149](https://github.com/pipecat-ai/pipecat/pull/7149))
+
+- Turkish text is no longer split into sentences after ordinals (`3. taksit`)
+  or abbreviations such as `Doç.` and `Cad.`, so TTS gets whole sentences
+  instead of fragments like `Kartınızın 3.`. Polish `r.` and `godz.` and
+  Spanish and German ordinal indicators (`º`, `ª`) no longer end a sentence
+  either. These come from updating `sentencex` to 1.0.37.
+  (PR [#7154](https://github.com/pipecat-ai/pipecat/pull/7154))
+
+- Fixed a job's `timeout` being counted twice, once while waiting for its
+  workers to be ready and again for the job, and a job group staying open when
+  its requester was cancelled while the job request was being sent.
+  (PR [#7160](https://github.com/pipecat-ai/pipecat/pull/7160))
+
+- Fixed `expand_numbers` splitting Indian lakh/crore grouped numbers at the
+  first comma (e.g. `1,00,000` now reads as "one hundred thousand" instead of
+  "one,zero").
+  (PR [#7162](https://github.com/pipecat-ai/pipecat/pull/7162))
+
+- Fixed `OLLamaLLMService.run_inference(max_tokens=...)` not limiting the
+  reply. Ollama ignores `max_completion_tokens`, so the cap is now sent as
+  `max_tokens`.
+  (PR [#7191](https://github.com/pipecat-ai/pipecat/pull/7191))
+
+- Fixed doubled bot-track duration when recording stereo bot output with
+  `AudioBufferProcessor`.
+  (PR [#7194](https://github.com/pipecat-ai/pipecat/pull/7194))
+
+- Fixed eval simulations sending a persona reply to the bot after the run had
+  ended.
+  (PR [#7196](https://github.com/pipecat-ai/pipecat/pull/7196))
+
+- Fixed eval simulations failing the bot when the persona's LLM was slow to
+  reply. Waiting on the persona no longer counts as silence: its reply gets 60
+  s, and a reply that never comes ends the run as a harness error.
+  (PR [#7196](https://github.com/pipecat-ai/pipecat/pull/7196))
+
+- Fixed `pipecat init` writing a `server/bot.py` that fails with `SyntaxError:
+  unmatched ')'` when Gemini Vertex Live is the realtime service.
+  (PR [#7197](https://github.com/pipecat-ai/pipecat/pull/7197))
+
+### Security
+
+- Raised the `aiortc` minimum version to `1.17.0`, which hardens SCTP parsing
+  ([aiortc#1516](https://github.com/aiortc/aiortc/pull/1516)).
+  (PR [#7016](https://github.com/pipecat-ai/pipecat/pull/7016))
+
+## [1.17.0] - 2026-11-22
+
+### Added
+
+- Added automatic language identification to `AWSTranscribeSTTService`: set
+  `Settings.language_options` to the languages a user might speak, and each
+  transcription frame carries the language AWS identified.
+  `identify_multiple_languages` identifies the language of each segment, for
+  speakers who switch languages mid-conversation, and `preferred_language`
+  helps AWS identify the most likely language sooner.
+  (PR [#2849](https://github.com/pipecat-ai/pipecat/pull/2849))
+
+- The development runner serves SIP bots: `-t sip` starts the HTTP server with
+  `POST /start` (transport `sip`, the account in `body.sip_client`) and `POST
+  /daily-sip-trunk-webhook`, a local stand-in for Pipecat Cloud's handler of
+  Daily SIP-trunk notifications, which starts a bot on the per-call SIP client
+  each notification carries. `-t sip -d` runs one bot immediately with no
+  server, as `-t sip` did before. `create_transport()` builds the SIP transport
+  from plain runner arguments whose body carries `sip_client` or whose
+  environment holds the account, so a bot writes the same line under the runner
+  and on Pipecat Cloud. `pipecat.runner.sip.configure()` reads the account and
+  its transport from a request body before the environment, and
+  `pipecat.runner.sip.sip_runner_arguments()` is the public conversion from an
+  account to `SIPRunnerArguments`.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- Added `SIPTransport`, a native SIP transport built on
+  [baresip-python](https://pypi.org/project/baresip-python/). It registers a
+  SIP account (or dials through a registration-less trunk), answers dial-in and
+  places dial-out calls with the Daily dial vocabulary (`on_dialin_ready`,
+  `on_dialin_connected`, `on_dialout_answered`, `start_dialout()`,
+  `send_dtmf()`, `sip_refer()`, ...), and supports DTMF in both directions,
+  hold/resume, and VP8 video. The development runner gains `-t sip` (account
+  from `SIP_USER`/`SIP_PASS`/`SIP_DOMAIN`/`SIP_TRANSPORT`). Install with
+  `pipecat-ai[sip]`.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- The SIP transport now accepts raw baresip account parameters via
+  `SIPConnection(extra_params=...)`, each a `"key=value"` string appended
+  verbatim to the SIP address-of-record — the escape hatch for account
+  directives Pipecat does not model. Media-NAT traversal is the common case:
+  `extra_params=("medianat=stun", "stunserver=stun:HOST:PORT")` makes baresip
+  advertise the address a STUN server reports back, which reaches the bot
+  through an endpoint-independent NAT. Behind a symmetric NAT (an AWS NAT
+  Gateway) that address is unreachable, and the call needs either a peer that
+  latches onto the bot's RTP source address or `medianat=turn` with a TURN
+  server. The development runner (`-t sip`) enables STUN by default: when
+  `SIP_EXTRA_PARAMS` is unset it adds `medianat=stun` using `SIP_STUN_SERVER`
+  (default stun.l.google.com). Set `SIP_STUN_SERVER=off` to disable it, or
+  `SIP_EXTRA_PARAMS` to override.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- Added Daily SIP client provisioning to `DailyRESTHelper`:
+  `create_sip_client()`, `list_sip_clients()`, `get_sip_client()`,
+  `delete_sip_client()`, and `rotate_sip_client_password()` wrap Daily's
+  `/sip-clients` REST API, which provisions plain SIP credentials on your Daily
+  domain that any SIP user agent — a `SIPTransport` bot included — can register
+  with to receive and place calls directly, with no Daily room in the path.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- The SIP runner reads `SIP_NET_INTERFACE` to restrict the stack to one local
+  interface — `127.0.0.1` for a registrar on loopback, or one address of a
+  multi-homed host.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- The SIP transport now surfaces the native stack's logs in Pipecat's log
+  output (bridged from baresip-python's `baresip.*` loggers) and exposes
+  debugging knobs: `SIPConnection(native_log_level=..., sip_trace=...)`, where
+  `sip_trace` logs every SIP message verbatim — the tool for signaling and
+  SDP/media-path debugging. With the development runner, set
+  `SIP_NATIVE_LOG_LEVEL` and `SIP_TRACE=1`.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- The SIP transport can now perform an attended transfer with
+  `SIPTransport.sip_attended_transfer({"toEndPoint": "sip:..."})`: it dials the
+  target on a consult leg, waits for it to answer, then sends a REFER with a
+  Replaces header so the two peers connect directly and the bot's legs close
+  (the active call's close is reported with reason `"transferred"`). Like
+  `sip_refer()`, this is REFER-based and needs a peer that processes REFER — a
+  SIP PBX or registrar (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN
+  trunk.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- The development runner's `-t sip` mode no longer requires a configured SIP
+  account: without `SIP_USER`/`SIP_DOMAIN`, it provisions a temporary SIP
+  client on your Daily domain (`DAILY_API_KEY`), prints the dialable URI, and
+  deletes the client when the bot exits. `pipecat.runner.sip.configure()`
+  offers the same account-or-ephemeral-client resolution to application code.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- The SIP transport's receive jitter buffer is configurable:
+  `SIPConnection(jitter_buffer_mode=..., jitter_buffer_ms=(min, max))`, or
+  `SIP_JITTER_BUFFER=off|fixed:MIN-MAX|adaptive:MIN-MAX` with the development
+  runner. The buffer holds media before the transport reads it, so its size is
+  turn latency: a fixed buffer costs exactly its minimum on every packet and
+  returns to it after any disturbance, while an adaptive one widens under
+  jitter and does not narrow again for the rest of the call. The stack's own
+  setting, a fixed 100–200 ms, remains available as `fixed:100-200`.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- Added a `vad_force_turn_endpoint` argument to `DeepgramFluxSTTService` and
+  `DeepgramFluxSageMakerSTTService`. It defaults to `False`, where Flux decides
+  when user turns end. `True` hands that decision to the pipeline's own user
+  turn strategies — a smart-turn analyzer, an LLM completion gate, or anything
+  else — while local VAD asks Flux to finalize each segment via `ForceEndTurn`.
+  Setting `eot_threshold=1.0` alongside it stops Flux finalizing on its own
+  confidence as well. The service also exposes `force_end_turn()` for
+  finalizing on other signals, such as a push-to-talk release.
+  (PR [#5584](https://github.com/pipecat-ai/pipecat/pull/5584))
+
+- Added `traced_realtime_llm`, a class decorator in
+  `pipecat.utils.tracing.service_decorators` that traces a realtime LLM
+  service's replies and function calls from the frames it pushes, so a service
+  needs no tracing code of its own.
+  (PR [#6258](https://github.com/pipecat-ai/pipecat/pull/6258))
+
+- Added `RimeRealtimeLLMService` for Rime Prism speech-to-speech conversations,
+  with tools (including intermediate results), runtime settings updates such as
+  handoffs, Prism tool fillers, speech speed, interruption rules (a minimum
+  word count, interrupting phrases, and acknowledgment phrases that don't
+  interrupt), token usage metrics, and optional audio discard. To ask for a
+  reply mid-conversation, use `LLMMessagesAppendFrame` with `run_llm=True`.
+  Install it with the `rime` extra.
+  (PR [#6370](https://github.com/pipecat-ai/pipecat/pull/6370))
+
+- `TTSService.add_word_timestamps()` accepts `(word, start, end)` tuples as
+  well as `(word, start)` pairs. A TTS service that reports where each word
+  ends lets the next context's words start where its words end, instead of
+  where its last word starts.
+  (PR [#6529](https://github.com/pipecat-ai/pipecat/pull/6529))
+
+- `LLMWorker`, `LLMContextWorker`, `UIWorker` and `BackendLLMWorker` now
+  forward extra keyword arguments to `PipelineWorker`, so an LLM worker can
+  take `enable_tracing`, `conversation_id`, `additional_span_attributes`,
+  `observers` and the other `PipelineWorker` options. `params` and
+  `idle_timeout_secs` keep their defaults (metrics and usage metrics on, no
+  idle timeout) unless given.
+  (PR [#6582](https://github.com/pipecat-ai/pipecat/pull/6582))
+
+- Added LLM extensions: pluggable features or behaviors of an LLM service.
+  `BaseLLMExtension` (`pipecat.services.base_llm_extension`) is the base class,
+  and each extension lives with its feature. An extension can do any of these:
+    - add to the service's system instruction, after the application's prompt;
+    - watch every frame the service processes, before the service handles it;
+    - filter every frame the service pushes: hold it back, drop it, or add
+      frames;
+    - push frames of its own;
+    - add built-in tools, which `builtin_tools()` returns as `LLMExtensionTool`s
+      given the tools registered with the service, and which the service
+      advertises on every inference and withdraws as the registry changes.
+
+    Extensions wrap the service the way middleware wraps a handler: as the
+  layers of an onion, with the service at the center. `order` places an
+  extension among the layers: one with a lower order sits "closer" to the
+  service, one with a higher order "farther" from it. An incoming frame goes
+  through the layers from the outside in, and an outgoing frame goes through
+  them from the inside out. A frame an extension pushes goes through the
+  extensions "farther" from the service than it, then leaves the service. To an
+  extension, everything inside its layer is "the service", which gives its
+  author two guarantees: `filter_push_frame()` sees every frame pushed from
+  inside the layer, and `process_frame()` sees an incoming frame before
+  `filter_push_frame()` sees anything produced in reaction to it.
+
+    An application attaches its extensions in the service's settings,
+  `LLMService(settings=...Settings(extensions=[...]))`; a component that has
+  the service in hand with `LLMService.add_extension()`; and a settings update
+  with `LLMSettings(extensions=[...])`, which adds to the extensions held. An
+  entry is an extension, for the one service the settings are for, or a
+  callable that builds one for each service the update reaches: an update
+  marked `reach_inactive_services` reaches every LLM behind an `LLMSwitcher`,
+  and an extension belongs to one service, which refuses one that another has.
+  (PR [#6585](https://github.com/pipecat-ai/pipecat/pull/6585))
+
+- Added "user waiting" alongside "user idle", distinguishing two types of
+  silence after the bot's turn: user idle, when no background work is in
+  progress, and user waiting, when the bot is still performing asynchronous
+  background work.
+    - `BackgroundWorkStartedFrame` and `BackgroundWorkFinishedFrame`, broadcast
+      to bookend background work that doesn't block the
+      conversation. `LLMService` broadcasts them around an asynchronous function
+      call (`cancel_on_interruption=False`), and `BackendConnector` around the
+      work an `LLMWithBackend` backend has in flight. A component that
+      dispatches other such work, like a job to another worker, should broadcast
+      the same pair, keyed by `work_id`.
+    - `user_waiting_timeout` on `LLMUserAggregatorParams` and
+      `UserTurnProcessor`, with the `on_user_waiting` event: how long the
+      conversation stays quiet, with background work in progress, before the
+      user counts as waiting. 0, the default, turns it off.
+    - `UserTurnIdleFrame` and `UserWaitingFrame`, broadcast with the
+      `on_user_turn_idle` and `on_user_waiting` events, so a processor can act
+      on either silence. Each carries `quiet_secs`, how long nothing has been
+      said.
+    - `UserWaitingTimeoutUpdateFrame`, which sets the waiting timeout at runtime
+      the way `UserIdleTimeoutUpdateFrame` sets the idle one.
+    - An `LLMMarkerResponseFrame` of kind `silent`, reporting a reply the LLM
+      left unspoken, starts the idle or waiting timer over the way the bot
+      speaking does, so the next interval gets a fresh decision.
+  (PR [#6587](https://github.com/pipecat-ai/pipecat/pull/6587))
+
+- Added `WaitReassuranceLLMExtension`, an LLM extension that keeps the
+  conversation from going silent while the user waits on long-running
+  background work: an asynchronous function call
+  (`cancel_on_interruption=False`), or work delegated to an `LLMWithBackend`
+  backend. Attached with
+  `LLMService(extensions=[WaitReassuranceLLMExtension()])` on a text LLM:
+    - it adds its `instruction` to the LLM's system instruction, and sets the
+      user aggregator's waiting timeout to its `interval_secs`;
+    - once nothing has been said for that long with work in flight, it appends a
+      short developer `prompt` to the conversation and runs the LLM, which says
+      one short sentence in its own words, shaped by what the user asked for, or
+      answers with the `silent_mark` to say nothing;
+    - a reply opening with the mark is dropped before anything downstream or any
+      observer sees it, nothing is recorded in the context, and the decision is
+      broadcast as an `LLMMarkerResponseFrame` of kind `silent`, on which the
+      user aggregator starts the interval over. The RTVI observer sends it as
+      `bot-llm-marker` to clients that asked for marker reports, and a scripted
+      eval asserts it with `event: llm_marker` and `marker: silent`.
+  (PR [#6588](https://github.com/pipecat-ai/pipecat/pull/6588))
+
+- Added support for `allow_continue: false` on each expectation in a scripted
+  eval. Setting it forces the judge to consider a reply as final—as the thing
+  that needs to be judged—rather than skipping it.
+  (PR [#6588](https://github.com/pipecat-ai/pipecat/pull/6588))
+
+- Added `AsyncToolLLMExtension`, the LLM extension every `LLMService` has,
+  which teaches the model about its asynchronous tools: it adds the async-tool
+  guidance to the system instruction while an asynchronous tool is registered,
+  and a `cancel_<name>` built-in tool for each tool registered with
+  `cancellable_by_llm=True`, so the model can drop work whose result is no
+  longer wanted. The cancel tool's handler acts on the calls in flight through
+  the new `LLMService.running_function_calls()` and `cancel_function_call()`,
+  which any tool handler can use.
+  (PR [#6590](https://github.com/pipecat-ai/pipecat/pull/6590))
+
+- Added AssemblyAI's Universal-3.7 models. `assemblyai-stt-3-7-realtime-agent`
+  is a supported `AssemblyAISTTService` model and is recognized as part of the
+  Universal-3 Pro family, so every U3 Pro feature (built-in turn detection,
+  prompting, continuous partials, `interruption_delay`, context carryover,
+  `language_codes`, and voice focus) applies to it. `assemblyai-stt-3-7` is a
+  supported `AssemblyAISyncSTTService` model. `assemblyai-stt-3-7-realtime` is
+  not for voice agents; it's designed for note takers and ambient/listening use
+  cases. `universal-3-6-pro` stays the default for both services until official
+  release.
+  (PR [#6752](https://github.com/pipecat-ai/pipecat/pull/6752))
+
+- Added `EagerEndOfTurnSTTServiceMixin.eager_user_turn_strategies()`, which
+  returns the eager end-of-turn strategies while eager end of turn is on and
+  `None` otherwise. With it off, the service chooses its own recommendation, so
+  a service using the mixin can also be configured for pipeline-driven turns.
+  (PR [#6773](https://github.com/pipecat-ai/pipecat/pull/6773))
+
+- Added `EvalSessionParams.audio_support_check`. With `when_advertised`, an
+  audio eval run is refused as `audio_unsupported` when the bot's `bot-ready`
+  reports its transport is off for audio the run uses (`audio_in_enabled` or
+  `audio_out_enabled`), instead of failing after its turn budget as if the bot
+  had ignored the caller. Off by default.
+  (PR [#6781](https://github.com/pipecat-ai/pipecat/pull/6781))
+
+- Added `RTVIClientTransport.bot_capabilities`, the `BotCapabilities` the bot
+  reported in `bot-ready`, or `None` when it reported none.
+  (PR [#6781](https://github.com/pipecat-ai/pipecat/pull/6781))
+
+- Added `EvalSimulationResult.failure_kind`, the kind of failure that ended a
+  simulation run (`connect_failed`, `error`, `audio_unsupported`, ...), so a
+  caller can tell a bot that refused the connection from a failed harness
+  service. `pipecat eval suite` saves it in `results.jsonl` as `failure_kind`.
+  (PR [#6795](https://github.com/pipecat-ai/pipecat/pull/6795))
+
+- Added `DeepgramSegmentedSTTService`, a segmented speech-to-text service
+  backed by Deepgram's pre-recorded API: pipeline VAD segments the audio and
+  each segment is transcribed in one HTTP request, with no WebSocket connection
+  to keep alive. It takes an `aiohttp_session`, and `base_url` selects a
+  regional or self-hosted endpoint.
+
+  `Settings` takes the settings Deepgram's streaming and pre-recorded APIs
+  share (`model`, `language`, `keyterm`, `smart_format`, `diarize`,
+  `speaker_format`, ...), plus `detect_language` and `filler_words`; any other
+  pre-recorded query parameter can be passed through `extra`. With
+  `detect_language`, each transcript carries the language Deepgram detected.
+  With `diarize=True`, each speaker run of a segment is its own
+  `TranscriptionFrame` with a `speaker`, and `diarize_model` (default
+  `"latest"`) selects Deepgram's diarization model.
+  (PR [#6798](https://github.com/pipecat-ai/pipecat/pull/6798))
+
+- Added a machine-readable specification of the RTVI protocol: an AsyncAPI 3.0
+  document for each protocol version, shipped in the package at
+  `pipecat/processors/frameworks/rtvi/spec/<version>/rtvi.asyncapi.json`. It
+  lists every message a client sends and the server sends, with each field's
+  schema and description, an example, the setting that turns the message on,
+  the lowest client version that receives it, and the rules the server follows
+  across messages, such as which message answers which. Client libraries can
+  generate their protocol code from it, and anyone can build an RTVI client or
+  server from it. The [RTVI
+  reference](https://docs.pipecat.ai/api-reference/standards/rtvi/latest) is
+  generated from it.
+  (PR [#6800](https://github.com/pipecat-ai/pipecat/pull/6800))
+
+- Added a `log_level` argument to `GradiumSTTService` and `GradiumTTSService`.
+  When set (`"debug"`, `"info"`, `"warning"` or `"error"`), the Gradium server
+  reports problems with the session's setup, such as an unknown or deprecated
+  setting, and the services log them at their own level. Off by default.
+  (PR [#6829](https://github.com/pipecat-ai/pipecat/pull/6829))
+
+- Eval scenarios can expect a `metrics` event, the bot's RTVI metrics report,
+  filtered by `metric:` (`ttfb`, `processing`, `tokens`, ...) and by
+  `processor:`, text the measuring processor's name must contain. Every
+  scripted and simulated eval result also carries `bot_metrics`, each metrics
+  report the bot sent during the run with its time, and `pipecat eval suite`
+  writes it to `results.jsonl` for passed and failed runs alike.
+  (PR [#6835](https://github.com/pipecat-ai/pipecat/pull/6835))
+
+- Eval scenarios can expect a `server_message` event, the data a bot pushes in
+  an `RTVIServerMessageFrame`. Its text is the data as JSON, so
+  `text_contains:` and the other content checks read it, and a matched
+  expectation records it in the run's result.
+  (PR [#6835](https://github.com/pipecat-ai/pipecat/pull/6835))
+
+- Added `ZoomAIHttpTTSService`, text-to-speech with the Zoom AI Services
+  Text-to-Speech API. Install it with `pipecat-ai[zoom-ai]`. `pipecat init`
+  offers it as "Zoom AI".
+    - Each sentence is one HTTPS request, and its audio streams back in the
+      response. The API returns 44.1 kHz audio, which is resampled to the
+      pipeline's output rate.
+    - `Settings.voice` picks one of ten voices (default `jenna`);
+      `Settings.speed` and `Settings.volume` set the rate and volume.
+  (PR [#6836](https://github.com/pipecat-ai/pipecat/pull/6836))
+
+- Added `TranscriptionFinalizedFrame`, which an STT service pushes when it
+  confirms a finalization that has no text left to carry: the transcripts
+  before it are complete, as `finalized=True` on a `TranscriptionFrame` would
+  say. The user turn stop strategies (turn analyzer, speech timeout, classifier
+  and external) treat it as a finalized transcript. STT services push it with
+  `STTService._push_transcription_finalized()` after `confirm_finalize()`.
+  (PR [#6840](https://github.com/pipecat-ai/pipecat/pull/6840))
+
+- Added support for up to six language hints in `CartesiaTurnsSTTService` and
+  included the detected language on eager and final transcription frames.
+  (PR [#6861](https://github.com/pipecat-ai/pipecat/pull/6861))
+
+- Added an `on_pipeline_flushed` event to `PipelineWorker`, called when a flush
+  has finished its trip through the pipeline.
+  (PR [#6883](https://github.com/pipecat-ai/pipecat/pull/6883))
+
+- Added a `probe` argument to `PipelineWorker.flush_pipeline()` to pass your
+  own `PipelineFlushFrame` and know its `flush_id` before the flush starts.
+  (PR [#6883](https://github.com/pipecat-ai/pipecat/pull/6883))
+
+- Added an optional `metadata` mapping to Flows nodes and functions.
+  (PR [#6908](https://github.com/pipecat-ai/pipecat/pull/6908))
+
+- `FlowManager` now tells an RTVI client each time the flow enters a node.
+  (PR [#6909](https://github.com/pipecat-ai/pipecat/pull/6909))
+
+- Added an `on_node_entered` event to `FlowManager`, called with a
+  `NodeEntered` each time the flow enters a node.
+  (PR [#6909](https://github.com/pipecat-ai/pipecat/pull/6909))
+
+- Added subflows to `FlowConfig`: a set of nodes written once under `flows` and
+  run by any node that names it as its `flow`.
+  (PR [#6910](https://github.com/pipecat-ai/pipecat/pull/6910))
+
+- Added `text_transforms` to `STTService`, with `add_text_transformer()` and
+  `remove_text_transformer()`, as on `TTSService` and `LLMTextProcessor`. Each
+  transcript is rewritten before the service pushes it, so the context,
+  observers such as the RTVI client transcript, and the STT tracing span see
+  only the rewritten text: for example, to redact card numbers a caller reads
+  out. A transform sees a final transcript as `TranscriptionType.FINAL` and an
+  interim one as `TranscriptionType.INTERIM`. A transcription whose text a
+  transform changed loses its `result`.
+  (PR [#6916](https://github.com/pipecat-ai/pipecat/pull/6916))
+
+- Added `ZoomDecisionsClassifier` in
+  `pipecat.classifiers.zoom.decisions.classifier`, a classifier backed by the
+  Zoom Decisions API (`zoom-decisions` or `zoom-decisions-pro`) that can also
+  see images. Install it with `pipecat-ai[zoom-ai]`.
+    - `evals.judges.zoom_classifier` judges evals with it, and `--zoom` runs
+      the `features-classifiers` examples against it.
+  (PR [#6919](https://github.com/pipecat-ai/pipecat/pull/6919))
+
+- Added the RTVI `flow-node-entered` message, which tells a client each time a
+  Pipecat Flows conversation enters a node, so a client UI can follow the flow.
+  Its data is the node, the node the flow left, the function that moved it
+  there, their metadata and, for a node of a subflow, the node that runs the
+  subflow. Clients of RTVI protocol 2.4.0 or later receive it, and the RTVI
+  protocol version is now 2.4.0. In the pipeline it is an
+  `RTVIFlowNodeEnteredFrame`.
+  (PR [#6920](https://github.com/pipecat-ai/pipecat/pull/6920))
+
+- Eval scenarios can expect a `flow_node` event, sent each time a Pipecat Flows
+  bot enters a node. Its text is the node's name, so `text_matches:` and the
+  other content checks read it, and its data is the `flow-node-entered`
+  message's.
+  (PR [#6920](https://github.com/pipecat-ai/pipecat/pull/6920))
+
+### Changed
+
+- The SIP transport now requires baresip-python 0.6.0, in which native log
+  lines, SIP event callbacks, and the notices the stack's own threads log carry
+  the context the runtime was started in. A host that tags its logs per session
+  (Pipecat Cloud among them) keeps that tag on the SIP lines instead of losing
+  it on the stack's threads.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- The SIP transport's receive jitter buffer now defaults to a fixed 40–60 ms
+  instead of the stack's fixed 100–200 ms: 60 ms less turn latency on every SIP
+  call, with 40 ms of arrival-jitter tolerance — more than ten times what a
+  datacentre SIP path shows — and full recovery after any disturbance. Bots
+  that want the previous behaviour pass
+  `SIPConnection(jitter_buffer_mode="fixed", jitter_buffer_ms=(100, 200))`, or
+  set `SIP_JITTER_BUFFER=fixed:100-200` with the development runner.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- ⚠️ Realtime (speech-to-speech) LLM services emit different tracing spans, and
+  `llm_response` has a new meaning: it covers a whole reply instead of one
+  message handler. Applies to `GeminiLiveLLMService`,
+  `GeminiLiveVertexLLMService`, `OpenAIRealtimeLLMService`,
+  `AzureRealtimeLLMService`, `AzureVoiceLiveLLMService`,
+  `AWSNovaSonicLLMService`, `GrokRealtimeLLMService`,
+  `InworldRealtimeLLMService` and `UltravoxRealtimeLLMService`;
+  `OpenAILiveLLMService` is not traced this way.
+    - `llm_response`: one span per reply, nested inside the `turn` span, from
+      the end of the user's speech to the end of the reply (or the user's speech
+      onset when interrupted). Attributes: `input` (the user's transcript),
+      `output` (the reply text), `input_modality`, `output_modality`,
+      `gen_ai.output.type`, TTFB (`metrics.ttfb` and
+      `gen_ai.response.time_to_first_chunk`), token usage including the audio
+      breakdown, and `llm.interrupted`.
+    - `llm_tool_call`: one span per function call, beside `llm_response`, with
+      `gen_ai.operation.name=execute_tool`, `gen_ai.tool.name`,
+      `gen_ai.tool.call.id`, `gen_ai.tool.call.arguments` and
+      `gen_ai.tool.call.result`. These replace the `tool.*` attributes of Gemini
+      Live's `llm_tool_call` span.
+    - `stt`: removed.
+    - `llm_request` (OpenAI Realtime) and `llm_tool_result` (Gemini Live):
+      removed.
+    - `llm_setup`: unchanged.
+  (PR [#6258](https://github.com/pipecat-ai/pipecat/pull/6258))
+
+- The `rime` extra now requires `rimelabs-sdk` 0.1.0a31. `RimeSTTService`
+  reports a refusal for exhausted credits with the `QUOTA` error category and
+  stays usable, so it recovers once credits are added.
+  (PR [#6370](https://github.com/pipecat-ai/pipecat/pull/6370))
+
+- `SarvamTTSService` error messages include the Sarvam request ID when Sarvam
+  sends one, and the request ID is no longer logged at TRACE level on every
+  audio chunk.
+  (PR [#6381](https://github.com/pipecat-ai/pipecat/pull/6381))
+
+- `ElevenLabsTTSService` no longer holds incoming frames until a turn's audio
+  has played. Contexts now synthesize concurrently on one socket, as with
+  `CartesiaTTSService`, so several `TTSSpeakFrame`s pushed at once or
+  back-to-back turns start synthesizing right away, and their audio still plays
+  in order. Pass `pause_frame_processing=True` to hold frames as before.
+  (PR [#6529](https://github.com/pipecat-ai/pipecat/pull/6529))
+
+- Turn completion in the LLM is now `LLMTurnCompletionLLMExtension`
+  (`pipecat.turns.user_stop.llm_turn_completion`), which
+  `FilterIncompleteUserTurnStrategies` installs over a settings update, and
+  which reads the marker opening each response and contributes the
+  turn-completion instructions. `UserTurnCompletionLLMServiceMixin` is removed,
+  and `UserTurnCompletionConfig` and the markers now live in
+  `pipecat.turns.user_turn_completion`. A settings update that sets the
+  deprecated `LLMSettings.filter_incomplete_user_turns` or
+  `user_turn_completion_config` now warns, and installs or configures the
+  extension.
+  (PR [#6585](https://github.com/pipecat-ai/pipecat/pull/6585))
+
+- `LLMWithBackend` now installs its frontend's half of the pairing, the pairing
+  instruction and the `delegate` tool, as a `BackendPairingLLMExtension` on the
+  frontend, an LLM extension the composite builds from its `BackendConnector`.
+  (PR [#6591](https://github.com/pipecat-ai/pipecat/pull/6591))
+
+- `UIWorker` now installs its LLM's half of reading the screen, the
+  `<ui_state>` wire-format guide and the snapshot appended before each
+  inference that answers a user turn, as a `UIStateLLMExtension` on the LLM.
+  What the model is told and when the snapshot is appended are unchanged.
+  (PR [#6592](https://github.com/pipecat-ai/pipecat/pull/6592))
+
+- Lowered the `MOQParams.audio_out_max_buffer_ms` default from 25000 to 2000.
+  The browser player plays whatever is in flight at 1x, so the cap bounds how
+  long a cancelled utterance keeps playing after an interruption; raise it for
+  more network-stall smoothing at the cost of barge-in overhang.
+  (PR [#6627](https://github.com/pipecat-ai/pipecat/pull/6627))
+
+- MoQ `on_client_connected` and `on_client_disconnected` handlers now receive
+  the client (`{"id": peer_id}`) as a second argument, matching the other
+  transports. A handler written as `(transport)` alone still fires, with a
+  deprecation warning; the one-argument form will be removed in 2.0.0.
+  (PR [#6627](https://github.com/pipecat-ai/pipecat/pull/6627))
+
+- ⚠️ In realtime mode, `LLMUserAggregator` passes an `LLMMessagesAppendFrame`
+  on to the realtime service, and `LLMAssistantAggregator` adds its messages to
+  the context. A processor between the two aggregators now sees the
+  `LLMMessagesAppendFrame`, where it used to see an `LLMContextFrame`
+  travelling downstream with the messages already in the context.
+  (PR [#6777](https://github.com/pipecat-ai/pipecat/pull/6777))
+
+- ⚠️ When using Gemini Live without context aggregators in your pipeline, you
+  can no longer start a conversation with just an `LLMMessagesAppendFrame`;
+  push an `LLMContextFrame` instead. With aggregators, an opening
+  `LLMMessagesAppendFrame` works as before.
+  (PR [#6777](https://github.com/pipecat-ai/pipecat/pull/6777))
+
+- `AssemblyAISTTService` now defaults to `assemblyai-stt-3-7-realtime-agent`,
+  AssemblyAI's Universal-3.7 voice-agent model. The deprecated
+  `AssemblyAIConnectionParams` defaults `speech_model` to the same model.
+  `universal-3-6-pro` remains supported; to keep using it, pass
+  `AssemblyAISTTService.Settings(model="universal-3-6-pro")`.
+  `AssemblyAISyncSTTService` still defaults to `universal-3-6-pro`.
+  (PR [#6778](https://github.com/pipecat-ai/pipecat/pull/6778))
+
+- A scripted eval turn's `pause_ms:` silences can now total at most 60 seconds
+  (`MAX_TURN_PAUSE_MS`). A scenario file with a turn that pauses longer fails
+  to load with an error naming the turn and its total.
+  (PR [#6791](https://github.com/pipecat-ai/pipecat/pull/6791))
+
+- ⚠️ `pipecat eval` requires the STT that transcribes the bot's speech to be a
+  `SegmentedSTTService`, such as the built-in `moonshine` and `whisper` or
+  `DeepgramSegmentedSTTService`. A `judge.transcription.factory`, or a
+  `bot_stt=` passed in code, that isn't a `SegmentedSTTService` now fails the
+  run with a `ValueError` before it connects, since only a segmented STT's
+  transcripts tell the speech the user talked over from the bot's reply; with a
+  streaming STT, that speech could be scored as the reply.
+  (PR [#6809](https://github.com/pipecat-ai/pipecat/pull/6809))
+
+- With an audio judge, a simulation's `measure: latency` metric now ends when
+  the bot starts speaking (`bot_started_speaking`), not at its first
+  spoken-word report (`tts_response`). How much lower audio-judged latencies
+  come out depends on the bot's TTS: about 0.1 s with one that reports word
+  timestamps, such as Cartesia, and up to the length of the first sentence with
+  an HTTP TTS that doesn't, such as Deepgram's or OpenAI's, so bounds tuned on
+  the old values may need tightening. For a spoken caller, latency starts when
+  the bot reports the caller stopped, so it leaves out the bot's end-of-turn
+  wait and isn't voice-to-voice latency. The metric's reason now names both
+  ends.
+  (PR [#6810](https://github.com/pipecat-ai/pipecat/pull/6810))
+
+- `pipecat-ai[hume]` no longer installs the `hume` SDK, which Hume has yanked
+  from PyPI. The extra installs only what `HumeAudioClassifier` needs.
+  (PR [#6873](https://github.com/pipecat-ai/pipecat/pull/6873))
+
+- `!include` in YAML flow configs and eval scenario files now raises an error
+  for a file that includes itself.
+  (PR [#6910](https://github.com/pipecat-ai/pipecat/pull/6910))
+
+- ⚠️ `RTVIClientSerializer` hands every RTVI message from the bot to the
+  pipeline as an `InputTransportMessageFrame`, instead of turning the bot's
+  reports into the client pipeline's own frames (`BotStartedSpeakingFrame`,
+  `InterruptionFrame`, `LLMTextFrame`, `TTSTextFrame`, the function call frames
+  and `TranscriptionFrame`). In the client's pipeline those frames are about
+  its own output. Kept as one kind of frame, the bot's messages also arrive in
+  the order the bot sent them. `RTVIClientTransport` hands them to the pipeline
+  downstream only, so a `PipelineWorker`'s own `RTVIProcessor`, ahead of the
+  pipeline, never takes them for a client's messages. The eval harness maps
+  them to the same scenario events as before.
+  (PR [#6923](https://github.com/pipecat-ai/pipecat/pull/6923))
+
+### Deprecated
+
+- Deprecated the module `pipecat.turns.user_turn_completion_mixin`. Use
+  `pipecat.turns.user_turn_completion` instead, where
+  `UserTurnCompletionConfig`, the markers and the prompts now live. Will be
+  removed in 2.0.0.
+  (PR [#6585](https://github.com/pipecat-ai/pipecat/pull/6585))
+
+- `EagerEndOfTurnSTTServiceMixin.recommended_user_turn_strategies()` is
+  deprecated and will be removed in 2.0.0, since with eager end of turn off it
+  assumes the provider drives turns. Use `eager_user_turn_strategies()`, and
+  have the service recommend its own strategies when it returns `None`.
+  (PR [#6773](https://github.com/pipecat-ai/pipecat/pull/6773))
+
+- The `BotTTSAudioMessage` RTVI model and its `AudioMessageData` are deprecated
+  and will be removed in 2.0.0, with no replacement. The server never sends the
+  `bot-tts-audio` message: the bot's audio reaches the client through the
+  transport.
+  (PR [#6800](https://github.com/pipecat-ai/pipecat/pull/6800))
+
+- The `bot-transcription` RTVI message and its `BotTranscriptionMessage` model
+  are deprecated and will be removed in 2.0.0. Use `bot-output` instead, which
+  carries the same sentences along with whether and how far the bot has spoken
+  them. The RTVI specification now marks the message deprecated.
+  (PR [#6800](https://github.com/pipecat-ai/pipecat/pull/6800))
+
+- Deprecated `InceptionLLMService` with no replacement. Inception stops serving
+  the Mercury API after December 28, 2026; the service will be removed in the
+  first release after that date, and no later than 2.0.0.
+  (PR [#6821](https://github.com/pipecat-ai/pipecat/pull/6821))
+
+- Passing `timeout` positionally to `PipelineWorker.flush_pipeline()` is
+  deprecated and will be removed in 2.0.0. Use `flush_pipeline(timeout=...)`
+  instead.
+  (PR [#6883](https://github.com/pipecat-ai/pipecat/pull/6883))
+
+### Removed
+
+- ⚠️ Removed `HumeTTSService`. Hume has shut down its TTS API, so the service
+  can no longer synthesize speech.
+  (PR [#6873](https://github.com/pipecat-ai/pipecat/pull/6873))
+
+- Removed `EvalEventStream.frame_to_event()`. Use `rtvi_message_to_event()`,
+  which takes the bot's RTVI message instead of the frame carrying it.
+  (PR [#6923](https://github.com/pipecat-ai/pipecat/pull/6923))
+
+- Removed `EvalFunctionCallCancelFrame` from `pipecat.evals.serializer`. The
+  eval harness receives the bot's function calls as raw messages, which keep
+  their order without it.
+  (PR [#6923](https://github.com/pipecat-ai/pipecat/pull/6923))
+
+### Fixed
+
+- The SIP transport now unregisters its account when the last connection on it
+  disconnects. Closing a bot no longer leaves a binding at the registrar that
+  keeps forwarding calls to it until the registration expires.
+  (PR [#5583](https://github.com/pipecat-ai/pipecat/pull/5583))
+
+- Fixed `stt` spans of `GeminiLiveLLMService` and `OpenAIRealtimeLLMService`
+  outlasting their parent `turn` span by several seconds, carrying
+  `stt.incomplete=true`, and the last one of a conversation never being
+  exported. Gemini's user transcript arrives after the turn's
+  `UserStoppedSpeakingFrame` and is never finalized, so the span stayed open
+  until the next turn. Realtime services no longer emit `stt` spans at all: see
+  the `llm_response` change below.
+  (PR [#6258](https://github.com/pipecat-ai/pipecat/pull/6258))
+
+- Fixed the MoQ transport ending the call instead of redialing when the peer's
+  subscription errored on a session that is still up, which is what a peer that
+  left uncleanly mid-group looks like.
+  (PR [#6455](https://github.com/pipecat-ai/pipecat/pull/6455))
+
+- Fixed the MoQ transport's session-ending marker being published only after
+  the full teardown (an in-flight LLM/TTS turn plus up to
+  audio_out_max_buffer_ms of audio drain), leaving the browser on a call that
+  was already over; it now goes out on the first holder release, before the
+  drain.
+  (PR [#6466](https://github.com/pipecat-ai/pipecat/pull/6466))
+
+- Fixed word timestamps running ahead of the audio for a TTS context that
+  starts while the one before it is still playing, such as several
+  `TTSSpeakFrame`s pushed at once or back-to-back turns. Word highlighting ran
+  more than half a second further ahead of speech with each later context. A
+  context's words now start where the previous context's words end, for
+  services that report word ends: `ElevenLabsTTSService`,
+  `ElevenLabsDialogueTTSService` and `CartesiaTTSService`.
+  (PR [#6529](https://github.com/pipecat-ai/pipecat/pull/6529))
+
+- Fixed the user idle timeout firing while an asynchronous function call or an
+  `LLMWithBackend` backend works on the user's behalf. The user idle timeout is
+  for a user who is not waiting on any background work; the new user waiting
+  timeout covers one who is.
+  (PR [#6587](https://github.com/pipecat-ai/pipecat/pull/6587))
+
+- Fixed the user idle timeout firing while a function call was still running.
+  The result of a call the idle controller had not seen start, such as a cancel
+  tool's own call (`cancellable_by_llm=True`), counted as the end of one in
+  progress.
+  (PR [#6587](https://github.com/pipecat-ai/pipecat/pull/6587))
+
+- Fixed MoQ bot audio playing progressively later each turn and eventually
+  cutting out. The published presentation timeline now tracks wall-clock across
+  the silences between turns; previously it advanced only by audio duration, so
+  playback fell behind by the sum of every gap and the browser player started
+  dropping audio once the backlog passed its buffer ceiling (~30s).
+  (PR [#6627](https://github.com/pipecat-ai/pipecat/pull/6627))
+
+- Interrupting a MoQ bot now silences it within the write-ahead cap (2s by
+  default) instead of the bot talking on until its next reply. On interruption
+  the transport publishes an epoch discontinuity, carried by a short silence
+  frame, so the browser player drops the cancelled utterance's buffered audio;
+  the unplayed remainder of uninterruptible audio is re-published after the
+  cut, so a protected announcement plays through.
+  (PR [#6627](https://github.com/pipecat-ai/pipecat/pull/6627))
+
+- Fixed `RTVIObserver` and `SpeakingObserver` reporting each VAD speech start
+  and stop twice when the VAD runs in `LLMUserAggregator`
+  (`LLMUserAggregatorParams(vad_analyzer=...)`), which sent RTVI clients
+  duplicate VAD user-speaking messages. The aggregator now marks the downstream
+  and upstream copies of the VAD and `UserSpeakingFrame` frames it broadcasts
+  as broadcast siblings, so observers read one copy.
+  (PR [#6771](https://github.com/pipecat-ai/pipecat/pull/6771))
+
+- Fixed OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Gemini Live, AWS
+  Nova Sonic and Grok not answering an `LLMMessagesAppendFrame` queued ahead of
+  the user aggregator, such as an RTVI `send-text` message or a frame queued
+  with `worker.queue_frame()`.
+  (PR [#6777](https://github.com/pipecat-ai/pipecat/pull/6777))
+
+- OpenAI Realtime, Azure Realtime and Zoom AI Realtime now take an appended
+  user message as a user message, where they used to take it as a system
+  message.
+  (PR [#6777](https://github.com/pipecat-ai/pipecat/pull/6777))
+
+- A judge call that fails twice in a scripted eval, such as a provider out of
+  credits, now fails the check as `judge_no_verdict` instead of `judge_no`, so
+  it no longer reads as the bot getting it wrong. `EvalJudge.evaluate()` and
+  `evaluate_call()` return the verdict `none` for it, as simulations already
+  did.
+  (PR [#6793](https://github.com/pipecat-ai/pipecat/pull/6793))
+
+- A failed judge call's verdict reason now includes the call's error, with
+  credentials masked, instead of only "judge call failed". The error is the
+  provider's own text, such as "insufficient quota", so a host that shows
+  reasons to end users may want to word `judge_no_verdict` itself.
+  (PR [#6793](https://github.com/pipecat-ai/pipecat/pull/6793))
+
+- An eval run whose harness service failed after the last turn, such as the
+  caller's voice on a turn that expects nothing, now fails as `error` instead
+  of passing.
+  (PR [#6793](https://github.com/pipecat-ai/pipecat/pull/6793))
+
+- `pipecat eval` reports a harness service that fails before the bot is ready,
+  such as the caller's voice refused by its provider for an account out of
+  credits, as the harness's error (`error` at `<harness>`) and ends the run at
+  once. Previously it was blamed on the bot as `connect_failed` when the
+  service raised a connection error, and otherwise the run waited out the
+  bot-ready timeout.
+  (PR [#6795](https://github.com/pipecat-ai/pipecat/pull/6795))
+
+- Fixed `LLMAssistantAggregator` leaving the last words the bot spoke before an
+  interruption out of the context and adding them to the start of the next
+  assistant message. Words the output transport already played now stay in the
+  interrupted turn, and the turn's `LLMContextFrame`,
+  `LLMContextAssistantTimestampFrame` and `LLMContextAssistantTurnFrame` are
+  sent just after the `InterruptionFrame` instead of just before it.
+  (PR [#6796](https://github.com/pipecat-ai/pipecat/pull/6796))
+
+- Fixed `expand_phone_numbers` spacing out the digits of long decimals and of
+  currency amounts such as `$2500000000`, which `VoiceFormatter` then read as
+  "two dollars 5 0 0 0 0 0 0 0 0".
+  (PR [#6797](https://github.com/pipecat-ai/pipecat/pull/6797))
+
+- `GoogleRTVIProcessor` now passes the `RTVIObserverParams` given to
+  `create_rtvi_observer()` to the `GoogleRTVIObserver` it creates, and
+  `GoogleRTVIObserver` accepts `params`, so a bot using Google's RTVI processor
+  can choose which messages the observer sends. Previously the params were
+  ignored and the observer always used the defaults.
+  (PR [#6800](https://github.com/pipecat-ai/pipecat/pull/6800))
+
+- `RTVIProcessor` now answers a malformed `raw-audio` or `raw-audio-batch`
+  message, such as one missing `sampleRate` or with audio that isn't base64,
+  with an `error-response`, so the client knows its audio wasn't received.
+  Previously the error was only logged, and a bad chunk in a `raw-audio-batch`
+  dropped the chunks after it while keeping the ones before; now a batch with a
+  bad chunk pushes none of its audio.
+  (PR [#6800](https://github.com/pipecat-ai/pipecat/pull/6800))
+
+- In an audio eval whose bot STT diarizes, a segment with several speakers no
+  longer closes the bot's turn at its first speaker run: each run keeps its
+  `speaker` and `perception`, and only the segment's last run is finalized.
+  (PR [#6809](https://github.com/pipecat-ai/pipecat/pull/6809))
+
+- A simulation's `measure: latency` metric now times each end by its own side's
+  modality: it starts at the persona's send for a text caller, or the bot
+  noticing the persona stop for a spoken one, and ends at the reply's first
+  token for a text judge, or the bot starting to speak for an audio judge. A
+  text caller with an audio judge previously timed nothing, and an audio caller
+  with a text judge included the caller's own speech. A reply that opens with a
+  function call is timed to its first text token, not to the empty LLM response
+  that made the call. A turn left unanswered when the run ends by silence or
+  its time limit now counts with its wait up to the end, so such a run no
+  longer passes a latency bound on the replies it did get.
+  (PR [#6810](https://github.com/pipecat-ai/pipecat/pull/6810))
+
+- Fixed direct functions that accept `*args` or `**kwargs` advertising them to
+  the LLM as required tool parameters named `args` and `kwargs`.
+  (PR [#6814](https://github.com/pipecat-ai/pipecat/pull/6814))
+
+- Fixed the Tavus replica not speaking with speech-to-speech services that
+  stream their voice in real time, such as `OpenAILiveLLMService`.
+  `TavusVideoService` passed their `SpeechOutputAudioRawFrame` audio straight
+  to the user, so the replica's lips didn't move; it now sends that audio to
+  the replica like TTS audio.
+  (PR [#6838](https://github.com/pipecat-ai/pipecat/pull/6838))
+
+- Fixed user turns with `DeepgramSTTService` and `DeepgramSageMakerSTTService`
+  ending late when Deepgram's own endpointing delivered the transcript before
+  the VAD stop asked it to finalize. The finalize response then carried no
+  text, so nothing was marked finalized and the turn stop strategies waited out
+  the STT timeout; the services now push the confirmation as a
+  `TranscriptionFinalizedFrame`, which ends the turn and reports the STT TTFB.
+  (PR [#6840](https://github.com/pipecat-ai/pipecat/pull/6840))
+
+- Fixed the STT tracing span staying open until the end of the user's turn, and
+  then being flagged `stt.incomplete`, when the finalization was confirmed
+  after its transcript. A `TranscriptionFinalizedFrame` now closes the span
+  holding that transcript.
+  (PR [#6840](https://github.com/pipecat-ai/pipecat/pull/6840))
+
+- Fixed `GradiumSTTService` with `enable_turn_detection=False` holding the user
+  turn open until the STT p99 timeout after each VAD stop. The transcript that
+  follows a VAD stop's flush is now marked finalized when the server
+  acknowledges that flush, so the turn ends as soon as the transcript arrives.
+  An acknowledgment of an earlier flush no longer finalizes audio sent after
+  it.
+  (PR [#6847](https://github.com/pipecat-ai/pipecat/pull/6847))
+
+- Fixed `GatedLLMContextAggregator` pushing every `StartFrame` downstream
+  twice: the `StartFrame` branch fell through to the default `else` branch as
+  well, so processors after the aggregator (e.g. websocket AI services) saw a
+  second `StartFrame` and ran `start()` again.
+  (PR [#6864](https://github.com/pipecat-ai/pipecat/pull/6864))
+
+- Fixed the development runner's `GET /status` reporting transports whose
+  routes are disabled in the environment (missing dependencies). It now lists
+  only the transports `POST /start` accepts, so clients can build their
+  transport options from it.
+  (PR [#6867](https://github.com/pipecat-ai/pipecat/pull/6867))
+
+- Fixed the HeyGen avatar not speaking with speech-to-speech services that
+  stream their voice in real time, such as `OpenAILiveLLMService`.
+  `HeyGenVideoService` passed their `SpeechOutputAudioRawFrame` audio straight
+  to the user, so the avatar's lips didn't move; it now sends that audio to the
+  avatar like TTS audio.
+  (PR [#6871](https://github.com/pipecat-ai/pipecat/pull/6871))
+
+- Fixed `pipecat init` creating an empty `client/` directory when run with
+  `--client-framework react` and no `--client-server`. The missing
+  `--client-server` is now reported as a configuration error.
+  (PR [#6882](https://github.com/pipecat-ai/pipecat/pull/6882))
+
+- Fixed `CartesiaTTSService`, `RimeTTSService` and `RimeV1TTSService` splitting
+  sentences with English rules whatever `settings.language` was set to. Text is
+  now cut into sentences with the rules for the configured language from the
+  start of the session.
+  (PR [#6885](https://github.com/pipecat-ai/pipecat/pull/6885))
+
+- Fixed `MistralSTTService` ignoring the `language` setting. The hint is now
+  forwarded to Mistral on mistralai >= 3.7.0 (which also requires
+  `pipecat-ai[mistral]` allowing mistralai 3.x). On older SDK versions the
+  service logs a warning that the language hint is not supported.
+  (PR [#6889](https://github.com/pipecat-ai/pipecat/pull/6889))
+
+- Fixed `AssemblyAITTSService` in token aggregation mode attributing an LLM
+  turn's unflushed text and audio to a `TTSSpeakFrame` spoken mid-turn.
+  (PR [#6899](https://github.com/pipecat-ai/pipecat/pull/6899))
+
+- Fixed `FastAPIWebsocketTransport` logging `exception while closing the
+  websocket: ` (with an empty message) at ERROR when the peer had already
+  disconnected before the transport closed the WebSocket. This is common with
+  uvicorn's websockets-sansio backend, the default since uvicorn 0.50. The
+  `WebSocketDisconnect` raised by the close is now logged at DEBUG with its
+  close code; other close errors stay at ERROR and include the exception class
+  name.
+  (PR [#6907](https://github.com/pipecat-ai/pipecat/pull/6907))
+
+- Fixed `GoogleSTTService` failing with `AttributeError` on a base
+  `STTSettings` update, such as
+  `STTUpdateSettingsFrame(delta=STTSettings(language=...))`, which left its
+  language and model unchanged and cleared `language` on the update a
+  `ServiceSwitcher` shares with its other services. A `language` of `None` now
+  leaves the recognition languages unchanged instead of being sent as the
+  language code `"None"`.
+  (PR [#6911](https://github.com/pipecat-ai/pipecat/pull/6911))
+
+- Fixed `pipecat eval` scripted turns that expect `user_started_speaking` or
+  `vad_user_started_speaking` timing out when the user interrupts the bot, even
+  though the bot sent the event. The `bot-interrupted` message the bot sends
+  right behind them emptied the harness's queue of events the turn had not read
+  yet; an interruption now drops only the bot's unfinished response.
+  (PR [#6913](https://github.com/pipecat-ai/pipecat/pull/6913))
+
+- Fixed RTVI messages for newer clients being dropped when the bot spoke before
+  the client sent `client-ready`, such as a greeting started in
+  `on_client_connected`: raw text, backchannels and expression parts were sent
+  as if to the oldest client. Until `client-ready`, the server now sends
+  messages as it does to a client of its own protocol version.
+  (PR [#6920](https://github.com/pipecat-ai/pipecat/pull/6920))
+
+- `RTVIObserver` keeps its own copy of the `RTVIObserverParams` it is given, so
+  an `RTVIConfigureObserverFrame` changes that observer's settings only, not
+  those of other sessions created with the same params.
+  (PR [#6923](https://github.com/pipecat-ai/pipecat/pull/6923))
+
+- `RTVIClientTransport` runs `on_bot_ready` before it dispatches the bot's next
+  message, so a handler acting on what the bot reported does so before anything
+  else the bot sends reaches the pipeline. The eval harness could otherwise
+  have its persona answer the greeting of a bot it refused for not carrying the
+  run's audio.
+  (PR [#6923](https://github.com/pipecat-ai/pipecat/pull/6923))
+
+- In an audio simulation the persona now waits for the bot to finish its reply.
+  Smart turn, run on the bot's synthesized speech, often ended the bot's turn
+  at the end of a sentence mid-reply; the bot's turn now ends once the
+  persona's LLM marks it complete (`FilterIncompleteUserTurnStrategies`), and
+  the bot speaking again before that keeps the turn open.
+  (PR [#6927](https://github.com/pipecat-ai/pipecat/pull/6927))
+
+- In an audio simulation the judge now hears the bot's whole goodbye, whether
+  the persona or the bot hangs up.
+  (PR [#6936](https://github.com/pipecat-ai/pipecat/pull/6936))
+
+### Performance
+
+- Frame processors now build the TRACE log message for each pushed frame only
+  when TRACE logging is enabled, instead of converting the frame and processors
+  to strings on every push.
+  (PR [#6826](https://github.com/pipecat-ai/pipecat/pull/6826))
+
 ## [1.16.0] - 2026-11-11
 
 ### Added
