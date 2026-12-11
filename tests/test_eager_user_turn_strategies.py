@@ -219,6 +219,30 @@ class TestEagerUserTurnStrategies(unittest.IsolatedAsyncioTestCase):
         }
         assert context.messages == [{"role": "user", "content": "Book a flight to Tokyo."}]
 
+    async def test_transcripts_differing_in_vowel_signs_withdraw_the_speculation(self):
+        context = LLMContext()
+
+        down, _ = await run_test(
+            aggregator(context),
+            frames_to_send=[
+                ProposedUserStartedSpeakingFrame(),
+                SleepFrame(),
+                # "I want to go to Goa", then "I want to go to the village".
+                eager("मुझे गोवा जाना है"),
+                SleepFrame(),
+                final("मुझे गाँव जाना है"),
+                SleepFrame(),
+                ProposedUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=1.0),
+            ],
+        )
+
+        contexts = [f for f in down if isinstance(f, LLMContextFrame)]
+
+        assert len([f for f in down if isinstance(f, UserTurnResponseCancelFrame)]) == 1
+        assert [c.speculation for c in contexts] == [True, False]
+        assert contexts[1].context.messages[-1] == {"role": "user", "content": "मुझे गाँव जाना है"}
+
     async def test_turn_without_an_eager_prediction_behaves_normally(self):
         context = LLMContext()
 
