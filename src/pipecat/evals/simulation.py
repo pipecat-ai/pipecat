@@ -38,7 +38,16 @@ Fields:
     the optional ``endpoint`` / ``extra`` the judge config also takes. Omitted,
     the persona runs on the same local Ollama model as the default judge. The
     model must support function calling: the persona ends the call by calling
-    its ``end_call`` tool.
+    its ``end_call`` tool. An optional integer ``seed`` is the base of the
+    persona's sampling seed: each run's seed is derived from it, the
+    simulation's name and the attempt (:func:`derive_persona_seed`), so every
+    bot in a suite meets the same caller for the same simulation and attempt,
+    and the next attempt meets a different one. ``pipecat eval run --seed``
+    overrides it. The seed is sent as the request's ``seed`` parameter, which
+    OpenAI and Ollama honor on a best-effort basis; a ``factory`` gets it as
+    ``seed`` in its config. It fixes the caller's sampling, not the
+    conversation: once two bots reply differently, their callers answer
+    different things.
 
 ``user``, ``judge``
     the blocks scenarios use (see :mod:`pipecat.evals.script`):
@@ -118,6 +127,7 @@ Fields:
     ``eval-scenario`` message; see :mod:`pipecat.evals.scenario`.
 """
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -146,6 +156,25 @@ DEFAULT_MAX_SILENCE_S = 30.0
 
 # What a measured metric can measure, computed by the harness from the run.
 SIMULATION_MEASURES = ("turns", "duration", "words", "latency", "function_calls")
+
+
+def derive_persona_seed(base: int, simulation: str, attempt: int) -> int:
+    """The persona's sampling seed for one run of a simulation.
+
+    Stable across processes and machines (a hash, not Python's ``hash``), and
+    independent of the bot, so every bot in a suite meets the same caller for
+    ``(simulation, attempt)``.
+
+    Args:
+        base: The base seed (``simulator.seed`` or ``--seed``).
+        simulation: The simulation's name.
+        attempt: The 1-based attempt number.
+
+    Returns:
+        A non-negative seed below 2**31.
+    """
+    digest = hashlib.sha256(f"{base}:{simulation}:{attempt}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") % (2**31)
 
 
 @dataclass
@@ -350,6 +379,9 @@ def _parse_simulation(data: dict, path: Path) -> EvalSimulationScenario:
     simulator = data.get("simulator") or {}
     if not isinstance(simulator, dict):
         raise ValueError(f"{path}: 'simulator:' must be a mapping naming the persona LLM")
+    seed = simulator.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ValueError(f"{path}: 'simulator.seed:' must be an integer, got {seed!r}")
 
     user_audio, user_speech = _parse_user_block(data.get("user"), path)
     if user_audio and user_speech is None:

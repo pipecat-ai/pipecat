@@ -338,6 +338,9 @@ class EvalSimulationResult:
             ``RTVIServerMessageFrame``), in order: ``at`` and ``data``. A bot
             reports state it keeps for the run this way, such as a mock
             backend's records, for a check to read once the run is over.
+        persona_seed: The seed the persona's LLM sampled with
+            (:func:`~pipecat.evals.simulation.derive_persona_seed`), or
+            ``None`` when the run was unseeded.
     """
 
     simulation_name: str
@@ -360,6 +363,7 @@ class EvalSimulationResult:
     bot_metrics: list[dict] = field(default_factory=list)
     function_calls: list[dict] = field(default_factory=list)
     bot_messages: list[dict] = field(default_factory=list)
+    persona_seed: int | None = None
 
     @property
     def passed(self) -> bool:

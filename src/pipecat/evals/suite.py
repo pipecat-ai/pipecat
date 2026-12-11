@@ -312,6 +312,7 @@ def _simulation_record(run: "EvalRun", artifacts: dict) -> dict:
         "kind": run.kind,
         "attempt": run.attempt,
         "success": result.success if result else "",
+        "persona_seed": result.persona_seed if result else None,
         "passed": bool(result and result.passed),
         "succeeded": bool(result and result.succeeded),
         "error": run.error or (result.error if result else None),
@@ -387,6 +388,7 @@ def _simulation_result_from_dict(data: dict) -> EvalSimulationResult:
         bot_metrics=data.get("bot_metrics", []),
         function_calls=data.get("function_calls", []),
         bot_messages=data.get("bot_messages", []),
+        persona_seed=data.get("persona_seed"),
     )
 
 
@@ -1343,6 +1345,7 @@ class EvalSuite(BaseObject):
         """
         update: dict = {
             "connect_timeout_s": BOT_CONNECT_TIMEOUT_S,
+            "attempt": run.attempt,
             "record_path": str(files.record) if files.record else None,
             "cache_dir": self.manifest.cache_dir,
         }

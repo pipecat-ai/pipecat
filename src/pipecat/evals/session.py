@@ -110,6 +110,13 @@ class EvalSessionParams(BaseModel):
         bot_start_body: The bot's runner-args body, sent as the session-start
             request's ``body`` field — how a deployed bot gets what a spawned
             bot gets via ``--runner-body``. Unused for a WebSocket bot URL.
+        persona_seed: Simulations only: the base of the persona's sampling
+            seed, overriding the simulation's ``simulator.seed``. ``None``
+            uses ``simulator.seed``, if any. Each run's seed is derived from
+            it with the simulation's name and ``attempt``
+            (:func:`~pipecat.evals.simulation.derive_persona_seed`).
+        attempt: The 1-based attempt this run is of its (bot, scenario) pair;
+            a suite sets it per run. Used for the persona's seed.
         stop_bot: No effect: the harness ends the bot's session when a run
             finishes.
 
@@ -137,6 +144,8 @@ class EvalSessionParams(BaseModel):
     bot_headers: dict[str, str] | None = None
     bot_start_key: str | None = None
     bot_start_body: dict | None = None
+    persona_seed: int | None = None
+    attempt: int = 1
     stop_bot: bool = False
     trigger_disconnect: bool = False
 
