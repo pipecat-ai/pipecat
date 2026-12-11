@@ -656,6 +656,10 @@ class BaseOutputTransport(FrameProcessor):
             resampled = frame.audio
             if frame.sample_rate != self._sample_rate:
                 resampled = await self._resample(frame)
+            elif self._resampler:
+                # Audio that needs no resampling ends the resampled stream, so
+                # the filter's tail plays before it.
+                await self._buffer_resampler_tail()
 
             cls = type(frame)
             self._audio_buffer_cls = cls

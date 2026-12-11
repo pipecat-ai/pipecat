@@ -767,6 +767,44 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_resampled_tail_plays_before_native_rate_audio(self):
+        """Audio already at the output rate plays after the resampled audio before it.
+
+        That audio skips the resampler, so the tail its filter still holds from
+        the earlier audio (here a 16 kHz sound) has to go out first, not at the
+        end of the next speech run.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            sound = OutputAudioRawFrame(
+                audio=(8000).to_bytes(2, "little", signed=True) * 3200,
+                sample_rate=16000,
+                num_channels=1,
+            )
+            speech = TTSAudioRawFrame(
+                audio=(-8000).to_bytes(2, "little", signed=True) * 1600,
+                sample_rate=self.OUT_RATE,
+                num_channels=1,
+                context_id="ctx1",
+            )
+
+            await transport.process_frame(sound, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+
+            # 0.2 s of each, and none of the sound once the speech has started.
+            samples = np.frombuffer(self._written(transport), dtype=np.int16)
+            positive = np.flatnonzero(samples > 2000)
+            negative = np.flatnonzero(samples < -2000)
+            self.assertGreaterEqual(len(positive), self.OUT_RATE // 5)
+            self.assertGreaterEqual(len(negative), self.OUT_RATE // 5)
+            self.assertLess(positive[-1], negative[0])
+        finally:
+            await transport.cancel(CancelFrame())
+
     async def test_resampling_is_logged_once(self):
         """The resample log line shows up once, never for a match."""
         sink = io.StringIO()
