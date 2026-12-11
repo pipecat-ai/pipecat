@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import unittest
 
 from pipecat.utils.base_object import BaseObject
@@ -13,6 +14,8 @@ class _Events(BaseObject):
     def __init__(self):
         super().__init__()
         self._register_event_handler("on_sync_event", sync=True)
+        self._register_event_handler("on_task_event")
+        self._register_event_handler("on_skip_if_running_event", skip_if_running=True)
 
 
 class TestBaseObjectEventHandlers(unittest.IsolatedAsyncioTestCase):
@@ -50,3 +53,36 @@ class TestBaseObjectEventHandlers(unittest.IsolatedAsyncioTestCase):
 
         await events._call_event_handler("on_sync_event")
         self.assertEqual(calls, ["adder"])
+
+    async def _calls_while_running(self, event_name: str) -> int:
+        """Call the event twice while its first handler is still running."""
+        events = _Events()
+        release = asyncio.Event()
+        calls = 0
+
+        async def handler(obj):
+            nonlocal calls
+            calls += 1
+            await release.wait()
+
+        events.add_event_handler(event_name, handler)
+
+        await events._call_event_handler(event_name)
+        await asyncio.sleep(0)  # Let the first handler start.
+        await events._call_event_handler(event_name)
+        await asyncio.sleep(0)
+        running_calls = calls
+
+        # Once the handlers finish, the event runs again.
+        release.set()
+        await events.cleanup()
+        await events._call_event_handler(event_name)
+        await events.cleanup()
+        self.assertEqual(calls, running_calls + 1)
+        return running_calls
+
+    async def test_skip_if_running_skips_a_call_while_a_handler_runs(self):
+        self.assertEqual(await self._calls_while_running("on_skip_if_running_event"), 1)
+
+    async def test_task_handlers_overlap_by_default(self):
+        self.assertEqual(await self._calls_while_running("on_task_event"), 2)

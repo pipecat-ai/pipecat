@@ -182,8 +182,10 @@ class PipelineParams(BaseModel):
             which offers every tag the TTS service performs, with no guidance.
             Part of expressive conversation (alpha).
         enable_heartbeats: Whether to enable heartbeat monitoring.
-        enable_metrics: Whether to enable metrics collection.
-        enable_usage_metrics: Whether to enable usage metrics.
+        enable_metrics: Whether to enable time-to-first-byte and processing
+            metrics. Defaults to True.
+        enable_usage_metrics: Whether to enable usage metrics, such as LLM
+            tokens and TTS characters. Defaults to True.
         heartbeats_period_secs: Period between heartbeats in seconds.
         heartbeats_monitor_secs: Timeout (in seconds) before warning about
             missed heartbeats. Defaults to 10 seconds.
@@ -199,8 +201,8 @@ class PipelineParams(BaseModel):
     enable_expressive_conversation: bool = False
     expression_policy: ExpressionPolicy | None = None
     enable_heartbeats: bool = False
-    enable_metrics: bool = False
-    enable_usage_metrics: bool = False
+    enable_metrics: bool = True
+    enable_usage_metrics: bool = True
     heartbeats_period_secs: float = HEARTBEAT_SECS
     heartbeats_monitor_secs: float = HEARTBEAT_MONITOR_SECS
     report_only_initial_ttfb: bool = False
@@ -222,7 +224,8 @@ class PipelineWorker(BaseWorker):
     - on_frame_reached_downstream: Called when downstream frames reach the sink
     - on_heartbeat_timeout: Called when a heartbeat frame is not received within the monitor timeout.
           Fires repeatedly every ``heartbeats_monitor_secs`` for as long as the stall persists.
-    - on_idle_timeout: Called when pipeline is idle beyond timeout threshold
+    - on_idle_timeout: Called when pipeline is idle beyond timeout threshold.
+          Not called again while a handler from an earlier call is still running.
     - on_pipeline_started: Called when pipeline starts with StartFrame
     - on_pipeline_finished: Called after the pipeline has reached any terminal state.
           This includes:
@@ -234,6 +237,10 @@ class PipelineWorker(BaseWorker):
           Use this event for cleanup, logging, or post-processing tasks. Users can inspect
           the frame if they need to handle specific cases.
 
+    - on_pipeline_flushed: Called when a flush has made its whole trip through this
+          pipeline, so every frame queued ahead of it has been processed. The frame's
+          ``flush_id`` tells flushes apart; pass a probe to :meth:`flush_pipeline` to
+          know it beforehand.
     - on_pipeline_timeout: Called when a frame the worker was waiting on never
           reached the end of the pipeline, meaning a processor is blocked. Inspect
           the frame to tell the cases apart:
@@ -268,6 +275,10 @@ class PipelineWorker(BaseWorker):
 
         @worker.event_handler("on_pipeline_finished")
         async def on_pipeline_finished(worker, frame):
+            ...
+
+        @worker.event_handler("on_pipeline_flushed")
+        async def on_pipeline_flushed(worker, frame):
             ...
 
         @worker.event_handler("on_pipeline_timeout")
@@ -626,9 +637,10 @@ class PipelineWorker(BaseWorker):
         self._register_event_handler("on_frame_reached_upstream")
         self._register_event_handler("on_frame_reached_downstream")
         self._register_event_handler("on_heartbeat_timeout")
-        self._register_event_handler("on_idle_timeout")
+        self._register_event_handler("on_idle_timeout", skip_if_running=True)
         self._register_event_handler("on_pipeline_started")
         self._register_event_handler("on_pipeline_finished")
+        self._register_event_handler("on_pipeline_flushed")
         self._register_event_handler("on_pipeline_timeout")
         self._register_event_handler("on_setup_timeout")
         self._register_event_handler("on_pipeline_error")
@@ -751,6 +763,9 @@ class PipelineWorker(BaseWorker):
 
     def add_observer(self, observer: BaseObserver):
         """Add an observer to monitor pipeline execution.
+
+        An observer added while the pipeline runs is set up before it gets any
+        event. Adding an observer that is already added has no effect.
 
         Args:
             observer: The observer to add to the pipeline monitoring.
@@ -969,7 +984,14 @@ class PipelineWorker(BaseWorker):
             for frame in frames:
                 await self.queue_frame(frame, direction)
 
-    async def flush_pipeline(self, timeout: float = 5.0) -> bool:
+    async def flush_pipeline(
+        self,
+        positional_timeout: float | None = None,
+        /,
+        *,
+        probe: PipelineFlushFrame | None = None,
+        timeout: float = 5.0,
+    ) -> bool:
         """Flush all in-flight frames from the pipeline and wait for it to drain.
 
         Pushes a :class:`~pipecat.frames.frames.PipelineFlushFrame` downstream
@@ -981,6 +1003,14 @@ class PipelineWorker(BaseWorker):
         bypasses any ``queue_frame`` override (e.g. tool-call deferral).
 
         Args:
+            positional_timeout: ``timeout`` passed positionally.
+
+                .. deprecated:: 1.17.0
+                    Use ``timeout=`` instead. Will be removed in 2.0.0.
+
+            probe: The probe to push, so the caller knows its ``flush_id`` (e.g. to
+                match it in ``on_pipeline_flushed``). Its ``event`` and ``origin``
+                are set here. A new probe is made if not given.
             timeout: Seconds of no progress before giving up. Progress is a
                 frame reaching this worker's sink, or a report from the
                 pipeline answering the probe when it crossed into another
@@ -992,10 +1022,20 @@ class PipelineWorker(BaseWorker):
         Returns:
             True if the pipeline drained, False if it went quiet first.
         """
-        event = asyncio.Event()
-        probe = PipelineFlushFrame(event=event, origin=self.name)
+        if positional_timeout is not None:
+            warn_deprecated(
+                "`flush_pipeline(timeout)` is deprecated since 1.17.0 and will be removed in "
+                "2.0.0. Use `flush_pipeline(timeout=...)` instead.",
+                stacklevel=2,
+            )
+            timeout = positional_timeout
 
-        logger.debug(f"{self}: pushing flush probe downstream")
+        probe = probe if probe else PipelineFlushFrame()
+        event = asyncio.Event()
+        probe.event = event
+        probe.origin = self.name
+
+        logger.debug(f"{self}: pushing {probe} downstream")
 
         self._flush_progress[probe.flush_id] = 0
         try:
@@ -1196,7 +1236,11 @@ class PipelineWorker(BaseWorker):
             # returns.
             if self._pipeline_setup_task and not self._pipeline_setup_task.done():
                 self._pipeline_setup_task.cancel()
-            if self._pipeline_start_task and not self._pipeline_start_task.done():
+            if (
+                self._pipeline_start_task
+                and not self._pipeline_start_task.done()
+                and not self._pipeline_start_event.is_set()
+            ):
                 self._pipeline_start_task.cancel()
 
     async def _create_tasks(self):
@@ -1570,20 +1614,21 @@ class PipelineWorker(BaseWorker):
             at_sink: Whether the probe has arrived at the sink or the source.
         """
         if not at_sink:
-            logger.debug(f"{self}: flush probe reached source — sending it down again")
+            logger.debug(f"{self}: {frame} reached source, sending it down again")
             probe = PipelineFlushFrame(
                 event=frame.event, origin=frame.origin, flush_id=frame.flush_id, returning=True
             )
             await self._source.push_frame(probe, FrameDirection.DOWNSTREAM)
         elif not frame.returning:
-            logger.debug(f"{self}: flush probe reached sink — bouncing upstream")
+            logger.debug(f"{self}: {frame} reached sink, bouncing upstream")
             probe = PipelineFlushFrame(
                 event=frame.event, origin=frame.origin, flush_id=frame.flush_id
             )
             await self._sink.push_frame(probe, FrameDirection.UPSTREAM)
         else:
-            logger.debug(f"{self}: flush probe reached sink again — pipeline drained")
+            logger.debug(f"{self}: {frame} reached sink again, pipeline drained")
             self._foreign_probes.pop(frame.flush_id, None)
+            await self._call_event_handler("on_pipeline_flushed", frame)
             if frame.event:
                 frame.event.set()
 

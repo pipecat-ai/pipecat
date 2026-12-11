@@ -65,7 +65,7 @@ async def test_default_params_send_audio_through_the_queue():
     transport, client = _make_output_transport()
 
     frame = OutputAudioRawFrame(audio=b"\x00" * 960, sample_rate=24000, num_channels=1)
-    assert await transport.write_audio_frame(frame) is True
+    assert await transport.write_frame(frame) is True
 
     client.queue_tts_frame.assert_awaited_once_with(frame)
     client.send_realtime_audio_frame.assert_not_awaited()
@@ -77,7 +77,7 @@ async def test_opting_out_paces_audio_to_playback_time():
     transport, client = _make_output_transport(audio_out_faster_than_realtime=False)
 
     frame = OutputAudioRawFrame(audio=b"\x00" * 960, sample_rate=24000, num_channels=1)
-    assert await transport.write_audio_frame(frame) is True
+    assert await transport.write_frame(frame) is True
 
     client.send_realtime_audio_frame.assert_awaited_once_with(frame)
     client.queue_tts_frame.assert_not_awaited()

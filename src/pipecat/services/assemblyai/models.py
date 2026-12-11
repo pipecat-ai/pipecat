@@ -139,9 +139,28 @@ class SpeakerRevisionMessage(BaseMessage):
     revisions: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class ErrorMessage(BaseMessage):
+    """Message sent by AssemblyAI when a server error occurs before session closure.
+
+    Parameters:
+        type: Always "Error" for this message type.
+        error_code: Error code identifier (e.g., 1008, 3005).
+        error: Descriptive error message from AssemblyAI.
+    """
+
+    type: Literal["Error"] = "Error"
+    error_code: int | None = None
+    error: str = ""
+
+
 # Union type for all possible message types
 AnyMessage = (
-    BeginMessage | TurnMessage | SpeechStartedMessage | TerminationMessage | SpeakerRevisionMessage
+    BeginMessage
+    | TurnMessage
+    | SpeechStartedMessage
+    | TerminationMessage
+    | SpeakerRevisionMessage
+    | ErrorMessage
 )
 
 
@@ -163,8 +182,8 @@ class AssemblyAIConnectionParams(BaseModel):
         min_end_of_turn_silence_when_confident: DEPRECATED. Use min_turn_silence instead.
         max_turn_silence: Maximum silence duration before forcing end-of-turn.
         keyterms_prompt: List of key terms to guide transcription. Will be JSON serialized before sending.
-        prompt: Optional text prompt to guide the transcription. Only used with a Universal-3 Pro model ("universal-3-5-pro" or "universal-3-6-pro").
-        speech_model: Select between English, multilingual, and Universal-3 Pro ("universal-3-5-pro", "universal-3-6-pro") models. Defaults to "universal-3-6-pro".
+        prompt: Optional text prompt to guide the transcription. Only used with a Universal-3 Pro model ("universal-3-5-pro", "universal-3-6-pro", or "assemblyai-stt-3-7-realtime-agent").
+        speech_model: Select between English, multilingual, and Universal-3 Pro ("universal-3-5-pro", "universal-3-6-pro", "assemblyai-stt-3-7-realtime-agent") models. Defaults to "assemblyai-stt-3-7-realtime-agent".
         language_detection: Enable automatic language detection. Only applicable to
             universal-streaming-multilingual. When enabled, Turn messages include
             language_code and language_confidence fields. Defaults to None (not sent).
@@ -199,7 +218,8 @@ class AssemblyAIConnectionParams(BaseModel):
         "u3-rt-pro-beta-1",
         "universal-3-5-pro",
         "universal-3-6-pro",
-    ] = "universal-3-6-pro"
+        "assemblyai-stt-3-7-realtime-agent",
+    ] = "assemblyai-stt-3-7-realtime-agent"
     language_detection: bool | None = None
     format_turns: bool = True
     speaker_labels: bool | None = None

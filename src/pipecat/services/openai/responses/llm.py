@@ -183,7 +183,8 @@ def _is_o_series(model: str) -> bool:
 
 # The lowest reasoning effort OpenAI documents for each model, sent when the
 # caller doesn't configure ``reasoning``, keyed by model name. The pro models
-# accept nothing below "medium", and gpt-5-pro only "high".
+# accept nothing below "medium", and gpt-5-pro only "high". A healthcare
+# configuration accepts the same efforts as the model it pairs with.
 _THINKING_DEFAULTS: dict[str, str] = {
     "gpt-5": "minimal",
     "gpt-5-mini": "minimal",
@@ -202,10 +203,16 @@ _THINKING_DEFAULTS: dict[str, str] = {
     "gpt-5.6-sol": "none",
     "gpt-5.6-terra": "none",
     "gpt-6-astra": "low",
+    "gpt-6-astra-healthcare": "low",
     "gpt-6-luna": "none",
     "gpt-6-sol": "none",
     "gpt-6.1-sol": "low",
+    "gpt-6.1-sol-healthcare": "low",
     "gpt-6.1-terra": "none",
+    "gpt-6.2-astra": "low",
+    "gpt-6.2-astra-healthcare": "low",
+    "gpt-6.2-sol": "low",
+    "gpt-6.2-sol-healthcare": "low",
     "o3": "low",
     "o3-pro": "low",
 }
@@ -350,6 +357,11 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
 
         if self._settings.system_instruction:
             logger.debug(f"{self}: Using system instruction: {self._settings.system_instruction}")
+
+    async def cleanup(self):
+        """Release service resources and close the Responses API client."""
+        await super().cleanup()
+        await self._client.close()
 
     def _create_client(
         self,

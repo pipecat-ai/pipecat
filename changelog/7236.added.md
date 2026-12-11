@@ -1,0 +1,1 @@
+- Added a `custom_vocabulary` setting to `GeminiSTTService`, Gemini's current field for biasing transcription toward domain-specific terms (up to 1000 phrases).

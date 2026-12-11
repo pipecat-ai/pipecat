@@ -428,24 +428,29 @@ def _setup_context_hub() -> None:
             console.print("[green]✓[/green] Registered the Context Hub MCP server")
         elif result.returncode == _HUB_MANUAL_SETUP:
             # Editors configured by hand — Cursor, VS Code, Zed — and machines with no
-            # agent CLI at all. `install` prints the config block to paste; run directly
-            # so the developer sees it rather than having it captured here.
+            # agent CLI at all. `--print-config` prints the block to paste and nothing
+            # else; a bare `install` would go on to build the index.
             console.print(
                 "\n  No coding agent CLI found. To add the Context Hub to Cursor,\n"
                 "  VS Code, or Zed, print the config to paste with:\n"
-                "      [bold]pipecat context-hub install[/bold]"
+                "      [bold]pipecat context-hub install --print-config[/bold]"
             )
         else:
+            # `install` fails when any one client fails, so other clients may have
+            # registered. Its last line names the clients that failed.
             detail = (result.stderr or result.stdout or "").strip().splitlines()
-            console.print("\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server.")
+            console.print(
+                "\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server with "
+                "every coding agent."
+            )
             if detail:
                 console.print(f"    {detail[-1]}", markup=False, highlight=False)
-            console.print("      Retry with: [bold]pipecat context-hub install[/bold]")
+            console.print("      Retry with: [bold]pipecat context-hub install --no-refresh[/bold]")
         _offer_context_hub_index()
     except Exception:
         console.print(
             "\n  Set up the Context Hub for your coding agent with:\n"
-            "      [bold]pipecat context-hub install[/bold]"
+            "      [bold]pipecat context-hub install --no-refresh[/bold]"
         )
 
 
@@ -567,9 +572,9 @@ def _scaffold_requested(*, config, name, bot_type, transport, mode, stt, llm, tt
 # explicitly typed (vs. defaulted) so `init quickstart` can flag the ones it ignores.
 _SCAFFOLD_PARAM_NAMES = (
     "name", "bot_type", "transport", "mode", "stt", "llm", "tts", "realtime", "video",
-    "client_framework", "client_server", "daily_pstn_mode", "twilio_daily_sip_mode", "config",
+    "client_framework", "client_server", "daily_pstn_mode", "sip_mode", "config",
     "recording", "transcription", "video_input", "video_output", "deploy_to_cloud",
-    "enable_krisp", "observability", "enable_eval",
+    "enable_krisp", "min_agents", "observability", "enable_eval",
 )  # fmt: skip
 
 
@@ -649,7 +654,10 @@ def init_command(
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     video: str | None = typer.Option(
-        None, "--video", help="Video avatar service", rich_help_panel=_PANEL_SCAFFOLD
+        None,
+        "--video",
+        help="Video avatar service (Daily, LiveKit or SmallWebRTC)",
+        rich_help_panel=_PANEL_SCAFFOLD,
     ),
     client_framework: str | None = typer.Option(
         None,
@@ -669,10 +677,10 @@ def init_command(
         help="Daily PSTN mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
-    twilio_daily_sip_mode: str | None = typer.Option(
+    sip_mode: str | None = typer.Option(
         None,
-        "--twilio-daily-sip-mode",
-        help="Twilio+Daily SIP mode: 'dial-in' or 'dial-out'",
+        "--sip-mode",
+        help="SIP mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     config: Path | None = typer.Option(
@@ -697,13 +705,13 @@ def init_command(
     video_input: bool = typer.Option(
         False,
         "--video-input/--no-video-input",
-        help="Enable video input",
+        help="Enable video input (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     video_output: bool = typer.Option(
         False,
         "--video-output/--no-video-output",
-        help="Enable video output",
+        help="Enable video output (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     deploy_to_cloud: bool = typer.Option(
@@ -718,6 +726,14 @@ def init_command(
         help="Enable Krisp noise cancellation",
         rich_help_panel=_PANEL_FEATURES,
     ),
+    min_agents: int = typer.Option(
+        0,
+        "--min-agents",
+        help="Pipecat Cloud agents to keep warm for instant session starts. Warm agents are "
+        "billed while idle; with 0, a session after a quiet spell waits for a cold start. "
+        "Requires --deploy-to-cloud.",
+        rich_help_panel=_PANEL_FEATURES,
+    ),
     observability: bool = typer.Option(
         False,
         "--observability/--no-observability",
@@ -725,10 +741,10 @@ def init_command(
         rich_help_panel=_PANEL_FEATURES,
     ),
     enable_eval: bool = typer.Option(
-        False,
+        True,
         "--eval/--no-eval",
-        help="Add an 'eval' transport so `pipecat eval` can drive the bot for "
-        "behavioral evals. Off by default.",
+        help="Add starter eval scenarios and the `pipecat eval` tooling (dev group) "
+        "for behavioral evals. On by default; --no-eval leaves them out.",
         rich_help_panel=_PANEL_FEATURES,
     ),
     dry_run: bool = typer.Option(
@@ -802,13 +818,14 @@ def init_command(
             client_framework=client_framework,
             client_server=client_server,
             daily_pstn_mode=daily_pstn_mode,
-            twilio_daily_sip_mode=twilio_daily_sip_mode,
+            sip_mode=sip_mode,
             recording=recording,
             transcription=transcription,
             video_input=video_input,
             video_output=video_output,
             deploy_to_cloud=deploy_to_cloud,
             enable_krisp=enable_krisp,
+            min_agents=min_agents,
             observability=observability,
             enable_eval=enable_eval,
         )

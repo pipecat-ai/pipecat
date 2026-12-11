@@ -59,6 +59,7 @@ from pipecat.services.openai.responses.llm import (
 )
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 from pipecat.workers.llm.backend_llm_worker import (
@@ -73,7 +74,7 @@ from pipecat.workers.llm.backend_llm_worker import (
 
 from . import events
 
-DEFAULT_MODEL = "gpt-live-1"
+DEFAULT_MODEL = "gpt-live-1.1"
 
 # Quiet time that ends a speaker's turn. The API emits transcript fragments on
 # 200 ms frame boundaries, so this has to clear ordinary gaps within speech.
@@ -102,11 +103,11 @@ class OpenAILiveLLMSettings(LLMSettings):
         voice: Output voice name (for example ``marin`` or ``cedar``). ``None``
             leaves the choice to the API. Cannot be changed once the session
             has started.
-        store: Whether the API keeps the session, making it available for 30
-            days as a stereo recording from ``GET /v1/live/sessions/{id}/content``
-            and as a source a later session can fork from. ``False`` by default
-            at the API, and requires a project whose data policy permits
-            persistence. Cannot be changed once the session has started.
+        store: Whether the API keeps the session.
+
+            .. deprecated:: 1.19.0
+                Use ``OpenAILiveLLMService(store=...)`` instead. Will be removed
+                in 2.0.0.
     """
 
     voice: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -213,7 +214,7 @@ class ClientDelegation:
 class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
     """OpenAI Live LLM service: full-duplex speech-to-speech over WebSocket.
 
-    The live model (``gpt-live-1``) listens and speaks at the same time. It
+    The live model (``gpt-live-1.1``) listens and speaks at the same time. It
     decides on its own when to answer, when to stop talking when the user
     speaks over it, and when to *delegate* work — search, reasoning, tool use
     — to a backend text model while the conversation continues. In the
@@ -292,6 +293,8 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         base_url: str = "wss://api.openai.com/v1/live/sessions",
         settings: Settings | None = None,
         delegation: ResponsesDelegation | ClientDelegation | None = None,
+        store: bool | None = None,
+        safety_identifier: str | None = None,
         **kwargs,
     ):
         """Initialize the OpenAI Live LLM service.
@@ -299,11 +302,19 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         Args:
             api_key: OpenAI project API key.
             base_url: WebSocket base URL of the Live API.
-            settings: Runtime-updatable settings. ``model``, ``voice``,
-                ``store`` and ``system_instruction`` are fixed once the
-                session has started.
+            settings: Runtime-updatable settings. ``model``, ``voice`` and
+                ``system_instruction`` are fixed once the session has started.
             delegation: Where the model's delegated work runs. ``None`` selects
                 client delegation with no backend configured.
+            store: Whether the API keeps the session, making it available for
+                30 days as a stereo recording from
+                ``GET /v1/live/sessions/{id}/content`` and as a source a later
+                session can fork from. ``None`` leaves it to the API, which
+                defaults to ``False``; ``True`` requires a project whose data
+                policy permits persistence.
+            safety_identifier: Stable identifier for the end user the session
+                serves, which OpenAI uses for safety monitoring and abuse
+                detection. ``None`` sends none.
             **kwargs: Additional arguments passed to the parent LLMService.
         """
         default_settings = self.Settings(
@@ -321,8 +332,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             voice=None,
             store=None,
         )
-        if settings is not None:
-            default_settings.apply_update(settings)
+        changed = default_settings.apply_update(settings) if settings is not None else {}
 
         if isinstance(delegation, ResponsesDelegation):
             backend_model = delegation.settings.model
@@ -341,6 +351,9 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         self.base_url = base_url
         self._session_model = session_model
         self._delegation = delegation
+        self._store = store
+        self._safety_identifier = safety_identifier
+        self._apply_deprecated_store(changed)
 
         self._websocket = None
         self._receive_task = None
@@ -483,8 +496,19 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         :meth:`reset_conversation`).
         """
         changed = await super()._update_settings(delta)
+        self._apply_deprecated_store(changed)
         self._warn_unhandled_updated_settings(changed)
         return changed
+
+    def _apply_deprecated_store(self, changed: dict[str, Any]):
+        """Take ``store`` from the deprecated ``Settings.store``, when it changed."""
+        if "store" in changed:
+            warn_deprecated(
+                "`OpenAILiveLLMService.Settings.store` is deprecated since 1.19.0 and will be "
+                "removed in 2.0.0. Use `OpenAILiveLLMService(store=...)` instead.",
+                stacklevel=3,
+            )
+            self._store = assert_given(self._settings.store)
 
     async def reset_conversation(self):
         """Start a new session seeded from the current context.
@@ -607,7 +631,8 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             ),
             delegation=self._delegation_config(params["tools"], params["tool_choice"]),
             input=history or None,
-            store=assert_given(self._settings.store),
+            store=self._store,
+            safety_identifier=self._safety_identifier,
         )
         self._sent_tools_snapshot = self._tools_snapshot(params)
         self._needs_session_config = False

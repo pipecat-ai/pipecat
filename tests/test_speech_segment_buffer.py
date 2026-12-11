@@ -6,6 +6,8 @@
 
 """Tests for the buffer that keeps one stretch of speech with the audio before it."""
 
+import pytest
+
 from pipecat.audio.speech_segment_buffer import SpeechSegmentBuffer
 
 #: A sample rate where one second of 16-bit mono audio is 20 bytes.
@@ -57,6 +59,24 @@ def test_a_segment_keeps_its_last_max_secs():
     assert buffer.stop() == _seconds(2, 2)
 
 
+@pytest.mark.parametrize(
+    ("max_secs", "expected"),
+    [
+        (0.0, b""),
+        (0.4, _seconds(2, 0.4)),
+        (1.5, _seconds(1, 0.5) + _seconds(2, 0.5)),
+    ],
+)
+def test_a_segment_caps_pre_speech_audio_without_new_audio(max_secs, expected):
+    buffer = _buffer(pre_speech_secs=1.0, max_secs=max_secs)
+
+    buffer.append(_seconds(1, 0.5))
+    buffer.append(_seconds(2, 0.5))
+    buffer.start()
+
+    assert buffer.stop() == expected
+
+
 def test_a_segment_without_max_secs_keeps_everything():
     buffer = _buffer(pre_speech_secs=0.5)
 
@@ -65,3 +85,14 @@ def test_a_segment_without_max_secs_keeps_everything():
     buffer.append(_seconds(2, 60))
 
     assert buffer.stop() == _seconds(1, 0.5) + _seconds(2, 60)
+
+
+def test_speaking_is_true_between_start_and_stop():
+    buffer = _buffer()
+    assert not buffer.speaking
+
+    buffer.start()
+    assert buffer.speaking
+
+    buffer.stop()
+    assert not buffer.speaking

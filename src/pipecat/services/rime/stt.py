@@ -46,6 +46,7 @@ try:
         Rime,
         RimeAudioFormatError,
         RimeAuthenticationError,
+        RimeBillingError,
         RimeCancelledError,
         RimeInputError,
         RimePermissionError,
@@ -71,8 +72,11 @@ class RimeSTTSettings(STTSettings):
 
     Parameters:
         language: Spoken BCP-47 tag or Language value, passed to Rime unchanged.
-            Rime documents ``en`` and ``es``.
-        mode: Written formatting or verbatim recognition.
+            Rime documents ``ar``, ``cmn``, ``de``, ``en``, ``es``, ``fr``,
+            ``hi``, ``id``, ``it``, ``ja``, ``ko``, ``nl`` and ``pt``; a
+            regional or script variant resolves to its canonical tag.
+        mode: Written formatting or verbatim recognition. Rime offers verbatim
+            in every language but ``id``.
         context_terms: Recognition hints, kept in order. Each term must be
             nonempty, and the terms joined with ``", "`` must fit in 1,024
             UTF-8 bytes.
@@ -115,6 +119,8 @@ def _error_category(error: Exception) -> ErrorCategory:
         return ErrorCategory.AUTHENTICATION
     if isinstance(error, RimePermissionError):
         return ErrorCategory.AUTHORIZATION
+    if isinstance(error, RimeBillingError):
+        return ErrorCategory.QUOTA
     if isinstance(error, (RimeTimeoutError, RimeUnavailableError)):
         return ErrorCategory.CONNECTIVITY
     if isinstance(error, RimeInputError):

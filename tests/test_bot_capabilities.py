@@ -62,7 +62,7 @@ class TestPipelineWorkerCapabilities(unittest.TestCase):
                 video_in=False,
                 screen_in=False,
                 video_out=False,
-                metrics=False,
+                metrics=True,
             ),
         )
 
@@ -122,7 +122,7 @@ class TestPipelineWorkerCapabilities(unittest.TestCase):
 
     def test_no_transport_leaves_media_unknown(self):
         worker = PipelineWorker(Pipeline([]))
-        self.assertEqual(worker.capabilities, BotCapabilities(metrics=False))
+        self.assertEqual(worker.capabilities, BotCapabilities(metrics=True))
 
     def test_constructor_override(self):
         input, output = _transport(audio_in_enabled=True, audio_out_enabled=True)

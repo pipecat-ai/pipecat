@@ -41,6 +41,7 @@ from pipecat.frames.frames import (
     TTSAudioRawFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.services.google.utils import gemini_api_http_options
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language, resolve_language
@@ -1222,10 +1223,9 @@ class GeminiTTSService(GoogleBaseTTSService):
     takes ``gemini-3.1-flash-tts-preview``, ``gemini-2.5-flash-tts``,
     ``gemini-2.5-flash-lite-preview-tts`` and ``gemini-2.5-pro-tts``, and defaults
     to ``gemini-3.1-flash-tts-preview``; the Gemini API takes
-    ``gemini-3.8-flash-tts``, ``gemini-3.8-flash-lite-tts`` and
-    ``gemini-3.1-flash-tts-preview``, and defaults to
-    ``gemini-3.8-flash-lite-tts``, the replacement Google names for the preview
-    model it shuts down there on November 17, 2026.
+    ``gemini-3.8-flash-tts`` and ``gemini-3.8-flash-lite-tts``, defaults to
+    ``gemini-3.8-flash-lite-tts``, and shuts ``gemini-3.1-flash-tts-preview``
+    down on December 18, 2026.
 
     Gemini 3.8 TTS models (Gemini API backend, google-genai >= 2.25.0) treat the
     input text strictly as a verbatim transcript: the ``prompt`` setting is sent
@@ -1335,7 +1335,7 @@ class GeminiTTSService(GoogleBaseTTSService):
 
         Args:
             model: Gemini TTS model to use, named as the chosen backend names it —
-                   "gemini-3.1-flash-tts-preview" on either, "gemini-2.5-flash-tts" on
+                   "gemini-3.1-flash-tts-preview" or "gemini-2.5-flash-tts" on
                    Cloud Text-to-Speech, "gemini-3.8-flash-lite-tts" on the Gemini API.
 
                 .. deprecated:: 0.0.105
@@ -1389,7 +1389,7 @@ class GeminiTTSService(GoogleBaseTTSService):
         # 1. Initialize default_settings with hardcoded defaults. The backends'
         # TTS catalogues are disjoint at the top: Cloud Text-to-Speech serves no
         # Gemini 3.8 model, and the Gemini API retires
-        # gemini-3.1-flash-tts-preview on November 17, 2026 in favour of
+        # gemini-3.1-flash-tts-preview on December 18, 2026 in favour of
         # gemini-3.8-flash-lite-tts.
         default_settings = self.Settings(
             model=(
@@ -1470,7 +1470,9 @@ class GeminiTTSService(GoogleBaseTTSService):
         self, credentials: str | None, credentials_path: str | None
     ) -> "texttospeech_v1.TextToSpeechAsyncClient | genai.Client":
         if self._use_genai:
-            return genai.Client(api_key=self._api_key, http_options=self._http_options)
+            return genai.Client(
+                api_key=self._api_key, http_options=gemini_api_http_options(self._http_options)
+            )
         else:
             return super()._create_client(credentials, credentials_path)
 

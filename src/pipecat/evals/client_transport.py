@@ -41,7 +41,7 @@ from pipecat.transports.websocket.client import (
     WebsocketClientInputTransport,
     WebsocketClientOutputTransport,
 )
-from pipecat.transports.websocket.rtvi_client import RTVIClientTransport
+from pipecat.transports.websocket.rtvi_client import RTVIClientInputTransport, RTVIClientTransport
 
 # One audio frame per tick, on both edges. 40ms matches the bot's output chunking
 # (``audio_out_10ms_chunks`` defaults to 4), so the receive side re-emits the bot's
@@ -230,7 +230,7 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
             self._pending.clear()
         await super().process_frame(frame, direction)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Queue the user audio for the send task.
 
         Returns False so the media sender does not push this un-paced frame
@@ -265,7 +265,7 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
                 sample_rate=self.sample_rate,
                 num_channels=self._params.audio_out_channels,
             )
-            await self._send_frame(frame)
+            await self._send_audio_frame(frame)
             # Push every frame (audio and silence) downstream at this paced cadence:
             # the harness recorder aligns tracks by wall-clock, so a continuous
             # stream keeps the user turn at the right time (pushing only audio would
@@ -273,11 +273,11 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
             await self.push_frame(frame)
             next_send = await _sleep_to_next_tick(next_send)
 
-    async def _send_frame(self, frame: OutputAudioRawFrame):
+    async def _send_audio_frame(self, frame: OutputAudioRawFrame):
         """Serialize and send one frame (raw PCM, via the RTVI serializer)."""
         if self._session.is_closing or not self._session.is_connected:
             return
-        await self._write_frame(frame)
+        await self._send_frame(frame)
 
     async def _cancel_send_task(self):
         if self._send_task is not None:
@@ -285,7 +285,7 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
             self._send_task = None
 
 
-class EvalClientInputTransport(WebsocketClientInputTransport):
+class EvalClientInputTransport(RTVIClientInputTransport):
     """Feeds the bot's audio to the harness's VAD and STT as a continuous stream.
 
     The bot sends audio only while its TTS produces it, with gaps at its

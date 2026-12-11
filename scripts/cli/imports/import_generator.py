@@ -239,8 +239,11 @@ def generate_imports_dict() -> dict[str, list[str]]:
         for transport in transport_list:
             value = transport.value
             class_names = transport.class_name
-            # Search entire pipecat directory (not just transports/) to find serializers too
-            import_stmts = discover_import(value, pipecat_path, class_names, None)
+            # Search entire pipecat directory (not just transports/) to find serializers too.
+            # A transport the bot builds with create_transport() names no classes.
+            import_stmts = (
+                discover_import(value, pipecat_path, class_names, None) if class_names else []
+            )
 
             imports_list = []
             # discover_import now returns a list of import statements

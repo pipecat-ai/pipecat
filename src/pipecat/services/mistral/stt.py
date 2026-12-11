@@ -10,8 +10,9 @@ This module provides a real-time STT service that integrates with Mistral's
 Voxtral Realtime transcription API using the Mistral SDK's RealtimeConnection.
 """
 
+import inspect
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from loguru import logger
@@ -32,7 +33,7 @@ from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
-from pipecat.utils.types import assert_given
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
     from mistralai.client import Mistral
@@ -50,6 +51,14 @@ except ModuleNotFoundError as e:
     logger.error('In order to use Mistral STT, you need to `uv add "pipecat-ai[mistral]"`.')
     raise ImportError(f"Missing module: {e}") from e
 
+# Voxtral realtime models that do not accept a session-level language hint.
+# voxtral-mini-transcribe-realtime-3 and later document `language` support.
+_MODELS_WITHOUT_LANGUAGE_SUPPORT = frozenset({"voxtral-mini-transcribe-realtime-2602"})
+
+# Voxtral realtime models that do not accept session-level context biasing.
+# voxtral-mini-transcribe-realtime-3 and later document `context_bias` support.
+_MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT = frozenset({"voxtral-mini-transcribe-realtime-2602"})
+
 
 @dataclass
 class MistralSTTSettings(STTSettings):
@@ -57,10 +66,16 @@ class MistralSTTSettings(STTSettings):
 
     Parameters:
         model: STT model identifier.
-        language: Language hint for transcription.
+        language: Language hint for transcription. Requires a model that
+            supports language hints (e.g. voxtral-mini-transcribe-realtime-3)
+            and mistralai>=3.6.0.
+        context_bias: Keyphrases that steer transcription toward expected
+            names, terms and acronyms. Requires a model that supports context
+            biasing (e.g. voxtral-mini-transcribe-realtime-3) and
+            mistralai>=3.6.0.
     """
 
-    pass
+    context_bias: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class MistralSTTService(STTService):
@@ -116,6 +131,7 @@ class MistralSTTService(STTService):
         default_settings = self.Settings(
             model="voxtral-mini-transcribe-realtime-2602",
             language=None,
+            context_bias=None,
         )
 
         if settings is not None:
@@ -225,11 +241,47 @@ class MistralSTTService(STTService):
             model = assert_given(self._settings.model)
             if model is None:
                 raise ValueError("Mistral STT model must be specified")
-            self._connection = await self._client.audio.realtime.connect(
-                model=model,
-                audio_format=audio_format,
-                target_streaming_delay_ms=self._target_streaming_delay_ms,
-            )
+
+            connect_kwargs: dict[str, Any] = {
+                "model": model,
+                "audio_format": audio_format,
+                "target_streaming_delay_ms": self._target_streaming_delay_ms,
+            }
+
+            if self._settings.language:
+                if model in _MODELS_WITHOUT_LANGUAGE_SUPPORT:
+                    logger.warning(
+                        f"{self}: model {model} does not support a language hint; "
+                        "ignoring the language setting"
+                    )
+                elif (
+                    "language" in inspect.signature(self._client.audio.realtime.connect).parameters
+                ):
+                    connect_kwargs["language"] = str(self._settings.language).split("-")[0].lower()
+                else:
+                    logger.warning(
+                        f"{self}: language hint requires mistralai>=3.6.0; "
+                        "the installed SDK does not support it"
+                    )
+
+            if self._settings.context_bias:
+                if model in _MODELS_WITHOUT_CONTEXT_BIAS_SUPPORT:
+                    logger.warning(
+                        f"{self}: model {model} does not support context biasing; "
+                        "ignoring the context_bias setting"
+                    )
+                elif (
+                    "context_bias"
+                    in inspect.signature(self._client.audio.realtime.connect).parameters
+                ):
+                    connect_kwargs["context_bias"] = list(self._settings.context_bias)
+                else:
+                    logger.warning(
+                        f"{self}: context biasing requires mistralai>=3.6.0; "
+                        "the installed SDK does not support it"
+                    )
+
+            self._connection = await self._client.audio.realtime.connect(**connect_kwargs)
 
             self._receive_task = self.create_task(
                 self._receive_events(), name="mistral_stt_receive"

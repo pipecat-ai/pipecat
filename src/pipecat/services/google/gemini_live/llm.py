@@ -70,14 +70,17 @@ from pipecat.processors.aggregators.llm_context import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.google.frames import LLMSearchOrigin, LLMSearchResponseFrame, LLMSearchResult
-from pipecat.services.google.utils import update_google_client_http_options
+from pipecat.services.google.utils import (
+    gemini_api_http_options,
+    update_google_client_http_options,
+)
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.string import match_endofsentence
 from pipecat.utils.time import time_now_iso8601
-from pipecat.utils.tracing.service_decorators import traced_gemini_live, traced_stt
+from pipecat.utils.tracing.service_decorators import traced_gemini_live, traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 from .file_api import GeminiFileAPI
@@ -117,6 +120,7 @@ try:
         SpeechConfig,
         StartSensitivity,
         ThinkingConfig,
+        ThinkingLevel,
         TurnCoverage,
         VoiceConfig,
     )
@@ -418,6 +422,7 @@ class GeminiLiveLLMSettings(LLMSettings):
     proactivity: ProactivityConfig | dict | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
+@traced_realtime_llm
 class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     """Provides access to Google's Gemini Live API.
 
@@ -467,13 +472,18 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     # Lowest thinking_level the Live thinking models accept (they reject
     # MINIMAL), applied when no level is configured. Lowest keeps reply
     # latency down, matching the thinking defaults of GoogleLLMService.
-    _DEFAULT_THINKING_LEVEL = "LOW"
+    _DEFAULT_THINKING_LEVEL = ThinkingLevel.LOW
 
     @property
-    def _is_gemini_3(self) -> bool:
-        """Check if the current model is a Gemini 3.x model."""
+    def _uses_gemini_3_protocol(self) -> bool:
+        """Whether the current model speaks the Gemini 3.x-and-newer Live protocol.
+
+        Gemini 3.0 changed how a seeded context is turned into a reply; every
+        later model, the Gemini 4 Live family included, kept that behavior,
+        so the gate is a floor rather than a single major version.
+        """
         version = self._gemini_version
-        return version is not None and version[0] == 3
+        return version is not None and version[0] >= 3
 
     @property
     def _gemini_version(self) -> tuple[int, int] | None:
@@ -544,7 +554,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 update={"thinking_level": self._DEFAULT_THINKING_LEVEL}
             )
             logger.debug(
-                f"{self}: defaulting thinking_level to {self._DEFAULT_THINKING_LEVEL} "
+                f"{self}: defaulting thinking_level to {self._DEFAULT_THINKING_LEVEL.value} "
                 f"({self._settings.model} requires one)"
             )
         return thinking
@@ -807,7 +817,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         self._last_transcription_sent = ""
         self._bot_audio_buffer = bytearray()
         self._bot_text_buffer = ""
-        self._llm_output_buffer = ""
         self._transcription_timeout_task = None
 
         self._sample_rate = 24000
@@ -863,7 +872,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
     def create_client(self):
         """Create the Gemini API client instance. Subclasses can override this."""
-        self._client = Client(api_key=self._api_key, http_options=self._http_options)
+        self._client = Client(
+            api_key=self._api_key, http_options=gemini_api_http_options(self._http_options)
+        )
 
     @property
     def file_api(self) -> GeminiFileAPI:
@@ -1009,6 +1020,17 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             except Exception as e:
                 await self._handle_send_error(e)
 
+    def _consume_initial_turn_complete(self) -> bool:
+        """Clear the Gemini 2.5 initial turn-complete workaround and report if it was pending.
+
+        Any input that completes the turn (text, or ``turn_complete=True``
+        content) satisfies the workaround; a later explicit turn-complete
+        would race with realtime audio.
+        """
+        pending = self._needs_initial_turn_complete_message
+        self._needs_initial_turn_complete_message = False
+        return pending
+
     async def _handle_user_stopped_speaking(self, frame):
         self._user_is_speaking = False
         self._user_audio_preroll_buffer = bytearray()
@@ -1022,8 +1044,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 await self._session.send_realtime_input(activity_end=ActivityEnd())
             except Exception as e:
                 await self._handle_send_error(e)
-        if self._needs_initial_turn_complete_message:
-            self._needs_initial_turn_complete_message = False
+        if self._consume_initial_turn_complete():
             # NOTE: without this, the model ignores the context it's been
             # seeded with before the user started speaking
             await self._session.send_client_content(turn_complete=True)
@@ -1145,14 +1166,16 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         model reads them without answering. Whether it answers is the
         aggregator's call: an append that asks to run comes back to this
         service as the context frame the assistant aggregator pushes upstream,
-        which completes the turn (see :meth:`_handle_context`). Without a
-        context aggregator, the append starts a conversation on its own, which
-        is how a pipeline with no aggregators kicks one off.
+        which completes the turn (see :meth:`_handle_context`).
+
+        If the session hasn't received its first context yet, the messages
+        aren't sent. The assistant aggregator adds them to the context, and the
+        session starts from that context, so the model gets them then.
+
+        The messages are taken from this frame, not read from the context.
+        ``LLMUserAggregator._realtime_handle_messages_append`` explains why.
         """
-        if self._context is None:
-            await self._create_single_response(frame.messages)
-            return
-        if self._disconnecting or not self._session:
+        if self._context is None or self._disconnecting or not self._session:
             return
         turns = cast(
             "list[Content | ContentDict]",
@@ -1179,9 +1202,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         logger.debug(f"{self}: completing the turn for appended content")
         try:
             await self._session.send_client_content(turn_complete=True)
-            # Gemini 3.x wants turn_complete=True, but also won't run inference
-            # without a realtime input.
-            if self._is_gemini_3:
+            # Gemini 3.x and newer want turn_complete=True, but also won't
+            # run inference without a realtime input.
+            if self._uses_gemini_3_protocol:
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
             await self._handle_send_error(e)
@@ -1680,6 +1703,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         if sc and sc.turn_complete:
             if not message.usage_metadata:
                 logger.warning("Received turn_complete without usage_metadata")
+            # Usage goes first, so the reply it belongs to is still open when
+            # it is reported.
+            if message.usage_metadata:
+                await self._handle_msg_usage_metadata(message)
             if interaction_idle is False:
                 # The server is still reasoning in the background, so this
                 # turn_complete only closes an output chunk. Hold the turn
@@ -1690,8 +1717,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 # earlier one still being held.
                 self._discard_deferred_turn()
                 await self._handle_msg_turn_complete(message)
-            if message.usage_metadata:
-                await self._handle_msg_usage_metadata(message)
         if message.tool_call:
             await self._handle_msg_tool_call(message)
         if message.session_resumption_update:
@@ -1958,6 +1983,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         try:
             await self._session.send_realtime_input(text=text)
+            self._consume_initial_turn_complete()
         except Exception as e:
             await self._handle_send_error(e)
 
@@ -2063,10 +2089,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         # On reconnect, Gemini 2.5 needs us to force an inference so the user
         # doesn't momentarily experience a "forgotten" assistant (see
-        # docstring). Gemini 3.x doesn't have that limitation. In the
+        # docstring). Gemini 3.x and newer don't have that limitation. In the
         # non-reconnect case we honor the configured setting.
         if for_reconnect:
-            trigger_inference = not self._is_gemini_3
+            trigger_inference = not self._uses_gemini_3_protocol
         else:
             trigger_inference = self._inference_on_context_initialization
 
@@ -2074,7 +2100,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         # Enforce Gemini 2.5's "seed must end with user turn" requirement.
         seed_messages = messages
-        if not self._is_gemini_3:
+        if not self._uses_gemini_3_protocol:
             last_role = getattr(messages[-1], "role", None)
             if last_role != "user":
                 seed_messages = messages + [Content(role="user", parts=[Part(text=" ")])]
@@ -2086,8 +2112,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 turns=seed_messages,
                 turn_complete=trigger_inference,
             )
-            # Gemini 3.x wants turn_complete=True, but also won't run inference without a realtime input
-            if self._is_gemini_3 and trigger_inference:
+            # Gemini 3.x and newer want turn_complete=True, but also won't run inference without a realtime input
+            if self._uses_gemini_3_protocol and trigger_inference:
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
             await self._handle_send_error(e)
@@ -2095,46 +2121,11 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # Gemini 2.5-only workaround: when we've seeded without triggering
         # inference, flag that the next user_stopped_speaking should send
         # turn_complete=True so 2.5 picks up the seeded history.
-        if not trigger_inference and not self._is_gemini_3:
+        if not trigger_inference and not self._uses_gemini_3_protocol:
             self._needs_initial_turn_complete_message = True
 
         self._ready_for_realtime_input = True
 
-    async def _create_single_response(self, messages_list):
-        """Create a single response from a list of messages.
-
-        This is only here to support the very specific 'legacy' scenario of
-        kicking off a conversation using LLMMessagesAppendFrame when there's no
-        context aggregators in the pipeline (see process_frame for more details).
-        """
-        if self._disconnecting or not self._session:
-            return
-
-        # Create a throwaway context just for the purpose of getting messages
-        # in the right format
-        context = LLMContext(messages=messages_list)
-        adapter = self.get_llm_adapter()
-        messages = cast(
-            "list[Content | ContentDict]",
-            (await adapter.get_llm_invocation_params(context)).get("messages", []),
-        )
-
-        if not messages:
-            return
-
-        logger.debug(f"Creating response: {messages}")
-
-        await self.start_ttfb_metrics()
-
-        try:
-            await self._session.send_client_content(turns=messages, turn_complete=True)
-            # Gemini 3.x wants turn_complete=True, but also won't run inference without a realtime input
-            if self._is_gemini_3:
-                await self._session.send_realtime_input(text=" ")
-        except Exception as e:
-            await self._handle_send_error(e)
-
-    @traced_gemini_live(operation="llm_tool_result")
     async def _tool_result(
         self,
         tool_call_id: str,
@@ -2301,7 +2292,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         )
         await self.push_frame(frame)
 
-    @traced_gemini_live(operation="llm_tool_call")
     async def _handle_msg_tool_call(self, message: LiveServerMessage):
         """Handle tool call messages."""
         assert message.tool_call is not None
@@ -2331,16 +2321,11 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         await self.run_function_calls(function_calls_llm)
 
-    @traced_gemini_live(operation="llm_response")
     async def _handle_msg_turn_complete(self, message: LiveServerMessage):
         """Handle the turn complete message."""
         text = self._bot_text_buffer
 
-        # Trace the complete LLM response (this will be handled by the decorator)
-        # The decorator will extract the output text and usage metadata from the message
-
         self._bot_text_buffer = ""
-        self._llm_output_buffer = ""
 
         # Process grounding metadata if we have accumulated any
         if self._accumulated_grounding_metadata:
@@ -2362,13 +2347,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 # TEXT modality case
                 await self.push_frame(LLMFullResponseEndFrame())
 
-    @traced_stt
-    async def _handle_user_transcription(
-        self, transcript: str, is_final: bool, language: Language | None = None
-    ):
-        """Handle a transcription result with tracing."""
-        pass
-
     async def _push_user_transcription(self, text: str, result: LiveServerMessage | None = None):
         """Push a user transcription frame upstream.
 
@@ -2379,7 +2357,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             text: The transcription text to push
             result: Optional LiveServerMessage that triggered this transcription
         """
-        await self._handle_user_transcription(text, True, self._settings.language)
         await self.push_frame(
             TranscriptionFrame(
                 text=text,
@@ -2488,8 +2465,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # Check for grounding metadata in server content
         if message.server_content and message.server_content.grounding_metadata:
             self._accumulated_grounding_metadata = message.server_content.grounding_metadata
-        # Collect text for tracing
-        self._llm_output_buffer += text
 
         # NOTE: Shoot. When using Vertex AI, output transcription messages
         # arrive *before* the model_turn messages with audio, so we need to

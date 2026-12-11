@@ -271,6 +271,32 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(processor.cancelled, [True])
 
+    async def test_cancel_frame_in_progress_refuses_a_frame_cancelling_itself(self):
+        class SelfCancellingProcessor(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.errors: list[RuntimeError] = []
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TextFrame):
+                    try:
+                        await self._cancel_frame_in_progress(frame)
+                    except RuntimeError as e:
+                        self.errors.append(e)
+                await self.push_frame(frame, direction)
+
+        processor = SelfCancellingProcessor()
+        down, _ = await run_test(
+            processor,
+            frames_to_send=[TextFrame(text="first"), TextFrame(text="second")],
+            expected_down_frames=[TextFrame, TextFrame],
+        )
+
+        # Each frame is refused and goes on being processed.
+        self.assertEqual(len(processor.errors), 2)
+        self.assertEqual([f.text for f in down], ["first", "second"])
+
     async def test_interruptible_flag_decides_for_a_frame(self):
         """A plain frame marked uninterruptible survives, a marker frame marked interruptible does not."""
 
@@ -670,6 +696,36 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
             self.assertIn("direct mode", sink.getvalue())
         finally:
             logger.remove(handler_id)
+
+    async def test_push_frame_trace_logs(self):
+        """Pushing a frame is logged at the TRACE level in both directions."""
+        first = IdentityFilter()
+        second = IdentityFilter()
+        pipeline = Pipeline([first, second])
+        # Braces in the frame description must be logged as is.
+        down_frame = TextFrame(text="{down}")
+        up_frame = TextFrame(text="{up}")
+
+        sink = io.StringIO()
+        handler_id = logger.add(sink, level="TRACE", format="{message}")
+        try:
+            await run_test(
+                pipeline,
+                frames_to_send=[down_frame],
+                expected_down_frames=[TextFrame],
+            )
+            await run_test(
+                pipeline,
+                frames_to_send=[up_frame],
+                frames_to_send_direction=FrameDirection.UPSTREAM,
+                expected_up_frames=[TextFrame],
+            )
+        finally:
+            logger.remove(handler_id)
+
+        logs = sink.getvalue()
+        self.assertIn(f"Pushing {down_frame} downstream from {first} to {second}", logs)
+        self.assertIn(f"Pushing {up_frame} upstream from {second} to {first}", logs)
 
     async def test_start_frame_is_processed_first(self):
         """A processor holds every frame it receives until its StartFrame.

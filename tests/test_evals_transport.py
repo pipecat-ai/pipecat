@@ -32,6 +32,7 @@ from pipecat.evals.transport import (
     _query_flag,
 )
 from pipecat.frames.frames import LLMConfigureOutputFrame, UserImageRawFrame, UserImageRequestFrame
+from pipecat.transports.base_transport import VideoInSourceParams
 
 
 def _ws(path=None, request_path=None):
@@ -128,6 +129,17 @@ class TestEvalFastAPIWebsocketTransport(unittest.IsolatedAsyncioTestCase):
         serializer = transport._params.serializer
         self.assertTrue(serializer._capture_audio)
         self.assertTrue(serializer._capture_images)
+
+    def test_accepts_an_on_request_only_camera(self):
+        params = EvalTransportParams(
+            serializer=EvalSerializer(),
+            video_in_enabled=True,
+            video_in_sources={"camera": VideoInSourceParams(on_request_only=True)},
+        )
+        transport = EvalFastAPIWebsocketTransport(MagicMock(), params, EvalConnectionFlags())
+        camera = transport._params.video_in_sources["camera"]
+        self.assertTrue(camera.on_request_only)
+        self.assertNotIn("framerate", camera.model_fields_set)
 
     async def test_skip_tts_is_configured_before_on_client_connected(self):
         self.assertEqual(await self._greeting_skip_tts(True), [True])
