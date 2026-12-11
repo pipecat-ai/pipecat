@@ -327,16 +327,23 @@ class AWSPollyTTSService(TTSService):
             setup: Configuration object containing setup parameters.
         """
         await super().setup(setup)
-        self._client_ctx = self._aws_session.create_client(  # pyright: ignore[reportGeneralTypeIssues]
-            "polly",
-            **self._aws_params,  # pyright: ignore[reportArgumentType]
-        )
-        self._client = await self._client_ctx.__aenter__()
+        await self._ensure_client()
 
     async def cleanup(self):
         """Clean up the service and close its Polly client."""
         await super().cleanup()
         await self._close_client()
+
+    async def _ensure_client(self):
+        # Text the base class flushes on EndFrame reaches run_tts after stop()
+        # has closed the client, so it is reopened on demand.
+        if self._client is None:
+            self._client_ctx = self._aws_session.create_client(  # pyright: ignore[reportGeneralTypeIssues]
+                "polly",
+                **self._aws_params,  # pyright: ignore[reportArgumentType]
+            )
+            self._client = await self._client_ctx.__aenter__()
+        return self._client
 
     async def _close_client(self):
         if self._client_ctx is not None:
@@ -511,8 +518,7 @@ class AWSPollyTTSService(TTSService):
         base_params = {k: v for k, v in base_params.items() if v is not None}
 
         try:
-            assert self._client is not None
-            polly = self._client
+            polly = await self._ensure_client()
             marks_task = None
             if self._word_timestamps:
                 # The marks call runs alongside the audio call, so it adds no latency.

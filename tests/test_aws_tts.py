@@ -26,6 +26,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    TTSAudioRawFrame,
     TTSStoppedFrame,
     TTSTextFrame,
 )
@@ -532,6 +533,20 @@ async def test_stopping_closes_the_polly_client(how):
     await service.cleanup()
 
     assert session.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_run_tts_after_stop_reopens_the_client():
+    """A sentence synthesized after stop() opens a new client instead of failing."""
+    service, session = await _make_set_up_service()
+    await service.stop(EndFrame())
+
+    frames = await _drain(service, "Hello again.")
+    await service.cleanup()
+
+    assert any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    assert session.opened == 2
+    assert session.closed == 2
 
 
 @pytest.mark.asyncio
