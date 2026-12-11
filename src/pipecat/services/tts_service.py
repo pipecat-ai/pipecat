@@ -133,6 +133,7 @@ class _AudioContextPlayback:
     """Internal: what has happened so far while an audio context plays."""
 
     received_audio: bool = False
+    synthesis_failed: bool = False
     stop_frame_due: bool = False
     # TTSTextFrames, and any frames queued behind them that arrived before audio,
     # are held until the audio confirms that the text was actually spoken.
@@ -2161,7 +2162,9 @@ class TTSService(AIService):
                 self._word_timestamp_tracker.last_pts = f.pts
             await self.push_frame(f)
 
-    async def _apply_force_complete(self, context_id: str, received_audio: bool):
+    async def _apply_force_complete(
+        self, context_id: str, received_audio: bool, *, synthesis_failed: bool = False
+    ):
         """Force-complete a context's spoken slots and push any unblocked skipped frames.
 
         Called at end-of-context to handle TTS providers that silently drop word-timestamp
@@ -2173,12 +2176,14 @@ class TTSService(AIService):
             context_id: The audio context that has ended.
             received_audio: Whether any audio arrived for the context. Without
                 audio nothing was spoken, so the remaining text is dropped.
+            synthesis_failed: Whether the context reported a synthesis error.
+                Untimed text may not have been synthesized in this case.
         """
         await self._push_word_frames(
             self._aggregated_frame_sequencer.force_complete(
                 context_id,
                 self._word_timestamp_tracker.last_pts,
-                emit_remaining=received_audio,
+                emit_remaining=received_audio and not synthesis_failed,
             )
         )
 
@@ -2298,6 +2303,7 @@ class TTSService(AIService):
                 includes_inter_frame_spaces=item.includes_inter_frame_spaces,
             )
         elif isinstance(item, ErrorFrame):
+            playback.synthesis_failed = True
             await self.push_error_frame(item)
         elif self._should_hold_frame(item, playback):
             playback.held_frames.append(item)
@@ -2323,7 +2329,9 @@ class TTSService(AIService):
                 await self._push_resampler_tail(context_id, playback)
                 # Checking if we have any remaining spoken slots before pushing the TTSStoppedFrame
                 await self._release_held_frames_without_audio(context_id, playback)
-                await self._apply_force_complete(context_id, playback.received_audio)
+                await self._apply_force_complete(
+                    context_id, playback.received_audio, synthesis_failed=playback.synthesis_failed
+                )
                 playback.stop_frame_due = False
                 # Setting the last word timestamp as the TTSStoppedFrame PTS
                 if not item.pts:
@@ -2373,7 +2381,9 @@ class TTSService(AIService):
         await self._push_resampler_tail(context_id, playback)
         # Words the provider never timed come before the stop frame.
         await self._release_held_frames_without_audio(context_id, playback)
-        await self._apply_force_complete(context_id, playback.received_audio)
+        await self._apply_force_complete(
+            context_id, playback.received_audio, synthesis_failed=playback.synthesis_failed
+        )
         if playback.stop_frame_due:
             await self.push_frame(TTSStoppedFrame(context_id=context_id))
         await self.reset_word_timestamps()
