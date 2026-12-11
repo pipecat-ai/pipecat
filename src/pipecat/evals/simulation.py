@@ -38,7 +38,16 @@ Fields:
     the optional ``endpoint`` / ``extra`` the judge config also takes. Omitted,
     the persona runs on the same local Ollama model as the default judge. The
     model must support function calling: the persona ends the call by calling
-    its ``end_call`` tool.
+    its ``end_call`` tool. An optional integer ``seed`` is the base of the
+    persona's sampling seed: each run's seed is derived from it, the
+    simulation's name and the attempt (:func:`derive_persona_seed`), so every
+    bot in a suite meets the same caller for the same simulation and attempt,
+    and the next attempt meets a different one. ``pipecat eval run --seed``
+    overrides it. The seed is sent as the request's ``seed`` parameter, which
+    OpenAI and Ollama honor on a best-effort basis; a ``factory`` gets it as
+    ``seed`` in its config. It fixes the caller's sampling, not the
+    conversation: once two bots reply differently, their callers answer
+    different things.
 
 ``user``, ``judge``
     the blocks scenarios use (see :mod:`pipecat.evals.script`):
@@ -112,8 +121,13 @@ Fields:
     how many times the suite runs the simulation (default 1). Every run must
     pass: a persona does not say the same thing twice, so one run is an
     anecdote and three are a check.
+
+``bot_data``
+    a mapping the harness sends the bot when the run starts, as an
+    ``eval-scenario`` message; see :mod:`pipecat.evals.scenario`.
 """
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -127,6 +141,7 @@ from pipecat.evals.scenario_config import (
     _ConfigLine,
     _judge_segments,
     _llm_identity,
+    _parse_bot_data,
     _parse_judge_block,
     _parse_trigger_disconnect,
     _parse_user_block,
@@ -141,6 +156,25 @@ DEFAULT_MAX_SILENCE_S = 30.0
 
 # What a measured metric can measure, computed by the harness from the run.
 SIMULATION_MEASURES = ("turns", "duration", "words", "latency", "function_calls")
+
+
+def derive_persona_seed(base: int, simulation: str, attempt: int) -> int:
+    """The persona's sampling seed for one run of a simulation.
+
+    Stable across processes and machines (a hash, not Python's ``hash``), and
+    independent of the bot, so every bot in a suite meets the same caller for
+    ``(simulation, attempt)``.
+
+    Args:
+        base: The base seed (``simulator.seed`` or ``--seed``).
+        simulation: The simulation's name.
+        attempt: The 1-based attempt number.
+
+    Returns:
+        A non-negative seed below 2**31.
+    """
+    digest = hashlib.sha256(f"{base}:{simulation}:{attempt}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") % (2**31)
 
 
 @dataclass
@@ -257,7 +291,8 @@ class EvalSimulationScenario:
         metrics: The judged quality criteria.
         judge: Judge LLM config, as for a scenario.
         bot_audio: Whether the bot speaks (``judge.modality: audio``).
-        transcriber: STT config for the bot's audio in audio modality, else None.
+        transcriber: STT config for the bot's audio in audio modality, else None;
+            of a jury list, only the first ear transcribes a simulation.
         user_audio: Whether the persona's turns reach the bot as speech
             (``user.modality: audio``).
         user_speech: TTS config the persona's turns are synthesized with in
@@ -274,6 +309,8 @@ class EvalSimulationScenario:
                 No replacement. A bot fires ``on_client_disconnected`` whenever
                 the harness disconnects. Will be removed in 2.0.0.
         source_path: Path the simulation was loaded from, for error messages.
+        bot_data: A mapping the harness sends the bot when the run starts, or
+            ``None`` to send nothing (see :mod:`pipecat.evals.scenario`).
     """
 
     name: str
@@ -284,7 +321,7 @@ class EvalSimulationScenario:
     metrics: list[EvalSimulationMetric] = field(default_factory=list)
     judge: dict = field(default_factory=lambda: dict(_DEFAULT_JUDGE))
     bot_audio: bool = False
-    transcriber: dict | None = None
+    transcriber: dict | list[dict] | None = None
     user_audio: bool = False
     user_speech: dict | None = None
     max_turns: int = DEFAULT_MAX_TURNS
@@ -293,6 +330,7 @@ class EvalSimulationScenario:
     runs: int = 1
     trigger_disconnect: bool = False
     source_path: Path | None = None
+    bot_data: dict | None = None
 
     @classmethod
     @deprecated(
@@ -341,6 +379,9 @@ def _parse_simulation(data: dict, path: Path) -> EvalSimulationScenario:
     simulator = data.get("simulator") or {}
     if not isinstance(simulator, dict):
         raise ValueError(f"{path}: 'simulator:' must be a mapping naming the persona LLM")
+    seed = simulator.get("seed")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        raise ValueError(f"{path}: 'simulator.seed:' must be an integer, got {seed!r}")
 
     user_audio, user_speech = _parse_user_block(data.get("user"), path)
     if user_audio and user_speech is None:
@@ -368,6 +409,7 @@ def _parse_simulation(data: dict, path: Path) -> EvalSimulationScenario:
         runs=_positive_int(data, "runs", 1, path),
         trigger_disconnect=_parse_trigger_disconnect(data, path),
         source_path=path,
+        bot_data=_parse_bot_data(data, path),
     )
 
 

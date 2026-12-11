@@ -38,6 +38,7 @@ from pipecat.evals.results import (
     EvalTrace,
 )
 from pipecat.evals.scenario import EvalKind, EvalScriptScenario, EvalSimulationScenario
+from pipecat.evals.start_url import EvalStartError
 from pipecat.utils.base_object import BaseObject
 from pipecat.utils.deprecation import warn_deprecated
 
@@ -99,6 +100,23 @@ class EvalSessionParams(BaseModel):
             ``None``, asking only for what the expectations need. The level
             applies to all of the bot's functions, replacing the levels the
             bot set.
+        bot_headers: HTTP headers sent with the WebSocket handshake to the
+            bot, such as ``Authorization`` for a deployment that requires a
+            token. ``None`` sends none.
+        bot_start_key: API key a session-start bot URL (an ``http(s)://``
+            ``/start`` endpoint) is called with before each run's connection;
+            ``None`` reads ``PIPECAT_PUBLIC_KEY``. Unused for a WebSocket bot
+            URL.
+        bot_start_body: The bot's runner-args body, sent as the session-start
+            request's ``body`` field — how a deployed bot gets what a spawned
+            bot gets via ``--runner-body``. Unused for a WebSocket bot URL.
+        persona_seed: Simulations only: the base of the persona's sampling
+            seed, overriding the simulation's ``simulator.seed``. ``None``
+            uses ``simulator.seed``, if any. Each run's seed is derived from
+            it with the simulation's name and ``attempt``
+            (:func:`~pipecat.evals.simulation.derive_persona_seed`).
+        attempt: The 1-based attempt this run is of its (bot, scenario) pair;
+            a suite sets it per run. Used for the persona's seed.
         stop_bot: No effect: the harness ends the bot's session when a run
             finishes.
 
@@ -123,6 +141,11 @@ class EvalSessionParams(BaseModel):
     use_cache: bool = True
     audio_support_check: Literal["off", "when_advertised"] = "off"
     function_call_report_level: Literal["name", "full"] | None = None
+    bot_headers: dict[str, str] | None = None
+    bot_start_key: str | None = None
+    bot_start_body: dict | None = None
+    persona_seed: int | None = None
+    attempt: int = 1
     stop_bot: bool = False
     trigger_disconnect: bool = False
 
@@ -445,6 +468,8 @@ class EvalSession(BaseObject, Generic[R]):
             # A bot that never accepts is a clean <connect> failure.
             try:
                 await self._client.wait_for_bot()
+            except EvalStartError as e:
+                return self._result(started, [self._failure("<connect>", str(e), "connect_failed")])
             except (OSError, TimeoutError) as e:
                 reason = f"failed to connect to {self._bot_url}: {e.__class__.__name__}"
                 return self._result(started, [self._failure("<connect>", reason, "connect_failed")])

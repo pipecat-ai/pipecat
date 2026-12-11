@@ -23,13 +23,37 @@ and a scenario's keys say which kind it is:
     a *rubric*: what a simulation is judged on, without the caller, to judge a
     conversation the harness didn't drive, such as a production call
     (:class:`~pipecat.evals.simulation.EvalRubric`). It has nothing to run, so
-    ``pipecat eval run`` and ``pipecat eval suite`` skip it.
+    ``pipecat eval run`` skips it.
 
 They carry the same ``user:`` and ``judge:`` blocks
 (:mod:`pipecat.evals.scenario_config`), a rubric only the judge's. A file is
 read by a ``SafeLoader`` that resolves only plain-decimal integers, so a DTMF ``012`` keeps its digits, with
 an ``!include <path>`` tag that splices in another YAML file relative to the
 including one, so files can share their ``user:`` and ``judge:`` blocks.
+
+A path that is not beside the including file is looked up on the *include
+search path*: the directories given to :meth:`EvalScenarioFile.load`
+(``pipecat eval``'s ``--include-dir``, a manifest's ``include_dirs:``), then
+those in :data:`INCLUDE_PATH_ENV`, separated like ``PATH``. Scenarios kept apart
+from the blocks they share, such as a bot's scenarios in the bot's repository
+and a judge kept with the tooling that runs them, include those blocks by name::
+
+    judge: !include judge_text.yaml      # found on the include search path
+
+Either kind may carry ``bot_data:``, a mapping the harness hands the bot for
+that scenario: right after the handshake it sends an ``eval-scenario`` RTVI
+client message whose data is ``{"scenario": <name>, "bot_data": <mapping>}``
+(:data:`~pipecat.evals.serializer.EVAL_SCENARIO_MESSAGE_TYPE`). The eval
+transport passes it through, so the bot reads it in its RTVI
+``on_client_message`` handler. The harness gives it no meaning. A bot uses it to
+set up what the scenario assumes, such as the records a mock backend starts
+with, and a bot that does not handle it ignores it. A scenario without
+``bot_data:`` sends nothing::
+
+    - name: cancel_booking
+      persona: "Mark, cancelling Tuesday's appointment."
+      bot_data:
+        appointments: [{id: APT_0000, day: Tuesday, status: scheduled}]
 
 Any key a scenario can have may also sit at the top of the file. There it is
 the default for every scenario in the file. A scenario that sets the same key
@@ -120,14 +144,17 @@ loads a file as the scenarios it holds, and :func:`is_scenario_file` tells a
 scenario from a fragment it includes.
 """
 
+import dataclasses
+import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
 import yaml
 
-from pipecat.evals.scenario_config import EvalConfigured, describe_config
+from pipecat.evals.scenario_config import EvalConfigured, _parse_judge_block, describe_config
 from pipecat.evals.script import (
     FUNCTION_CALL_EVENTS,
     JUDGEABLE_EVENTS,
@@ -166,11 +193,35 @@ __all__ = [
     "EvalSimulationMetric",
     "EvalSimulationScenario",
     "EvalTurn",
+    "INCLUDE_PATH_ENV",
+    "JURY_FILE",
     "describe_config",
     "describe_simulation",
+    "include_search_path",
     "is_scenario_file",
+    "jury_search_paths",
+    "load_jury",
     "load_scenario_file",
+    "with_jury",
 ]
+
+
+# Directories, separated by ``os.pathsep``, where an ``!include`` path not found
+# beside the including file is looked for, after those a caller passes.
+INCLUDE_PATH_ENV = "PIPECAT_EVAL_INCLUDE_PATH"
+
+
+def include_search_path(include_dirs: Sequence[str | Path] = ()) -> tuple[Path, ...]:
+    """The include search path: ``include_dirs``, then :data:`INCLUDE_PATH_ENV`'s directories.
+
+    Args:
+        include_dirs: Directories to search first, in order.
+
+    Returns:
+        Every directory to try, in order.
+    """
+    from_env = [d for d in os.environ.get(INCLUDE_PATH_ENV, "").split(os.pathsep) if d]
+    return tuple(Path(d) for d in (*include_dirs, *from_env))
 
 
 class _ScenarioLoader(yaml.SafeLoader):
@@ -227,7 +278,7 @@ class EvalScenarioFile:
     scenarios: list[EvalLoadedScenario]
 
     @classmethod
-    def load(cls, path: str | Path) -> "EvalScenarioFile":
+    def load(cls, path: str | Path, include_dirs: Sequence[str | Path] = ()) -> "EvalScenarioFile":
         """Read a scenario file, parsing each scenario as whichever kind it is.
 
         A file in the deprecated shape, a scenario's own keys at the top level
@@ -236,6 +287,8 @@ class EvalScenarioFile:
 
         Args:
             path: Path to a scenario YAML file.
+            include_dirs: Directories an ``!include`` not found beside the file
+                is looked for in, before :data:`INCLUDE_PATH_ENV`'s.
 
         Returns:
             The loaded file.
@@ -246,7 +299,7 @@ class EvalScenarioFile:
             FileNotFoundError: If the path doesn't exist.
         """
         path = Path(path)
-        data = _load_mapping(path)
+        data = _load_mapping(path, include_dirs)
         name = data.get("name")
         if not name or not isinstance(name, str):
             raise ValueError(f"{path}: missing or invalid 'name:' field")
@@ -332,14 +385,22 @@ def load_scenario_file(path: str | Path) -> EvalLoadedScenario:
     return scenarios[0]
 
 
-def _load_mapping(path: Path) -> dict:
-    """Load a scenario file's top-level mapping, resolving ``!include`` tags relative to the file.
+def _load_yaml(path: Path, include_dirs: Sequence[str | Path] = ()):
+    """Load a scenario file's YAML, resolving ``!include`` tags beside the file, then on the search path."""
+    loader = include_loader(
+        path.parent, base=_ScenarioLoader, search_path=include_search_path(include_dirs)
+    )
+    with path.open(encoding="utf-8") as f:
+        return yaml.load(f, loader)
+
+
+def _load_mapping(path: Path, include_dirs: Sequence[str | Path] = ()) -> dict:
+    """Load a scenario file's top-level mapping, resolving ``!include`` tags as :func:`_load_yaml` does.
 
     Raises:
         ValueError: If the top level is not a mapping.
     """
-    with path.open(encoding="utf-8") as f:
-        data = yaml.load(f, include_loader(path.parent, base=_ScenarioLoader))
+    data = _load_yaml(path, include_dirs)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top level must be a mapping")
     return data
@@ -374,20 +435,87 @@ def _scenario_from_mapping(data: dict, path: Path, own: dict | None = None) -> E
     )
 
 
-def is_scenario_file(path: str | Path) -> bool:
+def is_scenario_file(path: str | Path, include_dirs: Sequence[str | Path] = ()) -> bool:
     """Whether a YAML file is a scenario of either kind, rather than a fragment one includes.
 
-    Every scenario has a ``name:``; an included fragment has none. A file that
+    Every scenario file is a mapping with a ``name:``; an included fragment is
+    a mapping without one, or not a mapping at all (a turns list). A file that
     does not parse counts as a scenario, so loading it reports the error
     instead of a directory run skipping it silently.
 
     Args:
         path: Path to a YAML file.
+        include_dirs: The include search path's first directories, as for
+            :meth:`EvalScenarioFile.load`.
 
     Returns:
-        True unless the file parses to a mapping without a ``name``.
+        True unless the file parses to something other than a mapping with a ``name``.
     """
     try:
-        return "name" in _load_mapping(Path(path))
-    except (ValueError, OSError, yaml.YAMLError):
+        data = _load_yaml(Path(path), include_dirs)
+    except (OSError, yaml.YAMLError):
         return True
+    return isinstance(data, dict) and "name" in data
+
+
+# The judge block ``--jury`` swaps in: a ``judge:`` whose ``transcription:`` lists the ears.
+JURY_FILE = "jury_audio.yaml"
+
+
+def jury_search_paths(scenario_path: Path, cwd: Path | None = None) -> list[Path]:
+    """Where ``--jury`` looks for :data:`JURY_FILE`, nearest first.
+
+    The scenario file's directory, then each parent up to and including the
+    working directory; a scenario outside the working directory has its own
+    directory searched alone.
+
+    Args:
+        scenario_path: The scenario file.
+        cwd: The working directory; the process's when ``None``.
+
+    Returns:
+        The candidate jury file paths, in search order.
+    """
+    cwd = (cwd or Path.cwd()).resolve()
+    directory = scenario_path.resolve().parent
+    if not directory.is_relative_to(cwd):
+        return [directory / JURY_FILE]
+    paths = [directory / JURY_FILE]
+    while directory != cwd:
+        directory = directory.parent
+        paths.append(directory / JURY_FILE)
+    return paths
+
+
+def load_jury(path: Path) -> tuple[dict | list[dict], dict]:
+    """Read a jury file into ``(transcriber, judge eval config)``.
+
+    Args:
+        path: The jury file, a ``judge:`` block with ``modality: audio``.
+
+    Returns:
+        The ``transcription:`` value and the ``eval:`` config.
+
+    Raises:
+        ValueError: If the file is not an audio-modality judge block.
+    """
+    bot_audio, transcriber, judge = _parse_judge_block(_load_mapping(path), path)
+    if not bot_audio or transcriber is None:
+        raise ValueError(f"{path}: a jury file needs 'modality: audio' and 'transcription:'")
+    return transcriber, judge
+
+
+def with_jury(
+    scenario: EvalScriptScenario, transcriber: dict | list[dict], judge: dict
+) -> EvalScriptScenario:
+    """The audio-modality ``scenario`` with its ``judge:`` block replaced by a jury file's.
+
+    Args:
+        scenario: A scripted scenario that judges the bot's audio.
+        transcriber: The jury file's ``transcription:`` value.
+        judge: The jury file's ``eval:`` config.
+
+    Returns:
+        A copy of the scenario judged by the jury.
+    """
+    return dataclasses.replace(scenario, transcriber=transcriber, judge=judge)
