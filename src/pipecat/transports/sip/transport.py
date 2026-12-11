@@ -131,7 +131,9 @@ shared between instances (see
 """
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
 
 from loguru import logger
 
@@ -141,6 +143,7 @@ from pipecat.audio.utils import create_stream_resampler, mix_channels, repeat_ch
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
+    DataFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -271,6 +274,28 @@ def _rgb_to_i420(data: bytes, width: int, height: int) -> bytes:
     rgb = np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3))
     i420 = cv2.cvtColor(rgb, cv2.COLOR_RGB2YUV_I420)
     return i420.tobytes()
+
+
+# A queued call transfer waits this long, at most, for speech already
+# written to the call to be sent before it starts.
+AUDIO_OUT_DRAIN_SECS = 1.0
+
+
+@dataclass
+class SIPCallTransferFrame(DataFrame):
+    """A call transfer that follows the speech queued before it.
+
+    Queues :meth:`SIPTransport.sip_call_transfer`: the transfer starts
+    once the audio ahead of this frame has been sent, so the bot finishes
+    its sentence first. A transfer that cannot start is pushed as an
+    error.
+
+    Parameters:
+        settings: The call transfer settings, as
+            :meth:`SIPTransport.sip_call_transfer` takes them.
+    """
+
+    settings: Mapping[str, Any] = field(default_factory=dict)
 
 
 # Daily's sip_call_transfer settings that only a PSTN transfer uses.
@@ -655,6 +680,24 @@ class SIPOutputTransport(BaseOutputTransport):
             logger.warning(f"{self} video frame refused: {e}")
             return False
 
+    async def write_transport_frame(self, frame: Frame):
+        """Start a queued call transfer once the speech before it has been sent."""
+        if isinstance(frame, SIPCallTransferFrame):
+            await self._drain_tx()
+            error = await self._transport.sip_call_transfer(frame.settings)
+            if error:
+                await self.push_error(f"Unable to transfer SIP call: {error}")
+
+    async def _drain_tx(self):
+        """Wait until the call has sent what was written to it."""
+        waited = 0.0
+        while waited < AUDIO_OUT_DRAIN_SECS:
+            info = self._transport._media_connection().audio_info()
+            if info is None or not info.tx_ready or not info.tx_buffered:
+                return
+            await asyncio.sleep(AUDIO_OUT_RETRY_SECS)
+            waited += AUDIO_OUT_RETRY_SECS
+
     def _supports_native_dtmf(self) -> bool:
         return True
 
@@ -978,7 +1021,10 @@ class SIPTransport(BaseTransport):
         answered. A target that does not answer, is busy or refuses ends
         the caller's call.
 
-        Transfers at once, ahead of audio still queued in the pipeline.
+        Transfers at once, ahead of audio still queued in the pipeline, so
+        the caller can miss the end of what the bot is saying. To transfer
+        after queued audio has played, push a :class:`SIPCallTransferFrame`
+        instead.
 
         Example::
 

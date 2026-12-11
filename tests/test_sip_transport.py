@@ -34,6 +34,7 @@ from pipecat.tests.utils import run_test  # noqa: E402
 from pipecat.transports.base_output import BaseOutputTransport  # noqa: E402
 from pipecat.transports.sip.connection import SIPConnection  # noqa: E402
 from pipecat.transports.sip.transport import (  # noqa: E402
+    SIPCallTransferFrame,
     SIPOutputTransport,
     SIPParams,
     SIPTransport,
@@ -1784,3 +1785,56 @@ async def test_the_bot_neither_speaks_into_nor_hears_a_call_transfer():
     input_transport.push_audio_frame.assert_not_awaited()
     connection.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
     target.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
+
+
+@pytest.mark.asyncio
+async def test_a_queued_call_transfer_starts_after_the_speech_before_it_is_sent():
+    transport, connection, target = _in_a_call()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    order = []
+    # Two polls find speech still waiting to be sent, the third finds none.
+    buffered = iter([320, 160, 0])
+
+    def audio_info():
+        left = next(buffered)
+        order.append(f"buffered {left}")
+        return tx_info(tx_buffered=left)
+
+    connection.audio_info = Mock(side_effect=audio_info)
+    target.dial = AsyncMock(side_effect=lambda *args, **kwargs: order.append("dial"))
+
+    await output.write_transport_frame(
+        SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"})
+    )
+
+    assert order == ["buffered 320", "buffered 160", "buffered 0", "dial"]
+    assert transport._transfer is not None
+
+
+@pytest.mark.asyncio
+async def test_a_queued_call_transfer_that_cannot_start_is_an_error():
+    transport, connection, target = _in_a_call()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output.push_error = AsyncMock()
+    connection.audio_info = Mock(return_value=None)
+
+    await output.write_transport_frame(SIPCallTransferFrame(settings={"toEndPoint": "9196"}))
+
+    error = output.push_error.await_args.args[0]
+    assert error.startswith("Unable to transfer SIP call: toEndPoint: 9196 must start with")
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_a_queued_call_transfer_does_not_wait_for_a_call_that_stopped_sending():
+    transport, connection, target = _in_a_call()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    # Audio is left in the buffer, but the call no longer sends: no waiting.
+    connection.audio_info = Mock(return_value=tx_info(tx_buffered=320, tx_ready=False))
+
+    await output.write_transport_frame(
+        SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"})
+    )
+
+    connection.audio_info.assert_called_once()
+    target.dial.assert_awaited_once()
