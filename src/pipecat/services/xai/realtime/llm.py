@@ -220,8 +220,8 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
     this service applies an ``LLMMessagesAppendFrame``, an
     ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
     well as to the ``LLMContext``. An update or a transform that removes
-    anything but the conversation's last messages, or adds a message anywhere
-    but the end, changes the ``LLMContext`` only.
+    anything but the conversation's last messages, or adds a message ahead of
+    every other one, changes the ``LLMContext`` only.
     ``docs/architecture/realtime-context-edits/README.md`` has the details for
     every realtime service.
     """
@@ -338,7 +338,11 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         # two items of the same role next to each other, the API merges them
         # into one item without reporting it, so the context sync removes
         # items from the end of the conversation only.
-        self._context_sync = RealtimeContextSync(service_name=self.name, removes_from_end_only=True)
+        self._context_sync = RealtimeContextSync(
+            service_name=self.name,
+            removes_from_end_only=True,
+            inserts_after_an_item_only=True,
+        )
         self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
         self._context_sync.add_event_handler(
             "on_append_messages", self._on_context_sync_append_messages
@@ -354,6 +358,9 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         )
         self._context_sync.add_event_handler(
             "on_delete_provider_item", self._on_context_sync_delete_provider_item
+        )
+        self._context_sync.add_event_handler(
+            "on_insert_message", self._on_context_sync_insert_message
         )
 
         self._session_id: str | None = None
@@ -793,28 +800,46 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
     ):
         """Put messages into the conversation as items, as the context sync asks.
 
-        The adapter decides a message's items: one for its text, one for each
-        function call it makes, one for a function call's result.
-
         Before the session's conversation is set up, nothing is sent: the setup
         sends the context sync's current context, which holds the messages.
         """
         if not self._conversation_is_set_up:
             return
         for message in messages:
-            for item in self.get_llm_adapter().to_conversation_items(message):
-                await self._send_context_item(item, message)
+            await self._send_message(message)
 
-    async def _send_context_item(self, item: events.ConversationItem, message: LLMContextMessage):
-        """Put an item that carries a context message at the end of the conversation.
+    async def _send_message(
+        self, message: LLMContextMessage, *, previous_item_id: str | None = None
+    ):
+        """Put a context message into the conversation as the items that carry it.
 
-        The context sync is told which message, or which function call, the
-        item stands for.
+        The items go after the one named, each after the one before it, or at
+        the end. The adapter decides the items: one for the message's text,
+        one for each function call it makes, one for a function call's result.
+        """
+        for item in self.get_llm_adapter().to_conversation_items(message):
+            await self._send_context_item(item, message, previous_item_id=previous_item_id)
+            if previous_item_id is not None:
+                previous_item_id = item.id
+
+    async def _send_context_item(
+        self,
+        item: events.ConversationItem,
+        message: LLMContextMessage,
+        *,
+        previous_item_id: str | None = None,
+    ):
+        """Put an item that carries a context message into the conversation.
+
+        The item goes after the one named, or at the end. The context sync is
+        told which message, or which function call, the item stands for.
         """
         # The API will report the item back as added. Make sure we don't treat
         # that as the model starting a response or calling a function.
         self._messages_added_manually[item.id] = True
-        await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        await self.send_client_event(
+            events.ConversationItemCreateEvent(item=item, previous_item_id=previous_item_id)
+        )
         if item.call_id:
             self._context_sync.record_function_call_provider_item(item.id, item.call_id)
         else:
@@ -824,10 +849,11 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         """Have the context sync carry an update's changes to the API's conversation and the context.
 
         The context sync removes the items of the messages an update removes
-        when those are the last messages of the conversation, and hands this
-        service the messages the update adds at the end as appended ones. An
-        update that removes or adds a message anywhere else changes the context
-        only, and the context sync logs a warning that says so.
+        when those are the last messages of the conversation, and adds the
+        messages it adds, each after the item of the message before it. An
+        update that removes a message from anywhere else, or adds one ahead of
+        every item the conversation keeps, changes the context only, and the
+        context sync logs a warning that says so.
         """
         await self._context_sync.handle_messages_update(frame)
 
@@ -837,6 +863,20 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         As for an update (see :meth:`_handle_messages_update`).
         """
         await self._context_sync.handle_messages_transform(frame)
+
+    async def _on_context_sync_insert_message(
+        self,
+        context_sync: RealtimeContextSync,
+        message: LLMContextMessage,
+        previous_item_id: str | None,
+    ):
+        """Put a message into the conversation after an item, as the context sync asks.
+
+        The API puts an item at the end when the request names no item to
+        follow. The context sync names none only while the conversation holds
+        no items, when the end is also the start.
+        """
+        await self._send_message(message, previous_item_id=previous_item_id)
 
     async def _on_context_sync_delete_provider_item(
         self, context_sync: RealtimeContextSync, item_id: str

@@ -713,6 +713,42 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         self.assertIn("puts a system message at the start of the context", warning)
         self.assertIn("system_instruction", warning)
 
+    async def _set_up_inserting_after_an_item_only(self):
+        self.context_sync = RealtimeContextSync(
+            service_name="RealtimeService#0", inserts_after_an_item_only=True
+        )
+        await self._set_up()
+
+    async def test_a_service_that_inserts_after_an_item_only_adds_nothing_at_the_start(self):
+        await self._set_up_inserting_after_an_item_only()
+
+        await self._update([_message("A"), self.first, self.second])
+
+        self.assertEqual(self.sent, [])
+        (warning,) = self.warnings
+        self.assertIn("can't add messages at the start of the provider's conversation", warning)
+
+    async def test_a_service_that_inserts_after_an_item_only_inserts_everywhere_else(self):
+        await self._set_up_inserting_after_an_item_only()
+
+        await self._update([self.first, _message("A"), self.second, _message("B")])
+
+        self.assertEqual(
+            self.sent, [("insert", "item_A", "item_first"), ("insert", "item_B", "item_second")]
+        )
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_service_that_inserts_after_an_item_only_fills_an_emptied_conversation(self):
+        await self._set_up_inserting_after_an_item_only()
+
+        await self._update([_message("A")])
+
+        self.assertEqual(
+            self.sent,
+            [("delete", "item_first"), ("delete", "item_second"), ("insert", "item_A", None)],
+        )
+        self.assertEqual(self.warnings, [])
+
     async def test_a_system_message_added_anywhere_else_gets_an_item(self):
         await self._set_up()
 

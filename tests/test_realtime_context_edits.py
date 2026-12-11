@@ -874,7 +874,7 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         (warning,) = self._context_only_warnings()
         self.assertIn("can only remove messages from the end", warning)
 
-    async def test_a_transform_that_adds_a_message_anywhere_else_changes_the_context_only(self):
+    async def test_a_transform_that_adds_a_message_at_the_start_changes_the_context_only(self):
         question = {"role": "user", "content": "What's the weather?"}
         await self._start_session(LLMContext([question]))
 
@@ -886,17 +886,45 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(frame.realtime_patch.insertions), 1)
         self.assertEqual(self._sent(), [])
         (warning,) = self._context_only_warnings()
-        self.assertIn("can only add messages at the end", warning)
+        self.assertIn("can't add messages at the start", warning)
+
+    async def test_an_inserted_message_goes_in_after_the_item_of_the_message_before_it(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        question_item_id, _ = await self._start_session(LLMContext([question, answer]))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note, answer]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.create")
+        self.assertEqual(event.previous_item_id, question_item_id)
+        self.assertEqual(event.item.content[0].text, "The user is in Lisbon.")
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_a_message_that_replaces_the_whole_conversation_names_no_item_to_follow(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        (question_item_id,) = await self._start_session(LLMContext([question]))
+        fresh = {"role": "user", "content": "Let's start over."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[fresh]))
+
+        deleted, created = self._sent()
+        self.assertEqual(deleted.item_id, question_item_id)
+        self.assertEqual(created.item.content[0].text, "Let's start over.")
+        self.assertIsNone(created.previous_item_id)
+        self.assertEqual(self._context_only_warnings(), [])
 
     async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
         question = {"role": "user", "content": "What's the weather?"}
-        await self._start_session(LLMContext([question]))
+        (question_item_id,) = await self._start_session(LLMContext([question]))
         note = {"role": "developer", "content": "The user is in Lisbon."}
 
         await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
 
         (event,) = self._sent()
         self.assertEqual(event.type, "conversation.item.create")
+        self.assertEqual(event.previous_item_id, question_item_id)
         self.assertEqual(event.item.content[0].text, "The user is in Lisbon.")
         self.assertEqual(self._context_only_warnings(), [])
 

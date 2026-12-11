@@ -189,6 +189,13 @@ class RealtimeContextSync(BaseObject):
     It goes by the messages it knows: an item it has no message for, such as
     a reply still being spoken, can still follow an item it deletes.
 
+    Some providers insert an item after another one and have no way to put an
+    item first. A service with such a provider says so when it creates this
+    class (``inserts_after_an_item_only=True``). A patch that adds a message
+    ahead of every item the conversation keeps then changes the
+    ``LLMContext`` only. While the conversation holds no items its start is
+    also its end, and the service adds the message there.
+
     Some providers take text from the user's side only once a session has
     started. A service with such a provider says so when it creates this
     class (``adds_user_messages_only=True``), and sends a system or developer
@@ -272,6 +279,7 @@ class RealtimeContextSync(BaseObject):
         service_name: str,
         function_call_results_trigger_response: bool = False,
         removes_from_end_only: bool = False,
+        inserts_after_an_item_only: bool = False,
         adds_user_messages_only: bool = False,
         **kwargs,
     ):
@@ -288,6 +296,10 @@ class RealtimeContextSync(BaseObject):
                 only lose its last items safely. When True, an update or a
                 transform that removes a message from anywhere else changes
                 the context only.
+            inserts_after_an_item_only: Whether the provider can only insert
+                an item after another one. When True, an update or a
+                transform that adds a message ahead of every item the
+                conversation keeps changes the context only.
             adds_user_messages_only: Whether the provider's conversation can
                 only gain user messages. When True, an append, an update or a
                 transform that adds an assistant message changes the context
@@ -298,6 +310,7 @@ class RealtimeContextSync(BaseObject):
         self._service_name = service_name
         self._function_call_results_trigger_response = function_call_results_trigger_response
         self._removes_from_end_only = removes_from_end_only
+        self._inserts_after_an_item_only = inserts_after_an_item_only
         self._adds_user_messages_only = adds_user_messages_only
         self._context: LLMContext | None = None
         # The context as an LLMContextRealtimePreSeedFrame brought it, to work
@@ -679,6 +692,14 @@ class RealtimeContextSync(BaseObject):
                 self._item_to_insert_after(insertion.after, kept_messages, item_messages)
                 for insertion in insertions
             ]
+            if (
+                self._inserts_after_an_item_only
+                and None in previous_item_ids
+                and any(item_id not in item_ids for item_id in self._provider_items)
+            ):
+                raise _ConversationEditError(
+                    "this service can't add messages at the start of the provider's conversation"
+                )
         except _ConversationEditError as e:
             self._warn_context_only(frame, e)
             return
