@@ -89,9 +89,89 @@ Once a session is running, every service treats an edit the same way:
   message, which is where a rewritten reply lands, is read as the bot's own by every model
   tried.
 
+## Known gaps
+
+A limit a provider imposes is in the table's Notes column. This section lists where a service
+does less than its provider might allow, or less than a developer might expect, with the
+reason.
+
+- **A session's instructions don't follow an edit to the opening system message.**
+  - What happens: where the system message that opens the context became the session's
+    instructions (see above), an edit that removes or replaces that message leaves the
+    instructions as they are. On Rime Prism, an edit that replaces it removes its history item
+    and adds none for the new one. A session that is set up again, after a reconnect, starts
+    from the context as it is then.
+  - Why: an opening system message in the context is deprecated in favor of
+    `system_instruction` on the service, so sending one on an edit isn't built.
+- **Only a message's text reaches the provider.**
+  - What happens: every service sends the text of a message a frame adds, and leaves out its
+    image and audio parts. (Rime Prism refuses an `LLMMessagesAppendFrame` whose message holds
+    such a part.) OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure
+    Voice Live and Grok Realtime also start a session from a history's text only.
+  - Why: a realtime service gets audio, and images where its provider takes them, as frames
+    while a session runs. Converting a context message's image and audio parts to a provider's
+    items isn't built.
+- **A function call that a frame adds, on four services.**
+  - What happens: Gemini Live, Nova Sonic and Ultravox add no call to the provider's
+    conversation, and send the result's text as text from the user's side. Rime Prism does the
+    same for an `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame`, with the result's
+    text in a system item, and adds a call and its result as history items of their own for an
+    `LLMMessagesAppendFrame` that holds both. The other services add a `function_call` item
+    and a `function_call_output` item.
+  - Why: Prism's history takes a call and its result as a pair, and the service makes an
+    update's or a transform's additions one message at a time. For Gemini Live, Nova Sonic and
+    Ultravox, whether the API takes a function call from the client once a session has started
+    is unchecked.
+- **A function call that is still running when a session starts.**
+  - What happens: on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime and
+    Grok Realtime, the call's result goes into the conversation as a message about the call,
+    where a `function_call_output` item would answer the call the session started with.
+  - Why: the service answers with a `function_call_output` item only a call the model made in
+    the session that is running. Recognizing a call a session started with isn't built.
+- **A message the provider never got.**
+  - What happens: an edit that removes such a message, or adds one right after it, changes the
+    `LLMContext` only, because the service knows no item for it. This covers a message that
+    code wrote straight into the `LLMContext` without a frame, and a message that an earlier
+    edit added to the `LLMContext` only. So once an edit has changed the `LLMContext` only, a
+    later edit that removes what it added does too, a later update that clears the context
+    included. The messages that the earlier edit removed stay in the provider's conversation
+    until the session is set up again.
+  - Why: `RealtimeContextSync` makes an edit only when it knows the item of every message the
+    edit touches. It can't tell a message the provider never got from one whose item it was
+    never told about, which is still at the provider.
+- **Speech that the `LLMContext` has yet to record.**
+  - What happens: a reply the bot is still speaking, or a user turn with no transcript yet, is
+    an item at the provider and no message in the `LLMContext`. An edit leaves it in the
+    provider's conversation. On Grok Realtime, such an item can follow the items an edit
+    deletes "from the end", and the xAI API can then merge two items of the same role.
+  - Why: an edit is worked out from the messages of the `LLMContext`, and
+    `RealtimeContextSync` learns a spoken item's place when an aggregator writes its message.
+- **Two additions around a message with no item.**
+  - What happens: when one edit adds messages just before and just after a message that has no
+    provider item, such as one with no text, both groups go after the same item, and the
+    provider gets them in the opposite order.
+  - Why: a message with no item holds no place at the provider, so `RealtimeContextSync` puts
+    what follows it after the nearest earlier item. Ordering two such groups isn't built.
+- **A message in a provider's own format.**
+  - What happens: no service sends an `LLMSpecificMessage` that a frame adds. OpenAI Realtime,
+    Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure Voice Live and Grok Realtime
+    leave one out of the history a session starts from too.
+  - Why: a service reads a message a frame adds as a standard message, and these services
+    define no format of their own for a conversation item in the context.
+- **A change the provider refuses.**
+  - What happens: when the provider refuses a deletion or an insertion, such as one that names
+    an item it no longer holds, the session carries on and the `LLMContext` keeps the edit, so
+    the two differ. OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure
+    Voice Live and Grok Realtime log a warning, and Rime Prism pushes a non-fatal `ErrorFrame`.
+  - Why: the provider reports a refusal after the edit's other changes are made, so the edit
+    can't be taken back whole. Each service reports the refusal the way it reports its
+    provider's other errors.
+
 ## Changing a service
 
 A change to how a service appends, removes or inserts messages, to the role a message gets at
 the provider, or to how a session starts from a history, changes that service's row. A new
-realtime service gets a row, and its class docstring points to this page.
+realtime service gets a row, and its class docstring points to this page. A new limit gets its
+reason too: in the row's Notes when the provider imposes it, and as an entry under "Known
+gaps" when the service could do more.
 `tests/test_realtime_context_edits_table.py` checks that every service has both.
