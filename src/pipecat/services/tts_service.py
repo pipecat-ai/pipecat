@@ -21,7 +21,7 @@ from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
-from pipecat.audio.utils import create_stream_resampler
+from pipecat.audio.utils import create_stream_resampler, detect_speech_onset
 from pipecat.expressive.formatter import (
     EXPRESSION_TAG_PATTERN,
     EXPRESSION_TAGS,
@@ -141,6 +141,19 @@ class _AudioContextPlayback:
     # when it isn't the service's rate.
     audio_rate: int = 0
     resampler: BaseAudioResampler | None = None
+    # With ``trim_leading_silence``: whether the context's first word is still
+    # being looked for, and the frame carrying the audio held until it is found.
+    trimming: bool = False
+    lead_in: TTSAudioRawFrame | None = None
+
+
+# With ``trim_leading_silence``: the audio searched for a context's first word,
+# the audio left in front of it, and the shortest sound taken for its start. The
+# last is under detect_speech_onset's default so that a short first syllable
+# ahead of a stop closure is not dropped with the lead-in.
+_LEAD_IN_MAX_SECS = 3.0
+_LEAD_IN_KEEP_SECS = 0.025
+_LEAD_IN_MIN_VOICED_MS = 30.0
 
 
 # The text types an LLM writes its replies in, where expressive conversation
@@ -230,6 +243,8 @@ class TTSService(AIService):
         settings: TTSSettings | None = None,
         # if True, the context ID is reused within an LLM turn
         reuse_context_id_within_turn: bool = True,
+        # if True, drop the leading silence of each audio context
+        trim_leading_silence: bool = False,
         **kwargs,
     ):
         """Initialize the TTS service.
@@ -302,6 +317,12 @@ class TTSService(AIService):
             settings: The runtime-updatable settings for the TTS service.
             reuse_context_id_within_turn: Whether the service should reuse context IDs within the
                 same turn.
+            trim_leading_silence: Whether to drop the silence, or low-level noise, a service
+                sends ahead of the first word of each audio context. The audio is held until
+                the first word is found, then pushed from 25 ms before it. It is pushed whole
+                when no word is found in its first 3 seconds or before the context ends.
+                Word timestamps move back by the audio dropped. TTFA metrics keep measuring
+                the audio as the service sent it.
             **kwargs: Additional arguments passed to the parent AIService.
         """
         super().__init__(
@@ -344,6 +365,7 @@ class TTSService(AIService):
         self._push_stop_frames: bool = push_stop_frames
         self._push_start_frame: bool = push_start_frame
         self._stop_frame_timeout_s: float = stop_frame_timeout_s
+        self._trim_leading_silence: bool = trim_leading_silence
         self._push_silence_after_stop: bool = push_silence_after_stop
         self._silence_time_s: float = silence_time_s
         self._pause_frame_processing: bool = pause_frame_processing
@@ -982,9 +1004,14 @@ class TTSService(AIService):
     # Word timestamps
     #
 
-    async def start_word_timestamps(self):
-        """Start tracking word timestamps from the current time."""
-        for cached in self._word_timestamp_tracker.start(self.get_clock().get_time()):
+    async def start_word_timestamps(self, trimmed: int = 0):
+        """Start tracking word timestamps from the current time.
+
+        Args:
+            trimmed: Nanoseconds of audio dropped from the start of the audio
+                the words are timed against, so they keep their place in it.
+        """
+        for cached in self._word_timestamp_tracker.start(self.get_clock().get_time() - trimmed):
             await self._add_word_timestamps(
                 [(cached.word, cached.timestamp, cached.end)],
                 cached.context_id,
@@ -2261,7 +2288,7 @@ class TTSService(AIService):
 
     async def _handle_audio_context(self, context_id: str):
         """Push an audio context's items in order until it ends or goes quiet."""
-        playback = _AudioContextPlayback()
+        playback = _AudioContextPlayback(trimming=self._trim_leading_silence)
         item = await self._next_audio_context_item(context_id)
         while item is not None:
             await self._push_audio_context_item(context_id, item, playback)
@@ -2304,13 +2331,19 @@ class TTSService(AIService):
         else:
             if isinstance(item, TTSAudioRawFrame):
                 await self._resample_context_audio(context_id, item, playback)
+                trimmed = None
+                if playback.trimming:
+                    trimmed = await self._trim_lead_in(item, playback)
+                    if trimmed is None:
+                        return
                 # Set the word-timestamp baseline once, on the first audio chunk.
                 if not playback.received_audio:
                     await self.stop_ttfb_metrics()
-                    await self.start_word_timestamps()
+                    await self.start_word_timestamps(trimmed or 0)
                     await self._push_held_frames(playback)
                 playback.received_audio = True
-                await self.process_ttfa_metrics(item)
+                if trimmed is None:
+                    await self.process_ttfa_metrics(item)
             elif isinstance(item, TTSStartedFrame):
                 playback.stop_frame_due = self._push_stop_frames
                 # Stamp appropriate append_to_context value onto every
@@ -2320,6 +2353,7 @@ class TTSService(AIService):
                 if tts_context is not None:
                     item.append_to_context = tts_context.append_to_context
             elif isinstance(item, TTSStoppedFrame):
+                await self._push_untrimmed_lead_in(playback)
                 await self._push_resampler_tail(context_id, playback)
                 # Checking if we have any remaining spoken slots before pushing the TTSStoppedFrame
                 await self._release_held_frames_without_audio(context_id, playback)
@@ -2329,6 +2363,55 @@ class TTSService(AIService):
                 if not item.pts:
                     item.pts = self._word_timestamp_tracker.last_pts
             await self.push_frame(item)
+
+    async def _trim_lead_in(
+        self, frame: TTSAudioRawFrame, playback: _AudioContextPlayback
+    ) -> int | None:
+        """Hold a context's audio until its first word is found, then drop the lead-in.
+
+        The audio held so far moves into ``frame``. Once the first word is found
+        ``frame`` carries the audio from just before it. Without one in the audio
+        searched, ``frame`` carries all of it.
+
+        Returns:
+            The nanoseconds of audio dropped once ``frame`` is ready to push, or
+            None while the audio is still held.
+        """
+        await self.stop_ttfb_metrics()
+        # Metrics measure the audio as the service sent it, lead-in included.
+        await self.process_ttfa_metrics(frame)
+        if playback.lead_in:
+            frame.audio = playback.lead_in.audio + frame.audio
+        frame_bytes = 2 * frame.num_channels
+        limit = int(_LEAD_IN_MAX_SECS * frame.sample_rate) * frame_bytes
+        searched = frame.audio[: min(len(frame.audio), limit) // frame_bytes * frame_bytes]
+        onset = detect_speech_onset(
+            searched,
+            frame.sample_rate,
+            frame.num_channels,
+            min_voiced_ms=_LEAD_IN_MIN_VOICED_MS,
+        )
+        if onset is None and len(frame.audio) < limit:
+            playback.lead_in = frame
+            return None
+        dropped = max(0, (onset or 0) - int(_LEAD_IN_KEEP_SECS * frame.sample_rate))
+        frame.audio = frame.audio[dropped * frame_bytes :]
+        frame.num_frames = len(frame.audio) // frame_bytes
+        playback.trimming = False
+        playback.lead_in = None
+        return dropped * 1_000_000_000 // frame.sample_rate
+
+    async def _push_untrimmed_lead_in(self, playback: _AudioContextPlayback):
+        """Push the audio still held for trimming, whole: no first word was found in it."""
+        frame, playback.lead_in, playback.trimming = playback.lead_in, None, False
+        if not frame:
+            return
+        frame.num_frames = len(frame.audio) // (2 * frame.num_channels)
+        if not playback.received_audio:
+            await self.start_word_timestamps()
+            await self._push_held_frames(playback)
+        playback.received_audio = True
+        await self.push_frame(frame)
 
     async def _resample_context_audio(
         self, context_id: str, frame: TTSAudioRawFrame, playback: _AudioContextPlayback
@@ -2370,6 +2453,7 @@ class TTSService(AIService):
 
     async def _end_audio_context(self, context_id: str, playback: _AudioContextPlayback):
         """Finish the playing audio context once it ends or goes quiet."""
+        await self._push_untrimmed_lead_in(playback)
         await self._push_resampler_tail(context_id, playback)
         # Words the provider never timed come before the stop frame.
         await self._release_held_frames_without_audio(context_id, playback)
