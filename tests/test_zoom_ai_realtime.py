@@ -499,6 +499,8 @@ async def test_a_tool_result_is_created_right_after_its_call():
     assert event.previous_item_id == "fc_1"
     assert event.item.type == "function_call_output" and event.item.call_id == "call_1"
     assert "call_1" not in service._open_function_calls
+    # The output is one of the call's items, so an edit that removes the call deletes it too.
+    assert service._context_sync._provider_items[event.item.id] == "call_1"
 
 
 @pytest.mark.asyncio

@@ -607,6 +607,7 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         await self.send_client_event(
             openai_events.ConversationItemCreateEvent(previous_item_id=previous, item=item)
         )
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
     async def _handle_evt_session_updated(self, evt):
         self._listen_configured = True
