@@ -14,7 +14,10 @@ from loguru import logger
 from pipecat.audio.turn.base_turn_analyzer import EndOfTurnState
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
+    CancelFrame,
+    EndFrame,
     Frame,
+    InterimTranscriptionFrame,
     LLMContextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
@@ -1054,6 +1057,357 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
         # Anchored, it comes at p99 - stop_secs = 0.4s after the VAD stop frame.
         self.assertLess(elapsed, 0.55)
         self.assertGreaterEqual(elapsed, inference_secs)
+
+        await strategy.cleanup()
+
+    async def _make_interim_pending_strategy(
+        self, *, ttfs_p99_latency: float = 0.6, **strategy_kwargs
+    ):
+        """Build a strategy stopped with an interim awaiting its transcript.
+
+        Drives the helper strategy through a finalized first transcript, an
+        interim for what follows, and a COMPLETE verdict on VAD stop. With
+        the default p99 the STT safety-net timer expires 0.4s after the VAD
+        stop (p99 minus stop_secs) and the bounded grace hold ends 1.0s
+        after it (expiry plus one more p99 window).
+        Returns (strategy, released).
+        """
+        strategy, released = self._make_turn_analyzer_strategy(
+            inference_secs=0.0, **strategy_kwargs
+        )
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(
+            STTMetadataFrame(service_name="stt", ttfs_p99_latency=ttfs_p99_latency)
+        )
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="My name is John.", timestamp="now", finalized=True)
+        )
+        await strategy.process_frame(
+            InterimTranscriptionFrame(text="John", user_id="", timestamp="now")
+        )
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        return strategy, released
+
+    async def test_interim_pending_holds_turn_past_stt_timeout(self):
+        """An unresolved interim holds the turn past the STT safety-net timer.
+
+        The first part's final is in hand when the timer expires, but an
+        interim for the second part arrived after it. The turn must wait for
+        the second part's transcript instead of ending on the first part
+        alone; the late final then ends the turn, once.
+        """
+        strategy, released = await self._make_interim_pending_strategy()
+
+        stops = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def count_stops(strategy, params):
+            nonlocal stops
+            stops += 1
+
+        # STT timer expired at 0.4s; the grace bound is at 1.0s.
+        await asyncio.sleep(0.55)
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="John Rogers", timestamp="now", finalized=True)
+        )
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+        await asyncio.sleep(0.1)
+        self.assertEqual(stops, 1)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_releases_on_late_nonfinalized_transcript(self):
+        """A late non-finalized transcript ends a turn held by a pending interim.
+
+        The safety-net timer already elapsed while the interim was pending,
+        so the transcript that resolves it releases the turn immediately,
+        like any transcript arriving after the timer.
+        """
+        strategy, released = await self._make_interim_pending_strategy()
+
+        stops = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def count_stops(strategy, params):
+            nonlocal stops
+            stops += 1
+
+        # STT timer expired at 0.4s; the grace bound is at 1.0s.
+        await asyncio.sleep(0.55)
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="John Rogers", timestamp="now", finalized=False)
+        )
+
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+        # Past the grace bound: the cancelled grace timer must not
+        # report the same turn a second time.
+        await asyncio.sleep(0.6)
+        self.assertEqual(stops, 1)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_releases_at_grace_bound_despite_interim_spam(self):
+        """Interim spam cannot starve the turn: the grace bound releases once.
+
+        Interims keep arriving every 0.05s after the VAD stop and no
+        transcript ever resolves them. The turn is not released at the
+        first STT expiry (0.4s), but the single grace window anchored at
+        that expiry ends the hold at the bound (1.0s): further interims
+        do not re-arm it, and the turn is reported exactly once.
+        """
+        strategy, released = await self._make_interim_pending_strategy()
+
+        stops = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def count_stops(strategy, params):
+            nonlocal stops
+            stops += 1
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        checked_past_expiry = False
+        released_at = None
+        while loop.time() - started < 2.5:
+            await strategy.process_frame(
+                InterimTranscriptionFrame(text="John", user_id="", timestamp="now")
+            )
+            elapsed = loop.time() - started
+            if elapsed >= 0.55 and not checked_past_expiry:
+                self.assertFalse(released.is_set())
+                checked_past_expiry = True
+            if released.is_set():
+                released_at = elapsed
+                break
+            await asyncio.sleep(0.05)
+
+        self.assertTrue(checked_past_expiry)
+        self.assertIsNotNone(released_at)
+        self.assertGreater(released_at, 0.8)
+        await asyncio.sleep(0.2)
+        self.assertEqual(stops, 1)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_turn_ends_on_controller_stop_timeout(self):
+        """The controller stop timeout ends a turn whose interim never resolves.
+
+        The strategy holds the turn past its STT timer while an interim is
+        pending, but that hold is bounded: with p99=1.0s and stop_secs=0.2s
+        the STT timer expires at 0.8s and the grace bound is at 1.8s. The
+        controller's ``user_turn_stop_timeout`` watchdog (1.3s) fires first,
+        inside the grace window, and ends the turn exactly once.
+        """
+        strategy, _released = self._make_turn_analyzer_strategy(inference_secs=0.0)
+        controller = UserTurnController(
+            user_turn_strategies=UserTurnStrategies(
+                start=[VADUserTurnStartStrategy()],
+                stop=[strategy],
+            ),
+            user_turn_stop_timeout=1.3,
+        )
+        await controller.setup(frame_processor_setup(self.task_manager))
+        await controller.start()
+
+        stops = []
+        timed_out = False
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(controller, strategy, params):
+            stops.append(strategy)
+
+        @controller.event_handler("on_user_turn_stop_timeout")
+        async def on_user_turn_stop_timeout(controller):
+            nonlocal timed_out
+            timed_out = True
+
+        await controller.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=1.0))
+        await controller.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await controller.process_frame(
+            TranscriptionFrame(user_id="", text="My name is John.", timestamp="now", finalized=True)
+        )
+        await controller.process_frame(
+            InterimTranscriptionFrame(text="John", user_id="", timestamp="now")
+        )
+        await controller.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+
+        # Past the STT expiry (0.8s), before the watchdog (1.3s) and the
+        # grace bound (1.8s): the interim still holds the turn.
+        await asyncio.sleep(1.0)
+        self.assertEqual(stops, [])
+
+        await asyncio.sleep(0.6)
+        self.assertEqual(len(stops), 1)
+        self.assertTrue(timed_out)
+
+        # Past the grace bound: the turn-stop discard cancelled the grace
+        # timer, so the strategy does not report the turn a second time.
+        await asyncio.sleep(0.6)
+        self.assertEqual(len(stops), 1)
+
+        await controller.cleanup()
+
+    async def test_interim_pending_cleared_when_speech_resumes(self):
+        """Resumed speech clears a pending interim; it holds no stale turn.
+
+        When VAD reports speaking again, the pending end-of-turn conclusion
+        is discarded — interim included. The resumed speech's own transcript
+        then ends the turn on the STT timer as usual, with nothing left
+        over from before the resume to hold it.
+        """
+        strategy, released = self._make_turn_analyzer_strategy(inference_secs=0.0)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.05))
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="My name is John.", timestamp="now", finalized=True)
+        )
+        await strategy.process_frame(
+            InterimTranscriptionFrame(text="John", user_id="", timestamp="now")
+        )
+        self.assertTrue(strategy._interim_pending)
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        self.assertFalse(strategy._interim_pending)
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="John Rogers", timestamp="now", finalized=False)
+        )
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_after_vad_stop_holds_past_expiry(self):
+        """Production ordering: an interim after VAD stop holds past expiry.
+
+        The interim arrives after the VAD stop, while the STT timer is
+        still pending (p99=0.6s, expiry 0.4s after the stop frame). The
+        turn is held past 0.5s instead of ending on the first part's text
+        at expiry; the late final then releases it.
+        """
+        strategy, released = self._make_turn_analyzer_strategy(inference_secs=0.0)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.6))
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="My name is John.", timestamp="now")
+        )
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await strategy.process_frame(
+            InterimTranscriptionFrame(text="John Rogers", user_id="", timestamp="now")
+        )
+
+        await asyncio.sleep(0.55)  # past the 0.4s expiry, before the 1.0s bound
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="John Rogers", timestamp="now", finalized=True)
+        )
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_wait_for_transcript_false_releases_on_complete(self):
+        """With wait_for_transcript=False a pending interim never holds COMPLETE."""
+        strategy, released = await self._make_interim_pending_strategy(
+            ttfs_p99_latency=5.0, wait_for_transcript=False
+        )
+
+        # The verdict alone releases, with the timer far out and the
+        # interim still unresolved at the VAD stop.
+        self.assertTrue(released.is_set())
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_empty_transcript_does_not_resolve_it(self):
+        """An empty transcript neither clears a pending interim nor releases."""
+        strategy, released = await self._make_interim_pending_strategy()
+
+        await asyncio.sleep(0.55)  # STT timer expired (0.4s), grace bound is 1.0s
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="", timestamp="now", finalized=False)
+        )
+        self.assertTrue(strategy._interim_pending)
+        self.assertEqual(strategy._text, "My name is John.")
+        self.assertFalse(released.is_set())
+
+        # An empty finalized transcript confirms the end of transcription
+        # without erasing the text in hand, so the held turn still ends.
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="", timestamp="now", finalized=True)
+        )
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_finalized_frame_clears_it_and_releases(self):
+        """A TranscriptionFinalizedFrame resolves a pending interim."""
+        strategy, released = await self._make_interim_pending_strategy()
+
+        await strategy.process_frame(TranscriptionFinalizedFrame())
+
+        self.assertFalse(strategy._interim_pending)
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_duplicate_vad_stop_releases_exactly_once(self):
+        """A second VAD stop supersedes the first timer instead of doubling it."""
+        strategy, released = self._make_turn_analyzer_strategy(inference_secs=0.0)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.6))
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="Hello", timestamp="now", finalized=False)
+        )
+
+        stops = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def count_stops(strategy, params):
+            nonlocal stops
+            stops += 1
+
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+
+        await asyncio.wait_for(released.wait(), timeout=2.0)
+        await asyncio.sleep(0.3)
+        self.assertEqual(stops, 1)
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_cancel_frame_discards_the_timer(self):
+        """A CancelFrame drops the pending end-of-turn and its timer."""
+        strategy, released = await self._make_interim_pending_strategy()
+
+        await strategy.process_frame(CancelFrame())
+
+        self.assertIsNone(strategy._timeout_task)
+        self.assertFalse(strategy._interim_pending)
+        await asyncio.sleep(1.15)  # past expiry (0.4s) and the grace bound (1.0s)
+        self.assertFalse(released.is_set())
+
+        await strategy.cleanup()
+
+    async def test_interim_pending_end_frame_discards_the_timer(self):
+        """An EndFrame drops the pending end-of-turn and its timer."""
+        strategy, released = await self._make_interim_pending_strategy()
+
+        await strategy.process_frame(EndFrame())
+
+        self.assertIsNone(strategy._timeout_task)
+        self.assertFalse(strategy._interim_pending)
+        await asyncio.sleep(1.15)  # past expiry (0.4s) and the grace bound (1.0s)
+        self.assertFalse(released.is_set())
 
         await strategy.cleanup()
 
