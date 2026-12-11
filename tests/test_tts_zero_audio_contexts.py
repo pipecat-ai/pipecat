@@ -30,9 +30,11 @@ from pipecat.frames.frames import (
     TextFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
 )
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TextAggregationMode, TTSService
 from pipecat.tests.utils import SleepFrame, run_test
 
@@ -523,3 +525,60 @@ async def test_slow_first_audio_is_not_a_silent_context(push_text_frames):
     assert "".join(_context_text(down)).strip() == "Hello there."
     kinds = [type(f) for f in down if isinstance(f, (TTSAudioRawFrame, TTSStoppedFrame))]
     assert kinds == [TTSAudioRawFrame, TTSStoppedFrame]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expire_read", [False, True], ids=["ordinary", "deadline"])
+async def test_audio_queued_at_idle_deadline_is_played(monkeypatch, expire_read: bool):
+    """Audio queued at the idle deadline plays once, followed by its text."""
+    deadline = asyncio.Event()
+    turn_queued = asyncio.Event()
+
+    class OneChunkTTS(TTSService):
+        async def create_audio_context(self, context_id: str):
+            await super().create_audio_context(context_id)
+            if not expire_read:
+                return
+
+            queue = self._audio_context_manager._contexts[context_id]
+            read = queue.get
+            started = False
+
+            async def read_at_deadline():
+                nonlocal started
+                if started and not deadline.is_set():
+                    deadline.set()
+                    await turn_queued.wait()
+                    raise TimeoutError
+                item = await read()
+                started = isinstance(item, TTSStartedFrame)
+                return item
+
+            monkeypatch.setattr(queue, "get", read_at_deadline)
+
+        async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+            if expire_read:
+                await deadline.wait()
+            yield TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id)
+
+        async def on_turn_context_completed(self):
+            await super().on_turn_context_completed()
+            turn_queued.set()
+
+    tts = OneChunkTTS(
+        push_start_frame=True,
+        push_stop_frames=True,
+        sample_rate=_SAMPLE_RATE,
+        settings=TTSSettings(model=None, voice=None, language=None),
+    )
+    down, up = await asyncio.wait_for(
+        run_test(tts, frames_to_send=[TTSSpeakFrame("Hello.")]), timeout=5.0
+    )
+
+    spoken = [
+        f.audio if isinstance(f, TTSAudioRawFrame) else f.text
+        for f in down
+        if isinstance(f, (TTSAudioRawFrame, TTSTextFrame))
+    ]
+    assert spoken == [_FAKE_AUDIO, "Hello."]
+    assert _errors(up) == []

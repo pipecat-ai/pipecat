@@ -107,6 +107,28 @@ async def test_keepalive_restarts_the_wait():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("keepalive", [True, False], ids=["keepalive", "end"])
+async def test_get_recovers_context_signal_at_deadline(monkeypatch, keepalive: bool):
+    """A keepalive at the deadline restarts the read and an end marker ends it."""
+    manager = AudioContextManager()
+    await manager.create("a")
+    queue = manager._contexts["a"]
+    read = queue.get
+    expected = _audio(2) if keepalive else None
+
+    async def expired_read():
+        monkeypatch.setattr(queue, "get", read)
+        if keepalive:
+            manager.keepalive("a")
+        await manager.append("a", expected)
+        raise TimeoutError
+
+    monkeypatch.setattr(queue, "get", expired_read)
+    assert await manager.get("a", timeout=1) is expected
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
 async def test_reset_keeps_only_uninterruptible_contexts_and_frames():
     """Reset drops the interruptible contexts and frames waiting to play."""
     manager = AudioContextManager()

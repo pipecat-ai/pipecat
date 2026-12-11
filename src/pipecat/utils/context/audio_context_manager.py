@@ -153,12 +153,17 @@ class AudioContextManager:
             The next item, or ``None`` when the context ends.
 
         Raises:
-            TimeoutError: If no item arrives in time.
+            TimeoutError: If the wait expires with no item queued.
         """
         queue = self._contexts[context_id]
         item = self._KEEPALIVE
         while item is self._KEEPALIVE:
-            item = await asyncio.wait_for(queue.get(), timeout=timeout)
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=timeout)
+            except TimeoutError:
+                if queue.empty():
+                    raise
+                item = queue.get_nowait()
         return item
 
     def remove(self, context_id: str):
