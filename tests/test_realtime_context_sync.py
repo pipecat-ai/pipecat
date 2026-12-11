@@ -834,5 +834,111 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(self.warnings, [])
 
 
+class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
+    """A service that inserts nothing still takes what an edit adds at the end of the conversation.
+
+    These tests stand in for a service whose provider only adds to the end of
+    its conversation, and for one whose provider also removes items by id.
+    """
+
+    def setUp(self):
+        self.context_sync = RealtimeContextSync(service_name="RealtimeService#0")
+        self.first = _message("What's the weather?")
+        self.second = _message("It's sunny.", role="assistant")
+        self.context = LLMContext([self.first, self.second])
+        self.sent: list[tuple] = []
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _set_up(self, *, deletes_items: bool = False):
+        async def append_messages(context_sync, messages, run_llm):
+            self.sent.append(("append", [m["content"] for m in messages], run_llm))
+
+        async def delete_item(context_sync, item_id):
+            self.sent.append(("delete", item_id))
+
+        self.context_sync.add_event_handler("on_append_messages", append_messages)
+        if deletes_items:
+            self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
+        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        self.context_sync.record_provider_item("item_first", self.first)
+        self.context_sync.record_provider_item("item_second", self.second)
+        self.context_sync.conversation_set_up()
+
+    async def _update(self, messages, *, run_llm: bool | None = None) -> LLMMessagesUpdateFrame:
+        frame = LLMMessagesUpdateFrame(messages=messages, run_llm=run_llm)
+        await self.context_sync.handle_messages_update(frame)
+        return frame
+
+    async def test_messages_added_at_the_end_are_appended(self):
+        await self._set_up()
+
+        frame = await self._update(
+            [self.first, self.second, _message("C"), _message("D")], run_llm=True
+        )
+
+        self.assertEqual(self.sent, [("append", ["C", "D"], True)])
+        self.assertEqual(self.warnings, [])
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+
+    async def test_a_transform_that_adds_at_the_end_is_appended(self):
+        await self._set_up()
+
+        frame = LLMMessagesTransformFrame(transform=lambda messages: [*messages, _message("C")])
+        await self.context_sync.handle_messages_transform(frame)
+
+        self.assertEqual(self.sent, [("append", ["C"], None)])
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_message_added_anywhere_else_sends_nothing(self):
+        await self._set_up()
+
+        await self._update([self.first, _message("C"), self.second])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("can only add messages at the end", self.warnings[0])
+
+    async def test_messages_added_at_the_end_and_elsewhere_send_nothing(self):
+        await self._set_up()
+
+        await self._update([_message("C"), self.first, self.second, _message("D")])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("can only add messages at the end", self.warnings[0])
+
+    async def test_a_rewritten_last_message_is_deleted_and_appended(self):
+        await self._set_up(deletes_items=True)
+
+        await self._update([self.first, _message("It's raining.", role="assistant")])
+
+        self.assertEqual(
+            self.sent, [("delete", "item_second"), ("append", ["It's raining."], None)]
+        )
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_replaced_conversation_is_deleted_and_appended(self):
+        await self._set_up(deletes_items=True)
+
+        await self._update([_message("C")])
+
+        self.assertEqual(
+            self.sent,
+            [("delete", "item_first"), ("delete", "item_second"), ("append", ["C"], None)],
+        )
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_rewritten_last_message_sends_nothing_when_the_service_deletes_nothing(self):
+        await self._set_up()
+
+        await self._update([self.first, _message("It's raining.", role="assistant")])
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("can't remove messages", self.warnings[0])
+
+
 if __name__ == "__main__":
     unittest.main()

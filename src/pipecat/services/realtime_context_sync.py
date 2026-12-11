@@ -28,7 +28,10 @@ from pipecat.processors.aggregators.llm_context import (
     LLMContextMessage,
     LLMSpecificMessage,
 )
-from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
+from pipecat.processors.aggregators.llm_context_realtime_patch import (
+    LLMContextRealtimePatch,
+    LLMContextRealtimePatchInsertion,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.base_object import BaseObject
 
@@ -155,7 +158,9 @@ class RealtimeContextSync(BaseObject):
     service handles the events. If it can't make the whole patch, it sends
     nothing and logs a warning that the provider's conversation is unchanged.
     The ``LLMContext`` gets the whole patch either way. A service whose
-    provider can't remove or insert items handles neither event.
+    provider can't remove or insert items handles neither event. Such a
+    service still gets the messages a patch adds at the end of the
+    conversation, through ``on_append_messages``.
 
     A transform runs on a copy of the messages. That lets this class see a
     message the transform changed in place, and keeps the ``LLMContext`` as
@@ -193,8 +198,10 @@ class RealtimeContextSync(BaseObject):
 
       - `on_seed_session`: The first context arrived. The service starts the
         session from :attr:`current_context`.
-      - `on_append_messages`: The app appended messages. The service adds them
-        to the provider's conversation without asking for an answer.
+      - `on_append_messages`: The app appended messages, or an update or a
+        transform added messages at the end of the conversation and the
+        service handles no `on_insert_message`. The service adds them to the
+        end of the provider's conversation without asking for an answer.
       - `on_send_function_call_result`: One of the service's function calls
         produced a result, intermediate or final. The service sends it.
       - `on_settle_function_call`: The context holds a result the service
@@ -552,12 +559,22 @@ class RealtimeContextSync(BaseObject):
             # holds the patch's change.
             return
 
+        insertions = list(patch.insertions)
+        appended_messages: list[LLMContextMessage] = []
+        if not self._has_handler("on_insert_message"):
+            # A service that inserts nothing still takes the messages the
+            # patch adds at the end of the conversation, as appended ones.
+            end_insertion = _insertion_at_end(patch, messages)
+            if end_insertion is not None:
+                insertions = [i for i in insertions if i is not end_insertion]
+                appended_messages = end_insertion.messages
+
         item_messages = self._item_messages_in(messages)
         try:
             item_ids = self._items_to_delete(patch, messages, item_messages)
             previous_item_ids = [
                 self._item_to_insert_after(insertion.after, item_messages)
-                for insertion in patch.insertions
+                for insertion in insertions
             ]
         except _ConversationEditError as e:
             logger.warning(
@@ -569,12 +586,14 @@ class RealtimeContextSync(BaseObject):
         for item_id in item_ids:
             await self._call_event_handler("on_delete_provider_item", item_id)
             del self._provider_items[item_id]
-        for insertion, previous_item_id in zip(patch.insertions, previous_item_ids):
+        for insertion, previous_item_id in zip(insertions, previous_item_ids):
             for message in insertion.messages:
                 await self._call_event_handler("on_insert_message", message, previous_item_id)
                 # The next message of the group follows this one's item. A
                 # message the service made no item for leaves the place as it is.
                 previous_item_id = self._item_recorded_for(message) or previous_item_id
+        if appended_messages:
+            await self._call_event_handler("on_append_messages", appended_messages, frame.run_llm)
 
     def _item_messages_in(
         self, messages: list[LLMContextMessage]
@@ -668,7 +687,9 @@ class RealtimeContextSync(BaseObject):
                 messages at that place.
         """
         if not self._has_handler("on_insert_message"):
-            raise _ConversationEditError("this service can't insert messages at the provider")
+            raise _ConversationEditError(
+                "this service can only add messages at the end of the provider's conversation"
+            )
         if after is None:
             return None
 
@@ -698,6 +719,28 @@ class RealtimeContextSync(BaseObject):
 
 class _ConversationEditError(Exception):
     """Why a patch can't be made in the provider's conversation."""
+
+
+def _insertion_at_end(
+    patch: LLMContextRealtimePatch, messages: list[LLMContextMessage]
+) -> LLMContextRealtimePatchInsertion | None:
+    """Find the insertion of a patch that adds messages at the end of a conversation.
+
+    Args:
+        patch: The patch.
+        messages: The conversation's messages before the patch.
+
+    Returns:
+        The insertion that follows the last message the patch keeps, or that
+        goes into a conversation the patch leaves empty. None if the patch
+        adds nothing there.
+    """
+    kept_messages = [m for m in messages if not _holds(patch.removals, m)]
+    last_kept_message = kept_messages[-1] if kept_messages else None
+    return next(
+        (insertion for insertion in patch.insertions if insertion.after is last_kept_message),
+        None,
+    )
 
 
 def _items_of(
