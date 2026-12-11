@@ -416,7 +416,11 @@ async def _execute_scenario(
         record_path = _record_path(record_dir, stem) if record else None
         with capture_pipeline_logs(Path(logs_dir), stem, name=run.scenario, enabled=debug):
             session = EvalSession.from_scenario(
-                loaded, url, params=params.model_copy(update={"record_path": record_path})
+                loaded,
+                url,
+                params=params.model_copy(
+                    update={"record_path": record_path, "attempt": run.attempt}
+                ),
             )
             if verbose:
                 session.add_event_handler("on_progress", _print_progress)
@@ -886,6 +890,14 @@ def run(
         help="Seconds to wait, once connected, for the bot's RTVI bot-ready, which "
         "covers the bot's startup.",
     ),
+    seed: int | None = typer.Option(
+        None,
+        "--seed",
+        help="Base seed for simulated callers, overriding each simulation's simulator.seed. "
+        "Each run's caller is seeded from it, the simulation and the attempt, so every bot "
+        "meets the same caller for the same simulation and attempt. Best-effort: it fixes "
+        "the caller's sampling, not the conversation.",
+    ),
     repeat: int = typer.Option(
         None,
         "-r",
@@ -1061,6 +1073,7 @@ def run(
             debug=debug,
             verbose=verbose,
             include_dirs=_resolved_include_dirs(include_dir),
+            seed=seed,
         )
         raise typer.Exit(code=exit_code)
 
@@ -1140,6 +1153,7 @@ def run(
         bot_ready_timeout_s=bot_ready_timeout,
         bot_headers={"Authorization": f"Bearer {bot_token}"} if bot_token else None,
         bot_start_key=bot_key,
+        persona_seed=seed,
     )
     started = time.monotonic()
     if bot is not None:
@@ -2945,12 +2959,14 @@ def _run_manifest(
     debug: bool = False,
     verbose: bool = False,
     include_dirs: Sequence[Path] = (),
+    seed: int | None = None,
 ) -> int:
     """Spawn the bots in a manifest, run their scenarios, and return the exit code.
 
     Everything except the ``suite:`` list can be set in the manifest or
     overridden here (arguments win). ``verbose`` streams result lines in place
-    of the live dashboard.
+    of the live dashboard. ``seed`` overrides every simulation's
+    ``simulator.seed`` (see :class:`~pipecat.evals.session.EvalSessionParams`).
     """
     manifest = EvalManifest.load(
         manifest_path,
@@ -2991,7 +3007,9 @@ def _run_manifest(
             run_dir / "results.jsonl",
             started,
             debug,
-            EvalSessionParams(default_timeout_ms=timeout * 1000, use_cache=not no_cache),
+            EvalSessionParams(
+                default_timeout_ms=timeout * 1000, use_cache=not no_cache, persona_seed=seed
+            ),
             verbose=verbose,
         )
     )

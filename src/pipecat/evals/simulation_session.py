@@ -29,7 +29,11 @@ from pipecat.evals.services import (
     tts_service_from_config,
 )
 from pipecat.evals.session import EvalSession, EvalSessionParams
-from pipecat.evals.simulation import EvalSimulationScenario, describe_simulation
+from pipecat.evals.simulation import (
+    EvalSimulationScenario,
+    derive_persona_seed,
+    describe_simulation,
+)
 from pipecat.evals.simulation_driver import EvalSimulationDriver
 from pipecat.evals.tts import CachingTTSService
 from pipecat.services.llm_service import LLMService
@@ -55,6 +59,7 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
         judge: EvalJudge | None,
         user_tts: CachingTTSService | None = None,
         bot_stt: STTService | None = None,
+        persona_seed: int | None = None,
     ):
         """Initialize the simulation session.
 
@@ -67,6 +72,8 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
                 (the run then reports no verdict).
             user_tts: The user-audio TTS, or ``None`` for text mode.
             bot_stt: The bot-audio STT, or ``None`` in text mode.
+            persona_seed: The seed ``persona_llm`` samples with, to record in
+                the result, or ``None`` when unseeded (or unknown).
         """
         super().__init__(
             kind=EvalKind.SIMULATION, name=scenario.name, bot_url=bot_url, params=params
@@ -104,6 +111,7 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
             judge=judge,
             trace=self._trace,
             progress=self._progress,
+            persona_seed=persona_seed,
         )
 
     @classmethod
@@ -138,9 +146,19 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
             A configured session, ready for :meth:`run`.
         """
         params = params or EvalSessionParams()
+        persona_seed = None
         if persona_llm is None:
+            config = {k: v for k, v in scenario.simulator.items() if k != "seed"}
+            base = (
+                params.persona_seed
+                if params.persona_seed is not None
+                else scenario.simulator.get("seed")
+            )
+            if base is not None:
+                persona_seed = derive_persona_seed(base, scenario.name, params.attempt)
+                config["seed"] = persona_seed
             with logger.contextualize(eval_pipeline="persona"):
-                persona_llm = llm_service_from_config(scenario.simulator, where="simulator")
+                persona_llm = llm_service_from_config(config, where="simulator")
         if judge is None:
             with logger.contextualize(eval_pipeline="judge"):
                 judge = EvalJudge.from_config(scenario.judge)
@@ -162,6 +180,7 @@ class EvalSimulationSession(EvalSession[EvalSimulationResult]):
             judge=judge,
             user_tts=user_tts,
             bot_stt=bot_stt,
+            persona_seed=persona_seed,
         )
 
     def _describe(self) -> str:

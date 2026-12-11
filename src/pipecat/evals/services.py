@@ -539,8 +539,10 @@ def llm_service_from_config(config: dict | None, *, where: str) -> LLMService[An
 
     Args:
         config: Mapping with keys ``service`` (default ``"ollama"``), ``model``,
-            optional ``endpoint``, and an optional ``extra`` mapping forwarded to
-            the model as top-level request parameters. ``None`` uses all defaults.
+            optional ``endpoint``, an optional ``extra`` mapping forwarded to
+            the model as top-level request parameters, and an optional integer
+            ``seed``, sent as the request's ``seed`` parameter (a ``factory``
+            gets it in the config to use as it can). ``None`` uses all defaults.
             ``service: openai`` still builds an OpenAI service, with a warning.
 
             .. deprecated:: 1.9.0
@@ -599,6 +601,9 @@ def ollama_service(config: dict) -> LLMService[Any]:
     if extra is None:
         extra = dict(DEFAULT_OLLAMA_JUDGE_EXTRA) if model is None else {}
 
+    if config.get("seed") is not None:
+        extra = {**extra, "seed": config["seed"]}
+
     base_url = config.get("endpoint") or "http://localhost:11434/v1"
     if AUTO_START_OLLAMA:
         ensure_ollama(base_url, model or DEFAULT_OLLAMA_JUDGE_MODEL)
@@ -633,9 +638,12 @@ def _openai_service(config: dict) -> LLMService[Any]:
     """An OpenAI LLM from a ``service:`` block, its ``extra:`` forwarded as request parameters."""
     from pipecat.services.openai.llm import OpenAILLMService
 
+    extra = dict(config.get("extra") or {})
+    if config.get("seed") is not None:
+        extra["seed"] = config["seed"]
     return OpenAILLMService(
         settings=OpenAILLMService.Settings(
             model=config.get("model", DEFAULT_OPENAI_MODEL),
-            extra=config.get("extra") or {},
+            extra=extra,
         )
     )
