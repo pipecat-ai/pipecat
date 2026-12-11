@@ -770,13 +770,25 @@ class TestUserWaiting(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.controller.waiting_for_user)
 
     async def test_a_finish_for_unknown_work_is_ignored(self):
+        await self.controller.process_frame(BackgroundWorkFinishedFrame(work_id="unseen"))
+        self.assertFalse(self.controller.waiting_for_user)
+        await self._let_timers_run()
+        self.assertEqual(self.events, [])
+
         await self.controller.process_frame(BackgroundWorkStartedFrame(work_id="w1"))
         await self.controller.process_frame(BackgroundWorkFinishedFrame(work_id="other"))
-        await self.controller.process_frame(BackgroundWorkFinishedFrame(work_id="w1"))
-        await self.controller.process_frame(BackgroundWorkFinishedFrame(work_id="w1"))
-        await self.controller.process_frame(BotStoppedSpeakingFrame())
         await self._let_timers_run()
+        self.assertEqual(self.events, ["waiting"])
 
+    async def test_a_duplicate_finish_does_not_restart_idle_detection(self):
+        await self.controller.process_frame(BackgroundWorkStartedFrame(work_id="w1"))
+        await self.controller.process_frame(BotStoppedSpeakingFrame())
+        await self.controller.process_frame(BackgroundWorkFinishedFrame(work_id="w1"))
+        await self._let_timers_run()
+        self.assertEqual(self.events, ["idle"])
+
+        await self.controller.process_frame(BackgroundWorkFinishedFrame(work_id="w1"))
+        await self._let_timers_run()
         self.assertEqual(self.events, ["idle"])
 
     async def test_the_waiting_event_fires_once_per_start(self):
