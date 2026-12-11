@@ -93,6 +93,11 @@ def language_to_inworld_language(language: Language) -> str:
     return resolve_language(language, LANGUAGE_MAP, use_base_code=False)
 
 
+def _is_unspaced_language(language: Any) -> bool:
+    """Whether *language* is written without inter-word spaces (Chinese or Japanese)."""
+    return isinstance(language, str) and language.split("-")[0].lower() in {"zh", "ja"}
+
+
 def format_inworld_pronunciation(word: str, ipa: str) -> str | None:
     """Render a pronunciation as IPA between slashes, as Inworld reads it.
 
@@ -557,13 +562,20 @@ class InworldHttpTTSService(TTSService):
                         if word_times:
                             self._current_run_had_timestamps = True
                             await self.add_word_timestamps(
-                                word_times, context_id, pre_merge_tokens=True
+                                word_times,
+                                context_id,
+                                includes_inter_frame_spaces=(
+                                    True if _is_unspaced_language(self._settings.language) else None
+                                ),
+                                pre_merge_tokens=True,
                             )
                         # Track the maximum end time across all chunks
                         utterance_duration = max(utterance_duration, chunk_end_time)
 
                 except json.JSONDecodeError:
                     continue
+
+        await self.flush_word_timestamps(context_id)
 
         # After processing all chunks, add the total utterance duration
         # to the cumulative time to ensure next utterance starts after this one
@@ -595,7 +607,15 @@ class InworldHttpTTSService(TTSService):
             word_times, chunk_end_time = self._calculate_word_times(timestamp_info)
             if word_times:
                 self._current_run_had_timestamps = True
-                await self.add_word_timestamps(word_times, context_id, pre_merge_tokens=True)
+                await self.add_word_timestamps(
+                    word_times,
+                    context_id,
+                    includes_inter_frame_spaces=(
+                        True if _is_unspaced_language(self._settings.language) else None
+                    ),
+                    pre_merge_tokens=True,
+                )
+                await self.flush_word_timestamps(context_id)
             utterance_duration = chunk_end_time
 
         audio_data = base64.b64decode(response_data["audioContent"])
@@ -1199,10 +1219,18 @@ class InworldTTSService(WebsocketTTSService):
                 if word_times:
                     if ctx_id:
                         self._contexts_with_timestamps.add(ctx_id)
-                    await self.add_word_timestamps(word_times, ctx_id, pre_merge_tokens=True)
+                    await self.add_word_timestamps(
+                        word_times,
+                        ctx_id,
+                        includes_inter_frame_spaces=(
+                            True if _is_unspaced_language(self._settings.language) else None
+                        ),
+                        pre_merge_tokens=True,
+                    )
 
             # Handle flush completion, which indicates the end of a generation
             if "flushCompleted" in result:
+                await self.flush_word_timestamps(ctx_id)
                 logger.trace(
                     f"{self}: Generation completed - updating cumulative_time: "
                     f"{self._cumulative_time} -> {self._generation_end_time}"

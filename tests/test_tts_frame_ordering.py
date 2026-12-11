@@ -3271,3 +3271,451 @@ async def test_llm_response_end_of_a_reply_without_timed_words_has_no_pts():
     words = [f for f in down if isinstance(f, TTSTextFrame)]
     assert first_end.pts == words[-1].pts
     assert not second_end.pts
+
+
+# ---------------------------------------------------------------------------
+# pre_merge_tokens: explicit-whitespace streaming assembly & lifecycle
+# ---------------------------------------------------------------------------
+
+
+class _MockMultiMessageWordTimestampWSTTSService(TTSService):
+    """WebSocket-style TTS delivering word timestamps across multiple provider messages."""
+
+    def __init__(
+        self,
+        messages: list[list[WordTime]],
+        *,
+        includes_inter_frame_spaces: bool = False,
+        flush_after_indices: set[int] | None = None,
+        emit_stop: bool = True,
+        emit_audio: bool = True,
+        **kwargs,
+    ):
+        super().__init__(
+            push_start_frame=True,
+            push_text_frames=False,
+            pause_frame_processing=False,
+            sample_rate=_SAMPLE_RATE,
+            **kwargs,
+        )
+        self._messages = messages
+        self._includes_inter_frame_spaces = includes_inter_frame_spaces
+        self._flush_after_indices = flush_after_indices or set()
+        self._emit_stop = emit_stop
+        self._emit_audio = emit_audio
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+        async def _deliver():
+            await asyncio.sleep(0.01)
+            for idx, message in enumerate(self._messages):
+                await self.add_word_timestamps(
+                    message,
+                    context_id=context_id,
+                    includes_inter_frame_spaces=self._includes_inter_frame_spaces,
+                    pre_merge_tokens=True,
+                )
+                if idx in self._flush_after_indices:
+                    await self.flush_word_timestamps(context_id)
+            if self._emit_audio:
+                await self.append_to_audio_context(
+                    context_id,
+                    TTSAudioRawFrame(
+                        audio=_FAKE_AUDIO,
+                        sample_rate=_SAMPLE_RATE,
+                        num_channels=1,
+                        context_id=context_id,
+                    ),
+                )
+            if self._emit_stop:
+                await self.append_to_audio_context(
+                    context_id, TTSStoppedFrame(context_id=context_id)
+                )
+                await self.remove_audio_context(context_id)
+
+        self.create_task(_deliver(), name=f"mock_multi_msg_ws_{context_id}")
+        if False:
+            yield
+
+
+@pytest.mark.asyncio
+async def test_pre_merge_tokens_preserves_intra_word_punct_and_leading_punct_across_chunks():
+    """Explicit-whitespace tokens reassemble clock times, leading punct, and cross-chunk splits."""
+    messages: list[list[WordTime]] = [
+        [
+            ("We", 0.0),
+            (" ", 0.1),
+            ("can", 0.2),
+            (" ", 0.3),
+            ("meet", 0.4),
+            (" ", 0.5),
+            ("at", 0.6),
+            (" ", 0.7),
+        ],
+        [
+            ("9", 0.8),
+            (":", 0.85),
+            ("00", 0.9),
+            (" ", 1.0),
+            ("or", 1.1),
+            (" ", 1.2),
+            ("12", 1.3),
+            (":", 1.35),
+        ],
+        [
+            ("00", 1.4),
+            (". ", 1.5),
+            ("Option", 1.6),
+            (" ", 1.7),
+            ("1", 1.8),
+            (": ", 1.85),
+            ("30", 1.9),
+            (" ", 2.0),
+            ("costs", 2.1),
+            (" ", 2.2),
+            ("$", 2.3),
+        ],
+        [("50", 2.4), (".", 2.5)],
+    ]
+    sentence = "We can meet at 9:00 or 12:00. Option 1: 30 costs $50."
+    down, _ = await run_test(
+        _MockMultiMessageWordTimestampWSTTSService(messages),
+        frames_to_send=[TTSSpeakFrame(text=sentence, append_to_context=True)],
+    )
+
+    text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+    stopped_frames = [f for f in down if isinstance(f, TTSStoppedFrame)]
+    assert [f.text for f in text_frames] == [
+        "We",
+        "can",
+        "meet",
+        "at",
+        "9:00",
+        "or",
+        "12:00.",
+        "Option",
+        "1:",
+        "30",
+        "costs",
+        "$50.",
+    ]
+
+    # Every word uses its first token's timestamp, strictly increasing, and the
+    # final flushed word arrives before TTSStoppedFrame.
+    pts_values = [f.pts for f in text_frames]
+    assert pts_values == sorted(pts_values) and len(set(pts_values)) == len(pts_values)
+    assert down.index(text_frames[-1]) < down.index(stopped_frames[-1])
+    assert stopped_frames[-1].pts == text_frames[-1].pts
+
+    # Relative PTS offsets match the first token of each assembled word ("9", "12", "$").
+    base_pts = text_frames[0].pts
+    assert text_frames[4].pts - base_pts == seconds_to_nanoseconds(0.8)
+    assert text_frames[6].pts - base_pts == seconds_to_nanoseconds(1.3)
+    assert text_frames[11].pts - base_pts == seconds_to_nanoseconds(2.3)
+
+    context_text = concatenate_aggregated_text(
+        [
+            TextPartForConcatenation(
+                f.raw_text or f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces
+            )
+            for f in text_frames
+        ]
+    )
+    assert context_text == sentence
+
+
+@pytest.mark.asyncio
+async def test_pre_merge_tokens_reassembles_split_numbers_and_cross_chunk_punctuation():
+    """Numbers split across digits and messages, and trailing punct in the next message, join."""
+    messages: list[list[WordTime]] = [
+        [("We", 0.0)],
+        [(" ", 0.1), ("have", 0.2), (" ", 0.3), ("2", 0.4), ("5", 0.5), ("0", 0.6), (" ", 0.7)],
+        [("customers", 0.8)],
+        [(", ", 0.9), ("3", 1.0), (",", 1.1), ("5", 1.2)],
+        [("0", 1.3), ("0", 1.4), (" ", 1.5), ("users", 1.6)],
+        [(", ", 1.7), ("12", 1.8), (" ", 1.9)],
+        [("teams", 2.0), (", ", 2.1), ("7", 2.2), (".", 2.3)],
+        [("5", 2.4), (" ", 2.5), ("hours", 2.6), (" ", 2.7)],
+        [("and", 2.8), (" ", 2.9), ("20", 3.0)],
+        [("26", 3.1), (" ", 3.2)],
+        [("plans", 3.3)],
+        [(". ", 3.4)],
+        [("", 3.5)],
+    ]
+    sentence = "We have 250 customers, 3,500 users, 12 teams, 7.5 hours and 2026 plans."
+    down, _ = await run_test(
+        _MockMultiMessageWordTimestampWSTTSService(messages),
+        frames_to_send=[TTSSpeakFrame(text=sentence, append_to_context=True)],
+    )
+
+    text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in text_frames] == [
+        "We",
+        "have",
+        "250",
+        "customers,",
+        "3,500",
+        "users,",
+        "12",
+        "teams,",
+        "7.5",
+        "hours",
+        "and",
+        "2026",
+        "plans.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_flush_word_timestamps_separates_generations_without_trailing_space():
+    """Flushing at a generation boundary keeps adjacent sentences from gluing together."""
+    messages: list[list[WordTime]] = [
+        [("At", 0.0), (" ", 0.1), ("9", 0.2), (":", 0.25), ("00", 0.3), (".", 0.35)],
+        [("Next", 0.5), (" ", 0.6), ("turn", 0.7), (".", 0.8)],
+    ]
+    down, _ = await run_test(
+        _MockMultiMessageWordTimestampWSTTSService(messages, flush_after_indices={0}),
+        frames_to_send=[TTSSpeakFrame(text="At 9:00. Next turn.", append_to_context=True)],
+    )
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == [
+        "At",
+        "9:00.",
+        "Next",
+        "turn.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pre_merge_tokens_interruption_drops_interruptible_buffer_and_keeps_uninterruptible():
+    """Interrupting clears interruptible buffers while preserving uninterruptible ones."""
+    unint_gate = asyncio.Event()
+    int_ready = asyncio.Event()
+
+    class _InterruptBufferTTSService(TTSService):
+        def __init__(self):
+            super().__init__(
+                push_start_frame=True,
+                push_text_frames=False,
+                pause_frame_processing=False,
+                sample_rate=_SAMPLE_RATE,
+            )
+
+        def can_generate_metrics(self) -> bool:
+            return False
+
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            if isinstance(frame, InterruptionFrame):
+                unint_gate.set()
+
+        async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+            if "9:00" in text:
+
+                async def _deliver_uninterruptible():
+                    await self.add_word_timestamps(
+                        [("At", 0.0), (" ", 0.1), ("9", 0.2), (":", 0.25)],
+                        context_id,
+                        pre_merge_tokens=True,
+                    )
+                    await unint_gate.wait()
+                    await self.add_word_timestamps(
+                        [("00", 0.3), (".", 0.35)], context_id, pre_merge_tokens=True
+                    )
+                    await self.append_to_audio_context(
+                        context_id,
+                        TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id),
+                    )
+                    await self.append_to_audio_context(
+                        context_id, TTSStoppedFrame(context_id=context_id)
+                    )
+                    await self.remove_audio_context(context_id)
+
+                self.create_task(_deliver_uninterruptible())
+            elif "12:00" in text:
+
+                async def _deliver_interruptible():
+                    await self.add_word_timestamps(
+                        [("12", 0.0), (":", 0.1)], context_id, pre_merge_tokens=True
+                    )
+                    int_ready.set()
+
+                self.create_task(_deliver_interruptible())
+            else:
+
+                async def _deliver_after():
+                    await self.add_word_timestamps(
+                        [("Done", 0.0), (".", 0.1)], context_id, pre_merge_tokens=True
+                    )
+                    await self.append_to_audio_context(
+                        context_id,
+                        TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id),
+                    )
+                    await self.append_to_audio_context(
+                        context_id, TTSStoppedFrame(context_id=context_id)
+                    )
+                    await self.remove_audio_context(context_id)
+
+                self.create_task(_deliver_after())
+            if False:
+                yield
+
+    service = _InterruptBufferTTSService()
+    uninterruptible_speech = TTSSpeakFrame(text="At 9:00.")
+    uninterruptible_speech.interruptible = False
+    down, _ = await asyncio.wait_for(
+        run_test(
+            service,
+            frames_to_send=[
+                uninterruptible_speech,
+                TTSSpeakFrame(text="12:00."),
+                SleepFrame(sleep=0.05),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.1),
+                TTSSpeakFrame(text="Done."),
+                SleepFrame(sleep=0.1),
+            ],
+        ),
+        timeout=5,
+    )
+
+    assert int_ready.is_set()
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["At", "9:00.", "Done."]
+    assert service._word_token_buffers == {}
+
+
+@pytest.mark.asyncio
+async def test_pre_merge_tokens_concurrent_contexts_do_not_clobber_each_others_buffers():
+    """Completing the first context must not clear a buffered token for the next context."""
+    ctx1_done = asyncio.Event()
+    ctx2_started = asyncio.Event()
+
+    class _ConcurrentBufferTTSService(TTSService):
+        def __init__(self):
+            super().__init__(
+                push_start_frame=True,
+                push_text_frames=False,
+                pause_frame_processing=False,
+                sample_rate=_SAMPLE_RATE,
+            )
+
+        def can_generate_metrics(self) -> bool:
+            return False
+
+        async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
+            if "First" in text:
+
+                async def _deliver_first():
+                    await ctx2_started.wait()
+                    await self.add_word_timestamps(
+                        [("First", 0.0), (".", 0.1)], context_id, pre_merge_tokens=True
+                    )
+                    await self.append_to_audio_context(
+                        context_id,
+                        TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id),
+                    )
+                    await self.append_to_audio_context(
+                        context_id, TTSStoppedFrame(context_id=context_id)
+                    )
+                    await self.remove_audio_context(context_id)
+                    ctx1_done.set()
+
+                self.create_task(_deliver_first())
+            else:
+
+                async def _deliver_second():
+                    # Buffer "9:" before ctx1 finishes and calls reset_word_timestamps().
+                    await self.add_word_timestamps(
+                        [("9", 0.0), (":", 0.1)], context_id, pre_merge_tokens=True
+                    )
+                    ctx2_started.set()
+                    await ctx1_done.wait()
+                    await asyncio.sleep(0.05)
+                    await self.add_word_timestamps(
+                        [("00", 0.2), (".", 0.3)], context_id, pre_merge_tokens=True
+                    )
+                    await self.append_to_audio_context(
+                        context_id,
+                        TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id),
+                    )
+                    await self.append_to_audio_context(
+                        context_id, TTSStoppedFrame(context_id=context_id)
+                    )
+                    await self.remove_audio_context(context_id)
+
+                self.create_task(_deliver_second())
+            if False:
+                yield
+
+    service = _ConcurrentBufferTTSService()
+    down, _ = await run_test(
+        service,
+        frames_to_send=[
+            TTSSpeakFrame(text="First."),
+            TTSSpeakFrame(text="9:00."),
+            SleepFrame(sleep=0.2),
+        ],
+    )
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["First.", "9:00."]
+    assert service._word_token_buffers == {}
+
+
+@pytest.mark.asyncio
+async def test_pre_merge_tokens_stale_context_does_not_allocate_buffer():
+    """Words arriving for an unknown or closed context are dropped without leaking buffers."""
+    service = _MockWordTimestampHttpTTSService(pre_merge_tokens=True)
+    await service.add_word_timestamps([("9", 0.0), (":", 0.1)], "dead-ctx", pre_merge_tokens=True)
+    assert service._word_token_buffers == {}
+
+
+@pytest.mark.asyncio
+async def test_pre_merge_tokens_timeout_flushes_with_audio_and_discards_without_audio():
+    """An idle context timeout flushes its buffered word only if audio was received."""
+    messages: list[list[WordTime]] = [[("9", 0.0), (":", 0.1)], [("00", 0.2), (".", 0.3)]]
+
+    service_with_audio = _MockMultiMessageWordTimestampWSTTSService(
+        messages,
+        emit_stop=False,
+        emit_audio=True,
+        stop_frame_timeout_s=0.05,
+        push_stop_frames=True,
+    )
+    down_with, _ = await run_test(
+        service_with_audio,
+        frames_to_send=[TTSSpeakFrame(text="9:00."), SleepFrame(sleep=0.15)],
+    )
+    assert [f.text for f in down_with if isinstance(f, TTSTextFrame)] == ["9:00."]
+    assert service_with_audio._word_token_buffers == {}
+
+    service_no_audio = _MockMultiMessageWordTimestampWSTTSService(
+        messages,
+        emit_stop=False,
+        emit_audio=False,
+        stop_frame_timeout_s=0.05,
+        push_stop_frames=True,
+    )
+    down_without, _ = await run_test(
+        service_no_audio,
+        frames_to_send=[TTSSpeakFrame(text="9:00."), SleepFrame(sleep=0.15)],
+    )
+    assert [f.text for f in down_without if isinstance(f, TTSTextFrame)] == []
+    assert service_no_audio._word_token_buffers == {}
+
+
+@pytest.mark.asyncio
+async def test_pre_merge_tokens_cjk_with_inter_frame_spaces_keeps_characters_separate():
+    """With includes_inter_frame_spaces=True, characters stay separate and are not buffered."""
+    messages: list[list[WordTime]] = [
+        [("で", 0.0), ("す", 0.1), ("。", 0.2)],
+        [("歯", 0.3), ("科", 0.4)],
+    ]
+    service = _MockMultiMessageWordTimestampWSTTSService(messages, includes_inter_frame_spaces=True)
+    down, _ = await run_test(
+        service,
+        frames_to_send=[TTSSpeakFrame(text="です。歯科")],
+    )
+    text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in text_frames] == ["で", "す。", "歯", "科"]
+    assert all(f.includes_inter_frame_spaces for f in text_frames)
+    assert service._word_token_buffers == {}
