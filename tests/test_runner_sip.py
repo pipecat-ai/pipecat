@@ -6,6 +6,7 @@
 
 import argparse
 import json
+import sys
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -427,6 +428,30 @@ class TestRunSip(unittest.IsolatedAsyncioTestCase):
 
         bot.bot.assert_not_awaited()
         cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
+
+    async def test_waits_for_a_transferred_call_before_cleaning_up(self):
+        order = []
+        bot = MagicMock()
+        bot.bot = AsyncMock(side_effect=lambda runner_args: order.append("bot"))
+        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches({}, bot)
+        sip_transport = MagicMock()
+        sip_transport.wait_for_call_transfers = AsyncMock(side_effect=lambda: order.append("wait"))
+        modules_patch = patch.dict(
+            "sys.modules", {"pipecat.transports.sip.transport": sip_transport}
+        )
+        with env_patch, session_patch, configure_patch, cleanup_patch as cleanup_mock, bot_patch:
+            cleanup_mock.side_effect = lambda *args: order.append("cleanup")
+            with modules_patch:
+                await _run_sip(argparse.Namespace(runner_body=None))
+
+        self.assertEqual(order, ["bot", "wait", "cleanup"])
+
+    async def test_a_bot_that_never_loaded_the_sip_transport_has_nothing_to_wait_for(self):
+        from pipecat.runner.run import _wait_for_sip_call_transfers
+
+        with patch.dict("sys.modules"):
+            sys.modules.pop("pipecat.transports.sip.transport", None)
+            await _wait_for_sip_call_transfers()
 
     async def test_cleanup_runs_when_bot_raises(self):
         bot = MagicMock()
