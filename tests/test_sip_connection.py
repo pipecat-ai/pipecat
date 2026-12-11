@@ -18,7 +18,9 @@ import pytest
 pytest.importorskip("baresip")
 
 from baresip import (  # noqa: E402
+    AudioBridged,
     BaresipError,
+    BridgeError,
     CallBusy,
     CallFailed,
     CallState,
@@ -53,6 +55,9 @@ def make_fake_call(handle=0x1, peer="sip:2002@example.com", headers=None):
     call.resume = AsyncMock()
     call.transfer = AsyncMock()
     call.attended_transfer = AsyncMock()
+    call.bridge = AsyncMock()
+    call.unbridge = AsyncMock()
+    call.bridged_with = None
     call.listeners = []
     call.on = Mock(side_effect=call.listeners.append)
     call.off = Mock()
@@ -1186,3 +1191,93 @@ async def test_ua_create_failure_releases_runtime(env, monkeypatch):
 
     env.runtime.close.assert_awaited_once()
     assert not connection.is_connected
+
+
+async def _connected_with_call(env, handle=0x1, **kwargs):
+    connection = make_connection(**kwargs)
+    await connection.connect()
+    call = make_fake_call(handle=handle)
+    env.ua.dial.return_value = call
+    await connection.dial("sip:2002@example.com")
+    return connection, call
+
+
+@pytest.mark.asyncio
+async def test_dial_passes_a_display_name_only_when_given(env):
+    connection, _ = await _connected_with_call(env)
+    env.ua.dial.assert_awaited_with("sip:2002@example.com", headers=None, video=False)
+    await connection.hangup()
+    connection._detach_call()
+
+    env.ua.dial.return_value = make_fake_call(handle=0x2)
+    await connection.dial("sip:2002@example.com", display_name="Front Desk")
+    env.ua.dial.assert_awaited_with(
+        "sip:2002@example.com", headers=None, video=False, display_name="Front Desk"
+    )
+
+
+@pytest.mark.asyncio
+async def test_dial_lets_a_refused_display_name_through(env):
+    connection = make_connection()
+    await connection.connect()
+    env.ua.dial.side_effect = ValueError("display_name must not be empty")
+    with pytest.raises(ValueError, match="display_name"):
+        await connection.dial("sip:2002@example.com", display_name="")
+    # The failed dial leaves the connection free for the next one.
+    env.ua.dial.side_effect = None
+    env.ua.dial.return_value = make_fake_call()
+    await connection.dial("sip:2002@example.com")
+
+
+@pytest.mark.asyncio
+async def test_bridge_connects_the_two_connections_calls(env):
+    caller, caller_call = await _connected_with_call(env)
+    target = caller.consult_connection()
+    await target.connect()
+    target_call = make_fake_call(handle=0x2)
+    env.ua.dial.return_value = target_call
+    await target.dial("sip:3003@example.com")
+
+    assert not caller.bridged
+    await caller.bridge(target)
+    caller_call.bridge.assert_awaited_once_with(target_call)
+
+    caller_call.bridged_with = target_call
+    assert caller.bridged
+    await caller.unbridge()
+    caller_call.unbridge.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_bridge_needs_a_call_on_both_connections(env):
+    caller, _ = await _connected_with_call(env)
+    idle = caller.consult_connection()
+    await idle.connect()
+    with pytest.raises(RuntimeError, match="other SIPConnection has no active call"):
+        await caller.bridge(idle)
+    with pytest.raises(RuntimeError, match="no active call"):
+        await idle.bridge(caller)
+    # Without a call there is no bridge to end.
+    await idle.unbridge()
+    assert not idle.bridged
+
+
+@pytest.mark.asyncio
+async def test_bridge_lets_the_bindings_refusal_through(env):
+    caller, caller_call = await _connected_with_call(env)
+    target = caller.consult_connection()
+    await target.connect()
+    env.ua.dial.return_value = make_fake_call(handle=0x2)
+    await target.dial("sip:3003@example.com")
+    caller_call.bridge.side_effect = BridgeError("call is not established")
+    with pytest.raises(BridgeError, match="not established"):
+        await caller.bridge(target)
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_call_takes_no_audio_from_the_application(env):
+    connection, call = await _connected_with_call(env)
+    call.audio.write.side_effect = AudioBridged("bridged")
+    call.audio.flush_tx.side_effect = AudioBridged("bridged")
+    assert connection.write_audio(b"\x00" * 320) == 0
+    connection.flush_tx()
