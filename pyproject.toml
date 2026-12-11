@@ -32,7 +32,7 @@ dependencies = [
     "loguru~=0.7.3",
     "loudness>=0.2.0,<1",
     "Markdown>=3.7,<4",
-    "sentencex==1.0.37",
+    "sentencex==1.0.38",
     "numpy>=1.26.4,<3",
     "Pillow>=11.1.0,<14",
     "protobuf>=5.29.6,<7",
@@ -153,7 +153,7 @@ redis = ["redis[hiredis]>=5.0.0"]
 resampy = [ "resampy~=0.4.3", "numba>=0.61.2,<1" ]
 resembleai = []
 rime = [ "rime-api~=0.4.0", "rimelabs-sdk==0.1.0a31" ]
-runner = [ "uvicorn>=0.32.0,<1.0.0", "fastapi>=0.115.6,<1", "pipecat-ai-prebuilt>=1.5.0", "segno>=1.6.0,<2"]
+runner = [ "uvicorn>=0.32.0,<1.0.0", "fastapi>=0.115.6,<1", "pipecat-ai-prebuilt>=1.6.0", "segno>=1.6.0,<2"]
 sagemaker = [ "aws_sdk_sagemaker_runtime_http2>=0.6.0,<0.10; python_version>='3.12'" ]
 sambanova = []
 sarvam = [ "sarvamai==0.1.28" ]

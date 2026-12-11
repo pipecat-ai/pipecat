@@ -140,7 +140,7 @@ async def test_every_frame_is_paced_when_payloads_are_coalesced():
     output._session._websocket = connection
 
     frame = OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
-    written = [await output.write_audio_frame(frame) for _ in range(9)]
+    written = [await output.write_frame(frame) for _ in range(9)]
 
     assert written == [True] * 9
     assert output._write_audio_sleep.await_count == 9

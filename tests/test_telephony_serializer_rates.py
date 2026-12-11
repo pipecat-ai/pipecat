@@ -7,6 +7,7 @@
 """Tests for the wire sample rates of the telephony serializers."""
 
 import base64
+import inspect
 import json
 import unittest
 import warnings
@@ -14,7 +15,7 @@ import warnings
 import numpy as np
 
 from pipecat.audio import g711
-from pipecat.frames.frames import InterruptionFrame, OutputAudioRawFrame
+from pipecat.frames.frames import InputAudioRawFrame, InterruptionFrame, OutputAudioRawFrame
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.exotel import ExotelFrameSerializer
 from pipecat.serializers.genesys import GenesysAudioHookSerializer
@@ -98,6 +99,23 @@ class TestDeprecatedRateFields(unittest.TestCase):
 
                 self.assertTrue([m for m in messages if "resampler_clear_after_secs" in m])
 
+    def test_warnings_name_the_line_that_sets_the_field(self):
+        cases = [(cls, field) for cls, field, _ in PROVIDERS]
+        cases += [(cls, "sample_rate") for cls, _, _ in PROVIDERS]
+        cases.append((FrameSerializer, "resampler_clear_after_secs"))
+        for cls, field in cases:
+            with self.subTest(serializer=cls.__name__, field=field):
+                deprecation._warned_sites.clear()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    cls.InputParams(**{field: 16000})
+                    lineno = inspect.currentframe().f_lineno - 1
+                warned = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+                self.assertTrue(warned)
+                for warning in warned:
+                    self.assertEqual((warning.filename, warning.lineno), (__file__, lineno))
+
 
 class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
     """Twilio stands in for the serializers whose base class converts their audio."""
@@ -145,6 +163,10 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         received = sum(len(frame.audio) // 2 for frame in frames)
         self.assertGreater(received, 0.9 * self.CHUNKS * 320)
         self.assertLessEqual(received, self.CHUNKS * 320)
+
+    async def test_input_audio_is_not_sent(self):
+        frame = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+        self.assertIsNone(await self.serializer.serialize(frame))
 
     async def test_an_interruption_discards_the_cut_off_audio(self):
         loud = OutputAudioRawFrame(audio=b"\x00\x40" * 480, sample_rate=24000, num_channels=1)

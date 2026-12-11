@@ -49,6 +49,7 @@ Areas covered:
 import argparse
 import asyncio
 import functools
+import inspect
 import itertools
 import time
 import unittest
@@ -784,6 +785,12 @@ class TestMOQTransportInit(unittest.TestCase):
         with self.assertWarns(DeprecationWarning):
             bind = self._bind_for(serve=True, bind="[::]:1", serve_bind="[::]:2")
         self.assertEqual(bind, "[::]:1")
+
+    def test_deprecated_serve_bind_warning_names_the_line_that_sets_it(self):
+        with self.assertWarns(DeprecationWarning) as cm:
+            MOQParams(serve_bind="[::]:9000")
+            lineno = inspect.currentframe().f_lineno - 1
+        self.assertEqual((cm.filename, cm.lineno), (__file__, lineno))
 
     def test_explicit_paths_override_the_namespace_layer(self):
         """``response_path``/``request_path`` win over ``<namespace>/<id>``.

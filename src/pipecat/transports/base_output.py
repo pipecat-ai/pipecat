@@ -34,11 +34,13 @@ from pipecat.frames.frames import (
     EndFrame,
     FilterControlFrame,
     Frame,
+    InputFrame,
     InterruptionFrame,
     MixerControlFrame,
     OutputAudioRawFrame,
     OutputDTMFFrame,
     OutputDTMFUrgentFrame,
+    OutputFrame,
     OutputImageRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
@@ -55,7 +57,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.transports.base_transport import TransportParams
-from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.frame_queue import FramePriorityQueue, FrameQueue
 from pipecat.utils.time import nanoseconds_to_seconds
@@ -72,6 +74,12 @@ class BaseOutputTransport(FrameProcessor):
     timing coordination, and media streaming. Supports multiple output destinations
     and provides interruption handling for real-time communication.
     """
+
+    _overrides_write_audio_frame = False
+    _overrides_write_video_frame = False
+    _overrides_write_transport_frame = False
+    _overrides_send_message = False
+    _overrides_write_dtmf = False
 
     def __init__(self, params: TransportParams, **kwargs):
         """Initialize the base output transport.
@@ -107,6 +115,53 @@ class BaseOutputTransport(FrameProcessor):
                 "`TransportParams.video_out_bitrate` is deprecated since 1.1.0 and will be "
                 "removed in 2.0.0. Use provider-specific settings instead.",
                 stacklevel=2,
+            )
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # A subclass that still overrides a deprecated write method gets its
+        # frames through it. stacklevel=3 steps past ABCMeta.__new__, which
+        # calls this hook, so each warning points at the subclass's definition.
+        cls._overrides_write_audio_frame = (
+            cls.write_audio_frame is not BaseOutputTransport.write_audio_frame
+        )
+        if cls._overrides_write_audio_frame:
+            warn_deprecated(
+                f"`{cls.__name__}.write_audio_frame` is deprecated since 1.19.0 and will be "
+                "removed in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
+            )
+        cls._overrides_write_video_frame = (
+            cls.write_video_frame is not BaseOutputTransport.write_video_frame
+        )
+        if cls._overrides_write_video_frame:
+            warn_deprecated(
+                f"`{cls.__name__}.write_video_frame` is deprecated since 1.19.0 and will be "
+                "removed in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
+            )
+        cls._overrides_write_transport_frame = (
+            cls.write_transport_frame is not BaseOutputTransport.write_transport_frame
+        )
+        if cls._overrides_write_transport_frame:
+            warn_deprecated(
+                f"`{cls.__name__}.write_transport_frame` is deprecated since 1.19.0 and will "
+                "be removed in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
+            )
+        cls._overrides_send_message = cls.send_message is not BaseOutputTransport.send_message
+        if cls._overrides_send_message:
+            warn_deprecated(
+                f"`{cls.__name__}.send_message` is deprecated since 1.19.0 and will be removed "
+                "in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
+            )
+        cls._overrides_write_dtmf = cls.write_dtmf is not BaseOutputTransport.write_dtmf
+        if cls._overrides_write_dtmf:
+            warn_deprecated(
+                f"`{cls.__name__}.write_dtmf` is deprecated since 1.19.0 and will be removed "
+                "in 2.0.0. Use `write_frame` instead.",
+                stacklevel=3,
             )
 
     @property
@@ -251,15 +306,22 @@ class BaseOutputTransport(FrameProcessor):
         # Sending a frame indicating that the output transport is ready and able to receive frames.
         await self.push_frame(OutputTransportReadyFrame(), FrameDirection.UPSTREAM)
 
+    @deprecated(
+        "`BaseOutputTransport.send_message` is deprecated since 1.19.0 and will be removed in "
+        "2.0.0. Use `write_frame` instead."
+    )
     async def send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message.
 
+        .. deprecated:: 1.19.0
+            Use :meth:`write_frame` instead. Will be removed in 2.0.0.
+
         Args:
             frame: The transport message frame to send.
         """
-        pass
+        await self.write_frame(frame)
 
     async def register_video_destination(self, destination: str):
         """Register a video output destination.
@@ -277,8 +339,42 @@ class BaseOutputTransport(FrameProcessor):
         """
         pass
 
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame to the transport.
+
+        Every frame the transport receives arrives here, from either direction,
+        except input frames and the frames the transport acts on itself
+        (``StartFrame``, ``EndFrame``, ``CancelFrame``, ``InterruptionFrame`` and
+        the mixer, filter and volume control frames). Output frames from upstream
+        arrive only if they are system frames, such as urgent transport messages
+        and DTMF: the others are written in order with the audio going downstream.
+        System frames and frames from upstream arrive right away, audio and video
+        frames and frames with a timestamp when they are due to play, and any
+        other frame once the audio queued before it has been sent. The bot
+        started, stopped and speaking frames arrive when the transport creates
+        them. Transports override this to write the frames they support.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport wrote the frame. The transport passes an audio
+            frame on only if it was written, and warns when native DTMF isn't;
+            the result is ignored for other frames. A frame a serializer emits
+            no payload for still counts as written; see
+            :meth:`FrameSerializer.serialize`.
+        """
+        return False
+
+    @deprecated(
+        "`BaseOutputTransport.write_video_frame` is deprecated since 1.19.0 and will be "
+        "removed in 2.0.0. Use `write_frame` instead."
+    )
     async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the transport.
+
+        .. deprecated:: 1.19.0
+            Use :meth:`write_frame` instead. Will be removed in 2.0.0.
 
         Args:
             frame: The output video frame to write.
@@ -286,42 +382,84 @@ class BaseOutputTransport(FrameProcessor):
         Returns:
             True if the video frame was written successfully, False otherwise.
         """
-        return False
+        return await self.write_frame(frame)
 
+    @deprecated(
+        "`BaseOutputTransport.write_audio_frame` is deprecated since 1.19.0 and will be "
+        "removed in 2.0.0. Use `write_frame` instead."
+    )
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the transport.
+
+        .. deprecated:: 1.19.0
+            Use :meth:`write_frame` instead. Will be removed in 2.0.0.
 
         Args:
             frame: The output audio frame to write.
 
         Returns:
-            Whether the transport took the frame. A serializer that emits no
-            payload has still taken it; see :meth:`FrameSerializer.serialize`.
+            Whether the transport took the frame.
         """
-        return False
+        return await self.write_frame(frame)
 
+    @deprecated(
+        "`BaseOutputTransport.write_dtmf` is deprecated since 1.19.0 and will be removed in "
+        "2.0.0. Use `OutputDTMFUrgentFrame` instead."
+    )
     async def write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Write a DTMF tone using the transport's preferred method.
+
+        .. deprecated:: 1.19.0
+            Use :class:`~pipecat.frames.frames.OutputDTMFUrgentFrame` instead. Will be
+            removed in 2.0.0.
 
         Args:
             frame: The DTMF frame to write.
         """
-        if self._supports_native_dtmf():
-            await self._write_dtmf_native(frame)
-        else:
-            await self._write_dtmf_audio(frame)
+        await self._handle_dtmf_frame(frame)
 
+    @deprecated(
+        "`BaseOutputTransport.write_transport_frame` is deprecated since 1.19.0 and will be "
+        "removed in 2.0.0. Use `write_frame` instead."
+    )
     async def write_transport_frame(self, frame: Frame):
         """Handle a queued frame after preceding audio has been sent.
 
-        Override in transport subclasses to handle custom frame types that
-        flow through the audio queue. Called by the media sender after the
-        frame has waited for any preceding audio to finish.
+        .. deprecated:: 1.19.0
+            Use :meth:`write_frame` instead. Will be removed in 2.0.0.
 
         Args:
             frame: The frame to handle.
         """
-        pass
+        await self.write_frame(frame)
+
+    async def _write_frame_or_override(self, frame: Frame) -> bool:
+        """Write a frame through the subclass's deprecated override, or write_frame()."""
+        is_audio = isinstance(frame, OutputAudioRawFrame)
+        is_video = isinstance(frame, OutputImageRawFrame)
+        is_message = isinstance(
+            frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)
+        )
+        if is_audio and self._overrides_write_audio_frame:
+            written = await self.write_audio_frame(frame)
+        elif is_video and self._overrides_write_video_frame:
+            written = await self.write_video_frame(frame)
+        elif is_message and self._overrides_send_message:
+            await self.send_message(frame)
+            written = True
+        elif not (is_audio or is_video or is_message) and self._overrides_write_transport_frame:
+            await self.write_transport_frame(frame)
+            written = True
+        else:
+            written = await self.write_frame(frame)
+        return written
+
+    async def _handle_dtmf_frame(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+        """Write a DTMF frame with native DTMF if the transport has it, or as tones."""
+        if self._supports_native_dtmf():
+            await self._write_dtmf_native(frame)
+        else:
+            await self._write_dtmf_audio(frame)
 
     def _supports_native_dtmf(self) -> bool:
         """Override in transport implementations that support native DTMF.
@@ -332,12 +470,9 @@ class BaseOutputTransport(FrameProcessor):
         return False
 
     async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
-        """Override in transport implementations for native DTMF.
-
-        Args:
-            frame: The DTMF frame to write.
-        """
-        raise NotImplementedError("Transport claims native DTMF support but doesn't implement it")
+        """Write a DTMF frame with the transport's native DTMF, through write_frame()."""
+        if not await self.write_frame(frame):
+            logger.warning(f"{self} supports native DTMF, but write_frame() didn't write {frame}")
 
     async def _write_dtmf_audio(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Generate and send audio tones for DTMF.
@@ -352,7 +487,7 @@ class BaseOutputTransport(FrameProcessor):
             dtmf_audio_frame = OutputAudioRawFrame(
                 audio=dtmf_audio, sample_rate=self._sample_rate, num_channels=1
             )
-            await self.write_audio_frame(dtmf_audio_frame)
+            await self._write_frame_or_override(dtmf_audio_frame)
 
     async def send_audio(self, frame: OutputAudioRawFrame):
         """Send an audio frame downstream.
@@ -398,29 +533,31 @@ class BaseOutputTransport(FrameProcessor):
         elif isinstance(frame, InterruptionFrame):
             await self.push_frame(frame, direction)
             await self._handle_frame(frame)
-        elif isinstance(frame, OutputTransportMessageUrgentFrame):
-            await self.send_message(frame)
-        elif isinstance(frame, OutputDTMFUrgentFrame):
-            await self.write_dtmf(frame)
-        elif isinstance(frame, SystemFrame):
+        elif isinstance(frame, OutputFrame) and isinstance(frame, SystemFrame):
+            # Written from either direction, so a processor after the transport
+            # can reach it by pushing one upstream. It goes no further.
+            await self._handle_frame(frame)
+        elif isinstance(frame, InputFrame):
             await self.push_frame(frame, direction)
         elif direction == FrameDirection.UPSTREAM:
             await self.push_frame(frame, direction)
+            await self._handle_upstream_frame(frame)
+        elif isinstance(frame, SystemFrame):
+            await self.push_frame(frame, direction)
+            await self._handle_frame(frame)
         else:
             await self._handle_frame(frame)
 
     async def _handle_frame(self, frame: Frame):
         """Handle frames by routing them to appropriate media senders."""
-        if frame.transport_destination not in self._media_senders:
-            logger.warning(
-                f"{self} destination [{frame.transport_destination}] not registered for frame {frame}"
-            )
+        sender = self._media_sender(frame)
+        if not sender:
             return
-
-        sender = self._media_senders[frame.transport_destination]
 
         if isinstance(frame, InterruptionFrame):
             await sender.handle_interruptions(frame)
+        elif isinstance(frame, SystemFrame):
+            await sender.handle_immediate_frame(frame)
         elif isinstance(frame, OutputAudioRawFrame):
             await sender.handle_audio_frame(frame)
         elif isinstance(frame, (OutputImageRawFrame, SpriteFrame)):
@@ -437,6 +574,34 @@ class BaseOutputTransport(FrameProcessor):
             await sender.handle_timed_frame(frame)
         else:
             await sender.handle_sync_frame(frame)
+
+    async def _handle_upstream_frame(self, frame: Frame):
+        """Write a frame from upstream right away, ahead of anything queued.
+
+        Output frames and the transport's own mixer, filter and volume control
+        frames are not written. An output frame is written in its place among
+        the frames going downstream, and an upstream frame has no such place.
+        """
+        if isinstance(
+            frame,
+            (OutputFrame, MixerControlFrame, FilterControlFrame, VolumeFrame, VolumeGainFrame),
+        ):
+            return
+
+        sender = self._media_sender(frame)
+        if not sender:
+            return
+
+        await sender.handle_immediate_frame(frame)
+
+    def _media_sender(self, frame: Frame) -> "BaseOutputTransport.MediaSender | None":
+        """Return the media sender for the frame's destination, if it has one."""
+        sender = self._media_senders.get(frame.transport_destination)
+        if not sender:
+            logger.warning(
+                f"{self} destination [{frame.transport_destination}] not registered for frame {frame}"
+            )
+        return sender
 
     #
     # Media Sender
@@ -656,6 +821,14 @@ class BaseOutputTransport(FrameProcessor):
             if not (self._audio_runs or self._audio_queue.has_frame(OutputAudioRawFrame)):
                 await self._bot_stopped_speaking()
 
+        async def handle_immediate_frame(self, frame: Frame):
+            """Write a frame right away, ahead of anything queued.
+
+            Args:
+                frame: The frame to write.
+            """
+            await self._write_frame(frame)
+
         async def handle_audio_frame(self, frame: OutputAudioRawFrame):
             """Handle incoming audio frames by buffering and chunking.
 
@@ -769,17 +942,7 @@ class BaseOutputTransport(FrameProcessor):
                 f"Bot{f' [{self._destination}]' if self._destination else ''} started speaking"
             )
 
-            downstream_frame = BotStartedSpeakingFrame()
-            downstream_frame.transport_destination = self._destination
-            upstream_frame = BotStartedSpeakingFrame()
-            upstream_frame.transport_destination = self._destination
-
-            # Setting the siblings id
-            upstream_frame.broadcast_sibling_id = downstream_frame.id
-            downstream_frame.broadcast_sibling_id = upstream_frame.id
-
-            await self._transport.push_frame(downstream_frame)
-            await self._transport.push_frame(upstream_frame, FrameDirection.UPSTREAM)
+            await self._write_and_broadcast(BotStartedSpeakingFrame)
 
         async def _enqueue_flushed_audio_buffer(self):
             """Queue every bit of audio still held back at the end of a speech run.
@@ -886,17 +1049,7 @@ class BaseOutputTransport(FrameProcessor):
                 f"Bot{f' [{self._destination}]' if self._destination else ''} stopped speaking"
             )
 
-            downstream_frame = BotStoppedSpeakingFrame()
-            downstream_frame.transport_destination = self._destination
-            upstream_frame = BotStoppedSpeakingFrame()
-            upstream_frame.transport_destination = self._destination
-
-            # Setting the siblings id
-            upstream_frame.broadcast_sibling_id = downstream_frame.id
-            downstream_frame.broadcast_sibling_id = upstream_frame.id
-
-            await self._transport.push_frame(downstream_frame)
-            await self._transport.push_frame(upstream_frame, FrameDirection.UPSTREAM)
+            await self._write_and_broadcast(BotStoppedSpeakingFrame)
 
         async def _bot_currently_speaking(self):
             """Handle bot speaking event."""
@@ -904,10 +1057,23 @@ class BaseOutputTransport(FrameProcessor):
 
             diff_time = time.time() - self._bot_speaking_frame_time
             if diff_time >= self._bot_speaking_frame_period:
-                await self._transport.broadcast_frame(BotSpeakingFrame)
+                await self._write_and_broadcast(BotSpeakingFrame)
                 self._bot_speaking_frame_time = time.time()
 
             self._bot_speech_last_time = time.time()
+
+        async def _write_and_broadcast(self, frame_cls: type[Frame]):
+            """Write a frame for this destination and push it upstream and downstream."""
+            downstream_frame = frame_cls()
+            downstream_frame.transport_destination = self._destination
+            upstream_frame = frame_cls()
+            upstream_frame.transport_destination = self._destination
+            upstream_frame.broadcast_sibling_id = downstream_frame.id
+            downstream_frame.broadcast_sibling_id = upstream_frame.id
+
+            await self._write_frame(downstream_frame)
+            await self._transport.push_frame(downstream_frame)
+            await self._transport.push_frame(upstream_frame, FrameDirection.UPSTREAM)
 
         async def _maybe_bot_currently_speaking(self, frame: SpeechOutputAudioRawFrame):
             if not is_silence(frame.audio):
@@ -940,24 +1106,66 @@ class BaseOutputTransport(FrameProcessor):
                 await self._set_video_image(frame)
             elif isinstance(frame, SpriteFrame):
                 await self._set_video_images(frame.images)
-            elif isinstance(frame, OutputTransportMessageFrame):
-                await self._transport.send_message(frame)
-            elif isinstance(frame, OutputDTMFFrame):
-                await self._transport.write_dtmf(frame)
             elif isinstance(frame, TTSStoppedFrame):
+                await self._write_frame(frame)
                 # We will only trigger bot stopped speaking based on the TTSStoppedFrame,
                 # if we have received audio from TTS
                 if self._tts_audio_received:
                     logger.debug("Bot stopped speaking based on TTSStoppedFrame")
                     await self._bot_stopped_speaking()
-            elif isinstance(frame, FilterControlFrame) and self._filter:
-                await self._filter.process_frame(frame)
+            elif isinstance(frame, FilterControlFrame):
+                if self._filter:
+                    await self._filter.process_frame(frame)
             elif isinstance(frame, VolumeFrame):
                 self._volume = frame.volume
             elif isinstance(frame, VolumeGainFrame):
                 self._volume_gain = frame.gain
             else:
-                await self._transport.write_transport_frame(frame)
+                await self._write_frame(frame)
+
+        async def _write_frame(self, frame: Frame) -> bool:
+            """Write a frame to the transport, giving up if the write never returns.
+
+            A client that stops reading is the common way to get there: the
+            connection stays up and nothing fails, so the transport has neither
+            an error to report nor state to check. That leaves how long the
+            write takes as the only signal available.
+
+            Args:
+                frame: The frame to write.
+
+            Returns:
+                Whether the transport took the frame.
+            """
+            # Reporting the timeout below costs the transport its usability, so
+            # a peer is only written off once however much is still queued.
+            if not self._transport.is_usable:
+                return False
+
+            timeout = self._params.write_timeout_secs
+            try:
+                return await asyncio.wait_for(self._route_write(frame), timeout=timeout)
+            except TimeoutError as e:
+                await self._transport.push_error(
+                    f"{self._transport} timed out after {timeout}s writing {frame.name} to the "
+                    "transport; the peer has stopped reading",
+                    exception=e,
+                    force_treat_as_permanent=True,
+                )
+                return False
+
+        async def _route_write(self, frame: Frame) -> bool:
+            """Write a frame through DTMF handling, a deprecated override or write_frame()."""
+            is_dtmf = isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame))
+            if is_dtmf and self._transport._overrides_write_dtmf:
+                await self._transport.write_dtmf(frame)
+                written = True
+            elif is_dtmf:
+                await self._transport._handle_dtmf_frame(frame)
+                written = True
+            else:
+                written = await self._transport._write_frame_or_override(frame)
+            return written
 
         async def _filter_audio(self, frame: Frame):
             """Run the output filter over a frame taken from the audio queue.
@@ -1050,7 +1258,7 @@ class BaseOutputTransport(FrameProcessor):
             silence_frame = OutputAudioRawFrame(
                 audio=silence, sample_rate=self.sample_rate, num_channels=1
             )
-            await self._internal_write_audio_frame(silence_frame)
+            await self._write_frame(silence_frame)
 
         async def _audio_task_handler(self):
             """Main audio processing task handler."""
@@ -1075,7 +1283,7 @@ class BaseOutputTransport(FrameProcessor):
                 # Try to send audio to the transport.
                 try:
                     if isinstance(frame, OutputAudioRawFrame):
-                        push_downstream = await self._internal_write_audio_frame(frame)
+                        push_downstream = await self._write_frame(frame)
                 except Exception as e:
                     logger.error(f"{self} Error writing {frame} to transport: {e}")
                     push_downstream = False
@@ -1084,36 +1292,6 @@ class BaseOutputTransport(FrameProcessor):
                 # downstream in case anyone else needs it.
                 if push_downstream:
                     await self._transport.push_frame(frame)
-
-        async def _internal_write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
-            """Write a frame to the transport, giving up if the write never returns.
-
-            A client that stops reading is the common way to get there: the
-            connection stays up and nothing fails, so the transport has neither
-            an error to report nor state to check. That leaves how long the
-            write takes as the only signal available.
-
-            Returns:
-                Whether the transport took the frame.
-            """
-            # Reporting the timeout below costs the transport its usability, so
-            # a peer is only written off once however much audio is still queued.
-            if not self._transport.is_usable:
-                return False
-
-            timeout = self._params.audio_out_write_timeout_secs
-            try:
-                return await asyncio.wait_for(
-                    self._transport.write_audio_frame(frame), timeout=timeout
-                )
-            except TimeoutError as e:
-                await self._transport.push_error(
-                    f"{self._transport} timed out after {timeout}s writing audio to the "
-                    "transport; the peer has stopped reading",
-                    exception=e,
-                    force_treat_as_permanent=True,
-                )
-                return False
 
         #
         # Video handling
@@ -1221,7 +1399,7 @@ class BaseOutputTransport(FrameProcessor):
             frame = await self._transport.get_event_loop().run_in_executor(
                 self._executor, resize_frame, frame
             )
-            await self._transport.write_video_frame(frame)
+            await self._write_frame(frame)
 
         #
         # Clock handling
@@ -1259,7 +1437,7 @@ class BaseOutputTransport(FrameProcessor):
                         wait_time = nanoseconds_to_seconds(timestamp - current_time)
                         await asyncio.sleep(wait_time)
 
-                    # Push frame downstream.
+                    await self._write_frame(frame)
                     await self._transport.push_frame(frame)
 
                     self._clock_frame = None

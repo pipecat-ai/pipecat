@@ -32,13 +32,13 @@ from pydantic import model_validator
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -217,7 +217,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
                     "`GenesysAudioHookSerializer.InputParams.genesys_sample_rate` is deprecated "
                     "since 1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
                     "`audio_out_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
                 data.setdefault("audio_in_sample_rate", data["genesys_sample_rate"])
                 data.setdefault("audio_out_sample_rate", data["genesys_sample_rate"])
@@ -226,7 +226,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
                     "`GenesysAudioHookSerializer.InputParams.sample_rate` is deprecated since "
                     "1.16.0 and will be removed in 2.0.0. Use "
                     "`PipelineParams.audio_in_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
@@ -654,7 +654,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
         """Serializes a Pipecat frame to Genesys AudioHook format.
 
         Handles conversion of various frame types to AudioHook messages:
-        - AudioRawFrame -> Binary PCMU audio data
+        - OutputAudioRawFrame -> Binary PCMU audio data
         - EndFrame/CancelFrame -> Disconnect message (JSON)
         - InterruptionFrame -> Barge-in event (JSON)
         - OutputTransportMessageFrame -> Pass-through JSON
@@ -673,7 +673,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
                 )
             )
 
-        elif isinstance(frame, AudioRawFrame):
+        elif isinstance(frame, OutputAudioRawFrame):
             if not self._is_open or self._is_paused:
                 return None
 

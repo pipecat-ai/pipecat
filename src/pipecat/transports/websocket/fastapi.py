@@ -29,8 +29,6 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
-    OutputTransportMessageFrame,
-    OutputTransportMessageUrgentFrame,
     StartFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -443,7 +441,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         self._client = client
         self._params = params
 
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
@@ -492,7 +490,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         await self._client.disconnect()
 
     async def cancel(self, frame: CancelFrame):
@@ -502,7 +500,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         await self._client.disconnect()
 
     async def cleanup(self):
@@ -525,20 +523,28 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._write_frame(frame)
+            await self._send_frame(frame)
             self._next_send_time = 0
 
-    async def send_message(
-        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ):
-        """Send a transport message frame.
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame to the WebSocket through the serializer.
+
+        Audio is paced as if played by an audio device; any other frame is
+        handed to the serializer as it arrives.
 
         Args:
-            frame: The transport message frame to send.
-        """
-        await self._write_frame(frame)
+            frame: The frame to write.
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+        Returns:
+            Whether the transport took the frame.
+        """
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        else:
+            written = await self._send_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with timing simulation.
 
         Args:
@@ -563,7 +569,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if not await self._send_frame(frame):
             return False
 
         # Simulate audio playback with a sleep.
@@ -571,7 +577,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_frame(self, frame: Frame) -> bool:
+    async def _send_frame(self, frame: Frame) -> bool:
         """Serialize and send a frame through the WebSocket.
 
         Returns:

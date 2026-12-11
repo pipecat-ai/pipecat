@@ -631,7 +631,7 @@ async def test_write_audio_frame_resamples_to_call_rate():
     # the very first chunk (that near-zero priming is the point of QQ).
     for _ in range(10):
         frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=16000, num_channels=1)
-        assert await output.write_audio_frame(frame) is True
+        assert await output.write_frame(frame) is True
 
     written = b"".join(c.args[0] for c in connection.write_audio.call_args_list)
     # 200 ms in at 16 kHz -> ~100 ms (3200 bytes) out at 8 kHz.
@@ -648,11 +648,11 @@ async def test_write_audio_frame_follows_a_change_of_the_call_rate():
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=16000, num_channels=1)
 
     for _ in range(5):
-        assert await output.write_audio_frame(frame) is True
+        assert await output.write_frame(frame) is True
     connection.write_audio.reset_mock()
     connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=48000))
     for _ in range(5):
-        assert await output.write_audio_frame(frame) is True
+        assert await output.write_frame(frame) is True
 
     written = b"".join(c.args[0] for c in connection.write_audio.call_args_list)
     # 100 ms in at 16 kHz -> ~100 ms (9600 bytes) out at 48 kHz.
@@ -667,7 +667,7 @@ async def test_write_audio_frame_upmixes_mono_to_call_channels():
     connection.write_audio = Mock(side_effect=len)
 
     frame = OutputAudioRawFrame(audio=b"\x02\x00\x04\x00", sample_rate=48000, num_channels=1)
-    await output.write_audio_frame(frame)
+    await output.write_frame(frame)
 
     connection.write_audio.assert_called_once_with(b"\x02\x00\x02\x00\x04\x00\x04\x00")
 
@@ -693,7 +693,7 @@ async def test_write_audio_frame_converts_pipeline_channels_to_call_channels(
     connection.write_audio = Mock(side_effect=len)
 
     frame = OutputAudioRawFrame(audio=audio, sample_rate=48000, num_channels=out_channels)
-    assert await output.write_audio_frame(frame) is True
+    assert await output.write_frame(frame) is True
 
     connection.write_audio.assert_called_once_with(written)
 
@@ -708,8 +708,8 @@ async def test_write_audio_frame_resamples_two_channels_through_mono():
 
     # 100 ms of 16 kHz stereo, both channels alike.
     frame = OutputAudioRawFrame(audio=b"\x10\x00" * 3200, sample_rate=16000, num_channels=2)
-    await output.write_audio_frame(frame)
-    await output.write_audio_frame(frame)
+    await output.write_frame(frame)
+    await output.write_frame(frame)
 
     # 200 ms of 48 kHz stereo is 9600 frames of 4 bytes, less whatever the
     # resampler still holds; both channels of every frame are equal.
@@ -738,7 +738,7 @@ async def test_write_audio_frame_converts_from_the_frames_own_channel_count(tx_c
     connection.write_audio = Mock(side_effect=len)
 
     mono = OutputAudioRawFrame(audio=b"\x02\x00\x04\x00", sample_rate=48000, num_channels=1)
-    assert await output.write_audio_frame(mono) is True
+    assert await output.write_frame(mono) is True
 
     connection.write_audio.assert_called_once_with(written)
 
@@ -780,7 +780,7 @@ async def test_write_audio_frame_without_ready_call_returns_false():
     connection.audio_info = Mock(return_value=None)
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=16000, num_channels=1)
-    assert await output.write_audio_frame(frame) is False
+    assert await output.write_frame(frame) is False
 
 
 @pytest.mark.asyncio
@@ -792,7 +792,7 @@ async def test_write_audio_frame_retries_rejected_remainder():
     connection.write_audio = Mock(side_effect=[320, 320])
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=8000, num_channels=1)
-    assert await output.write_audio_frame(frame) is True
+    assert await output.write_frame(frame) is True
 
     first, second = connection.write_audio.call_args_list
     assert len(first.args[0]) == 640
@@ -809,7 +809,7 @@ async def test_write_audio_frame_sleeps_off_excess_buffer():
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=8000, num_channels=1)
     with patch("asyncio.sleep", new=AsyncMock()) as sleep:
-        assert await output.write_audio_frame(frame) is True
+        assert await output.write_frame(frame) is True
 
     # (3200 - 1280) bytes of excess at 16000 bytes/s -> 0.12 s.
     sleep.assert_awaited_once()
@@ -825,7 +825,7 @@ async def test_write_audio_frame_bails_when_call_dies_mid_retry():
     connection.write_audio = Mock(return_value=0)
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=8000, num_channels=1)
-    assert await output.write_audio_frame(frame) is False
+    assert await output.write_frame(frame) is False
 
 
 @pytest.mark.asyncio
@@ -925,13 +925,13 @@ async def test_dialout_failure_fires_dialout_error():
 
 
 @pytest.mark.asyncio
-async def test_write_dtmf_native_without_call_does_not_raise():
+async def test_write_dtmf_without_call_does_not_raise():
     # A DTMF frame can arrive with no active call (queued across a
     # hangup); raising would kill the media sender task for the session.
     transport, connection = make_transport()
     output = transport.output()
 
-    await output._write_dtmf_native(OutputDTMFFrame(button=KeypadEntry.ONE))
+    await output.write_frame(OutputDTMFFrame(button=KeypadEntry.ONE))
 
     connection.send_dtmf.assert_not_awaited()
 

@@ -15,11 +15,11 @@ from pydantic import model_validator
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -73,7 +73,7 @@ class ExotelFrameSerializer(FrameSerializer):
                     "`ExotelFrameSerializer.InputParams.exotel_sample_rate` is deprecated since "
                     "1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
                     "`audio_out_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
                 data.setdefault("audio_in_sample_rate", data["exotel_sample_rate"])
                 data.setdefault("audio_out_sample_rate", data["exotel_sample_rate"])
@@ -82,7 +82,7 @@ class ExotelFrameSerializer(FrameSerializer):
                     "`ExotelFrameSerializer.InputParams.sample_rate` is deprecated since 1.16.0 "
                     "and will be removed in 2.0.0. Use `PipelineParams.audio_in_sample_rate` "
                     "instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
@@ -118,7 +118,7 @@ class ExotelFrameSerializer(FrameSerializer):
             await self._reset_audio_out()
             answer = {"event": "clear", "stream_sid": self._stream_sid}
             return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
+        elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
                 return None

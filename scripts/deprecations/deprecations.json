@@ -5393,6 +5393,61 @@
       "location": "pipecat/transports/base_input.py"
     },
     {
+      "subject": "BaseOutputTransport.send_message",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.send_message` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_audio_frame",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.write_audio_frame` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_dtmf",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "OutputDTMFUrgentFrame",
+      "message": "`BaseOutputTransport.write_dtmf` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `OutputDTMFUrgentFrame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_transport_frame",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.write_transport_frame` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_video_frame",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.write_video_frame` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
       "subject": "BaseTransport.capture_participant_video.framerate",
       "module": "pipecat.transports.base_transport",
       "kind": "parameter",
@@ -5401,6 +5456,17 @@
       "relation": "use_existing",
       "replacement": "on_request_only=True",
       "message": "Use ``on_request_only=True`` instead of a ``framerate`` of ``0``. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/base_transport.py"
+    },
+    {
+      "subject": "TransportParams.audio_out_write_timeout_secs",
+      "module": "pipecat.transports.base_transport",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_timeout_secs",
+      "message": "Use ``write_timeout_secs`` instead. Will be removed in 2.0.0.",
       "location": "pipecat/transports/base_transport.py"
     },
     {
