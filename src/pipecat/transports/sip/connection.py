@@ -60,6 +60,7 @@ try:
         AudioRestarted,
         BaresipError,
         Call,
+        CallFailed,
         CloseCause,
         Config,
         Event,
@@ -1515,6 +1516,15 @@ class SIPConnection(BaseObject):
             return None
         return "in" if self._call_incoming else "out"
 
+    def call_data(self) -> dict:
+        """What the active call's events report about it.
+
+        The payload of ``call_established``, with ``established`` added:
+        ``sessionId``, ``sipCallId``, ``direction`` and the parties.
+        ``sessionId`` is None without a call.
+        """
+        return self._call_payload(established=self._call_established)
+
     def _call_payload(self, **extra) -> dict:
         call = self._call
         payload: dict = {"sessionId": str(call.handle) if call else None}
@@ -1676,14 +1686,15 @@ class SIPConnection(BaseObject):
         except BaresipError as e:
             if self._hangup_requested:
                 return
-            await self._call_event_handler(
-                "call_failed",
-                {
-                    "sessionId": str(call.handle),
-                    "error": type(e).__name__,
-                    "message": str(e),
-                },
-            )
+            failed = {
+                "sessionId": str(call.handle),
+                "error": type(e).__name__,
+                "message": str(e),
+            }
+            if isinstance(e, CallFailed) and e.status is not None:
+                failed["sipStatusCode"] = e.status
+                failed["sipReasonPhrase"] = e.reason
+            await self._call_event_handler("call_failed", failed)
 
     async def _refuse_transfer_request(self, call: Call):
         try:

@@ -1297,3 +1297,38 @@ async def test_a_transfer_request_on_a_bridged_call_is_refused(env):
     connection._on_call_event(call, StackEvent(event=Event.CALL_TRANSFER, text="sip:x@y"))
     await asyncio.sleep(0)
     call.reject_transfer.assert_awaited_once_with(603)
+
+
+@pytest.mark.asyncio
+async def test_call_failed_carries_the_sip_status_the_far_end_gave(env):
+    connection = make_connection()
+    await connection.connect()
+    failed, _ = capture(connection, "call_failed")
+    call = make_fake_call()
+    call.wait_established = AsyncMock(
+        side_effect=CallBusy("call failed: 486 Busy Here", status=486, reason="Busy Here")
+    )
+    env.ua.dial.return_value = call
+    await connection.dial("sip:2002@example.com")
+    await asyncio.sleep(0.01)
+    assert failed[0]["sipStatusCode"] == 486
+    assert failed[0]["sipReasonPhrase"] == "Busy Here"
+
+    # A failure with no answer from the far end has no status to carry.
+    connection._detach_call()
+    call = make_fake_call(handle=0x2)
+    call.wait_established = AsyncMock(side_effect=CallFailed("call failed: Connection refused"))
+    env.ua.dial.return_value = call
+    await connection.dial("sip:2002@example.com")
+    await asyncio.sleep(0.01)
+    assert "sipStatusCode" not in failed[1]
+
+
+@pytest.mark.asyncio
+async def test_call_data_describes_the_active_call(env):
+    connection, call = await _connected_with_call(env)
+    data = connection.call_data()
+    assert data["sessionId"] == "1"
+    assert data["sipCallId"] == "abc123"
+    assert data["direction"] == "out"
+    assert data["established"] is False

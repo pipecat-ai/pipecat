@@ -1571,6 +1571,19 @@ TARGET_PAYLOAD = {
 }
 
 
+CALLER_PAYLOAD = {**IN_PAYLOAD, "sessionId": "7"}
+TRANSFER = {"sessionId": "7", "sipCallId": "in-abc", "toEndPoint": "sip:9196@example.com"}
+CALL_TRANSFER_EVENTS = [
+    "on_call_transfer_initiated",
+    "on_call_transfer_answered",
+    "on_call_transfer_completed",
+    "on_dialin_stopped",
+    "on_dialout_stopped",
+    "on_participant_left",
+    "on_client_disconnected",
+]
+
+
 def _in_a_call(**params_kwargs):
     """A transport in a call, with the connection a transfer would use faked."""
     transport, connection = make_transport(**params_kwargs)
@@ -1578,6 +1591,7 @@ def _in_a_call(**params_kwargs):
     transport._dial_in_session_id = "7"
     connection.flush_tx = Mock()
     connection.bridge = AsyncMock()
+    connection.call_data = Mock(return_value={**CALLER_PAYLOAD, "established": True})
     target = _fake_consult()
     connection.consult_connection = Mock(return_value=target)
     return transport, connection, target
@@ -1935,3 +1949,165 @@ async def test_call_transfer_stops_the_sound_when_the_target_is_not_reached(outc
             await transport._on_call_closed(connection, {**IN_PAYLOAD, "sessionId": "7"})
 
     assert [call.args[0] for call in sound.await_args_list] == [True, False]
+
+
+async def _reported(transport, action):
+    """The call transfer and call-end events an action makes the transport fire."""
+    events = record_events(transport, CALL_TRANSFER_EVENTS)
+    await action
+    await settle()
+    return [(name, args[0]) for name, args in events]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_each_stage_and_the_bots_call_as_ended():
+    transport, connection, target = _in_a_call()
+    participant = {"id": "7", "info": {"userName": "Bob"}}
+    stopped = {k: v for k, v in CALLER_PAYLOAD.items() if k != "direction"}
+
+    start = transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"})
+    assert await _reported(transport, start) == [("on_call_transfer_initiated", TRANSFER)]
+
+    # Bridged: the bot's call is reported as ended, the way Daily reports it.
+    answered = transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    assert await _reported(transport, answered) == [
+        ("on_dialin_stopped", {**stopped, "reason": "transferred"}),
+        ("on_participant_left", participant),
+        ("on_client_disconnected", participant),
+        ("on_call_transfer_answered", TRANSFER),
+    ]
+
+    closed = transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": "bye"})
+    assert await _reported(transport, closed) == [
+        (
+            "on_call_transfer_completed",
+            {**TRANSFER, "completeStatus": "completed", "endedBy": "target"},
+        )
+    ]
+
+    # The caller's call closing afterwards is not a second end of the bot's call.
+    caller_closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert await _reported(transport, caller_closed) == []
+    # The next call on the transport is reported in full again.
+    next_closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert [name for name, _ in await _reported(transport, next_closed)] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_a_call_the_bot_placed_as_a_stopped_dialout():
+    transport, connection, target = _in_a_call()
+    transport._dial_in_session_id, transport._dial_out_session_id = "", "7"
+    connection.call_data = Mock(return_value={**OUT_PAYLOAD, "established": True})
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+
+    answered = transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    events = await _reported(transport, answered)
+
+    assert events[0][0] == "on_dialout_stopped"
+    assert events[0][1]["reason"] == "transferred"
+    assert events[0][1]["sessionId"] == "7"
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_who_ended_the_bridged_call():
+    transport, connection, target = await _bridged_call_transfer()
+    closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert await _reported(transport, closed) == [
+        (
+            "on_call_transfer_completed",
+            {**TRANSFER, "completeStatus": "completed", "endedBy": "caller"},
+        )
+    ]
+
+    transport, connection, target = await _bridged_call_transfer()
+    assert await _reported(transport, transport._before_leave()) == [
+        (
+            "on_call_transfer_completed",
+            {**TRANSFER, "completeStatus": "completed", "endedBy": "application"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_a_target_that_is_not_reached_as_failed():
+    transport, connection, target = await _started_call_transfer()
+    busy = {
+        "sessionId": "8",
+        "error": "CallBusy",
+        "message": "call failed: 486 Busy Here",
+        "sipStatusCode": 486,
+        "sipReasonPhrase": "Busy Here",
+    }
+
+    failed = await _reported(transport, transport._on_transfer_target_failed(target, busy))
+
+    assert failed == [
+        (
+            "on_call_transfer_completed",
+            {
+                **TRANSFER,
+                "completeStatus": "failed",
+                "errorMsg": "call failed: 486 Busy Here",
+                "sipStatusCode": 486,
+                "sipReasonPhrase": "Busy Here",
+            },
+        )
+    ]
+    # The caller's call, which the failure ended, is then reported as any call's end is.
+    closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert [name for name, _ in await _reported(transport, closed)] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_a_caller_who_hangs_up_while_the_target_rings():
+    transport, connection, target = await _started_call_transfer()
+
+    closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    events = await _reported(transport, closed)
+
+    assert events[0] == (
+        "on_call_transfer_completed",
+        {**TRANSFER, "completeStatus": "failed", "errorMsg": "the caller hung up"},
+    )
+    assert [name for name, _ in events[1:]] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_that_cannot_be_placed_reports_nothing():
+    transport, connection, target = _in_a_call()
+    target.dial = AsyncMock(side_effect=RuntimeError("not connected"))
+    start = transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"})
+    assert await _reported(transport, start) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason, status, phrase",
+    [
+        ('486 Busy Here,Q.850;cause=17;text="USER_BUSY"', 486, "Busy Here"),
+        ("call failed: 603 Decline", 603, "Decline"),
+        ("Connection refused", None, None),
+        ("rejected after 2 s", None, None),
+    ],
+)
+async def test_call_transfer_reads_the_sip_status_from_the_targets_close_reason(
+    reason, status, phrase
+):
+    transport, connection, target = await _started_call_transfer()
+    closed = transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": reason})
+    completed = (await _reported(transport, closed))[0][1]
+    assert completed["errorMsg"] == reason
+    assert completed.get("sipStatusCode") == status
+    assert completed.get("sipReasonPhrase") == phrase

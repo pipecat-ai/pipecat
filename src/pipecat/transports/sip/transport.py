@@ -131,6 +131,7 @@ shared between instances (see
 """
 
 import asyncio
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -335,6 +336,11 @@ class _RingToneMixer(BaseAudioMixer):
         return tone
 
 
+# A SIP failure status and its reason phrase at the start of a call's close
+# reason, as in "486 Busy Here" or "call failed: 603 Decline,Q.850;cause=21".
+_SIP_FAILURE = re.compile(r"(?:^|: )([3-6][0-9][0-9]) ([^,;]*)")
+
+
 # Daily's sip_call_transfer settings that only a PSTN transfer uses.
 _PSTN_TRANSFER_SETTINGS = ("callerId", "extension", "waitBeforeExtensionDialSec")
 
@@ -345,7 +351,8 @@ class _CallTransfer:
 
     Parameters:
         target: The connection holding the call to the transfer target.
-        data: What the transfer's events report: ``sessionId`` and ``toEndPoint``.
+        data: What the transfer's events report: ``sessionId``,
+            ``sipCallId`` and ``toEndPoint``.
         bridged: Whether the caller's call and the target's are bridged.
     """
 
@@ -828,8 +835,11 @@ class SIPTransport(BaseTransport):
         self._on_agent_leg = False
         self._completing_transfer = False
 
-        # A transfer the transport carries itself (sip_call_transfer).
+        # A transfer the transport carries itself (sip_call_transfer). Once
+        # its two calls are bridged the bot's call is reported as ended,
+        # which the caller's call closing later must not report again.
         self._transfer: _CallTransfer | None = None
+        self._call_end_reported = False
 
         # The call's video geometry must match what the base sender
         # produces; align the (not yet connected) connection with the
@@ -868,6 +878,9 @@ class SIPTransport(BaseTransport):
         self._register_event_handler("on_call_quality_stats")
         self._register_event_handler("on_attended_transfer_answered")
         self._register_event_handler("on_attended_transfer_failed")
+        self._register_event_handler("on_call_transfer_initiated")
+        self._register_event_handler("on_call_transfer_answered")
+        self._register_event_handler("on_call_transfer_completed")
 
         connection.add_event_handler("connected", self._on_connected)
         connection.add_event_handler("disconnected", self._on_disconnected)
@@ -1106,7 +1119,12 @@ class SIPTransport(BaseTransport):
         target.add_event_handler("call_answered", self._on_transfer_target_answered)
         target.add_event_handler("call_failed", self._on_transfer_target_failed)
         target.add_event_handler("call_closed", self._on_transfer_target_closed)
-        data = {"sessionId": self._connection.session_id, "toEndPoint": settings["toEndPoint"]}
+        caller = self._connection.call_data()
+        data = {
+            "sessionId": caller.get("sessionId"),
+            "sipCallId": caller.get("sipCallId"),
+            "toEndPoint": settings["toEndPoint"],
+        }
         transfer = _CallTransfer(target=target, data=data)
         self._transfer = transfer
         # Speech already written for the caller would otherwise play on.
@@ -1122,6 +1140,7 @@ class SIPTransport(BaseTransport):
             await self._set_transfer_wait_sound(False)
             await self._teardown_consult(target)
             return str(e)
+        await self._call_event_handler("on_call_transfer_initiated", dict(data))
         return None
 
     async def _set_transfer_wait_sound(self, playing: bool):
@@ -1185,34 +1204,81 @@ class SIPTransport(BaseTransport):
         except Exception as e:
             await self._fail_call_transfer(transfer, str(e))
             return
-        if self._transfer is transfer:
-            transfer.bridged = True
+        if self._transfer is not transfer:
+            return
+        transfer.bridged = True
+        # The bot's part in the call is over, and is reported the way a
+        # call's end is; the two calls themselves go on without it.
+        self._call_end_reported = True
+        await self._report_call_ended(self._connection.call_data(), transferred=True)
+        await self._call_event_handler("on_call_transfer_answered", dict(transfer.data))
 
     async def _on_transfer_target_failed(self, connection, data: dict):
         transfer = self._transfer
         if transfer is not None and connection is transfer.target:
-            await self._fail_call_transfer(transfer, data.get("message", ""))
+            await self._fail_call_transfer(
+                transfer,
+                data.get("message", ""),
+                status=data.get("sipStatusCode"),
+                reason=data.get("sipReasonPhrase", ""),
+            )
 
     async def _on_transfer_target_closed(self, connection, data: dict):
         transfer = self._transfer
         if transfer is None or connection is not transfer.target:
             return
         if transfer.bridged:
-            await self._end_call_transfer(transfer, hang_up_caller=True)
+            await self._end_call_transfer(transfer, hang_up_caller=True, ended_by="target")
         else:
             await self._fail_call_transfer(transfer, data.get("reason", ""))
 
-    async def _fail_call_transfer(self, transfer: _CallTransfer, message: str):
+    async def _fail_call_transfer(
+        self,
+        transfer: _CallTransfer,
+        message: str,
+        *,
+        status: int | None = None,
+        reason: str = "",
+        hang_up_caller: bool = True,
+    ):
         """The target was not reached: drop its call and end the caller's."""
         if self._transfer is not transfer:
             return
         logger.debug(f"{self} call transfer failed: {message}")
-        await self._end_call_transfer(transfer, hang_up_caller=True)
+        failed: dict = {"completeStatus": "failed", "errorMsg": message}
+        if status is None:
+            # A call that closes before it is established gives its status
+            # in the close reason alone.
+            found = _SIP_FAILURE.search(message)
+            if found:
+                status, reason = int(found.group(1)), found.group(2).strip()
+        if status is not None:
+            failed["sipStatusCode"] = status
+            failed["sipReasonPhrase"] = reason
+        await self._end_call_transfer(transfer, hang_up_caller=hang_up_caller, completed=failed)
 
-    async def _end_call_transfer(self, transfer: _CallTransfer, *, hang_up_caller: bool):
-        """End a call transfer: drop the target's call and, when asked, the caller's."""
+    async def _end_call_transfer(
+        self,
+        transfer: _CallTransfer,
+        *,
+        hang_up_caller: bool,
+        ended_by: str = "",
+        completed: dict | None = None,
+    ):
+        """End a call transfer: drop the target's call and, when asked, the caller's.
+
+        Args:
+            transfer: The transfer to end.
+            hang_up_caller: Whether the caller's call is ended too.
+            ended_by: Who ended a bridged call: ``"caller"``, ``"target"``,
+                ``"time_limit"`` or ``"application"``.
+            completed: What ``on_call_transfer_completed`` reports beside the
+                transfer's own data, when it is not a bridged call ending.
+        """
         if self._transfer is not transfer:
             return
+        if completed is None:
+            completed = {"completeStatus": "completed", "endedBy": ended_by}
         # Forget the transfer first: the events its teardown raises are
         # then no longer this transfer's.
         self._transfer = None
@@ -1224,6 +1290,7 @@ class SIPTransport(BaseTransport):
                 await self._connection.hangup()
             except Exception as e:
                 logger.debug(f"{self} hanging the caller up after a call transfer: {e}")
+        await self._call_event_handler("on_call_transfer_completed", {**transfer.data, **completed})
 
     async def sip_refer(self, settings) -> str | None:
         """Send a SIP REFER for the call (blind transfer).
@@ -1623,9 +1690,17 @@ class SIPTransport(BaseTransport):
 
     async def _before_leave(self):
         await self._end_attended_transfer()
-        if self._transfer is not None:
+        transfer = self._transfer
+        if transfer is not None:
             # The caller's call ends with the connection.
-            await self._end_call_transfer(self._transfer, hang_up_caller=False)
+            if transfer.bridged:
+                await self._end_call_transfer(
+                    transfer, hang_up_caller=False, ended_by="application"
+                )
+            else:
+                await self._fail_call_transfer(
+                    transfer, "the transport left the call", hang_up_caller=False
+                )
         if self._left:
             return
         self._left = True
@@ -1687,22 +1762,35 @@ class SIPTransport(BaseTransport):
         if not self._completing_transfer:
             # The caller is gone; nobody is left to transfer.
             await self._end_attended_transfer()
-        if self._transfer is not None:
+        transfer = self._transfer
+        if transfer is not None:
             # The caller hung up: the target's call, ringing or bridged, ends too.
-            await self._end_call_transfer(self._transfer, hang_up_caller=False)
+            if transfer.bridged:
+                await self._end_call_transfer(transfer, hang_up_caller=False, ended_by="caller")
+            else:
+                await self._fail_call_transfer(transfer, "the caller hung up", hang_up_caller=False)
         await self._call_event_handler("on_call_state_updated", "closed")
         # Next call on this transport gets its own on_first_participant_joined.
         self._other_participant_has_joined = False
         stats = connection.final_stats
         if stats is not None:
             await self._call_event_handler("on_call_quality_stats", stats)
-        # A completed transfer (blind REFER or attended Replaces) closes the
-        # active call by protocol; the connection flags it from the call's close
-        # cause, so report "transferred" to distinguish it from a hangup — and a
-        # caller hangup racing the REFER is correctly not flagged.
-        transferred = bool(data.get("transferred"))
         if data.get("direction") == "in":
             self._dial_in_session_id = ""
+        else:
+            self._dial_out_session_id = ""
+        reported, self._call_end_reported = self._call_end_reported, False
+        if not reported:
+            # A completed transfer (blind REFER or attended Replaces) closes the
+            # active call by protocol; the connection flags it from the call's
+            # close cause, so report "transferred" to distinguish it from a
+            # hangup — and a caller hangup racing the REFER is correctly not
+            # flagged.
+            await self._report_call_ended(data, transferred=bool(data.get("transferred")))
+
+    async def _report_call_ended(self, data: dict, *, transferred: bool):
+        """Fire the events that tell the application its call is over."""
+        if data.get("direction") == "in":
             stopped = {
                 k: v
                 for k, v in data.items()
@@ -1712,7 +1800,6 @@ class SIPTransport(BaseTransport):
                 stopped["reason"] = "transferred"
             await self._call_event_handler("on_dialin_stopped", stopped)
         else:
-            self._dial_out_session_id = ""
             # Fire unconditionally, mirroring on_dialin_stopped above: a dial-out
             # that closes before connect (never established) must still signal its
             # end, or a bot that tears down on this event would hang on the close.
