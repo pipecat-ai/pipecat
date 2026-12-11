@@ -296,8 +296,76 @@ class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await expand_phone_numbers(text, "*"), text, text)
 
     async def test_no_match_in_currency_amount(self):
-        for text in ("The budget is $2500000000.", "It cost ₹2500000000 to build"):
-            self.assertEqual(await expand_phone_numbers(text, "*"), text, text)
+        for text in (
+            "The budget is $2500000000.",
+            "The budget is $ 2500000000.",
+            "The budget is $ 12500000000.",
+            "It cost ₹2500000000 to build",
+            "It cost ₹ 2500000000 to build",
+            "The budget is Rs 2500000000.",
+            "The budget is Rs. 2500000000.",
+            "The budget is Rs.2500000000.",
+            "The budget is Rs 12500000000.",
+            "Total $123456.7890 due",
+            "Total $123.4567890 due",
+            "Total $1.2500000000 due",
+            "Total Rs 123456.7890 due",
+            "Total $.1234567890 due",
+            "Total $ .1234567890 due",
+            "Total Rs .1234567890 due",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_phone_numbers(text, "*"), text)
+        for text, expected in (
+            ("cars 2500000000", "cars 2 5 0 0 0 0 0 0 0 0"),
+            ("RS 2500000000", "RS 2 5 0 0 0 0 0 0 0 0"),
+            ("rs 2500000000", "rs 2 5 0 0 0 0 0 0 0 0"),
+        ):
+            with self.subTest(non_currency=text):
+                self.assertEqual(await expand_phone_numbers(text, "*"), expected)
+        for text, expected in (
+            (
+                "The budget is Rs 2500000000.",
+                "The budget is two billion, five hundred million rupees.",
+            ),
+            (
+                "The budget is Rs. 2500000000.",
+                "The budget is two billion, five hundred million rupees.",
+            ),
+            (
+                "The budget is $ 2500000000.",
+                "The budget is two billion, five hundred million dollars.",
+            ),
+            (
+                "Total $123456.7890 due",
+                "Total one hundred and twenty-three thousand, four hundred and fifty-six dollars and seventy-eight cents due",
+            ),
+            (
+                "Total Rs 123456.7890 due",
+                "Total one hundred and twenty-three thousand, four hundred and fifty-six rupees and seventy-eight paise due",
+            ),
+            (
+                "Total $.1234567890 due",
+                "Total zero dollars and twelve cents due",
+            ),
+        ):
+            with self.subTest(formatter=text):
+                self.assertEqual(await VoiceFormatter()(text, "*"), expected)
+
+    async def test_unpaired_parentheses_not_swallowed(self):
+        cases = {
+            "Call us (555-123-4567)": "Call us (5 5 5 1 2 3 4 5 6 7)",
+            "Call us (1-800-555-1234)": "Call us (1 8 0 0 5 5 5 1 2 3 4)",
+            "Support (800.555.1234)": "Support (8 0 0 5 5 5 1 2 3 4)",
+            "Support (800 555 1234)": "Support (8 0 0 5 5 5 1 2 3 4)",
+            "Call ((555) 123-4567)": "Call (5 5 5 1 2 3 4 5 6 7)",
+            "Call (555) 123-4567": "Call 5 5 5 1 2 3 4 5 6 7",
+            "Call +1 (555) 123-4567": "Call 1 5 5 5 1 2 3 4 5 6 7",
+            "Item 555) 123-4567": "Item 555) 123-4567",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_phone_numbers(text, "*"), expected)
 
     async def test_dotted_number_with_country_code(self):
         result = await expand_phone_numbers("Call 1.800.555.1234 or 800.555.1234", "*")
