@@ -66,7 +66,9 @@ class VoiceFormatter:
             number_digit_cutoff: Numbers above this value are read digit-by-digit
                 instead of as a quantity, unless written with thousand separators
                 (``"5,000"``). Defaults to ``None`` (expand all numbers
-                as words). Only used when ``expand_numbers=True``.
+                as words). A number of three or more digits with a leading zero
+                (``"0042"``) is read digit-by-digit at any cutoff. Only used when
+                ``expand_numbers=True``.
             expand_percentages: Expand percentage expressions (e.g. ``"50%"`` →
                 ``"fifty percent"``). Requires ``num2words``.
             percentage_trailing_zeros: Read every written fraction digit of a
