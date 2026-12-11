@@ -801,6 +801,73 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.item.content[0].text, "The user is in Lisbon.")
         self.assertEqual(self._context_only_warnings(), [])
 
+    CALL = {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{}"},
+            }
+        ],
+    }
+    RESULT = {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+
+    async def test_a_session_starts_with_an_item_for_each_message_in_its_role(self):
+        await self._process(
+            LLMContextFrame(
+                context=LLMContext(
+                    [
+                        {"role": "user", "content": "What's the weather?"},
+                        self.CALL,
+                        self.RESULT,
+                        {"role": "assistant", "content": "It's sunny."},
+                        {"role": "system", "content": "The caller is a Platinum member."},
+                    ]
+                )
+            )
+        )
+
+        items = [e.item for e in self._sent() if e.type == "conversation.item.create"]
+        self.assertEqual(
+            [(item.type, item.role) for item in items],
+            [
+                ("message", "user"),
+                ("function_call", None),
+                ("function_call_output", None),
+                ("message", "assistant"),
+                ("message", "system"),
+            ],
+        )
+
+    async def test_an_update_removes_the_last_of_the_messages_a_session_started_with(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        _, answer_item_id = await self._start_session(LLMContext([question, answer]))
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [answer_item_id])
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_an_update_removes_a_function_call_a_session_started_with(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        _, call_item_id, output_item_id = await self._start_session(
+            LLMContext([question, self.CALL, self.RESULT])
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [output_item_id, call_item_id])
+
+    async def test_a_function_call_a_session_started_with_is_not_a_call_the_model_makes(self):
+        await self._process(LLMContextFrame(context=LLMContext([self.CALL, self.RESULT])))
+        call_item = next(e.item for e in self._sent() if e.type == "conversation.item.create")
+
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=call_item))
+
+        self.assertEqual(self.service._pending_function_calls, {})
+
     async def test_an_update_removes_a_function_call_the_model_made(self):
         from pipecat.services.xai.realtime import events as grok_events
 

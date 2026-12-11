@@ -3741,6 +3741,7 @@ class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
         OpenAIRealtimeLLMAdapter: "output_text",
         InworldRealtimeLLMAdapter: "output_text",
         AzureVoiceLiveLLMAdapter: "text",
+        GrokRealtimeLLMAdapter: "output_text",
     }
 
     async def test_each_message_gets_an_item_in_its_own_role(self):
@@ -3839,21 +3840,6 @@ class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([item.role for item in params["messages"]], ["user"])
 
 
-class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
-    async def test_packed_history_is_not_escaped(self):
-        """Multi-message history packed into one text item keeps non-ASCII text readable."""
-        for cls in (GrokRealtimeLLMAdapter,):
-            with self.subTest(adapter=cls.__name__):
-                messages: list[LLMStandardMessage] = [
-                    {"role": "user", "content": "मेरा ऑर्डर कहाँ है?"},
-                    {"role": "assistant", "content": "आपका ऑर्डर कल पहुँचेगा।"},
-                ]
-                params = await cls().get_llm_invocation_params(LLMContext(messages=messages))
-                text = params["messages"][0].content[0].text
-                self.assertIn("मेरा ऑर्डर कहाँ है?", text)
-                self.assertIn("आपका ऑर्डर कल पहुँचेगा।", text)
-
-
 class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.adapter = GrokRealtimeLLMAdapter()
@@ -3870,31 +3856,8 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    async def test_a_lone_user_message_is_the_message_its_item_stands_for(self):
-        """The system message is the session's instruction, so the item stands for the user's."""
-        question: LLMStandardMessage = {"role": "user", "content": "Hello"}
-        context = LLMContext(messages=[{"role": "system", "content": "You are helpful."}, question])
-        params = await self.adapter.get_llm_invocation_params(context)
-
-        (item_messages,) = params["item_messages"]
-        self.assertEqual(len(item_messages), 1)
-        self.assertIs(item_messages[0], question)
-
-    async def test_a_packed_item_stands_for_every_message_packed_into_it(self):
-        """Several messages go in as one item, which stands for all of them."""
-        question: LLMStandardMessage = {"role": "user", "content": "Hello"}
-        answer: LLMStandardMessage = {"role": "assistant", "content": "Hi there."}
-        context = LLMContext(messages=[question, answer])
-        params = await self.adapter.get_llm_invocation_params(context)
-
-        self.assertEqual(len(params["messages"]), 1)
-        (item_messages,) = params["item_messages"]
-        self.assertEqual(len(item_messages), 2)
-        self.assertIs(item_messages[0], question)
-        self.assertIs(item_messages[1], answer)
-
-    async def test_developer_message_becomes_user(self):
-        """Developer message is converted to user, not extracted as system instruction."""
+    async def test_developer_message_becomes_a_system_item(self):
+        """A developer message opening the context is an item, not the system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
@@ -3903,11 +3866,10 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
-        # Developer converted to user, then packed with the other user message
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["system", "user"])
 
-    async def test_subsequent_developer_message_becomes_user(self):
-        """Non-initial developer message is converted to user."""
+    async def test_subsequent_developer_message_becomes_a_system_item(self):
+        """A developer message after the system instruction is a system item."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
@@ -3916,7 +3878,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["system"])
 
     async def test_empty_messages(self):
         """Empty messages list returns empty."""
@@ -3943,7 +3905,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "Be concise.")
 
     async def test_both_system_instruction_and_developer_message_no_warning(self):
-        """system_instruction + initial developer message: no warning, developer becomes user."""
+        """system_instruction + initial developer message: no warning."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},

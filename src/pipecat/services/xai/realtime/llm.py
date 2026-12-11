@@ -755,19 +755,13 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         """Settle a function call with a result, as the context sync asks."""
         await self._send_tool_result(tool_call_id, result)
 
-    async def _send_message_item(self, text: str, role: str = "user") -> str:
+    async def _send_message_item(self, text: str, role: str | None = "user") -> str:
         """Put text into the conversation for the model to take in, without answering it.
 
-        Returns the id of the item.
+        The item has the role the adapter gives a context message of the role
+        named. Returns the id of the item.
         """
-        # An assistant message's text is output_text. Any other message's is
-        # input_text.
-        content_type = "output_text" if role == "assistant" else "input_text"
-        item = events.ConversationItem(
-            type="message",
-            role=role,  # type: ignore[arg-type]
-            content=[events.ItemContent(type=content_type, text=text)],
-        )
+        item = self.get_llm_adapter().message_item(text, role)
         # The API will report the item back as added. Make sure we don't treat
         # that as the model starting a response.
         self._messages_added_manually[item.id] = True
@@ -822,9 +816,7 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             if not text:
                 continue
             role = message.get("role") if isinstance(message, dict) else None
-            item_id = await self._send_message_item(
-                text, role=role if role in ("user", "assistant") else "system"
-            )
+            item_id = await self._send_message_item(text, role=role)
             self._context_sync.record_provider_item(item_id, message)
 
     async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
@@ -1167,7 +1159,9 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
 
     async def _handle_evt_conversation_item_added(self, evt):
         """Handle conversation.item.added event."""
-        if evt.item.type == "function_call":
+        # A function call the model makes. One the service set the conversation
+        # up with is recorded there.
+        if evt.item.type == "function_call" and evt.item.id not in self._messages_added_manually:
             self._context_sync.record_function_call_provider_item(evt.item.id, evt.item.call_id)
             # Track this function call for when arguments are completed
             # Only add if not already tracked (prevent duplicates)
@@ -1366,13 +1360,16 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             self._log_llm_conversation_setup(context)
 
             llm_invocation_params = await adapter.get_llm_invocation_params(context)
-            for item, messages in zip(
+            for item, message in zip(
                 llm_invocation_params["messages"], llm_invocation_params["item_messages"]
             ):
-                evt = events.ConversationItemCreateEvent(item=item)
-                self._messages_added_manually[evt.item.id] = True
-                await self.send_client_event(evt)
-                for message in messages:
+                # The API will report the item back as added. Make sure we don't
+                # treat that as the model starting a response or calling a function.
+                self._messages_added_manually[item.id] = True
+                await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+                if item.call_id:
+                    self._context_sync.record_function_call_provider_item(item.id, item.call_id)
+                else:
                     self._context_sync.record_provider_item(item.id, message)
             self._context_sync.conversation_set_up()
 
