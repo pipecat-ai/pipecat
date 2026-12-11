@@ -9,7 +9,7 @@ import contextlib
 import io
 import time
 import unittest
-from unittest.mock import AsyncMock, PropertyMock
+from unittest.mock import AsyncMock, PropertyMock, call
 
 from loguru import logger
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -493,6 +493,27 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
         serializer.serialize.assert_awaited_once_with(frame)
         mock_ws.send_text.assert_awaited_once_with("hello")
         output._write_audio_sleep.assert_not_awaited()
+
+    async def test_every_payload_of_a_list_is_sent_in_order(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=["first", b"second"])
+        output, mock_ws = self._make_output(serializer)
+
+        self.assertTrue(await output.write_frame(TextFrame("hello")))
+
+        sends = [made for made in mock_ws.mock_calls if made[0] in ("send_text", "send_bytes")]
+        self.assertEqual(sends, [call.send_text("first"), call.send_bytes(b"second")])
+
+    async def test_payloads_are_cut_into_fixed_size_packets(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=[b"\x01" * 6, b"\x02" * 2])
+        output, mock_ws = self._make_output(serializer)
+        output._params.fixed_audio_packet_size = 4
+
+        self.assertTrue(await output.write_frame(TextFrame("hello")))
+
+        sent = [made.args[0] for made in mock_ws.send_bytes.await_args_list]
+        self.assertEqual(sent, [b"\x01" * 4, b"\x01\x01\x02\x02"])
 
     async def test_frame_is_not_written_when_serializing_fails(self):
         """A serializer that raises leaves the frame unwritten, and unpaced."""

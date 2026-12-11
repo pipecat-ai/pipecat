@@ -13,7 +13,7 @@ import pytest
 import websockets
 
 import pipecat.transports.websocket.client as websocket_client
-from pipecat.frames.frames import Frame, OutputAudioRawFrame
+from pipecat.frames.frames import Frame, OutputAudioRawFrame, TextFrame
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.transports.websocket.client import (
     WebsocketClientCallbacks,
@@ -145,3 +145,18 @@ async def test_every_frame_is_paced_when_payloads_are_coalesced():
     assert written == [True] * 9
     assert output._write_audio_sleep.await_count == 9
     assert connection.send.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_every_payload_of_a_list_is_sent_in_order():
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["first", b"second"])
+    params = WebsocketClientParams(serializer=serializer)
+    output = WebsocketClientTransport(uri="ws://localhost:1", params=params).output()
+
+    connection = AsyncMock()
+    connection.state = websockets.State.OPEN
+    output._session._websocket = connection
+
+    assert await output.write_frame(TextFrame("hello"))
+    assert [call.args[0] for call in connection.send.await_args_list] == ["first", b"second"]
