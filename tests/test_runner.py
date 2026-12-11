@@ -196,6 +196,36 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
         except asyncio.CancelledError:
             pass
 
+    async def test_cancelling_run_cancels_workers_and_reraises(self):
+        """Cancelling the task running run() cleans up, then re-raises CancelledError."""
+        runner = WorkerRunner(handle_sigint=False)
+        task = StubTask("task_a")
+        await runner.add_workers(task)
+
+        ready = asyncio.Event()
+
+        @runner.event_handler("on_ready")
+        async def on_ready(runner):
+            ready.set()
+
+        run_task = asyncio.create_task(runner.run())
+        await asyncio.wait_for(ready.wait(), timeout=5.0)
+        run_task.cancel()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(run_task, timeout=5.0)
+        self.assertTrue(run_task.cancelled())
+        self.assertTrue(task._finished_event.is_set())
+
+    async def test_timeout_around_run_raises_timeout_error(self):
+        """asyncio.timeout() around run() raises TimeoutError when it expires."""
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(StubTask("task_a"))
+
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await runner.run(auto_end=False)
+
     async def test_bus_add_task_message_triggers_add(self):
         """BusAddWorkerMessage on bus triggers add_workers()."""
         runner = WorkerRunner(handle_sigint=False)
@@ -207,7 +237,7 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
 
         @runner.event_handler("on_ready")
         async def on_ready(runner):
-            await bus.send(BusAddWorkerMessage(source="task_a", task=task_b))
+            await bus.send(BusAddWorkerMessage(source="task_a", worker=task_b))
             await asyncio.sleep(0.1)
             await runner.end()
 
