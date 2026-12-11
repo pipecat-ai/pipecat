@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     MixerControlFrame,
     MixerEnableFrame,
+    MixerUpdateSettingsFrame,
     OutputAudioRawFrame,
     OutputDTMFFrame,
     OutputDTMFUrgentFrame,
@@ -72,6 +73,22 @@ class _PassthroughMixer(BaseAudioMixer):
         pass
 
     async def mix(self, audio: bytes) -> bytes:
+        return audio
+
+
+class _RecordingMixer(_PassthroughMixer):
+    """Mixer that records its control frames and the bot audio it mixes, in order."""
+
+    def __init__(self):
+        self.calls: list[str | MixerControlFrame] = []
+
+    async def process_frame(self, frame: MixerControlFrame):
+        self.calls.append(frame)
+
+    async def mix(self, audio: bytes) -> bytes:
+        # Skip the silent chunks mixed on each pass with an empty queue.
+        if any(audio):
+            self.calls.append(_fingerprint(audio))
         return audio
 
 
@@ -923,6 +940,36 @@ class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_an_interruption_keeps_the_control_frames(self):
+        audio_filter = _InvertingFilter()
+        transport = await _make_transport(audio_filter=audio_filter)
+        try:
+            release_write = asyncio.Event()
+
+            async def held_write(frame):
+                if isinstance(frame, OutputAudioRawFrame):
+                    await release_write.wait()
+                return True
+
+            transport.write_frame = AsyncMock(side_effect=held_write)
+            first, second = (self._audio(transport, fill) for fill in (1, 2))
+            audio = _fingerprint(first.audio)
+            controls = [FilterEnableFrame(enable=False), FilterUpdateSettingsFrame(settings={})]
+
+            # The first chunk holds the write, so the control frames and the
+            # chunk between them are still queued when the user interrupts.
+            await transport.process_frame(first, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+            for frame in (controls[0], second, controls[1]):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            release_write.set()
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(audio_filter.calls, [audio, *controls])
+        finally:
+            await transport.cancel(CancelFrame())
+
     def _errors(self, transport: BaseOutputTransport) -> list[ErrorFrame]:
         return [
             call.args[0]
@@ -969,6 +1016,85 @@ class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
             await transport.cleanup()
         # Stopped anyway, to release whatever start() acquired before failing.
         self.assertEqual(audio_filter.stops, 1)
+
+
+class TestBaseOutputTransportMixer(unittest.IsolatedAsyncioTestCase):
+    """Mixer control frames take effect in order with the audio, then go on."""
+
+    def _audio(self, transport: BaseOutputTransport, fill: int = 1) -> OutputAudioRawFrame:
+        """One chunk of audio, every byte set to ``fill``."""
+        sender = transport._media_senders[None]
+        return OutputAudioRawFrame(
+            audio=bytes([fill]) * sender.audio_chunk_size,
+            sample_rate=sender.sample_rate,
+            num_channels=1,
+        )
+
+    async def _hold_writes(self, transport: BaseOutputTransport) -> asyncio.Event:
+        """Hold every audio write until the returned event is set."""
+        release_write = asyncio.Event()
+
+        async def held_write(frame):
+            if isinstance(frame, OutputAudioRawFrame):
+                await release_write.wait()
+            return True
+
+        transport.write_frame = AsyncMock(side_effect=held_write)
+        # The mixer writes silence while the queue is empty, so wait for that
+        # write to be held.
+        await asyncio.sleep(0.1)
+        return release_write
+
+    async def test_control_frames_reach_the_mixer_in_order_with_the_audio(self):
+        mixer = _RecordingMixer()
+        transport = await _make_transport(mixer=mixer)
+        try:
+            release_write = await self._hold_writes(transport)
+            first, second = (self._audio(transport, fill) for fill in (1, 2))
+            audio = [_fingerprint(frame.audio) for frame in (first, second)]
+            controls = [MixerEnableFrame(enable=False), MixerUpdateSettingsFrame(settings={})]
+
+            for frame in (first, *controls, second):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            self.assertEqual(mixer.calls, [])
+
+            release_write.set()
+            await asyncio.sleep(0.1)
+            self.assertEqual(mixer.calls, [audio[0], *controls, audio[1]])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_control_frames_are_passed_on(self):
+        for mixer in (None, _RecordingMixer()):
+            with self.subTest(mixer=mixer):
+                transport = await _make_transport(mixer=mixer)
+                try:
+                    frame = MixerEnableFrame(enable=False)
+                    await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+                    await asyncio.sleep(0.1)
+
+                    transport.push_frame.assert_any_await(frame)
+                finally:
+                    await transport.cancel(CancelFrame())
+
+    async def test_an_interruption_keeps_the_control_frames(self):
+        mixer = _RecordingMixer()
+        transport = await _make_transport(mixer=mixer)
+        try:
+            release_write = await self._hold_writes(transport)
+            controls = [MixerEnableFrame(enable=False), MixerEnableFrame(enable=True)]
+
+            # The control frames and the chunk between them are still queued
+            # when the user interrupts.
+            for frame in (controls[0], self._audio(transport), controls[1]):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            release_write.set()
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(mixer.calls, controls)
+        finally:
+            await transport.cancel(CancelFrame())
 
 
 class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):
