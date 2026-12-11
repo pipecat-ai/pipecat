@@ -332,6 +332,55 @@ async def test_update_inserts_messages_in_place_in_provider_history():
         assert service.is_usable
 
 
+CALL = {
+    "role": "assistant",
+    "tool_calls": [
+        {"id": "call-1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    ],
+}
+RESULT = {"role": "tool", "tool_call_id": "call-1", "content": "sunny"}
+
+
+@pytest.mark.asyncio
+async def test_update_inserts_a_function_call_and_its_result_in_provider_history():
+    first = {"role": "user", "content": "First"}
+    last = {"role": "user", "content": "Last"}
+    async with conversation(context=LLMContext([first, last])) as (peer, service, worker, *_):
+        opening, _ = sent(peer, "conversation.item.create")
+        await worker.queue_frame(LLMMessagesUpdateFrame(messages=[first, CALL, RESULT, last]))
+        await until(lambda: len(peer.history) == 4)
+        assert [(item["type"], item.get("call_id")) for item in peer.history] == [
+            ("message", None),
+            ("function_call", "call-1"),
+            ("function_call_output", "call-1"),
+            ("message", None),
+        ]
+        _, __, call, result = sent(peer, "conversation.item.create")
+        assert call["previous_item_id"] == opening["item"]["id"]
+        # Prism keeps a result directly after its call, so the result names no place.
+        assert "previous_item_id" not in result
+        assert result["item"]["output"] == "sunny"
+        # The result reached Prism with the update, so the next context frame sends nothing more.
+        await worker.queue_frame(LLMRunFrame())
+        await asyncio.sleep(0.05)
+        assert len(sent(peer, "conversation.item.create")) == 4
+        assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_update_removes_a_function_call_an_earlier_update_put_in():
+    first = {"role": "user", "content": "First"}
+    async with conversation(context=LLMContext([first])) as (peer, service, worker, *_):
+        await worker.queue_frame(LLMMessagesUpdateFrame(messages=[first, CALL, RESULT]))
+        await until(lambda: len(peer.history) == 3)
+        _, call, __ = sent(peer, "conversation.item.create")
+        await worker.queue_frame(LLMMessagesUpdateFrame(messages=[first]))
+        await until(lambda: bool(deleted_ids(peer)))
+        assert deleted_ids(peer) == [call["item"]["id"]]
+        await until(lambda: [item["type"] for item in peer.history] == ["message"])
+        assert service.is_usable
+
+
 @pytest.mark.asyncio
 async def test_update_queued_behind_an_append_removes_the_appended_message():
     context = LLMContext([{"role": "user", "content": "Opening"}])

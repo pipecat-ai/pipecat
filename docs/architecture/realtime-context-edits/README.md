@@ -111,17 +111,12 @@ reason.
   - Why: a realtime service gets audio, and images where its provider takes them, as frames
     while a session runs. Converting a context message's image and audio parts to a provider's
     items isn't built.
-- **A function call that a frame adds, on four services.**
+- **A function call that a frame adds, on three services.**
   - What happens: Gemini Live, Nova Sonic and Ultravox add no call to the provider's
-    conversation, and send the result's text as text from the user's side. Rime Prism does the
-    same for an `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame`, with the result's
-    text in a system item, and adds a call and its result as history items of their own for an
-    `LLMMessagesAppendFrame` that holds both. The other services add a `function_call` item
-    and a `function_call_output` item.
-  - Why: Prism's history takes a call and its result as a pair, and the service makes an
-    update's or a transform's additions one message at a time. For Gemini Live, Nova Sonic and
-    Ultravox, whether the API takes a function call from the client once a session has started
-    is unchecked.
+    conversation, and send the result's text as text from the user's side. The other services
+    add an item for the call and an item for its result.
+  - Why: whether each of the three APIs takes a function call from the client once a session
+    has started is unchecked.
 - **A function call that is still running when a session starts.**
   - What happens: on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime and
     Grok Realtime, the call's result goes into the conversation as a message about the call,

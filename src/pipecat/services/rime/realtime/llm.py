@@ -14,7 +14,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Coroutine
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 from loguru import logger
@@ -66,6 +66,7 @@ from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
+    LLMSpecificMessage,
     standard_message_text,
 )
 from pipecat.processors.frame_processor import FrameDirection
@@ -729,19 +730,41 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         """Queue a message for a place inside Prism's history, as the context sync asks.
 
         The message's text becomes one item, after the item named or first in
-        the history. A message with no text gets no item.
+        the history, and each function call it makes becomes another, after
+        that. A function call's result names no place: Prism keeps a result
+        directly after its call, and removes it with its call. A message with
+        no text and no function call gets no item.
         """
-        text = standard_message_text(message)
-        if not text:
+        if isinstance(message, LLMSpecificMessage):
             return
-        role = message.get("role") if isinstance(message, dict) else None
-        item_id = uuid.uuid4().hex
-        item = r.HistoryMessage(
-            role=role if role in ("user", "assistant") else "system", text=text, id=item_id
-        )
-        self._context_sync.record_provider_item(item_id, message)
+        msg = cast(dict[str, Any], message)
+        text = standard_message_text(message)
+        role = msg.get("role")
+        if role == "tool":
+            result = r.HistoryFunctionResult(call_id=msg["tool_call_id"], output=text)
+            await self._enqueue(_Operation(append=[result]))
+            return
+        items: dict[str, r.HistoryItem] = {}
+        if text:
+            item_id = uuid.uuid4().hex
+            items[item_id] = r.HistoryMessage(
+                role=role if role in ("user", "assistant") else "system", text=text, id=item_id
+            )
+            self._context_sync.record_provider_item(item_id, message)
+        for tool_call in msg.get("tool_calls") or []:
+            item_id = uuid.uuid4().hex
+            items[item_id] = r.HistoryFunctionCall(
+                call_id=tool_call["id"],
+                name=tool_call["function"]["name"],
+                arguments=tool_call["function"]["arguments"],
+                id=item_id,
+            )
+            self._context_sync.record_function_call_provider_item(item_id, tool_call["id"])
         # Prism's name for the start of the history is "root".
-        await self._enqueue(_Operation(insert=item, insert_after=previous_item_id or "root"))
+        insert_after = previous_item_id or "root"
+        for item_id, item in items.items():
+            await self._enqueue(_Operation(insert=item, insert_after=insert_after))
+            insert_after = item_id
 
     async def _control_loop(self) -> None:
         while True:
