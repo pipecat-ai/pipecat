@@ -1993,6 +1993,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # nothing in it brings no run, so the push stays owed until the next arrival.
         self._context_push_owed: bool = False
 
+        # Groups with a result that asked to run inference while siblings were pending.
+        # The last call of the group makes that run even if it has no result of its own.
+        # As above, a run that starts meanwhile settles it.
+        self._group_ids_owed_run: set[str] = set()
+
         self._assistant_turn_start_timestamp = ""
         # Set when an interruption cuts the open turn short, until the turn closes.
         self._assistant_turn_interrupted = False
@@ -2072,6 +2077,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         await self._reset_thought_aggregation()  # Just to be safe
         self._push_context_on_bot_stopped_speaking = False
         self._context_push_owed = False
+        self._group_ids_owed_run.clear()
 
     async def _reset_thought_aggregation(self):
         """Reset the thought aggregation state."""
@@ -2108,6 +2114,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
+            self._group_ids_owed_run.clear()
             await self._handle_llm_start(frame)
         elif isinstance(frame, LLMFullResponseEndFrame):
             await self._handle_llm_end(frame)
@@ -2452,21 +2459,28 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Run inference if the function call result requires it. A falsy result
         # such as {} or 0 is still a result; only None completes the call
         # without running the LLM (e.g. a tool that already spoke its answer).
+        explicit_run_llm = None
         if frame.result is not None:
+            run_llm = True
             if properties and properties.run_llm is not None:
                 # If the tool call result has a run_llm property, use it.
-                run_llm = properties.run_llm
-            elif frame.run_llm is not None:
-                # If the frame is indicating we should run the LLM, do it.
-                run_llm = frame.run_llm
-            elif group_id:
-                # Run the LLM when this is the last call of the group to settle.
-                # Siblings announced but not yet in progress count too. The
-                # current call is excluded, since it can still be in the list
-                # when this is an intermediate "update".
-                run_llm = not self._has_pending_siblings(group_id, frame.tool_call_id)
+                explicit_run_llm = properties.run_llm
             else:
-                run_llm = True
+                # If the frame is indicating whether to run the LLM, use that.
+                explicit_run_llm = frame.run_llm
+
+        if explicit_run_llm is not None:
+            run_llm = explicit_run_llm
+        elif group_id and self._has_pending_siblings(group_id, frame.tool_call_id):
+            # The last call of the group to settle runs the LLM. Siblings
+            # announced but not yet in progress count too. The current call is
+            # excluded, since it can still be in the list when this is an
+            # intermediate "update".
+            if run_llm:
+                self._group_ids_owed_run.add(group_id)
+            run_llm = False
+        elif group_id in self._group_ids_owed_run:
+            run_llm = True
 
         if run_llm:
             self._context_push_owed = True
