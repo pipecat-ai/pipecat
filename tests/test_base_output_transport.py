@@ -773,17 +773,16 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         """A transport whose writes take as long as the audio they play."""
         transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
 
-        async def write_audio_frame(frame):
-            await asyncio.sleep(len(frame.audio) / 2 / self.OUT_RATE)
+        async def write_frame(frame):
+            if isinstance(frame, OutputAudioRawFrame):
+                await asyncio.sleep(len(frame.audio) / 2 / self.OUT_RATE)
             return True
 
-        transport.write_audio_frame = AsyncMock(side_effect=write_audio_frame)
+        transport.write_frame = AsyncMock(side_effect=write_frame)
         return transport
 
     def _samples(self, transport, start: int = 0) -> np.ndarray:
-        audio = b"".join(
-            call.args[0].audio for call in transport.write_audio_frame.call_args_list[start:]
-        )
+        audio = b"".join(frame.audio for frame in _written_audio(transport)[start:])
         return np.frombuffer(audio, dtype=np.int16)
 
     async def test_interruption_keeps_the_end_of_uninterruptible_audio(self):
@@ -862,7 +861,7 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             sender = transport._media_senders[None]
             for frame in self._constant_frames(20000, 96):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
-            self.assertFalse(transport.write_audio_frame.called)
+            self.assertFalse(_written_audio(transport))
             self.assertFalse(sender._bot_speaking)
 
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
