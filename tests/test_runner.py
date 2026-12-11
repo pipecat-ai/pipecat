@@ -15,7 +15,11 @@ from pipecat.bus import (
     BusEndMessage,
     BusEndWorkerMessage,
 )
+from pipecat.frames.frames import CancelFrame, EndFrame, TextFrame
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner  # deprecated alias, kept at the legacy path
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.workers.base_worker import BaseWorker
 from pipecat.workers.runner import WorkerRunner
 
@@ -215,6 +219,80 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
 
         # Verify task_b was added (duplicate is silently skipped)
         await runner.add_workers(StubTask("task_b"))
+
+
+class _Gate(FrameProcessor):
+    """Holds the first TextFrame until released, so output is still queued."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TextFrame) and not self.entered.is_set():
+            self.entered.set()
+            await self.release.wait()
+        await self.push_frame(frame, direction)
+
+
+class TestWorkerRunnerEndDrainsQueuedOutput(unittest.IsolatedAsyncioTestCase):
+    async def _run_with_queued_output(self, route: str, *, auto_end: bool = True):
+        gate = _Gate()
+        pipeline = Pipeline([gate])
+        worker = PipelineWorker(pipeline, idle_timeout_secs=None, cancel_on_idle_timeout=False)
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+
+        texts = []
+        terminal = []
+        worker.set_reached_downstream_filter((TextFrame, EndFrame, CancelFrame))
+
+        @worker.event_handler("on_frame_reached_downstream")
+        async def on_frame(_worker, frame):
+            if isinstance(frame, TextFrame):
+                texts.append(frame.text)
+            else:
+                terminal.append(type(frame).__name__)
+
+        # Watch the pipeline source, upstream of the gate, so the EndFrame
+        # queued behind the texts releases the gate before it gets stuck there.
+        @pipeline.processors[0].event_handler("on_after_push_frame")
+        async def release_on_end(_source, frame):
+            if isinstance(frame, EndFrame):
+                gate.release.set()
+
+        async def request_end():
+            await gate.entered.wait()
+            if route == "runner.end":
+                await runner.end()
+            else:
+                await runner.bus.send(BusEndMessage(source=worker.name))
+
+        await worker.queue_frames([TextFrame(f"t{i}") for i in range(5)])
+        await asyncio.wait_for(
+            asyncio.gather(runner.run(auto_end=auto_end), request_end()), timeout=5.0
+        )
+        return texts, terminal
+
+    async def test_runner_end_lets_queued_output_drain(self):
+        """runner.end() ends the root gracefully, so output queued before it still arrives."""
+        texts, terminal = await self._run_with_queued_output("runner.end")
+        self.assertEqual(texts, ["t0", "t1", "t2", "t3", "t4"])
+        self.assertEqual(terminal, ["EndFrame"])
+
+    async def test_bus_end_message_lets_queued_output_drain(self):
+        """A BusEndMessage to the runner drains queued output the same way."""
+        texts, terminal = await self._run_with_queued_output("bus")
+        self.assertEqual(texts, ["t0", "t1", "t2", "t3", "t4"])
+        self.assertEqual(terminal, ["EndFrame"])
+
+    async def test_runner_end_lets_queued_output_drain_without_auto_end(self):
+        """With auto_end=False the runner still waits for the root to drain before teardown."""
+        texts, terminal = await self._run_with_queued_output("runner.end", auto_end=False)
+        self.assertEqual(texts, ["t0", "t1", "t2", "t3", "t4"])
+        self.assertEqual(terminal, ["EndFrame"])
 
 
 if __name__ == "__main__":
