@@ -167,10 +167,68 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
             "Use the * key, then * again": "Use the * key, then * again",
             "2*3*4 is 24": "2*3*4 is 24",
             "2**3 is 8": "2**3 is 8",
+            "2 ** 3 ** 4": "2 ** 3 ** 4",
+            "Press ** then **": "Press ** then **",
+            "Press *** then ***": "Press *** then ***",
+            "card ending in **** 1234": "card ending in **** 1234",
+            "Redacted: *****": "Redacted: *****",
+            "password is ********": "password is ********",
             "Type \\*literal\\* asterisks": "Type *literal* asterisks",
         }
         for text, expected in cases.items():
-            self.assertEqual(await strip_markdown(text, "*"), expected, text)
+            with self.subTest(text=text):
+                self.assertEqual(await strip_markdown(text, "*"), expected)
+
+    async def test_content_underscores_kept(self):
+        cases = {
+            "foo_bar_baz": "foo_bar_baz",
+            "foo__bar__baz": "foo__bar__baz",
+            "foo___bar___baz": "foo___bar___baz",
+            "foo__bar and __baz__": "foo__bar and baz",
+            "Use _ then _": "Use _ then _",
+            "Use __ then __": "Use __ then __",
+            "Use ___ then ___": "Use ___ then ___",
+            "Fill in ____ here": "Fill in ____ here",
+            "Fill in _____ here": "Fill in _____ here",
+            "Fill in ______ here": "Fill in ______ here",
+            "Fill in _______ here": "Fill in _______ here",
+            "a__(b)__c": "a__(b)__c",
+            "a___(b)___c": "a___(b)___c",
+            "a___(b)___": "a___(b)___",
+            "___(b)___c": "___(b)___c",
+            "foo___`bar`___baz": "foo___bar___baz",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await strip_markdown(text, "*"), expected)
+
+    async def test_nested_and_bounded_emphasis(self):
+        cases = {
+            "__bold__": "bold",
+            "***bold italic***": "bold italic",
+            "___bold italic___": "bold italic",
+            "****bold****": "bold",
+            "____bold____": "bold",
+            "***bold** and italic*": "bold and italic",
+            "*italic and **bold***": "italic and bold",
+            "**bold and *italic***": "bold and italic",
+            "___bold__ and italic_": "bold and italic",
+            "_italic and __bold___": "italic and bold",
+            "__bold and _italic___": "bold and italic",
+            "un**believ**able": "unbelievable",
+            "__a__b__": "a__b",
+            "(__bold__)": "(bold)",
+            "_foo_, _bar_": "foo, bar",
+            "这是__重要__的": "这是重要的",
+            "これは__大事__です": "これは大事です",
+            "이것은 __중요__합니다": "이것은 중요합니다",
+            "นี่คือ__สำคัญ__มาก": "นี่คือสำคัญมาก",
+            "这是___重要___的": "这是重要的",
+            "これは__API__です": "これはAPIです",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await strip_markdown(text, "*"), expected)
 
     async def test_escaped_characters_kept_as_text(self):
         cases = {
