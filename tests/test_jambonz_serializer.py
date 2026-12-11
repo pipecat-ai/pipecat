@@ -80,7 +80,7 @@ class TestJambonzDisconnect(unittest.IsolatedAsyncioTestCase):
             with self.subTest(frame=type(frame).__name__):
                 serializer = await self._serializer()
 
-                sent = await serializer.serialize(frame)
+                [sent] = await serializer.serialize(frame)
 
                 self.assertEqual(json.loads(sent), {"type": "disconnect"})
 
@@ -89,17 +89,17 @@ class TestJambonzDisconnect(unittest.IsolatedAsyncioTestCase):
         written to a socket jambonz has already closed."""
         serializer = await self._serializer()
 
-        self.assertIsNotNone(await serializer.serialize(EndFrame()))
-        self.assertIsNone(await serializer.serialize(CancelFrame()))
-        self.assertIsNone(await serializer.serialize(EndFrame()))
+        self.assertEqual(len(await serializer.serialize(EndFrame())), 1)
+        self.assertEqual([], await serializer.serialize(CancelFrame()))
+        self.assertEqual([], await serializer.serialize(EndFrame()))
 
     async def test_disconnect_can_be_turned_off(self):
         """For an application that ends the verb itself, or wants the call to
         outlive the pipeline."""
         serializer = await self._serializer(disconnect_on_end=False)
 
-        self.assertIsNone(await serializer.serialize(EndFrame()))
-        self.assertIsNone(await serializer.serialize(CancelFrame()))
+        self.assertEqual([], await serializer.serialize(EndFrame()))
+        self.assertEqual([], await serializer.serialize(CancelFrame()))
 
 
 class TestJambonzTextFrames(unittest.IsolatedAsyncioTestCase):
@@ -295,7 +295,7 @@ class TestJambonzPreambleHandling(unittest.IsolatedAsyncioTestCase):
         await serializer.setup(frame_processor_setup(audio_in_sample_rate=PIPELINE_RATE))
 
         frame = OutputAudioRawFrame(audio=audio(960), sample_rate=PIPELINE_RATE, num_channels=1)
-        self.assertIsNone(await serializer.serialize(frame))
+        self.assertEqual([], await serializer.serialize(frame))
 
 
 class TestJambonzSerializeWireFormat(unittest.IsolatedAsyncioTestCase):
@@ -309,8 +309,11 @@ class TestJambonzSerializeWireFormat(unittest.IsolatedAsyncioTestCase):
         return OutputAudioRawFrame(audio=audio(960), sample_rate=PIPELINE_RATE, num_channels=1)
 
     async def test_audio_is_sent_as_raw_bytes(self):
-        sent = [await self.serializer.serialize(self.bot_audio()) for _ in range(PUMP)]
-        written = [s for s in sent if s is not None]
+        written = [
+            chunk
+            for _ in range(PUMP)
+            for chunk in await self.serializer.serialize(self.bot_audio())
+        ]
 
         self.assertTrue(written)
         for chunk in written:
@@ -322,25 +325,23 @@ class TestJambonzSerializeWireFormat(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(got, 1.05 * ideal)
 
     async def test_interruption_becomes_kill_audio(self):
-        message = json.loads(await self.serializer.serialize(InterruptionFrame()))
-        self.assertEqual(message, {"type": "killAudio"})
+        [message] = await self.serializer.serialize(InterruptionFrame())
+        self.assertEqual(json.loads(message), {"type": "killAudio"})
 
     async def test_transport_messages_are_forwarded_as_json(self):
         frame = OutputTransportMessageFrame(message={"type": "custom", "value": 1})
 
-        self.assertEqual(
-            json.loads(await self.serializer.serialize(frame)),
-            {"type": "custom", "value": 1},
-        )
+        [message] = await self.serializer.serialize(frame)
+        self.assertEqual(json.loads(message), {"type": "custom", "value": 1})
 
     async def test_rtvi_messages_are_not_forwarded(self):
         """RTVI is a browser protocol; jambonz would read it as a command."""
         frame = OutputTransportMessageFrame(message={"label": "rtvi-ai", "type": "bot-ready"})
 
-        self.assertIsNone(await self.serializer.serialize(frame))
+        self.assertEqual([], await self.serializer.serialize(frame))
 
     async def test_an_unhandled_frame_produces_nothing(self):
-        self.assertIsNone(await self.serializer.serialize(TTSStartedFrame()))
+        self.assertEqual([], await self.serializer.serialize(TTSStartedFrame()))
 
     async def test_audio_keeps_flowing_after_kill_audio(self):
         """jambonz reads the socket on one loop, so frames sent after killAudio
@@ -349,8 +350,12 @@ class TestJambonzSerializeWireFormat(unittest.IsolatedAsyncioTestCase):
         add latency to every barge-in recovery for no reason."""
         await self.serializer.serialize(InterruptionFrame())
 
-        after = [await self.serializer.serialize(self.bot_audio()) for _ in range(PUMP)]
-        self.assertTrue([s for s in after if s is not None])
+        after = [
+            chunk
+            for _ in range(PUMP)
+            for chunk in await self.serializer.serialize(self.bot_audio())
+        ]
+        self.assertTrue(after)
 
 
 class TestJambonzOutputBetweenUtterances(unittest.IsolatedAsyncioTestCase):
@@ -386,7 +391,7 @@ class TestJambonzOutputBetweenUtterances(unittest.IsolatedAsyncioTestCase):
 
         written = b""
         for _ in range(PUMP):
-            written += await serializer.serialize(silence) or b""
+            written += b"".join(await serializer.serialize(silence))
 
         samples = struct.unpack(f"<{len(written) // 2}h", written)
         self.assertTrue(samples)
@@ -409,7 +414,7 @@ class TestJambonzOutputBetweenUtterances(unittest.IsolatedAsyncioTestCase):
         )
         written = b""
         for _ in range(PUMP):
-            written += await serializer.serialize(silence) or b""
+            written += b"".join(await serializer.serialize(silence))
 
         samples = struct.unpack(f"<{len(written) // 2}h", written)
         self.assertTrue(samples)
@@ -427,8 +432,8 @@ class TestJambonzReturnRate(unittest.IsolatedAsyncioTestCase):
         await serializer.setup(frame_processor_setup(audio_in_sample_rate=PIPELINE_RATE))
         await serializer.deserialize(PREAMBLE)
         frame = OutputAudioRawFrame(audio=audio(960), sample_rate=PIPELINE_RATE, num_channels=1)
-        sent = [await serializer.serialize(frame) for _ in range(self.CHUNKS)]
-        return serializer, sum(len(s) for s in sent if s) // 2
+        sent = [chunk for _ in range(self.CHUNKS) for chunk in await serializer.serialize(frame)]
+        return serializer, sum(len(s) for s in sent) // 2
 
     async def test_audio_goes_out_at_the_preamble_rate_by_default(self):
         serializer, samples = await self._sent_samples()

@@ -6,6 +6,7 @@
 
 """Frame serialization interfaces for Pipecat."""
 
+import functools
 from abc import abstractmethod
 from typing import Any
 
@@ -90,6 +91,34 @@ class FrameSerializer(BaseObject):
         self._output_resampler = create_stream_resampler()
         self._output_resampler_rate = 0
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        serialize = cls.__dict__.get("serialize")
+        if serialize is None:
+            return
+
+        warned = False
+
+        # A serializer that still returns a single payload or None gets it
+        # turned into a list, with a warning the first time.
+        @functools.wraps(serialize)
+        async def serialize_to_list(self, frame: Frame) -> list[str | bytes]:
+            nonlocal warned
+            serialized = await serialize(self, frame)
+            if isinstance(serialized, list):
+                return serialized
+            if not warned:
+                warned = True
+                warn_deprecated(
+                    f"`{cls.__name__}.serialize() -> str | bytes | None` is deprecated since "
+                    "1.19.0 and will be removed in 2.0.0. Use `serialize() -> list[str | bytes]` "
+                    "instead.",
+                    stacklevel=2,
+                )
+            return [serialized] if serialized else []
+
+        cls.serialize = serialize_to_list
+
     @property
     def audio_in_sample_rate(self) -> int | None:
         """Sample rate of the audio received on the wire, or None if the wire format carries it."""
@@ -130,21 +159,24 @@ class FrameSerializer(BaseObject):
         self._sample_rate = setup.audio_in_sample_rate
 
     @abstractmethod
-    async def serialize(self, frame: Frame) -> str | bytes | list[str | bytes] | None:
-        """Convert a frame to its serialized representation.
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
+        """Convert a frame to the payloads to send for it.
 
         The output transport hands over every frame it writes, and the
         ``EndFrame``, ``CancelFrame`` and ``InterruptionFrame`` it acts on, so
         most frames have nothing to send.
 
+        A single string or bytes, or None, is still taken as a one-item or
+        empty list, with a deprecation warning, until 2.0.0.
+
         Args:
             frame: The frame to serialize.
 
         Returns:
-            Serialized frame data as string or bytes, a list of them for a frame
-            that becomes several messages, sent in order, or None when there is
-            nothing to send for this frame: it isn't handled, or the serializer
-            is buffering it and will emit it on a later call.
+            The payloads to send, in order: empty when there is nothing to send
+            for this frame (it isn't handled, or the serializer is buffering it
+            and will emit it on a later call), several when the frame becomes
+            several messages.
         """
         pass
 

@@ -592,11 +592,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            serialized = await self._params.serializer.serialize(frame)
-            payloads = serialized if isinstance(serialized, list) else [serialized]
-            for payload in payloads:
-                if payload:
-                    await self._send_payload(payload)
+            for payload in await self._params.serializer.serialize(frame):
+                await self._send_payload(payload)
         except Exception as e:
             logger.error(f"{self} exception sending data: {e.__class__.__name__} ({e})")
             success = False

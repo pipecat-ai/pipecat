@@ -298,7 +298,7 @@ class ConnectA2ASerializer(FrameSerializer):
 
     # ------------------------------------------------------------------ outbound
 
-    async def serialize(self, frame: Frame) -> str | bytes | list[str | bytes] | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serialize a Pipecat frame to A2A JSON-RPC frames.
 
         The serializer follows each response from the frames the transport writes: it opens a
@@ -310,14 +310,12 @@ class ConnectA2ASerializer(FrameSerializer):
             frame: The frame to serialize.
 
         Returns:
-            The JSON frames to send, in order, or None if the frame produces no output.
+            The JSON frames to send, in order; empty if the frame produces no output.
         """
         self._observe(frame)
         out: list[str | bytes] = []
         await self._serialize(frame, out)
-        if not out:
-            return None
-        return out[0] if len(out) == 1 else out
+        return out
 
     async def _serialize(self, frame: Frame, out: list[str | bytes]) -> None:
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):

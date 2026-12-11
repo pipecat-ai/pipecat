@@ -51,8 +51,8 @@ class BaseAudioMixer(ABC):
     async def process_frame(self, frame: MixerControlFrame):
         """Process mixer control frames from the transport.
 
-        This will be called when the output transport receives a
-        MixerControlFrame.
+        The output transport calls this once the audio before the frame has
+        been sent.
 
         Args:
             frame: The mixer control frame to process.

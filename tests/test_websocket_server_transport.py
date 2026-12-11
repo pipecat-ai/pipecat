@@ -50,12 +50,12 @@ def _free_port() -> int:
 class _RawAudioSerializer(FrameSerializer):
     """Serialize audio frames as their raw bytes and EndFrame as a marker."""
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         if isinstance(frame, OutputAudioRawFrame):
-            return frame.audio
+            return [frame.audio]
         if isinstance(frame, EndFrame):
-            return END_MARKER
-        return None
+            return [END_MARKER]
+        return []
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         return None
@@ -196,14 +196,14 @@ class _CoalescingSerializer(FrameSerializer):
         super().__init__()
         self._seen = 0
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Emit the accumulated block on every third audio frame."""
         if not isinstance(frame, OutputAudioRawFrame):
-            return None
+            return []
         self._seen += 1
         if self._seen % 3:
-            return None
-        return frame.audio * 3
+            return []
+        return [frame.audio * 3]
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Unused; only the output transport is exercised here."""

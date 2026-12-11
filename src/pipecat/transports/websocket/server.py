@@ -498,10 +498,8 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            serialized = await self._params.serializer.serialize(frame)
-            payloads = serialized if isinstance(serialized, list) else [serialized]
-            for payload in payloads:
-                if payload and self._websocket:
+            for payload in await self._params.serializer.serialize(frame):
+                if self._websocket:
                     await self._websocket.send(payload)
         except websockets.ConnectionClosed:
             # The client went away mid-send (a normal race on disconnect, e.g.

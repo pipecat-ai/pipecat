@@ -87,11 +87,13 @@ class TestProtobufReceive(unittest.IsolatedAsyncioTestCase):
         serializer = ProtobufFrameSerializer()
         text = TextFrame(text="Still connected")
         audio = OutputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+        [text_data] = await serializer.serialize(text)
+        [audio_data] = await serializer.serialize(audio)
         mock_ws = AsyncMock()
         mock_ws.receive.side_effect = [
             {"type": "websocket.receive", "bytes": b"\x80"},
-            {"type": "websocket.receive", "bytes": await serializer.serialize(text)},
-            {"type": "websocket.receive", "bytes": await serializer.serialize(audio)},
+            {"type": "websocket.receive", "bytes": text_data},
+            {"type": "websocket.receive", "bytes": audio_data},
             {"type": "websocket.disconnect"},
         ]
         transport = FastAPIWebsocketTransport(
@@ -434,12 +436,12 @@ class _CoalescingSerializer(FrameSerializer):
         super().__init__()
         self._seen = 0
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Emit the accumulated block on every third frame."""
         self._seen += 1
         if self._seen % 3:
-            return None
-        return b"\x00" * 960
+            return []
+        return [b"\x00" * 960]
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Unused; only the output transport is exercised here."""
@@ -483,7 +485,7 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
 
     async def test_other_frames_go_to_the_serializer_unpaced(self):
         serializer = _CoalescingSerializer()
-        serializer.serialize = AsyncMock(return_value="hello")
+        serializer.serialize = AsyncMock(return_value=["hello"])
         output, mock_ws = self._make_output(serializer)
         frame = TextFrame("hello")
 

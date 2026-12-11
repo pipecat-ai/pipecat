@@ -3100,9 +3100,13 @@ class VADParamsUpdateFrame(ControlFrame):
 
 @dataclass
 class FilterControlFrame(ControlFrame):
-    """Base control frame for audio filter operations."""
+    """Base control frame for audio filter operations.
 
-    pass
+    A filter setting holds until the next one changes it, so an interruption
+    doesn't drop the frame.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass
@@ -3143,9 +3147,13 @@ class AudioBufferStopRecordingFrame(ControlFrame):
 
 @dataclass
 class MixerControlFrame(ControlFrame):
-    """Base control frame for audio mixer operations."""
+    """Base control frame for audio mixer operations.
 
-    pass
+    The frame takes effect in order with the audio before it, and an
+    interruption doesn't drop it.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass

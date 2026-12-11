@@ -103,8 +103,7 @@ async def send(serializer, *frames):
     """Serialize frames in order and return every A2A result written, in order."""
     out = []
     for frame in frames:
-        payload = await serializer.serialize(frame)
-        out += payload if isinstance(payload, list) else [payload] if payload else []
+        out += await serializer.serialize(frame)
     return [json.loads(text)["result"] for text in out]
 
 
@@ -821,7 +820,7 @@ class TestOutboundEdgeCases:
         await ready(serializer)
         await send(serializer, finish_message("COMPLETE", "done"))
         reply = OutputTransportMessageFrame(message={"connect_a2a_raw": "{}"})
-        assert await serializer.serialize(reply) == "{}"
+        assert await serializer.serialize(reply) == ["{}"]
 
     @pytest.mark.asyncio
     async def test_a_frame_that_becomes_several_messages_returns_them_in_order(self):

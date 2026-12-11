@@ -132,8 +132,7 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         """μ-law bytes sent for `CHUNKS` copies of `frame`: one per 8 kHz sample."""
         total = 0
         for _ in range(self.CHUNKS):
-            message = await self.serializer.serialize(frame)
-            if message:
+            for message in await self.serializer.serialize(frame):
                 total += len(base64.b64decode(json.loads(message)["media"]["payload"]))
         return total
 
@@ -166,7 +165,7 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
 
     async def test_input_audio_is_not_sent(self):
         frame = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
-        self.assertIsNone(await self.serializer.serialize(frame))
+        self.assertEqual(await self.serializer.serialize(frame), [])
 
     async def test_an_interruption_discards_the_cut_off_audio(self):
         loud = OutputAudioRawFrame(audio=b"\x00\x40" * 480, sample_rate=24000, num_channels=1)
@@ -175,8 +174,9 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         await self.serializer.serialize(InterruptionFrame())
 
         silence = OutputAudioRawFrame(audio=b"\x00\x00" * 480, sample_rate=24000, num_channels=1)
-        message = None
-        while not message:
-            message = await self.serializer.serialize(silence)
+        messages = []
+        while not messages:
+            messages = await self.serializer.serialize(silence)
+        [message] = messages
         decoded = g711.ulaw_to_pcm(base64.b64decode(json.loads(message)["media"]["payload"]))
         self.assertLess(np.abs(np.frombuffer(decoded, dtype=np.int16)).max(), 100)
