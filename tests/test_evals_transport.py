@@ -105,7 +105,11 @@ class TestConnectionOutputSettings(unittest.IsolatedAsyncioTestCase):
 
         observed = []
         for path in ("/?skip_tts=true", audio_path, "/?skip_tts=true"):
-            await transport._on_client_connected(_ws(path=path))
+            ws = _ws(path=path)
+            # Mirror the input handler's adoption swap: the callback is only
+            # invoked for the socket currently recorded as active.
+            input_transport._websocket = ws
+            await transport._on_client_connected(ws)
             observed.append(await asyncio.wait_for(greeting_settings.get(), timeout=1))
 
         # Each greeting must see its own session's output setting.

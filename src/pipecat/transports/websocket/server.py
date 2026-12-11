@@ -57,12 +57,49 @@ class SingleClientWebsocketServerParams(TransportParams):
             origins. When set, connections with a missing or disallowed Origin header
             are rejected. Defaults to ``PIPECAT_ALLOWED_ORIGINS`` env var
             (comma-separated).
+        adoption_gate: Optional async callable ``(websocket, message) -> bool``
+            that decides when a newly connected client is adopted as the
+            single active client. When ``None`` (the default), a client is
+            adopted as soon as it connects and later connections are rejected
+            while it is connected — the historical behavior. When set, new
+            connections stay *pending*: they receive no events and no output
+            until the gate returns ``True`` for one of their incoming
+            messages. The validating message is then delivered like any other
+            message, and any incumbent is displaced (its disconnected event
+            fires before the new client's connected event). Pending
+            connections that close before passing the gate exit silently. If
+            the gate raises, that pending connection is closed and the error
+            logged; the incumbent, if any, is unaffected.
+
+            The proof the gate checks must be unguessable and bound to this
+            attempt (for example a one-time token or a challenge-response).
+            Anyone who can produce an accepted message can displace the
+            legitimate client, so accepting a static string is a hijack
+            recipe. The gate runs on *every* message a pending connection
+            sends until one passes, so keep it cheap and account for replay
+            and one-time-token consumption: a rejected attempt may already
+            have consumed the token. The gate must not block — it runs
+            inline in the connection handler, no timeout is applied to it,
+            and a slow gate delays that connection's adoption. The client's
+            remote address and ``Origin`` header are not proof of identity;
+            ``allowed_origins`` only filters browser origins.
+        pending_timeout: How long (in seconds) a pending connection may wait
+            to pass ``adoption_gate`` before the server closes it. Only
+            applies in gate mode. ``None`` disables expiry, leaving silent
+            pendings open indefinitely. Defaults to 30 seconds.
     """
 
     add_wav_header: bool = False
     serializer: FrameSerializer | None = None
     session_timeout: int | None = None
     allowed_origins: list[str] = Field(default_factory=default_allowed_origins)
+    adoption_gate: (
+        Callable[  # pyright: ignore[reportAttributeAccessIssue]
+            [websockets.WebSocketServerProtocol, str | bytes], Awaitable[bool]  # pyright: ignore[reportAttributeAccessIssue]
+        ]
+        | None
+    ) = None
+    pending_timeout: float | None = Field(default=30.0, ge=0.0)
 
 
 class SingleClientWebsocketServerCallbacks(BaseModel):
@@ -126,10 +163,22 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
 
         self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
 
+        # Connections waiting to be adopted (only used when an adoption gate
+        # is configured). A pending socket is not the active client: it gets
+        # no events, no output, and no session monitor.
+        self._pending_websockets: set[websockets.WebSocketServerProtocol] = set()  # pyright: ignore[reportAttributeAccessIssue]
+
+        # Per-pending expiry timers (gate mode with a pending timeout).
+        # Cancelled when their owner is adopted or exits.
+        self._pending_timeout_tasks: dict[websockets.WebSocketServerProtocol, asyncio.Task] = {}  # pyright: ignore[reportAttributeAccessIssue]
+
         self._server_task = None
 
-        # This task will monitor the websocket connection periodically.
+        # This task monitors the adopted websocket for session timeout. It is
+        # per-connection: created at adoption, cancelled when its owner
+        # disconnects or is displaced, and re-armed for the next client.
         self._monitor_task = None
+        self._monitor_owner: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
 
         self._stop_server_event = asyncio.Event()
 
@@ -224,9 +273,16 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
 
     async def _stop_tasks(self):
         """Cancel the server and monitor tasks. Idempotent."""
+        if self._pending_timeout_tasks:
+            timers = list(self._pending_timeout_tasks.values())
+            self._pending_timeout_tasks.clear()
+            for timer in timers:
+                await self.cancel_task(timer)
         if self._monitor_task:
-            await self.cancel_task(self._monitor_task)
+            monitor_task = self._monitor_task
             self._monitor_task = None
+            self._monitor_owner = None
+            await self.cancel_task(monitor_task)
         if self._server_task:
             await self.cancel_task(self._server_task)
             self._server_task = None
@@ -240,14 +296,102 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
             await self._callbacks.on_websocket_ready()
             await self._stop_server_event.wait()
 
+    async def _process_message(
+        self,
+        websocket: websockets.WebSocketServerProtocol,  # pyright: ignore[reportAttributeAccessIssue]
+        message: str | bytes,
+    ):
+        """Deserialize one incoming message and push the resulting frame.
+
+        A frame whose socket was displaced while deserializing is dropped:
+        it belongs to the previous client's session, not the successor's.
+        """
+        if not self._params.serializer:
+            return
+
+        frame = await self._params.serializer.deserialize(message)
+
+        if self._websocket is not websocket:
+            return
+
+        if not frame:
+            return
+
+        if isinstance(frame, InputAudioRawFrame):
+            await self.push_audio_frame(frame)
+        elif isinstance(frame, InputTransportMessageFrame):
+            await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
+        else:
+            await self.push_frame(frame)
+
+    async def _disconnect_current(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+        """Tear down `websocket` if it is still the active client.
+
+        The reference is cleared synchronously, before any await, so a
+        successor adopted meanwhile is never clobbered by this teardown (and
+        a displaced socket's own handler, running later, sees it is no
+        longer current and stays silent instead of firing a second
+        disconnected event).
+
+        The disconnected callback fires before the monitor-cancel await:
+        the transport only fires it while the output still holds this
+        socket, so a successor adopted during that await would otherwise
+        suppress this socket's event forever. The monitor cannot fire a
+        session timeout meanwhile — it rechecks the already-cleared
+        active reference before invoking its callback.
+        """
+        if self._websocket is not websocket:
+            return
+        self._websocket = None
+        await self._callbacks.on_client_disconnected(websocket)
+        await self._cancel_monitor_for(websocket)
+
+    async def _finish_client(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+        """Run the identity-safe handler tail for `websocket`.
+
+        Clears the active reference and fires disconnected only if this
+        socket is still current (see `_disconnect_current`), then closes
+        the socket. Called from each handler's ``finally`` so the teardown
+        also runs when the handler is cancelled after adoption.
+        """
+        await self._disconnect_current(websocket)
+
+        await websocket.close()
+
+        logger.info(f"Client {websocket.remote_address} disconnected")
+
+    async def _expire_pending(
+        self,
+        websocket: websockets.WebSocketServerProtocol,  # pyright: ignore[reportAttributeAccessIssue]
+        timeout: float,
+    ):
+        """Close a pending socket that never passed the adoption gate."""
+        await asyncio.sleep(timeout)
+        if self._pending_timeout_tasks.get(websocket) is asyncio.current_task():
+            del self._pending_timeout_tasks[websocket]
+        if websocket not in self._pending_websockets:
+            return
+        self._pending_websockets.discard(websocket)
+        logger.debug(
+            f"{self}: closing pending client {websocket.remote_address} after "
+            f"{timeout}s without passing the adoption gate"
+        )
+        self.create_task(websocket.close(), name="close_expired_pending_client")
+
     async def _client_handler(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
         """Handle individual client connections and message processing."""
         logger.info(f"New client connection from {websocket.remote_address}")
+
+        if self._params.adoption_gate is not None:
+            await self._client_handler_gated(websocket)
+            return
 
         # This transport only serves a single client at a time. If we already
         # have a live connection, reject the new one and keep the existing
         # client. The current connection's reference is cleared when it
         # disconnects (or something goes wrong), so the next client can connect.
+        # There is no await between this check and the assignment below, so
+        # two simultaneous connections cannot both be adopted.
         if self._websocket and self._websocket.state is State.OPEN:
             logger.warning(
                 f"Rejecting client {websocket.remote_address}: a client is already connected"
@@ -257,50 +401,168 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
 
         self._websocket = websocket
 
-        # Notify
-        await self._callbacks.on_client_connected(websocket)
-
-        # Create a task to monitor the websocket connection
-        if not self._monitor_task and self._params.session_timeout:
-            self._monitor_task = self.create_task(
-                self._monitor_websocket(websocket, self._params.session_timeout)
-            )
-
-        # Handle incoming messages
+        # The try covers the connected phase too: cancellation (or an
+        # error) while blocked in on_client_connected must still run the
+        # identity-safe teardown below instead of leaking the slot.
         try:
+            # Notify
+            await self._callbacks.on_client_connected(websocket)
+            await self._start_monitor(websocket)
+
+            # Handle incoming messages. The finally tail is identity-safe: it
+            # only runs if this socket is still current. A successor may already
+            # have replaced it (e.g. back-to-back evals on a kept-alive server);
+            # we must not null out their connection, cancel their monitor, or
+            # fire a disconnect for them.
             async for message in websocket:
-                if not self._params.serializer:
-                    continue
-
-                frame = await self._params.serializer.deserialize(message)
-
-                if not frame:
-                    continue
-
-                if isinstance(frame, InputAudioRawFrame):
-                    await self.push_audio_frame(frame)
-                elif isinstance(frame, InputTransportMessageFrame):
-                    await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-                else:
-                    await self.push_frame(frame)
+                await self._process_message(websocket, message)
         except websockets.ConnectionClosed:
             # The client closed the connection (clean or abrupt). Normal end of a
             # session, not an error.
             logger.debug(f"{self}: client disconnected while receiving")
         except Exception as e:
             logger.error(f"{self} exception receiving data: {e.__class__.__name__} ({e})")
+        finally:
+            await self._finish_client(websocket)
 
-        # Notify disconnection
-        await self._callbacks.on_client_disconnected(websocket)
+    async def _client_handler_gated(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+        """Handle a connection under an adoption gate.
 
-        await websocket.close()
-        # Only clear if it's still ours: the next client may have already
-        # connected and replaced it (e.g. back-to-back evals on a kept-alive
-        # server), and we must not null out their connection.
-        if self._websocket is websocket:
-            self._websocket = None
+        The socket stays pending — no events, no output switch, no monitor —
+        until the gate accepts one of its messages. Adoption swaps the active
+        socket synchronously (no await between the check and the assignment),
+        displaces any incumbent, and closes every other pending socket so a
+        stale pending cannot later displace the adoptee. The validating
+        message is then delivered through the normal deserialize/push path.
+        """
+        gate = self._params.adoption_gate
+        if gate is None:
+            return
 
-        logger.info(f"Client {websocket.remote_address} disconnected")
+        adopted = False
+        try:
+            self._pending_websockets.add(websocket)
+            pending_timeout = self._params.pending_timeout
+            if pending_timeout is not None:
+                self._pending_timeout_tasks[websocket] = self.create_task(
+                    self._expire_pending(websocket, pending_timeout),
+                    name="pending_adoption_timeout",
+                )
+            async for message in websocket:
+                if adopted:
+                    if self._websocket is not websocket:
+                        # Displaced by a newer adoptee; stop consuming.
+                        break
+                    await self._process_message(websocket, message)
+                    continue
+
+                try:
+                    passed = await gate(websocket, message)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    # Like a serializer error: close only this pending socket
+                    # (in the finally below). The incumbent and other
+                    # pendings are unaffected.
+                    logger.error(
+                        f"{self}: adoption gate raised for {websocket.remote_address}: "
+                        f"{e.__class__.__name__} ({e}); closing pending client"
+                    )
+                    return
+
+                if not passed:
+                    continue
+
+                # Synchronous swap: everything up to `adopted = True` runs
+                # without an await, so no other handler can interleave
+                # between the pending check and the assignment.
+                if websocket not in self._pending_websockets:
+                    # Another adoption already closed this socket as stale
+                    # pending while the gate was evaluating.
+                    return
+                displaced = self._websocket
+                self._websocket = websocket
+                self._pending_websockets.discard(websocket)
+                timer = self._pending_timeout_tasks.pop(websocket, None)
+                if timer is not None:
+                    timer.cancel()
+                other_pending = list(self._pending_websockets)
+                self._pending_websockets.clear()
+                adopted = True
+
+                for other in other_pending:
+                    self.create_task(other.close(), name="close_stale_pending_client")
+
+                if displaced is not None:
+                    # Fire disconnected before any await that could let a
+                    # newer adoption switch the output connection and
+                    # thereby suppress this socket's event (see
+                    # `_disconnect_current`).
+                    await self._callbacks.on_client_disconnected(displaced)
+                    await self._cancel_monitor_for(displaced)
+                    # Never await a displaced socket's close inline: a slow
+                    # half-open peer must not stall this adoption.
+                    self.create_task(displaced.close(), name="close_displaced_client")
+
+                # Every await above may have let a newer adoption displace
+                # this socket. The callbacks guard themselves against that
+                # (see `_on_client_connected` and `_start_monitor`); recheck
+                # here before delivering anything into what may now be the
+                # successor's session.
+                await self._callbacks.on_client_connected(websocket)
+                await self._start_monitor(websocket)
+
+                if self._websocket is not websocket:
+                    break
+
+                # Deliver the validating message like any other message.
+                await self._process_message(websocket, message)
+        except websockets.ConnectionClosed:
+            logger.debug(f"{self}: client disconnected while receiving")
+        except Exception as e:
+            logger.error(f"{self} exception receiving data: {e.__class__.__name__} ({e})")
+        finally:
+            self._pending_websockets.discard(websocket)
+            timer = self._pending_timeout_tasks.pop(websocket, None)
+            if timer is not None and timer is not asyncio.current_task():
+                await self.cancel_task(timer)
+            # Identity-safe teardown (no-op if displaced or never adopted).
+            await self._finish_client(websocket)
+
+    async def _start_monitor(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+        """Arm the session-timeout monitor for an adopted client.
+
+        Replaces any monitor left over from a previous client, so every
+        adoptee gets its own timeout window. A socket displaced while its
+        adoption was still in flight (e.g. blocked in a slow connected
+        handler) must not clobber its successor's monitor, so the identity
+        is rechecked on entry and after every await.
+        """
+        if self._websocket is not websocket:
+            return
+        session_timeout = self._params.session_timeout
+        if not session_timeout:
+            return
+        if self._monitor_task is not None and self._monitor_owner is websocket:
+            return
+        if self._monitor_task is not None and self._monitor_owner is not None:
+            await self._cancel_monitor_for(self._monitor_owner)
+            if self._websocket is not websocket:
+                return
+        self._monitor_owner = websocket
+        self._monitor_task = self.create_task(
+            self._monitor_websocket(websocket, session_timeout),
+            name="monitor_websocket",
+        )
+
+    async def _cancel_monitor_for(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+        """Cancel the monitor only if it belongs to `websocket`."""
+        if self._monitor_task is None or self._monitor_owner is not websocket:
+            return
+        monitor_task = self._monitor_task
+        self._monitor_task = None
+        self._monitor_owner = None
+        await self.cancel_task(monitor_task)
 
     async def _monitor_websocket(
         self,
@@ -310,11 +572,18 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
         """Monitor WebSocket connection for session timeout."""
         try:
             await asyncio.sleep(session_timeout)
-            if websocket.state is not State.CLOSED:
+            # Only fire if this socket is still the active client. A
+            # displaced or disconnected client's monitor is cancelled at
+            # teardown, but check again in case cancellation raced this wakeup.
+            if self._websocket is websocket and websocket.state is not State.CLOSED:
                 await self._callbacks.on_session_timeout(websocket)
         except asyncio.CancelledError:
             logger.info(f"Monitoring task cancelled for: {websocket.remote_address}")
             raise
+        finally:
+            if self._monitor_owner is websocket:
+                self._monitor_task = None
+                self._monitor_owner = None
 
 
 class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
@@ -358,15 +627,26 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
     ):
         """Set the active client WebSocket connection.
 
+        Replacing the active socket with a different one schedules the old
+        socket's close in the background, so a slow half-open peer cannot
+        stall adoption of the new client. Clearing the connection (``None``)
+        never schedules a close: the disconnecting client's own handler
+        tail owns closing its socket, and racing it here would double-close.
+
+        The scheduled close needs a task manager. Before setup there is
+        none, so the stale socket is closed inline instead of raising.
+
         Args:
             websocket: The WebSocket connection to set as active, or None to clear.
         """
-        # The input transport gates new connections, so by the time we set a new
-        # client here the previous one (if any) is already gone. Close any stale
-        # reference just in case before tracking the new connection.
-        if self._websocket and self._websocket is not websocket:
-            await self._websocket.close()
+        previous = self._websocket
         self._websocket = websocket
+        if websocket is None or previous is None or previous is websocket:
+            return
+        if self._task_manager is None:
+            await previous.close()
+        else:
+            self.create_task(previous.close(), name="close_stale_client_connection")
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the output transport with the frame processor setup.
@@ -548,6 +828,18 @@ class SingleClientWebsocketServerTransport(BaseTransport):
     for local development and single-session bots, but not for serving multiple
     concurrent clients.
 
+    With an ``adoption_gate`` configured (see
+    :class:`SingleClientWebsocketServerParams`), connections instead stay
+    pending — no events, no output, no session monitor — until the gate
+    accepts one of their messages, and a pending connection that never passes
+    is closed after ``pending_timeout``. Adoption then displaces any
+    incumbent: the incumbent's disconnected callback is invoked before the
+    new client's connected callback. That is invocation order only — with the
+    default asynchronous event handlers, handler bodies run as tasks, so
+    completion order is not guaranteed. The message that passed the gate is
+    delivered through the serializer like any other message, so it is dropped
+    if it deserializes to ``None`` even though the adoption stands.
+
     Event handlers available:
 
     - on_client_connected(transport, websocket): Client WebSocket connected
@@ -592,7 +884,6 @@ class SingleClientWebsocketServerTransport(BaseTransport):
         )
         self._input: SingleClientWebsocketServerInputTransport | None = None
         self._output: SingleClientWebsocketServerOutputTransport | None = None
-        self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
 
         # Register supported handlers. The user will only be able to register
         # these handlers.
@@ -626,20 +917,47 @@ class SingleClientWebsocketServerTransport(BaseTransport):
         return self._output
 
     async def _on_client_connected(self, websocket):
-        """Handle client connection events."""
+        """Handle client connection events.
+
+        Identity-guarded at every await: a successor may have displaced this
+        socket while an earlier await (a subclass's pre-work, the output
+        switch, or a slow user handler) was in flight, in which case this
+        stale adoption must not rewind the output connection, fire a late
+        connected event, or queue a stale ClientConnectedFrame.
+        """
         if self._output:
+            if self._input is not None and self._input._websocket is not websocket:
+                return
             await self._output.set_client_connection(websocket)
+            if self._input is not None and self._input._websocket is not websocket:
+                return
             await self._call_event_handler("on_client_connected", websocket)
+            if self._input is not None and self._input._websocket is not websocket:
+                return
             if self._input:
                 await self._input.push_frame(ClientConnectedFrame())
         else:
             logger.error("A SingleClientWebsocketServerTransport output is missing in the pipeline")
 
     async def _on_client_disconnected(self, websocket):
-        """Handle client disconnection events."""
+        """Handle client disconnection events.
+
+        Identity-safe: the output connection is cleared (and the event
+        fired) only when the output still holds this socket. A stale
+        disconnect arriving after a successor was adopted must not clear
+        the successor's connection or fire a spurious event. Subclasses
+        that override :meth:`_emit_client_disconnected` keep their
+        suppression semantics for current sockets; stale sockets never
+        reach it.
+        """
         if self._output:
-            await self._output.set_client_connection(None)
-            await self._emit_client_disconnected(websocket)
+            if self._output._websocket is websocket:
+                await self._output.set_client_connection(None)
+                await self._emit_client_disconnected(websocket)
+            else:
+                logger.debug(
+                    "Ignoring stale client disconnect: output already holds a different client"
+                )
         else:
             logger.error("A SingleClientWebsocketServerTransport output is missing in the pipeline")
 
