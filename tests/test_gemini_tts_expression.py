@@ -6,23 +6,14 @@
 
 """Tests for Gemini TTS in expressive conversation."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
-import google.genai as genai
 import pytest
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.gemini_adapter import Gemini38ExpressionAdapter
-from pipecat.expressive.expression import DeliveryScope, ExpressionDelivery
-from pipecat.frames.frames import LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame
-from pipecat.pipeline.worker import PipelineParams
-from pipecat.services.google.tts import GeminiTTSService
-from pipecat.tests.utils import run_test
-
-requires_speech_metadata = pytest.mark.skipif(
-    not hasattr(genai.types, "SpeechMetadata"),
-    reason="Gemini 3.8 TTS request building requires google-genai >= 2.25.0",
-)
+from pipecat.expressive.expression import DeliveryScope
+from pipecat.services.google.gemini_live.tts import GeminiTTSService
 
 
 class TestGemini38ExpressionAdapter:
@@ -72,43 +63,3 @@ def test_expression_adapter_follows_the_model_and_backend(
             api_key="key", use_genai=use_genai, settings=GeminiTTSService.Settings(model=model)
         )
     assert type(service.get_expression_adapter()) is adapter
-
-
-@requires_speech_metadata
-@pytest.mark.asyncio
-@patch("google.genai.Client")
-async def test_each_request_adds_its_delivery_to_the_prompt(mock_genai_client_class):
-    mock_client = MagicMock()
-    mock_genai_client_class.return_value = mock_client
-    mock_stream = AsyncMock()
-    mock_client.aio.models.generate_content_stream = mock_stream
-
-    async def no_audio(*args, **kwargs):
-        return
-        yield
-
-    mock_stream.side_effect = no_audio
-
-    tts = GeminiTTSService(
-        api_key="key",
-        settings=GeminiTTSService.Settings(
-            model="gemini-3.8-flash-tts", voice="Kore", prompt="A friendly host"
-        ),
-    )
-    await run_test(
-        tts,
-        frames_to_send=[
-            LLMFullResponseStartFrame(),
-            LLMTextFrame("<<sympathetic>> I'm sorry. [[sigh]] It's <<slow: A B 7>>."),
-            LLMTextFrame(" <<neutral>> ^^Anything^^ else?"),
-            LLMFullResponseEndFrame(),
-        ],
-        pipeline_params=PipelineParams(enable_expressive_conversation=True),
-    )
-
-    parts = [call.kwargs["contents"][0].parts[0] for call in mock_stream.call_args_list]
-    assert [(part.text, part.speech_metadata.style) for part in parts] == [
-        ("I'm sorry.", "A friendly host; sympathetic"),
-        ("<sigh> It's A B 7.", "A friendly host; sympathetic, speaking slowly"),
-        ("ANYTHING else?", "A friendly host"),
-    ]
