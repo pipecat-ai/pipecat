@@ -18,6 +18,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
+from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.tests.utils import run_test
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies, UserTurnStrategies
 
@@ -67,6 +68,18 @@ class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
             user_turn_strategies=ExternalUserTurnStrategies(),
         )
         await run_test(Pipeline([aggregator]), frames_to_send=[frame])
+        self.assertFalse(aggregator._vad_active)
+
+    async def test_default_vad_stops_when_a_vad_processor_runs_upstream(self):
+        vad_processor = VADProcessor(vad_analyzer=SileroVADAnalyzer())
+        aggregator = LLMUserAggregator(LLMContext())
+        # The recommended strategies need VAD, which the VADProcessor provides.
+        frame = STTMetadataFrame(
+            service_name="some-stt",
+            ttfs_p99_latency=0.0,
+            user_turn_strategies=UserTurnStrategies(),
+        )
+        await run_test(Pipeline([vad_processor, aggregator]), frames_to_send=[frame])
         self.assertFalse(aggregator._vad_active)
 
     async def test_users_vad_keeps_running_when_service_recommends_external_turns(self):
