@@ -123,21 +123,24 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
             frame: The frame to push.
             direction: The direction of frame flow.
         """
-        if self._requests.is_failed_service_finished(frame):
-            if request := self._requests.request_to_retry(frame):
-                await self._resend_request(request)
-            return
         if not self._retry_on_failover:
             await super().push_frame(frame, direction)
             return
 
+        # The failed LLM is done with the request: send it to the new active LLM.
+        if self._requests.is_failed_service_finished(frame):
+            if request := self._requests.request_to_retry(frame):
+                await self._resend_request(request)
+            return
+
         if direction == FrameDirection.DOWNSTREAM and self._is_llm_answer(frame):
             self._requests.mark_request_answered()
-        failed = self._requests.find_failed_request(frame)
 
+        # Pushing an error is what fails the switcher over.
         await super().push_frame(frame, direction)
 
-        if failed:
+        # If this error failed the request, wait for the failed LLM to finish it.
+        if failed := self._requests.find_failed_request(frame):
             await self._requests.wait_until_failed_service_finishes(failed)
 
     def _update_tracked_request(self, frame: Frame, direction: FrameDirection):
