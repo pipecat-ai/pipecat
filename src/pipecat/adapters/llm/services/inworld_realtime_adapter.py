@@ -10,17 +10,18 @@ Converts Pipecat's tool schemas and context into the format required by
 Inworld's Realtime API.
 """
 
-import copy
-import json
 from dataclasses import dataclass, field
 from typing import Any, TypedDict, cast
-
-from loguru import logger
 
 from pipecat.adapters.llm.base_llm_adapter import BaseLLMAdapter
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    LLMSpecificMessage,
+    standard_message_text,
+)
 from pipecat.services.inworld.realtime import events
 
 
@@ -30,14 +31,14 @@ class InworldRealtimeLLMInvocationParams(TypedDict):
     Parameters:
         system_instruction: System prompt/instructions for the session.
         messages: List of conversation items formatted for Inworld Realtime.
-        item_messages: For each item of ``messages``, the context messages it
-            stands for.
+        item_messages: For each item of ``messages``, the context message it
+            was made from.
         tools: List of tool definitions.
     """
 
     system_instruction: str | None
     messages: list[events.ConversationItem]
-    item_messages: list[list[LLMContextMessage]]
+    item_messages: list[LLMContextMessage]
     tools: list[dict[str, Any]]
 
 
@@ -112,143 +113,98 @@ class InworldRealtimeLLMAdapter(BaseLLMAdapter):
 
         messages: list[events.ConversationItem]
         system_instruction: str | None = None
-        # For each item of `messages`, the context messages it stands for.
-        item_messages: list[list[LLMContextMessage]] = field(default_factory=list)
+        # For each item of `messages`, the context message it was made from.
+        item_messages: list[LLMContextMessage] = field(default_factory=list)
 
     def _from_universal_context_messages(
         self, universal_context_messages: list[LLMContextMessage]
     ) -> ConvertedMessages:
-        """Convert universal context messages to Inworld Realtime format.
-
-        Similar to OpenAI Realtime, we pack conversation history into a single
-        user message since the realtime API doesn't support loading long histories.
-
-        Args:
-            universal_context_messages: List of messages in universal format.
-
-        Returns:
-            ConvertedMessages with Inworld-formatted messages and system instruction.
-        """
-        if not universal_context_messages:
-            return self.ConvertedMessages(messages=[])
-
-        # NOTE: This adapter does not yet handle ``LLMSpecificMessage`` —
-        # those are filtered out below. Other adapters (e.g. Anthropic)
-        # dispatch LLMSpecific items through a per-provider passthrough.
-        # The pack-into-single-text-message strategy here doesn't compose
-        # with opaque per-provider payloads.
-        standard_messages: list[LLMContextMessage] = [
-            m for m in universal_context_messages if isinstance(m, dict)
-        ]
-        messages: list[dict[str, Any]] = [
-            cast(dict[str, Any], m) for m in copy.deepcopy(standard_messages)
-        ]
+        messages = list(universal_context_messages)
         system_instruction = None
 
-        # Extract system message as session instructions
-        if messages and messages[0].get("role") == "system":
+        # A "system" message that opens the context becomes the session's
+        # "instructions".
+        first = messages[0] if messages else None
+        if isinstance(first, dict) and first.get("role") == "system":
             self._warn_context_system_message()
-            system = messages.pop(0)
-            standard_messages.pop(0)
-            content = system.get("content")
+            messages.pop(0)
+            content = first.get("content")
             if isinstance(content, str):
                 system_instruction = content
             elif isinstance(content, list):
                 system_instruction = content[0].get("text")
-            if not messages:
-                return self.ConvertedMessages(messages=[], system_instruction=system_instruction)
 
-        # Convert any remaining "system"/"developer" messages to "user"
-        for msg in messages:
-            if msg.get("role") in ("system", "developer"):
-                msg["role"] = "user"
-
-        # Single user message can be sent normally
-        if len(messages) == 1 and messages[0].get("role") == "user":
-            return self.ConvertedMessages(
-                messages=[
-                    self._from_universal_context_message(cast(LLMContextMessage, messages[0]))
-                ],
-                system_instruction=system_instruction,
-                item_messages=[standard_messages],
-            )
-
-        # Pack multiple messages into a single user message
-        intro_text = """
-        This is a previously saved conversation. Please treat this conversation history as a
-        starting point for the current conversation."""
-
-        trailing_text = """
-        This is the end of the previously saved conversation. Please continue the conversation
-        from here. If the last message is a user instruction or question, act on that instruction
-        or answer the question. If the last message is an assistant response, simply say that you
-        are ready to continue the conversation."""
-
+        items: list[events.ConversationItem] = []
+        item_messages: list[LLMContextMessage] = []
+        for message in messages:
+            for item in self.to_conversation_items(message):
+                items.append(item)
+                item_messages.append(message)
         return self.ConvertedMessages(
-            messages=[
-                events.ConversationItem(
-                    role="user",
-                    type="message",
-                    content=[
-                        events.ItemContent(
-                            type="input_text",
-                            text="\n\n".join(
-                                [
-                                    intro_text,
-                                    json.dumps(messages, indent=2, ensure_ascii=False),
-                                    trailing_text,
-                                ]
-                            ),
-                        )
-                    ],
-                )
-            ],
-            system_instruction=system_instruction,
-            item_messages=[standard_messages],
+            messages=items, system_instruction=system_instruction, item_messages=item_messages
         )
 
-    def _from_universal_context_message(
-        self, message: LLMContextMessage
-    ) -> events.ConversationItem:
-        """Convert a single universal context message to Inworld format.
+    def to_conversation_items(self, message: LLMContextMessage) -> list[events.ConversationItem]:
+        """Convert a context message to the conversation items that carry it.
+
+        A message's text becomes a message item (see :meth:`message_item`),
+        each function call of an assistant message a ``function_call`` item,
+        and a function call's result a ``function_call_output`` item. A result
+        that has yet to arrive gets no item, and neither does an
+        ``LLMSpecificMessage``.
 
         Args:
-            message: Message in universal format.
+            message: The context message.
 
         Returns:
-            ConversationItem formatted for Inworld Realtime API.
+            The items, in the order they go into the conversation.
         """
-        # NOTE: ``LLMSpecificMessage`` is not yet handled here — see the
-        # corresponding note in `_from_universal_context_messages`.
+        if isinstance(message, LLMSpecificMessage):
+            return []
         msg = cast(dict[str, Any], message)
-        if msg.get("role") == "user":
-            content = msg.get("content")
-            if isinstance(content, list):
-                text_parts = []
-                for c in content:
-                    if c.get("type") == "text":
-                        text_parts.append(c.get("text"))
-                    else:
-                        logger.error(
-                            f"Unhandled content type in context message: {c.get('type')} - {msg}"
-                        )
-                content = " ".join(t for t in text_parts if t).strip()
-            return events.ConversationItem(
-                role="user",
-                type="message",
-                content=[events.ItemContent(type="input_text", text=content)],
-            )
-
-        if msg.get("role") == "assistant" and msg.get("tool_calls"):
-            tc = msg["tool_calls"][0]
-            return events.ConversationItem(
+        text = standard_message_text(message)
+        if msg.get("role") == "tool":
+            if text == "IN_PROGRESS":
+                return []
+            return [
+                events.ConversationItem(
+                    type="function_call_output", call_id=msg["tool_call_id"], output=text
+                )
+            ]
+        items = [self.message_item(text, msg.get("role"))] if text else []
+        items.extend(
+            events.ConversationItem(
                 type="function_call",
-                call_id=tc["id"],
-                name=tc["function"]["name"],
-                arguments=tc["function"]["arguments"],
+                call_id=tool_call["id"],
+                name=tool_call["function"]["name"],
+                arguments=tool_call["function"]["arguments"],
             )
+            for tool_call in msg.get("tool_calls") or []
+        )
+        return items
 
-        raise ValueError(f"Unhandled message type in _from_universal_context_message: {msg}")
+    def message_item(self, text: str, role: str | None) -> events.ConversationItem:
+        """Build the message item that carries text in a context message's role.
+
+        A "user" or an "assistant" message keeps its role. Any other becomes a
+        "system" item, since the API has no "developer" item.
+
+        Args:
+            text: The text of the item.
+            role: The role of the context message the text comes from.
+
+        Returns:
+            The message item.
+        """
+        item_role = role if role in ("user", "assistant") else "system"
+        # An assistant message's text is output_text. Any other message's is
+        # input_text.
+        content_type = "output_text" if item_role == "assistant" else "input_text"
+        return events.ConversationItem(
+            type="message",
+            role=item_role,  # type: ignore[arg-type]
+            content=[events.ItemContent(type=content_type, text=text)],
+        )
 
     @staticmethod
     def _to_inworld_function_format(function: FunctionSchema) -> dict[str, Any]:

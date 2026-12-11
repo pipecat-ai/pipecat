@@ -563,7 +563,7 @@ class TestOpenAIRealtimeContextEdits(
 
 class TestInworldRealtimeContextEdits(
     ProviderRemovalTests,
-    SingleSetUpItemTests,
+    SetUpItemPerMessageTests,
     ProviderInsertionTests,
     unittest.IsolatedAsyncioTestCase,
 ):
