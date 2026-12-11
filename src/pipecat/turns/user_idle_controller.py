@@ -20,10 +20,10 @@ from pipecat.frames.frames import (
     FunctionCallsStartedFrame,
     LLMMarkerResponseFrame,
     UserIdleTimeoutUpdateFrame,
+    UserIdleTimerStartFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     UserWaitingTimeoutUpdateFrame,
-    WaitForUserFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.utils.base_object import BaseObject
@@ -57,7 +57,7 @@ class UserIdleController(BaseObject):
     ``LLMMarkerResponseFrame`` of kind ``"silent"``. A handler that answers
     with nothing starts it over by hand, with :meth:`wait_for_user`. A
     conversation that opens on the user's turn, with no bot turn before it,
-    starts the wait with a ``WaitForUserFrame``.
+    starts the wait with a ``UserIdleTimerStartFrame``.
     Background work starting while the conversation is already quiet starts
     the waiting timer, and the last of it finishing hands over to the idle
     one.
@@ -191,7 +191,7 @@ class UserIdleController(BaseObject):
                 await self._start_waiting_timer()
             return
 
-        if isinstance(frame, WaitForUserFrame):
+        if isinstance(frame, UserIdleTimerStartFrame):
             if self._quiet:
                 self._quiet_since = time.monotonic()
                 await self._start_after_bot_turn()

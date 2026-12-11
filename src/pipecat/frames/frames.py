@@ -3052,7 +3052,7 @@ class UserWaitingFrame(SystemFrame):
 
 
 @dataclass
-class WaitForUserFrame(SystemFrame):
+class UserIdleTimerStartFrame(SystemFrame):
     """Frame for starting to wait for the user to speak, when the bot speaks no turn first.
 
     The user idle timer normally starts when the bot stops speaking. When a
