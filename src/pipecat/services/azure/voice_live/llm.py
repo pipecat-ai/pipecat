@@ -869,16 +869,7 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         if not text:
             return
         role = message.get("role") if isinstance(message, dict) else None
-        role = role if role in ("user", "assistant") else "system"
-        item = events.ConversationItem(
-            role=role,  # type: ignore[arg-type]
-            type="message",
-            # An assistant message's text is text. Any other message's is
-            # input_text.
-            content=[
-                events.ItemContent(type="text" if role == "assistant" else "input_text", text=text)
-            ],
-        )
+        item = self.get_llm_adapter().message_item(text, role)
         # The API will report the item back as created. Make sure we don't
         # treat that as the model starting a response.
         self._messages_added_manually[item.id] = True
@@ -1494,11 +1485,17 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
                 system_instruction=assert_given(self._settings.system_instruction),
             )
 
-            for item, messages in zip(
+            for item, message in zip(
                 llm_invocation_params["messages"], llm_invocation_params["item_messages"]
             ):
+                # The API will report the item back as created. Make sure we
+                # don't treat that as the model starting a response or calling
+                # a function.
+                self._messages_added_manually[item.id] = True
                 await self.send_client_event(events.ConversationItemCreateEvent(item=item))
-                for message in messages:
+                if item.call_id:
+                    self._context_sync.record_function_call_provider_item(item.id, item.call_id)
+                else:
                     self._context_sync.record_provider_item(item.id, message)
             self._context_sync.conversation_set_up()
 

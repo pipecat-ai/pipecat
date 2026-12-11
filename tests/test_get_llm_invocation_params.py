@@ -3736,7 +3736,12 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
 class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
     """An adapter sets a conversation up with an item for each message, in the message's role."""
 
-    adapters = (OpenAIRealtimeLLMAdapter, InworldRealtimeLLMAdapter)
+    # Each adapter, with the content type of an assistant item's text.
+    adapters = {
+        OpenAIRealtimeLLMAdapter: "output_text",
+        InworldRealtimeLLMAdapter: "output_text",
+        AzureVoiceLiveLLMAdapter: "text",
+    }
 
     async def test_each_message_gets_an_item_in_its_own_role(self):
         for cls in self.adapters:
@@ -3761,7 +3766,7 @@ class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(
                     [item.content[0].type for item in items],
-                    ["input_text", "output_text", "input_text", "input_text"],
+                    ["input_text", self.adapters[cls], "input_text", "input_text"],
                 )
                 for item_message, message in zip(params["item_messages"], messages, strict=True):
                     self.assertIs(item_message, message)
@@ -3834,45 +3839,10 @@ class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([item.role for item in params["messages"]], ["user"])
 
 
-class TestRealtimeSetUpItemsNameTheirMessages(unittest.IsolatedAsyncioTestCase):
-    """An adapter says which context messages each item it sets a conversation up with stands for."""
-
-    adapters = (AzureVoiceLiveLLMAdapter,)
-
-    async def test_a_lone_user_message_is_the_message_its_item_stands_for(self):
-        """The system message is the session's instruction, so the item stands for the user's."""
-        for cls in self.adapters:
-            with self.subTest(adapter=cls.__name__):
-                question: LLMStandardMessage = {"role": "user", "content": "Hello"}
-                context = LLMContext(
-                    messages=[{"role": "system", "content": "You are helpful."}, question]
-                )
-                params = await cls().get_llm_invocation_params(context)
-
-                (item_messages,) = params["item_messages"]
-                self.assertEqual(len(item_messages), 1)
-                self.assertIs(item_messages[0], question)
-
-    async def test_a_packed_item_stands_for_every_message_packed_into_it(self):
-        """Several messages go in as one item, which stands for all of them."""
-        for cls in self.adapters:
-            with self.subTest(adapter=cls.__name__):
-                question: LLMStandardMessage = {"role": "user", "content": "Hello"}
-                answer: LLMStandardMessage = {"role": "assistant", "content": "Hi there."}
-                context = LLMContext(messages=[question, answer])
-                params = await cls().get_llm_invocation_params(context)
-
-                self.assertEqual(len(params["messages"]), 1)
-                (item_messages,) = params["item_messages"]
-                self.assertEqual(len(item_messages), 2)
-                self.assertIs(item_messages[0], question)
-                self.assertIs(item_messages[1], answer)
-
-
 class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
     async def test_packed_history_is_not_escaped(self):
         """Multi-message history packed into one text item keeps non-ASCII text readable."""
-        for cls in (GrokRealtimeLLMAdapter, AzureVoiceLiveLLMAdapter):
+        for cls in (GrokRealtimeLLMAdapter,):
             with self.subTest(adapter=cls.__name__):
                 messages: list[LLMStandardMessage] = [
                     {"role": "user", "content": "मेरा ऑर्डर कहाँ है?"},

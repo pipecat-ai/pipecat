@@ -32,6 +32,7 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
+    LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
@@ -351,39 +352,6 @@ class ProviderRemovalTests:
                 self.service.push_error.assert_not_awaited()
 
 
-class SingleSetUpItemTests:
-    """A service that sets a conversation up with one item for several messages.
-
-    Used with :class:`ProviderRemovalTests`.
-    """
-
-    async def test_messages_that_went_in_as_one_item_are_removed_together(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        answer = {"role": "assistant", "content": "It's sunny."}
-        (item_id,) = await self._set_up_conversation([question, answer])
-
-        await self._process(LLMMessagesUpdateFrame(messages=[]))
-
-        (event,) = self._sent()
-        self.assertEqual(event.type, "conversation.item.delete")
-        self.assertEqual(event.item_id, item_id)
-
-    async def test_removing_one_of_the_messages_that_went_in_as_one_item_changes_the_context_only(
-        self,
-    ):
-        question = {"role": "user", "content": "What's the weather?"}
-        answer = {"role": "assistant", "content": "It's sunny."}
-        await self._set_up_conversation([question, answer])
-        frame = LLMMessagesUpdateFrame(messages=[question])
-
-        await self._process(frame)
-
-        self.assertEqual(frame.realtime_patch.removals, [answer])
-        self.assertEqual(self._sent(), [])
-        (warning,) = self._context_only_warnings()
-        self.assertIn("shares an item at the provider", warning)
-
-
 class SetUpItemPerMessageTests:
     """A service that sets a conversation up with an item for each message.
 
@@ -454,7 +422,7 @@ class SetUpItemPerMessageTests:
         await self._process(LLMContextFrame(context=LLMContext([self.CALL, self.RESULT])))
         call_item = next(e.item for e in self._sent() if e.type == "conversation.item.create")
 
-        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=call_item))
+        await self._api_reports_a_function_call(call_item)
 
         self.assertEqual(self.service._pending_function_calls, {})
 
@@ -574,7 +542,7 @@ class TestInworldRealtimeContextEdits(
         return InworldRealtimeLLMService(api_key="test")
 
 
-class AzureVoiceLiveContextEditTests(ProviderRemovalTests, SingleSetUpItemTests):
+class AzureVoiceLiveContextEditTests(ProviderRemovalTests, SetUpItemPerMessageTests):
     """What Voice Live does with any model. A subclass names the model."""
 
     events = voice_live_events
@@ -596,6 +564,20 @@ class AzureVoiceLiveContextEditTests(ProviderRemovalTests, SingleSetUpItemTests)
 
     def _end_response(self):
         self.service._response_in_flight = False
+
+    async def test_an_assistant_message_a_session_started_with_is_not_a_reply_the_model_starts(
+        self,
+    ):
+        await self._process(
+            LLMContextFrame(context=LLMContext([{"role": "assistant", "content": "It's sunny."}]))
+        )
+        (assistant_item,) = (e.item for e in self._sent() if e.type == "conversation.item.create")
+
+        await self.service._handle_evt_conversation_item_created(
+            SimpleNamespace(item=assistant_item)
+        )
+
+        self.assertEqual(self._pushed(LLMFullResponseStartFrame), [])
 
     async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
         await self.service._handle_evt_text_delta(
