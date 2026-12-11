@@ -136,7 +136,7 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         if direction == FrameDirection.DOWNSTREAM and self._is_llm_answer(frame):
             self._requests.mark_request_answered()
 
-        # Pushing an error is what fails the switcher over.
+        # When the frame is an error from the active LLM, the switcher fails over here.
         await super().push_frame(frame, direction)
 
         # If this error failed the request, wait for the failed LLM to finish it.
