@@ -505,6 +505,13 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         transform = expand_percentages(read_trailing_zeros=True)
         self.assertEqual(await transform(".50%", "*"), "zero point five zero percent")
 
+    async def test_number_in_another_format_is_left_whole(self):
+        # A decimal comma or dotted thousands are not read in part ("2,five percent").
+        for text in ("2,5%", "Rabatt 12,75 %", "1.250,5%", "0,5% Zinsen"):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_percentages()(text, "*"), text)
+        self.assertEqual(await expand_percentages()("sizes,10% off", "*"), "sizes,ten percent off")
+
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
     async def test_degrees(self):
@@ -1237,6 +1244,22 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         # negative amount.
         self.assertEqual(await expand_currency("-Rsvp now", "*"), "-Rsvp now")
         self.assertEqual(await expand_currency("-RS 500", "*"), "-RS 500")
+
+    async def test_amount_in_another_format_is_left_whole(self):
+        # "€1.250,50" is 1250.50, so reading "€1.25" from it states the wrong amount.
+        for text in (
+            "Der Preis ist €1.250,50.",
+            "Tutar $1.250,75 oldu.",
+            "£12.345,67 due",
+            "€1,50 pro Stück",
+            "$3,5 million",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), text)
+        self.assertEqual(
+            await expand_currency("$5, $10 and $20", "*"),
+            "five dollars, ten dollars and twenty dollars",
+        )
 
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
