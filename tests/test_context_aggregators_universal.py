@@ -88,6 +88,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.turns.empty_user_turn import DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
+from pipecat.turns.types import UserTurnResumedParams
 from pipecat.turns.user_mute import (
     FirstSpeechUserMuteStrategy,
     FunctionCallUserMuteStrategy,
@@ -145,6 +146,58 @@ class EndAfterTurnStop(FrameProcessor):
 
 
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
+    async def test_push_aggregation_drops_a_turn_interrupted_mid_commit(self):
+        async def assert_interrupted_during(interruption_phase: str):
+            context = LLMContext()
+            aggregator = LLMUserAggregator(context)
+            aggregator.aggregation_string = lambda: "superseded turn"
+            aggregator._user_turn_start_timestamp = "now"
+            broadcast_frames: list[type[Frame]] = []
+            llm_ran = False
+
+            async def interrupt_turn():
+                await aggregator._on_user_turn_resumed(
+                    None,
+                    UserTurnResumedParams(
+                        enable_interruptions=True,
+                        inference_triggered=True,
+                    ),
+                )
+
+            async def no_broadcast_interruption():
+                pass
+
+            async def reset():
+                aggregator._aggregation = []
+                aggregator._perception = None
+                if interruption_phase == "reset":
+                    await interrupt_turn()
+
+            async def broadcast_frame(frame_cls: type[Frame], **kwargs):
+                broadcast_frames.append(frame_cls)
+                if interruption_phase == "broadcast" and frame_cls is LLMContextUserTurnFrame:
+                    await interrupt_turn()
+
+            async def run_llm():
+                nonlocal llm_ran
+                llm_ran = True
+
+            aggregator.reset = reset
+            aggregator.broadcast_frame = broadcast_frame
+            aggregator.broadcast_interruption = no_broadcast_interruption
+            aggregator._run_llm = run_llm
+
+            result = await aggregator._push_aggregation()
+
+            self.assertEqual(result, "")
+            self.assertEqual(context.messages, [])
+            self.assertNotIn(LLMContextFrame, broadcast_frames)
+            self.assertFalse(llm_ran)
+
+        for interruption_phase in ("reset", "broadcast"):
+            with self.subTest(interruption_phase=interruption_phase):
+                await assert_interrupted_during(interruption_phase)
+
     async def test_llm_run(self):
         context = LLMContext()
 
