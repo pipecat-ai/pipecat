@@ -2283,3 +2283,136 @@ async def test_end_call_transfer_calls_off_a_transfer_whose_target_still_rings()
     connection.hangup.assert_awaited_once()
     assert events[0][1][0]["completeStatus"] == "failed"
     assert events[0][1][0]["errorMsg"] == "the application ended the transfer"
+
+
+#
+# A transferred call outlives the pipeline
+#
+
+
+@pytest.fixture
+def no_carried_calls():
+    from pipecat.transports.sip import transport as sip_transport
+
+    sip_transport._CARRIED.clear()
+    yield sip_transport._CARRIED
+    sip_transport._CARRIED.clear()
+
+
+def _processors(transport, connection):
+    from pipecat.transports.sip.transport import SIPInputTransport
+
+    return (
+        SIPInputTransport(transport, connection, transport._params),
+        SIPOutputTransport(transport, connection, transport._params),
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_pipelines_end_leaves_a_bridged_call_up(no_carried_calls):
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_before_leave", "on_call_transfer_completed"])
+    input_transport, output = _processors(transport, connection)
+
+    # Each processor shuts down twice: when the pipeline stops and when it is cleaned up.
+    for processor in (input_transport, output, input_transport, output):
+        await processor._teardown()
+
+    connection.disconnect.assert_not_awaited()
+    connection.hangup.assert_not_awaited()
+    target.disconnect.assert_not_awaited()
+    assert transport._transfer.bridged and transport in no_carried_calls
+    assert events == []
+
+    waiting = asyncio.ensure_future(wait_for_call_transfers())
+    await settle()
+    assert not waiting.done()
+
+    # The target hangs up: the call is over and the transport lets go of the connection.
+    await transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": "bye"})
+    await asyncio.wait_for(waiting, 1)
+
+    connection.hangup.assert_awaited_once()
+    assert connection.disconnect.await_count == 2  # once for each processor
+    assert [name for name, _ in events] == ["on_call_transfer_completed", "on_before_leave"]
+    assert not no_carried_calls and transport._carrying is None
+
+    # What the pipeline's cleanup does afterwards changes nothing.
+    await output._teardown()
+    assert [name for name, _ in events] == ["on_call_transfer_completed", "on_before_leave"]
+
+
+@pytest.mark.asyncio
+async def test_the_pipelines_end_ends_a_transfer_whose_target_still_rings(no_carried_calls):
+    transport, connection, target = await _started_call_transfer()
+    events = record_events(transport, ["on_call_transfer_completed"])
+    input_transport, output = _processors(transport, connection)
+
+    await input_transport._teardown()
+    await output._teardown()
+    await settle()
+
+    target.disconnect.assert_awaited_once()
+    assert connection.disconnect.await_count == 2
+    assert events[0][1][0]["completeStatus"] == "failed"
+    assert not no_carried_calls
+
+
+@pytest.mark.asyncio
+async def test_wait_for_call_transfers_returns_at_once_with_nothing_to_wait_for(no_carried_calls):
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    await asyncio.wait_for(wait_for_call_transfers(), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["signal", "cancel"])
+async def test_a_stop_hangs_both_parties_of_a_carried_call_up(no_carried_calls, stop):
+    import os
+    import signal
+
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_call_transfer_completed"])
+    input_transport, output = _processors(transport, connection)
+    await input_transport._teardown()
+    await output._teardown()
+
+    waiting = asyncio.ensure_future(wait_for_call_transfers())
+    await settle()
+    if stop == "signal":
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(waiting, 1)
+    else:
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 1)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert connection.disconnect.await_count == 2
+    await settle()
+    assert events[0][1][0] == {**TRANSFER, "completeStatus": "completed", "endedBy": "shutdown"}
+    assert not no_carried_calls
+    # The signal handlers are the process's own again.
+    assert asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM) is False
+
+
+@pytest.mark.asyncio
+async def test_a_carried_call_still_ends_at_its_time_limit(no_carried_calls):
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    transport, connection, target = _in_a_call(call_transfer_max_secs=0.1)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    input_transport, output = _processors(transport, connection)
+    await input_transport._teardown()
+    await output._teardown()
+
+    await asyncio.wait_for(wait_for_call_transfers(), 1)
+
+    connection.hangup.assert_awaited_once()
+    assert connection.disconnect.await_count == 2

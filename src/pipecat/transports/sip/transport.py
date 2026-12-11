@@ -132,6 +132,7 @@ shared between instances (see
 
 import asyncio
 import re
+import signal
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -358,6 +359,7 @@ class _CallTransfer:
         bridged: Whether the caller's call and the target's are bridged.
         digits: Held while one digit is forwarded, so digits keep their order.
         limit: The timer that ends the bridged call at its time limit.
+        over: Set once the transfer has ended and its calls are gone.
     """
 
     target: SIPConnection
@@ -366,6 +368,58 @@ class _CallTransfer:
     bridged: bool = False
     digits: asyncio.Lock = field(default_factory=asyncio.Lock)
     limit: asyncio.TimerHandle | None = None
+    over: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+# Transports whose transferred call outlived the pipeline they ran in. The
+# call needs nothing from the pipeline, so the pipeline's end leaves it up;
+# the transport stays here, carrying it, until the call ends.
+_CARRIED: set["SIPTransport"] = set()
+
+
+def _end_carried_call_transfers():
+    for transport in list(_CARRIED):
+        if transport._carrying is not None:
+            transport._carrying.cancel()
+
+
+async def wait_for_call_transfers():
+    """Wait until no transferred call is left for this process to carry.
+
+    A call connected by :meth:`SIPTransport.sip_call_transfer` lives in
+    this process, and outlives the pipeline that transferred it: the bot
+    is out of the call, so its pipeline can end while the two parties
+    talk. Await this before the process exits, after the pipeline has
+    finished, or the call ends with the process::
+
+        await runner.run()
+        await wait_for_call_transfers()
+
+    Returns at once when there is no such call. While it waits, SIGINT
+    and SIGTERM end the calls, as does cancelling the wait: both parties
+    are hung up before it returns or the cancellation is raised.
+    """
+    loop = asyncio.get_running_loop()
+    handled = []
+    if _CARRIED:
+        for stop in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(stop, _end_carried_call_transfers)
+                handled.append(stop)
+            except (NotImplementedError, RuntimeError, ValueError):
+                # No signal handlers on this platform or off the main thread.
+                pass
+    try:
+        while carrying := [t._carrying for t in _CARRIED if t._carrying is not None]:
+            try:
+                await asyncio.wait(carrying)
+            except asyncio.CancelledError:
+                _end_carried_call_transfers()
+                await asyncio.gather(*carrying, return_exceptions=True)
+                raise
+    finally:
+        for stop in handled:
+            loop.remove_signal_handler(stop)
 
 
 class SIPParams(TransportParams):
@@ -490,6 +544,8 @@ class SIPInputTransport(BaseInputTransport):
         if self._receive_video_task is not None:
             await self.cancel_task(self._receive_video_task)
             self._receive_video_task = None
+        if self._transport._keeps_call_transfer(self):
+            return
         await self._transport._before_leave()
         await self._connection.disconnect()
 
@@ -630,12 +686,15 @@ class SIPOutputTransport(BaseOutputTransport):
         await self._teardown()
 
     async def _teardown(self):
-        await self._transport._before_leave()
+        keeps_call = self._transport._keeps_call_transfer(self)
+        if not keeps_call:
+            await self._transport._before_leave()
         await self.set_hold_music(False)
         if self._hold_mixer and self._hold_mixer_started:
             self._hold_mixer_started = False
             await self._hold_mixer.stop()
-        await self._connection.disconnect()
+        if not keeps_call:
+            await self._connection.disconnect()
 
     async def _on_media_restarted(self, connection, kind: str):
         if kind == "audio":
@@ -855,6 +914,11 @@ class SIPTransport(BaseTransport):
         self._transfer: _CallTransfer | None = None
         self._call_end_reported = False
         self._transfer_tasks: set = set()
+        # A transferred call that outlives the pipeline: the task that
+        # carries it to its end, and the processors whose hold on the
+        # connection is released then.
+        self._carrying: asyncio.Task | None = None
+        self._connection_holders: set = set()
 
         # The call's video geometry must match what the base sender
         # produces; align the (not yet connected) connection with the
@@ -1097,6 +1161,12 @@ class SIPTransport(BaseTransport):
         :meth:`sip_end_call_transfer` is called, or at
         :attr:`SIPParams.call_transfer_max_secs`.
 
+        The connected call lives in this process and outlives the
+        pipeline: once the target has answered, the pipeline can end and
+        the two parties keep talking. The process must stay up for it;
+        see :func:`wait_for_call_transfers`. A pipeline that ends while
+        the target still rings ends the transfer.
+
         Returns once the call to the target is placed, before it is
         answered. While it rings the caller hears
         :attr:`SIPParams.hold_mixer`, or a ring tone when none is set. A
@@ -1263,6 +1333,44 @@ class SIPTransport(BaseTransport):
         else:
             await self._fail_call_transfer(transfer, data.get("reason", ""))
 
+    def _keeps_call_transfer(self, processor: FrameProcessor) -> bool:
+        """Whether a processor that is shutting down must leave the connection up.
+
+        A transferred call goes on after the pipeline has ended; the
+        transport then carries it alone, and disconnects when it is over.
+        A transfer whose target has not answered ends with the pipeline.
+        """
+        transfer = self._transfer
+        if transfer is None or not transfer.bridged:
+            return False
+        self._connection_holders.add(processor)
+        if self._carrying is None:
+            _CARRIED.add(self)
+            # A plain task: the pipeline's task manager must not own it.
+            self._carrying = asyncio.get_running_loop().create_task(
+                self._carry_call_transfer(transfer)
+            )
+        return True
+
+    async def _carry_call_transfer(self, transfer: _CallTransfer):
+        """Keep a transferred call up after the pipeline's end, then disconnect."""
+        try:
+            await transfer.over.wait()
+        except asyncio.CancelledError:
+            # The process is stopping: hang both parties up first.
+            await self._end_call_transfer(transfer, hang_up_caller=True, ended_by="shutdown")
+            raise
+        finally:
+            await self._before_leave()
+            holders, self._connection_holders = self._connection_holders, set()
+            for _ in holders:
+                try:
+                    await self._connection.disconnect()
+                except Exception as e:
+                    logger.debug(f"{self} disconnecting after a call transfer: {e}")
+            _CARRIED.discard(self)
+            self._carrying = None
+
     def _on_call_transfer_time_limit(self, transfer: _CallTransfer):
         if self._transfer is not transfer:
             return
@@ -1360,7 +1468,7 @@ class SIPTransport(BaseTransport):
             transfer: The transfer to end.
             hang_up_caller: Whether the caller's call is ended too.
             ended_by: Who ended a bridged call: ``"caller"``, ``"target"``,
-                ``"time_limit"`` or ``"application"``.
+                ``"time_limit"``, ``"application"`` or ``"shutdown"``.
             completed: What ``on_call_transfer_completed`` reports beside the
                 transfer's own data, when it is not a bridged call ending.
         """
@@ -1382,6 +1490,7 @@ class SIPTransport(BaseTransport):
             except Exception as e:
                 logger.debug(f"{self} hanging the caller up after a call transfer: {e}")
         await self._call_event_handler("on_call_transfer_completed", {**transfer.data, **completed})
+        transfer.over.set()
 
     async def sip_refer(self, settings) -> str | None:
         """Send a SIP REFER for the call (blind transfer).
