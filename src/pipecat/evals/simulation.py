@@ -104,7 +104,9 @@ Fields:
     (default 30 s), so a bot that never greets, or stops answering, ends the
     run as ``silence`` instead of running out the clock. A run they end has
     not succeeded. A failure of the harness's own pipeline, the persona LLM
-    first among them, ends the run at once as an error.
+    first among them, ends the run at once as an error. Waiting on the
+    persona's LLM is not a lull: a reply it hasn't finished within 60 s ends
+    the run as an error too.
 
 ``runs``
     how many times the suite runs the simulation (default 1). Every run must

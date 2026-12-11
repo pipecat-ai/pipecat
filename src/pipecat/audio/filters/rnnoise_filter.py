@@ -63,24 +63,22 @@ class RNNoiseFilter(BaseAudioFilter):
     async def start(self, sample_rate: int):
         """Initialize the filter with the transport's sample rate.
 
+        If pyrnnoise isn't installed or RNNoise fails to initialize, the error
+        is raised and :meth:`filter` passes audio through unchanged.
+
         Args:
             sample_rate: The sample rate of the input transport in Hz.
         """
         self._sample_rate = sample_rate
+        self._rnnoise_ready = False
 
-        try:
-            # The module-level import sets `RNNoise` to `None` if pyrnnoise
-            # isn't installed; raise instead of calling `None(...)` so the
-            # except clause handles it cleanly.
-            if RNNoise is None:
-                raise ImportError("pyrnnoise is not installed")
-            # RNNoise always requires 48kHz.
-            self._rnnoise = RNNoise(sample_rate=48000)
-            self._rnnoise_ready = True
-        except Exception as e:
-            logger.error(f"Failed to initialize RNNoise: {e}")
-            self._rnnoise_ready = False
-            return
+        # The module-level import sets `RNNoise` to `None` if pyrnnoise isn't
+        # installed.
+        if RNNoise is None:
+            raise ImportError("pyrnnoise is not installed")
+        # RNNoise always requires 48kHz.
+        self._rnnoise = RNNoise(sample_rate=48000)
+        self._rnnoise_ready = True
 
         if self._sample_rate != 48000:
             logger.info(f"RNNoise filter enabling resampling: {self._sample_rate} <-> 48000")

@@ -16,6 +16,7 @@ from email.policy import default
 import httpx
 import pytest
 
+from pipecat import version as pipecat_version
 from pipecat.classifiers.base_classifier import (
     ChoiceQuestion,
     ChoiceResult,
@@ -110,6 +111,22 @@ async def test_the_request_goes_before_the_file_with_the_api_key():
     assert request.url.path == "/v0/decisions/file"
     assert request.headers["X-Hume-Api-Key"] == "key"
     assert [name for name, _ in _parts(request)] == ["request", "file"]
+
+
+@pytest.mark.asyncio
+async def test_requests_name_pipecat_and_its_version():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return _reply({"hesitant": ANSWERS["hesitant"]})
+
+    classifier = HumeAudioClassifier(client=_client(handler))
+    await classifier.ask("A caller.", {"hesitant": HESITANT}, inputs=[_clip()])
+
+    [request] = seen
+    assert request.headers["X-Hume-Client-Name"] == "pipecat"
+    assert request.headers["X-Hume-Client-Version"] == pipecat_version()
 
 
 @pytest.mark.asyncio

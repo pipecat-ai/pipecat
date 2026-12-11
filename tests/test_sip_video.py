@@ -108,7 +108,7 @@ async def test_write_video_frame_converts_rgb_to_i420():
     connection.write_video_frame = Mock(return_value=True)
 
     frame = OutputImageRawFrame(image=gradient_rgb().tobytes(), size=(WIDTH, HEIGHT), format="RGB")
-    assert await output.write_video_frame(frame) is True
+    assert await output.write_frame(frame) is True
 
     written = connection.write_video_frame.call_args.args[0]
     assert len(written) == WIDTH * HEIGHT * 3 // 2
@@ -123,7 +123,7 @@ async def test_write_video_frame_rejects_non_rgb():
     connection.write_video_frame = Mock(return_value=True)
 
     frame = OutputImageRawFrame(image=b"\x00" * 16, size=(2, 2), format="RGBA")
-    assert await output.write_video_frame(frame) is False
+    assert await output.write_frame(frame) is False
     connection.write_video_frame.assert_not_called()
 
 
@@ -137,7 +137,7 @@ async def test_write_video_frame_geometry_refusal_returns_false():
     connection.write_video_frame = Mock(side_effect=ValueError("expected 460800 bytes"))
 
     frame = OutputImageRawFrame(image=gradient_rgb().tobytes(), size=(WIDTH, HEIGHT), format="RGB")
-    assert await output.write_video_frame(frame) is False
+    assert await output.write_frame(frame) is False
 
 
 @requires_cv2

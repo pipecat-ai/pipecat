@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     OutputAudioRawFrame,
     OutputImageRawFrame,
+    StopFrame,
     TextFrame,
 )
 from pipecat.processors.aggregators.gated import GatedAggregator
@@ -91,6 +92,42 @@ class TestGatedAggregator(unittest.IsolatedAsyncioTestCase):
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
         )
+
+    async def test_closed_gate_drops_held_frames_on_end(self):
+        gated_aggregator = GatedAggregator(
+            gate_open_fn=lambda frame: isinstance(frame, ImageRawFrame),
+            gate_close_fn=lambda frame: isinstance(frame, LLMFullResponseStartFrame),
+            start_open=False,
+        )
+
+        # run_test ends with an EndFrame, which has to get through the closed gate.
+        await run_test(
+            gated_aggregator,
+            frames_to_send=[TextFrame("Hello, "), TextFrame("world.")],
+            expected_down_frames=[],
+        )
+
+    async def test_closed_gate_passes_stop_frame(self):
+        gated_aggregator = GatedAggregator(
+            gate_open_fn=lambda frame: isinstance(frame, ImageRawFrame),
+            gate_close_fn=lambda frame: isinstance(frame, LLMFullResponseStartFrame),
+            start_open=False,
+        )
+
+        await run_test(
+            gated_aggregator,
+            frames_to_send=[TextFrame("Hello, "), TextFrame("world."), StopFrame()],
+            expected_down_frames=[StopFrame],
+            send_end_frame=False,
+        )
+
+        (received_down, _) = await run_test(
+            gated_aggregator,
+            frames_to_send=[OutputImageRawFrame(image=b"image", size=(0, 0), format="RGB")],
+            expected_down_frames=[OutputImageRawFrame, TextFrame, TextFrame],
+        )
+        assert received_down[1].text == "Hello, "
+        assert received_down[2].text == "world."
 
 
 if __name__ == "__main__":

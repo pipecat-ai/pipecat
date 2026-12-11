@@ -280,6 +280,7 @@ class InputAudioTranscription(BaseModel):
             "mai-transcribe-1.5",
             "mai-transcribe-2",
             "mai-transcribe-2-streaming",
+            "mai-transcribe-2.5",
             "mai-transcribe-medical",
         ]
         | None

@@ -60,7 +60,7 @@ class TestRTVIClientTransportHandshake(unittest.IsolatedAsyncioTestCase):
         output._sample_rate = 16000
 
         self.assertTrue(
-            await output.write_audio_frame(
+            await output.write_frame(
                 OutputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
             )
         )

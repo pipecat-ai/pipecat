@@ -76,7 +76,7 @@ class EvalFastAPIWebsocketOutputTransport(FastAPIWebsocketOutputTransport):
         """Report output images; otherwise behave like the base output transport."""
         await super().process_frame(frame, direction)
         if isinstance(frame, OutputImageRawFrame):
-            await self._write_frame(frame)
+            await self._send_frame(frame)
 
 
 class EvalFastAPIWebsocketTransport(FastAPIWebsocketTransport):
@@ -109,7 +109,7 @@ class EvalFastAPIWebsocketTransport(FastAPIWebsocketTransport):
         """
         super().__init__(
             websocket,
-            FastAPIWebsocketParams(**params.model_dump()),
+            FastAPIWebsocketParams(**params.model_dump(exclude_unset=True)),
             input_name=input_name,
             output_name=output_name,
         )

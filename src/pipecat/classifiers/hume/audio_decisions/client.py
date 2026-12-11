@@ -21,6 +21,7 @@ from typing import Any
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat import version as pipecat_version
 from pipecat.classifiers.base_classifier import ClassifierError
 from pipecat.utils.network import exponential_backoff_time
 
@@ -94,7 +95,11 @@ class HumeAudioDecisionsClient:
         self._connect_lock = asyncio.Lock()
         self._http = httpx.AsyncClient(
             base_url=base_url,
-            headers={"X-Hume-Api-Key": api_key},
+            headers={
+                "X-Hume-Api-Key": api_key,
+                "X-Hume-Client-Name": "pipecat",
+                "X-Hume-Client-Version": pipecat_version(),
+            },
             timeout=timeout,
             http2=True,
             limits=httpx.Limits(keepalive_expiry=_KEEPALIVE_EXPIRY),

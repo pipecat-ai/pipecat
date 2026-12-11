@@ -357,6 +357,18 @@ def output_format_from_sample_rate(sample_rate: int) -> str:
     return "pcm_24000"
 
 
+def _output_format_sample_rate(output_format: str) -> int:
+    """Get the sample rate of the audio ElevenLabs sends for an output format.
+
+    Args:
+        output_format: An output format from :func:`output_format_from_sample_rate`.
+
+    Returns:
+        The sample rate in Hz, such as 24000 for ``pcm_24000``.
+    """
+    return int(output_format.removeprefix("pcm_"))
+
+
 def _is_chinese_or_japanese_language(language: str) -> bool:
     """Check if the given language is Chinese (including Cantonese) or Japanese."""
     base_lang = language.split("-")[0].lower()
@@ -603,6 +615,9 @@ class ElevenLabsTTSBase(WebsocketTTSService):
         self._enable_logging = enable_logging
 
         self._output_format = ""  # initialized in setup()
+        # The rate ElevenLabs synthesizes at, which differs from the pipeline's
+        # when it has no output format for that rate. Initialized in setup().
+        self._output_sample_rate = 0
         self._voice_settings = self._set_voice_settings()
 
         # Keyed by context: the server interleaves the alignment of concurrent
@@ -716,6 +731,7 @@ class ElevenLabsTTSBase(WebsocketTTSService):
         """
         await super().setup(setup)
         self._output_format = output_format_from_sample_rate(self.sample_rate)
+        self._output_sample_rate = _output_format_sample_rate(self._output_format)
         await self._connect()
 
     async def _connect(self):

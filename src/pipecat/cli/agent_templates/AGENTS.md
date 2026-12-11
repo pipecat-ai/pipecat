@@ -11,7 +11,7 @@
 
 1. **Scaffold first. Never hand-write boilerplate.** Start every new app from the Pipecat CLI scaffold (§1) — it generates a *runnable* bot (services + pipeline already wired), not a bare skeleton. Modify what it generates; don't rebuild it or invent your own structure.
 2. **Don't guess — learn, then verify.** Pipecat moves fast and your priors are stale. When a capability is unfamiliar, **learn how it works first** (§3 `search_docs`) instead of jumping into code; then confirm every class, import, and param against a **live source** (§3) as you write. Confidently-wrong old APIs are the #1 failure mode.
-3. **Make it verifiable before you make it fancy.** Pipecat ships a behavioral **eval harness** (§6): scaffold with `--eval` and check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
+3. **Make it verifiable before you make it fancy.** Pipecat ships a behavioral **eval harness** (§6): every scaffold includes it, so check every change by running scenarios headless — no live voice call. Stand up that loop before adding features.
 4. **Ask for credentials; don't invent them.** Model names, voice IDs, and API keys are provider-specific and change often. If you don't have one, stop and ask — list exactly which keys are needed.
 
 ---
@@ -23,6 +23,9 @@ Always begin from the deterministic CLI scaffold. It gives you a known-good stru
 ```bash
 # The CLI ships *with* pipecat-ai, behind the optional `cli` extra. Install it as a global tool:
 uv tool install "pipecat-ai[cli]"   # provides the `pipecat` (alias `pc`) command
+
+# Deploying to Pipecat Cloud (§7)? Install its plugin in the same command instead:
+uv tool install "pipecat-ai[cli]" --with pipecatcloud
 ```
 
 > ⚠️ **Agents: scaffold non-interactively** — bare `pipecat init` (no scaffold flags) opens an interactive wizard that **hangs an automated run**. Pass your choices as flags (or `--config`):
@@ -33,17 +36,26 @@ uv tool install "pipecat-ai[cli]"   # provides the `pipecat` (alias `pc`) comman
 # The service values below are EXAMPLES — map the user's actual choices, don't copy these.
 pipecat init . \
   --transport smallwebrtc --mode cascade \
-  --stt deepgram_stt --llm openai_llm --tts cartesia_tts \
-  --eval                             # eval transport + starter scenarios, for verification (§6)
+  --stt deepgram_stt --llm openai_llm --tts cartesia_tts
 #   • Don't hand-write flags from memory — discover them:
 #       pipecat init --help          # available flags
 #       pipecat init --list-options  # valid service/transport VALUES
 #   • --dry-run prints the resolved config as JSON; --config project.json drives it from a file.
-#   • --transport is repeatable — pass each transport you want (production + a local-dev one, §2).
+#   • --transport is repeatable — pass each transport the bot serves in production; SmallWebRTC for local testing is always in the dev group (§2).
 #   • --bot-type is inferred from --transport (telephony if any telephony transport, else web) — omit it.
 ```
 
 **Choose *with* the user, not for them.** Map their requirements to the real options and confirm transport / services / mode / deployment (§7) before scaffolding — don't silently pick or guess. Mode affects testing speed — **cascade (STT→LLM→TTS)** gets the fast text-mode eval loop (§6); **realtime (speech-to-speech)** is tested in audio mode — but both run headless, so pick the mode the use case needs.
+
+**Deploying to Pipecat Cloud (§7)? Raise the steps only the user can do now**, alongside the choices above, so they can do them while you build. Each one stops a deploy if it's missing:
+
+1. **A Pipecat Cloud account**, created in the browser at https://pipecat.daily.co/sign-up. You can't create one for them.
+2. **A payment method or a trial code** on their organization. Without one, the first deploy fails.
+3. **`pipecat cloud auth login`**, a one-time browser login.
+
+The service API keys are the fourth (golden rule 4).
+
+Ask them too whether to **keep an agent warm** (`--min-agents 1`). A warm agent starts sessions at once, and Pipecat Cloud bills it while idle. The default, 0, bills nothing while idle. Don't choose for them: it's a billing decision.
 
 **No Context Hub tools in this session?** (Check your tool list — §3 rung 1.) The §3 rung-2 shell commands are equivalent and need no restart, so nothing is blocked *once the index exists*. On a cold start it doesn't: every hub command, MCP and CLI alike, exits 2 until `refresh` has run. Confirm with `pipecat context-hub status` before relying on either.
 
@@ -65,7 +77,7 @@ The scaffold pins a Pipecat version (treat it as the world you're building in �
 mybot/
 ├── server/
 │   ├── bot.py            # entry point: an async `bot(runner_args)` function + `main()`
-│   ├── evals/            # starter eval scenarios, with --eval (§6)
+│   ├── evals/            # starter eval scenarios (§6)
 │   ├── pyproject.toml
 │   ├── .env.example      # required env vars
 │   ├── Dockerfile        # if cloud enabled
@@ -74,7 +86,7 @@ mybot/
 └── README.md
 ```
 
-**`bot.py` is a runnable bot, not a blank skeleton.** For the services you chose, the scaffold emits the **constructed service objects** (keys read from env), the `transport_params`, the canonical pipeline + context aggregators, the runner wiring, and an on-connect handler that speaks the first turn. **Modify it in place** — system prompt, function-calling tools (§4 shows the pattern), business logic, the greeting — do **not** re-declare the service constructors, rebuild the pipeline, or write your own connect handler. Nearly every provider is a scaffold value; hand-wire a service only if `--list-options` genuinely doesn't list it.
+**`bot.py` is a runnable bot, not a blank skeleton.** For the services you chose, the scaffold emits the **constructed service objects** (keys read from env), the `create_transport()` call, the canonical pipeline + context aggregators, the runner wiring, and an on-connect handler that speaks the first turn. **Modify it in place** — system prompt, function-calling tools (§4 shows the pattern), business logic, the greeting — do **not** re-declare the service constructors, rebuild the pipeline, or write your own connect handler. Nearly every provider is a scaffold value; hand-wire a service only if `--list-options` genuinely doesn't list it.
 
 Every bot exposes an async `bot(runner_args)` entry point that the dev runner discovers and executes per session. Keep that contract.
 
@@ -88,10 +100,10 @@ Transport and services are scaffold inputs (the `--transport` / `--stt` / `--llm
 
 **Transport — by where the bot runs:**
 - **Web / mobile voice** — `DailyTransport` or `SmallWebRTCTransport`.
-- **Telephony** — a WebSocket transport (`FastAPIWebsocketTransport`) + the provider's serializer (Twilio, Telnyx, …), or `DailyTransport` for Daily PSTN/SIP.
+- **Telephony** — a WebSocket transport (`FastAPIWebsocketTransport`) + the provider's serializer (Twilio, Telnyx, …), `DailyTransport` for Daily PSTN, or `SIPTransport` for SIP calls.
 
-**Scaffold every transport you need at once** — repeat `--transport` (e.g. `--transport twilio --transport smallwebrtc`); the scaffold wires each one's params and dependencies. They coexist in `transport_params`; `-t <name>` picks one per run. `--bot-type` is inferred from your transports (telephony if any telephony transport, else web), so you can omit it. A **telephony** bot can include a WebRTC transport for local testing. A convenient dev setup is your production transport *plus*:
-- **`SmallWebRTCTransport` + Pipecat Prebuilt** — scaffold it in (`--transport smallwebrtc`) for a built-in browser test UI at `http://localhost:7860`, so you can talk to the bot with no telephony/PSTN setup — how you dev/test a **telephony** bot locally.
+**Scaffold every transport you need at once** — repeat `--transport` (e.g. `--transport twilio --transport daily`); the scaffold adds each one's dependencies. One `create_transport(runner_args)` call builds whichever transport the session arrives on; `-t <name>` picks one per run. `--bot-type` is inferred from your transports (telephony if any telephony transport, else web), so you can omit it. Name only the transports the bot uses in production. Every scaffold can also be tested locally with:
+- **`SmallWebRTCTransport` + Pipecat Prebuilt** — always in the project's `dev` dependency group, for a built-in browser test UI at `http://localhost:7860/client`, so you can talk to the bot with no telephony/PSTN setup — how you dev/test a **telephony** bot locally.
 - **the `eval` transport (§6)** — drive it headless with scripted scenarios to confirm behavior, tune prompts, and catch regressions.
 
 **Services** — STT, TTS, LLM are independent choices. Confirm the exact service class, model name, and params via §3; do not assume. Services configure via the current `settings=` argument.
@@ -224,9 +236,9 @@ A voice app can't be eyeballed like a web page, but you don't need a live call t
 
 **The judge.** Natural-language criteria work in every cell of the grid. Only `eval:` criteria, `success:`, and judged `metrics:` need it; deterministic checks (`text_contains`, `function_call`, measured metrics) don't. Use the free local Ollama (`gemma4:12b`, the default) if one is available; otherwise ask the user whether to pull it (~7.6 GB) or to point `judge.eval` at another LLM through a `factory:` (a dotted path to a function that takes the block and returns an OpenAI-compatible service, using the bot's key).
 
-> **Deep reference:** the **Pipecat Evals docs** are the authoritative spec. Look them up via your Pipecat MCP (§3): **Overview**, **Scripted Scenarios**, **Simulated Scenarios**, **Using the Library**, **The Eval Loop**. The harness ships in the `pipecat-ai[evals]` extra (the `pipecat eval` command plus the local Kokoro/Moonshine speech models); scaffolding with `--eval` adds it, so run evals from the **bot's own environment**.
+> **Deep reference:** the **Pipecat Evals docs** are the authoritative spec. Look them up via your Pipecat MCP (§3): **Overview**, **Scripted Scenarios**, **Simulated Scenarios**, **Using the Library**, **The Eval Loop**. The harness ships in the `pipecat-ai[evals]` extra (the `pipecat eval` command plus the local Kokoro/Moonshine speech models); every scaffold adds it to the project's `dev` dependency group, so `uv sync` installs it and the deployed image (`--no-dev`) doesn't. Run evals from the **bot's own environment**.
 
-**Make your bot eval-able.** Scaffold with `pipecat init . --eval` whenever you intend to test the bot. The generated bot has the `eval` transport entry, eval dependencies in its env, and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. For an **existing** bot, add the transport entry by hand (RTVI is already on by default for `PipelineWorker`, so this is the only edit):
+**Your bot is eval-able from the start.** Every scaffold gets eval dependencies in its dev group and **runnable starter scenarios in `server/evals/`**: `starter_text.yaml` (cascade only) and `starter_audio.yaml`. They pass against the fresh scaffold, so run them *first* to prove the loop, then edit them to match the bot you're building and copy them to grow the suite rather than writing YAML from scratch. The bot itself needs nothing extra: `create_transport(runner_args)` builds the eval transport, with audio in and out, when the eval harness connects. An **existing** bot that passes `create_transport` a `transport_params` dict needs an `"eval"` entry in it:
 ```python
 from pipecat.evals.transport import EvalTransportParams
 
@@ -235,7 +247,6 @@ transport_params = {
     # ... your real transports (smallwebrtc, daily, …) stay as-is
 }
 ```
-The dev runner wraps this in the eval transport + serializer when the eval harness connects; you don't construct them. Audio-mode scenarios need `audio_in_enabled=True` here.
 
 **Boot it.** `uv run bot.py` starts the dev runner, which the eval harness connects to (default `ws://localhost:7860/ws`); each scenario gets a fresh bot session, and no exceptions + pipeline assembled is your fastest "did I wire it right" signal. Keep its stdout durable and greppable (e.g. `uv run bot.py 2>&1 | tee /tmp/pipecat-output.txt`) so when a scenario fails you grep for the traceback instead of re-running. The runner stays up between runs, so boot once and drive scenario after scenario from a second terminal.
 
@@ -307,9 +318,11 @@ pipecat cloud secrets set <secret_set-name> --file .env --skip
 pipecat cloud deploy --yes
 ```
 
-Re-set the secrets whenever keys change. Tail a live bot with `pipecat cloud agent logs <agent-name>`.
+Re-set the secrets whenever keys change. Read a deployed bot's recent logs with `pipecat cloud project logs <agent-name>`; add `--session-id <id>` for one session.
+
+**Cold starts.** With `min_agents = 0` in `pcc-deploy.toml`, no agent runs while the bot is idle. The first session after a deploy, or after a quiet spell, waits about 10 seconds for one to start; sessions after that start at once, and the conversation itself is no slower. Tell the user before their first cloud test, so they don't read the wait as the bot being slow. To change it, edit `min_agents` or run `pipecat cloud deploy --min-agents N`, and confirm with the user first, because warm agents are billed while idle.
 
 **Krisp noise cancellation** (`--enable-krisp`, requires cloud) is Cloud-provided, and **the scaffold already wires it correctly — keep that block, don't re-wire it**:
-- The generated `if os.environ.get("ENV") != "local"` guard, plus the dev runner forcing `ENV=local` on every local run (including evals), means the bot boots locally with no Krisp model or license and turns Krisp on only once deployed to Pipecat Cloud. Don't add your own guard.
+- The bot builds the filter with `krisp_viva_filter_if_available()`, which returns no filter, and logs why at info level, when `krisp_audio` or the model file isn't installed. A local run without the Krisp model and license boots without it, and Krisp turns on where the model is provided, such as Pipecat Cloud. Don't add your own guard.
 - Deploying to Pipecat Cloud → the scaffold default is already right; don't ask the user how to wire Krisp.
 - Krisp with **no** cloud deploy is the only case to raise: the user self-hosts the SDK + model (`KRISP_VIVA_FILTER_MODEL_PATH`, `KRISP_VIVA_API_KEY`).

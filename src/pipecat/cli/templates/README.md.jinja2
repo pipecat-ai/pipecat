@@ -4,8 +4,6 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/how_it_works_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/how_it_works_twilio_daily_sip.jinja2' %}
 {% endif %}
 ## Configuration
 
@@ -44,8 +42,6 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/setup_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/setup_twilio_daily_sip.jinja2' %}
 {% else %}
 ## Setup
 {% if 'twilio' in transports %}
@@ -55,6 +51,10 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 {% if 'telnyx' in transports %}
 
 {% include '_readme_blocks/setup_telnyx.jinja2' %}
+{% endif %}
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
+
+{% include '_readme_blocks/setup_sip.jinja2' %}
 {% endif %}
 
 ### Server
@@ -83,10 +83,23 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
    ```bash
    uv run bot.py
    ```
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
 
+   For a SIP call, run `uv run bot.py -t sip -d` instead (see Setting Up SIP).
+{% endif %}
+
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
+   The runner serves every transport; the caller selects which one (a web/mobile
+   client picks its transport when it connects). To talk to the bot locally, open
+   http://localhost:7860/client. It runs over SmallWebRTC, a dev dependency that
+   the Docker image (`uv sync --no-dev`) leaves out.
+{% else %}
    The runner serves every transport; the caller selects which one (a web/mobile
    client picks its transport when it connects; a telephony provider connects to
-   `/ws`).
+   `/ws`). To talk to the bot locally, open http://localhost:7860/client. It runs
+   over SmallWebRTC, a dev dependency that the Docker image (`uv sync --no-dev`)
+   leaves out.
+{% endif %}
 {% if has_telephony %}
 
    For telephony, expose the bot with a public tunnel and point your provider's
@@ -103,6 +116,8 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 ## Testing with evals
 
 This project includes behavioral evals: scripted conversations that drive the bot headless — no live call needed. Starter scenarios live in `server/evals/`; edit them as your bot takes shape and copy them to add more.
+
+The eval tooling is a dev dependency: `uv sync` installs it, and the Docker image, which syncs with `--no-dev`, leaves it out. A deployed bot needs nothing extra: `create_transport()` in `bot.py` builds the eval transport when the harness connects.
 
 From `server/`, run the bot, then drive scenarios against it from a second terminal (the bot stays up across runs):
 
@@ -209,8 +224,6 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/project_structure_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/project_structure_twilio_daily_sip.jinja2' %}
 {% else %}
 ## Project Structure
 
@@ -249,6 +262,12 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 {% if deploy_to_cloud %}
 
 ## Deploying to Pipecat Cloud
+
+Deploying uses the Pipecat CLI's Pipecat Cloud plugin. Install the CLI with it:
+
+```bash
+uv tool install "pipecat-ai[cli]" --with pipecatcloud
+```
 
 This project is configured for deployment to Pipecat Cloud. You can learn how to deploy to Pipecat Cloud in the [Pipecat Quickstart Guide](https://docs.pipecat.ai/getting-started/quickstart#step-2-deploy-to-production).
 

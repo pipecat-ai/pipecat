@@ -18,6 +18,7 @@ import numpy as np
 from loguru import logger
 
 from pipecat.frames.frames import (
+    Frame,
     InputAudioRawFrame,
     OutputAudioRawFrame,
     OutputImageRawFrame,
@@ -202,7 +203,23 @@ class TkOutputTransport(BaseOutputTransport):
         finally:
             self._executor.shutdown(wait=False)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames to the output device and video frames to the Tkinter window.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the output stream.
 
         Args:
@@ -218,7 +235,7 @@ class TkOutputTransport(BaseOutputTransport):
             return True
         return False
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the Tkinter display.
 
         Args:

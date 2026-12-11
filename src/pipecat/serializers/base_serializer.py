@@ -70,7 +70,7 @@ class FrameSerializer(BaseObject):
                 warn_deprecated(
                     "`FrameSerializer.InputParams.resampler_clear_after_secs` is deprecated "
                     "since 1.16.0 and will be removed in 2.0.0. No replacement.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 

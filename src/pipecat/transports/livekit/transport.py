@@ -171,11 +171,17 @@ class LiveKitParams(TransportParams):
         video_out_max_bitrate: Maximum bitrate of the published video track, in bits
             per second, capped at ``video_out_framerate``. LiveKit chooses the encoding
             from the track resolution when unset.
+        room_options: Options for connecting to the room, such as ``rtc_config``
+            for the ICE transport type and ICE servers. ``ice_servers`` replace the
+            LiveKit server's own. The transport receives only subscribed tracks, so
+            with ``auto_subscribe=False`` it hears a participant only after
+            ``unmute_participant()``. Uses ``rtc.RoomOptions()`` when unset.
     """
 
     audio_in_user_tracks: bool = True
     audio_out_queue_size_ms: int = 1000
     video_out_max_bitrate: int | None = None
+    room_options: rtc.RoomOptions | None = None
 
 
 class LiveKitCallbacks(BaseModel):
@@ -340,7 +346,7 @@ class LiveKitTransportClient:
                 await self.room.connect(
                     self._url,
                     self._token,
-                    options=rtc.RoomOptions(auto_subscribe=True),
+                    options=self._params.room_options or rtc.RoomOptions(auto_subscribe=True),
                 )
                 self._participant_id = self.room.local_participant.identity
                 logger.info(f"Connected to {self._room_name} as {self._participant_id}")
@@ -485,20 +491,19 @@ class LiveKitTransportClient:
 
         Args:
             digit: The DTMF digit to send (0-9, \*, #).
+
+        Raises:
+            RuntimeError: If the client is not connected to the room.
+            ValueError: If ``digit`` is not a valid DTMF digit.
         """
         if not self._connected:
-            return
+            raise RuntimeError("Cannot send DTMF before connecting to LiveKit")
 
         if digit not in DTMF_CODE_MAP:
-            logger.warning(f"Invalid DTMF digit: {digit}")
-            return
+            raise ValueError(f"Invalid DTMF digit: {digit!r}")
 
         code = DTMF_CODE_MAP[digit]
-
-        try:
-            await self.room.local_participant.publish_dtmf(code=code, digit=digit)
-        except Exception as e:
-            logger.error(f"Error sending DTMF tone {digit}: {e}")
+        await self.room.local_participant.publish_dtmf(code=code, digit=digit)
 
     async def publish_audio(self, audio_frame: rtc.AudioFrame) -> bool:
         """Publish an audio frame to the room.
@@ -809,10 +814,21 @@ class LiveKitTransportClient:
         """Handle track unsubscribed events."""
         logger.info(f"Track unsubscribed: {publication.sid} from {participant.identity}")
         if track.kind == rtc.TrackKind.KIND_AUDIO:
+            current = self._audio_tracks.get(participant.identity)
+            if current is not None and current.sid != track.sid:
+                # A republished track was subscribed first; its stream stays.
+                logger.debug(f"Ignoring unsubscribe of replaced audio track {track.sid}")
+                return
+            self._audio_tracks.pop(participant.identity, None)
             await self._close_audio_stream(participant.identity)
             await self._callbacks.on_audio_track_unsubscribed(participant.identity)
         elif track.kind == rtc.TrackKind.KIND_VIDEO:
             video_source = _video_source(publication)
+            current = self._video_tracks.get((participant.identity, video_source))
+            if current is not None and current.sid != track.sid:
+                # A republished track was subscribed first; its stream stays.
+                logger.debug(f"Ignoring unsubscribe of replaced video track {track.sid}")
+                return
             self._video_tracks.pop((participant.identity, video_source), None)
             self._video_publications.pop((participant.identity, video_source), None)
             await self._close_video_stream(participant.identity, video_source)
@@ -1450,7 +1466,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         if isinstance(frame, InterruptionFrame) and self._client._audio_source is not None:
             self._client._audio_source.clear_queue()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message to participants.
@@ -1469,7 +1485,29 @@ class LiveKitOutputTransport(BaseOutputTransport):
         else:
             await self._client.send_data(message.encode())
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames, transport messages and DTMF to the LiveKit room.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the LiveKit room.
 
         Args:
@@ -1481,7 +1519,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         livekit_audio = self._convert_pipecat_audio_to_livekit(frame.audio)
         return await self._client.publish_audio(livekit_audio)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the LiveKit room's published camera track.
 
         Publishes to the single default video track set up in
@@ -1509,7 +1547,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         """
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Use LiveKit's native publish_dtmf method for telephone events.
 
         LiveKit's DTMF API sends a single tone per call, so each button is
@@ -1518,8 +1556,11 @@ class LiveKitOutputTransport(BaseOutputTransport):
         Args:
             frame: The DTMF frame to write.
         """
-        for button in frame.buttons or []:
-            await self._client.send_dtmf(button.value)
+        try:
+            for button in frame.buttons or []:
+                await self._client.send_dtmf(button.value)
+        except Exception as error:
+            await self.push_error(f"Error sending DTMF: {error}", exception=error)
 
     def _convert_pipecat_audio_to_livekit(self, pipecat_audio: bytes) -> rtc.AudioFrame:
         """Convert Pipecat audio data to LiveKit audio frame."""
@@ -1946,7 +1987,7 @@ class LiveKitTransport(BaseTransport):
             frame = LiveKitOutputTransportMessageFrame(
                 message=message, participant_id=participant_id
             )
-            await self._output.send_message(frame)
+            await self._output.write_frame(frame)
 
     async def send_message_urgent(self, message: str, participant_id: str | None = None):
         """Send an urgent message to participants in the room.
@@ -1959,7 +2000,7 @@ class LiveKitTransport(BaseTransport):
             frame = LiveKitOutputTransportMessageUrgentFrame(
                 message=message, participant_id=participant_id
             )
-            await self._output.send_message(frame)
+            await self._output.write_frame(frame)
 
     async def on_room_event(self, event):
         """Handle room events.

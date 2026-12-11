@@ -94,21 +94,24 @@ SENTENCE_ENDING_PUNCTUATION: frozenset[str] = frozenset(
         # Khmer
         "។",  # Khmer sign khan
         "៕",  # Khmer sign bariyoosan
-        # Lao
-        "໌",  # Lao cancellation mark (used as period)
         # Tibetan
         "།",  # Tibetan mark intersyllabic tsheg
         "༎",  # Tibetan mark delimiter tsheg bstar
         # Armenian
         "։",  # Armenian full stop
-        "՜",  # Armenian exclamation mark
-        "՞",  # Armenian question mark
         # Ethiopic script (Amharic)
         "።",  # Ethiopic full stop
         "፧",  # Ethiopic question mark
         "፨",  # Ethiopic paragraph separator
     }
 )
+
+# Closing emphasis markers (group 1) and any sentence punctuation after them, before
+# whitespace, as in "*Hi!*. Next". Strikethrough is left out: a struck sentence kept whole
+# transforms to nothing, which TTSService leaves out of the context.
+_EMPHASIS_CLOSER = re.compile(rf"([*_]+)[{re.escape(''.join(SENTENCE_ENDING_PUNCTUATION))}]*(?=\s)")
+# A run of one emphasis marker: "**_" is the run "**" and then "_".
+_EMPHASIS_RUN = re.compile(r"\*+|_+")
 
 # Latin punctuation that sentencex handles well — these need sentencex's disambiguation
 # because "." can appear in abbreviations, decimals, etc.
@@ -140,6 +143,33 @@ def replace_match(text: str, match: re.Match, old: str, new: str) -> str:
     replacement = text[start:end].replace(old, new)
     text = text[:start] + replacement + text[end:]
     return text
+
+
+def open_emphasis_runs(text: str) -> list[str]:
+    """Find the Markdown emphasis runs that the text opens and leaves open.
+
+    A run touching the text after it, with no letter or digit before it, opens
+    (``*Hi``). A run touching the text before it, with no letter or digit after
+    it, closes the innermost open runs it matches (``Hi*``). Bullets
+    (``* item``), ``2*3`` and ``my_var`` neither open nor close.
+
+    Args:
+        text: The text to scan for ``*`` and ``_`` runs.
+
+    Returns:
+        The open runs, outermost first: ``["**", "_"]`` for ``**Note: _this``.
+    """
+    runs: list[str] = []
+    for match in _EMPHASIS_RUN.finditer(text):
+        run = match[0]
+        before = text[match.start() - 1 : match.start()]
+        after = text[match.end() : match.end() + 1]
+        if before and not before.isspace() and not after.isalnum():
+            while runs and run.startswith(runs[-1]):
+                run = run[len(runs.pop()) :]
+        if run and after and not after.isspace() and not before.isalnum():
+            runs.append(run)
+    return runs
 
 
 def match_endofsentence(text: str, *, language: str | None = None) -> int:
@@ -197,7 +227,15 @@ def match_endofsentence(text: str, *, language: str | None = None) -> int:
         return 0
 
     if len(sentences) > 1:
-        return len(first_sentence)
+        end = len(first_sentence)
+        # Sentencex gives a span's closing markers to the next sentence ("**Hi!", "** Next").
+        # Keep them here when they close a span this sentence left open.
+        closer = _EMPHASIS_CLOSER.match(text, end)
+        if closer:
+            still_open = open_emphasis_runs(text[: closer.end(1)])
+            if len(still_open) < len(open_emphasis_runs(text[:end])):
+                end = closer.end()
+        return end
 
     return 0
 

@@ -5,6 +5,7 @@
 #
 
 import argparse
+import dataclasses
 import json
 import tempfile
 import unittest
@@ -19,8 +20,9 @@ from pipecat.runner.sip import (
     resolve_media_nat_params,
     sip_runner_arguments,
 )
-from pipecat.runner.types import RunnerArguments, SIPRunnerArguments
+from pipecat.runner.types import CallData, RunnerArguments, SIPRunnerArguments
 from pipecat.transports.daily.utils import DailySIPClientObject
+from pipecat.transports.sip.media_encryption import SIPMediaEncryption
 
 CLIENT = DailySIPClientObject(
     username="pipecat-abcd1234",
@@ -179,7 +181,7 @@ class TestSipRunnerArguments(unittest.TestCase):
             args.extra_params, ("medianat=stun", "stunserver=stun:stun.l.google.com:19302")
         )
         self.assertEqual(args.reg_interval, 240)
-        self.assertEqual(args.rtp_timeout, 0)
+        self.assertEqual(args.rtp_timeout, 30)
         self.assertIsNone(args.instance_id)
         self.assertEqual(args.native_log_level, "warning")
         self.assertFalse(args.sip_trace)
@@ -187,6 +189,8 @@ class TestSipRunnerArguments(unittest.TestCase):
         self.assertIsNone(args.sip_port)
         self.assertIsNone(args.jitter_buffer_mode)
         self.assertIsNone(args.jitter_buffer_ms)
+        self.assertIs(args.media_encryption, SIPMediaEncryption.NONE)
+        self.assertIsNone(args.extra_config)
         self.assertEqual(args.body, {})
         self.assertIsNone(args.session_id)
         self.assertFalse(args.handle_sigint)
@@ -205,6 +209,8 @@ class TestSipRunnerArguments(unittest.TestCase):
             "SIP_NET_INTERFACE": "127.0.0.1",
             "SIP_PORT": "5060",
             "SIP_JITTER_BUFFER": "adaptive:20-100",
+            "SIP_MEDIA_ENCRYPTION": "SRTP",
+            "SIP_EXTRA_CONFIG": "sip_verify_server no; rtp_ports 20000-20100;",
         }
         with patch.dict("os.environ", env, clear=True):
             args = sip_runner_arguments(self.CONFIG)
@@ -221,24 +227,71 @@ class TestSipRunnerArguments(unittest.TestCase):
         self.assertEqual(args.sip_port, 5060)
         self.assertEqual(args.jitter_buffer_mode, "adaptive")
         self.assertEqual(args.jitter_buffer_ms, (20, 100))
+        self.assertIs(args.media_encryption, SIPMediaEncryption.SRTP)
+        self.assertEqual(args.extra_config, ("sip_verify_server no", "rtp_ports 20000-20100"))
+
+    def test_without_runner_args_keeps_the_base_defaults(self):
+        with patch.dict("os.environ", {}, clear=True):
+            args = sip_runner_arguments(self.CONFIG)
+
+        defaults = RunnerArguments()
+        for f in dataclasses.fields(RunnerArguments):
+            with self.subTest(field=f.name):
+                self.assertEqual(getattr(args, f.name), getattr(defaults, f.name))
 
     def test_carries_the_session_over(self):
-        base = RunnerArguments(
-            body={"sip_client": BODY_CLIENT, "call": {"From": "+1"}}, session_id="call-1"
-        )
-        base.handle_sigint = True
-        base.handle_sigterm = True
-        base.pipeline_idle_timeout_secs = None
-        base.cli_args = argparse.Namespace(verbose=1)
+        session = {
+            "handle_sigint": True,
+            "handle_sigterm": True,
+            "pipeline_idle_timeout_secs": None,
+            "body": {"sip_client": BODY_CLIENT, "call": {"From": "+1"}},
+            "call_data": CallData(call_id="CA1"),
+            "session_id": "call-1",
+            "cli_args": argparse.Namespace(verbose=1),
+            "file_storage": MagicMock(),
+        }
+        base = RunnerArguments()
+        defaults = RunnerArguments()
+        for name, value in session.items():
+            self.assertNotEqual(value, getattr(defaults, name), name)
+            setattr(base, name, value)
         with patch.dict("os.environ", {}, clear=True):
             args = sip_runner_arguments(self.CONFIG, base)
 
-        self.assertIs(args.body, base.body)
-        self.assertEqual(args.session_id, "call-1")
-        self.assertTrue(args.handle_sigint)
-        self.assertTrue(args.handle_sigterm)
-        self.assertIsNone(args.pipeline_idle_timeout_secs)
-        self.assertIs(args.cli_args, base.cli_args)
+        for name, value in session.items():
+            with self.subTest(field=name):
+                self.assertIs(getattr(args, name), value)
+
+    def test_carries_every_base_field(self):
+        # Covers fields added to RunnerArguments later, too.
+        sentinels = {f.name: object() for f in dataclasses.fields(RunnerArguments)}
+        base = RunnerArguments()
+        for name, sentinel in sentinels.items():
+            setattr(base, name, sentinel)
+        with patch.dict("os.environ", {}, clear=True):
+            args = sip_runner_arguments(self.CONFIG, base)
+
+        for name, sentinel in sentinels.items():
+            with self.subTest(field=name):
+                self.assertIs(getattr(args, name), sentinel)
+
+    def test_sip_arguments_carry_the_session_but_not_their_account(self):
+        old = SIPRunnerArguments(
+            user="old",
+            domain="old.example",
+            password="old-secret",
+            transport="tls",
+            sip_port=5070,
+            session_id="call-9",
+        )
+        with patch.dict("os.environ", {}, clear=True):
+            args = sip_runner_arguments(self.CONFIG, old)
+
+        self.assertEqual(
+            (args.user, args.domain, args.password, args.transport, args.sip_port),
+            ("u1", "d.example", "p1", "tcp", None),
+        )
+        self.assertEqual(args.session_id, "call-9")
 
     def test_rejects_malformed_environment(self):
         with patch.dict("os.environ", {"SIP_REG_INTERVAL": "soon"}, clear=True):
@@ -253,6 +306,10 @@ class TestSipRunnerArguments(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 sip_runner_arguments(self.CONFIG)
         self.assertIn("SIP_PORT", str(ctx.exception))
+        with patch.dict("os.environ", {"SIP_MEDIA_ENCRYPTION": "dtls"}, clear=True):
+            with self.assertRaises(ValueError) as ctx:
+                sip_runner_arguments(self.CONFIG)
+        self.assertIn("SIP_MEDIA_ENCRYPTION", str(ctx.exception))
 
 
 class TestCleanup(unittest.IsolatedAsyncioTestCase):
@@ -456,3 +513,14 @@ class TestRunSip(unittest.IsolatedAsyncioTestCase):
         runner_args = bot.bot.await_args.args[0]
         self.assertEqual(runner_args.body, body)
         self.assertIsNotNone(runner_args.session_id)
+
+    async def test_upload_storage_reaches_the_bot(self):
+        bot = MagicMock()
+        bot.bot = AsyncMock()
+        storage = MagicMock()
+        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches({}, bot)
+        with env_patch, session_patch, configure_patch, cleanup_patch, bot_patch:
+            with patch("pipecat.runner.run.RUNNER_FILE_STORAGE", storage):
+                await _run_sip(argparse.Namespace(runner_body=None))
+
+        self.assertIs(bot.bot.await_args.args[0].file_storage, storage)

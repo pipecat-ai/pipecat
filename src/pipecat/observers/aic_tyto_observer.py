@@ -341,7 +341,8 @@ class AICTytoObserver(BaseObserver):
 
     # Used with AICFilter. The filter calls this tap with each block before
     # enhancement. Buffers and counts the block. The filter does not call the
-    # tap when it fails to initialize, so the observer then analyzes nothing.
+    # tap when it fails to initialize or after it fails while processing, so
+    # the observer then analyzes nothing more.
     def _on_filter_block(self, block: np.ndarray, sample_rate: int):
         # None after cleanup.
         if self._collector is None:

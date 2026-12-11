@@ -89,13 +89,14 @@ def resolve_scaffold_config(
     client_framework: str | None,
     client_server: str | None,
     daily_pstn_mode: str | None,
-    twilio_daily_sip_mode: str | None,
+    sip_mode: str | None,
     recording: bool,
     transcription: bool,
     video_input: bool,
     video_output: bool,
     deploy_to_cloud: bool,
     enable_krisp: bool,
+    min_agents: int,
     observability: bool,
     enable_eval: bool,
 ):
@@ -154,15 +155,14 @@ def resolve_scaffold_config(
         client_framework = pick(client_framework, "client_framework", "client_framework")
         client_server = pick(client_server, "client_server", "client_server")
         daily_pstn_mode = pick(daily_pstn_mode, "daily_pstn_mode", "daily_pstn_mode")
-        twilio_daily_sip_mode = pick(
-            twilio_daily_sip_mode, "twilio_daily_sip_mode", "twilio_daily_sip_mode"
-        )
+        sip_mode = pick(sip_mode, "sip_mode", "sip_mode")
         recording = pick(recording, "recording", "recording")
         transcription = pick(transcription, "transcription", "transcription")
         video_input = pick(video_input, "video_input", "video_input")
         video_output = pick(video_output, "video_output", "video_output")
         deploy_to_cloud = pick(deploy_to_cloud, "deploy_to_cloud", "deploy_to_cloud")
         enable_krisp = pick(enable_krisp, "enable_krisp", "enable_krisp")
+        min_agents = pick(min_agents, "min_agents", "min_agents")
         observability = pick(
             observability, "observability", "observability", "enable_observability"
         )
@@ -182,13 +182,14 @@ def resolve_scaffold_config(
             client_framework=client_framework,
             client_server=client_server,
             daily_pstn_mode=daily_pstn_mode,
-            twilio_daily_sip_mode=twilio_daily_sip_mode,
+            sip_mode=sip_mode,
             recording=recording,
             transcription=transcription,
             video_input=video_input,
             video_output=video_output,
             deploy_to_cloud=deploy_to_cloud,
             enable_krisp=enable_krisp,
+            min_agents=min_agents,
             observability=observability,
             enable_eval=enable_eval,
         )

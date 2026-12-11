@@ -7,6 +7,7 @@
 """Tests for the wire sample rates of the telephony serializers."""
 
 import base64
+import inspect
 import json
 import unittest
 import warnings
@@ -97,6 +98,23 @@ class TestDeprecatedRateFields(unittest.TestCase):
                 )
 
                 self.assertTrue([m for m in messages if "resampler_clear_after_secs" in m])
+
+    def test_warnings_name_the_line_that_sets_the_field(self):
+        cases = [(cls, field) for cls, field, _ in PROVIDERS]
+        cases += [(cls, "sample_rate") for cls, _, _ in PROVIDERS]
+        cases.append((FrameSerializer, "resampler_clear_after_secs"))
+        for cls, field in cases:
+            with self.subTest(serializer=cls.__name__, field=field):
+                deprecation._warned_sites.clear()
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    cls.InputParams(**{field: 16000})
+                    lineno = inspect.currentframe().f_lineno - 1
+                warned = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+                self.assertTrue(warned)
+                for warning in warned:
+                    self.assertEqual((warning.filename, warning.lineno), (__file__, lineno))
 
 
 class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
