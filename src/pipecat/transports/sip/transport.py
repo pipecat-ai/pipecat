@@ -353,11 +353,14 @@ class _CallTransfer:
         target: The connection holding the call to the transfer target.
         data: What the transfer's events report: ``sessionId``,
             ``sipCallId`` and ``toEndPoint``.
+        return_on_failure: Whether the bot goes back to the caller when the
+            target is not reached; otherwise the caller's call ends.
         bridged: Whether the caller's call and the target's are bridged.
     """
 
     target: SIPConnection
     data: dict
+    return_on_failure: bool = False
     bridged: bool = False
 
 
@@ -1083,7 +1086,8 @@ class SIPTransport(BaseTransport):
         answered. While it rings the caller hears
         :attr:`SIPParams.hold_mixer`, or a ring tone when none is set. A
         target that does not answer, is busy or refuses ends the caller's
-        call.
+        call; with ``returnOnFailure`` the bot is back in the call with
+        the caller instead, and ``on_call_transfer_completed`` says why.
 
         Transfers at once, ahead of audio still queued in the pipeline, so
         the caller can miss the end of what the bot is saying. To transfer
@@ -1104,8 +1108,10 @@ class SIPTransport(BaseTransport):
                 through :attr:`SIPParams.trunk`. Optional ``sessionId``
                 (the call to transfer; defaults to the active call),
                 ``callerName`` (the name the target sees beside the
-                transport's own address) and ``sipHeaders`` (header names
-                to string values, sent on the call to the target).
+                transport's own address), ``sipHeaders`` (header names
+                to string values, sent on the call to the target) and
+                ``returnOnFailure`` (True keeps the caller's call when
+                the target is not reached).
                 Daily's ``callerId``, ``extension`` and
                 ``waitBeforeExtensionDialSec`` are refused.
 
@@ -1125,7 +1131,9 @@ class SIPTransport(BaseTransport):
             "sipCallId": caller.get("sipCallId"),
             "toEndPoint": settings["toEndPoint"],
         }
-        transfer = _CallTransfer(target=target, data=data)
+        transfer = _CallTransfer(
+            target=target, data=data, return_on_failure=bool(settings.get("returnOnFailure"))
+        )
         self._transfer = transfer
         # Speech already written for the caller would otherwise play on.
         self._connection.flush_tx()
@@ -1185,6 +1193,8 @@ class SIPTransport(BaseTransport):
         caller_name = settings.get("callerName")
         if caller_name is not None and not isinstance(caller_name, str):
             return refused("callerName must be a string")
+        if not isinstance(settings.get("returnOnFailure", False), bool):
+            return refused("returnOnFailure must be true or false")
         if self._transfer is not None:
             return refused("a call transfer is already in progress")
         if self._agent is not None:
@@ -1241,10 +1251,11 @@ class SIPTransport(BaseTransport):
         reason: str = "",
         hang_up_caller: bool = True,
     ):
-        """The target was not reached: drop its call and end the caller's."""
+        """The target was not reached: drop its call, and end the caller's or return to it."""
         if self._transfer is not transfer:
             return
         logger.debug(f"{self} call transfer failed: {message}")
+        hang_up_caller = hang_up_caller and not transfer.return_on_failure
         failed: dict = {"completeStatus": "failed", "errorMsg": message}
         if status is None:
             # A call that closes before it is established gives its status

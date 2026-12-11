@@ -2111,3 +2111,40 @@ async def test_call_transfer_reads_the_sip_status_from_the_targets_close_reason(
     assert completed["errorMsg"] == reason
     assert completed.get("sipStatusCode") == status
     assert completed.get("sipReasonPhrase") == phrase
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_returns_to_the_caller_on_failure_when_asked():
+    transport, connection, target = await _started_call_transfer(returnOnFailure=True)
+    transport._output = Mock(set_hold_music=AsyncMock())
+
+    failed = transport._on_transfer_target_failed(target, {"message": "call failed: 603 Decline"})
+    events = await _reported(transport, failed)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_not_awaited()
+    transport._output.set_hold_music.assert_awaited_once_with(False, or_ring_tone=True)
+    assert transport._transfer is None  # the bot hears and speaks to the caller again
+    assert events == [
+        (
+            "on_call_transfer_completed",
+            {
+                **TRANSFER,
+                "completeStatus": "failed",
+                "errorMsg": "call failed: 603 Decline",
+                "sipStatusCode": 603,
+                "sipReasonPhrase": "Decline",
+            },
+        )
+    ]
+    # The bot can transfer the caller again.
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_refuses_a_return_on_failure_that_is_not_a_boolean():
+    transport, connection, target = _in_a_call()
+    error = await transport.sip_call_transfer(
+        {"toEndPoint": "sip:1@x.com", "returnOnFailure": "yes"}
+    )
+    assert error == "returnOnFailure must be true or false"
