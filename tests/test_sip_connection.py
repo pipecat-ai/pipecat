@@ -56,6 +56,7 @@ def make_fake_call(handle=0x1, peer="sip:2002@example.com", headers=None):
     call.transfer = AsyncMock()
     call.attended_transfer = AsyncMock()
     call.bridge = AsyncMock()
+    call.reject_transfer = AsyncMock()
     call.unbridge = AsyncMock()
     call.bridged_with = None
     call.listeners = []
@@ -1281,3 +1282,18 @@ async def test_a_bridged_call_takes_no_audio_from_the_application(env):
     call.audio.flush_tx.side_effect = AudioBridged("bridged")
     assert connection.write_audio(b"\x00" * 320) == 0
     connection.flush_tx()
+
+
+@pytest.mark.asyncio
+async def test_a_transfer_request_on_a_bridged_call_is_refused(env):
+    connection, call = await _connected_with_call(env)
+
+    # Not bridged: the request is left to the binding's own policy.
+    connection._on_call_event(call, StackEvent(event=Event.CALL_TRANSFER, text="sip:x@y"))
+    await asyncio.sleep(0)
+    call.reject_transfer.assert_not_awaited()
+
+    call.bridged_with = make_fake_call(handle=0x2)
+    connection._on_call_event(call, StackEvent(event=Event.CALL_TRANSFER, text="sip:x@y"))
+    await asyncio.sleep(0)
+    call.reject_transfer.assert_awaited_once_with(603)

@@ -131,6 +131,7 @@ shared between instances (see
 """
 
 import asyncio
+from dataclasses import dataclass
 
 from loguru import logger
 
@@ -270,6 +271,25 @@ def _rgb_to_i420(data: bytes, width: int, height: int) -> bytes:
     rgb = np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3))
     i420 = cv2.cvtColor(rgb, cv2.COLOR_RGB2YUV_I420)
     return i420.tobytes()
+
+
+# Daily's sip_call_transfer settings that only a PSTN transfer uses.
+_PSTN_TRANSFER_SETTINGS = ("callerId", "extension", "waitBeforeExtensionDialSec")
+
+
+@dataclass
+class _CallTransfer:
+    """A transfer the transport carries itself: two calls, bridged once the target answers.
+
+    Parameters:
+        target: The connection holding the call to the transfer target.
+        data: What the transfer's events report: ``sessionId`` and ``toEndPoint``.
+        bridged: Whether the caller's call and the target's are bridged.
+    """
+
+    target: SIPConnection
+    data: dict
+    bridged: bool = False
 
 
 class SIPParams(TransportParams):
@@ -422,6 +442,12 @@ class SIPInputTransport(BaseInputTransport):
                 unheard = self._transport._unheard_connection()
                 if unheard is not None:
                     unheard.read_audio(AUDIO_IN_DISCARD_BYTES)
+                transfer = self._transport._transfer
+                if transfer is not None:
+                    # The bot hears neither call of a transfer it carries.
+                    self._connection.read_audio(AUDIO_IN_DISCARD_BYTES)
+                    transfer.target.read_audio(AUDIO_IN_DISCARD_BYTES)
+                    continue
                 if not self._streaming:
                     continue
                 connection = self._transport._media_connection()
@@ -576,6 +602,9 @@ class SIPOutputTransport(BaseOutputTransport):
         The frame is converted from its own rate and channel count, so a
         mono frame plays correctly whatever ``audio_out_channels`` is.
         """
+        if self._transport._transfer is not None:
+            # The bot does not speak into a transfer it carries.
+            return True
         connection = self._transport._media_connection()
         info = connection.audio_info()
         if info is None or not info.tx_sample_rate:
@@ -706,6 +735,9 @@ class SIPTransport(BaseTransport):
         self._agent_answered = False
         self._on_agent_leg = False
         self._completing_transfer = False
+
+        # A transfer the transport carries itself (sip_call_transfer).
+        self._transfer: _CallTransfer | None = None
 
         # The call's video geometry must match what the base sender
         # produces; align the (not yet connected) connection with the
@@ -933,28 +965,158 @@ class SIPTransport(BaseTransport):
         return None
 
     async def sip_call_transfer(self, settings) -> str | None:
-        """Transfer the call the way Daily's infrastructure would; not supported yet.
+        """Transfer the call to another destination, carried by this transport.
 
-        Daily's ``sip_call_transfer`` re-anchors the call inside its
-        cloud, needing nothing from the far end. A user agent has no
-        such infrastructure, and quietly substituting a REFER (which
-        requires far-end support and different semantics) would mislead;
-        until mediated transfer lands — the bot bridging both legs
-        itself — this returns an error. Use :meth:`sip_refer` for a blind
-        SIP REFER, or :meth:`sip_attended_transfer` for a consult-then-splice
-        REFER with Replaces.
+        The transport calls ``toEndPoint`` and, when it answers, connects
+        the caller to it and carries the audio between the two calls
+        itself. Nothing is asked of the far end and no REFER is sent, so
+        it works where :meth:`sip_refer` and :meth:`sip_attended_transfer`
+        do not. From this call on the bot neither hears nor speaks to the
+        caller. The two calls end together when either party hangs up.
+
+        Returns once the call to the target is placed, before it is
+        answered. A target that does not answer, is busy or refuses ends
+        the caller's call.
+
+        Transfers at once, ahead of audio still queued in the pipeline.
+
+        Example::
+
+            await transport.sip_call_transfer({
+                "toEndPoint": "sip:agents@pbx.example.com",
+                "callerName": "Support line",
+                "sipHeaders": {"X-Case": "1234"},
+            })
 
         Args:
-            settings: Ignored until mediated transfer lands.
+            settings: ``toEndPoint``, the destination: a ``sip:`` URI, or
+                a phone number that starts with ``+``, which is called
+                through :attr:`SIPParams.trunk`. Optional ``sessionId``
+                (the call to transfer; defaults to the active call),
+                ``callerName`` (the name the target sees beside the
+                transport's own address) and ``sipHeaders`` (header names
+                to string values, sent on the call to the target).
+                Daily's ``callerId``, ``extension`` and
+                ``waitBeforeExtensionDialSec`` are refused.
 
         Returns:
-            The not-supported error description.
+            An error description, or None once the target is being called.
         """
-        return (
-            "sip_call_transfer is not supported yet: a SIP user agent has no cloud to "
-            "re-anchor media through. Use sip_refer (SIP REFER), or wait for mediated "
-            "transfer."
+        uri, sip_headers, caller_name, error = self._call_transfer_target(settings)
+        if error:
+            return error
+        target = self._connection.consult_connection()
+        target.add_event_handler("call_answered", self._on_transfer_target_answered)
+        target.add_event_handler("call_failed", self._on_transfer_target_failed)
+        target.add_event_handler("call_closed", self._on_transfer_target_closed)
+        data = {"sessionId": self._connection.session_id, "toEndPoint": settings["toEndPoint"]}
+        transfer = _CallTransfer(target=target, data=data)
+        self._transfer = transfer
+        # Speech already written for the caller would otherwise play on.
+        self._connection.flush_tx()
+        try:
+            await target.connect()
+            await target.dial(uri, headers=sip_headers, display_name=caller_name)
+        except Exception as e:
+            # Nothing was placed: the caller's call is as it was.
+            if self._transfer is transfer:
+                self._transfer = None
+            await self._teardown_consult(target)
+            return str(e)
+        return None
+
+    def _call_transfer_target(self, settings) -> tuple[str, dict | None, str | None, str | None]:
+        """Check a call transfer's settings: ``(uri, sipHeaders, callerName, error)``."""
+        settings = settings or {}
+
+        def refused(error: str):
+            return "", None, None, error
+
+        unsupported = [key for key in _PSTN_TRANSFER_SETTINGS if settings.get(key) is not None]
+        if unsupported:
+            return refused(f"sip_call_transfer does not support {', '.join(unsupported)}")
+        session_id = (
+            settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
         )
+        if not session_id:
+            return refused("Can't transfer SIP call if 'sessionId' is not set")
+        if session_id != self._connection.session_id:
+            return refused("no such session")
+        to_end_point = settings.get("toEndPoint")
+        if not to_end_point:
+            return refused("Can't transfer SIP call if 'toEndPoint' is not set")
+        if not isinstance(to_end_point, str):
+            return refused("toEndPoint must be a string")
+        if to_end_point.startswith("+"):
+            if not self._params.trunk:
+                return refused("a phone number toEndPoint requires SIPParams.trunk")
+            uri = f"sip:{to_end_point}@{self._params.trunk}"
+        elif to_end_point.startswith(("sip:", "sips:")):
+            uri = to_end_point
+        else:
+            return refused(f'toEndPoint: {to_end_point} must start with either "sip:" or "+"')
+        try:
+            sip_headers = _validate_headers(settings.get("sipHeaders"))
+        except ValueError as e:
+            return refused(str(e))
+        caller_name = settings.get("callerName")
+        if caller_name is not None and not isinstance(caller_name, str):
+            return refused("callerName must be a string")
+        if self._transfer is not None:
+            return refused("a call transfer is already in progress")
+        if self._agent is not None:
+            return refused("an attended transfer is already in progress")
+        return uri, sip_headers, caller_name, None
+
+    async def _on_transfer_target_answered(self, connection, data: dict):
+        transfer = self._transfer
+        if transfer is None or connection is not transfer.target or transfer.bridged:
+            return
+        try:
+            # The answer is reported before the target's call has finished
+            # setting up, which the bridge needs.
+            await connection.wait_established()
+            await self._connection.bridge(connection)
+        except Exception as e:
+            await self._fail_call_transfer(transfer, str(e))
+            return
+        if self._transfer is transfer:
+            transfer.bridged = True
+
+    async def _on_transfer_target_failed(self, connection, data: dict):
+        transfer = self._transfer
+        if transfer is not None and connection is transfer.target:
+            await self._fail_call_transfer(transfer, data.get("message", ""))
+
+    async def _on_transfer_target_closed(self, connection, data: dict):
+        transfer = self._transfer
+        if transfer is None or connection is not transfer.target:
+            return
+        if transfer.bridged:
+            await self._end_call_transfer(transfer, hang_up_caller=True)
+        else:
+            await self._fail_call_transfer(transfer, data.get("reason", ""))
+
+    async def _fail_call_transfer(self, transfer: _CallTransfer, message: str):
+        """The target was not reached: drop its call and end the caller's."""
+        if self._transfer is not transfer:
+            return
+        logger.debug(f"{self} call transfer failed: {message}")
+        await self._end_call_transfer(transfer, hang_up_caller=True)
+
+    async def _end_call_transfer(self, transfer: _CallTransfer, *, hang_up_caller: bool):
+        """End a call transfer: drop the target's call and, when asked, the caller's."""
+        if self._transfer is not transfer:
+            return
+        # Forget the transfer first: the events its teardown raises are
+        # then no longer this transfer's.
+        self._transfer = None
+        await self._teardown_consult(transfer.target)
+        if hang_up_caller and self._connection.has_active_call:
+            try:
+                await self._connection.hangup()
+            except Exception as e:
+                logger.debug(f"{self} hanging the caller up after a call transfer: {e}")
 
     async def sip_refer(self, settings) -> str | None:
         """Send a SIP REFER for the call (blind transfer).
@@ -1077,6 +1239,8 @@ class SIPTransport(BaseTransport):
             return "", None, str(e)
         if self._agent is not None:
             return "", None, "an attended transfer is already in progress"
+        if self._transfer is not None:
+            return "", None, "a call transfer is already in progress"
         return to_end_point, sip_headers, None
 
     async def sip_start_attended_transfer(self, settings) -> str | None:
@@ -1334,6 +1498,8 @@ class SIPTransport(BaseTransport):
                 "SIP headers were given in both toEndPoint and sipHeaders: "
                 "put them all in sipHeaders"
             )
+        if self._transfer is not None:
+            return "a call transfer is already in progress"
         try:
             await self._connection.transfer(to_end_point, headers=sip_headers)
         except Exception as e:
@@ -1350,6 +1516,9 @@ class SIPTransport(BaseTransport):
 
     async def _before_leave(self):
         await self._end_attended_transfer()
+        if self._transfer is not None:
+            # The caller's call ends with the connection.
+            await self._end_call_transfer(self._transfer, hang_up_caller=False)
         if self._left:
             return
         self._left = True
@@ -1411,6 +1580,9 @@ class SIPTransport(BaseTransport):
         if not self._completing_transfer:
             # The caller is gone; nobody is left to transfer.
             await self._end_attended_transfer()
+        if self._transfer is not None:
+            # The caller hung up: the target's call, ringing or bridged, ends too.
+            await self._end_call_transfer(self._transfer, hang_up_caller=False)
         await self._call_event_handler("on_call_state_updated", "closed")
         # Next call on this transport gets its own on_first_participant_joined.
         self._other_participant_has_joined = False

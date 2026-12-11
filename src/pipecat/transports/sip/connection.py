@@ -1624,6 +1624,14 @@ class SIPConnection(BaseObject):
             # answer fire this too and are not "updates".
             if self._call_established:
                 self._emit("renegotiated", self._call_payload(sdp=event.text or ""))
+        elif event.event is Event.CALL_TRANSFER:
+            # The far end asks this call to move elsewhere (a REFER). A
+            # bridged call has another party on it, who would be left
+            # behind, so the request is refused.
+            if call.bridged_with is not None:
+                task = asyncio.create_task(self._refuse_transfer_request(call))
+                self._emit_tasks.add(task)
+                task.add_done_callback(self._emit_tasks.discard)
         elif event.event is Event.CALL_CLOSED:
             self._final_stats = call.final_stats
             reason = event.text or ""
@@ -1676,6 +1684,12 @@ class SIPConnection(BaseObject):
                     "message": str(e),
                 },
             )
+
+    async def _refuse_transfer_request(self, call: Call):
+        try:
+            await call.reject_transfer(603)
+        except BaresipError as e:
+            logger.debug(f"SIP: refusing a transfer request on a bridged call: {e}")
 
     def _emit_media_restarted(self, kind: str):
         self._emit("media_restarted", kind)
