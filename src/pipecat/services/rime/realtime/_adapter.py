@@ -105,6 +105,18 @@ class RimeRealtimeLLMAdapter(BaseLLMAdapter):
         """Return text history with large values shortened."""
         return self.get_messages(context, truncate_large_values=True)
 
+    def warn_if_history_opens_with_system_message(self, messages: list):
+        """Warn once that a system message at the start of the context is deprecated.
+
+        Prism takes it as a system item of its history. Its instructions come
+        from ``system_instruction`` on the service.
+
+        Args:
+            messages: The history a conversation opens with.
+        """
+        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+            self._warn_context_system_message()
+
     async def get_llm_invocation_params(self, context: LLMContext, **kwargs) -> dict:
         """Return validated history and the advertised tools."""
         if is_given(context.tool_choice) and context.tool_choice not in ("auto", "none", None):

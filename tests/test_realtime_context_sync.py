@@ -642,6 +642,85 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(self.context_sync.current_context.get_messages(), [self.first])
         self.assertIsNotNone(frame.realtime_patch)
 
+    async def _set_up_after_a_system_message(self):
+        """Seed the session from a context that opens with a system message, which gets no item.
+
+        Returns the system message.
+        """
+        system = _message("You are helpful.", role="system")
+        self.context.set_messages([system, self.first, self.second])
+        await self._set_up()
+        return system
+
+    async def test_removing_a_message_the_service_made_no_item_for_deletes_nothing(self):
+        await self._set_up_after_a_system_message()
+
+        await self._update([])
+
+        self.assertEqual(self.sent, [("delete", "item_first"), ("delete", "item_second")])
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_message_added_after_one_with_no_item_goes_at_the_start(self):
+        system = await self._set_up_after_a_system_message()
+
+        await self._update([system, _message("A")])
+
+        self.assertEqual(
+            self.sent,
+            [("delete", "item_first"), ("delete", "item_second"), ("insert", "item_A", None)],
+        )
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_message_added_after_one_with_no_item_follows_the_item_before_it(self):
+        self._handle_edits()
+        empty = _message("", role="assistant")
+        self.context.set_messages([self.first, empty, self.second])
+        await self._set_up(handle_edits=False)
+
+        await self._update([self.first, empty, _message("A"), self.second])
+
+        self.assertEqual(self.sent, [("insert", "item_A", "item_first")])
+
+    async def test_an_inserted_message_the_service_makes_no_item_for_can_be_removed(self):
+        async def insert_nothing(context_sync, message, previous_item_id):
+            self.sent.append(("insert", message["content"]))
+
+        async def delete_item(context_sync, item_id):
+            self.sent.append(("delete", item_id))
+
+        self.context_sync.add_event_handler("on_insert_message", insert_nothing)
+        self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
+        await self._set_up(handle_edits=False)
+        empty = _message("", role="assistant")
+        frame = await self._update([self.first, empty, self.second])
+        self.context.apply_realtime_patch(frame.realtime_patch)
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [("insert", ""), ("delete", "item_second")])
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_system_message_put_at_the_start_gets_no_item_and_a_warning(self):
+        await self._set_up_after_a_system_message()
+
+        await self._update([_message("Be brief.", role="system"), _message("A")])
+
+        self.assertEqual(
+            self.sent,
+            [("delete", "item_first"), ("delete", "item_second"), ("insert", "item_A", None)],
+        )
+        (warning,) = self.warnings
+        self.assertIn("puts a system message at the start of the context", warning)
+        self.assertIn("system_instruction", warning)
+
+    async def test_a_system_message_added_anywhere_else_gets_an_item(self):
+        await self._set_up()
+
+        await self._update([self.first, _message("Be brief.", role="system"), self.second])
+
+        self.assertEqual(self.sent, [("insert", "item_Be brief.", "item_first")])
+        self.assertEqual(self.warnings, [])
+
     async def test_an_update_that_removes_a_message_with_no_known_item_sends_nothing(self):
         await self._set_up()
         spoken = _message("And tomorrow?")
@@ -908,6 +987,33 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [("append", ["C", "D"], True)])
         self.assertEqual(self.warnings, [])
         self.assertEqual(len(frame.realtime_patch.insertions), 1)
+
+    async def test_an_appended_message_the_service_made_no_item_for_can_be_removed(self):
+        await self._set_up(deletes_items=True)
+        note = _message("C", role="developer")
+        append = LLMMessagesAppendFrame(messages=[note])
+        await self.context_sync.handle_messages_append(append)
+        self.context.apply_realtime_patch(append.realtime_patch)
+        self.sent.clear()
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [("delete", "item_second")])
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_system_message_put_at_the_start_is_left_out_of_what_is_appended(self):
+        system = _message("You are helpful.", role="system")
+        self.context.set_messages([system, self.first, self.second])
+        await self._set_up(deletes_items=True)
+
+        await self._update([_message("Be brief.", role="system"), _message("C")])
+
+        self.assertEqual(
+            self.sent,
+            [("delete", "item_first"), ("delete", "item_second"), ("append", ["C"], None)],
+        )
+        (warning,) = self.warnings
+        self.assertIn("puts a system message at the start of the context", warning)
 
     async def test_a_transform_that_adds_at_the_end_is_appended(self):
         await self._set_up()

@@ -623,6 +623,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         """
         context = context_sync.current_context
         assert context is not None
+        self._adapter.warn_if_history_opens_with_system_message(context.get_messages())
         items = await self._history_items(context.get_messages())
         if items is not None:
             await self._enqueue(

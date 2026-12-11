@@ -162,6 +162,22 @@ class RealtimeContextSync(BaseObject):
     service still gets the messages a patch adds at the end of the
     conversation, through ``on_append_messages``.
 
+    A service makes no provider item for some messages, such as a message
+    with no text. This class notes which messages
+    the service has handled and recorded no item for. Removing one changes
+    nothing at the provider, and a message added after one goes after the
+    item before it. (Two groups of messages that a patch adds on either side
+    of such a message go after the same item, so the provider gets them in
+    the opposite order.) A message this class knows no item for and the
+    service never handled, such as a reply the provider is still speaking, is
+    different: its item exists, so a patch that touches it isn't made.
+
+    A system message at the start of the context is a deprecated way to give
+    a session its instructions, which ``system_instruction`` on the LLM
+    service sets. So a system message that a patch puts at the start of the
+    context gets no provider item: the rest of the patch is made, and this
+    class logs a warning that the provider doesn't get the message.
+
     Some providers change other items when an item between them is deleted. A
     service with such a provider says so when it creates this class
     (``removes_from_end_only=True``). This class then makes a patch's removals
@@ -298,6 +314,9 @@ class RealtimeContextSync(BaseObject):
         # service recorded them: context messages, or the id of the function
         # call whose messages it stands for.
         self._provider_items: dict[str, list[LLMContextMessage] | str] = {}
+        # The context messages the service has handled and recorded no
+        # provider item for.
+        self._messages_without_provider_item: list[LLMContextMessage] = []
         self._register_event_handler("on_seed_session", sync=True)
         self._register_event_handler("on_append_messages", sync=True)
         self._register_event_handler("on_send_function_call_result", sync=True)
@@ -353,12 +372,15 @@ class RealtimeContextSync(BaseObject):
         and transform in the provider's conversation.
         """
         self._conversation_set_up = True
+        if self._context is not None:
+            self._note_messages_without_provider_item(self._current_messages(self._context))
 
     def session_ended(self):
         """Forget what belonged to the session: a new session has none of its ids or items."""
         self._settled_function_calls = set()
         self._conversation_set_up = False
         self._provider_items = {}
+        self._messages_without_provider_item = []
 
     def record_provider_item(self, item_id: str, message: LLMContextMessage):
         """Record a context message a provider item stands for.
@@ -456,7 +478,7 @@ class RealtimeContextSync(BaseObject):
         except _ConversationEditError as e:
             self._warn_context_only(frame, e)
         else:
-            await self._call_event_handler("on_append_messages", frame.messages, frame.run_llm)
+            await self._append_messages(frame.messages, frame.run_llm)
         self._has_unanswered_content = True
 
     async def handle_messages_update(self, frame: LLMMessagesUpdateFrame):
@@ -612,12 +634,24 @@ class RealtimeContextSync(BaseObject):
             # holds the patch's change.
             return
 
-        insertions = list(patch.insertions)
+        kept_messages = [m for m in messages if not _holds(patch.removals, m)]
+        # A system message the patch puts at the start of the context gets no
+        # provider item: `system_instruction` on the LLM service is what sets
+        # a session's instructions.
+        opening_system_message = _opening_system_message(patch)
+        insertions = [
+            LLMContextRealtimePatchInsertion(
+                after=insertion.after,
+                messages=[m for m in insertion.messages if m is not opening_system_message],
+            )
+            for insertion in patch.insertions
+        ]
+        insertions = [insertion for insertion in insertions if insertion.messages]
         appended_messages: list[LLMContextMessage] = []
         if not self._has_handler("on_insert_message"):
             # A service that inserts nothing still takes the messages the
             # patch adds at the end of the conversation, as appended ones.
-            end_insertion = _insertion_at_end(patch, messages)
+            end_insertion = _insertion_at_end(insertions, kept_messages)
             if end_insertion is not None:
                 insertions = [i for i in insertions if i is not end_insertion]
                 appended_messages = end_insertion.messages
@@ -629,12 +663,23 @@ class RealtimeContextSync(BaseObject):
             )
             item_ids = self._items_to_delete(patch, messages, item_messages)
             previous_item_ids = [
-                self._item_to_insert_after(insertion.after, item_messages)
+                self._item_to_insert_after(insertion.after, kept_messages, item_messages)
                 for insertion in insertions
             ]
         except _ConversationEditError as e:
             self._warn_context_only(frame, e)
             return
+        finally:
+            # The context loses the patch's removals either way.
+            self._messages_without_provider_item = [
+                message
+                for message in self._messages_without_provider_item
+                if not _holds(patch.removals, message)
+            ]
+
+        if opening_system_message is not None:
+            self._warn_opening_system_message_not_sent(frame)
+            self._messages_without_provider_item.append(opening_system_message)
 
         for item_id in item_ids:
             await self._call_event_handler("on_delete_provider_item", item_id)
@@ -644,9 +689,25 @@ class RealtimeContextSync(BaseObject):
                 await self._call_event_handler("on_insert_message", message, previous_item_id)
                 # The next message of the group follows this one's item. A
                 # message the service made no item for leaves the place as it is.
-                previous_item_id = self._item_recorded_for(message) or previous_item_id
+                item_id = self._item_recorded_for(message)
+                if item_id is None:
+                    self._messages_without_provider_item.append(message)
+                previous_item_id = item_id or previous_item_id
         if appended_messages:
-            await self._call_event_handler("on_append_messages", appended_messages, frame.run_llm)
+            await self._append_messages(appended_messages, frame.run_llm)
+
+    async def _append_messages(self, messages: list[LLMContextMessage], run_llm: bool | None):
+        """Have the service add messages to the end of the provider's conversation."""
+        await self._call_event_handler("on_append_messages", messages, run_llm)
+        if self._conversation_set_up:
+            self._note_messages_without_provider_item(messages)
+
+    def _note_messages_without_provider_item(self, messages: list[LLMContextMessage]):
+        """Note which of the messages the service has just handled it recorded no item for."""
+        item_messages = self._item_messages_in(messages)
+        self._messages_without_provider_item.extend(
+            message for message in messages if not _items_of(message, item_messages)
+        )
 
     def _check_provider_takes(self, messages: list[LLMContextMessage]):
         """Check that the provider's conversation can gain messages a frame adds.
@@ -670,6 +731,16 @@ class RealtimeContextSync(BaseObject):
             raise _ConversationEditError(
                 "this service can't add an assistant message to the provider's conversation"
             )
+
+    def _warn_opening_system_message_not_sent(
+        self, frame: LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+    ):
+        logger.warning(
+            f"{self._service_name}: {frame.name} puts a system message at the start of the "
+            "context, which the provider doesn't get. A system message at the start of the "
+            "context is deprecated: set a session's instructions with `system_instruction` "
+            "on the LLM service."
+        )
 
     def _warn_context_only(
         self,
@@ -745,6 +816,8 @@ class RealtimeContextSync(BaseObject):
         for message in patch.removals:
             message_item_ids = _items_of(message, item_messages)
             if not message_item_ids:
+                if _holds(self._messages_without_provider_item, message):
+                    continue
                 raise _ConversationEditError(
                     "it removes a message whose item at the provider isn't known"
                 )
@@ -767,12 +840,14 @@ class RealtimeContextSync(BaseObject):
     def _item_to_insert_after(
         self,
         after: LLMContextMessage | None,
+        kept_messages: list[LLMContextMessage],
         item_messages: dict[str, list[LLMContextMessage]],
     ) -> str | None:
         """Find the item an insertion's messages follow. None is the start of the conversation.
 
         Args:
             after: The message the insertion follows, or None for the start.
+            kept_messages: The conversation's messages that the patch keeps.
             item_messages: The messages each provider item stands for.
 
         Raises:
@@ -783,6 +858,11 @@ class RealtimeContextSync(BaseObject):
             raise _ConversationEditError(
                 "this service can only add messages at the end of the provider's conversation"
             )
+        # A message the service made no item for holds no place at the
+        # provider, so what follows it follows the message before it.
+        while after is not None and _holds(self._messages_without_provider_item, after):
+            index = next(i for i, message in enumerate(kept_messages) if message is after)
+            after = kept_messages[index - 1] if index else None
         if after is None:
             return None
 
@@ -816,25 +896,34 @@ class _ConversationEditError(Exception):
 
 
 def _insertion_at_end(
-    patch: LLMContextRealtimePatch, messages: list[LLMContextMessage]
+    insertions: list[LLMContextRealtimePatchInsertion], kept_messages: list[LLMContextMessage]
 ) -> LLMContextRealtimePatchInsertion | None:
-    """Find the insertion of a patch that adds messages at the end of a conversation.
+    """Find the insertion that adds messages at the end of a conversation.
 
     Args:
-        patch: The patch.
-        messages: The conversation's messages before the patch.
+        insertions: A patch's insertions.
+        kept_messages: The conversation's messages that the patch keeps.
 
     Returns:
         The insertion that follows the last message the patch keeps, or that
         goes into a conversation the patch leaves empty. None if the patch
         adds nothing there.
     """
-    kept_messages = [m for m in messages if not _holds(patch.removals, m)]
     last_kept_message = kept_messages[-1] if kept_messages else None
     return next(
-        (insertion for insertion in patch.insertions if insertion.after is last_kept_message),
+        (insertion for insertion in insertions if insertion.after is last_kept_message),
         None,
     )
+
+
+def _opening_system_message(patch: LLMContextRealtimePatch) -> LLMContextMessage | None:
+    """Find the system message a patch puts at the start of the context, if it puts one there."""
+    for insertion in patch.insertions:
+        if insertion.after is None and insertion.messages:
+            first = insertion.messages[0]
+            if not isinstance(first, LLMSpecificMessage) and first.get("role") == "system":
+                return first
+    return None
 
 
 def _items_of(

@@ -179,6 +179,36 @@ class ProviderRemovalTests:
     def _context_only_warnings(self) -> list[str]:
         return [w for w in self.warnings if "changes the context only" in w]
 
+    async def test_an_update_resets_a_conversation_that_opens_with_a_system_message(self):
+        """The system message became the session's instructions, so it has no item to keep."""
+        system = {"role": "system", "content": "You are helpful."}
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        item_ids = await self._set_up_conversation([system, question, answer])
+        fresh = {"role": "user", "content": "Let's start over."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[system, fresh]))
+
+        self.assertEqual(sorted(self._deleted_item_ids()), sorted(item_ids))
+        (created,) = [e.item for e in self._sent() if e.type == "conversation.item.create"]
+        self.assertEqual(created.content[0].text, "Let's start over.")
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_an_update_that_changes_the_opening_system_message_keeps_the_instructions(self):
+        system = {"role": "system", "content": "You are helpful."}
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([system, question])
+
+        await self._process(
+            LLMMessagesUpdateFrame(
+                messages=[{"role": "system", "content": "You are thorough."}, question]
+            )
+        )
+
+        self.assertEqual(self._sent(), [])
+        (warning,) = self.warnings
+        self.assertIn("puts a system message at the start of the context", warning)
+
     async def test_an_append_before_the_conversation_is_set_up_still_carries_a_patch(self):
         frame = LLMMessagesAppendFrame(
             messages=[{"role": "developer", "content": "The order has shipped."}]
@@ -727,6 +757,23 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         await self._process(LLMMessagesUpdateFrame(messages=[question]))
 
         self.assertEqual(self._deleted_item_ids(), [units_item_id, city_item_id])
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_an_update_resets_a_conversation_that_opens_with_a_system_message(self):
+        """The system message became the session's instructions, so it has no item to keep."""
+        system = {"role": "system", "content": "You are helpful."}
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        question_item_id, answer_item_id = await self._start_session(
+            LLMContext([system, question, answer])
+        )
+        fresh = {"role": "user", "content": "Let's start over."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[system, fresh]))
+
+        self.assertEqual(self._deleted_item_ids(), [answer_item_id, question_item_id])
+        (created,) = [e.item for e in self._sent() if e.type == "conversation.item.create"]
+        self.assertEqual(created.content[0].text, "Let's start over.")
         self.assertEqual(self._context_only_warnings(), [])
 
     async def test_an_update_that_empties_the_conversation_removes_every_item(self):

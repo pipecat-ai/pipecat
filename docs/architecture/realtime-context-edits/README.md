@@ -30,6 +30,32 @@ A service only makes an edit it processes. A frame pushed from a processor place
 service reaches the assistant aggregator without passing through the service, so it changes
 the `LLMContext` only, and the assistant aggregator logs a warning that says so.
 
+## The system message that opens a context
+
+`system_instruction` on the service sets a session's instructions. A system message at the
+start of the context is a deprecated way to give them, and each service handles one in a
+context a session starts from as follows:
+
+- OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure Voice Live, Grok
+  Realtime, Gemini Live and Nova Sonic make it the session's instructions when the service has
+  no `system_instruction`, and no part of the provider's conversation.
+- Rime Prism adds it to Prism's history as a system item.
+- Ultravox starts a call without the context's messages.
+
+Once a session is running, every service treats an edit the same way:
+
+- An edit that removes the opening system message, or that adds a message right after it, is
+  made at the provider like any other edit. Where the message became the session's
+  instructions, removing it changes nothing there. On Rime Prism its history item is removed.
+- A system message that an edit puts at the start of the context isn't sent to the provider.
+  The rest of the edit is made, and a warning in the log says so:
+
+  ```
+  <service>: <frame> puts a system message at the start of the context, which the provider
+  doesn't get. A system message at the start of the context is deprecated: set a session's
+  instructions with `system_instruction` on the LLM service.
+  ```
+
 ## What each service does
 
 - **Appending messages** is about an `LLMMessagesAppendFrame`.

@@ -41,6 +41,7 @@ from pipecat.utils.async_tool_cancellation import (
     ASYNC_TOOL_CANCELLATION_INSTRUCTIONS,
     cancel_tool_name,
 )
+from pipecat.utils.deprecation import _warned_sites
 from tests.rime_realtime_peer import conversation, until
 
 
@@ -264,6 +265,40 @@ async def test_update_removes_an_opening_message_from_provider_history():
         await until(lambda: [item["text"] for item in peer.history] == ["Third"])
         assert len(sent(peer, "conversation.item.create")) == 2
         assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_update_adds_no_item_for_a_system_message_put_at_the_start_of_the_context():
+    """Prism holds an opening system message as a history item, and an update adds none."""
+    context = LLMContext(
+        [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "First"}]
+    )
+    async with conversation(context=context) as (peer, service, worker, *_):
+        opening, _ = sent(peer, "conversation.item.create")
+        await worker.queue_frame(
+            LLMMessagesUpdateFrame(
+                messages=[
+                    {"role": "system", "content": "Be thorough"},
+                    {"role": "user", "content": "First"},
+                ]
+            )
+        )
+        await until(lambda: bool(deleted_ids(peer)))
+        assert deleted_ids(peer) == [opening["item"]["id"]]
+        await until(lambda: [item["text"] for item in peer.history] == ["First"])
+        assert len(sent(peer, "conversation.item.create")) == 2
+        assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_a_context_that_opens_with_a_system_message_gets_the_deprecation_warning():
+    _warned_sites.clear()
+    context = LLMContext(
+        [{"role": "system", "content": "Be brief"}, {"role": "user", "content": "First"}]
+    )
+    with pytest.warns(DeprecationWarning, match="system_instruction"):
+        async with conversation(context=context) as (peer, *_):
+            assert len(sent(peer, "conversation.item.create")) == 2
 
 
 @pytest.mark.asyncio
