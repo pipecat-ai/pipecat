@@ -34,6 +34,7 @@ from pipecat.tests.utils import run_test  # noqa: E402
 from pipecat.transports.base_output import BaseOutputTransport  # noqa: E402
 from pipecat.transports.sip.connection import SIPConnection  # noqa: E402
 from pipecat.transports.sip.transport import (  # noqa: E402
+    SIPCallTransferFrame,
     SIPOutputTransport,
     SIPParams,
     SIPTransport,
@@ -394,7 +395,7 @@ async def test_set_hangup_headers_reaches_the_connection_and_reports_errors():
 
 
 @pytest.mark.asyncio
-async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
+async def test_sip_refer_sends_refer():
     transport, connection = make_transport()
     set_active_call(connection, handle=7)
     transport._dial_in_session_id = "7"
@@ -405,10 +406,6 @@ async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
 
     connection.transfer = AsyncMock(side_effect=RuntimeError("declined"))
     assert "declined" in await transport.sip_refer({"toEndPoint": "sip:9198@x.com"})
-
-    error = await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"})
-    assert "not supported" in error and "sip_refer" in error
-    assert connection.transfer.await_count == 1  # the rejection never touched the call
 
 
 @pytest.mark.asyncio
@@ -474,6 +471,7 @@ def _fake_consult():
     consult.dial = AsyncMock()
     consult.wait_established = AsyncMock()
     consult.disconnect = AsyncMock()
+    consult.send_dtmf = AsyncMock()
     return consult
 
 
@@ -1559,3 +1557,1075 @@ async def test_registered_maps_to_dialin_ready_and_before_leave_once():
     await transport._before_leave()
     await settle()
     assert [name for name, _ in recorded].count("on_before_leave") == 1
+
+
+#
+# sip_call_transfer: a transfer the transport carries itself
+#
+
+TARGET_PAYLOAD = {
+    "sessionId": "8",
+    "sipCallId": "target-abc",
+    "direction": "out",
+    "origin": "sip:1001@example.com",
+    "destination": "sip:9196@example.com",
+}
+
+
+CALLER_PAYLOAD = {**IN_PAYLOAD, "sessionId": "7"}
+TRANSFER = {"sessionId": "7", "sipCallId": "in-abc", "toEndPoint": "sip:9196@example.com"}
+CALL_TRANSFER_EVENTS = [
+    "on_call_transfer_initiated",
+    "on_call_transfer_answered",
+    "on_call_transfer_completed",
+    "on_dialin_stopped",
+    "on_dialout_stopped",
+    "on_participant_left",
+    "on_client_disconnected",
+]
+
+
+def _in_a_call(**params_kwargs):
+    """A transport in a call, with the connection a transfer would use faked."""
+    transport, connection = make_transport(**params_kwargs)
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.flush_tx = Mock()
+    connection.bridge = AsyncMock()
+    connection.call_data = Mock(return_value={**CALLER_PAYLOAD, "established": True})
+    target = _fake_consult()
+    connection.consult_connection = Mock(return_value=target)
+    return transport, connection, target
+
+
+async def _started_call_transfer(**settings):
+    """A transport whose call transfer has placed the call to the target."""
+    transport, connection, target = _in_a_call()
+    settings = {"toEndPoint": "sip:9196@example.com", **settings}
+    assert await transport.sip_call_transfer(settings) is None
+    return transport, connection, target
+
+
+async def _bridged_call_transfer():
+    transport, connection, target = await _started_call_transfer()
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    assert transport._transfer.bridged
+    return transport, connection, target
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_calls_the_target_and_returns_while_it_rings():
+    transport, connection, target = await _started_call_transfer()
+
+    target.connect.assert_awaited_once()
+    target.dial.assert_awaited_once_with("sip:9196@example.com", headers=None, display_name=None)
+    target.wait_established.assert_not_awaited()
+    connection.bridge.assert_not_awaited()
+    connection.flush_tx.assert_called_once()  # the bot's queued speech is dropped
+    assert not transport._transfer.bridged
+
+    # One transfer at a time, whichever method asks.
+    busy = "a call transfer is already in progress"
+    again = {"toEndPoint": "sip:1@x.com"}
+    assert await transport.sip_call_transfer(again) == busy
+    assert await transport.sip_attended_transfer(again) == busy
+    assert await transport.sip_start_attended_transfer(again) == busy
+    assert await transport.sip_refer(again) == busy
+    connection.consult_connection.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_sends_the_caller_name_and_headers_on_the_targets_call():
+    headers = {"X-Case": "1234"}
+    transport, connection, target = await _started_call_transfer(
+        callerName="Support line", sipHeaders=headers
+    )
+    target.dial.assert_awaited_once_with(
+        "sip:9196@example.com", headers=headers, display_name="Support line"
+    )
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_calls_a_phone_number_through_the_trunk():
+    transport, connection, target = _in_a_call(trunk="trunk.example.com")
+    assert await transport.sip_call_transfer({"toEndPoint": "+15551234567"}) is None
+    target.dial.assert_awaited_once_with(
+        "sip:+15551234567@trunk.example.com", headers=None, display_name=None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({}, "'toEndPoint' is not set"),
+        ({"toEndPoint": 15551234567}, "toEndPoint must be a string"),
+        ({"toEndPoint": "9196@example.com"}, 'must start with either "sip:" or "+"'),
+        ({"toEndPoint": "+15551234567"}, "requires SIPParams.trunk"),
+        ({"toEndPoint": "sip:1@x.com", "sessionId": "999"}, "no such session"),
+        ({"toEndPoint": "sip:1@x.com", "sipHeaders": {"X-Case": "1\r\n2"}}, "single line"),
+        ({"toEndPoint": "sip:1@x.com", "callerName": 7}, "callerName must be a string"),
+        ({"toEndPoint": "+15551234567", "callerId": "+15550000000"}, "does not support callerId"),
+        ({"toEndPoint": "sip:1@x.com", "extension": "123"}, "does not support extension"),
+        (
+            {"toEndPoint": "sip:1@x.com", "extension": "1", "waitBeforeExtensionDialSec": 2},
+            "does not support extension, waitBeforeExtensionDialSec",
+        ),
+    ],
+)
+async def test_call_transfer_refuses_bad_settings_before_calling(settings, expected):
+    transport, connection, target = _in_a_call()
+    assert expected in await transport.sip_call_transfer(settings)
+    connection.consult_connection.assert_not_called()
+    connection.flush_tx.assert_not_called()
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_that_cannot_be_placed_leaves_the_callers_call_alone():
+    transport, connection, target = _in_a_call()
+    target.dial = AsyncMock(side_effect=ValueError("display_name must not be empty"))
+
+    error = await transport.sip_call_transfer({"toEndPoint": "sip:9196@x.com", "callerName": ""})
+
+    assert "display_name" in error
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_not_awaited()
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_bridges_the_two_calls_when_the_target_answers():
+    transport, connection, target = await _started_call_transfer()
+
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+
+    target.wait_established.assert_awaited_once()
+    connection.bridge.assert_awaited_once_with(target)
+    assert transport._transfer.bridged
+    connection.hangup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event, data",
+    [
+        ("_on_transfer_target_failed", {"sessionId": "8", "message": "call failed: 486 Busy Here"}),
+        ("_on_transfer_target_closed", {**TARGET_PAYLOAD, "reason": "603 Decline"}),
+    ],
+)
+async def test_call_transfer_to_a_target_that_is_not_reached_ends_the_callers_call(event, data):
+    transport, connection, target = await _started_call_transfer()
+
+    await getattr(transport, event)(target, data)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert transport._transfer is None
+    # The target's call reports its end a second way; that is no second failure.
+    await transport._on_transfer_target_closed(target, TARGET_PAYLOAD)
+    connection.hangup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_that_cannot_be_bridged_ends_both_calls():
+    transport, connection, target = await _started_call_transfer()
+    connection.bridge = AsyncMock(side_effect=RuntimeError("a call's audio has not started"))
+
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_bridged_call_ends_when_the_target_hangs_up():
+    transport, connection, target = await _bridged_call_transfer()
+
+    await transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": "bye"})
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridged", [False, True])
+async def test_the_caller_hanging_up_ends_the_targets_call(bridged):
+    if bridged:
+        transport, connection, target = await _bridged_call_transfer()
+    else:
+        transport, connection, target = await _started_call_transfer()
+
+    await transport._on_call_closed(connection, {**IN_PAYLOAD, "sessionId": "7"})
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_not_awaited()  # the caller's call is already gone
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_leaving_ends_a_call_transfer_in_progress():
+    transport, connection, target = await _bridged_call_transfer()
+
+    await transport._before_leave()
+
+    target.disconnect.assert_awaited_once()
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_the_bot_neither_speaks_into_nor_hears_a_call_transfer():
+    from pipecat.transports.sip.transport import AUDIO_IN_DISCARD_BYTES, SIPInputTransport
+
+    transport, connection, target = await _started_call_transfer()
+    target.read_audio = Mock(return_value=b"")
+
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=8000))
+    connection.write_audio = Mock(side_effect=lambda audio: len(audio))
+    frame = OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=8000, num_channels=1)
+    assert await output.write_audio_frame(frame) is True
+    connection.write_audio.assert_not_called()
+
+    input_transport = SIPInputTransport(transport, connection, transport._params)
+    input_transport._streaming = True
+    input_transport._sample_rate = 8000
+    input_transport.push_audio_frame = AsyncMock()
+    connection.read_audio = Mock(side_effect=[b"\x01\x00" * 80, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+    input_transport.push_audio_frame.assert_not_awaited()
+    connection.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
+    target.read_audio.assert_called_with(AUDIO_IN_DISCARD_BYTES)
+
+
+@pytest.mark.asyncio
+async def test_a_queued_call_transfer_starts_after_the_speech_before_it_is_sent():
+    transport, connection, target = _in_a_call()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    order = []
+    # Two polls find speech still waiting to be sent, the third finds none.
+    buffered = iter([320, 160, 0])
+
+    def audio_info():
+        left = next(buffered)
+        order.append(f"buffered {left}")
+        return tx_info(tx_buffered=left)
+
+    connection.audio_info = Mock(side_effect=audio_info)
+    target.dial = AsyncMock(side_effect=lambda *args, **kwargs: order.append("dial"))
+
+    await output.write_transport_frame(
+        SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"})
+    )
+
+    assert order == ["buffered 320", "buffered 160", "buffered 0", "dial"]
+    assert transport._transfer is not None
+
+
+@pytest.mark.asyncio
+async def test_a_queued_call_transfer_that_cannot_start_is_an_error():
+    transport, connection, target = _in_a_call()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output.push_error = AsyncMock()
+    connection.audio_info = Mock(return_value=None)
+
+    await output.write_transport_frame(SIPCallTransferFrame(settings={"toEndPoint": "9196"}))
+
+    error = output.push_error.await_args.args[0]
+    assert error.startswith("Unable to transfer SIP call: toEndPoint: 9196 must start with")
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_a_queued_call_transfer_does_not_wait_for_a_call_that_stopped_sending():
+    transport, connection, target = _in_a_call()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    # Audio is left in the buffer, but the call no longer sends: no waiting.
+    connection.audio_info = Mock(return_value=tx_info(tx_buffered=320, tx_ready=False))
+
+    await output.write_transport_frame(
+        SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"})
+    )
+
+    connection.audio_info.assert_called_once()
+    target.dial.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ring_tone_is_two_seconds_on_and_four_off():
+    from pipecat.transports.sip.transport import _RingToneMixer
+
+    mixer = _RingToneMixer()
+    await mixer.start(8000)
+    second = bytes(2 * 8000)
+    heard = [np.frombuffer(await mixer.mix(second), dtype=np.int16) for _ in range(7)]
+
+    assert [bool(np.abs(each).max() > 1000) for each in heard] == [True, True] + [False] * 4 + [
+        True
+    ]
+    # The tone is 440 Hz and 480 Hz, and nothing else.
+    spectrum = np.abs(np.fft.rfft(heard[0]))
+    assert sorted(int(i) for i in np.argsort(spectrum)[-2:]) == [440, 480]
+    # A chunk that crosses the end of a cycle carries on with the next one.
+    await mixer.start(8000)
+    await mixer.mix(bytes(2 * 8000 * 6 - 160))
+    assert len(await mixer.mix(bytes(320))) == 320
+
+
+@pytest.mark.asyncio
+async def test_set_hold_music_plays_a_ring_tone_only_when_asked_and_no_mixer_is_set():
+    from pipecat.transports.sip.transport import _RingToneMixer
+
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output._sample_rate = 8000
+    connection.flush_tx = Mock()
+    played = []
+
+    async def play(mixer=None):
+        played.append(mixer)
+        await asyncio.sleep(3600)
+
+    output._send_hold_music = play
+    output.create_task = lambda coroutine: asyncio.ensure_future(coroutine)
+    output.cancel_task = AsyncMock(side_effect=lambda task: task.cancel())
+
+    # An attended transfer with no hold_mixer leaves the caller in silence.
+    await output.set_hold_music(True)
+    assert output._hold_music_task is None
+
+    await output.set_hold_music(True, or_ring_tone=True)
+    await asyncio.sleep(0)
+    assert isinstance(played[0], _RingToneMixer)
+    await output.set_hold_music(False)
+    assert output._hold_music_task is None
+
+    # With a hold_mixer the caller hears it, not the ring tone.
+    output._hold_mixer = _ToneMixer()
+    output._hold_mixer_started = True
+    await output.set_hold_music(True, or_ring_tone=True)
+    await asyncio.sleep(0)
+    assert played[1] is output._hold_mixer
+    await output.set_hold_music(False)
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_plays_to_the_caller_only_while_the_target_rings():
+    transport, connection, target = _in_a_call()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    sound = transport._output.set_hold_music
+
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    sound.assert_awaited_once_with(True, or_ring_tone=True)
+
+    order = []
+    sound.side_effect = lambda playing, **kwargs: order.append(f"sound {playing}")
+    connection.bridge = AsyncMock(side_effect=lambda other: order.append("bridge"))
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    assert order == ["sound False", "bridge"]
+
+    # Once bridged there is no sound left to stop.
+    await transport._on_transfer_target_closed(target, TARGET_PAYLOAD)
+    assert order == ["sound False", "bridge"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cannot be placed", "target fails", "caller hangs up"])
+async def test_call_transfer_stops_the_sound_when_the_target_is_not_reached(outcome):
+    transport, connection, target = _in_a_call()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    sound = transport._output.set_hold_music
+    if outcome == "cannot be placed":
+        target.dial = AsyncMock(side_effect=RuntimeError("not connected"))
+        assert "not connected" in await transport.sip_call_transfer({"toEndPoint": "sip:1@x.com"})
+    else:
+        assert await transport.sip_call_transfer({"toEndPoint": "sip:1@x.com"}) is None
+        if outcome == "target fails":
+            await transport._on_transfer_target_failed(target, {"message": "486 Busy Here"})
+        else:
+            await transport._on_call_closed(connection, {**IN_PAYLOAD, "sessionId": "7"})
+
+    assert [call.args[0] for call in sound.await_args_list] == [True, False]
+
+
+async def _reported(transport, action):
+    """The call transfer and call-end events an action makes the transport fire."""
+    events = record_events(transport, CALL_TRANSFER_EVENTS)
+    await action
+    await settle()
+    return [(name, args[0]) for name, args in events]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_each_stage_and_the_bots_call_as_ended():
+    transport, connection, target = _in_a_call()
+    participant = {"id": "7", "info": {"userName": "Bob"}}
+    stopped = {k: v for k, v in CALLER_PAYLOAD.items() if k != "direction"}
+
+    start = transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"})
+    assert await _reported(transport, start) == [("on_call_transfer_initiated", TRANSFER)]
+
+    # Bridged: the bot's call is reported as ended, the way Daily reports it.
+    answered = transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    assert await _reported(transport, answered) == [
+        ("on_dialin_stopped", {**stopped, "reason": "transferred"}),
+        ("on_participant_left", participant),
+        ("on_client_disconnected", participant),
+        ("on_call_transfer_answered", TRANSFER),
+    ]
+
+    closed = transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": "bye"})
+    assert await _reported(transport, closed) == [
+        (
+            "on_call_transfer_completed",
+            {**TRANSFER, "completeStatus": "completed", "endedBy": "target"},
+        )
+    ]
+
+    # The caller's call closing afterwards is not a second end of the bot's call.
+    caller_closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert await _reported(transport, caller_closed) == []
+    # The next call on the transport is reported in full again.
+    next_closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert [name for name, _ in await _reported(transport, next_closed)] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_a_call_the_bot_placed_as_a_stopped_dialout():
+    transport, connection, target = _in_a_call()
+    transport._dial_in_session_id, transport._dial_out_session_id = "", "7"
+    connection.call_data = Mock(return_value={**OUT_PAYLOAD, "established": True})
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+
+    answered = transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    events = await _reported(transport, answered)
+
+    assert events[0][0] == "on_dialout_stopped"
+    assert events[0][1]["reason"] == "transferred"
+    assert events[0][1]["sessionId"] == "7"
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_who_ended_the_bridged_call():
+    transport, connection, target = await _bridged_call_transfer()
+    closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert await _reported(transport, closed) == [
+        (
+            "on_call_transfer_completed",
+            {**TRANSFER, "completeStatus": "completed", "endedBy": "caller"},
+        )
+    ]
+
+    transport, connection, target = await _bridged_call_transfer()
+    assert await _reported(transport, transport._before_leave()) == [
+        (
+            "on_call_transfer_completed",
+            {**TRANSFER, "completeStatus": "completed", "endedBy": "application"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_a_target_that_is_not_reached_as_failed():
+    transport, connection, target = await _started_call_transfer()
+    busy = {
+        "sessionId": "8",
+        "error": "CallBusy",
+        "message": "call failed: 486 Busy Here",
+        "sipStatusCode": 486,
+        "sipReasonPhrase": "Busy Here",
+    }
+
+    failed = await _reported(transport, transport._on_transfer_target_failed(target, busy))
+
+    assert failed == [
+        (
+            "on_call_transfer_completed",
+            {
+                **TRANSFER,
+                "completeStatus": "failed",
+                "errorMsg": "call failed: 486 Busy Here",
+                "sipStatusCode": 486,
+                "sipReasonPhrase": "Busy Here",
+            },
+        )
+    ]
+    # The caller's call, which the failure ended, is then reported as any call's end is.
+    closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    assert [name for name, _ in await _reported(transport, closed)] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_reports_a_caller_who_hangs_up_while_the_target_rings():
+    transport, connection, target = await _started_call_transfer()
+
+    closed = transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    events = await _reported(transport, closed)
+
+    assert events[0] == (
+        "on_call_transfer_completed",
+        {**TRANSFER, "completeStatus": "failed", "errorMsg": "the caller hung up"},
+    )
+    assert [name for name, _ in events[1:]] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_that_cannot_be_placed_reports_nothing():
+    transport, connection, target = _in_a_call()
+    target.dial = AsyncMock(side_effect=RuntimeError("not connected"))
+    start = transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"})
+    assert await _reported(transport, start) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason, status, phrase",
+    [
+        ('486 Busy Here,Q.850;cause=17;text="USER_BUSY"', 486, "Busy Here"),
+        ("call failed: 603 Decline", 603, "Decline"),
+        ("Connection refused", None, None),
+        ("rejected after 2 s", None, None),
+    ],
+)
+async def test_call_transfer_reads_the_sip_status_from_the_targets_close_reason(
+    reason, status, phrase
+):
+    transport, connection, target = await _started_call_transfer()
+    closed = transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": reason})
+    completed = (await _reported(transport, closed))[0][1]
+    assert completed["errorMsg"] == reason
+    assert completed.get("sipStatusCode") == status
+    assert completed.get("sipReasonPhrase") == phrase
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_returns_to_the_caller_on_failure_when_asked():
+    transport, connection, target = await _started_call_transfer(returnOnFailure=True)
+    transport._output = Mock(set_hold_music=AsyncMock())
+
+    failed = transport._on_transfer_target_failed(target, {"message": "call failed: 603 Decline"})
+    events = await _reported(transport, failed)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_not_awaited()
+    transport._output.set_hold_music.assert_awaited_once_with(False, or_ring_tone=True)
+    assert transport._transfer is None  # the bot hears and speaks to the caller again
+    assert events == [
+        (
+            "on_call_transfer_completed",
+            {
+                **TRANSFER,
+                "completeStatus": "failed",
+                "errorMsg": "call failed: 603 Decline",
+                "sipStatusCode": 603,
+                "sipReasonPhrase": "Decline",
+            },
+        )
+    ]
+    # The bot can transfer the caller again.
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_refuses_a_return_on_failure_that_is_not_a_boolean():
+    transport, connection, target = _in_a_call()
+    error = await transport.sip_call_transfer(
+        {"toEndPoint": "sip:1@x.com", "returnOnFailure": "yes"}
+    )
+    assert error == "returnOnFailure must be true or false"
+
+
+@pytest.mark.asyncio
+async def test_bridged_call_forwards_dtmf_both_ways_and_keeps_it_from_the_bot():
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_dtmf_event"])
+
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    target.send_dtmf.assert_awaited_once_with("5")
+
+    await transport._on_transfer_target_dtmf(
+        target, SimpleNamespace(digit="#", duration_ms=100), "8"
+    )
+    connection.send_dtmf.assert_awaited_once_with("#")
+
+    await settle()
+    assert events == []
+    transport._input.push_frame.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_digits_pressed_while_the_target_rings_go_nowhere():
+    transport, connection, target = await _started_call_transfer()
+
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    await transport._on_transfer_target_dtmf(
+        target, SimpleNamespace(digit="#", duration_ms=100), "8"
+    )
+
+    target.send_dtmf.assert_not_awaited()
+    connection.send_dtmf.assert_not_awaited()
+    transport._input.push_frame.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_digits_keep_their_order():
+    transport, connection, target = await _bridged_call_transfer()
+    sent = []
+
+    async def slow_send(digit):
+        # The first digit takes longest to send.
+        await asyncio.sleep(0.03 if digit == "1" else 0)
+        sent.append(digit)
+
+    target.send_dtmf = AsyncMock(side_effect=slow_send)
+    await asyncio.gather(
+        *(
+            transport._on_dtmf(connection, SimpleNamespace(digit=d, duration_ms=100), "7")
+            for d in "123"
+        )
+    )
+    assert sent == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_a_digit_that_cannot_be_forwarded_does_not_end_the_bridged_call():
+    transport, connection, target = await _bridged_call_transfer()
+    target.send_dtmf = AsyncMock(side_effect=RuntimeError("no active call"))
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    assert transport._transfer.bridged
+
+
+def test_params_limit_a_transferred_call_to_two_hours_by_default():
+    assert SIPParams().call_transfer_max_secs == 7200.0
+    assert SIPParams(call_transfer_max_secs=None).call_transfer_max_secs is None
+
+
+@pytest.mark.asyncio
+async def test_bridged_call_ends_at_its_time_limit():
+    transport, connection, target = _in_a_call(call_transfer_max_secs=0.05)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    events = record_events(transport, ["on_call_transfer_completed"])
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    connection.hangup.assert_not_awaited()
+
+    await asyncio.sleep(0.15)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[0][1][0]["endedBy"] == "time_limit"
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_the_time_limit_counts_from_the_answer_and_is_dropped_with_the_call():
+    transport, connection, target = _in_a_call(call_transfer_max_secs=0.05)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    transfer = transport._transfer
+    # A target that rings longer than the limit is not ended by it.
+    await asyncio.sleep(0.1)
+    assert transport._transfer is transfer and transfer.limit is None
+
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    await transport._on_transfer_target_closed(target, TARGET_PAYLOAD)
+    assert transfer.limit.cancelled()
+    await asyncio.sleep(0.1)
+    connection.hangup.assert_awaited_once()  # by the target's hang-up alone
+
+
+@pytest.mark.asyncio
+async def test_no_time_limit_when_the_params_set_none():
+    transport, connection, target = _in_a_call(call_transfer_max_secs=None)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    assert transport._transfer.limit is None
+
+
+@pytest.mark.asyncio
+async def test_end_call_transfer_hangs_both_calls_up():
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_call_transfer_completed"])
+
+    assert await transport.sip_end_call_transfer() is None
+    await settle()
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[0][1][0] == {**TRANSFER, "completeStatus": "completed", "endedBy": "application"}
+    assert await transport.sip_end_call_transfer() == "no call transfer is in progress"
+
+
+@pytest.mark.asyncio
+async def test_end_call_transfer_calls_off_a_transfer_whose_target_still_rings():
+    # Even one that would return the bot to the caller on failure.
+    transport, connection, target = await _started_call_transfer(returnOnFailure=True)
+    events = record_events(transport, ["on_call_transfer_completed"])
+
+    assert await transport.sip_end_call_transfer() is None
+    await settle()
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[0][1][0]["completeStatus"] == "failed"
+    assert events[0][1][0]["errorMsg"] == "the application ended the transfer"
+
+
+#
+# A transferred call outlives the pipeline
+#
+
+
+@pytest.fixture
+def no_carried_calls():
+    from pipecat.transports.sip import transport as sip_transport
+
+    sip_transport._CARRIED.clear()
+    yield sip_transport._CARRIED
+    sip_transport._CARRIED.clear()
+
+
+def _processors(transport, connection):
+    from pipecat.transports.sip.transport import SIPInputTransport
+
+    return (
+        SIPInputTransport(transport, connection, transport._params),
+        SIPOutputTransport(transport, connection, transport._params),
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_pipelines_end_leaves_a_bridged_call_up(no_carried_calls):
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_before_leave", "on_call_transfer_completed"])
+    input_transport, output = _processors(transport, connection)
+
+    # Each processor shuts down twice: when the pipeline stops and when it is cleaned up.
+    for processor in (input_transport, output, input_transport, output):
+        await processor._teardown()
+
+    connection.disconnect.assert_not_awaited()
+    connection.hangup.assert_not_awaited()
+    target.disconnect.assert_not_awaited()
+    assert transport._transfer.bridged and transport in no_carried_calls
+    assert events == []
+
+    waiting = asyncio.ensure_future(wait_for_call_transfers())
+    await settle()
+    assert not waiting.done()
+
+    # The target hangs up: the call is over and the transport lets go of the connection.
+    await transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": "bye"})
+    await asyncio.wait_for(waiting, 1)
+
+    connection.hangup.assert_awaited_once()
+    assert connection.disconnect.await_count == 2  # once for each processor
+    assert [name for name, _ in events] == ["on_call_transfer_completed", "on_before_leave"]
+    assert not no_carried_calls and transport._carrying is None
+
+    # What the pipeline's cleanup does afterwards changes nothing.
+    await output._teardown()
+    assert [name for name, _ in events] == ["on_call_transfer_completed", "on_before_leave"]
+
+
+@pytest.mark.asyncio
+async def test_the_pipelines_end_ends_a_transfer_whose_target_still_rings(no_carried_calls):
+    transport, connection, target = await _started_call_transfer()
+    events = record_events(transport, ["on_call_transfer_completed"])
+    input_transport, output = _processors(transport, connection)
+
+    await input_transport._teardown()
+    await output._teardown()
+    await settle()
+
+    target.disconnect.assert_awaited_once()
+    assert connection.disconnect.await_count == 2
+    assert events[0][1][0]["completeStatus"] == "failed"
+    assert not no_carried_calls
+
+
+@pytest.mark.asyncio
+async def test_wait_for_call_transfers_returns_at_once_with_nothing_to_wait_for(no_carried_calls):
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    await asyncio.wait_for(wait_for_call_transfers(), 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["signal", "cancel"])
+async def test_a_stop_hangs_both_parties_of_a_carried_call_up(no_carried_calls, stop):
+    import os
+    import signal
+
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_call_transfer_completed"])
+    input_transport, output = _processors(transport, connection)
+    await input_transport._teardown()
+    await output._teardown()
+
+    waiting = asyncio.ensure_future(wait_for_call_transfers())
+    await settle()
+    if stop == "signal":
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(waiting, 1)
+    else:
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 1)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert connection.disconnect.await_count == 2
+    await settle()
+    assert events[0][1][0] == {**TRANSFER, "completeStatus": "completed", "endedBy": "shutdown"}
+    assert not no_carried_calls
+    # The signal handlers are the process's own again.
+    assert asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM) is False
+
+
+@pytest.mark.asyncio
+async def test_a_carried_call_still_ends_at_its_time_limit(no_carried_calls):
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    transport, connection, target = _in_a_call(call_transfer_max_secs=0.1)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    input_transport, output = _processors(transport, connection)
+    await input_transport._teardown()
+    await output._teardown()
+
+    await asyncio.wait_for(wait_for_call_transfers(), 1)
+
+    connection.hangup.assert_awaited_once()
+    assert connection.disconnect.await_count == 2
+
+
+#
+# A steered attended transfer completed by bridging
+#
+
+
+async def _answered_steered_transfer():
+    transport, connection, consult, events = await _started_transfer()
+    connection.bridge = AsyncMock()
+    connection.hangup = AsyncMock()
+    connection.call_data = Mock(return_value={**CALLER_PAYLOAD, "established": True})
+    consult.send_dtmf = AsyncMock()
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    return transport, connection, consult
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_by_bridge_connects_the_calls_in_the_transport():
+    transport, connection, consult = await _answered_steered_transfer()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    await transport.sip_brief_attended_transfer()
+    events = record_events(transport, CALL_TRANSFER_EVENTS + ["on_attended_transfer_failed"])
+
+    assert await transport.sip_complete_attended_transfer(bridge=True) is None
+    await settle()
+
+    connection.bridge.assert_awaited_once_with(consult)
+    connection.attended_transfer.assert_not_awaited()  # no REFER
+    consult.disconnect.assert_not_awaited()  # the target's call stays up
+    assert transport._output.set_hold_music.await_args_list[-1].args == (False,)
+    # The steered transfer is over and the transport carries a bridged call.
+    assert transport._agent is None and transport._media_connection() is connection
+    assert transport._transfer.bridged and transport._transfer.target is consult
+    assert [name for name, _ in events] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+        "on_call_transfer_answered",
+    ]
+    assert events[0][1][0]["reason"] == "transferred"
+    assert events[3][1][0] == TRANSFER
+
+    # From here it is a bridged call like any other.
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    consult.send_dtmf.assert_awaited_once_with("5")
+    await transport._on_transfer_target_closed(consult, {**AGENT_PAYLOAD, "reason": "bye"})
+    await settle()
+    consult.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[-1] == (
+        "on_call_transfer_completed",
+        ({**TRANSFER, "completeStatus": "completed", "endedBy": "target"},),
+    )
+    assert "on_attended_transfer_failed" not in [name for name, _ in events]
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_by_bridge_that_fails_returns_to_the_caller():
+    transport, connection, consult = await _answered_steered_transfer()
+    connection.bridge = AsyncMock(side_effect=RuntimeError("the calls cannot be converted"))
+    await transport.sip_brief_attended_transfer()
+
+    error = await transport.sip_complete_attended_transfer(bridge=True)
+
+    assert "cannot be converted" in error
+    consult.disconnect.assert_awaited_once()
+    connection.resume.assert_not_awaited()  # the caller was never put on hold
+    assert transport._transfer is None and transport._agent is None
+    assert transport._media_connection() is connection
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_by_bridge_needs_an_answered_target():
+    transport, connection, consult, events = await _started_transfer()
+    connection.bridge = AsyncMock()
+    error = await transport.sip_complete_attended_transfer(bridge=True)
+    assert error == "the transfer target has not answered"
+    connection.bridge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_slipping_bridge_is_logged_and_not_reported():
+    from loguru import logger
+
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_dialin_warning", "on_dialout_warning"])
+    lines = []
+    sink = logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    slipped = SimpleNamespace(direction="bridge", message="bridge: audio slipped (4 frames)")
+    starved = SimpleNamespace(direction="tx", message="tx: the application is slow")
+    try:
+        await transport._on_audio_warning(connection, slipped, "in", "7")
+        await transport._on_transfer_target_audio_warning(target, slipped, "out", "8")
+        await transport._on_transfer_target_audio_warning(target, starved, "out", "8")
+        await settle()
+    finally:
+        logger.remove(sink)
+
+    assert events == []
+    assert len(lines) == 2 and all("audio slipped (4 frames)" in line for line in lines)
+
+    # Any other warning on the bot's own call is reported as before.
+    await transport._on_audio_warning(connection, starved, "in", "7")
+    await settle()
+    assert [name for name, _ in events] == ["on_dialin_warning"]
+
+
+@pytest.mark.asyncio
+async def test_a_target_reported_as_answered_twice_at_once_is_bridged_once():
+    transport, connection, target = await _started_call_transfer()
+    events = record_events(transport, ["on_call_transfer_answered"])
+    setting_up = asyncio.Event()
+    target.wait_established = AsyncMock(side_effect=setting_up.wait)
+
+    first = asyncio.ensure_future(transport._on_transfer_target_answered(target, TARGET_PAYLOAD))
+    second = asyncio.ensure_future(transport._on_transfer_target_answered(target, TARGET_PAYLOAD))
+    await settle()
+    setting_up.set()
+    await asyncio.gather(first, second)
+    await settle()
+
+    connection.bridge.assert_awaited_once_with(target)
+    assert len(events) == 1
+
+
+#
+# Races in a call transfer
+#
+
+
+async def _completions(transport, connection, target, *actions):
+    """Run actions at once; return the completed events and settle."""
+    events = record_events(transport, ["on_call_transfer_completed"])
+    await asyncio.gather(*actions)
+    await settle()
+    return [args[0] for _, args in events]
+
+
+@pytest.mark.asyncio
+async def test_the_caller_hanging_up_while_the_bridge_is_set_up_ends_the_transfer_once():
+    transport, connection, target = await _started_call_transfer()
+    setting_up = asyncio.Event()
+    target.wait_established = AsyncMock(side_effect=setting_up.wait)
+    events = record_events(transport, CALL_TRANSFER_EVENTS)
+
+    answering = asyncio.ensure_future(
+        transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    )
+    await settle()
+    await transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    setting_up.set()
+    await answering
+    await settle()
+
+    connection.bridge.assert_not_awaited()  # the caller's call is gone
+    names = [name for name, _ in events]
+    assert names.count("on_call_transfer_completed") == 1
+    assert "on_call_transfer_answered" not in names
+    assert names.count("on_dialin_stopped") == 1
+    target.disconnect.assert_awaited_once()
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_a_target_that_answers_and_hangs_up_at_once_fails_the_transfer_once():
+    transport, connection, target = await _started_call_transfer()
+    setting_up = asyncio.Event()
+    target.wait_established = AsyncMock(side_effect=setting_up.wait)
+
+    answering = asyncio.ensure_future(
+        transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    )
+    await settle()
+    completed = await _completions(
+        transport,
+        connection,
+        target,
+        transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": "bye"}),
+    )
+    setting_up.set()
+    await answering
+    await settle()
+
+    assert [c["completeStatus"] for c in completed] == ["failed"]
+    connection.bridge.assert_not_awaited()  # nothing is left to bridge
+    connection.hangup.assert_awaited_once()
+    assert transport._transfer is None and not transport._call_end_reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["target hangs up", "caller hangs up", "time limit", "leave"])
+async def test_a_bridged_call_ended_two_ways_at_once_completes_once(other):
+    transport, connection, target = await _bridged_call_transfer()
+    transfer = transport._transfer
+    second = {
+        "target hangs up": lambda: transport._on_transfer_target_closed(target, TARGET_PAYLOAD),
+        "caller hangs up": lambda: transport._on_call_closed(
+            connection, {**CALLER_PAYLOAD, "established": True}
+        ),
+        "time limit": lambda: transport._end_call_transfer(
+            transfer, hang_up_caller=True, ended_by="time_limit"
+        ),
+        "leave": lambda: transport._before_leave(),
+    }[other]
+
+    completed = await _completions(
+        transport, connection, target, transport.sip_end_call_transfer(), second()
+    )
+
+    assert len(completed) == 1 and completed[0]["completeStatus"] == "completed"
+    target.disconnect.assert_awaited_once()
+    assert transport._transfer is None and transfer.over.is_set()

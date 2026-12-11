@@ -1112,6 +1112,7 @@ def _setup_unified_start_route(
             async def _bot_then_cleanup():
                 try:
                     await bot_coro
+                    await _wait_for_sip_call_transfers()
                 finally:
                     await _delete_provisioned_client()
 
@@ -1950,6 +1951,18 @@ async def _run_daily_direct(args: argparse.Namespace):
         await bot_module.bot(runner_args)
 
 
+async def _wait_for_sip_call_transfers():
+    """Stay up for a call the bot transferred, which lives in this process.
+
+    Such a call is still on the bot's SIP account after the bot's pipeline
+    has ended; see :func:`pipecat.transports.sip.transport.wait_for_call_transfers`.
+    """
+    # A bot that never loaded the SIP transport has transferred nothing.
+    transport = sys.modules.get("pipecat.transports.sip.transport")
+    if transport is not None:
+        await transport.wait_for_call_transfers()
+
+
 async def _run_sip(args: argparse.Namespace):
     """Run a bot with the SIP transport immediately (no FastAPI server).
 
@@ -1997,6 +2010,7 @@ async def _run_sip(args: argparse.Namespace):
 
         try:
             await bot_module.bot(runner_args)
+            await _wait_for_sip_call_transfers()
         finally:
             await cleanup(session, config)
 
