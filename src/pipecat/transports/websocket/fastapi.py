@@ -304,6 +304,7 @@ class FastAPIWebsocketInputTransport(BaseInputTransport):
         self._client = client
         self._params = params
         self._receive_task = None
+        self._drain_task = None
         self._monitor_websocket_task = None
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -354,9 +355,12 @@ class FastAPIWebsocketInputTransport(BaseInputTransport):
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
+        if self._drain_task:
+            await self.cancel_task(self._drain_task)
+            self._drain_task = None
 
     async def _teardown(self):
-        """Cancel the receive/monitor tasks and disconnect the client.
+        """Cancel the receive/drain/monitor tasks and disconnect the client.
 
         Idempotent and shared by ``stop()``, ``cancel()``, and ``cleanup()`` so
         the independent receive loop is always stopped and the WebSocket always
@@ -368,11 +372,18 @@ class FastAPIWebsocketInputTransport(BaseInputTransport):
     async def stop(self, frame: EndFrame):
         """Stop the input transport and cleanup resources.
 
+        The WebSocket stays open until the output transport has played the
+        audio it still holds and handled the ``EndFrame`` itself. Until then
+        incoming messages are read and discarded, so the connection is never
+        left unread (see ``_drain_messages()``).
+
         Args:
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
         await self._teardown()
+        if not self._drain_task and self._client.is_connected and not self._client.is_closing:
+            self._drain_task = self.create_task(self._drain_messages())
 
     async def cancel(self, frame: CancelFrame):
         """Cancel the input transport and stop all processing.
@@ -408,6 +419,26 @@ class FastAPIWebsocketInputTransport(BaseInputTransport):
         # that is, we are not the ones disconnecting.
         if not self._client.is_closing:
             await self._client.trigger_client_disconnected()
+
+    async def _drain_messages(self):
+        """Read and discard incoming messages until the WebSocket closes.
+
+        Runs after the ``EndFrame`` while the output transport is still playing
+        queued audio. A peer such as a telephony media stream keeps sending
+        audio during that time. If nobody reads it, the ASGI server's receive
+        queue fills up and the server stops reading the socket, including the
+        replies to its own keepalive pings, and then closes the connection
+        with a keepalive ping timeout (20 to 40 seconds after the ``EndFrame``
+        with uvicorn's defaults), cutting off the rest of the bot's audio.
+
+        Ends when the WebSocket closes, or when ``cancel()`` or ``cleanup()``
+        cancel it.
+        """
+        try:
+            async for _ in self._client.receive():
+                pass
+        except Exception as e:
+            logger.debug(f"{self} exception draining data: {e.__class__.__name__} ({e})")
 
     async def _monitor_websocket(self, timeout: int):
         """Wait for ``timeout`` seconds, then trigger the client-timeout event if still open."""
