@@ -1501,6 +1501,98 @@ class _MockTokenStreamingPushTextWSTTSService(TTSService):
         self.create_task(_close(), name=f"mock_token_push_text_close_{ctx}")
 
 
+class _MockPacedPushTextWSTTSService(TTSService):
+    """Untimed TTS that speaks a turn as one paced stream, like DeepgramFluxTTSService.
+
+    Nothing marks where one request's audio ends and the next begins.
+    """
+
+    CHUNK = 0.1  # Seconds of audio per chunk, delivered every few milliseconds.
+
+    def __init__(self, chars_per_second: float, **kwargs):
+        super().__init__(
+            push_start_frame=True,
+            push_text_frames=True,
+            pause_frame_processing=True,
+            sample_rate=_SAMPLE_RATE,
+            **kwargs,
+        )
+        self._chars_per_second = chars_per_second
+        self._previous: asyncio.Task | None = None
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    def _after_previous(self, coroutine_fn):
+        previous = self._previous
+
+        async def run():
+            if previous:
+                await previous
+            await coroutine_fn()
+
+        self._previous = self.create_task(run())
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        chunks = round(len(text) / self._chars_per_second / self.CHUNK)
+
+        async def deliver():
+            for _ in range(chunks):
+                await asyncio.sleep(0.005)
+                await self.append_to_audio_context(
+                    context_id,
+                    TTSAudioRawFrame(
+                        audio=b"\x00\x00" * int(_SAMPLE_RATE * self.CHUNK),
+                        sample_rate=_SAMPLE_RATE,
+                        num_channels=1,
+                        context_id=context_id,
+                    ),
+                )
+
+        self._after_previous(deliver)
+        if False:
+            yield
+
+    async def flush_audio(self, context_id: str | None = None):
+        ctx = context_id or self.get_active_audio_context_id()
+
+        async def close():
+            await self.append_to_audio_context(ctx, TTSStoppedFrame(context_id=ctx))
+            await self.remove_audio_context(ctx)
+
+        self._after_previous(close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [TextAggregationMode.SENTENCE, TextAggregationMode.TOKEN])
+async def test_interrupted_reply_keeps_only_the_sentences_whose_audio_started(mode):
+    """Text without word timestamps reaches the context as its own audio starts."""
+    sentences = [
+        "This first sentence takes about four seconds of audio to say. ",
+        "The second sentence would only start playing after the first. ",
+        "And this third sentence would come after both of the others. ",
+    ]
+    context = LLMContext()
+    await run_test(
+        Pipeline(
+            [
+                _MockPacedPushTextWSTTSService(chars_per_second=15, text_aggregation_mode=mode),
+                LLMAssistantAggregator(context),
+            ]
+        ),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            *[LLMTextFrame(s) for s in sentences],
+            LLMFullResponseEndFrame(),
+            # About two seconds into the first sentence's audio.
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+        ],
+    )
+
+    assert context.messages == [{"role": "assistant", "content": sentences[0].strip()}]
+
+
 # ---------------------------------------------------------------------------
 # Tests: _force_complete_spoken_slots — TTSTextFrame emission for dropped timestamps
 # ---------------------------------------------------------------------------
