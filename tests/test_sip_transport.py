@@ -2209,3 +2209,77 @@ async def test_a_digit_that_cannot_be_forwarded_does_not_end_the_bridged_call():
     target.send_dtmf = AsyncMock(side_effect=RuntimeError("no active call"))
     await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
     assert transport._transfer.bridged
+
+
+def test_params_limit_a_transferred_call_to_two_hours_by_default():
+    assert SIPParams().call_transfer_max_secs == 7200.0
+    assert SIPParams(call_transfer_max_secs=None).call_transfer_max_secs is None
+
+
+@pytest.mark.asyncio
+async def test_bridged_call_ends_at_its_time_limit():
+    transport, connection, target = _in_a_call(call_transfer_max_secs=0.05)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    events = record_events(transport, ["on_call_transfer_completed"])
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    connection.hangup.assert_not_awaited()
+
+    await asyncio.sleep(0.15)
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[0][1][0]["endedBy"] == "time_limit"
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_the_time_limit_counts_from_the_answer_and_is_dropped_with_the_call():
+    transport, connection, target = _in_a_call(call_transfer_max_secs=0.05)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    transfer = transport._transfer
+    # A target that rings longer than the limit is not ended by it.
+    await asyncio.sleep(0.1)
+    assert transport._transfer is transfer and transfer.limit is None
+
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    await transport._on_transfer_target_closed(target, TARGET_PAYLOAD)
+    assert transfer.limit.cancelled()
+    await asyncio.sleep(0.1)
+    connection.hangup.assert_awaited_once()  # by the target's hang-up alone
+
+
+@pytest.mark.asyncio
+async def test_no_time_limit_when_the_params_set_none():
+    transport, connection, target = _in_a_call(call_transfer_max_secs=None)
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    assert transport._transfer.limit is None
+
+
+@pytest.mark.asyncio
+async def test_end_call_transfer_hangs_both_calls_up():
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_call_transfer_completed"])
+
+    assert await transport.sip_end_call_transfer() is None
+    await settle()
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[0][1][0] == {**TRANSFER, "completeStatus": "completed", "endedBy": "application"}
+    assert await transport.sip_end_call_transfer() == "no call transfer is in progress"
+
+
+@pytest.mark.asyncio
+async def test_end_call_transfer_calls_off_a_transfer_whose_target_still_rings():
+    # Even one that would return the bot to the caller on failure.
+    transport, connection, target = await _started_call_transfer(returnOnFailure=True)
+    events = record_events(transport, ["on_call_transfer_completed"])
+
+    assert await transport.sip_end_call_transfer() is None
+    await settle()
+
+    target.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[0][1][0]["completeStatus"] == "failed"
+    assert events[0][1][0]["errorMsg"] == "the application ended the transfer"

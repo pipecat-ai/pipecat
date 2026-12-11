@@ -357,6 +357,7 @@ class _CallTransfer:
             target is not reached; otherwise the caller's call ends.
         bridged: Whether the caller's call and the target's are bridged.
         digits: Held while one digit is forwarded, so digits keep their order.
+        limit: The timer that ends the bridged call at its time limit.
     """
 
     target: SIPConnection
@@ -364,6 +365,7 @@ class _CallTransfer:
     return_on_failure: bool = False
     bridged: bool = False
     digits: asyncio.Lock = field(default_factory=asyncio.Lock)
+    limit: asyncio.TimerHandle | None = None
 
 
 class SIPParams(TransportParams):
@@ -398,6 +400,12 @@ class SIPParams(TransportParams):
             transport's output sample rate and its sound is mono. With
             None the caller waits in silence in an attended transfer,
             and hears a ring tone in a call transfer.
+        call_transfer_max_secs: The longest a call transferred with
+            :meth:`SIPTransport.sip_call_transfer` may stay connected,
+            counted from the target's answer; both calls are then ended.
+            The transport carries such a call with the bot out of it, so
+            this bounds what a forgotten call can cost. None sets no
+            limit.
 
     ``audio_in_channels`` and ``audio_out_channels`` (1 or 2) are the
     pipeline's side of the call. The call's own channel count comes from
@@ -412,6 +420,7 @@ class SIPParams(TransportParams):
     trunk: str | None = None
     audio_out_10ms_chunks: int = 2
     hold_mixer: BaseAudioMixer | None = None
+    call_transfer_max_secs: float | None = 7200.0
 
 
 class SIPInputTransport(BaseInputTransport):
@@ -845,6 +854,7 @@ class SIPTransport(BaseTransport):
         # which the caller's call closing later must not report again.
         self._transfer: _CallTransfer | None = None
         self._call_end_reported = False
+        self._transfer_tasks: set = set()
 
         # The call's video geometry must match what the base sender
         # produces; align the (not yet connected) connection with the
@@ -1083,7 +1093,9 @@ class SIPTransport(BaseTransport):
         it works where :meth:`sip_refer` and :meth:`sip_attended_transfer`
         do not. From this call on the bot neither hears nor speaks to the
         caller. DTMF digits either party sends reach the other. The two
-        calls end together when either party hangs up.
+        calls end together when either party hangs up, when
+        :meth:`sip_end_call_transfer` is called, or at
+        :attr:`SIPParams.call_transfer_max_secs`.
 
         Returns once the call to the target is placed, before it is
         answered. While it rings the caller hears
@@ -1221,6 +1233,11 @@ class SIPTransport(BaseTransport):
         if self._transfer is not transfer:
             return
         transfer.bridged = True
+        max_secs = self._params.call_transfer_max_secs
+        if max_secs is not None:
+            transfer.limit = asyncio.get_running_loop().call_later(
+                max_secs, self._on_call_transfer_time_limit, transfer
+            )
         # The bot's part in the call is over, and is reported the way a
         # call's end is; the two calls themselves go on without it.
         self._call_end_reported = True
@@ -1245,6 +1262,42 @@ class SIPTransport(BaseTransport):
             await self._end_call_transfer(transfer, hang_up_caller=True, ended_by="target")
         else:
             await self._fail_call_transfer(transfer, data.get("reason", ""))
+
+    def _on_call_transfer_time_limit(self, transfer: _CallTransfer):
+        if self._transfer is not transfer:
+            return
+        logger.warning(
+            f"{self} ending a transferred call at its time limit of "
+            f"{self._params.call_transfer_max_secs} s (SIPParams.call_transfer_max_secs)"
+        )
+        self._transfer_tasks.add(
+            task := asyncio.ensure_future(
+                self._end_call_transfer(transfer, hang_up_caller=True, ended_by="time_limit")
+            )
+        )
+        task.add_done_callback(self._transfer_tasks.discard)
+
+    async def sip_end_call_transfer(self) -> str | None:
+        """End the call :meth:`sip_call_transfer` connected.
+
+        Hangs up both the caller and the target. The bot is out of such a
+        call, so this is how an application ends one itself; the call
+        also ends when either party hangs up, or at
+        :attr:`SIPParams.call_transfer_max_secs`. While the target still
+        rings, this calls the transfer off the same way.
+
+        Returns:
+            An error description, or None on success.
+        """
+        transfer = self._transfer
+        if transfer is None:
+            return "no call transfer is in progress"
+        if transfer.bridged:
+            await self._end_call_transfer(transfer, hang_up_caller=True, ended_by="application")
+        else:
+            transfer.return_on_failure = False
+            await self._fail_call_transfer(transfer, "the application ended the transfer")
+        return None
 
     async def _on_transfer_target_dtmf(self, connection, digit_event, session_id):
         transfer = self._transfer
@@ -1318,6 +1371,8 @@ class SIPTransport(BaseTransport):
         # Forget the transfer first: the events its teardown raises are
         # then no longer this transfer's.
         self._transfer = None
+        if transfer.limit is not None:
+            transfer.limit.cancel()
         if not transfer.bridged:
             await self._set_transfer_wait_sound(False)
         await self._teardown_consult(transfer.target)
