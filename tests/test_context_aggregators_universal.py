@@ -601,6 +601,78 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         resumed = max(i for i, f in enumerate(down) if isinstance(f, VADUserStartedSpeakingFrame))
         self.assertFalse(any(isinstance(f, InterruptionFrame) for f in down[resumed:]))
 
+    async def _resume_while_the_turn_is_written(self, *after: Frame) -> list[Frame]:
+        """Run a turn whose user speaks again while the turn is written to the context."""
+        user_aggregator = LLMUserAggregator(
+            LLMContext(),
+            params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy()],
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+                    ],
+                )
+            ),
+        )
+
+        resumed = False
+
+        @user_aggregator.event_handler("on_after_push_frame")
+        async def on_after_push_frame(aggregator, frame: Frame):
+            nonlocal resumed
+            if isinstance(frame, LLMContextUserTurnFrame) and not resumed:
+                resumed = True
+                await aggregator.queue_frame(VADUserStartedSpeakingFrame())
+                await asyncio.sleep(0.05)
+
+        down, _ = await run_test(
+            user_aggregator,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                TranscriptionFrame(text="Hi", user_id="", timestamp="now"),
+                SleepFrame(),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+                *after,
+            ],
+        )
+        self.assertTrue(resumed)
+        return down
+
+    async def test_speaking_again_while_the_turn_is_written_runs_no_answer(self):
+        """The interruption is already out, so an answer run now would answer the user mid-sentence."""
+        down = await self._resume_while_the_turn_is_written()
+
+        self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down))
+
+    async def test_speech_without_words_recovers_the_answer_withdrawn_while_written(self):
+        down = await self._resume_while_the_turn_is_written(
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+        )
+
+        answers = [f for f in down if isinstance(f, LLMContextFrame)]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(
+            answers[0].context.messages[-1],
+            {"role": "developer", "content": DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT},
+        )
+
+    async def test_new_words_answer_the_whole_turn_after_it_was_withdrawn(self):
+        down = await self._resume_while_the_turn_is_written(
+            TranscriptionFrame(text="there", user_id="", timestamp="now"),
+            SleepFrame(),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+        )
+
+        answers = [f for f in down if isinstance(f, LLMContextFrame)]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(
+            [m["content"] for m in answers[0].context.messages if m["role"] == "user"],
+            ["Hi", "there"],
+        )
+
     async def test_proposed_frames_produce_turn_frames_and_interruption(self):
         """A proposal leaves the decision here, so the aggregator emits."""
         context = LLMContext()

@@ -845,6 +845,12 @@ class LLMUserAggregator(LLMContextAggregator):
         # like an empty user turn that interrupted the bot.
         self._user_turn_answer_voided = False
 
+        # Set while _push_aggregation writes the turn. The user speaking again
+        # in that window withdraws the inference it was about to run: the
+        # interruption or cancel for it has already gone out.
+        self._writing_user_turn = False
+        self._user_turn_withdrawn = False
+
         self._user_turn_controller = UserTurnController(
             user_turn_strategies=user_turn_strategies,
             user_turn_strategies_params=self._params.user_turn_strategies_params,
@@ -1052,15 +1058,22 @@ class LLMUserAggregator(LLMContextAggregator):
         aggregation = self.aggregation_string()
         perception = self._perception
         content = f"{format_perception(perception)} {aggregation}" if perception else aggregation
-        await self.reset()
-        self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
-        await self.broadcast_frame(
-            LLMContextUserTurnFrame,
-            text=aggregation,
-            timestamp=self._user_turn_start_timestamp,
-            perception=perception,
-        )
-        if run_llm:
+        self._writing_user_turn = True
+        self._user_turn_withdrawn = False
+        try:
+            await self.reset()
+            self._context.add_message(
+                cast(LLMContextMessage, {"role": self.role, "content": content})
+            )
+            await self.broadcast_frame(
+                LLMContextUserTurnFrame,
+                text=aggregation,
+                timestamp=self._user_turn_start_timestamp,
+                perception=perception,
+            )
+        finally:
+            self._writing_user_turn = False
+        if run_llm and not self._user_turn_withdrawn:
             await self._run_llm()
 
         message = UserTurnMessageAddedMessage(
@@ -1567,13 +1580,20 @@ class LLMUserAggregator(LLMContextAggregator):
         if not params.inference_triggered:
             return
 
+        # Mid-write, the turn's inference hasn't run yet. Running it after the
+        # interruption or cancel below would answer the turn so far anyway.
+        writing = self._writing_user_turn
+        if writing:
+            self._user_turn_withdrawn = True
+
         # The user is still talking, so the answer started for the turn so far
         # is void. An interruption stops it wherever it got to. A turn that
         # doesn't interrupt the bot only withdraws a speculation.
         if params.enable_interruptions:
             await self.broadcast_interruption()
-            # An answer ran only if the turn's words were written for it.
-            self._user_turn_answer_voided = bool(self._full_user_turn_aggregation)
+            # An answer ran, or was withdrawn, only if the turn's words were
+            # written for it.
+            self._user_turn_answer_voided = writing or bool(self._full_user_turn_aggregation)
         else:
             await self.broadcast_frame(UserTurnResponseCancelFrame)
 
