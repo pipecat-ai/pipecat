@@ -240,6 +240,15 @@ SERVICE_CONFIGS = {
         "        ),\n"
         "    )\n"
     ),
+    "inference_net_llm": (
+        "InferenceNetLLMService(\n"
+        '        api_key=os.getenv("INFERENCE_API_KEY"),\n'
+        "        settings=InferenceNetLLMService.Settings(\n"
+        '            model=os.getenv("INFERENCE_MODEL"),\n'
+        '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "        ),\n"
+        "    )\n"
+    ),
     "mistral_llm": (
         "MistralLLMService(\n"
         '        api_key=os.environ["MISTRAL_API_KEY"],\n'
