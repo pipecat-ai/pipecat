@@ -473,8 +473,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         if not self._params.serializer:
             return False
 
-        payload = await self._params.serializer.serialize(frame)
-        if payload:
+        for payload in await self._params.serializer.serialize(frame):
             await self._session.send(payload)
 
         return True

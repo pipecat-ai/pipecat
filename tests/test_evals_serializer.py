@@ -221,16 +221,16 @@ class TestEvalSerializerSerialize(unittest.IsolatedAsyncioTestCase):
     async def test_rtvi_server_message_serialized_to_json(self):
         message = RTVI.BotLLMStartedMessage().model_dump()
         frame = OutputTransportMessageUrgentFrame(message=message)
-        payload = await self.serializer.serialize(frame)
+        [payload] = await self.serializer.serialize(frame)
         self.assertEqual(json.loads(payload)["type"], "bot-llm-started")
 
     async def test_non_rtvi_transport_message_dropped(self):
         frame = OutputTransportMessageUrgentFrame(message={"label": "other", "type": "x"})
-        self.assertIsNone(await self.serializer.serialize(frame))
+        self.assertEqual([], await self.serializer.serialize(frame))
 
     async def test_audio_frame_dropped(self):
         frame = OutputAudioRawFrame(audio=b"\x00\x00", sample_rate=16000, num_channels=1)
-        self.assertIsNone(await self.serializer.serialize(frame))
+        self.assertEqual([], await self.serializer.serialize(frame))
 
 
 class TestEvalClientSerializer(unittest.IsolatedAsyncioTestCase):
@@ -345,12 +345,13 @@ class TestEvalSerializerBotImages(unittest.IsolatedAsyncioTestCase):
         return OutputImageRawFrame(image=b"\x00" * 12, size=(2, 2), format="RGB")
 
     async def test_image_dropped_by_default(self):
-        self.assertIsNone(await EvalSerializer().serialize(self._image()))
+        self.assertEqual([], await EvalSerializer().serialize(self._image()))
 
     async def test_image_reported_when_captured(self):
         serializer = EvalSerializer()
         serializer.set_capture_images(True)
-        message = json.loads(await serializer.serialize(self._image()))
+        [payload] = await serializer.serialize(self._image())
+        message = json.loads(payload)
         self.assertEqual(message["type"], EVAL_BOT_IMAGE_TYPE)
         self.assertEqual(message["data"], {"width": 2, "height": 2, "format": "RGB"})
 

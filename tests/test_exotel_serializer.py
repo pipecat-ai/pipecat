@@ -30,13 +30,15 @@ class TestExotelSerializeWireFormat(unittest.IsolatedAsyncioTestCase):
         frame = OutputAudioRawFrame(
             audio=b"\x00\x00" * 160, sample_rate=SAMPLE_RATE, num_channels=1
         )
-        message = json.loads(await self.serializer.serialize(frame))
+        [payload] = await self.serializer.serialize(frame)
+        message = json.loads(payload)
         self.assertEqual(message["event"], "media")
         self.assertEqual(message["stream_sid"], STREAM_SID)
         self.assertIn("payload", message["media"])
 
     async def test_clear_event(self):
-        message = json.loads(await self.serializer.serialize(InterruptionFrame()))
+        [payload] = await self.serializer.serialize(InterruptionFrame())
+        message = json.loads(payload)
         self.assertEqual(message, {"event": "clear", "stream_sid": STREAM_SID})
 
 
@@ -51,7 +53,7 @@ class TestExotelDeserialize(unittest.IsolatedAsyncioTestCase):
 
     async def test_media_round_trip(self):
         audio = b"\x01\x02" * 160
-        outbound = await self.serializer.serialize(
+        [outbound] = await self.serializer.serialize(
             OutputAudioRawFrame(audio=audio, sample_rate=SAMPLE_RATE, num_channels=1)
         )
         frame = await self.serializer.deserialize(outbound)
