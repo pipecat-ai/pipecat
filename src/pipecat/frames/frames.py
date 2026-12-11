@@ -3052,6 +3052,21 @@ class UserWaitingFrame(SystemFrame):
 
 
 @dataclass
+class WaitForUserFrame(SystemFrame):
+    """Frame for starting to wait for the user to speak, when the bot speaks no turn first.
+
+    The user idle timer normally starts when the bot stops speaking. When a
+    conversation opens on the user's turn, such as a call with no greeting,
+    there is no bot turn to start it, so a caller who stays quiet would never
+    be noticed. This frame starts the wait instead: the user aggregator starts
+    the idle timer, or the waiting timer with background work in progress.
+    It does nothing while someone is speaking.
+    """
+
+    pass
+
+
+@dataclass
 class UserIdleTimeoutUpdateFrame(SystemFrame):
     """Frame for updating the user idle timeout at runtime.
 

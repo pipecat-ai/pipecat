@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     UserWaitingTimeoutUpdateFrame,
+    WaitForUserFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.utils.base_object import BaseObject
@@ -54,7 +55,9 @@ class UserIdleController(BaseObject):
     again, the usual answer to either event, starts it over, and so does a
     reply the LLM chose to leave unspoken, reported as an
     ``LLMMarkerResponseFrame`` of kind ``"silent"``. A handler that answers
-    with nothing starts it over by hand, with :meth:`wait_for_user`.
+    with nothing starts it over by hand, with :meth:`wait_for_user`. A
+    conversation that opens on the user's turn, with no bot turn before it,
+    starts the wait with a ``WaitForUserFrame``.
     Background work starting while the conversation is already quiet starts
     the waiting timer, and the last of it finishing hands over to the idle
     one.
@@ -186,6 +189,12 @@ class UserIdleController(BaseObject):
                     await self._cancel_timer()
             elif self._quiet and self._background_work:
                 await self._start_waiting_timer()
+            return
+
+        if isinstance(frame, WaitForUserFrame):
+            if self._quiet:
+                self._quiet_since = time.monotonic()
+                await self._start_after_bot_turn()
             return
 
         if isinstance(frame, BotStoppedSpeakingFrame):

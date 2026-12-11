@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
     UserTurnIdleFrame,
     UserWaitingFrame,
     UserWaitingTimeoutUpdateFrame,
+    WaitForUserFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -121,6 +122,47 @@ class TestUserIdleController(unittest.IsolatedAsyncioTestCase):
             idle_triggered = True
 
         # Wait without any frames
+        await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
+
+        self.assertFalse(idle_triggered)
+
+        await controller.cleanup()
+
+    async def test_wait_for_user_frame_starts_the_idle_timer(self):
+        """A conversation that opens on the user's turn starts the wait without a bot turn."""
+        controller = UserIdleController(user_idle_timeout=USER_IDLE_TIMEOUT)
+        await controller.setup(frame_processor_setup(self.task_manager))
+
+        idle_triggered = False
+
+        @controller.event_handler("on_user_turn_idle")
+        async def on_user_turn_idle(controller):
+            nonlocal idle_triggered
+            idle_triggered = True
+
+        await controller.process_frame(WaitForUserFrame())
+        self.assertTrue(controller.waiting_for_user)
+
+        await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
+
+        self.assertTrue(idle_triggered)
+
+        await controller.cleanup()
+
+    async def test_wait_for_user_frame_does_nothing_while_someone_speaks(self):
+        controller = UserIdleController(user_idle_timeout=USER_IDLE_TIMEOUT)
+        await controller.setup(frame_processor_setup(self.task_manager))
+
+        idle_triggered = False
+
+        @controller.event_handler("on_user_turn_idle")
+        async def on_user_turn_idle(controller):
+            nonlocal idle_triggered
+            idle_triggered = True
+
+        await controller.process_frame(BotStartedSpeakingFrame())
+        await controller.process_frame(WaitForUserFrame())
+
         await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
 
         self.assertFalse(idle_triggered)
@@ -1039,6 +1081,25 @@ class TestUserWaitingHosts(unittest.IsolatedAsyncioTestCase):
         (up,) = self._waiting_frames(received_up)
         self.assertGreaterEqual(down.quiet_secs, USER_WAITING_TIMEOUT)
         self.assertEqual(up.quiet_secs, down.quiet_secs)
+
+    async def test_the_user_aggregator_waits_for_the_user_on_wait_for_user_frame(self):
+        user, assistant = LLMContextAggregatorPair(
+            LLMContext(),
+            user_params=LLMUserAggregatorParams(user_idle_timeout=USER_IDLE_TIMEOUT),
+        )
+        events = []
+
+        @user.event_handler("on_user_turn_idle")
+        async def on_user_turn_idle(aggregator):
+            events.append("idle")
+
+        received_down, _ = await run_test(
+            Pipeline([user, assistant]),
+            frames_to_send=[WaitForUserFrame(), SleepFrame(USER_IDLE_TIMEOUT + 0.2)],
+        )
+
+        self.assertEqual(events, ["idle"])
+        self.assertEqual(len(self._idle_frames(received_down)), 1)
 
     async def test_the_user_aggregator_broadcasts_the_idle_frame(self):
         user, assistant = LLMContextAggregatorPair(
