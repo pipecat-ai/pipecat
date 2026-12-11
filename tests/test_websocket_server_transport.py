@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock
 
 import websockets
 
-from pipecat.frames.frames import EndFrame, Frame, OutputAudioRawFrame
+from pipecat.frames.frames import EndFrame, Frame, OutputAudioRawFrame, TextFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.serializers.base_serializer import FrameSerializer
@@ -50,12 +50,12 @@ def _free_port() -> int:
 class _RawAudioSerializer(FrameSerializer):
     """Serialize audio frames as their raw bytes and EndFrame as a marker."""
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         if isinstance(frame, OutputAudioRawFrame):
-            return frame.audio
+            return [frame.audio]
         if isinstance(frame, EndFrame):
-            return END_MARKER
-        return None
+            return [END_MARKER]
+        return []
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         return None
@@ -196,14 +196,14 @@ class _CoalescingSerializer(FrameSerializer):
         super().__init__()
         self._seen = 0
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Emit the accumulated block on every third audio frame."""
         if not isinstance(frame, OutputAudioRawFrame):
-            return None
+            return []
         self._seen += 1
         if self._seen % 3:
-            return None
-        return frame.audio * 3
+            return []
+        return [frame.audio * 3]
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Unused; only the output transport is exercised here."""
@@ -240,6 +240,16 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(written, [True] * 9)
         self.assertEqual(output._write_audio_sleep.await_count, 9)
         self.assertEqual(output._websocket.send.await_count, 3)
+
+    async def test_every_payload_of_a_list_is_sent_in_order(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=["first", b"second"])
+        output = self._make_output(serializer)
+
+        self.assertTrue(await output.write_frame(TextFrame("hello")))
+
+        sent = [call.args[0] for call in output._websocket.send.await_args_list]
+        self.assertEqual(sent, ["first", b"second"])
 
 
 if __name__ == "__main__":

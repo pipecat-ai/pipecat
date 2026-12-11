@@ -498,9 +498,9 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            payload = await self._params.serializer.serialize(frame)
-            if payload and self._websocket:
-                await self._websocket.send(payload)
+            for payload in await self._params.serializer.serialize(frame):
+                if self._websocket:
+                    await self._websocket.send(payload)
         except websockets.ConnectionClosed:
             # The client went away mid-send (a normal race on disconnect, e.g.
             # while still streaming TTS audio). Not an error.

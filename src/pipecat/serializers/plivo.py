@@ -136,7 +136,7 @@ class PlivoFrameSerializer(FrameSerializer):
 
         self._hangup_attempted = False
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Plivo WebSocket format.
 
         Handles conversion of various frame types to Plivo WebSocket messages.
@@ -146,7 +146,7 @@ class PlivoFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string or bytes, or None if the frame isn't handled.
+            The payloads to send, or an empty list if the frame isn't handled.
         """
         if (
             self._params.auto_hang_up
@@ -155,15 +155,15 @@ class PlivoFrameSerializer(FrameSerializer):
         ):
             self._hangup_attempted = True
             await self._hang_up_call()
-            return None
+            return []
         elif isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
             answer = {"event": "clearAudio", "streamId": self._stream_id}
-            return json.dumps(answer)
+            return [json.dumps(answer)]
         elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
-                return None
+                return []
 
             payload = base64.b64encode(g711.pcm_to_ulaw(data)).decode("utf-8")
             answer = {
@@ -176,14 +176,13 @@ class PlivoFrameSerializer(FrameSerializer):
                 "streamId": self._stream_id,
             }
 
-            return json.dumps(answer)
+            return [json.dumps(answer)]
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
-            return json.dumps(frame.message)
+                return []
+            return [json.dumps(frame.message)]
 
-        # Return None for unhandled frames
-        return None
+        return []
 
     async def _hang_up_call(self):
         """Hang up the Plivo call using Plivo's REST API."""

@@ -184,7 +184,7 @@ class JambonzFrameSerializer(FrameSerializer):
         """The full preamble, for fields this class does not expose."""
         return dict(self._call_meta)
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serialize a Pipecat frame to the jambonz WebSocket format.
 
         Audio is returned as ``bytes``; a ``str`` would be delivered as a text
@@ -194,8 +194,8 @@ class JambonzFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Raw PCM bytes for audio, a JSON string for commands, or None when
-            there is nothing to send.
+            Raw PCM bytes for audio, a JSON string for commands, or an empty
+            list when there is nothing to send.
         """
         if (
             self._params.disconnect_on_end
@@ -203,29 +203,29 @@ class JambonzFrameSerializer(FrameSerializer):
             and isinstance(frame, (EndFrame, CancelFrame))
         ):
             self._disconnect_sent = True
-            return json.dumps({"type": "disconnect"})
+            return [json.dumps({"type": "disconnect"})]
 
         if isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
-            return json.dumps({"type": "killAudio"})
+            return [json.dumps({"type": "killAudio"})]
 
         if isinstance(frame, OutputAudioRawFrame):
             if self.audio_out_sample_rate is None:
                 logger.warning("Dropping audio: no jambonz audio preamble has arrived yet.")
-                return None
+                return []
 
             data = await self._resample_audio_out(frame)
             if not data:
                 # Ignoring in case we don't have audio
-                return None
-            return data
+                return []
+            return [data]
 
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
-            return json.dumps(frame.message)
+                return []
+            return [json.dumps(frame.message)]
 
-        return None
+        return []
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Deserialize jambonz WebSocket data to Pipecat frames.
