@@ -481,6 +481,19 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output._write_audio_sleep.await_count, 9)
         self.assertEqual(mock_ws.send_bytes.await_count, 3)
 
+    async def test_other_frames_go_to_the_serializer_unpaced(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value="hello")
+        output, mock_ws = self._make_output(serializer)
+        frame = TextFrame("hello")
+
+        written = await output.write_frame(frame)
+
+        self.assertTrue(written)
+        serializer.serialize.assert_awaited_once_with(frame)
+        mock_ws.send_text.assert_awaited_once_with("hello")
+        output._write_audio_sleep.assert_not_awaited()
+
     async def test_frame_is_not_written_when_serializing_fails(self):
         """A serializer that raises leaves the frame unwritten, and unpaced."""
         serializer = _CoalescingSerializer()

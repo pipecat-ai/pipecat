@@ -13,13 +13,13 @@ from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -209,7 +209,7 @@ class JambonzFrameSerializer(FrameSerializer):
             await self._reset_audio_out()
             return json.dumps({"type": "killAudio"})
 
-        if isinstance(frame, AudioRawFrame):
+        if isinstance(frame, OutputAudioRawFrame):
             if self.audio_out_sample_rate is None:
                 logger.warning("Dropping audio: no jambonz audio preamble has arrived yet.")
                 return None

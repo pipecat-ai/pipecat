@@ -5,10 +5,13 @@
 #
 
 import unittest
+from unittest.mock import patch
 
 import pipecat.frames.protobufs.frames_pb2 as frame_protos
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
     InterruptionFrame,
+    LLMTextFrame,
     OutputAudioRawFrame,
     TextFrame,
     TranscriptionFrame,
@@ -40,6 +43,13 @@ class TestProtobufFrameSerializer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frame.audio, audio_frame.audio)
         self.assertEqual(frame.sample_rate, audio_frame.sample_rate)
         self.assertEqual(frame.num_channels, audio_frame.num_channels)
+
+    async def test_frames_it_does_not_serialize_are_skipped_quietly(self):
+        with patch("pipecat.serializers.protobuf.logger") as logger:
+            for frame in (BotStartedSpeakingFrame(), LLMTextFrame("hello")):
+                with self.subTest(frame=frame.name):
+                    self.assertIsNone(await self.serializer.serialize(frame))
+        logger.warning.assert_not_called()
 
     async def test_interruption_frame_roundtrip(self):
         interruption_frame = InterruptionFrame()
