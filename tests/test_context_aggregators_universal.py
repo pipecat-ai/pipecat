@@ -3970,6 +3970,40 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(context.has_applied_realtime_patch(update.realtime_patch))
         self.assertTrue(context.has_applied_realtime_patch(append.realtime_patch))
 
+    async def test_the_assistant_warns_about_an_edit_a_realtime_service_never_handled(self):
+        """An edit with no patch didn't pass through the service, so only the context has it."""
+        context, pair = self._build_pair(realtime_service_mode=True)
+        warnings = self._capture_context_only_warnings()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        await run_test(pair.assistant(), frames_to_send=[LLMMessagesAppendFrame(messages=[note])])
+
+        self.assertEqual(context.get_messages(), [note])
+        (warning,) = warnings
+        self.assertIn("LLMMessagesAppendFrame", warning)
+        self.assertIn("without passing through the realtime LLM service", warning)
+
+    async def test_the_assistant_applies_an_edit_with_no_patch_quietly_with_a_cascade_llm(self):
+        context, pair = self._build_pair()
+        warnings = self._capture_context_only_warnings()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        await run_test(pair.assistant(), frames_to_send=[LLMMessagesAppendFrame(messages=[note])])
+
+        self.assertEqual(context.get_messages(), [note])
+        self.assertEqual(warnings, [])
+
+    def _capture_context_only_warnings(self) -> list[str]:
+        warnings: list[str] = []
+        handler_id = logger.add(
+            warnings.append,
+            level="WARNING",
+            format="{message}",
+            filter=lambda record: "changes the context only" in record["message"],
+        )
+        self.addCleanup(logger.remove, handler_id)
+        return warnings
+
     async def _run_spoken_exchange(self, *, provider_item_ids: bool):
         """Run a user turn and a bot reply as a realtime service reports them.
 

@@ -2026,11 +2026,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         )
         self._params = params
 
-        # Whether the LLM service hears the user's audio itself, mirroring the
+        # Whether the LLM service hears the user's audio itself, and whether
+        # its provider keeps its own copy of the conversation, mirroring the
         # user half (see LLMUserAggregator.__init__): set by an explicit
         # realtime_service_mode, and otherwise by the LLM service's metadata.
         self._realtime_service_mode = _realtime_service_mode
         self._llm_hears_user_audio = bool(_realtime_service_mode)
+        self._llm_keeps_own_conversation_history = bool(_realtime_service_mode)
         self._paired_user_aggregator = _paired_user_aggregator
 
         self._function_calls_in_progress: dict[str, FunctionCallInProgressFrame | None] = {}
@@ -2245,10 +2247,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 await self.push_context_frame(FrameDirection.UPSTREAM)
         elif isinstance(frame, LLMServiceMetadataFrame):
             # Auto-configure the assistant half too — the broadcast reaches
-            # both halves. The assistant only needs the fact for its trailing
-            # flush; the user half owns the strategy mutations.
+            # both halves. The assistant needs the facts for its trailing
+            # flush and for its warning about a context edit the service never
+            # handled; the user half owns the strategy mutations.
             if frame.hears_user_audio and self._realtime_service_mode is None:
                 self._llm_hears_user_audio = True
+                self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
                 # The trailing flush needs the back-reference to the user half
                 # (always wired by the pair — this surfaces unsupported direct
                 # construction instead of silently dropping user messages).
@@ -2369,6 +2373,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
+            self._warn_if_realtime_service_never_handled(frame)
             self.add_messages(frame.messages)
         await self._push_context_when_its_turn(frame.run_llm)
 
@@ -2376,6 +2381,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
+            self._warn_if_realtime_service_never_handled(frame)
             self.set_messages(frame.messages)
         await self._push_context_when_its_turn(frame.run_llm)
 
@@ -2383,8 +2389,26 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
+            self._warn_if_realtime_service_never_handled(frame)
             self.transform_messages(frame.transform)
         await self._push_context_when_its_turn(frame.run_llm)
+
+    def _warn_if_realtime_service_never_handled(
+        self, frame: LLMMessagesAppendFrame | LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+    ):
+        """Warn that a context edit with no patch leaves a realtime service's provider unchanged.
+
+        A realtime LLM service puts a patch on every context edit it handles,
+        having made the change in its provider's conversation. An edit that
+        arrives here with no patch got here another way, such as from a
+        processor placed after the service, so only the context changes.
+        """
+        if self._llm_keeps_own_conversation_history:
+            logger.warning(
+                f"{self}: {frame.name} changes the context only: it reached the assistant "
+                "aggregator without passing through the realtime LLM service. The provider's "
+                "conversation is unchanged, so the model still has the earlier messages."
+            )
 
     async def _push_context_when_its_turn(self, run_llm: bool | None):
         """Push a context frame for a context edit once the bot and the user are done talking.

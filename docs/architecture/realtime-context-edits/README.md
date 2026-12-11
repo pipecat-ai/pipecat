@@ -26,6 +26,10 @@ log says why:
 conversation is unchanged, so the model still has the earlier messages.
 ```
 
+A service only makes an edit it processes. A frame pushed from a processor placed after the
+service reaches the assistant aggregator without passing through the service, so it changes
+the `LLMContext` only, and the assistant aggregator logs a warning that says so.
+
 ## What each service does
 
 - **Appending messages** is about an `LLMMessagesAppendFrame`.
