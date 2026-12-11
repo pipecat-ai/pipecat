@@ -248,32 +248,6 @@ class ProviderRemovalTests:
         self.assertEqual(event.type, "conversation.item.delete")
         self.assertEqual(event.item_id, item_id)
 
-    async def test_messages_that_went_in_as_one_item_are_removed_together(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        answer = {"role": "assistant", "content": "It's sunny."}
-        (item_id,) = await self._set_up_conversation([question, answer])
-
-        await self._process(LLMMessagesUpdateFrame(messages=[]))
-
-        (event,) = self._sent()
-        self.assertEqual(event.type, "conversation.item.delete")
-        self.assertEqual(event.item_id, item_id)
-
-    async def test_removing_one_of_the_messages_that_went_in_as_one_item_changes_the_context_only(
-        self,
-    ):
-        question = {"role": "user", "content": "What's the weather?"}
-        answer = {"role": "assistant", "content": "It's sunny."}
-        await self._set_up_conversation([question, answer])
-        frame = LLMMessagesUpdateFrame(messages=[question])
-
-        await self._process(frame)
-
-        self.assertEqual(frame.realtime_patch.removals, [answer])
-        self.assertEqual(self._sent(), [])
-        (warning,) = self._context_only_warnings()
-        self.assertIn("shares an item at the provider", warning)
-
     async def test_an_update_removes_a_function_call_the_model_made(self):
         question = {"role": "user", "content": "What's the weather?"}
         await self._set_up_conversation([question])
@@ -377,6 +351,114 @@ class ProviderRemovalTests:
                 self.service.push_error.assert_not_awaited()
 
 
+class SingleSetUpItemTests:
+    """A service that sets a conversation up with one item for several messages.
+
+    Used with :class:`ProviderRemovalTests`.
+    """
+
+    async def test_messages_that_went_in_as_one_item_are_removed_together(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        (item_id,) = await self._set_up_conversation([question, answer])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, item_id)
+
+    async def test_removing_one_of_the_messages_that_went_in_as_one_item_changes_the_context_only(
+        self,
+    ):
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        await self._set_up_conversation([question, answer])
+        frame = LLMMessagesUpdateFrame(messages=[question])
+
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [answer])
+        self.assertEqual(self._sent(), [])
+        (warning,) = self._context_only_warnings()
+        self.assertIn("shares an item at the provider", warning)
+
+
+class SetUpItemPerMessageTests:
+    """A service that sets a conversation up with an item for each message.
+
+    Used with :class:`ProviderRemovalTests`.
+    """
+
+    CALL = {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": "{}"},
+            }
+        ],
+    }
+    RESULT = {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+
+    async def test_a_session_starts_with_an_item_for_each_message_in_its_role(self):
+        await self._process(
+            LLMContextFrame(
+                context=LLMContext(
+                    [
+                        {"role": "user", "content": "What's the weather?"},
+                        self.CALL,
+                        self.RESULT,
+                        {"role": "assistant", "content": "It's sunny."},
+                        {"role": "system", "content": "The caller is a Platinum member."},
+                    ]
+                )
+            )
+        )
+
+        items = [e.item for e in self._sent() if e.type == "conversation.item.create"]
+        self.assertEqual(
+            [(item.type, item.role) for item in items],
+            [
+                ("message", "user"),
+                ("function_call", None),
+                ("function_call_output", None),
+                ("message", "assistant"),
+                ("message", "system"),
+            ],
+        )
+
+    async def test_an_update_removes_one_of_the_messages_a_session_started_with(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        _, answer_item_id = await self._set_up_conversation([question, answer])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        (event,) = self._sent()
+        self.assertEqual(event.type, "conversation.item.delete")
+        self.assertEqual(event.item_id, answer_item_id)
+
+    async def test_an_update_removes_a_function_call_a_session_started_with(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        _, call_item_id, output_item_id = await self._set_up_conversation(
+            [question, self.CALL, self.RESULT]
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [call_item_id, output_item_id])
+
+    async def test_a_function_call_a_session_started_with_is_not_a_call_the_model_makes(self):
+        await self._process(LLMContextFrame(context=LLMContext([self.CALL, self.RESULT])))
+        call_item = next(e.item for e in self._sent() if e.type == "conversation.item.create")
+
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=call_item))
+
+        self.assertEqual(self.service._pending_function_calls, {})
+
+
 class ProviderInsertionTests:
     """A service that also inserts items at its API, each in its place.
 
@@ -436,7 +518,10 @@ class ProviderInsertionTests:
 
 
 class TestOpenAIRealtimeContextEdits(
-    ProviderRemovalTests, ProviderInsertionTests, unittest.IsolatedAsyncioTestCase
+    ProviderRemovalTests,
+    SetUpItemPerMessageTests,
+    ProviderInsertionTests,
+    unittest.IsolatedAsyncioTestCase,
 ):
     events = openai_events
     refused_change_error_codes = (
@@ -477,7 +562,10 @@ class TestOpenAIRealtimeContextEdits(
 
 
 class TestInworldRealtimeContextEdits(
-    ProviderRemovalTests, ProviderInsertionTests, unittest.IsolatedAsyncioTestCase
+    ProviderRemovalTests,
+    SingleSetUpItemTests,
+    ProviderInsertionTests,
+    unittest.IsolatedAsyncioTestCase,
 ):
     events = inworld_events
     refused_change_error_codes = ("item_not_found",)
@@ -486,7 +574,7 @@ class TestInworldRealtimeContextEdits(
         return InworldRealtimeLLMService(api_key="test")
 
 
-class AzureVoiceLiveContextEditTests(ProviderRemovalTests):
+class AzureVoiceLiveContextEditTests(ProviderRemovalTests, SingleSetUpItemTests):
     """What Voice Live does with any model. A subclass names the model."""
 
     events = voice_live_events

@@ -859,11 +859,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         if not text:
             return
         role = message.get("role") if isinstance(message, dict) else None
-        item_id = await self._send_message_item(
-            text,
-            role=role if role in ("user", "assistant") else "system",
-            previous_item_id=previous_item_id,
-        )
+        item_id = await self._send_message_item(text, role=role, previous_item_id=previous_item_id)
         self._context_sync.record_provider_item(item_id, message)
 
     #
@@ -1123,7 +1119,9 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
     async def _handle_evt_conversation_item_added(self, evt):
         """Handle conversation.item.added event - item is added but may still be processing."""
-        if evt.item.type == "function_call":
+        # A function call the model makes. One the service set the conversation
+        # up with is recorded there.
+        if evt.item.type == "function_call" and evt.item.id not in self._messages_added_manually:
             self._context_sync.record_function_call_provider_item(evt.item.id, evt.item.call_id)
             # Track this function call for when arguments are completed
             # Only add if not already tracked (prevent duplicates)
@@ -1369,6 +1367,24 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         await self._connect()
 
+    async def _send_context_items(self, context: LLMContext):
+        """Set the conversation up with an item for each of a context's messages.
+
+        The context sync is told which message, or which function call, each
+        item stands for.
+        """
+        params = await self.get_llm_adapter().get_llm_invocation_params(context)
+        for item, message in zip(params["messages"], params["item_messages"]):
+            # The API will report the item back as added. Make sure we don't
+            # treat that as the model starting a response or calling a function.
+            self._messages_added_manually[item.id] = True
+            await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+            if item.call_id:
+                self._context_sync.record_function_call_provider_item(item.id, item.call_id)
+            else:
+                self._context_sync.record_provider_item(item.id, message)
+        self._context_sync.conversation_set_up()
+
     async def _create_response(self):
         if not self._api_session_ready:
             self._run_llm_when_api_session_ready = True
@@ -1381,25 +1397,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             self._response_create_owed = True
             return
 
-        adapter = self.get_llm_adapter()
-
         # Configure the LLM for this session if needed
         if self._llm_needs_conversation_setup:
             context = self._context_sync.current_context
             assert context is not None
             self._log_llm_conversation_setup(context)
 
-            # Send initial messages
-            llm_invocation_params = await adapter.get_llm_invocation_params(context)
-            for item, messages in zip(
-                llm_invocation_params["messages"], llm_invocation_params["item_messages"]
-            ):
-                evt = events.ConversationItemCreateEvent(item=item)
-                self._messages_added_manually[evt.item.id] = True
-                await self.send_client_event(evt)
-                for message in messages:
-                    self._context_sync.record_provider_item(item.id, message)
-            self._context_sync.conversation_set_up()
+            await self._send_context_items(context)
 
             # Send new settings if needed
             await self._send_session_update()
@@ -1535,20 +1539,15 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
     async def _send_message_item(
-        self, text: str, role: str = "system", *, previous_item_id: str | None = None
+        self, text: str, role: str | None = "system", *, previous_item_id: str | None = None
     ) -> str:
         """Put text into the conversation for the model to take in, without answering it.
 
-        Returns the id of the item, which goes after the one named, or at the end.
+        The item has the role the adapter gives a context message of the role
+        named. Returns the id of the item, which goes after the one named, or
+        at the end.
         """
-        # An assistant message's text is output_text. Any other message's is
-        # input_text.
-        content_type = "output_text" if role == "assistant" else "input_text"
-        item = events.ConversationItem(
-            type="message",
-            role=role,  # type: ignore[arg-type]
-            content=[events.ItemContent(type=content_type, text=text)],
-        )
+        item = self.get_llm_adapter().message_item(text, role)
         # The API will report the item back as added. Make sure we don't treat
         # that as the model starting a response.
         self._messages_added_manually[item.id] = True

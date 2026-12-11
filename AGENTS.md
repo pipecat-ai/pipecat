@@ -238,7 +238,7 @@ A TTS service performs expressive conversation's tags through an expression adap
 
 `docs/architecture/realtime-context-edits/README.md` records what each realtime (speech-to-speech) LLM service does in its provider's conversation with an `LLMMessagesAppendFrame`, an `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame`: one table row per service, with a notes column for what is particular to it.
 
-- A change to how a service appends, removes or inserts messages, or to the role a message gets at the provider, changes that service's row.
+- A change to how a service appends, removes or inserts messages, to the role a message gets at the provider, or to how a session starts from a history, changes that service's row.
 - A new realtime service gets a row, and its class docstring points to the file. `tests/test_realtime_context_edits_table.py` checks both.
 
 ## Testing

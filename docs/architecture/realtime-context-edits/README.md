@@ -36,9 +36,9 @@ conversation is unchanged, so the model still has the earlier messages.
 
 | Service | Appending messages | Role of an added message | Removing messages | Adding a message in the middle | Adding a message at the end | Notes |
 |---|---|---|---|---|---|---|
-| OpenAI Realtime (`OpenAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
-| Azure Realtime (`AzureRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
-| Zoom AI Realtime (`ZoomAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
+| OpenAI Realtime (`OpenAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | A session starts from a context's history with an item for each message, in the message's role. |
+| Azure Realtime (`AzureRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | A session starts from a context's history with an item for each message, in the message's role. |
+| Zoom AI Realtime (`ZoomAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | A session starts from a context's history with an item for each message, in the message's role. |
 | Inworld Realtime (`InworldRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
 | Rime Prism (`RimeRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | Prism keeps a reply directly after the user message it answers, so a message added between the two lands after the reply. |
 | Azure Voice Live (`AzureVoiceLiveLLMService`) with `gpt-realtime`, `gpt-realtime-mini` or `gpt-realtime-1.5` | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes |  |
@@ -61,7 +61,7 @@ conversation is unchanged, so the model still has the earlier messages.
 
 ## Changing a service
 
-A change to how a service appends, removes or inserts messages, or to the role a message gets
-at the provider, changes that service's row. A new realtime service gets a row, and its class
-docstring points to this page. `tests/test_realtime_context_edits_table.py` checks that every
-service has both.
+A change to how a service appends, removes or inserts messages, to the role a message gets at
+the provider, or to how a session starts from a history, changes that service's row. A new
+realtime service gets a row, and its class docstring points to this page.
+`tests/test_realtime_context_edits_table.py` checks that every service has both.
