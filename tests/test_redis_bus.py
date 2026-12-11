@@ -7,6 +7,7 @@
 import asyncio
 import itertools
 import unittest
+from unittest.mock import patch
 
 from pipecat.bus import (
     BusAddWorkerMessage,
@@ -110,6 +111,109 @@ async def create_test_redis_bus():
 class TestRedisBus(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bus, self.redis, self.serializer = await create_test_redis_bus()
+
+    async def test_start_is_idempotent(self):
+        """Repeated start keeps one subscription and reader until stop."""
+        self.addAsyncCleanup(self.bus.stop)
+        received = []
+        await self.bus.subscribe(_make_sub(received))
+        await self.bus.start()
+        reader = self.bus._reader_task
+        self.addAsyncCleanup(self.bus.cancel_task, reader)
+        await self.bus.start()
+
+        await self.bus.send(BusEndMessage(source="task_a", reason="done"))
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(received), 1)
+        self.assertEqual(len(self.redis._pubsubs), 1)
+        self.assertIs(self.bus._reader_task, reader)
+
+        await self.bus.stop()
+        self.assertTrue(reader.done())
+        self.assertTrue(self.redis._pubsubs[0]._closed)
+        self.assertIsNone(self.bus._pubsub)
+        self.assertIsNone(self.bus._reader_task)
+        self.assertFalse(self.bus.task_manager.current_tasks())
+
+    async def test_concurrent_start_waits_for_initialization(self):
+        """Concurrent callers return with the same active subscription and reader."""
+        self.addAsyncCleanup(self.bus.stop)
+
+        async def start_and_check():
+            await self.bus.start()
+            self.assertTrue(self.bus._running)
+            self.assertIsNotNone(self.bus._pubsub)
+            self.assertIn("test:bus", self.bus._pubsub._subscriptions)
+            self.assertIsNotNone(self.bus._reader_task)
+            self.assertFalse(self.bus._reader_task.done())
+            return self.bus._reader_task
+
+        reader_a, reader_b = await asyncio.gather(start_and_check(), start_and_check())
+        self.assertIs(reader_a, reader_b)
+        self.assertEqual(len(self.redis._pubsubs), 1)
+        self.assertEqual(self.bus.task_manager.current_tasks(), [reader_a])
+
+    async def test_start_rolls_back_on_base_start_cancellation(self):
+        """Cancellation during dispatch startup stops the dispatch tasks and permits a retry."""
+        self.addAsyncCleanup(self.bus.stop)
+        await self.bus.subscribe(_make_sub([]))
+        start_task = asyncio.create_task(self.bus.start())
+        await asyncio.sleep(0)
+        self.assertTrue(self.bus._running)
+        start_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await start_task
+
+        self.assertFalse(self.bus._running)
+        self.assertFalse(self.redis._pubsubs)
+        self.assertIsNone(self.bus._reader_task)
+        self.assertFalse(self.bus.task_manager.current_tasks())
+
+        await self.bus.start()
+        self.assertFalse(self.bus._reader_task.done())
+
+    async def test_start_rolls_back_on_subscribe_failure(self):
+        """A failed subscribe closes the pubsub and permits a retry."""
+        self.addAsyncCleanup(self.bus.stop)
+        await self.bus.subscribe(_make_sub([]))
+        with (
+            patch.object(FakePubSub, "subscribe", side_effect=RuntimeError("subscribe failed")),
+            patch.object(FakePubSub, "unsubscribe") as unsubscribe,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "subscribe failed"):
+                await self.bus.start()
+            unsubscribe.assert_not_called()
+
+        self.assertTrue(self.redis._pubsubs[0]._closed)
+        self.assertFalse(self.bus._running)
+        self.assertIsNone(self.bus._pubsub)
+        self.assertIsNone(self.bus._reader_task)
+        self.assertFalse(self.bus.task_manager.current_tasks())
+
+        await self.bus.start()
+        self.assertTrue(self.bus._running)
+        self.assertIs(self.bus._pubsub, self.redis._pubsubs[1])
+        self.assertFalse(self.bus._reader_task.done())
+
+    async def test_start_rolls_back_on_reader_creation_failure(self):
+        """A failed reader creation closes the subscribed pubsub."""
+        self.addAsyncCleanup(self.bus.stop)
+
+        def fail_create_task(coroutine):
+            coroutine.close()
+            raise RuntimeError("reader creation failed")
+
+        with patch.object(self.bus, "create_task", side_effect=fail_create_task):
+            with self.assertRaisesRegex(RuntimeError, "reader creation failed"):
+                await self.bus.start()
+
+        self.assertTrue(self.redis._pubsubs[0]._closed)
+        self.assertFalse(self.bus._running)
+        self.assertIsNone(self.bus._pubsub)
+        self.assertIsNone(self.bus._reader_task)
+
+        await self.bus.start()
+        self.assertFalse(self.bus._reader_task.done())
 
     async def test_send_publishes_to_redis(self):
         """send() serializes and publishes to the Redis channel."""

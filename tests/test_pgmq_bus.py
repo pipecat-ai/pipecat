@@ -10,6 +10,7 @@ import json
 import unittest
 from dataclasses import dataclass, field
 from datetime import datetime
+from unittest.mock import patch
 
 from pipecat.bus import (
     BusAddWorkerMessage,
@@ -327,6 +328,112 @@ class TestPgmqBusBroadcast(unittest.IsolatedAsyncioTestCase):
 
 
 class TestPgmqBusEdgeCases(unittest.IsolatedAsyncioTestCase):
+    async def test_start_is_idempotent(self):
+        """Repeated start keeps one queue and reader until stop."""
+        bus, pgmq, _ = await create_test_pgmq_bus()
+        self.addAsyncCleanup(bus.stop)
+        received = []
+        await bus.subscribe(_make_sub(received))
+        await bus.start()
+        queue = bus._queue_name
+        reader = bus._reader_task
+        self.addAsyncCleanup(bus.cancel_task, reader)
+        await bus.start()
+
+        await bus.send(BusEndMessage(source="task_a", reason="done"))
+        await asyncio.sleep(0.2)
+        self.assertEqual(await pgmq.list_queues(), [queue])
+        self.assertIs(bus._reader_task, reader)
+        self.assertEqual(len(received), 1)
+
+        await bus.stop()
+        self.assertTrue(reader.done())
+        self.assertEqual(await pgmq.list_queues(), [])
+        self.assertIsNone(bus._queue_name)
+        self.assertIsNone(bus._reader_task)
+        self.assertFalse(bus.task_manager.current_tasks())
+
+    async def test_concurrent_start_waits_for_initialization(self):
+        """Concurrent callers return with the same active queue and reader."""
+        bus, pgmq, _ = await create_test_pgmq_bus()
+        self.addAsyncCleanup(bus.stop)
+
+        async def start_and_check():
+            await bus.start()
+            self.assertTrue(bus._running)
+            self.assertIsNotNone(bus._queue_name)
+            self.assertIn(bus._queue_name, await pgmq.list_queues())
+            self.assertIsNotNone(bus._reader_task)
+            self.assertFalse(bus._reader_task.done())
+            return bus._reader_task
+
+        reader_a, reader_b = await asyncio.gather(start_and_check(), start_and_check())
+        self.assertIs(reader_a, reader_b)
+        self.assertEqual(await pgmq.list_queues(), [bus._queue_name])
+        self.assertEqual(bus.task_manager.current_tasks(), [reader_a])
+
+    async def test_start_rolls_back_on_base_start_cancellation(self):
+        """Cancellation during dispatch startup stops the dispatch tasks and permits a retry."""
+        bus, pgmq, _ = await create_test_pgmq_bus()
+        self.addAsyncCleanup(bus.stop)
+        await bus.subscribe(_make_sub([]))
+        start_task = asyncio.create_task(bus.start())
+        await asyncio.sleep(0)
+        self.assertTrue(bus._running)
+        start_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await start_task
+
+        self.assertFalse(bus._running)
+        self.assertIsNone(bus._queue_name)
+        self.assertIsNone(bus._reader_task)
+        self.assertFalse(bus.task_manager.current_tasks())
+        self.assertEqual(await pgmq.list_queues(), [])
+
+        await bus.start()
+        self.assertFalse(bus._reader_task.done())
+
+    async def test_start_rolls_back_on_join_failure(self):
+        """A failed join stops the dispatch tasks and permits a retry."""
+        bus, pgmq, _ = await create_test_pgmq_bus()
+        self.addAsyncCleanup(bus.stop)
+        await bus.subscribe(_make_sub([]))
+        with patch.object(bus._backend, "join", side_effect=RuntimeError("join failed")):
+            with self.assertRaisesRegex(RuntimeError, "join failed"):
+                await bus.start()
+
+        self.assertFalse(bus._running)
+        self.assertIsNone(bus._queue_name)
+        self.assertIsNone(bus._reader_task)
+        self.assertFalse(bus.task_manager.current_tasks())
+        self.assertEqual(await pgmq.list_queues(), [])
+
+        await bus.start()
+        self.assertTrue(bus._running)
+        self.assertEqual(await pgmq.list_queues(), [bus._queue_name])
+        self.assertFalse(bus._reader_task.done())
+
+    async def test_start_rolls_back_on_reader_creation_failure(self):
+        """A failed reader creation leaves the joined queue."""
+        bus, pgmq, _ = await create_test_pgmq_bus()
+        self.addAsyncCleanup(bus.stop)
+
+        def fail_create_task(coroutine):
+            coroutine.close()
+            raise RuntimeError("reader creation failed")
+
+        with patch.object(bus, "create_task", side_effect=fail_create_task):
+            with self.assertRaisesRegex(RuntimeError, "reader creation failed"):
+                await bus.start()
+
+        self.assertEqual(await pgmq.list_queues(), [])
+        self.assertFalse(bus._running)
+        self.assertIsNone(bus._queue_name)
+        self.assertIsNone(bus._reader_task)
+
+        await bus.start()
+        self.assertFalse(bus._reader_task.done())
+
     async def test_custom_channel(self):
         """Channel parameter is honored in the queue name."""
         pgmq = FakePgmq()
