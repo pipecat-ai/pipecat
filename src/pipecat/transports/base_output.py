@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from loguru import logger
-from PIL import Image
 
 from pipecat.audio.dtmf.utils import load_dtmf_audio
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
@@ -1387,6 +1386,9 @@ class BaseOutputTransport(FrameProcessor):
                 # which is kind of what happens in P2P connections.
                 # We need to add support for that inside the DailyTransport
                 if frame.size != desired_size:
+                    # Imported here so audio-only pipelines don't need Pillow.
+                    from PIL import Image
+
                     image = Image.frombytes(frame.format, frame.size, frame.image)
                     resized_image = image.resize(desired_size)
                     # logger.warning(f"{frame} does not have the expected size {desired_size}, resizing")
