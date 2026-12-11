@@ -60,6 +60,7 @@ from pipecat.frames.frames import (
     UserBackchannelFrame,
     UserFileRawFrame,
     UserImageRawFrame,
+    UserImageRequestFrame,
     UserMuteStartedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -2468,6 +2469,123 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         tool_results = [m["content"] for m in up_frames[0].context.messages if m["role"] == "tool"]
         self.assertNotIn("IN_PROGRESS", tool_results)
         assert not aggregator.has_function_calls_in_progress
+
+    def _parallel_calls(self, *function_names: str) -> list[FunctionCallInProgressFrame]:
+        return [
+            FunctionCallInProgressFrame(
+                function_name=name,
+                tool_call_id=name,
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            )
+            for name in function_names
+        ]
+
+    async def test_group_runs_inference_when_last_call_has_no_result(self):
+        """A result held for its siblings is answered even if the last one returns None."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                *self._parallel_calls("get_weather", "save_lead"),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="get_weather",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                FunctionCallResultFrame(
+                    function_name="save_lead", tool_call_id="save_lead", arguments={}, result=None
+                ),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+
+    async def test_group_without_results_does_not_run_inference(self):
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                *self._parallel_calls("save_lead", "notify"),
+                FunctionCallResultFrame(
+                    function_name="save_lead", tool_call_id="save_lead", arguments={}, result=None
+                ),
+                FunctionCallResultFrame(
+                    function_name="notify", tool_call_id="notify", arguments={}, result=None
+                ),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[],
+        )
+
+    async def test_group_does_not_run_inference_again_after_another_run(self):
+        """A response that starts while a call is pending already sees the held result."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                *self._parallel_calls("get_weather", "save_lead"),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="get_weather",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                LLMFullResponseStartFrame(),
+                LLMFullResponseEndFrame(),
+                FunctionCallResultFrame(
+                    function_name="save_lead", tool_call_id="save_lead", arguments={}, result=None
+                ),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[],
+        )
+
+    async def test_function_call_image_waits_for_sibling(self):
+        """An image fetched by a call runs inference once, after its siblings settle."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+
+        async def image_retrieved(_):
+            await aggregator.queue_frame(
+                FunctionCallResultFrame(
+                    function_name="get_image", tool_call_id="get_image", arguments={}, result=None
+                )
+            )
+
+        (_, up_frames) = await run_test(
+            aggregator,
+            frames_to_send=[
+                *self._parallel_calls("get_weather", "get_image"),
+                # UserImageRawFrame is a SystemFrame: let the calls land first.
+                SleepFrame(),
+                UserImageRawFrame(
+                    image=b"\x00" * 48,
+                    size=(4, 4),
+                    format="RGB",
+                    user_id="user",
+                    append_to_context=True,
+                    request=UserImageRequestFrame(
+                        user_id="user",
+                        function_name="get_image",
+                        tool_call_id="get_image",
+                        result_callback=image_retrieved,
+                    ),
+                ),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="get_weather",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        tool_results = [m["content"] for m in up_frames[0].context.messages if m["role"] == "tool"]
+        self.assertNotIn("IN_PROGRESS", tool_results)
 
     async def test_function_call_cancel_waits_for_announced_sibling(self):
         """A cancelled call doesn't run inference while a sibling is only announced."""
