@@ -2522,3 +2522,21 @@ async def test_a_slipping_bridge_is_logged_and_not_reported():
     await transport._on_audio_warning(connection, starved, "in", "7")
     await settle()
     assert [name for name, _ in events] == ["on_dialin_warning"]
+
+
+@pytest.mark.asyncio
+async def test_a_target_reported_as_answered_twice_at_once_is_bridged_once():
+    transport, connection, target = await _started_call_transfer()
+    events = record_events(transport, ["on_call_transfer_answered"])
+    setting_up = asyncio.Event()
+    target.wait_established = AsyncMock(side_effect=setting_up.wait)
+
+    first = asyncio.ensure_future(transport._on_transfer_target_answered(target, TARGET_PAYLOAD))
+    second = asyncio.ensure_future(transport._on_transfer_target_answered(target, TARGET_PAYLOAD))
+    await settle()
+    setting_up.set()
+    await asyncio.gather(first, second)
+    await settle()
+
+    connection.bridge.assert_awaited_once_with(target)
+    assert len(events) == 1

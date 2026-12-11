@@ -426,6 +426,8 @@ class _CallTransfer:
             ``sipCallId`` and ``toEndPoint``.
         return_on_failure: Whether the bot goes back to the caller when the
             target is not reached; otherwise the caller's call ends.
+        answered: Whether the target has answered; its calls are then being
+            bridged, or are.
         bridged: Whether the caller's call and the target's are bridged.
         digits: Held while one digit is forwarded, so digits keep their order.
         limit: The timer that ends the bridged call at its time limit.
@@ -435,6 +437,7 @@ class _CallTransfer:
     target: SIPConnection
     data: dict
     return_on_failure: bool = False
+    answered: bool = False
     bridged: bool = False
     digits: asyncio.Lock = field(default_factory=asyncio.Lock)
     limit: asyncio.TimerHandle | None = None
@@ -1361,8 +1364,9 @@ class SIPTransport(BaseTransport):
 
     async def _on_transfer_target_answered(self, connection, data: dict):
         transfer = self._transfer
-        if transfer is None or connection is not transfer.target or transfer.bridged:
+        if transfer is None or connection is not transfer.target or transfer.answered:
             return
+        transfer.answered = True
         try:
             # The answer is reported before the target's call has finished
             # setting up, which the bridge needs.
