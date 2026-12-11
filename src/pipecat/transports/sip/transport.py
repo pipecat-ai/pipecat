@@ -905,6 +905,7 @@ class SIPTransport(BaseTransport):
         # at a time: the caller's, or the target's while the bot briefs it.
         self._agent: SIPConnection | None = None
         self._agent_answered = False
+        self._agent_to_end_point = ""
         self._on_agent_leg = False
         self._completing_transfer = False
 
@@ -1302,6 +1303,10 @@ class SIPTransport(BaseTransport):
             return
         if self._transfer is not transfer:
             return
+        await self._call_transfer_bridged(transfer)
+
+    async def _call_transfer_bridged(self, transfer: _CallTransfer):
+        """The two calls of a transfer are bridged: bound the call and report it."""
         transfer.bridged = True
         max_secs = self._params.call_transfer_max_secs
         if max_secs is not None:
@@ -1665,6 +1670,7 @@ class SIPTransport(BaseTransport):
         agent.add_event_handler("call_closed", self._on_agent_closed)
         self._agent = agent
         self._agent_answered = False
+        self._agent_to_end_point = settings["toEndPoint"]
         try:
             await agent.connect()
             if sip_headers:
@@ -1703,14 +1709,27 @@ class SIPTransport(BaseTransport):
                 await self._output.set_hold_music(True)
         return None
 
-    async def sip_complete_attended_transfer(self) -> str | None:
+    async def sip_complete_attended_transfer(self, bridge: bool = False) -> str | None:
         """Connect the caller to the transfer target and leave.
 
-        Sends a REFER with a Replaces header on the caller's call. On
-        success both of the transport's calls close and the caller's
-        close is reported with reason ``"transferred"``. When the far
-        end refuses, the call to the target is dropped and the pipeline
-        is back on the caller's call.
+        By default sends a REFER with a Replaces header on the caller's
+        call. On success both of the transport's calls close and the
+        caller's close is reported with reason ``"transferred"``. When
+        the far end refuses, the call to the target is dropped and the
+        pipeline is back on the caller's call.
+
+        With ``bridge`` the transport connects the two calls itself and
+        carries the audio between them, as :meth:`sip_call_transfer`
+        does, which needs nothing from the far end. The bot is then out
+        of both calls, and everything said there of a connected call
+        holds for this one: how it ends, its time limit, DTMF, and that
+        it outlives the pipeline. ``on_call_transfer_answered`` reports
+        the bridge and ``on_call_transfer_completed`` its end.
+
+        Args:
+            bridge: Connect the two calls in the transport instead of
+                asking the far end to, for a far end that does not
+                process REFER with Replaces.
 
         Returns:
             An error description, or None on success.
@@ -1728,12 +1747,15 @@ class SIPTransport(BaseTransport):
             # The target's answer is reported before its call has finished
             # setting up, which the splice needs.
             await agent.wait_established()
+            if bridge:
+                await self._bridge_attended_transfer(agent)
+                return None
             await self._connection.attended_transfer(agent)
         except Exception as e:
             error = str(e)
             # attended_transfer holds the caller's call before the REFER; a
             # refused splice leaves it on hold, so resume it.
-            if self._connection.has_active_call:
+            if not bridge and self._connection.has_active_call:
                 try:
                     await self._connection.resume()
                 except Exception as resume_error:
@@ -1742,6 +1764,32 @@ class SIPTransport(BaseTransport):
             await self._end_attended_transfer()
             self._completing_transfer = False
         return error
+
+    async def _bridge_attended_transfer(self, agent: SIPConnection):
+        """Turn a steered attended transfer into a bridged call the transport carries."""
+        caller = self._connection.call_data()
+        data = {
+            "sessionId": caller.get("sessionId"),
+            "sipCallId": caller.get("sipCallId"),
+            "toEndPoint": self._agent_to_end_point,
+        }
+        transfer = _CallTransfer(target=agent, data=data)
+        if self._output:
+            await self._output.set_hold_music(False)
+        self._transfer = transfer
+        try:
+            await self._connection.bridge(agent)
+        except Exception:
+            self._transfer = None
+            raise
+        # The target's call is the transfer's from here: the steered
+        # transfer is over without dropping it.
+        self._agent = None
+        self._agent_answered = False
+        self._on_agent_leg = False
+        agent.add_event_handler("call_closed", self._on_transfer_target_closed)
+        agent.add_event_handler("dtmf", self._on_transfer_target_dtmf)
+        await self._call_transfer_bridged(transfer)
 
     async def sip_cancel_attended_transfer(self) -> str | None:
         """Call an attended transfer off and return to the caller.

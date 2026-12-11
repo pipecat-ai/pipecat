@@ -2416,3 +2416,82 @@ async def test_a_carried_call_still_ends_at_its_time_limit(no_carried_calls):
 
     connection.hangup.assert_awaited_once()
     assert connection.disconnect.await_count == 2
+
+
+#
+# A steered attended transfer completed by bridging
+#
+
+
+async def _answered_steered_transfer():
+    transport, connection, consult, events = await _started_transfer()
+    connection.bridge = AsyncMock()
+    connection.hangup = AsyncMock()
+    connection.call_data = Mock(return_value={**CALLER_PAYLOAD, "established": True})
+    consult.send_dtmf = AsyncMock()
+    await transport._on_agent_answered(consult, AGENT_PAYLOAD)
+    return transport, connection, consult
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_by_bridge_connects_the_calls_in_the_transport():
+    transport, connection, consult = await _answered_steered_transfer()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    await transport.sip_brief_attended_transfer()
+    events = record_events(transport, CALL_TRANSFER_EVENTS + ["on_attended_transfer_failed"])
+
+    assert await transport.sip_complete_attended_transfer(bridge=True) is None
+    await settle()
+
+    connection.bridge.assert_awaited_once_with(consult)
+    connection.attended_transfer.assert_not_awaited()  # no REFER
+    consult.disconnect.assert_not_awaited()  # the target's call stays up
+    assert transport._output.set_hold_music.await_args_list[-1].args == (False,)
+    # The steered transfer is over and the transport carries a bridged call.
+    assert transport._agent is None and transport._media_connection() is connection
+    assert transport._transfer.bridged and transport._transfer.target is consult
+    assert [name for name, _ in events] == [
+        "on_dialin_stopped",
+        "on_participant_left",
+        "on_client_disconnected",
+        "on_call_transfer_answered",
+    ]
+    assert events[0][1][0]["reason"] == "transferred"
+    assert events[3][1][0] == TRANSFER
+
+    # From here it is a bridged call like any other.
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    consult.send_dtmf.assert_awaited_once_with("5")
+    await transport._on_transfer_target_closed(consult, {**AGENT_PAYLOAD, "reason": "bye"})
+    await settle()
+    consult.disconnect.assert_awaited_once()
+    connection.hangup.assert_awaited_once()
+    assert events[-1] == (
+        "on_call_transfer_completed",
+        ({**TRANSFER, "completeStatus": "completed", "endedBy": "target"},),
+    )
+    assert "on_attended_transfer_failed" not in [name for name, _ in events]
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_by_bridge_that_fails_returns_to_the_caller():
+    transport, connection, consult = await _answered_steered_transfer()
+    connection.bridge = AsyncMock(side_effect=RuntimeError("the calls cannot be converted"))
+    await transport.sip_brief_attended_transfer()
+
+    error = await transport.sip_complete_attended_transfer(bridge=True)
+
+    assert "cannot be converted" in error
+    consult.disconnect.assert_awaited_once()
+    connection.resume.assert_not_awaited()  # the caller was never put on hold
+    assert transport._transfer is None and transport._agent is None
+    assert transport._media_connection() is connection
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_by_bridge_needs_an_answered_target():
+    transport, connection, consult, events = await _started_transfer()
+    connection.bridge = AsyncMock()
+    error = await transport.sip_complete_attended_transfer(bridge=True)
+    assert error == "the transfer target has not answered"
+    connection.bridge.assert_not_awaited()
