@@ -39,15 +39,82 @@ raise. ``on_sip_info`` is a SIP-only event: a SIP INFO request the far
 end sent on the call.
 
 **Equivalent with deltas:** ``sip_refer`` sends a true SIP REFER, and
-takes Daily's ``sipHeaders`` to carry call context to the destination;
-``sip_call_transfer`` is **rejected with an error for now** — Daily's
-version re-anchors the call in its cloud, and substituting a REFER
-would silently change the semantics (mediated transfer, with the bot
-bridging both legs, is the planned faithful implementation). Both
-``sip_refer`` (blind) and the SIP-only ``sip_attended_transfer``
+takes Daily's ``sipHeaders`` to carry call context to the destination.
+Both ``sip_refer`` (blind) and the SIP-only ``sip_attended_transfer``
 (consult-then-splice, REFER with Replaces) are REFER-based, so they
 need a peer that processes REFER — a SIP PBX or registrar
 (FreeSWITCH, Asterisk, Kamailio), not a carrier PSTN trunk.
+
+**Call transfer carried by the transport.** ``sip_call_transfer`` has
+Daily's name, settings and return value, and like Daily's needs nothing
+from the far end. Daily connects the caller to the target in its cloud;
+here the transport calls the target itself and, when it answers,
+bridges the two calls and carries the audio between them inside the SIP
+stack, whatever codecs, sample rates and encryption the two calls use.
+The method returns once the target is being called. The bot then
+neither hears nor speaks; the caller hears ``SIPParams.hold_mixer``
+while the target rings, or a ring tone when none is set. What differs
+from Daily:
+
+- The connected call lives in the bot's process. It outlives the
+  pipeline, so a bot may end its pipeline as it does when a caller
+  leaves, but the process must stay up until the call ends: await
+  :func:`wait_for_call_transfers` after the pipeline has finished (the
+  development runner does). A process that exits ends the call, and so
+  does a deploy or a session limit that stops the process. On Pipecat
+  Cloud the session stays occupied for as long as the call lasts.
+- The outcome is reported by events, where Daily sends webhooks:
+  ``on_call_transfer_initiated`` (the target is being called),
+  ``on_call_transfer_answered`` (the two calls are bridged) and
+  ``on_call_transfer_completed``, whose ``completeStatus`` is
+  ``"failed"`` with ``errorMsg`` and, when the target gave one,
+  ``sipStatusCode`` and ``sipReasonPhrase``; or ``"completed"`` with
+  ``endedBy``: ``"caller"``, ``"target"``, ``"time_limit"``,
+  ``"application"`` or ``"shutdown"``. All three carry ``sessionId``,
+  ``sipCallId`` and ``toEndPoint``. At the bridge the bot's own call
+  is reported as ended, as Daily reports it: ``on_dialin_stopped`` or
+  ``on_dialout_stopped`` with reason ``"transferred"``, then
+  ``on_participant_left`` and ``on_client_disconnected``.
+- ``toEndPoint`` is a ``sip:`` URI, or a phone number starting with
+  ``+`` that is called through :attr:`SIPParams.trunk`. Daily's
+  ``callerId``, ``extension`` and ``waitBeforeExtensionDialSec`` belong
+  to its PSTN transfer and are refused. ``callerName`` sets the name
+  the target sees; the address beside it stays the transport's own
+  account, which is what a trunk accepts. To show the target who the
+  caller is, send it in ``sipHeaders`` in the form the target's system
+  reads, such as ``P-Asserted-Identity``, ``Diversion`` or an ``X-``
+  header.
+- The queued form is :class:`SIPCallTransferFrame`, where Daily's is
+  ``DailySIPTransferFrame``.
+- ``returnOnFailure`` keeps the caller's call when the target is not
+  reached, with the bot back in it; by default that call ends, as on
+  Daily.
+- A connected call is bounded by
+  :attr:`SIPParams.call_transfer_max_secs` (two hours by default) and
+  can be ended with ``sip_end_call_transfer``. A party that vanishes
+  without hanging up ends it through the connection's ``rtp_timeout``.
+- DTMF digits are forwarded between the two calls. Video is not
+  bridged, the target's ringing and announcements before it answers
+  are not passed to the caller, and a REFER received on a connected
+  call is refused. Under heavy packet loss or jitter a connected call
+  loses more audio than a single call does, since each party's audio
+  crosses two calls.
+
+Which transfer fits which far end:
+
+=========================================  ==========================================
+The far end                                Use
+=========================================  ==========================================
+Processes REFER                            ``sip_refer``: the far end calls the
+                                           target; the bot is out at once.
+Processes REFER with Replaces              ``sip_attended_transfer``, or its steered
+                                           form to speak to the target first.
+Neither, or unknown (most carrier trunks)  ``sip_call_transfer``, or the steered
+                                           form completed with ``bridge=True``.
+=========================================  ==========================================
+
+The first two free the bot's process as soon as the transfer is done;
+the last keeps it for the length of the call.
 
 **Attended transfer, steered by the bot (SIP-only).**
 ``sip_attended_transfer`` connects the caller the moment the target
@@ -58,7 +125,10 @@ while the bot keeps talking to the caller,
 report the target's call, ``sip_brief_attended_transfer`` moves the
 pipeline to the target (the caller hears ``SIPParams.hold_mixer``
 meanwhile), and ``sip_complete_attended_transfer`` or
-``sip_cancel_attended_transfer`` ends it. The pipeline is on one call
+``sip_cancel_attended_transfer`` ends it.
+``sip_complete_attended_transfer(bridge=True)`` connects the two calls
+in the transport, as ``sip_call_transfer`` does, for a far end that
+does not process REFER with Replaces. The pipeline is on one call
 at a time; every other method and event, DTMF included, stays with the
 caller's call. Once the pipeline is with the target, the only way back
 to the caller is to cancel: a bot that wants to tell the caller it is
