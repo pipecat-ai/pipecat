@@ -39,6 +39,8 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    UserMuteStartedFrame,
+    UserMuteStoppedFrame,
 )
 from pipecat.pipeline.job_context import JobError
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -519,6 +521,61 @@ async def test_output_audio_delta_pushes_24khz_speech_audio_frame():
     assert frame.audio == audio
     assert frame.sample_rate == 24000
     assert frame.num_channels == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mute_first", [True, False])
+async def test_user_mute_streams_silence_until_unmuted(mute_first):
+    service = await _make_service_with_tasks()
+    service.push_frame = _FrameRecorder()
+    sent = asyncio.Queue()
+    service.send_client_event = sent.put
+    started = events.parse_server_event(json.dumps(_session_started()))
+    audio = InputAudioRawFrame(b"\x01\x02" * 480, 24000, 1)
+
+    if mute_first:
+        await service.process_frame(UserMuteStartedFrame(), FrameDirection.DOWNSTREAM)
+        assert sent.empty()
+    await service._handle_server_event(started)
+    if not mute_first:
+        await service.process_frame(UserMuteStartedFrame(), FrameDirection.DOWNSTREAM)
+    task = service._silence_task
+    await service.process_frame(UserMuteStartedFrame(), FrameDirection.DOWNSTREAM)
+    assert service._silence_task is task
+    await service.process_frame(audio, FrameDirection.DOWNSTREAM)
+    for _ in range(2):
+        event = await asyncio.wait_for(sent.get(), timeout=1)
+        assert isinstance(event, events.InputAudioAppendEvent)
+        assert base64.b64decode(event.audio) == bytes(960)
+
+    await service.process_frame(UserMuteStoppedFrame(), FrameDirection.DOWNSTREAM)
+    await service.process_frame(audio, FrameDirection.DOWNSTREAM)
+    assert task.done()
+    while sent.qsize() > 1:
+        assert base64.b64decode(sent.get_nowait().audio) == bytes(960)
+    assert base64.b64decode(sent.get_nowait().audio) == audio.audio
+
+
+@pytest.mark.asyncio
+async def test_muted_session_stops_silence_on_close_and_resumes_after_reset():
+    service = await _make_service_with_tasks()
+    service.push_frame = _FrameRecorder()
+    service._connect = AsyncMock()
+    service.send_client_event = AsyncMock()
+    started = events.parse_server_event(json.dumps(_session_started()))
+    await service._handle_server_event(started)
+    await service.process_frame(UserMuteStartedFrame(), FrameDirection.DOWNSTREAM)
+    task = service._silence_task
+    await service.reset_conversation()
+    assert task.done()
+    assert service._silence_task is None
+
+    await service._handle_server_event(started)
+    task = service._silence_task
+    await service._handle_server_event(
+        events.SessionClosedEvent(type="session.closed", reason="client_request")
+    )
+    assert task.done()
 
 
 @pytest.mark.asyncio
