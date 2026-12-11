@@ -874,6 +874,59 @@ async def test_backend_token_usage_is_reported_from_the_completed_response():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["incomplete", "failed"])
+async def test_backend_token_usage_is_reported_from_an_unfinished_response(status):
+    """Tokens were spent even when the response ended incomplete or failed."""
+    service = _make_service(delegation=_responses_delegation())
+    service.start_llm_usage_metrics = AsyncMock()
+    service.push_error = AsyncMock()
+
+    await _drive(
+        service,
+        [
+            _response_event(_response_created()),
+            _response_event(
+                {
+                    "type": f"response.{status}",
+                    "response": {
+                        "id": "resp_1",
+                        "status": status,
+                        "output": [],
+                        "usage": {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+                    },
+                }
+            ),
+        ],
+    )
+
+    service.push_error.assert_awaited_once()
+    service.start_llm_usage_metrics.assert_awaited_once()
+    (tokens,) = service.start_llm_usage_metrics.call_args.args
+    assert tokens.total_tokens == 150
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["incomplete", "failed"])
+async def test_unfinished_response_without_usage_only_reports_the_error(status):
+    service = _make_service(delegation=_responses_delegation())
+    service.start_llm_usage_metrics = AsyncMock()
+    service.push_error = AsyncMock()
+
+    await _drive(
+        service,
+        [
+            _response_event(_response_created()),
+            _response_event(
+                {"type": f"response.{status}", "response": {"id": "resp_1", "status": status}}
+            ),
+        ],
+    )
+
+    service.push_error.assert_awaited_once()
+    service.start_llm_usage_metrics.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_intermediate_function_call_result_is_dropped():
     service = _make_service(delegation=_responses_delegation())
     recorder = _EventRecorder()
