@@ -1838,3 +1838,100 @@ async def test_a_queued_call_transfer_does_not_wait_for_a_call_that_stopped_send
 
     connection.audio_info.assert_called_once()
     target.dial.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ring_tone_is_two_seconds_on_and_four_off():
+    from pipecat.transports.sip.transport import _RingToneMixer
+
+    mixer = _RingToneMixer()
+    await mixer.start(8000)
+    second = bytes(2 * 8000)
+    heard = [np.frombuffer(await mixer.mix(second), dtype=np.int16) for _ in range(7)]
+
+    assert [bool(np.abs(each).max() > 1000) for each in heard] == [True, True] + [False] * 4 + [
+        True
+    ]
+    # The tone is 440 Hz and 480 Hz, and nothing else.
+    spectrum = np.abs(np.fft.rfft(heard[0]))
+    assert sorted(int(i) for i in np.argsort(spectrum)[-2:]) == [440, 480]
+    # A chunk that crosses the end of a cycle carries on with the next one.
+    await mixer.start(8000)
+    await mixer.mix(bytes(2 * 8000 * 6 - 160))
+    assert len(await mixer.mix(bytes(320))) == 320
+
+
+@pytest.mark.asyncio
+async def test_set_hold_music_plays_a_ring_tone_only_when_asked_and_no_mixer_is_set():
+    from pipecat.transports.sip.transport import _RingToneMixer
+
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    output._sample_rate = 8000
+    connection.flush_tx = Mock()
+    played = []
+
+    async def play(mixer=None):
+        played.append(mixer)
+        await asyncio.sleep(3600)
+
+    output._send_hold_music = play
+    output.create_task = lambda coroutine: asyncio.ensure_future(coroutine)
+    output.cancel_task = AsyncMock(side_effect=lambda task: task.cancel())
+
+    # An attended transfer with no hold_mixer leaves the caller in silence.
+    await output.set_hold_music(True)
+    assert output._hold_music_task is None
+
+    await output.set_hold_music(True, or_ring_tone=True)
+    await asyncio.sleep(0)
+    assert isinstance(played[0], _RingToneMixer)
+    await output.set_hold_music(False)
+    assert output._hold_music_task is None
+
+    # With a hold_mixer the caller hears it, not the ring tone.
+    output._hold_mixer = _ToneMixer()
+    output._hold_mixer_started = True
+    await output.set_hold_music(True, or_ring_tone=True)
+    await asyncio.sleep(0)
+    assert played[1] is output._hold_mixer
+    await output.set_hold_music(False)
+
+
+@pytest.mark.asyncio
+async def test_call_transfer_plays_to_the_caller_only_while_the_target_rings():
+    transport, connection, target = _in_a_call()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    sound = transport._output.set_hold_music
+
+    assert await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"}) is None
+    sound.assert_awaited_once_with(True, or_ring_tone=True)
+
+    order = []
+    sound.side_effect = lambda playing, **kwargs: order.append(f"sound {playing}")
+    connection.bridge = AsyncMock(side_effect=lambda other: order.append("bridge"))
+    await transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    assert order == ["sound False", "bridge"]
+
+    # Once bridged there is no sound left to stop.
+    await transport._on_transfer_target_closed(target, TARGET_PAYLOAD)
+    assert order == ["sound False", "bridge"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["cannot be placed", "target fails", "caller hangs up"])
+async def test_call_transfer_stops_the_sound_when_the_target_is_not_reached(outcome):
+    transport, connection, target = _in_a_call()
+    transport._output = Mock(set_hold_music=AsyncMock())
+    sound = transport._output.set_hold_music
+    if outcome == "cannot be placed":
+        target.dial = AsyncMock(side_effect=RuntimeError("not connected"))
+        assert "not connected" in await transport.sip_call_transfer({"toEndPoint": "sip:1@x.com"})
+    else:
+        assert await transport.sip_call_transfer({"toEndPoint": "sip:1@x.com"}) is None
+        if outcome == "target fails":
+            await transport._on_transfer_target_failed(target, {"message": "486 Busy Here"})
+        else:
+            await transport._on_call_closed(connection, {**IN_PAYLOAD, "sessionId": "7"})
+
+    assert [call.args[0] for call in sound.await_args_list] == [True, False]

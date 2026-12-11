@@ -135,6 +135,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
@@ -150,6 +151,7 @@ from pipecat.frames.frames import (
     InputDTMFFrame,
     InputImageRawFrame,
     InterruptionFrame,
+    MixerControlFrame,
     OutputAudioRawFrame,
     OutputDTMFFrame,
     OutputDTMFUrgentFrame,
@@ -298,6 +300,41 @@ class SIPCallTransferFrame(DataFrame):
     settings: Mapping[str, Any] = field(default_factory=dict)
 
 
+class _RingToneMixer(BaseAudioMixer):
+    """The ring tone a caller hears while a transfer's target rings.
+
+    The North American tone: 440 Hz and 480 Hz together, two seconds on
+    and four seconds off.
+    """
+
+    def __init__(self):
+        self._cycle = b""
+        self._position = 0
+
+    async def start(self, sample_rate: int):
+        t = np.arange(2 * sample_rate) / sample_rate
+        ring = np.sin(2 * np.pi * 440 * t) + np.sin(2 * np.pi * 480 * t)
+        cycle = np.zeros(6 * sample_rate, dtype=np.int16)
+        cycle[: len(ring)] = (ring * 4000).astype(np.int16)
+        self._cycle = cycle.tobytes()
+        self._position = 0
+
+    async def stop(self):
+        self._cycle = b""
+
+    async def process_frame(self, frame: MixerControlFrame):
+        pass
+
+    async def mix(self, audio: bytes) -> bytes:
+        size = len(audio)
+        if not self._cycle:
+            return audio
+        end = self._position + size
+        tone = (self._cycle * (end // len(self._cycle) + 1))[self._position : end]
+        self._position = end % len(self._cycle)
+        return tone
+
+
 # Daily's sip_call_transfer settings that only a PSTN transfer uses.
 _PSTN_TRANSFER_SETTINGS = ("callerId", "extension", "waitBeforeExtensionDialSec")
 
@@ -339,13 +376,16 @@ class SIPParams(TransportParams):
         audio_out_10ms_chunks: Overrides the base default of 4 with 2,
             so outbound audio reaches the call in 20 ms buffers matching
             typical RTP packet time.
-        hold_mixer: The music a caller hears while the bot speaks to the
-            target of an attended transfer (see
-            :meth:`SIPTransport.sip_brief_attended_transfer`), for
-            example a :class:`~pipecat.audio.mixers.soundfile_mixer.SoundfileMixer`.
-            Like ``audio_out_mixer`` it is started at the transport's
-            output sample rate and its sound is mono. None leaves the
-            caller in silence.
+        hold_mixer: The music a caller hears while waiting in a
+            transfer, for example a
+            :class:`~pipecat.audio.mixers.soundfile_mixer.SoundfileMixer`:
+            while the bot speaks to the target of an attended transfer
+            (see :meth:`SIPTransport.sip_brief_attended_transfer`), and
+            while the target of :meth:`SIPTransport.sip_call_transfer`
+            rings. Like ``audio_out_mixer`` it is started at the
+            transport's output sample rate and its sound is mono. With
+            None the caller waits in silence in an attended transfer,
+            and hears a ring tone in a call transfer.
 
     ``audio_in_channels`` and ``audio_out_channels`` (1 or 2) are the
     pipeline's side of the call. The call's own channel count comes from
@@ -580,21 +620,30 @@ class SIPOutputTransport(BaseOutputTransport):
         if kind == "audio":
             self._resampler.reset()
 
-    async def set_hold_music(self, playing: bool):
-        """Start or stop playing ``hold_mixer`` to the transport's own call."""
+    async def set_hold_music(self, playing: bool, *, or_ring_tone: bool = False):
+        """Start or stop playing ``hold_mixer`` to the transport's own call.
+
+        Args:
+            playing: Whether the caller should hear it.
+            or_ring_tone: Play a ring tone when there is no ``hold_mixer``.
+        """
         if playing:
-            if self._hold_mixer_started and self._hold_music_task is None:
-                self._hold_music_task = self.create_task(self._send_hold_music())
+            mixer = self._hold_mixer if self._hold_mixer_started else None
+            if mixer is None and or_ring_tone and self.sample_rate:
+                mixer = _RingToneMixer()
+                await mixer.start(self.sample_rate)
+            if mixer is not None and self._hold_music_task is None:
+                self._hold_music_task = self.create_task(self._send_hold_music(mixer))
         elif self._hold_music_task is not None:
             task, self._hold_music_task = self._hold_music_task, None
             await self.cancel_task(task)
             # Music already written would delay the bot's first words.
             self._connection.flush_tx()
 
-    async def _send_hold_music(self):
+    async def _send_hold_music(self, mixer: BaseAudioMixer | None = None):
         # The pipeline's own audio goes to the other call of the transfer
-        # meanwhile, so this is the only writer on the caller's call.
-        mixer = self._hold_mixer
+        # meanwhile, or nowhere, so this is the only writer on the caller's call.
+        mixer = mixer or self._hold_mixer
         if mixer is None:
             return
         silence = bytes(int(self.sample_rate * AUDIO_HOLD_CHUNK_SECS) * 2)
@@ -1018,8 +1067,10 @@ class SIPTransport(BaseTransport):
         caller. The two calls end together when either party hangs up.
 
         Returns once the call to the target is placed, before it is
-        answered. A target that does not answer, is busy or refuses ends
-        the caller's call.
+        answered. While it rings the caller hears
+        :attr:`SIPParams.hold_mixer`, or a ring tone when none is set. A
+        target that does not answer, is busy or refuses ends the caller's
+        call.
 
         Transfers at once, ahead of audio still queued in the pipeline, so
         the caller can miss the end of what the bot is saying. To transfer
@@ -1060,6 +1111,7 @@ class SIPTransport(BaseTransport):
         self._transfer = transfer
         # Speech already written for the caller would otherwise play on.
         self._connection.flush_tx()
+        await self._set_transfer_wait_sound(True)
         try:
             await target.connect()
             await target.dial(uri, headers=sip_headers, display_name=caller_name)
@@ -1067,9 +1119,15 @@ class SIPTransport(BaseTransport):
             # Nothing was placed: the caller's call is as it was.
             if self._transfer is transfer:
                 self._transfer = None
+            await self._set_transfer_wait_sound(False)
             await self._teardown_consult(target)
             return str(e)
         return None
+
+    async def _set_transfer_wait_sound(self, playing: bool):
+        """What the caller hears while a call transfer's target rings."""
+        if self._output:
+            await self._output.set_hold_music(playing, or_ring_tone=True)
 
     def _call_transfer_target(self, settings) -> tuple[str, dict | None, str | None, str | None]:
         """Check a call transfer's settings: ``(uri, sipHeaders, callerName, error)``."""
@@ -1122,6 +1180,7 @@ class SIPTransport(BaseTransport):
             # The answer is reported before the target's call has finished
             # setting up, which the bridge needs.
             await connection.wait_established()
+            await self._set_transfer_wait_sound(False)
             await self._connection.bridge(connection)
         except Exception as e:
             await self._fail_call_transfer(transfer, str(e))
@@ -1157,6 +1216,8 @@ class SIPTransport(BaseTransport):
         # Forget the transfer first: the events its teardown raises are
         # then no longer this transfer's.
         self._transfer = None
+        if not transfer.bridged:
+            await self._set_transfer_wait_sound(False)
         await self._teardown_consult(transfer.target)
         if hang_up_caller and self._connection.has_active_call:
             try:
