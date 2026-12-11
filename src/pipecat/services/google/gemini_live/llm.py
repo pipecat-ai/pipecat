@@ -22,7 +22,6 @@ from enum import StrEnum
 from typing import Any, cast
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 from typing_extensions import override
 
@@ -2003,6 +2002,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to Gemini: {frame}")
+
+        from PIL import Image
 
         buffer = io.BytesIO()
         Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")
