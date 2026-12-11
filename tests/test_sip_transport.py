@@ -2540,3 +2540,92 @@ async def test_a_target_reported_as_answered_twice_at_once_is_bridged_once():
 
     connection.bridge.assert_awaited_once_with(target)
     assert len(events) == 1
+
+
+#
+# Races in a call transfer
+#
+
+
+async def _completions(transport, connection, target, *actions):
+    """Run actions at once; return the completed events and settle."""
+    events = record_events(transport, ["on_call_transfer_completed"])
+    await asyncio.gather(*actions)
+    await settle()
+    return [args[0] for _, args in events]
+
+
+@pytest.mark.asyncio
+async def test_the_caller_hanging_up_while_the_bridge_is_set_up_ends_the_transfer_once():
+    transport, connection, target = await _started_call_transfer()
+    setting_up = asyncio.Event()
+    target.wait_established = AsyncMock(side_effect=setting_up.wait)
+    events = record_events(transport, CALL_TRANSFER_EVENTS)
+
+    answering = asyncio.ensure_future(
+        transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    )
+    await settle()
+    await transport._on_call_closed(connection, {**CALLER_PAYLOAD, "established": True})
+    setting_up.set()
+    await answering
+    await settle()
+
+    connection.bridge.assert_not_awaited()  # the caller's call is gone
+    names = [name for name, _ in events]
+    assert names.count("on_call_transfer_completed") == 1
+    assert "on_call_transfer_answered" not in names
+    assert names.count("on_dialin_stopped") == 1
+    target.disconnect.assert_awaited_once()
+    assert transport._transfer is None
+
+
+@pytest.mark.asyncio
+async def test_a_target_that_answers_and_hangs_up_at_once_fails_the_transfer_once():
+    transport, connection, target = await _started_call_transfer()
+    setting_up = asyncio.Event()
+    target.wait_established = AsyncMock(side_effect=setting_up.wait)
+
+    answering = asyncio.ensure_future(
+        transport._on_transfer_target_answered(target, TARGET_PAYLOAD)
+    )
+    await settle()
+    completed = await _completions(
+        transport,
+        connection,
+        target,
+        transport._on_transfer_target_closed(target, {**TARGET_PAYLOAD, "reason": "bye"}),
+    )
+    setting_up.set()
+    await answering
+    await settle()
+
+    assert [c["completeStatus"] for c in completed] == ["failed"]
+    connection.bridge.assert_not_awaited()  # nothing is left to bridge
+    connection.hangup.assert_awaited_once()
+    assert transport._transfer is None and not transport._call_end_reported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["target hangs up", "caller hangs up", "time limit", "leave"])
+async def test_a_bridged_call_ended_two_ways_at_once_completes_once(other):
+    transport, connection, target = await _bridged_call_transfer()
+    transfer = transport._transfer
+    second = {
+        "target hangs up": lambda: transport._on_transfer_target_closed(target, TARGET_PAYLOAD),
+        "caller hangs up": lambda: transport._on_call_closed(
+            connection, {**CALLER_PAYLOAD, "established": True}
+        ),
+        "time limit": lambda: transport._end_call_transfer(
+            transfer, hang_up_caller=True, ended_by="time_limit"
+        ),
+        "leave": lambda: transport._before_leave(),
+    }[other]
+
+    completed = await _completions(
+        transport, connection, target, transport.sip_end_call_transfer(), second()
+    )
+
+    assert len(completed) == 1 and completed[0]["completeStatus"] == "completed"
+    target.disconnect.assert_awaited_once()
+    assert transport._transfer is None and transfer.over.is_set()

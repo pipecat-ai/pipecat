@@ -1371,6 +1371,9 @@ class SIPTransport(BaseTransport):
             # The answer is reported before the target's call has finished
             # setting up, which the bridge needs.
             await connection.wait_established()
+            if self._transfer is not transfer:
+                # The transfer ended while the target's call was setting up.
+                return
             await self._set_transfer_wait_sound(False)
             await self._connection.bridge(connection)
         except Exception as e:
