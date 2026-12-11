@@ -1212,6 +1212,7 @@ class SIPTransport(BaseTransport):
         target.add_event_handler("call_failed", self._on_transfer_target_failed)
         target.add_event_handler("call_closed", self._on_transfer_target_closed)
         target.add_event_handler("dtmf", self._on_transfer_target_dtmf)
+        target.add_event_handler("audio_warning", self._on_transfer_target_audio_warning)
         caller = self._connection.call_data()
         data = {
             "sessionId": caller.get("sessionId"),
@@ -1416,6 +1417,12 @@ class SIPTransport(BaseTransport):
         transfer = self._transfer
         if transfer is not None and connection is transfer.target:
             await self._forward_dtmf(transfer, self._connection, digit_event.digit)
+
+    async def _on_transfer_target_audio_warning(self, connection, warning, direction, session_id):
+        # The bot never feeds or reads the target's call itself, so only a
+        # slipping bridge is worth a line.
+        if getattr(warning, "direction", None) == "bridge":
+            await self._on_audio_warning(connection, warning, direction, session_id)
 
     async def _forward_dtmf(self, transfer: _CallTransfer, to: SIPConnection, digit: str):
         """Send a digit one bridged call received on the other call.
@@ -1789,6 +1796,7 @@ class SIPTransport(BaseTransport):
         self._on_agent_leg = False
         agent.add_event_handler("call_closed", self._on_transfer_target_closed)
         agent.add_event_handler("dtmf", self._on_transfer_target_dtmf)
+        agent.add_event_handler("audio_warning", self._on_transfer_target_audio_warning)
         await self._call_transfer_bridged(transfer)
 
     async def sip_cancel_attended_transfer(self) -> str | None:
@@ -2106,6 +2114,12 @@ class SIPTransport(BaseTransport):
         await self._call_event_handler("on_participant_updated", self._participant(data))
 
     async def _on_audio_warning(self, connection, warning, direction, session_id):
+        if getattr(warning, "direction", None) == "bridge":
+            # Two bridged calls whose far ends run at slightly different
+            # rates, or lose packets, slip a frame now and then. Nothing the
+            # application can act on, so it is logged and not reported.
+            logger.warning(f"{self} transferred call: {warning.message}")
+            return
         data = {"sessionId": session_id, "errorMsg": str(warning)}
         if direction == "in":
             await self._call_event_handler("on_dialin_warning", data)

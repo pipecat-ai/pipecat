@@ -2495,3 +2495,30 @@ async def test_complete_attended_transfer_by_bridge_needs_an_answered_target():
     error = await transport.sip_complete_attended_transfer(bridge=True)
     assert error == "the transfer target has not answered"
     connection.bridge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_slipping_bridge_is_logged_and_not_reported():
+    from loguru import logger
+
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_dialin_warning", "on_dialout_warning"])
+    lines = []
+    sink = logger.add(lambda message: lines.append(str(message)), level="WARNING")
+    slipped = SimpleNamespace(direction="bridge", message="bridge: audio slipped (4 frames)")
+    starved = SimpleNamespace(direction="tx", message="tx: the application is slow")
+    try:
+        await transport._on_audio_warning(connection, slipped, "in", "7")
+        await transport._on_transfer_target_audio_warning(target, slipped, "out", "8")
+        await transport._on_transfer_target_audio_warning(target, starved, "out", "8")
+        await settle()
+    finally:
+        logger.remove(sink)
+
+    assert events == []
+    assert len(lines) == 2 and all("audio slipped (4 frames)" in line for line in lines)
+
+    # Any other warning on the bot's own call is reported as before.
+    await transport._on_audio_warning(connection, starved, "in", "7")
+    await settle()
+    assert [name for name, _ in events] == ["on_dialin_warning"]
