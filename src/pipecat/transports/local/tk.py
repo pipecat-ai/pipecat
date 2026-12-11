@@ -138,6 +138,7 @@ class TkOutputTransport(BaseOutputTransport):
     providing a complete multimedia output solution for desktop applications.
     """
 
+    _fixed_audio_out_channels = True
     _params: TkTransportParams
 
     def __init__(self, tk_root: tk.Tk, py_audio: pyaudio.PyAudio, params: TkTransportParams):
