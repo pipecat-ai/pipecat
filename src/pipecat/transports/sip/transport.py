@@ -356,12 +356,14 @@ class _CallTransfer:
         return_on_failure: Whether the bot goes back to the caller when the
             target is not reached; otherwise the caller's call ends.
         bridged: Whether the caller's call and the target's are bridged.
+        digits: Held while one digit is forwarded, so digits keep their order.
     """
 
     target: SIPConnection
     data: dict
     return_on_failure: bool = False
     bridged: bool = False
+    digits: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class SIPParams(TransportParams):
@@ -1080,7 +1082,8 @@ class SIPTransport(BaseTransport):
         itself. Nothing is asked of the far end and no REFER is sent, so
         it works where :meth:`sip_refer` and :meth:`sip_attended_transfer`
         do not. From this call on the bot neither hears nor speaks to the
-        caller. The two calls end together when either party hangs up.
+        caller. DTMF digits either party sends reach the other. The two
+        calls end together when either party hangs up.
 
         Returns once the call to the target is placed, before it is
         answered. While it rings the caller hears
@@ -1125,6 +1128,7 @@ class SIPTransport(BaseTransport):
         target.add_event_handler("call_answered", self._on_transfer_target_answered)
         target.add_event_handler("call_failed", self._on_transfer_target_failed)
         target.add_event_handler("call_closed", self._on_transfer_target_closed)
+        target.add_event_handler("dtmf", self._on_transfer_target_dtmf)
         caller = self._connection.call_data()
         data = {
             "sessionId": caller.get("sessionId"),
@@ -1241,6 +1245,27 @@ class SIPTransport(BaseTransport):
             await self._end_call_transfer(transfer, hang_up_caller=True, ended_by="target")
         else:
             await self._fail_call_transfer(transfer, data.get("reason", ""))
+
+    async def _on_transfer_target_dtmf(self, connection, digit_event, session_id):
+        transfer = self._transfer
+        if transfer is not None and connection is transfer.target:
+            await self._forward_dtmf(transfer, self._connection, digit_event.digit)
+
+    async def _forward_dtmf(self, transfer: _CallTransfer, to: SIPConnection, digit: str):
+        """Send a digit one bridged call received on the other call.
+
+        The bridge carries audio only. The digit goes out in the receiving
+        connection's own ``dtmf_mode``, whichever way it arrived.
+        """
+        if not transfer.bridged:
+            return
+        async with transfer.digits:
+            if self._transfer is not transfer:
+                return
+            try:
+                await to.send_dtmf(digit)
+            except Exception as e:
+                logger.debug(f"{self} forwarding DTMF digit {digit!r}: {e}")
 
     async def _fail_call_transfer(
         self,
@@ -1838,6 +1863,11 @@ class SIPTransport(BaseTransport):
         await self._call_event_handler("on_sip_info", data)
 
     async def _on_dtmf(self, connection, digit_event, session_id):
+        transfer = self._transfer
+        if transfer is not None:
+            # The bot is out of the call: the digit is the target's to hear.
+            await self._forward_dtmf(transfer, transfer.target, digit_event.digit)
+            return
         # No "method" key: the binding's DigitEvent does not say how the
         # digit arrived, and guessing would fake Daily's field.
         data = {"sessionId": session_id, "tone": digit_event.digit}

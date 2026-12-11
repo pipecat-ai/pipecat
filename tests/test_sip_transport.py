@@ -471,6 +471,7 @@ def _fake_consult():
     consult.dial = AsyncMock()
     consult.wait_established = AsyncMock()
     consult.disconnect = AsyncMock()
+    consult.send_dtmf = AsyncMock()
     return consult
 
 
@@ -2148,3 +2149,63 @@ async def test_call_transfer_refuses_a_return_on_failure_that_is_not_a_boolean()
         {"toEndPoint": "sip:1@x.com", "returnOnFailure": "yes"}
     )
     assert error == "returnOnFailure must be true or false"
+
+
+@pytest.mark.asyncio
+async def test_bridged_call_forwards_dtmf_both_ways_and_keeps_it_from_the_bot():
+    transport, connection, target = await _bridged_call_transfer()
+    events = record_events(transport, ["on_dtmf_event"])
+
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    target.send_dtmf.assert_awaited_once_with("5")
+
+    await transport._on_transfer_target_dtmf(
+        target, SimpleNamespace(digit="#", duration_ms=100), "8"
+    )
+    connection.send_dtmf.assert_awaited_once_with("#")
+
+    await settle()
+    assert events == []
+    transport._input.push_frame.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_digits_pressed_while_the_target_rings_go_nowhere():
+    transport, connection, target = await _started_call_transfer()
+
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    await transport._on_transfer_target_dtmf(
+        target, SimpleNamespace(digit="#", duration_ms=100), "8"
+    )
+
+    target.send_dtmf.assert_not_awaited()
+    connection.send_dtmf.assert_not_awaited()
+    transport._input.push_frame.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_digits_keep_their_order():
+    transport, connection, target = await _bridged_call_transfer()
+    sent = []
+
+    async def slow_send(digit):
+        # The first digit takes longest to send.
+        await asyncio.sleep(0.03 if digit == "1" else 0)
+        sent.append(digit)
+
+    target.send_dtmf = AsyncMock(side_effect=slow_send)
+    await asyncio.gather(
+        *(
+            transport._on_dtmf(connection, SimpleNamespace(digit=d, duration_ms=100), "7")
+            for d in "123"
+        )
+    )
+    assert sent == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_a_digit_that_cannot_be_forwarded_does_not_end_the_bridged_call():
+    transport, connection, target = await _bridged_call_transfer()
+    target.send_dtmf = AsyncMock(side_effect=RuntimeError("no active call"))
+    await transport._on_dtmf(connection, SimpleNamespace(digit="5", duration_ms=100), "7")
+    assert transport._transfer.bridged
