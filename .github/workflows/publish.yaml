@@ -11,6 +11,8 @@ on:
 jobs:
   build:
     name: 'Build and upload wheels'
+    # Only in pipecat-ai/pipecat: copies of the repo must not act on its behalf.
+    if: github.repository == 'pipecat-ai/pipecat'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repo

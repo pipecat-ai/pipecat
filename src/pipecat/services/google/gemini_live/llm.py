@@ -475,10 +475,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     _DEFAULT_THINKING_LEVEL = ThinkingLevel.LOW
 
     @property
-    def _is_gemini_3(self) -> bool:
-        """Check if the current model is a Gemini 3.x model."""
+    def _uses_gemini_3_protocol(self) -> bool:
+        """Whether the current model speaks the Gemini 3.x-and-newer Live protocol.
+
+        Gemini 3.0 changed how a seeded context is turned into a reply; every
+        later model, the Gemini 4 Live family included, kept that behavior,
+        so the gate is a floor rather than a single major version.
+        """
         version = self._gemini_version
-        return version is not None and version[0] == 3
+        return version is not None and version[0] >= 3
 
     @property
     def _gemini_version(self) -> tuple[int, int] | None:
@@ -1197,9 +1202,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         logger.debug(f"{self}: completing the turn for appended content")
         try:
             await self._session.send_client_content(turn_complete=True)
-            # Gemini 3.x wants turn_complete=True, but also won't run inference
-            # without a realtime input.
-            if self._is_gemini_3:
+            # Gemini 3.x and newer want turn_complete=True, but also won't
+            # run inference without a realtime input.
+            if self._uses_gemini_3_protocol:
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
             await self._handle_send_error(e)
@@ -2084,10 +2089,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         # On reconnect, Gemini 2.5 needs us to force an inference so the user
         # doesn't momentarily experience a "forgotten" assistant (see
-        # docstring). Gemini 3.x doesn't have that limitation. In the
+        # docstring). Gemini 3.x and newer don't have that limitation. In the
         # non-reconnect case we honor the configured setting.
         if for_reconnect:
-            trigger_inference = not self._is_gemini_3
+            trigger_inference = not self._uses_gemini_3_protocol
         else:
             trigger_inference = self._inference_on_context_initialization
 
@@ -2095,7 +2100,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         # Enforce Gemini 2.5's "seed must end with user turn" requirement.
         seed_messages = messages
-        if not self._is_gemini_3:
+        if not self._uses_gemini_3_protocol:
             last_role = getattr(messages[-1], "role", None)
             if last_role != "user":
                 seed_messages = messages + [Content(role="user", parts=[Part(text=" ")])]
@@ -2107,8 +2112,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 turns=seed_messages,
                 turn_complete=trigger_inference,
             )
-            # Gemini 3.x wants turn_complete=True, but also won't run inference without a realtime input
-            if self._is_gemini_3 and trigger_inference:
+            # Gemini 3.x and newer want turn_complete=True, but also won't run inference without a realtime input
+            if self._uses_gemini_3_protocol and trigger_inference:
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
             await self._handle_send_error(e)
@@ -2116,7 +2121,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # Gemini 2.5-only workaround: when we've seeded without triggering
         # inference, flag that the next user_stopped_speaking should send
         # turn_complete=True so 2.5 picks up the seeded history.
-        if not trigger_inference and not self._is_gemini_3:
+        if not trigger_inference and not self._uses_gemini_3_protocol:
             self._needs_initial_turn_complete_message = True
 
         self._ready_for_realtime_input = True

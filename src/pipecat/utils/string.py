@@ -94,15 +94,11 @@ SENTENCE_ENDING_PUNCTUATION: frozenset[str] = frozenset(
         # Khmer
         "។",  # Khmer sign khan
         "៕",  # Khmer sign bariyoosan
-        # Lao
-        "໌",  # Lao cancellation mark (used as period)
         # Tibetan
         "།",  # Tibetan mark intersyllabic tsheg
         "༎",  # Tibetan mark delimiter tsheg bstar
         # Armenian
         "։",  # Armenian full stop
-        "՜",  # Armenian exclamation mark
-        "՞",  # Armenian question mark
         # Ethiopic script (Amharic)
         "።",  # Ethiopic full stop
         "፧",  # Ethiopic question mark

@@ -45,7 +45,7 @@ load_dotenv(override=True)
 {{ helpers.get_call_info_function() }}
 {% endif %}
 
-{% if 'daily_pstn_dialout' in transports or 'twilio_daily_sip_dialout' in transports %}
+{% if 'daily_pstn_dialout' in transports %}
 {{ helpers.dialout_manager_class(transports) }}
 {% endif %}
 
@@ -53,11 +53,18 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
     """Run the voice bot for this session.
 
     Args:
+{% if 'daily_pstn_dialout' in transports %}
         transport: The transport for this session, built by ``create_transport``
-            (or by hand for the dial-out/SIP production flows).
-        runner_args: Runner session arguments. Carries the request ``body``
-            (e.g. dial-out settings, SIP call details) and ``session_id``; the
-            standard web/telephony pipelines don't need it.
+            (or by hand for the Daily PSTN dial-out production flow).
+{% else %}
+        transport: The transport for this session, built by ``create_transport``.
+{% endif %}
+{% if 'daily_pstn_dialout' in transports or 'sip_dialout' in transports %}
+        runner_args: Runner session arguments. The request ``body`` carries the
+            dial-out settings.
+{% else %}
+        runner_args: Runner session arguments.
+{% endif %}
     """
     logger.info("Starting bot")
 
@@ -74,31 +81,24 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point."""
     {% if enable_krisp %}
-    # Krisp is available when deployed to Pipecat Cloud
-    if os.environ.get("ENV") != "local":
-        from pipecat.audio.filters.krisp_viva_filter import KrispVivaFilter
+    # Krisp noise reduction runs where its model is installed, such as Pipecat Cloud.
+    from pipecat.audio.filters.krisp_viva_availability import krisp_viva_filter_if_available
 
-        krisp_filter = KrispVivaFilter()
-    else:
-        krisp_filter = None
+    krisp_filter = krisp_viva_filter_if_available()
     {% endif %}
 
-    {# Bot entry point. Dial-out and SIP keep a bespoke production flow (room/token
-       + call settings arrive in the request body, built by server.py) with an
-       optional create_transport fallback for local testing (webrtc/eval);
-       everything else — including Daily PSTN dial-in — goes through the unified
-       create_transport path. #}
+    {# Bot entry point. Daily PSTN dial-out keeps a bespoke production flow (room/token
+       + call settings arrive in the request body, built by server.py) with a
+       create_transport fallback for local testing (webrtc/eval); everything else
+       goes through the unified create_transport path. #}
     {% if 'daily_pstn_dialout' in transports %}
     {# Daily PSTN dial-out has its own special flow with server.py. #}
 {% include 'server/_blocks/bot_entry_daily_pstn.jinja2' %}
-    {% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-    {# Twilio + Daily SIP has its own special flow with server.py. #}
-{% include 'server/_blocks/bot_entry_twilio_daily_sip.jinja2' %}
     {% else %}
     {# Single, unified path: create_transport builds the right transport from the
-       runner_args type. You supply only the params; serializers and telephony parsing
-       are handled for you. #}
-{{ transport_setup.transport_params(transports, enable_krisp, enable_eval, video_input, video_output) | indent(4, first=True) }}
+       runner_args type, with audio in and out; serializers and telephony parsing are
+       handled for you. #}
+{{ transport_setup.transport_params(enable_krisp, video_input, video_output) | indent(4, first=True) }}
 
     {% if 'twilio' in transports %}
     # OPTIONAL personalization: create_transport parsed the Twilio websocket, so the

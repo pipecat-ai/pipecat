@@ -30,11 +30,11 @@ from pipecat.frames.frames import (
     LLMSetToolsFrame,
     LLMTextFrame,
     LLMUpdateSettingsFrame,
+    OutputAudioRawFrame,
     TranscriptionFrame,
 )
 from pipecat.processors.aggregators.async_tool_messages import ASYNC_TOOL_INSTRUCTIONS
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService
 from pipecat.utils.async_tool_cancellation import (
     ASYNC_TOOL_CANCELLATION_INSTRUCTIONS,
@@ -61,13 +61,14 @@ def created_texts(peer):
 def hold_audio(output):
     """Keep the bot speaking until the returned event is set."""
     release = asyncio.Event()
-    write_audio = output.write_audio_frame
+    write_audio = output.write_frame
 
     async def held_write(frame):
-        await release.wait()
+        if isinstance(frame, OutputAudioRawFrame):
+            await release.wait()
         return await write_audio(frame)
 
-    output.write_audio_frame = held_write
+    output.write_frame = held_write
     return release
 
 

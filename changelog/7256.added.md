@@ -1,0 +1,1 @@
+- `XAISTTService` now supports xAI's `format` setting, which applies Inverse Text Normalization so spoken numbers, currency and units are transcribed in written form.

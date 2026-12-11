@@ -41,7 +41,8 @@ def language_to_xai_stt_language(language: Language) -> str:
     """Convert a Language enum to the xAI STT language code.
 
     xAI STT accepts two-letter language codes (e.g. ``en``, ``fr``, ``de``,
-    ``ja``). When set, the server applies Inverse Text Normalization.
+    ``ja``). The code biases recognition and selects the formatting rules the
+    ``format`` setting applies.
 
     Args:
         language: The Language enum value to convert.
@@ -97,6 +98,10 @@ class XAISTTSettings(STTSettings):
             names. Up to 100 terms of 50 characters each.
         filler_words: When True, transcripts keep disfluencies such as "uh"
             and "um" instead of dropping them.
+        format: When True, the server applies Inverse Text Normalization,
+            writing spoken numbers, currency and units in their written form
+            ("one hundred dollars" becomes "$100"). Requires ``language``, and
+            takes effect for ar, de, en, es, fr, ja, pt, ru, sv, vi and zh.
         vad_threshold: Speech probability, 0.0-1.0, above which audio is sent
             for transcription. Server default is 0.08; lower it for quiet or
             noisy speech.
@@ -119,6 +124,7 @@ class XAISTTSettings(STTSettings):
     diarize: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     keyterm: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     filler_words: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    format: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     smart_turn: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     smart_turn_timeout: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -185,6 +191,7 @@ class XAISTTService(WebsocketSTTService):
             diarize=None,
             keyterm=None,
             filler_words=None,
+            format=None,
             vad_threshold=None,
             smart_turn=None,
             smart_turn_timeout=None,
@@ -284,6 +291,7 @@ class XAISTTService(WebsocketSTTService):
             "diarize": s.diarize,
             "keyterm": s.keyterm,
             "filler_words": s.filler_words,
+            "format": s.format,
             "vad_threshold": s.vad_threshold,
             "smart_turn": s.smart_turn,
             "smart_turn_timeout": s.smart_turn_timeout,

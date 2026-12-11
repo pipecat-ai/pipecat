@@ -15,7 +15,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -76,6 +76,11 @@ class AWSBedrockLLMSettings(LLMSettings):
             ``outputConfig.effort``; only reasoning models accept it, and a model
             that does not support it rejects the request. See:
             https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_OutputConfig.html
+        service_tier: Which service tier serves the request — "reserved",
+            "priority", "default" or "flex". Sent as Converse's ``serviceTier.type``;
+            a model that does not offer the tier rejects the request, and omitting
+            it serves the request on the standard tier. See:
+            https://docs.aws.amazon.com/bedrock/latest/userguide/service-tiers-inference.html
         enable_prompt_caching: Whether to enable prompt caching by adding cachePoint
             markers to system prompts and tool definitions. Can reduce TTFT by up to
             85% for multi-turn conversations. See:
@@ -86,6 +91,9 @@ class AWSBedrockLLMSettings(LLMSettings):
     stop_sequences: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     latency: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     effort: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    service_tier: Literal["reserved", "priority", "default", "flex"] | str | None | NotGiven = (
+        field(default_factory=lambda: NOT_GIVEN)
+    )
     enable_prompt_caching: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     additional_model_request_fields: dict[str, Any] | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
@@ -202,6 +210,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             stop_sequences=None,
             latency=None,
             effort=None,
+            service_tier=None,
             enable_prompt_caching=False,
             additional_model_request_fields={},
         )
@@ -344,6 +353,9 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
         if self._settings.effort:
             request_params["outputConfig"] = {"effort": self._settings.effort}
+
+        if self._settings.service_tier:
+            request_params["serviceTier"] = {"type": self._settings.service_tier}
 
         if system:
             request_params["system"] = system
@@ -546,6 +558,9 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
             if self._settings.effort:
                 request_params["outputConfig"] = {"effort": self._settings.effort}
+
+            if self._settings.service_tier:
+                request_params["serviceTier"] = {"type": self._settings.service_tier}
 
             # Add cache checkpoints to system prompts and tool definitions.
             # This enables prompt caching for providers that support it (e.g.

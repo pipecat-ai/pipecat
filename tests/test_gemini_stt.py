@@ -22,7 +22,7 @@ def make_service(**settings_kwargs):
     service._name = "GeminiSTTService#0"
     service._user_id = "user"
     service._settings = GeminiSTTService.Settings(
-        model="gemini-3.5-transcribe-live",
+        model="gemini-transcribe-live-1",
         language=None,
         languages=[],
         language_auto=None,

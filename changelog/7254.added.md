@@ -1,0 +1,1 @@
+- `SonioxSTTService` now maps Icelandic, Sundanese and Uzbek, three languages Soniox has added to its supported list.

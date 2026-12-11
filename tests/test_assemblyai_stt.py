@@ -27,6 +27,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.assemblyai.models import (
     AssemblyAIConnectionParams,
+    ErrorMessage,
     TerminationMessage,
     TurnMessage,
     Word,
@@ -35,6 +36,7 @@ from pipecat.services.assemblyai.stt import AssemblyAISTTService, is_u3_pro_mode
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.utils.errors import ErrorCategory
 from tests.frame_processor_helpers import frame_processor_setup
 
 
@@ -1914,3 +1916,84 @@ def test_empty_final_in_assemblyai_turn_detection_mode_pushes_nothing():
     service.request_finalize()
 
     assert _handled_frames(service, _empty_final()) == []
+
+
+def test_error_message_parsing_and_handling():
+    service = AssemblyAISTTService(api_key="test-key")
+    pushed_errors = []
+
+    async def fake_push_error(*args, **kwargs):
+        pushed_errors.append((args, kwargs))
+
+    service.push_error = fake_push_error
+
+    raw = {
+        "type": "Error",
+        "error_code": 3005,
+        "error": "Session duration exceeded",
+    }
+
+    parsed = service._parse_message(raw)
+    assert isinstance(parsed, ErrorMessage)
+    assert parsed.error_code == 3005
+    assert parsed.error == "Session duration exceeded"
+
+    asyncio.run(service._handle_message(raw))
+
+    assert len(pushed_errors) == 1
+    _, kwargs = pushed_errors[0]
+    assert kwargs["error_msg"] == "AssemblyAI STT error [3005]: Session duration exceeded"
+    assert kwargs["category"] == ErrorCategory.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "code,category",
+    [
+        (1008, ErrorCategory.AUTHENTICATION),
+        (3006, ErrorCategory.INVALID_REQUEST),
+        (3007, ErrorCategory.INVALID_REQUEST),
+        (3009, ErrorCategory.RATE_LIMIT),
+    ],
+)
+def test_error_message_category(code, category):
+    service = AssemblyAISTTService(api_key="test-key")
+    pushed_errors = []
+
+    async def fake_push_error(*args, **kwargs):
+        pushed_errors.append((args, kwargs))
+
+    service.push_error = fake_push_error
+
+    asyncio.run(service._handle_message({"type": "Error", "error_code": code, "error": "x"}))
+
+    assert len(pushed_errors) == 1
+    _, kwargs = pushed_errors[0]
+    assert kwargs["error_msg"] == f"AssemblyAI STT error [{code}]: x"
+    assert kwargs["category"] == category
+
+
+def test_error_message_without_error_code():
+    service = AssemblyAISTTService(api_key="test-key")
+    pushed_errors = []
+
+    async def fake_push_error(*args, **kwargs):
+        pushed_errors.append((args, kwargs))
+
+    service.push_error = fake_push_error
+
+    raw = {
+        "type": "Error",
+        "error": "Generic connection problem",
+    }
+
+    parsed = service._parse_message(raw)
+    assert isinstance(parsed, ErrorMessage)
+    assert parsed.error_code is None
+    assert parsed.error == "Generic connection problem"
+
+    asyncio.run(service._handle_message(raw))
+
+    assert len(pushed_errors) == 1
+    _, kwargs = pushed_errors[0]
+    assert kwargs["error_msg"] == "AssemblyAI STT error: Generic connection problem"
+    assert kwargs["category"] == ErrorCategory.UNKNOWN

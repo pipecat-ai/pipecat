@@ -471,7 +471,26 @@ class SIPOutputTransport(BaseOutputTransport):
         if kind == "audio":
             self._resampler.reset()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames and DTMF to the call.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write one audio buffer to the call, at its rate and channel count.
 
         The call's transmit buffer never blocks and rejects what it
@@ -512,7 +531,7 @@ class SIPOutputTransport(BaseOutputTransport):
                 await asyncio.sleep(AUDIO_OUT_RETRY_SECS)
         return True
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write one video frame to the call, converting RGB to I420.
 
         The base sender has already resized the frame to
@@ -534,7 +553,7 @@ class SIPOutputTransport(BaseOutputTransport):
     def _supports_native_dtmf(self) -> bool:
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         if not frame.buttons:
             return
         # Route through the transport's never-raise surface: a DTMF frame
@@ -741,14 +760,15 @@ class SIPTransport(BaseTransport):
         return None
 
     async def set_hangup_headers(self, headers: dict | None) -> str | None:
-        """Set the custom headers for the BYE that ends the active call.
+        """Set the custom headers for the message that ends the active call.
 
         A contact-center platform reads from the bot's BYE where to route
-        the caller next. The headers are sent whenever this side ends the
-        call: on an ``EndFrame``, on :meth:`stop_dialout`, or when the
-        pipeline is cancelled. Call it at any time once the call is
-        connected; each call replaces the headers set before, and None
-        clears them. A SIP-only addition; see
+        the caller next. The headers are sent however the call ends: on an
+        ``EndFrame``, on :meth:`stop_dialout`, when the pipeline is
+        cancelled, when the call receives no audio for ``rtp_timeout``
+        seconds, and on the answer to the far end's own hang-up. Call it
+        at any time once the call is connected; each call replaces the
+        headers set before, and None clears them. A SIP-only addition; see
         :meth:`SIPConnection.set_hangup_headers
         <pipecat.transports.sip.connection.SIPConnection.set_hangup_headers>`.
 
@@ -764,7 +784,7 @@ class SIPTransport(BaseTransport):
             An error description, or None on success.
         """
         try:
-            self._connection.set_hangup_headers(headers)
+            await self._connection.set_hangup_headers(headers)
         except Exception as e:
             return str(e)
         return None
@@ -1103,8 +1123,8 @@ class SIPTransport(BaseTransport):
         if stats is not None:
             await self._call_event_handler("on_call_quality_stats", stats)
         # A completed transfer (blind REFER or attended Replaces) closes the
-        # active call by protocol; the connection flags it from the stack's close
-        # reason, so report "transferred" to distinguish it from a hangup — and a
+        # active call by protocol; the connection flags it from the call's close
+        # cause, so report "transferred" to distinguish it from a hangup — and a
         # caller hangup racing the REFER is correctly not flagged.
         transferred = bool(data.get("transferred"))
         if data.get("direction") == "in":
