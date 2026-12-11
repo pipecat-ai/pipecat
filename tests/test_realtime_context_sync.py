@@ -858,6 +858,68 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
         self.assertEqual(self.sent, [("insert", "item_A", "item_output")])
 
+    async def _set_up_to_add_function_calls(self) -> tuple[dict, dict]:
+        """Set up as a service that gives an added function call and its result an item each.
+
+        Returns a call's two messages, for an update to add.
+        """
+
+        async def delete_item(context_sync, item_id):
+            self.sent.append(("delete", item_id))
+
+        async def insert_message(context_sync, message, previous_item_id):
+            kind = "output" if message["role"] == "tool" else "call"
+            item_id = f"item_{kind}"
+            self.sent.append(("insert", item_id, previous_item_id))
+            context_sync.record_function_call_provider_item(item_id, "call_1")
+
+        async def settle_function_call(context_sync, tool_call_id, result):
+            self.sent.append(("settle", tool_call_id))
+
+        self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
+        self.context_sync.add_event_handler("on_insert_message", insert_message)
+        self.context_sync.add_event_handler("on_settle_function_call", settle_function_call)
+        await self._set_up(handle_edits=False)
+        call = {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ],
+        }
+        return call, _tool_result("call_1", "42")
+
+    async def test_an_added_function_call_result_follows_the_item_of_its_call(self):
+        call, result = await self._set_up_to_add_function_calls()
+
+        await self._update([self.first, call, result, self.second])
+
+        self.assertEqual(
+            self.sent,
+            [("insert", "item_call", "item_first"), ("insert", "item_output", "item_call")],
+        )
+        self.assertEqual(self.warnings, [])
+
+    async def test_an_added_function_call_can_be_removed(self):
+        call, result = await self._set_up_to_add_function_calls()
+        frame = await self._update([self.first, self.second, call, result])
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        self.sent.clear()
+
+        await self._update([self.first, self.second])
+
+        self.assertEqual(self.sent, [("delete", "item_call"), ("delete", "item_output")])
+        self.assertEqual(self.warnings, [])
+
+    async def test_a_function_call_result_an_update_adds_is_not_sent_again(self):
+        call, result = await self._set_up_to_add_function_calls()
+        frame = await self._update([self.first, self.second, call, result])
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        self.sent.clear()
+
+        await self.context_sync.handle_context(self.context, FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.sent, [])
+
     async def test_a_function_call_the_context_has_yet_to_record_is_left_alone(self):
         await self._set_up()
         self.context_sync.record_function_call_provider_item("item_call", "call_1")
@@ -987,6 +1049,20 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [("append", ["C", "D"], True)])
         self.assertEqual(self.warnings, [])
         self.assertEqual(len(frame.realtime_patch.insertions), 1)
+
+    async def test_a_function_call_result_an_append_adds_is_not_sent_again(self):
+        async def settle_function_call(context_sync, tool_call_id, result):
+            self.sent.append(("settle", tool_call_id))
+
+        self.context_sync.add_event_handler("on_settle_function_call", settle_function_call)
+        await self._set_up()
+        append = LLMMessagesAppendFrame(messages=[_tool_result("call_1", "42")])
+        await self.context_sync.handle_messages_append(append)
+        self.context.apply_realtime_patch(append.realtime_patch)
+
+        await self.context_sync.handle_context(self.context, FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.sent, [("append", ["42"], None)])
 
     async def test_an_appended_message_the_service_made_no_item_for_can_be_removed(self):
         await self._set_up(deletes_items=True)

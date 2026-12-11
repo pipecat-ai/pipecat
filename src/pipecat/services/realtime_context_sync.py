@@ -150,7 +150,10 @@ class RealtimeContextSync(BaseObject):
     call's provider items. It records those items by the call's id
     (:meth:`record_function_call_provider_item`), and this class finds the
     call's messages in the conversation by that id. A call's messages are
-    removed at the provider together or not at all.
+    removed at the provider together or not at all. A service that gives the
+    messages of a function call items of their own when a frame adds them
+    records those items the same way. A result a frame adds reaches the
+    provider with the frame's other messages, so it settles its call.
 
     A patch is made at the provider whole or not at all. Before sending
     anything, this class checks that it knows an item for every message the
@@ -565,8 +568,18 @@ class RealtimeContextSync(BaseObject):
                 already includes them.
         """
         assert self._context is not None
+        await self._settle_function_calls_in(
+            self._current_messages(self._context), send=send_new_results
+        )
 
-        for message in self._current_messages(self._context):
+    async def _settle_function_calls_in(self, messages: list[LLMContextMessage], *, send: bool):
+        """Settle every function call that messages hold a result for.
+
+        Args:
+            messages: The messages.
+            send: Whether to send the provider the results found.
+        """
+        for message in messages:
             # LLMSpecificMessages are opaque provider-specific payloads, not
             # standard tool-result messages.
             if isinstance(message, LLMSpecificMessage):
@@ -580,7 +593,7 @@ class RealtimeContextSync(BaseObject):
             if async_payload is not None:
                 if async_payload.kind == "final":
                     await self._settle_function_call(
-                        async_payload.tool_call_id, async_payload.result, send=send_new_results
+                        async_payload.tool_call_id, async_payload.result, send=send
                     )
                 continue
 
@@ -590,7 +603,7 @@ class RealtimeContextSync(BaseObject):
                     await self._settle_function_call(
                         tool_call_id,
                         cast(str | None, message.get("content")),
-                        send=send_new_results,
+                        send=send,
                     )
 
     def _attach_patch(
@@ -693,14 +706,21 @@ class RealtimeContextSync(BaseObject):
                 if item_id is None:
                     self._messages_without_provider_item.append(message)
                 previous_item_id = item_id or previous_item_id
+            # The provider has the function call results among the messages.
+            await self._settle_function_calls_in(insertion.messages, send=False)
         if appended_messages:
             await self._append_messages(appended_messages, frame.run_llm)
 
     async def _append_messages(self, messages: list[LLMContextMessage], run_llm: bool | None):
-        """Have the service add messages to the end of the provider's conversation."""
+        """Have the service add messages to the end of the provider's conversation.
+
+        A function call result among them reaches the provider with them, so
+        its call is settled.
+        """
         await self._call_event_handler("on_append_messages", messages, run_llm)
         if self._conversation_set_up:
             self._note_messages_without_provider_item(messages)
+            await self._settle_function_calls_in(messages, send=False)
 
     def _note_messages_without_provider_item(self, messages: list[LLMContextMessage]):
         """Note which of the messages the service has just handled it recorded no item for."""
@@ -777,8 +797,12 @@ class RealtimeContextSync(BaseObject):
 
     def _item_recorded_for(self, message: LLMContextMessage) -> str | None:
         """Find the item the service last recorded as standing for a message."""
+        function_call_ids = _function_call_ids(message)
         for item_id, stands_for in reversed(self._provider_items.items()):
-            if isinstance(stands_for, list) and _holds(stands_for, message):
+            if isinstance(stands_for, str):
+                if stands_for in function_call_ids:
+                    return item_id
+            elif _holds(stands_for, message):
                 return item_id
         return None
 

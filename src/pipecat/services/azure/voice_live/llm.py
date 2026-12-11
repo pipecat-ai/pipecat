@@ -63,7 +63,6 @@ from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
-    standard_message_text,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.azure.common import AzureTokenProvider
@@ -859,24 +858,39 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
     async def _send_message(
         self, message: LLMContextMessage, *, previous_item_id: str | None = None
     ):
-        """Put a context message into the conversation as an item.
+        """Put a context message into the conversation as the items that carry it.
+
+        The items go after the one named, each after the one before it, or at
+        the end. The adapter decides the items: one for the message's text,
+        one for each function call it makes, one for a function call's result.
+        """
+        for item in self.get_llm_adapter().to_conversation_items(message):
+            await self._send_context_item(item, message, previous_item_id=previous_item_id)
+            if previous_item_id is not None:
+                previous_item_id = item.id
+
+    async def _send_context_item(
+        self,
+        item: events.ConversationItem,
+        message: LLMContextMessage,
+        *,
+        previous_item_id: str | None = None,
+    ):
+        """Put an item that carries a context message into the conversation.
 
         The item goes after the one named, or at the end. The context sync is
-        told which item stands for the message. A message with no text gets no
-        item.
+        told which message, or which function call, the item stands for.
         """
-        text = standard_message_text(message)
-        if not text:
-            return
-        role = message.get("role") if isinstance(message, dict) else None
-        item = self.get_llm_adapter().message_item(text, role)
         # The API will report the item back as created. Make sure we don't
-        # treat that as the model starting a response.
+        # treat that as the model starting a response or calling a function.
         self._messages_added_manually[item.id] = True
         await self.send_client_event(
             events.ConversationItemCreateEvent(item=item, previous_item_id=previous_item_id)
         )
-        self._context_sync.record_provider_item(item.id, message)
+        if item.call_id:
+            self._context_sync.record_function_call_provider_item(item.id, item.call_id)
+        else:
+            self._context_sync.record_provider_item(item.id, message)
 
     async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
         """Have the context sync carry an update's changes to the API's conversation and the context.
@@ -1488,15 +1502,7 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
             for item, message in zip(
                 llm_invocation_params["messages"], llm_invocation_params["item_messages"]
             ):
-                # The API will report the item back as created. Make sure we
-                # don't treat that as the model starting a response or calling
-                # a function.
-                self._messages_added_manually[item.id] = True
-                await self.send_client_event(events.ConversationItemCreateEvent(item=item))
-                if item.call_id:
-                    self._context_sync.record_function_call_provider_item(item.id, item.call_id)
-                else:
-                    self._context_sync.record_provider_item(item.id, message)
+                await self._send_context_item(item, message)
             self._context_sync.conversation_set_up()
 
             await self._send_session_update()

@@ -456,6 +456,43 @@ class SetUpItemPerMessageTests:
 
         self.assertEqual(self.service._pending_function_calls, {})
 
+    async def test_an_update_adds_a_function_call_and_its_result_as_items_of_their_own(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, self.CALL, self.RESULT]))
+
+        call_item, output_item = [
+            e.item for e in self._sent() if e.type == "conversation.item.create"
+        ]
+        self.assertEqual((call_item.type, call_item.call_id), ("function_call", "call_1"))
+        self.assertEqual(
+            (output_item.type, output_item.call_id, output_item.output),
+            ("function_call_output", "call_1", "sunny"),
+        )
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_a_function_call_an_update_adds_is_not_a_call_the_model_makes(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        await self._process(LLMMessagesUpdateFrame(messages=[question, self.CALL, self.RESULT]))
+        call_item = next(e.item for e in self._sent() if e.type == "conversation.item.create")
+
+        await self._api_reports_a_function_call(call_item)
+
+        self.assertEqual(self.service._pending_function_calls, {})
+
+    async def test_an_update_removes_a_function_call_an_earlier_update_put_in(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        await self._process(LLMMessagesUpdateFrame(messages=[question, self.CALL, self.RESULT]))
+        item_ids = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), item_ids)
+
 
 class ProviderInsertionTests:
     """A service that also inserts items at its API, each in its place.
@@ -499,6 +536,21 @@ class ProviderInsertionTests:
         (event,) = self._sent()
         self.assertEqual(event.type, "conversation.item.create")
         self.assertEqual(event.previous_item_id, "root")
+
+    async def test_an_inserted_function_call_result_goes_in_after_the_item_of_its_call(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        thanks = {"role": "user", "content": "Thanks."}
+        question_item_id, _ = await self._set_up_conversation([question, thanks])
+
+        await self._process(
+            LLMMessagesUpdateFrame(messages=[question, self.CALL, self.RESULT, thanks])
+        )
+
+        call_event, output_event = self._sent()
+        self.assertEqual(call_event.item.type, "function_call")
+        self.assertEqual(call_event.previous_item_id, question_item_id)
+        self.assertEqual(output_event.item.type, "function_call_output")
+        self.assertEqual(output_event.previous_item_id, call_event.item.id)
 
     async def test_an_update_removes_a_message_an_earlier_update_put_in(self):
         question = {"role": "user", "content": "What's the weather?"}
@@ -902,6 +954,33 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         _, call_item_id, output_item_id = await self._start_session(
             LLMContext([question, self.CALL, self.RESULT])
         )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [output_item_id, call_item_id])
+
+    async def test_an_update_adds_a_function_call_and_its_result_as_items_of_their_own(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, self.CALL, self.RESULT]))
+
+        call_item, output_item = [
+            e.item for e in self._sent() if e.type == "conversation.item.create"
+        ]
+        self.assertEqual((call_item.type, call_item.call_id), ("function_call", "call_1"))
+        self.assertEqual(
+            (output_item.type, output_item.call_id, output_item.output),
+            ("function_call_output", "call_1", "sunny"),
+        )
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_an_update_removes_a_function_call_an_earlier_update_put_in(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        await self._process(LLMMessagesUpdateFrame(messages=[question, self.CALL, self.RESULT]))
+        call_item_id, output_item_id = self._created_item_ids()
+        self.service.send_client_event.reset_mock()
 
         await self._process(LLMMessagesUpdateFrame(messages=[question]))
 
