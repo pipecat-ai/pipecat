@@ -117,9 +117,9 @@ class _CoalescingSerializer(FrameSerializer):
             return []
         return [frame.audio * 3]
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Unused; only the output transport is exercised here."""
-        return None
+        return []
 
 
 @pytest.mark.asyncio

@@ -25,7 +25,8 @@ class TestProtobufFrameSerializer(unittest.IsolatedAsyncioTestCase):
 
     async def _roundtrip(self, frame):
         [data] = await self.serializer.serialize(frame)
-        return await self.serializer.deserialize(data)
+        [frame] = await self.serializer.deserialize(data)
+        return frame
 
     async def test_roundtrip(self):
         text_frame = TextFrame(text="hello world")
@@ -61,7 +62,7 @@ class TestProtobufFrameSerializer(unittest.IsolatedAsyncioTestCase):
     async def test_malformed_message_does_not_prevent_next_frame(self):
         for data in (b"\x80", b"\x0a\x05x", b"\x00"):
             with self.subTest(data=data):
-                self.assertIsNone(await self.serializer.deserialize(data))
+                self.assertEqual(await self.serializer.deserialize(data), [])
 
                 text_frame = TextFrame(text="Still connected")
                 frame = await self._roundtrip(text_frame)
@@ -91,7 +92,7 @@ class TestProtobufFrameSerializer(unittest.IsolatedAsyncioTestCase):
                 if pts is not None:
                     wire_frame.audio.pts = pts
 
-                frame = await self.serializer.deserialize(wire_frame.SerializeToString())
+                [frame] = await self.serializer.deserialize(wire_frame.SerializeToString())
 
                 self.assertEqual(frame.pts, pts)
 

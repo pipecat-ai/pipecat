@@ -20,8 +20,8 @@ class _SplittingSerializer(FrameSerializer):
             return frame.text.split()
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        return None
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return []
 
 
 class TestAsyncGeneratorProcessor(unittest.IsolatedAsyncioTestCase):

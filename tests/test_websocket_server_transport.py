@@ -57,8 +57,8 @@ class _RawAudioSerializer(FrameSerializer):
             return [END_MARKER]
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        return None
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return []
 
 
 def _params() -> SingleClientWebsocketServerParams:
@@ -205,9 +205,9 @@ class _CoalescingSerializer(FrameSerializer):
             return []
         return [frame.audio * 3]
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Unused; only the output transport is exercised here."""
-        return None
+        return []
 
 
 class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
