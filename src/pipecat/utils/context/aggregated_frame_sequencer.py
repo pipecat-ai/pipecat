@@ -594,7 +594,11 @@ class AggregatedFrameSequencer:
             frames.extend(self.flush(last_word_pts=pts))
             if raw_overflow_word:
                 logger.debug(f"{self._name} Emitting overflow word '{raw_overflow_word}'")
-                frames.extend(self.process_word(raw_overflow_word, pts, context_id))
+                frames.extend(
+                    self.process_word(
+                        raw_overflow_word, pts, context_id, includes_inter_frame_spaces
+                    )
+                )
 
         return frames
 

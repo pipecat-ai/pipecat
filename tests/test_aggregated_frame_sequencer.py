@@ -1066,6 +1066,24 @@ class TestCJKContextAssembly(unittest.IsolatedAsyncioTestCase):
         context_text = self._assemble_context(r1 + r2)
         self.assertEqual(context_text, "Hello world.")
 
+    async def test_word_handed_to_next_sentence_keeps_the_flag(self):
+        """A word handed on to the next sentence keeps the call's includes_inter_frame_spaces."""
+        seq = _seq()
+        for sentence in ("こんにちは。", "元気ですか。"):
+            await seq.register_spoken(_spoken_frame(sentence), "ctx1", sentence, True)
+
+        # Per-character events, with the one for "は。" dropped by the provider, so "元"
+        # force-completes the first sentence and is handed on to the second.
+        frames = []
+        for pts, word in enumerate(["こ", "ん", "に", "ち", "元", "気", "で", "す", "か。"]):
+            frames += seq.process_word(
+                word, pts=pts, context_id="ctx1", includes_inter_frame_spaces=True
+            )
+
+        tts_frames = [f for f in frames if isinstance(f, TTSTextFrame)]
+        self.assertTrue(all(f.includes_inter_frame_spaces for f in tts_frames))
+        self.assertEqual(self._assemble_context(frames), "こんにちは。元気ですか。")
+
     async def test_force_complete_cjk_frame_has_flag(self):
         """force_complete for a CJK slot must also produce a frame with the flag set."""
         seq = _seq()
