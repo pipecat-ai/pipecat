@@ -129,6 +129,18 @@ class CompletionStopStrategy(BaseUserTurnStopStrategy):
             await self.report_user_turn_stopped()
 
 
+def _call_in_progress(call_id: str, cancel: bool = True):
+    return FunctionCallInProgressFrame(
+        function_name="f", tool_call_id=call_id, arguments={}, cancel_on_interruption=cancel
+    )
+
+
+def _call_result(call_id: str, result, properties=None):
+    return FunctionCallResultFrame(
+        function_name="f", tool_call_id=call_id, arguments={}, result=result, properties=properties
+    )
+
+
 class EndAfterTurnStop(FrameProcessor):
     """Holds ``EndFrame`` until the turn stops, so ending the session can't stop it first."""
 
@@ -2755,6 +2767,42 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         assert json.loads(context.messages[-1]["content"]) == {"conditions": "Sunny"}
         assert context_updated
 
+    async def _settle(self, *frames: Frame) -> tuple[LLMAssistantAggregator, list[dict]]:
+        """Send frames to an assistant aggregator and record the tool results each settle saw."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        settled = []
+
+        @aggregator.event_handler("on_function_calls_settled")
+        async def on_function_calls_settled(aggregator):
+            tool_messages = [m for m in context.messages if m.get("role") == "tool"]
+            settled.append({m["tool_call_id"]: m["content"] for m in tool_messages})
+
+        async with asyncio.timeout(5):
+            await run_test(aggregator, frames_to_send=frames, expected_down_frames=[])
+        return aggregator, settled
+
+    async def test_function_calls_settled_when_the_last_call_ends(self):
+        cancel = FunctionCallCancelFrame(function_name="f", tool_call_id="2")
+        for last, content in (
+            ([_call_result("2", "two")], '"two"'),
+            ([SleepFrame(), cancel], "CANCELLED"),
+        ):
+            with self.subTest(content):
+                _, settled = await self._settle(
+                    _call_in_progress("1"), _call_in_progress("2"), _call_result("1", "one"), *last
+                )
+                self.assertEqual(settled, [{"1": '"one"', "2": content}])
+
+    async def test_function_calls_settled_not_by_an_update_or_a_stray_result(self):
+        aggregator, settled = await self._settle(
+            _call_result("stray", "stray"),
+            _call_in_progress("1", cancel=False),
+            _call_result("1", "on it", FunctionCallResultProperties(is_final=False)),
+        )
+        self.assertEqual(settled, [])
+        self.assertTrue(aggregator.has_function_calls_in_progress)
+
     async def test_thought(self):
         context = LLMContext()
 
@@ -3619,7 +3667,7 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_developer_messages(context), [])
 
     async def test_pipeline_with_both_aggregators_announces_once(self):
-        """User agg runs first; assistant agg sees no diff and stays silent."""
+        """User agg applies the frame; assistant agg leaves it alone."""
         context = LLMContext(tools=_tools("a"))
         user, assistant = LLMContextAggregatorPair(context, add_tool_change_messages=True)
         pipeline = Pipeline([user, assistant])
@@ -3681,6 +3729,47 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(pair.user()._add_tool_change_messages)
         self.assertFalse(pair.assistant()._add_tool_change_messages)
+
+    async def test_pair_older_tools_frame_does_not_undo_a_newer_one(self):
+        """The first frame reaches the assistant after the user aggregator applied the second."""
+
+        class Overtaken(FrameProcessor):
+            held: LLMSetToolsFrame | None = None
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if not isinstance(frame, LLMSetToolsFrame):
+                    await self.push_frame(frame, direction)
+                elif self.held is None:
+                    self.held = frame
+                else:
+                    await self.push_frame(self.held, direction)
+
+        context = LLMContext(tools=_tools("a"))
+        user, assistant = LLMContextAggregatorPair(context, add_tool_change_messages=True)
+        async with asyncio.timeout(5):
+            await run_test(
+                Pipeline([user, Overtaken(), assistant]),
+                frames_to_send=[
+                    LLMSetToolsFrame(tools=_tools("b")),
+                    LLMSetToolsFrame(tools=_tools("c")),
+                ],
+                expected_down_frames=[SpeechControlParamsFrame, SpeechControlParamsFrame],
+            )
+        self.assertEqual([t.name for t in context.tools.standard_tools], ["c"])
+        self.assertEqual(len(_developer_messages(context)), 2)
+
+    async def test_pair_assistant_applies_a_tools_frame_its_user_aggregator_has_not(self):
+        context = LLMContext(tools=_tools("a"))
+        _, assistant = LLMContextAggregatorPair(context, add_tool_change_messages=True)
+        async with asyncio.timeout(5):
+            await run_test(
+                assistant,
+                frames_to_send=[LLMSetToolsFrame(tools=_tools("b"))],
+                expected_down_frames=[],
+            )
+        self.assertEqual([t.name for t in context.tools.standard_tools], ["b"])
+        self.assertEqual(len(_developer_messages(context)), 1)
 
 
 class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):

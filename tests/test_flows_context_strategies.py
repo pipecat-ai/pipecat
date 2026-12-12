@@ -45,7 +45,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         """Set up test fixtures before each test."""
         self.mock_worker = AsyncMock()
         self.mock_worker.event_handler = Mock()
-        self.mock_worker.set_reached_downstream_filter = Mock()
+        self.mock_worker.add_reached_downstream_filter = Mock()
 
         # Set up mock LLM with client
         self.mock_llm = OpenAILLMService(api_key="test-key")

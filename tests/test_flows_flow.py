@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import importlib.util
 import unittest
 from pathlib import Path
@@ -99,8 +100,27 @@ async def report_flag_int(flow_manager, code: int):
 
 
 async def returns_bare(flow_manager):
-    """Break the contract with a bare result."""
+    """Return a bare result."""
     return {"ok": True}
+
+
+async def returns_nothing(flow_manager):
+    """Return no result."""
+
+
+async def returns_no_response(flow_manager):
+    """Return the NO_RESPONSE sentinel alone."""
+    return NO_RESPONSE
+
+
+async def returns_transition_in_yaml(flow_manager):
+    """Return the TRANSITION_IN_YAML sentinel alone."""
+    return TRANSITION_IN_YAML
+
+
+async def returns_pair(flow_manager):
+    """Break the contract with a bare two-item tuple result."""
+    return 51.5, -0.12
 
 
 async def returns_node(flow_manager):
@@ -548,11 +568,24 @@ class TestCallTimeContract(unittest.IsolatedAsyncioTestCase):
             await self.call(flow)
         self.assertIn("return (result, TRANSITION_IN_YAML)", str(cm.exception))
 
-    async def test_bare_result_is_rejected(self):
-        flow = make_flow(single_node({"name": "returns_bare"}))
+    async def test_bare_return_is_read_as_result_or_next(self):
+        for name, result, moves in (
+            ("returns_bare", {"ok": True}, True),
+            ("returns_nothing", None, True),
+            ("returns_transition_in_yaml", None, True),
+            ("returns_no_response", None, False),
+        ):
+            with self.subTest(name):
+                flow = make_flow(single_node({"name": name, "transition_to": "next"}))
+                got, next_node = await self.call(flow)
+                self.assertEqual(got, result)
+                self.assertIs(next_node, flow.node("next") if moves else NO_RESPONSE)
+
+    async def test_bare_two_item_tuple_is_rejected(self):
+        flow = make_flow(single_node({"name": "returns_pair"}))
         with self.assertRaises(FlowError) as cm:
             await self.call(flow)
-        self.assertIn("must return a (result, next) tuple", str(cm.exception))
+        self.assertIn("if the result is itself a two-item tuple", str(cm.exception))
 
     async def test_node_return_is_rejected(self):
         for function in (
@@ -1047,13 +1080,13 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
         self.assertIn("uses '{{ caller }}', which is not in state", str(cm.exception))
 
     async def test_contract_violation_reaches_llm_as_error(self):
-        flow = make_flow(single_node({"name": "returns_bare"}))
+        flow = make_flow(single_node({"name": "returns_pair"}))
         flow_manager = self.make_manager(flow)
         await flow_manager.initialize(flow.initial_node)
 
-        result = await self.invoke("returns_bare")
+        result = await self.invoke("returns_pair")
         self.assertEqual(result["status"], "error")
-        self.assertIn("must return a (result, next) tuple", result["error"])
+        self.assertIn("is read as (result, next node)", result["error"])
         self.assertEqual(flow_manager.current_node, "a")
 
     async def test_hand_built_flow_rejects_the_yaml_sentinel(self):
