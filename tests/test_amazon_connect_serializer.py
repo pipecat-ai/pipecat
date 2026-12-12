@@ -845,13 +845,12 @@ class TestResponseBookkeeping:
         await ready(serializer)
         first = await send(
             serializer,
-            LLMTextFrame("Hello there."),
             audio(),
             TTSTextFrame("Hello", "t"),
             TTSStoppedFrame(),
             TTSTextFrame("there.", "t"),
         )
-        assert trace_contents(first)[1] == "Hello there."
+        assert trace_contents(first)[1] == "Hello"
 
         second = await send(serializer, audio(), TTSTextFrame("Bye.", "t"), TTSStoppedFrame())
         assert trace_contents(second)[1] == "Bye."

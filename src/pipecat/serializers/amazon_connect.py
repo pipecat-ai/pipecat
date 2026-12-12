@@ -34,7 +34,9 @@ Usage:
     - On voice, set ``audio_out_auto_silence=False`` on the transport: its silence filler would
       otherwise open response tasks that never close. Connect also requires cumulative audio
       to be delivered at or ahead of realtime, so send audio faster than the transport's
-      realtime pacing (for example at twice realtime).
+      realtime pacing (for example at twice realtime). TTS services that timestamp their words
+      write them at playback time, so the faster the audio is sent, the more of the end of a
+      response's words arrive after its stop and are left out of its trace.
     - To end the conversation, push :func:`finish_message` (``COMPLETE`` or ``ESCALATE``); to
       fail it, push :func:`error_message`. Close the socket with code 1012 when restarting the
       server so Connect reconnects a voice session once, and never close it mid-session to end a
