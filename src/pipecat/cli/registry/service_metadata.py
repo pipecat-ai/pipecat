@@ -794,6 +794,15 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="scaleway_llm",
+            label="Scaleway",
+            package="pipecat-ai[scaleway]",
+            class_name=["ScalewayLLMService"],
+            env_prefix="SCALEWAY",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
             value="smallest_llm",
             label="Smallest",
             package="pipecat-ai[smallest]",
