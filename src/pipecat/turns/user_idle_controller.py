@@ -14,13 +14,13 @@ from pipecat.frames.frames import (
     BackgroundWorkStartedFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    ClientConnectedFrame,
     Frame,
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallsStartedFrame,
     LLMMarkerResponseFrame,
     UserIdleTimeoutUpdateFrame,
-    UserIdleTimerStartFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     UserWaitingTimeoutUpdateFrame,
@@ -55,9 +55,9 @@ class UserIdleController(BaseObject):
     again, the usual answer to either event, starts it over, and so does a
     reply the LLM chose to leave unspoken, reported as an
     ``LLMMarkerResponseFrame`` of kind ``"silent"``. A handler that answers
-    with nothing starts it over by hand, with :meth:`wait_for_user`. A
-    conversation that opens on the user's turn, with no bot turn before it,
-    starts the wait with a ``UserIdleTimerStartFrame``.
+    with nothing starts it over by hand, with :meth:`wait_for_user`. With
+    ``user_idle_on_client_connected``, a ``ClientConnectedFrame`` starts it
+    too, for a conversation that opens on the user's turn.
     Background work starting while the conversation is already quiet starts
     the waiting timer, and the last of it finishing hands over to the idle
     one.
@@ -96,6 +96,7 @@ class UserIdleController(BaseObject):
         *,
         user_idle_timeout: float = 0,
         user_waiting_timeout: float = 0,
+        user_idle_on_client_connected: bool = False,
     ):
         """Initialize the user idle controller.
 
@@ -105,11 +106,16 @@ class UserIdleController(BaseObject):
             user_waiting_timeout: Timeout in seconds of quiet, with background
                 work in progress, before the user counts as waiting. 0 disables
                 waiting detection.
+            user_idle_on_client_connected: Whether the wait for the user also
+                starts when a client connects, for a conversation that opens
+                on the user's turn, such as a call with no greeting. A bot that
+                speaks first cancels it, as any bot speech does.
         """
         super().__init__()
 
         self._user_idle_timeout = user_idle_timeout
         self._user_waiting_timeout = user_waiting_timeout
+        self._user_idle_on_client_connected = user_idle_on_client_connected
 
         self._waiting_for_user: bool = False
         self._bot_speaking: bool = False
@@ -191,8 +197,8 @@ class UserIdleController(BaseObject):
                 await self._start_waiting_timer()
             return
 
-        if isinstance(frame, UserIdleTimerStartFrame):
-            if self._quiet:
+        if isinstance(frame, ClientConnectedFrame):
+            if self._user_idle_on_client_connected and self._quiet:
                 self._quiet_since = time.monotonic()
                 await self._start_after_bot_turn()
             return

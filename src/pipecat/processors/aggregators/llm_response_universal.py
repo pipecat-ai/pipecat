@@ -172,6 +172,11 @@ class LLMUserAggregatorParams:
             progress (e.g. an asynchronous function call, or a task delegated
             to an `LLMWithBackend` backend), before the aggregator emits an
             `on_user_waiting` event. Set to 0 to disable waiting detection.
+        user_idle_on_client_connected: Whether the wait for the user also
+            starts when a client connects, so a user who stays quiet from the
+            start of a conversation that opens on their turn, such as a call
+            with no greeting, is reported idle. A bot that speaks first cancels
+            it.
         vad_analyzer: Voice Activity Detection analyzer instance. When None, a
             ``SileroVADAnalyzer`` runs while the active user turn strategies
             need VAD (see ``UserTurnStrategies.requires_vad``), as the
@@ -215,6 +220,7 @@ class LLMUserAggregatorParams:
     user_turn_stop_timeout: float = 5.0
     user_idle_timeout: float = 0
     user_waiting_timeout: float = 0
+    user_idle_on_client_connected: bool = False
     vad_analyzer: VADAnalyzer | None = None
     empty_user_turn: EmptyUserTurnConfig | None = field(default_factory=EmptyUserTurnConfig)
     filter_incomplete_user_turns: bool = False
@@ -877,6 +883,7 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_idle_controller = UserIdleController(
             user_idle_timeout=self._params.user_idle_timeout,
             user_waiting_timeout=self._params.user_waiting_timeout,
+            user_idle_on_client_connected=self._params.user_idle_on_client_connected,
         )
         self._user_idle_controller.add_event_handler("on_user_turn_idle", self._on_user_turn_idle)
         self._user_idle_controller.add_event_handler("on_user_waiting", self._on_user_waiting)

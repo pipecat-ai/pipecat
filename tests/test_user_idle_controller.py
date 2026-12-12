@@ -13,12 +13,12 @@ from pipecat.frames.frames import (
     BackgroundWorkStartedFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    ClientConnectedFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     LLMMarkerResponseFrame,
     UserIdleTimeoutUpdateFrame,
-    UserIdleTimerStartFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     UserTurnIdleFrame,
@@ -128,11 +128,8 @@ class TestUserIdleController(unittest.IsolatedAsyncioTestCase):
 
         await controller.cleanup()
 
-    async def test_user_idle_timer_start_frame_starts_the_idle_timer(self):
-        """A conversation that opens on the user's turn starts the wait without a bot turn."""
-        controller = UserIdleController(user_idle_timeout=USER_IDLE_TIMEOUT)
+    async def _idle_after_client_connected(self, controller: UserIdleController) -> bool:
         await controller.setup(frame_processor_setup(self.task_manager))
-
         idle_triggered = False
 
         @controller.event_handler("on_user_turn_idle")
@@ -140,19 +137,27 @@ class TestUserIdleController(unittest.IsolatedAsyncioTestCase):
             nonlocal idle_triggered
             idle_triggered = True
 
-        await controller.process_frame(UserIdleTimerStartFrame())
-        self.assertTrue(controller.waiting_for_user)
-
+        await controller.process_frame(ClientConnectedFrame())
         await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
-
-        self.assertTrue(idle_triggered)
-
         await controller.cleanup()
+        return idle_triggered
 
-    async def test_user_idle_timer_start_frame_does_nothing_while_someone_speaks(self):
+    async def test_client_connected_starts_the_idle_timer_when_enabled(self):
+        """A conversation that opens on the user's turn starts the wait without a bot turn."""
+        controller = UserIdleController(
+            user_idle_timeout=USER_IDLE_TIMEOUT, user_idle_on_client_connected=True
+        )
+        self.assertTrue(await self._idle_after_client_connected(controller))
+
+    async def test_client_connected_does_not_start_the_idle_timer_by_default(self):
         controller = UserIdleController(user_idle_timeout=USER_IDLE_TIMEOUT)
-        await controller.setup(frame_processor_setup(self.task_manager))
+        self.assertFalse(await self._idle_after_client_connected(controller))
 
+    async def test_the_bot_speaking_first_cancels_the_wait_from_client_connected(self):
+        controller = UserIdleController(
+            user_idle_timeout=USER_IDLE_TIMEOUT, user_idle_on_client_connected=True
+        )
+        await controller.setup(frame_processor_setup(self.task_manager))
         idle_triggered = False
 
         @controller.event_handler("on_user_turn_idle")
@@ -160,13 +165,10 @@ class TestUserIdleController(unittest.IsolatedAsyncioTestCase):
             nonlocal idle_triggered
             idle_triggered = True
 
+        await controller.process_frame(ClientConnectedFrame())
         await controller.process_frame(BotStartedSpeakingFrame())
-        await controller.process_frame(UserIdleTimerStartFrame())
-
         await asyncio.sleep(USER_IDLE_TIMEOUT + 0.1)
-
         self.assertFalse(idle_triggered)
-
         await controller.cleanup()
 
     async def test_interruption_no_false_trigger(self):
@@ -1082,10 +1084,12 @@ class TestUserWaitingHosts(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(down.quiet_secs, USER_WAITING_TIMEOUT)
         self.assertEqual(up.quiet_secs, down.quiet_secs)
 
-    async def test_the_user_aggregator_waits_for_the_user_on_user_idle_timer_start_frame(self):
+    async def test_the_user_aggregator_waits_for_the_user_from_client_connected(self):
         user, assistant = LLMContextAggregatorPair(
             LLMContext(),
-            user_params=LLMUserAggregatorParams(user_idle_timeout=USER_IDLE_TIMEOUT),
+            user_params=LLMUserAggregatorParams(
+                user_idle_timeout=USER_IDLE_TIMEOUT, user_idle_on_client_connected=True
+            ),
         )
         events = []
 
@@ -1095,7 +1099,7 @@ class TestUserWaitingHosts(unittest.IsolatedAsyncioTestCase):
 
         received_down, _ = await run_test(
             Pipeline([user, assistant]),
-            frames_to_send=[UserIdleTimerStartFrame(), SleepFrame(USER_IDLE_TIMEOUT + 0.2)],
+            frames_to_send=[ClientConnectedFrame(), SleepFrame(USER_IDLE_TIMEOUT + 0.2)],
         )
 
         self.assertEqual(events, ["idle"])
