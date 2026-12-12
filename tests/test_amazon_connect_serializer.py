@@ -498,7 +498,7 @@ class TestFinishAndFailure:
         serializer, _ = await make(VOICE_INIT)
         await ready(serializer)
         out = await send(serializer, error_message(424, "lookup timed out", "DEPENDENCY_FAILURE"))
-        status = out[0]["statusUpdate"]["status"]
+        status = out[-1]["statusUpdate"]["status"]
         assert status["state"] == "TASK_STATE_FAILED"
         assert status["message"]["parts"][0]["data"]["error"] == {
             "errorCode": 424,
@@ -506,6 +506,17 @@ class TestFinishAndFailure:
             "errorCategory": "DEPENDENCY_FAILURE",
         }
         assert await send(serializer, audio()) == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_turn_is_traced_with_the_error_before_the_status(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        out = await send(serializer, error_message(424, "lookup timed out", "DEPENDENCY_FAILURE"))
+
+        assert [event_of(r) for r in out] == ["TRACING_SPAN", "TASK_STATE_FAILED"]
+        (root, *_) = spans_of(out)
+        assert root["status"] == {"code": 2, "message": "lookup timed out"}
+        assert attrs(root)["aws.connect.error.type"] == "DEPENDENCY_FAILURE"
 
 
 def call(name, tool_id):
@@ -734,6 +745,32 @@ class TestUserTextFromContext:
         context = LLMContext([{"role": "user", "content": [{"type": "text", "text": "two parts"}]}])
         assert await self.close(await self.started(context), "Ok.") == "two parts"
         assert await self.close(await self.started(), "Ok.") == "(no transcript)"
+
+
+class TestFollowUpAfterToolCall:
+    @pytest.mark.asyncio
+    async def test_the_answer_to_a_tool_result_reports_the_customers_last_message(self):
+        context = LLMContext([{"role": "user", "content": "weather in Seattle"}])
+        serializer, _ = await make(VOICE_INIT)
+        serializer.set_context(context)
+        await ready(serializer)
+
+        first = await send(
+            serializer,
+            audio(),
+            *tool_frames("weather", "c1"),
+            TTSTextFrame("Checking.", "t"),
+            TTSStoppedFrame(),
+        )
+        assert trace_contents(first)[0] == "weather in Seattle"
+
+        second = await send(serializer, audio(), TTSTextFrame("Sunny.", "t"), TTSStoppedFrame())
+        assert trace_contents(second)[0] == "weather in Seattle"
+
+        third = await send(
+            serializer, audio(), TTSTextFrame("Anything else?", "t"), TTSStoppedFrame()
+        )
+        assert trace_contents(third)[0] == "(no transcript)"
 
 
 class TestSessionAccessors:

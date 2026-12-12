@@ -197,6 +197,8 @@ class ConnectA2ASerializer(FrameSerializer):
         self._traceparent: str | None = None
         self._context: LLMContext | None = None
         self._reported_user_text = ""
+        self._last_user_text = ""
+        self._followup_after_tools = False
         self._user_text: list[str] = []
         self._llm_text: list[str] = []
         self._tts_text: list[str] = []
@@ -327,7 +329,7 @@ class ConnectA2ASerializer(FrameSerializer):
             elif self._finished:
                 return
             elif _FAIL in message:
-                out.append(self._fail(message[_FAIL]))
+                self._fail(message[_FAIL], out)
             elif _FINISH in message:
                 self._finish(message[_FINISH], out)
             return
@@ -417,8 +419,16 @@ class ConnectA2ASerializer(FrameSerializer):
 
     def _take_transcripts(self) -> dict[str, Any]:
         agent = " ".join(self._tts_text) if self._tts_text else "".join(self._llm_text)
+        user = " ".join(self._user_text) or self._new_user_text_from_context()
+        if user:
+            self._last_user_text = user
+        elif self._followup_after_tools:
+            # The LLM's answer to a tool result has no new customer message; it answers the
+            # customer's last one.
+            user = self._last_user_text
+        self._followup_after_tools = bool(self._tools)
         transcripts = {
-            "user": " ".join(self._user_text) or self._new_user_text_from_context(),
+            "user": user,
             "agent": agent,
             "tools": self._tools,
         }
@@ -557,12 +567,22 @@ class ConnectA2ASerializer(FrameSerializer):
         self._task_id = None
         self._finished = True  # No further messages after FINISH.
 
-    def _fail(self, error: dict[str, Any]) -> str:
+    def _fail(self, error: dict[str, Any], out: list[str | bytes]) -> None:
+        transcripts = self._take_transcripts()
         self._open_turn("error")
-        status = self._status("TASK_STATE_FAILED", error=error)
+        # A failed turn is traced like any other, with the error on its span.
+        out.append(
+            self._trace(
+                transcripts["user"],
+                transcripts["agent"],
+                self._turn_started_ns,
+                transcripts["tools"],
+                error=error,
+            )
+        )
+        out.append(self._status("TASK_STATE_FAILED", error=error))
         self._task_id = None
         self._finished = True  # A failed task ends the collaboration.
-        return status
 
     # ------------------------------------------------------------------- inbound
 
@@ -820,6 +840,7 @@ class ConnectA2ASerializer(FrameSerializer):
         agent_text: str,
         start_ns: int,
         tools: list[dict[str, Any]] | None = None,
+        error: dict[str, Any] | None = None,
     ) -> str:
         end_ns = time.time_ns()
         trace_id, parent_span_id = uuid.uuid4().hex, None
@@ -846,6 +867,10 @@ class ConnectA2ASerializer(FrameSerializer):
         ]
         if self._params.model:
             attributes.append(_attr("gen_ai.request.model", self._params.model))
+        status: dict[str, Any] = {"code": 1}
+        if error:
+            attributes.append(_attr("aws.connect.error.type", str(error.get("errorCategory"))))
+            status = {"code": 2, "message": str(error.get("errorReason"))}
         span: dict[str, Any] = {
             "traceId": trace_id,
             "spanId": uuid.uuid4().hex[:16],
@@ -858,7 +883,7 @@ class ConnectA2ASerializer(FrameSerializer):
                 message_event("input", "user", user_text, start_ns),
                 message_event("output", "assistant", agent_text, end_ns),
             ],
-            "status": {"code": 1},
+            "status": status,
         }
         if parent_span_id:
             span["parentSpanId"] = parent_span_id
