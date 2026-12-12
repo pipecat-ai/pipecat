@@ -6,7 +6,7 @@
 
 import unittest
 
-from pipecat.utils.text.word_timestamp_utils import merge_punct_tokens
+from pipecat.utils.text.word_timestamp_utils import is_number, merge_punct_tokens
 
 
 class TestMergePunctTokens(unittest.TestCase):
@@ -88,6 +88,41 @@ class TestMergePunctTokens(unittest.TestCase):
     def test_merged_word_ends_where_its_punctuation_ends(self):
         input = [("hello", 0.0, 0.4), (", ", 0.4, 0.5), ("world", 0.6, 1.0)]
         self.assertEqual(merge_punct_tokens(input), [("hello,", 0.0, 0.5), ("world", 0.6, 1.0)])
+
+    def test_digit_fragments_join_into_one_number(self):
+        input = [("2", 0.0), ("5", 0.1), ("0", 0.2)]
+        self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("250", 0.0)])
+
+    def test_a_number_keeps_the_separators_inside_it(self):
+        input = [("3", 0.0), (",", 0.1), ("5", 0.2), ("0", 0.3), ("0", 0.4)]
+        self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("3,500", 0.0)])
+        input = [("7", 0.0), (".", 0.1), ("5", 0.2)]
+        self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("7.5", 0.0)])
+
+    def test_a_space_closes_the_number_before_it(self):
+        input = [("2", 0.0), ("5", 0.1), (" ", 0.2), ("dogs", 0.3)]
+        self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("25", 0.0), ("dogs", 0.3)])
+
+    def test_a_digit_after_a_word_is_not_joined_onto_it(self):
+        input = [("abc", 0.0), ("5", 0.1)]
+        self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("abc", 0.0), ("5", 0.1)])
+
+    def test_characters_stay_separate_without_merge_digits(self):
+        """A service reporting each character separately spaces its own frames."""
+        input = [("東", 0.0), ("京", 0.1), ("2", 0.2), ("5", 0.3)]
+        self.assertEqual(
+            merge_punct_tokens(input), [("東", 0.0), ("京", 0.1), ("2", 0.2), ("5", 0.3)]
+        )
+
+    def test_merged_number_ends_where_its_last_digit_ends(self):
+        input = [("2", 0.0, 0.1), ("5", 0.1, 0.2), ("0", 0.2, 0.3)]
+        self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("250", 0.0, 0.3)])
+
+    def test_is_number(self):
+        for word in ("250", "3,", "7.", "3,500", "2026"):
+            self.assertTrue(is_number(word), word)
+        for word in ("plans.", "250 ", "abc", "12 teams", ""):
+            self.assertFalse(is_number(word), word)
 
 
 if __name__ == "__main__":

@@ -822,6 +822,90 @@ async def test_http_word_timestamps_punctuation_tokens():
     assert [f.text for f in text_frames_plain] == ["hello", "world", "!", "How", "are", "you", "?"]
 
 
+class _MockMultiMessageWSTTSService(TTSService):
+    """WebSocket-style TTS reporting word timestamps one provider message at a time."""
+
+    def __init__(self, messages: list[list[tuple[str, float]]], **kwargs):
+        super().__init__(
+            push_start_frame=True,
+            push_text_frames=False,
+            pause_frame_processing=False,
+            sample_rate=_SAMPLE_RATE,
+            **kwargs,
+        )
+        self._messages = messages
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        async def _deliver():
+            await asyncio.sleep(0.01)
+            for message in self._messages:
+                await self.add_word_timestamps(message, context_id, pre_merge_tokens=True)
+            await self.append_to_audio_context(
+                context_id,
+                TTSAudioRawFrame(
+                    audio=_FAKE_AUDIO,
+                    sample_rate=_SAMPLE_RATE,
+                    num_channels=1,
+                    context_id=context_id,
+                ),
+            )
+            await self.append_to_audio_context(context_id, TTSStoppedFrame(context_id=context_id))
+            await self.remove_audio_context(context_id)
+
+        self.create_task(_deliver(), name=f"mock_multi_message_{context_id}")
+        if False:
+            yield
+
+
+@pytest.mark.asyncio
+async def test_a_number_split_across_messages_reads_as_one_word():
+    """Inworld reports a number a digit at a time, split over provider messages.
+
+    The digits reached the context as "2 5 0" and "20 26" while the audio said
+    "250" and "2026", so the model read its own reply with the numbers broken apart.
+    """
+    messages = [
+        [("We", 0.0)],
+        [(" ", 0.1), ("have", 0.2), (" ", 0.3), ("2", 0.4), ("5", 0.5), ("0", 0.6), (" ", 0.7)],
+        [("customers", 0.8), (" ", 0.9), ("across", 1.0), (" ", 1.1)],
+        [("20", 1.2)],
+        [("26", 1.3), (" ", 1.4), ("plans", 1.5), (". ", 1.6)],
+    ]
+
+    down, _ = await run_test(
+        _MockMultiMessageWSTTSService(messages),
+        frames_to_send=[
+            TTSSpeakFrame(text="We have 250 customers across 2026 plans.", append_to_context=False)
+        ],
+    )
+
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == [
+        "We",
+        "have",
+        "250",
+        "customers",
+        "across",
+        "2026",
+        "plans.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_number_ending_the_context_is_still_spoken():
+    """A number held for the next message is emitted when the context ends."""
+    messages = [[("call", 0.0), (" ", 0.1), ("2", 0.2)], [("5", 0.3), ("0", 0.4)]]
+
+    down, _ = await run_test(
+        _MockMultiMessageWSTTSService(messages),
+        frames_to_send=[TTSSpeakFrame(text="call 250", append_to_context=False)],
+    )
+
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["call", "250"]
+
+
 @pytest.mark.asyncio
 async def test_websocket_word_timestamps_verbatim_tokens():
     """WebSocket path: text, PTS order, and text-before-audio are all verified.
