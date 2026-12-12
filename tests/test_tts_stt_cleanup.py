@@ -27,11 +27,8 @@ from pipecat.services.whisper.base_stt import BaseWhisperSTTService
 async def test_cleanup_closes_tts_stt_client(service):
     """Teardown closes the SDK client, including on repeated cleanup."""
     client = service._client
-    try:
-        assert not client.is_closed()
-        await service.cleanup()
-        assert client.is_closed()
-        await service.cleanup()
-        assert client.is_closed()
-    finally:
-        await client.close()
+    assert not client.is_closed()
+    await service.cleanup()
+    assert client.is_closed()
+    await service.cleanup()
+    assert client.is_closed()
