@@ -1380,8 +1380,9 @@ class SegmentedSTTService(STTService):
         Continuously buffers audio, growing the buffer while user is speaking and
         maintaining a small buffer when not speaking to account for VAD delay.
 
-        If the service is muted, the frame is dropped. If the frame has a
-        user_id, it is stored for later use in transcription.
+        If the service is muted, the frame is dropped. Audio at another sample
+        rate is resampled to :attr:`send_sample_rate` before buffering. If the
+        frame has a user_id, it is stored for later use in transcription.
 
         Args:
             frame: The audio frame to process.
@@ -1397,7 +1398,14 @@ class SegmentedSTTService(STTService):
         else:
             self._user_id = ""
 
-        self._speech_buffer.append(frame.audio)
+        if not frame.audio:
+            return
+
+        audio = await self._resample_audio_frame(frame)
+        if not audio:
+            return
+
+        self._speech_buffer.append(audio)
 
 
 class WebsocketSTTService(STTService, WebsocketService):

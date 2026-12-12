@@ -6,6 +6,8 @@
 
 import asyncio
 import io
+import math
+import struct
 import wave
 from collections.abc import AsyncGenerator
 
@@ -417,3 +419,95 @@ async def test_a_muted_turn_leaves_the_transcript_before_it_finalized():
 
     finalized = [f.finalized for f in received_down if isinstance(f, TranscriptionFrame)]
     assert finalized == [True]
+
+
+def _sine_wave_frames(
+    *, sample_rate: int, duration_secs: float, freq_hz: float = 440.0, chunk_ms: int = 20
+) -> list[InputAudioRawFrame]:
+    """Generate 16-bit mono sine-wave audio split into transport-sized frames."""
+    total_samples = int(sample_rate * duration_secs)
+    samples = [
+        int(16000 * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+        for i in range(total_samples)
+    ]
+    pcm = struct.pack(f"<{len(samples)}h", *samples)
+    chunk_bytes = (sample_rate * chunk_ms // 1000) * 2
+    return [
+        InputAudioRawFrame(
+            audio=pcm[offset : offset + chunk_bytes],
+            sample_rate=sample_rate,
+            num_channels=1,
+        )
+        for offset in range(0, len(pcm), chunk_bytes)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_input_audio_at_another_sample_rate_is_resampled_before_buffering():
+    """48 kHz input into a 16 kHz service keeps real duration, pitch, and billed usage."""
+    input_rate = 48000
+    duration_secs = 1.0
+    freq_hz = 440.0
+    trailing_silence_secs = 0.5
+    service = _make_capturing_service(trailing_silence_secs=trailing_silence_secs)
+
+    frames = [
+        VADUserStartedSpeakingFrame(),
+        *_sine_wave_frames(sample_rate=input_rate, duration_secs=duration_secs, freq_hz=freq_hz),
+        VADUserStoppedSpeakingFrame(),
+    ]
+    received_down, _ = await run_test(
+        service,
+        frames_to_send=frames,
+        pipeline_params=PipelineParams(enable_usage_metrics=True),
+    )
+
+    assert len(service.captured) == 1
+    pcm_out = _wav_frames(service.captured[0])
+    total_duration = len(pcm_out) / (SAMPLE_RATE * 2)
+    # Allow small priming/group-delay slack from the stream resampler, while
+    # ruling out the unresampled 3x duration (3.5 s).
+    assert total_duration == pytest.approx(duration_secs + trailing_silence_secs, abs=0.05)
+
+    # Check the spoken portion kept its pitch (~440 Hz, not ~147 Hz).
+    speech_samples = struct.unpack(f"<{len(pcm_out) // 2}h", pcm_out)
+    speech_samples = speech_samples[: int(SAMPLE_RATE * (duration_secs - 0.05))]
+    rising_zero_crossings = sum(1 for a, b in zip(speech_samples, speech_samples[1:]) if a <= 0 < b)
+    measured_hz = rising_zero_crossings / (len(speech_samples) / SAMPLE_RATE)
+    assert measured_hz == pytest.approx(freq_hz, rel=0.05)
+
+    usage_data = [
+        d
+        for f in received_down
+        if isinstance(f, MetricsFrame)
+        for d in f.data
+        if isinstance(d, STTUsageMetricsData)
+    ]
+    assert len(usage_data) == 1
+    assert usage_data[0].value.audio_seconds == pytest.approx(
+        duration_secs + trailing_silence_secs, abs=0.05
+    )
+
+
+@pytest.mark.asyncio
+async def test_input_audio_is_resampled_before_segment_sample_rate_conversion():
+    """48 kHz input -> 16 kHz service -> 8 kHz segment yields 0.5 s at 8 kHz."""
+    input_rate = 48000
+    target_segment_rate = 8000
+    duration_secs = 0.5
+    service = _make_capturing_service(
+        wants_wav=False,
+        segment_sample_rate=target_segment_rate,
+        trailing_silence_secs=0,
+    )
+
+    frames = [
+        VADUserStartedSpeakingFrame(),
+        *_sine_wave_frames(sample_rate=input_rate, duration_secs=duration_secs),
+        VADUserStoppedSpeakingFrame(),
+    ]
+    await run_test(service, frames_to_send=frames)
+
+    assert len(service.captured) == 1
+    out_duration = len(service.captured[0]) / (target_segment_rate * 2)
+    assert out_duration == pytest.approx(duration_secs, abs=0.05)
