@@ -71,6 +71,7 @@ For BaseLLMAdapter helpers:
 """
 
 import base64
+import copy
 import subprocess
 import sys
 import unittest
@@ -1369,6 +1370,69 @@ class TestAnthropicGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Sets up a common adapter instance for all tests."""
         self.adapter = AnthropicLLMAdapter()
+
+    async def test_assistant_content_preserved_with_tool_calls(self):
+        """Assistant content precedes tool calls without adding text to tool-only turns."""
+        text_blocks = [
+            {"type": "text", "text": "I will check both cities."},
+            {"type": "text", "text": "Then compare their weather."},
+        ]
+        cases = [
+            ({"content": "I will check both cities."}, [text_blocks[0]]),
+            ({"content": text_blocks}, text_blocks),
+            ({}, []),
+            ({"content": None}, []),
+            ({"content": ""}, []),
+            ({"content": []}, []),
+        ]
+        tool_calls = [
+            {
+                "id": "call_london",
+                "type": "function",
+                "function": {"name": "weather", "arguments": '{"city": "London"}'},
+            },
+            {
+                "id": "call_paris",
+                "type": "function",
+                "function": {"name": "weather", "arguments": '{"city": "Paris"}'},
+            },
+        ]
+        expected_tools = [
+            {
+                "type": "tool_use",
+                "id": "call_london",
+                "name": "weather",
+                "input": {"city": "London"},
+            },
+            {
+                "type": "tool_use",
+                "id": "call_paris",
+                "name": "weather",
+                "input": {"city": "Paris"},
+            },
+        ]
+        for enable_prompt_caching in (False, True):
+            for content_fields, expected_text in cases:
+                with self.subTest(content=content_fields, caching=enable_prompt_caching):
+                    messages = [
+                        {"role": "user", "content": "Compare London and Paris."},
+                        {"role": "assistant", **content_fields, "tool_calls": tool_calls},
+                        {"role": "tool", "tool_call_id": "call_london", "content": "Cloudy"},
+                        {"role": "tool", "tool_call_id": "call_paris", "content": "Sunny"},
+                        {"role": "user", "content": "Summarize the comparison."},
+                    ]
+                    original = copy.deepcopy(messages)
+                    context = LLMContext(messages)
+
+                    params = await self.adapter.get_llm_invocation_params(
+                        context, enable_prompt_caching=enable_prompt_caching
+                    )
+
+                    self.assertEqual(
+                        params["messages"][1],
+                        {"role": "assistant", "content": expected_text + expected_tools},
+                    )
+                    self.assertEqual(context.get_messages(), original)
 
     async def test_malformed_message_raises_conversion_error(self):
         """Test that a malformed message raises LLMContextConversionError, preserving the underlying cause."""
