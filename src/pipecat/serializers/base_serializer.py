@@ -93,31 +93,8 @@ class FrameSerializer(BaseObject):
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
-        serialize = cls.__dict__.get("serialize")
-        if serialize is None:
-            return
-
-        warned = False
-
-        # A serializer that still returns a single payload or None gets it
-        # turned into a list, with a warning the first time.
-        @functools.wraps(serialize)
-        async def serialize_to_list(self, frame: Frame) -> list[str | bytes]:
-            nonlocal warned
-            serialized = await serialize(self, frame)
-            if isinstance(serialized, list):
-                return serialized
-            if not warned:
-                warned = True
-                warn_deprecated(
-                    f"`{cls.__name__}.serialize() -> str | bytes | None` is deprecated since "
-                    "1.19.0 and will be removed in 2.0.0. Use `serialize() -> list[str | bytes]` "
-                    "instead.",
-                    stacklevel=2,
-                )
-            return [serialized] if serialized else []
-
-        cls.serialize = serialize_to_list
+        cls._return_lists("serialize", "str | bytes | None", "list[str | bytes]")
+        cls._return_lists("deserialize", "Frame | None", "list[Frame]")
 
     @property
     def audio_in_sample_rate(self) -> int | None:
@@ -181,14 +158,19 @@ class FrameSerializer(BaseObject):
         pass
 
     @abstractmethod
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        """Convert serialized data back to a frame object.
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        """Convert a received message to the frames it carries.
+
+        A single frame, or None, is still taken as a one-item or empty list,
+        with a deprecation warning, until 2.0.0.
 
         Args:
-            data: Serialized frame data as string or bytes.
+            data: The message, as string or bytes.
 
         Returns:
-            Reconstructed Frame object, or None if deserialization fails.
+            The frames to push, in order: empty when the message carries none
+            (it isn't handled, can't be parsed, or the serializer is waiting
+            for more of it), several when it carries several.
         """
         pass
 
@@ -214,3 +196,29 @@ class FrameSerializer(BaseObject):
     async def _reset_audio_out(self):
         """Discard the outgoing audio still in the resampler, such as after an interruption."""
         await self._output_resampler.reset()
+
+    @classmethod
+    def _return_lists(cls, name: str, single: str, many: str):
+        """Wrap the class's own `name` method so a single result or None becomes a list."""
+        method = cls.__dict__.get(name)
+        if method is None:
+            return
+
+        warned = False
+
+        @functools.wraps(method)
+        async def method_returning_list(self, arg):
+            nonlocal warned
+            result = await method(self, arg)
+            if isinstance(result, list):
+                return result
+            if not warned:
+                warned = True
+                warn_deprecated(
+                    f"`{cls.__name__}.{name}() -> {single}` is deprecated since 1.19.0 and will "
+                    f"be removed in 2.0.0. Use `{name}() -> {many}` instead.",
+                    stacklevel=2,
+                )
+            return [result] if result else []
+
+        setattr(cls, name, method_returning_list)

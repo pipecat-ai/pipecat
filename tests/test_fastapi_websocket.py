@@ -112,6 +112,35 @@ class TestProtobufReceive(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_ws.receive.await_count, 4)
 
 
+class _WordSerializer(FrameSerializer):
+    """Deserializes a message to one TextFrame per word."""
+
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
+        return []
+
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return [TextFrame(text=word) for word in str(data).split()]
+
+
+class TestReceiveSeveralFrames(unittest.IsolatedAsyncioTestCase):
+    async def test_every_frame_of_a_message_is_pushed_in_order(self):
+        mock_ws = AsyncMock()
+        mock_ws.receive.side_effect = [
+            {"type": "websocket.receive", "text": "hello there world"},
+            {"type": "websocket.disconnect"},
+        ]
+        transport = FastAPIWebsocketTransport(
+            mock_ws, FastAPIWebsocketParams(serializer=_WordSerializer())
+        )
+        input_transport = transport.input()
+        input_transport.push_frame = AsyncMock()
+
+        await input_transport._receive_messages()
+
+        pushed = [c.args[0].text for c in input_transport.push_frame.await_args_list]
+        self.assertEqual(pushed, ["hello", "there", "world"])
+
+
 class TestSendDisconnectRace(unittest.IsolatedAsyncioTestCase):
     """Tests for the race condition in issue #3912.
 
@@ -443,9 +472,9 @@ class _CoalescingSerializer(FrameSerializer):
             return []
         return [b"\x00" * 960]
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Unused; only the output transport is exercised here."""
-        return None
+        return []
 
 
 class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):

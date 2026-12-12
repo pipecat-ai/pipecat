@@ -708,7 +708,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
         # Ignore other frames - we don't need to process them here
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Genesys AudioHook data to Pipecat frames.
 
         Handles:
@@ -716,11 +716,11 @@ class GenesysAudioHookSerializer(FrameSerializer):
         - JSON 'open' -> OutputTransportMessageUrgentFrame with 'opened' response
         - JSON 'close' -> OutputTransportMessageUrgentFrame with 'closed' response
         - JSON 'ping' -> OutputTransportMessageUrgentFrame with 'pong' response
-        - JSON 'paused' -> Sets is_paused=True, returns None
-        - JSON 'resumed' -> Sets is_paused=False, returns None
+        - JSON 'paused' -> Sets is_paused=True, returns no frame
+        - JSON 'resumed' -> Sets is_paused=False, returns no frame
         - JSON 'dtmf' -> InputDTMFFrame
-        - JSON 'update' -> Updates participant info, returns None
-        - JSON 'error' -> Logs error, returns None
+        - JSON 'update' -> Updates participant info, returns no frame
+        - JSON 'error' -> Logs error, returns no frame
 
         Protocol responses (opened, closed, pong) are returned as urgent frames
         to be sent immediately through the transport.
@@ -729,20 +729,22 @@ class GenesysAudioHookSerializer(FrameSerializer):
             data: The raw WebSocket data from Genesys (binary audio or JSON text).
 
         Returns:
-            A Pipecat frame to process, or None if handled internally.
+            The Pipecat frame to process, or an empty list if handled internally.
         """
         # Binary data = audio
         if isinstance(data, bytes):
-            return await self._deserialize_audio(data)
+            frame = await self._deserialize_audio(data)
+            return [frame] if frame else []
 
         # Text data = JSON control message
         try:
             message = json.loads(data)
         except json.JSONDecodeError as e:
             logger.error(f"Failed to parse AudioHook message: {e}")
-            return None
+            return []
 
-        return await self._handle_control_message(message)
+        frame = await self._handle_control_message(message)
+        return [frame] if frame else []
 
     async def _deserialize_audio(self, data: bytes) -> Frame | None:
         """Deserialize binary audio data to an InputAudioRawFrame.

@@ -219,7 +219,7 @@ class PlivoFrameSerializer(FrameSerializer):
         except Exception as e:
             logger.error(f"Failed to hang up Plivo call: {e}")
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Plivo WebSocket data to Pipecat frames.
 
         Handles conversion of Plivo media events to appropriate Pipecat frames.
@@ -228,37 +228,37 @@ class PlivoFrameSerializer(FrameSerializer):
             data: The raw WebSocket data from Plivo.
 
         Returns:
-            A Pipecat frame corresponding to the Plivo event, or None if unhandled.
+            The Pipecat frame for the Plivo event, or an empty list if unhandled.
         """
         try:
             message = json.loads(data)
         except json.JSONDecodeError:
             logger.warning(f"Failed to parse JSON message: {data}")
-            return None
+            return []
 
         if message.get("event") == "media":
             media = message.get("media", {})
             payload_base64 = media.get("payload")
 
             if not payload_base64:
-                return None
+                return []
 
             payload = base64.b64decode(payload_base64)
 
             audio = await self._resample_audio_in(g711.ulaw_to_pcm(payload))
             if not audio:
-                return None
+                return []
 
-            return InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)
+            return [InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)]
         elif message.get("event") == "dtmf":
             dtmf_data = message.get("dtmf", {})
             digit = dtmf_data.get("digit")
             if digit:
                 try:
-                    return InputDTMFFrame(KeypadEntry(digit))
+                    return [InputDTMFFrame(KeypadEntry(digit))]
                 except ValueError:
                     # Handle case where string doesn't match any enum value
                     logger.warning(f"Invalid DTMF digit received: {digit}")
-                    return None
-        else:
-            return None
+                    return []
+
+        return []

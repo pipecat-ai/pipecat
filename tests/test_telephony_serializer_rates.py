@@ -154,8 +154,11 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         payload = base64.b64encode(b"\x7f" * 160).decode()
         message = json.dumps({"event": "media", "media": {"payload": payload}})
 
-        frames = [await self.serializer.deserialize(message) for _ in range(self.CHUNKS)]
-        frames = [frame for frame in frames if frame is not None]
+        frames = [
+            frame
+            for _ in range(self.CHUNKS)
+            for frame in await self.serializer.deserialize(message)
+        ]
 
         self.assertTrue(frames)
         self.assertEqual({frame.sample_rate for frame in frames}, {16000})
