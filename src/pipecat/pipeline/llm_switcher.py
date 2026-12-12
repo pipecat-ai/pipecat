@@ -8,12 +8,29 @@
 
 from typing import Any, cast
 
+from loguru import logger
+
 from pipecat.adapters.llm.schemas.direct_function import DirectFunction
-from pipecat.frames.frames import Frame, LLMContextFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    FunctionCallsStartedFrame,
+    InterruptionFrame,
+    LLMContextFrame,
+    LLMFullResponseEndFrame,
+    LLMTextFrame,
+    OutputAudioRawFrame,
+    UserTurnResponseCancelFrame,
+)
 from pipecat.pipeline.service_switcher import (
     ServiceSwitcher,
     ServiceSwitcherStrategyManual,
     StrategyType,
+)
+from pipecat.pipeline.service_switcher_request_tracker import (
+    _ServiceSwitcherRequest,
+    _ServiceSwitcherRequestTracker,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -24,15 +41,28 @@ from pipecat.utils.deprecation import deprecated
 class LLMSwitcher(ServiceSwitcher[StrategyType]):
     """A pipeline that switches between different LLMs at runtime.
 
+    With ``retry_on_failover``, a request the failed LLM hadn't answered yet is
+    sent again to the LLM the switcher fails over to, so the user's turn still
+    gets a reply.
+
     Example::
 
         llm_switcher = LLMSwitcher(llms=[openai_llm, anthropic_llm])
+
+        # Fail over to the backup, and have it answer the request that failed.
+        llm_switcher = LLMSwitcher(
+            llms=[primary_llm, backup_llm],
+            strategy_type=ServiceSwitcherStrategyFailover,
+            retry_on_failover=True,
+        )
     """
 
     def __init__(
         self,
         llms: list[LLMService],
         strategy_type: type[StrategyType] = ServiceSwitcherStrategyManual,
+        *,
+        retry_on_failover: bool = False,
     ):
         """Initialize the service switcher with a list of LLMs and a switching strategy.
 
@@ -40,8 +70,18 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
             llms: List of LLM services to switch between.
             strategy_type: The strategy class to use for switching between LLMs.
                 Defaults to ``ServiceSwitcherStrategyManual``.
+            retry_on_failover: Whether to send a request again to the LLM the
+                switcher fails over to, when the LLM that failed hadn't produced
+                text, audio or a tool call for it yet. A request with a
+                response under way isn't sent again, since the user may
+                already have heard part of it or a tool may have run. The
+                retry waits until the failed LLM is done with the request,
+                with no time limit; if that LLM is stuck, the user speaking
+                again interrupts it and the next turn goes to the new LLM.
         """
         super().__init__(cast(list[FrameProcessor], llms), strategy_type)
+        self._retry_on_failover = retry_on_failover
+        self._requests = _ServiceSwitcherRequestTracker(self.strategy)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process a frame, syncing context tool handlers on all member LLMs.
@@ -54,13 +94,85 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         active LLM receives the context frame and would otherwise sync its handlers,
         leaving inactive LLMs out of step with the advertised tools.
 
+        With ``retry_on_failover``, it also keeps the request being answered,
+        until an interruption or the end of the pipeline makes it outdated.
+
         Args:
             frame: The frame to process.
             direction: The direction of frame flow.
         """
+        if self._retry_on_failover:
+            if self._requests.should_drop_retry(frame):
+                return
+            self._update_tracked_request(frame, direction)
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMContextFrame):
             self._sync_registered_tool_handlers(frame.context.tools)
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Push a frame out of the switcher, retrying a failed request when enabled.
+
+        With ``retry_on_failover``, an error that fails the switcher over from
+        the LLM answering a request it hadn't answered yet sends that request
+        to the new active LLM. A frame queued behind the request on the failed
+        LLM holds the retry until that LLM is done with the request, so the
+        end of its response doesn't reach the context aggregators after the
+        new response has started.
+
+        Args:
+            frame: The frame to push.
+            direction: The direction of frame flow.
+        """
+        if not self._retry_on_failover:
+            await super().push_frame(frame, direction)
+            return
+
+        # The failed LLM is done with the request: send it to the new active LLM.
+        if self._requests.is_failed_service_finished(frame):
+            if request := self._requests.request_to_retry(frame):
+                await self._resend_request(request)
+            return
+
+        if direction == FrameDirection.DOWNSTREAM and self._is_llm_answer(frame):
+            self._requests.mark_request_answered()
+
+        # When the frame is an error from the active LLM, the switcher fails over here.
+        await super().push_frame(frame, direction)
+
+        # If this error failed the request, wait for the failed LLM to finish it.
+        if failed := self._requests.find_failed_request(frame):
+            await self._requests.wait_until_failed_service_finishes(failed)
+
+    def _update_tracked_request(self, frame: Frame, direction: FrameDirection):
+        if isinstance(
+            frame, (InterruptionFrame, UserTurnResponseCancelFrame, EndFrame, CancelFrame)
+        ):
+            self._requests.forget_request()
+        elif isinstance(frame, LLMContextFrame):
+            # A speculative inference's response never reaches the user, and the
+            # confirmed turn runs its own.
+            if frame.speculation:
+                self._requests.forget_request()
+            else:
+                self._requests.track_request(frame, direction)
+
+    @staticmethod
+    def _is_llm_answer(frame: Frame) -> bool:
+        """Whether a frame from the LLM answers the request it is working on."""
+        # An LLM's own text is an LLMTextFrame; another TextFrame is one it
+        # only passed along.
+        if isinstance(frame, LLMTextFrame):
+            return bool(frame.text)
+        return isinstance(
+            frame, (FunctionCallsStartedFrame, OutputAudioRawFrame, LLMFullResponseEndFrame)
+        )
+
+    async def _resend_request(self, request: _ServiceSwitcherRequest):
+        context = cast(LLMContextFrame, request.frame).context
+        logger.debug(f"{self}: sending the failed request again, to {self.active_llm}")
+        retry = LLMContextFrame(context=context)
+        self._requests.remember_retry(retry, request)
+        await self.queue_frame(retry, request.direction)
 
     def _sync_registered_tool_handlers(self, tools) -> None:
         """Sync the context's tool handlers on every member LLM.
