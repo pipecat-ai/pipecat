@@ -39,7 +39,6 @@ from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
     Frame,
-    HeartbeatFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
@@ -1219,11 +1218,8 @@ class TTSService(AIService):
         elif isinstance(frame, TTSUpdateSettingsFrame):
             await self._handle_update_settings(frame, direction)
         else:
-            # Heartbeats check processor liveness independently of audio context playback.
-            if direction == FrameDirection.DOWNSTREAM and not isinstance(
-                frame, (SystemFrame, HeartbeatFrame)
-            ):
-                # Queue the remaining downstream frames behind the audio contexts so they
+            if direction == FrameDirection.DOWNSTREAM and not isinstance(frame, SystemFrame):
+                # Queue non-system downstream frames behind the audio contexts so they
                 # are emitted in the same order they arrive relative to any audio contexts that
                 # are already queued (e.g. a FooFrame sent right after a TTSSpeakFrame must
                 # not overtake the TTSStartedFrame / TTSAudioRawFrame / TTSStoppedFrame

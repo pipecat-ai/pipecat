@@ -400,15 +400,15 @@ class TestGenesysAudioHookSerializer:
 
         await serializer.deserialize(json.dumps(sample_open_message))
         assert isinstance(await serializer.deserialize(caller_audio), InputAudioRawFrame)
-        assert await serializer.serialize(bot_audio) is not None
+        assert await serializer.serialize(bot_audio) != []
 
         await serializer.deserialize(json.dumps(sample_paused_message))
         assert await serializer.deserialize(caller_audio) is None
-        assert await serializer.serialize(bot_audio) is None
+        assert await serializer.serialize(bot_audio) == []
 
         await serializer.deserialize(json.dumps(sample_resumed_message))
         assert isinstance(await serializer.deserialize(caller_audio), InputAudioRawFrame)
-        assert await serializer.serialize(bot_audio) is not None
+        assert await serializer.serialize(bot_audio) != []
 
     @pytest.mark.asyncio
     async def test_a_pause_drops_the_bot_audio_the_resampler_holds(
@@ -428,7 +428,7 @@ class TestGenesysAudioHookSerializer:
             await serializer.serialize(OutputAudioRawFrame(tone, 24000, 1))
         await serializer.deserialize(json.dumps(sample_paused_message))
         await serializer.deserialize(json.dumps(sample_resumed_message))
-        written = await serializer.serialize(OutputAudioRawFrame(silence, 24000, 1))
+        [written] = await serializer.serialize(OutputAudioRawFrame(silence, 24000, 1))
 
         samples = struct.unpack(f"<{len(written)}h", audioop.ulaw2lin(written, 2))
         assert max(abs(sample) for sample in samples) < 100

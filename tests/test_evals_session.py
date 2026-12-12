@@ -21,6 +21,7 @@ Two layers:
 import asyncio
 import base64
 import dataclasses
+import inspect
 import json
 import socket
 import tempfile
@@ -3558,7 +3559,9 @@ class TestDeprecatedTeardownParams(unittest.TestCase):
             with self.subTest(field=field):
                 with self.assertWarns(DeprecationWarning) as cm:
                     EvalSessionParams(**{field: True})
+                    lineno = inspect.currentframe().f_lineno - 1
                 self.assertIn(f"`EvalSessionParams.{field}`", str(cm.warning))
+                self.assertEqual((cm.filename, cm.lineno), (__file__, lineno))
 
     def test_defaults_and_a_round_trip_do_not_warn(self):
         with warnings.catch_warnings(record=True) as caught:

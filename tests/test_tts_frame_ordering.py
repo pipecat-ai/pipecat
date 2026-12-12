@@ -48,7 +48,6 @@ from pipecat.frames.frames import (
     DataFrame,
     ErrorFrame,
     Frame,
-    HeartbeatFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
     LLMFullResponseEndFrame,
@@ -65,7 +64,6 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
-from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TextAggregationMode, TTSService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.context.word_timestamp_tracker import WordTime
@@ -621,43 +619,6 @@ async def test_websocket_tts_no_pause_frame_ordering():
     tts = MockWebSocketTTSService()
     frames_received = await run_test(tts, frames_to_send=_make_frames_no_sleep())
     _assert_group_ordering(frames_received[0], _GROUPS)
-
-
-@pytest.mark.asyncio
-async def test_heartbeat_reaches_downstream_while_tts_audio_context_is_open():
-    heartbeat = HeartbeatFrame(timestamp=0)
-    heartbeat_processed = asyncio.Event()
-
-    class GatedWebSocketTTSService(MockWebSocketTTSService):
-        async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
-            async def deliver_audio():
-                await self.append_to_audio_context(
-                    context_id,
-                    TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id),
-                )
-                await heartbeat_processed.wait()
-                await self.append_to_audio_context(
-                    context_id, TTSStoppedFrame(context_id=context_id)
-                )
-                await self.remove_audio_context(context_id)
-
-            self.create_task(deliver_audio())
-            yield None
-
-    tts = GatedWebSocketTTSService(settings=TTSSettings(model=None, voice=None, language=None))
-
-    @tts.event_handler("on_after_process_frame")
-    async def release_audio_context(tts, frame):
-        if frame is heartbeat:
-            heartbeat_processed.set()
-
-    async with asyncio.timeout(5):
-        downstream, _ = await run_test(
-            tts, frames_to_send=[TTSSpeakFrame("Hello."), FooFrame(), heartbeat]
-        )
-
-    relevant = (HeartbeatFrame, TTSStoppedFrame, FooFrame)
-    assert [type(frame) for frame in downstream if isinstance(frame, relevant)] == list(relevant)
 
 
 @pytest.mark.asyncio

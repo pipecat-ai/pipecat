@@ -39,12 +39,14 @@ class TestTelnyxOutputTransportMessagePassthrough(unittest.IsolatedAsyncioTestCa
 
     async def test_output_transport_message_frame_is_passed_through(self):
         payload = {"foo": "bar"}
-        result = await self.serializer.serialize(OutputTransportMessageFrame(message=payload))
+        [result] = await self.serializer.serialize(OutputTransportMessageFrame(message=payload))
         self.assertEqual(json.loads(result), payload)
 
     async def test_output_transport_message_urgent_frame_is_passed_through(self):
         payload = {"foo": "urgent"}
-        result = await self.serializer.serialize(OutputTransportMessageUrgentFrame(message=payload))
+        [result] = await self.serializer.serialize(
+            OutputTransportMessageUrgentFrame(message=payload)
+        )
         self.assertEqual(json.loads(result), payload)
 
 

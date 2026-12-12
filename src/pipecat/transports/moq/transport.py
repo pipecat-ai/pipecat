@@ -33,6 +33,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientConnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -539,7 +540,7 @@ class MOQParams(TransportParams):
             warn_deprecated(
                 "`MOQParams.serve_bind` is deprecated since 1.8.0 and will be removed in "
                 "2.0.0. Use `MOQParams.bind` instead.",
-                stacklevel=4,
+                stacklevel=3,
             )
             if data.get("bind") is None:
                 data["bind"] = data["serve_bind"]
@@ -2216,7 +2217,7 @@ class MOQOutputTransport(BaseOutputTransport):
             await self._client.cut_audio()
         await super().process_frame(frame, direction)
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Publish a transport message (RTVI JSON) on the transcript stream.
@@ -2229,7 +2230,24 @@ class MOQOutputTransport(BaseOutputTransport):
         except Exception as e:
             logger.warning(f"Failed to publish transport message: {e}")
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames to the bot's audio track and transport messages to the session.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the bot's audio track.
 
         Args:
@@ -2480,6 +2498,8 @@ class MOQTransport(BaseTransport):
     async def _on_client_connected(self):
         """Handle the peer's broadcast being announced."""
         await self._call_event_handler("on_client_connected", {"id": self._params.peer_id})
+        if self._input:
+            await self._input.push_frame(ClientConnectedFrame())
 
     async def _on_client_disconnected(self):
         """Handle the peer's broadcast going away."""

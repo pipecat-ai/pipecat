@@ -869,7 +869,7 @@ class TavusOutputTransport(BaseOutputTransport):
         self._params = params
 
         # Pacing state used when audio isn't sent faster than realtime (see
-        # write_audio_frame/_write_audio_sleep).
+        # _write_audio_frame/_write_audio_sleep).
         self._send_interval: float = 0
         self._next_send_time: float = 0
 
@@ -914,7 +914,7 @@ class TavusOutputTransport(BaseOutputTransport):
             await self._client.update_emotion(frame.delivery)
         if direction == FrameDirection.DOWNSTREAM and isinstance(frame, BotStoppedSpeakingFrame):
             # Handle BotStoppedSpeakingFrame because, by the time it is received, the base output transport
-            # has already sent all audio frames via write_audio_frame(). At this point it is safe to mark
+            # has already sent all audio frames via write_frame(). At this point it is safe to mark
             # the utterance as done.
             if self._params.audio_out_faster_than_realtime:
                 await self._client.queue_tts_frame(TTSStoppedFrame())
@@ -961,7 +961,7 @@ class TavusOutputTransport(BaseOutputTransport):
         await super().cancel(frame)
         await self._client.stop()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a message to participants.
@@ -993,7 +993,24 @@ class TavusOutputTransport(BaseOutputTransport):
             self._next_send_time = 0
             await self._client.send_interrupt_message()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames and transport messages to Tavus.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Send an audio frame via app message.
 
         Args:
