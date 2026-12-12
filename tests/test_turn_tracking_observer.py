@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
+    EndFrame,
     StartFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -369,6 +370,120 @@ class TestTurnTrackingObserver(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(turn_events, expected_events)
         self.assertEqual(turn_observer._turn_count, 1)
+
+    async def test_end_frame_after_bot_finished_speaking_completes_turn(self):
+        """A turn whose bot speech finished before the EndFrame is completed.
+
+        The EndFrame arrives within the turn end timeout, before the timeout
+        could close the turn. The turn still ends when the bot stopped speaking.
+        """
+        turn_observer = TurnTrackingObserver(turn_end_timeout_secs=5.0)
+        processor = IdentityFilter()
+
+        turn_events = []
+
+        @turn_observer.event_handler("on_turn_ended")
+        async def on_turn_ended(observer, turn_number, duration, was_interrupted):
+            turn_events.append(f"Turn {turn_number} ended (interrupted: {was_interrupted})")
+
+        frames_to_send = [
+            UserStartedSpeakingFrame(),
+            UserStoppedSpeakingFrame(),
+            BotStartedSpeakingFrame(),
+            BotStoppedSpeakingFrame(),
+            # The EndFrame run_test sends next arrives well within the timeout.
+        ]
+
+        expected_down_frames = [
+            UserStartedSpeakingFrame,
+            UserStoppedSpeakingFrame,
+            BotStartedSpeakingFrame,
+            BotStoppedSpeakingFrame,
+        ]
+
+        await run_test(
+            processor,
+            frames_to_send=frames_to_send,
+            expected_down_frames=expected_down_frames,
+            observers=[turn_observer],
+        )
+
+        self.assertEqual(turn_events, ["Turn 1 ended (interrupted: False)"])
+
+    async def test_end_frame_turn_duration_ends_when_bot_stopped_speaking(self):
+        """A turn closed at the pipeline end lasts until the bot stopped speaking."""
+        turn_observer = TurnTrackingObserver(turn_end_timeout_secs=5.0)
+        turn_ended = self._record_turn_ended(turn_observer)
+
+        await turn_observer.on_push_frame(self._pushed(StartFrame(), secs=0))
+        await turn_observer.on_push_frame(self._pushed(BotStartedSpeakingFrame(), secs=0.5))
+        await turn_observer.on_push_frame(self._pushed(BotStoppedSpeakingFrame(), secs=1.0))
+        await turn_observer.on_push_frame(self._pushed(EndFrame(), secs=2.0))
+        await turn_observer.cleanup()
+
+        self.assertEqual(turn_ended, [(1, 1.0, False)])
+
+    async def test_end_frame_queued_behind_bot_speech_waits_for_it(self):
+        """The bot speech queued ahead of the EndFrame belongs to the turn.
+
+        The observer sees the EndFrame when it enters the pipeline, before the
+        output transport has played the goodbye queued ahead of it. The turn
+        must stay open for that speech, not end before the bot says a word.
+        """
+        turn_observer = TurnTrackingObserver(turn_end_timeout_secs=5.0)
+        turn_ended = self._record_turn_ended(turn_observer)
+
+        await turn_observer.on_push_frame(self._pushed(StartFrame(), secs=0))
+        await turn_observer.on_push_frame(self._pushed(EndFrame(), secs=1.0))
+        await turn_observer.on_push_frame(self._pushed(BotStartedSpeakingFrame(), secs=1.1))
+        await turn_observer.on_push_frame(self._pushed(BotStoppedSpeakingFrame(), secs=2.0))
+        await turn_observer.cleanup()
+
+        self.assertEqual(turn_ended, [(1, 2.0, False)])
+
+    async def test_end_frame_before_bot_speaks_interrupts_turn(self):
+        """A turn the bot never answered is still interrupted at the pipeline end."""
+        turn_observer = TurnTrackingObserver(turn_end_timeout_secs=5.0)
+        turn_ended = self._record_turn_ended(turn_observer)
+
+        await turn_observer.on_push_frame(self._pushed(StartFrame(), secs=0))
+        await turn_observer.on_push_frame(self._pushed(UserStartedSpeakingFrame(), secs=0.5))
+        await turn_observer.on_push_frame(self._pushed(EndFrame(), secs=1.0))
+        await turn_observer.cleanup()
+
+        self.assertEqual(turn_ended, [(1, 1.0, True)])
+
+    async def test_cancel_frame_after_bot_finished_speaking_completes_turn(self):
+        """Cancelling after the bot finished speaking doesn't interrupt the turn."""
+        turn_observer = TurnTrackingObserver(turn_end_timeout_secs=5.0)
+        turn_ended = self._record_turn_ended(turn_observer)
+
+        await turn_observer.on_push_frame(self._pushed(StartFrame(), secs=0))
+        await turn_observer.on_push_frame(self._pushed(BotStartedSpeakingFrame(), secs=0.5))
+        await turn_observer.on_push_frame(self._pushed(BotStoppedSpeakingFrame(), secs=1.0))
+        await turn_observer.on_push_frame(self._pushed(CancelFrame(), secs=2.0))
+        await turn_observer.cleanup()
+
+        self.assertEqual(turn_ended, [(1, 1.0, False)])
+
+    def _record_turn_ended(self, turn_observer):
+        turn_ended = []
+
+        @turn_observer.event_handler("on_turn_ended")
+        async def on_turn_ended(observer, turn_number, duration, was_interrupted):
+            turn_ended.append((turn_number, round(duration, 3), was_interrupted))
+
+        return turn_ended
+
+    def _pushed(self, frame, secs):
+        processor = IdentityFilter()
+        return FramePushed(
+            source=processor,
+            destination=processor,
+            frame=frame,
+            direction=FrameDirection.DOWNSTREAM,
+            timestamp=int(secs * 1_000_000_000),
+        )
 
     async def test_cleanup_cancels_pending_turn_end_timer(self):
         """Test that cleanup cancels the turn end timer and releases what it holds.
