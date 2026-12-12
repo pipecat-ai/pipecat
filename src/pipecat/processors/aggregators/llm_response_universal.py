@@ -1094,7 +1094,7 @@ class LLMUserAggregator(LLMContextAggregator):
             # on_user_turn_stopped event already fired (if turn frames
             # were emitted), so don't re-fire it from session end.
             await self._cancel_realtime_handoff_flush_task()
-            await self.push_aggregation()
+            await self._push_aggregation(run_llm=False)
         else:
             await self._maybe_emit_user_turn_stopped(on_session_end=True)
         await self._stop_controllers()
@@ -1103,7 +1103,7 @@ class LLMUserAggregator(LLMContextAggregator):
         # See _stop — same realtime-mode vs cascade dispatch.
         if self._realtime_service_mode:
             await self._cancel_realtime_handoff_flush_task()
-            await self.push_aggregation()
+            await self._push_aggregation(run_llm=False)
         else:
             await self._maybe_emit_user_turn_stopped(on_session_end=True)
         await self._stop_controllers()
@@ -1374,7 +1374,7 @@ class LLMUserAggregator(LLMContextAggregator):
         wait = self._ttfs_p99_latency if self._ttfs_p99_latency is not None else DEFAULT_TTFS_P99
         await asyncio.sleep(wait)
         if self._aggregation:
-            await self.push_aggregation()
+            await self._push_aggregation(run_llm=False)
             self._user_turn_start_timestamp = ""
 
     async def _realtime_handoff_flush_immediate(self) -> None:
@@ -1387,7 +1387,7 @@ class LLMUserAggregator(LLMContextAggregator):
         """
         await self._cancel_realtime_handoff_flush_task()
         if self._aggregation:
-            await self.push_aggregation()
+            await self._push_aggregation(run_llm=False)
             self._user_turn_start_timestamp = ""
 
     async def _cancel_realtime_handoff_flush_task(self) -> None:
