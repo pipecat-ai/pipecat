@@ -770,6 +770,136 @@ class TestTokenizationShapeResilience(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self._run_shape(words), self.SENTENCE.strip())
 
 
+class TestTagOrComparison(unittest.IsolatedAsyncioTestCase):
+    """Where a ``<...>`` is a tag and where it is content (issue #6928).
+
+    A tag starts with a letter, ``/``, ``!``, ``?`` or ``#``, or with a number
+    that no space breaks. A comparison does not: its ``'<'`` is followed by a
+    space, by ``'='``, or by a number that a space breaks. The words between a
+    comparison's signs used to be taken for one tag, which left a ``'>'``
+    arriving on its own dropped as recognised by nothing, held ``<``, ``5``,
+    ``and`` and ``7`` back from the context until ``2?`` let them all in at
+    once, and kept progress standing on ``Is 3`` before it jumped to the end.
+    """
+
+    SENTENCE = "Is 3 < 5 and 7 > 2?"
+
+    SHAPES = [
+        {
+            "name": "signs on their own",
+            "tokens": ["Is", "3", "<", "5", "and", "7", ">", "2?"],
+            "merge": False,
+            "context": ["Is", "3", "<", "5", "and", "7", ">", "2?"],
+            "progress": [
+                "Is",
+                "Is 3",
+                "Is 3 <",
+                "Is 3 < 5",
+                "Is 3 < 5 and",
+                "Is 3 < 5 and 7",
+                "Is 3 < 5 and 7 >",
+                "Is 3 < 5 and 7 > 2?",
+            ],
+        },
+        {
+            "name": "signs merged into the word before them",
+            "tokens": ["Is", "3", " ", "<", " ", "5", "and", "7", " ", ">", " ", "2?"],
+            "merge": True,
+            "context": ["Is", "3 <", "5", "and", "7 >", "2?"],
+            "progress": [
+                "Is",
+                "Is 3",
+                "Is 3 < 5",
+                "Is 3 < 5 and",
+                "Is 3 < 5 and 7",
+                "Is 3 < 5 and 7 > 2?",
+            ],
+        },
+    ]
+    """Provider tokens, and what each word must give the client.
+
+    ``context`` is the LLM's text a word adds to the conversation context as it
+    is spoken -- and, the sentence being plain, the word frame it gets too.
+    ``progress`` is what the progress frame after it shows. A sign set off by a
+    space joins the progress display only with the word after it.
+    """
+
+    @staticmethod
+    def _read(frames) -> tuple[list[str], list[str], list[str]]:
+        """Sort frames into the word frames' text, the context added, the progress shown."""
+        return (
+            [f.text for f in frames if isinstance(f, TTSTextFrame)],
+            [f.raw_text for f in frames if isinstance(f, TTSTextFrame) and f.append_to_context],
+            [f.accumulated_text for f in frames if isinstance(f, AggregatedTextProgressFrame)],
+        )
+
+    async def _speak(
+        self, tokens: list[str], merge: bool
+    ) -> list[tuple[list[str], list[str], list[str]]]:
+        """Speak the sentence a token at a time, as the service layer feeds it.
+
+        Returns one triple per word (see :meth:`_read`), then one for the end
+        of the audio context, where anything the provider never reported would
+        be emitted.
+        """
+        seq = _seq()
+        await seq.register_spoken(
+            _spoken_frame(self.SENTENCE, raw_text=self.SENTENCE),
+            "ctx1",
+            self.SENTENCE,
+            append_to_context=True,
+        )
+        words = tokens
+        if merge:
+            words = [w for w, *_ in merge_punct_tokens([(w, 0.0) for w in tokens])]
+        turns = [self._read(seq.process_word(word, pts=10, context_id="ctx1")) for word in words]
+        return turns + [self._read(seq.force_complete("ctx1", last_word_pts=20))]
+
+    async def test_every_word_gets_its_own_frame(self):
+        for shape in self.SHAPES:
+            with self.subTest(shape=shape["name"]):
+                turns = await self._speak(shape["tokens"], shape["merge"])
+                self.assertEqual([t[0] for t in turns], [[w] for w in shape["context"]] + [[]])
+
+    async def test_each_word_reaches_the_context_as_it_is_spoken(self):
+        for shape in self.SHAPES:
+            with self.subTest(shape=shape["name"]):
+                turns = await self._speak(shape["tokens"], shape["merge"])
+                self.assertEqual([t[1] for t in turns], [[w] for w in shape["context"]] + [[]])
+                self.assertEqual(
+                    concatenate_aggregated_text(
+                        [
+                            TextPartForConcatenation(part, includes_inter_part_spaces=False)
+                            for turn in turns
+                            for part in turn[1]
+                        ]
+                    ),
+                    self.SENTENCE,
+                )
+
+    async def test_progress_follows_the_words(self):
+        for shape in self.SHAPES:
+            with self.subTest(shape=shape["name"]):
+                turns = await self._speak(shape["tokens"], shape["merge"])
+                self.assertEqual([t[2] for t in turns], [[p] for p in shape["progress"]] + [[]])
+
+    async def test_a_pause_tag_is_still_a_tag(self):
+        # MiniMax asks for a pause with <#0.5#>. Its '#' is nothing a comparison
+        # puts after a '<', so it is crossed without being shown or spoken.
+        seq = _seq()
+        user_facing = "Sure one moment"
+        await seq.register_spoken(
+            _spoken_frame(user_facing), "ctx1", "Sure <#0.5#> one moment", append_to_context=True
+        )
+        words = ["Sure", "one", "moment"]
+        turns = [self._read(seq.process_word(w, pts=10, context_id="ctx1")) for w in words]
+
+        self.assertEqual([t[0] for t in turns], [[w] for w in words])
+        self.assertEqual([t[1] for t in turns], [[w] for w in words])
+        self.assertEqual([t[2] for t in turns], [["Sure"], ["Sure one"], ["Sure one moment"]])
+        self.assertEqual(seq.force_complete("ctx1", last_word_pts=20), [])
+
+
 class TestPunctuationTokensWithoutPreMerge(unittest.IsolatedAsyncioTestCase):
     """A service forwarding raw tokens, so a mark reaches the sequencer on its own.
 

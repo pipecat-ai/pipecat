@@ -1786,6 +1786,231 @@ class TestWordBelongsHereLiteralAngleBracketWord(unittest.TestCase):
         self.assertEqual(tracker.get_accumulated_user_facing_text(), text)
 
 
+class TestComparisonSignsAreContent(unittest.TestCase):
+    """A '<' and a later '>' used to compare are content, all the way through.
+
+    Issue #6928. The words between the two were read as one tag: the stripper
+    removed them and the cursors crossed them for free, so the conversation
+    context ran ahead of the audio, progress stood still until the sentence
+    ended, and a '>' arriving on its own was dropped. Now each word stands for
+    its own text, whichever way the provider groups the signs with the words
+    next to them.
+    """
+
+    SENTENCE = "Is 3 < 5 and 7 > 2?"
+
+    def _assert_tracks_word_by_word(self, text, steps, user_facing_text=None):
+        """Feed one token per *steps* and check what the tracker answers for it.
+
+        Each step is a token and the text spoken once it has arrived. A step may
+        give the context's answer and the progress display's separately, as
+        ``(token, context, progress)``: a sign set off by a space joins the
+        display only with the word after it.
+        """
+        tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=user_facing_text)
+        displayed = user_facing_text if user_facing_text is not None else text
+        for i, step in enumerate(steps):
+            token, *spoken = step
+            context, progress = spoken * 2 if len(spoken) == 1 else spoken
+            with self.subTest(token=token):
+                complete = tracker.add_word_and_check_complete(token)
+
+                self.assertEqual(tracker.get_word_for_frame(), token)
+                self.assertEqual(tracker.get_llm_consumed(), token)
+                self.assertEqual(tracker.get_accumulated_llm_text(), context)
+                self.assertEqual(tracker.get_accumulated_user_facing_text(), progress)
+                self.assertEqual(
+                    tracker.get_remaining_user_facing_text(strip=False), displayed[len(progress) :]
+                )
+                self.assertIsNone(tracker.get_overflow_word())
+                self.assertEqual(complete, i == len(steps) - 1)
+
+    def test_signs_reported_on_their_own(self):
+        # The token shape the issue was reported with.
+        self._assert_tracks_word_by_word(
+            self.SENTENCE,
+            [
+                ("Is", "Is"),
+                ("3", "Is 3"),
+                ("<", "Is 3 <"),
+                ("5", "Is 3 < 5"),
+                ("and", "Is 3 < 5 and"),
+                ("7", "Is 3 < 5 and 7"),
+                (">", "Is 3 < 5 and 7 >"),
+                ("2?", self.SENTENCE),
+            ],
+        )
+
+    def test_signs_reported_with_the_word_before(self):
+        # What merge_punct_tokens makes of signs that arrive on their own.
+        self._assert_tracks_word_by_word(
+            self.SENTENCE,
+            [
+                ("Is", "Is"),
+                ("3 <", "Is 3 <", "Is 3"),
+                ("5", "Is 3 < 5"),
+                ("and", "Is 3 < 5 and"),
+                ("7 >", "Is 3 < 5 and 7 >", "Is 3 < 5 and 7"),
+                ("2?", self.SENTENCE),
+            ],
+        )
+
+    def test_signs_reported_with_the_word_after(self):
+        self._assert_tracks_word_by_word(
+            self.SENTENCE,
+            [
+                ("Is", "Is"),
+                ("3", "Is 3"),
+                ("< 5", "Is 3 < 5"),
+                ("and", "Is 3 < 5 and"),
+                ("7 >", "Is 3 < 5 and 7 >", "Is 3 < 5 and 7"),
+                ("2?", self.SENTENCE),
+            ],
+        )
+
+    def test_signs_reported_without_spaces(self):
+        text = "Is 3<5 and 7>2?"
+        self._assert_tracks_word_by_word(
+            text,
+            [
+                ("Is", "Is"),
+                ("3<5", "Is 3<5"),
+                ("and", "Is 3<5 and"),
+                ("7>2?", text),
+            ],
+        )
+
+    def test_two_character_signs(self):
+        self._assert_tracks_word_by_word(
+            "Is a <= b and c >= d?",
+            [
+                ("Is", "Is"),
+                ("a", "Is a"),
+                ("<=", "Is a <="),
+                ("b", "Is a <= b"),
+                ("and", "Is a <= b and"),
+                ("c", "Is a <= b and c"),
+                (">=", "Is a <= b and c >="),
+                ("d?", "Is a <= b and c >= d?"),
+            ],
+        )
+
+    def test_emoticon_then_a_comparison(self):
+        self._assert_tracks_word_by_word(
+            "I love you <3 and you > me",
+            [
+                ("I", "I"),
+                ("love", "I love"),
+                ("you", "I love you"),
+                ("<3", "I love you <3"),
+                ("and", "I love you <3 and"),
+                ("you", "I love you <3 and you"),
+                (">", "I love you <3 and you >"),
+                ("me", "I love you <3 and you > me"),
+            ],
+        )
+
+    def test_tag_in_the_same_sentence(self):
+        # The break is a tag, so the words cannot be placed inside it and the
+        # '<' before it is walked through to reach it. The word that finishes
+        # the sentence takes the tag into the LLM-text span; the user-facing
+        # text never carries it.
+        tracker = WordCompletionTracker(
+            "x < y <break/> z", llm_text="x < y <break/> z", user_facing_text="x < y  z"
+        )
+        steps = [
+            ("x", "x", "x", "x"),
+            ("<", "x <", "<", "x <"),
+            ("y", "x < y", "y", "x < y"),
+            ("z", "x < y <break/> z", "<break/> z", "x < y  z"),
+        ]
+        for i, (token, llm_acc, llm_cons, progress) in enumerate(steps):
+            complete = tracker.add_word_and_check_complete(token)
+            self.assertEqual(tracker.get_word_for_frame(), token)
+            self.assertEqual(tracker.get_llm_consumed(), llm_cons)
+            self.assertEqual(tracker.get_accumulated_llm_text(), llm_acc)
+            self.assertEqual(tracker.get_accumulated_user_facing_text(), progress)
+            self.assertEqual(complete, i == len(steps) - 1)
+
+    def test_interrupted_at_a_sign(self):
+        # Barge-in ends the frame where it stands, and the words so far stand
+        # for what goes into the context. That has to stop at the sign, not run
+        # on through the rest of the comparison.
+        tracker = WordCompletionTracker(self.SENTENCE, llm_text=self.SENTENCE)
+        for token in ["Is", "3", "<"]:
+            tracker.add_word_and_check_complete(token)
+
+        self.assertFalse(tracker.is_complete)
+        self.assertEqual(tracker.get_accumulated_llm_text(), "Is 3 <")
+        self.assertEqual(tracker.get_remaining_llm_text(), "5 and 7 > 2?")
+        self.assertEqual(tracker.get_remaining_tts_text(), "5 and 7 > 2?")
+
+    def test_expression_markup_before_the_comparison(self):
+        # Expressive conversation leaves tags only the LLM's text carries. The
+        # first word takes the leading one; from there on this is any other
+        # sentence.
+        tracker = WordCompletionTracker(
+            f'<emotion value="calm"/> {self.SENTENCE}',
+            llm_text=f"<<calm>> {self.SENTENCE}",
+            user_facing_text=self.SENTENCE,
+            llm_markup=re.compile(r"<<[^<>]*>>|\[\[[^\[\]]*\]\]"),
+        )
+        steps = [
+            ("Is", "Is"),
+            ("3", "Is 3"),
+            ("<", "Is 3 <"),
+            ("5", "Is 3 < 5"),
+            ("and", "Is 3 < 5 and"),
+            ("7", "Is 3 < 5 and 7"),
+            (">", "Is 3 < 5 and 7 >"),
+            ("2?", self.SENTENCE),
+        ]
+        for i, (token, progress) in enumerate(steps):
+            with self.subTest(token=token):
+                complete = tracker.add_word_and_check_complete(token)
+
+                self.assertEqual(tracker.get_word_for_frame(), token)
+                self.assertEqual(
+                    tracker.get_llm_consumed(), "<<calm>> Is" if token == "Is" else token
+                )
+                self.assertEqual(tracker.get_accumulated_llm_text(), f"<<calm>> {progress}")
+                self.assertEqual(tracker.get_accumulated_user_facing_text(), progress)
+                self.assertEqual(complete, i == len(steps) - 1)
+
+
+class TestPauseTags(unittest.TestCase):
+    """The tags services write to ask for a pause are tags still.
+
+    A tag is told apart from a comparison by what follows its '<'
+    (``markup_utils._COMPLETE_MARKUP_RE``), and each of these forms starts with
+    a character no comparison puts there: MiniMax writes ``<#0.5#>``, Rime
+    ``<500.0>``, the expression adapters ``<400ms>``, SSML a ``<break>``, and
+    Gemini a tag spelled as words. No word is ever reported for one, so the
+    words around it are tracked as if it were not there.
+    """
+
+    USER_FACING = "Sure one moment"
+
+    def test_the_words_around_it_are_tracked(self):
+        for tag in ["<#0.5#>", "<500.0>", "<400ms>", '<break time="500ms"/>', "<short pause>"]:
+            with self.subTest(tag=tag):
+                tracker = WordCompletionTracker(
+                    f"Sure {tag} one moment",
+                    llm_text=self.USER_FACING,
+                    user_facing_text=self.USER_FACING,
+                )
+                for i, (word, spoken) in enumerate(
+                    [("Sure", "Sure"), ("one", "Sure one"), ("moment", self.USER_FACING)]
+                ):
+                    complete = tracker.add_word_and_check_complete(word)
+
+                    self.assertEqual(tracker.get_word_for_frame(), word)
+                    self.assertEqual(tracker.get_llm_consumed(), word)
+                    self.assertEqual(tracker.get_accumulated_llm_text(), spoken)
+                    self.assertEqual(tracker.get_accumulated_user_facing_text(), spoken)
+                    self.assertEqual(complete, i == 2)
+
+
 class TestWordCompletionTrackerUnicodeSymbolSubstitution(unittest.TestCase):
     """Guards against the regression where ElevenLabs maps Unicode symbols such
     as '→' to ASCII punctuation like '-' in word-timestamp events.
@@ -3245,6 +3470,31 @@ class TestTagsOnlyTheLLMTextCarries(unittest.TestCase):
         )
         tracker.add_word_and_check_complete("I'm")
         self.assertEqual(tracker.get_remaining_llm_text(), "so sorry.")
+
+    def test_a_two_character_tag_is_crossed_whole(self):
+        # The closing ">>" of a span is stood in for by the shortest tag there
+        # is. Were the cursor to stop inside it, it would count the stand-in's
+        # characters as words spoken.
+        tracker = WordCompletionTracker(
+            '<emotion value="calm"/> Hello there my friend.',
+            llm_text="<<calm: Hello there>> my friend.",
+            user_facing_text="Hello there my friend.",
+            llm_markup=re.compile(r"<<calm: |>>"),
+        )
+        answers = []
+        for word in ["Hello", "there", "my", "friend."]:
+            tracker.add_word_and_check_complete(word)
+            answers.append((tracker.get_llm_consumed(), tracker.get_accumulated_llm_text()))
+
+        self.assertEqual(
+            answers,
+            [
+                ("<<calm: Hello", "<<calm: Hello"),
+                ("there>>", "<<calm: Hello there"),
+                ("my", "<<calm: Hello there>> my "),
+                ("friend.", "<<calm: Hello there>> my friend."),
+            ],
+        )
 
 
 class TestWordsCarryingTheirOwnSpacing(unittest.TestCase):
