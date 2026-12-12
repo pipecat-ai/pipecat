@@ -379,6 +379,43 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_interruption_discards_resampler_audio_before_playback(self):
+        # #6806: audio shorter than a chunk that only made it into the
+        # resampler (never queued for playback) must not leak into the next
+        # speech when the interruption arrives before playback started.
+        transport = await _make_transport(audio_out_sample_rate=8000)
+        try:
+            sender = transport._media_senders[None]
+            assert sender.sample_rate == 8000
+
+            # 96 samples at 24 kHz resampling down to 8 kHz (transport rate):
+            # not enough for one output chunk, so it stays inside the
+            # resampler's filter and no write happens.
+            abandoned = TTSAudioRawFrame((np.ones(96) * 20000).astype(np.int16).tobytes(), 24000, 1)
+            await transport.process_frame(abandoned, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.05)
+            transport.write_frame.assert_not_called()
+            self.assertFalse(sender._bot_speaking)
+
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+            # Exact zero input after the interruption exposes any old filter
+            # state: if the resampler was not reset, the old speech bleeds
+            # into the next reply.
+            zeros = TTSAudioRawFrame(bytes(1600 * 2), 24000, 1)
+            await transport.process_frame(zeros, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.05)
+
+            written = b"".join(w.audio for w in _written_audio(transport))
+            audio = np.frombuffer(written, dtype=np.int16)
+            self.assertTrue(
+                bool(np.max(np.abs(audio)) <= 1) if len(audio) else True,
+                f"stale audio leaked into next speech: peak {np.max(np.abs(audio)) if len(audio) else 0}",
+            )
+        finally:
+            await transport.cancel(CancelFrame())
+
 
 class TestBaseOutputTransportChunkInterruptibility(unittest.IsolatedAsyncioTestCase):
     """A chunk cut from the audio buffer keeps the ``interruptible`` flag of the audio it holds."""
@@ -745,6 +782,53 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             written = len(self._written(transport)) // 2
             self.assertGreaterEqual(written, expected)
             self.assertLessEqual(written, expected + sender.audio_chunk_size // 2)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_interruption_keeps_resampler_tail_of_queued_uninterruptible_audio(self):
+        """Uninterruptible audio already queued as whole chunks keeps its tail.
+
+        The resampler holds the last few milliseconds of whatever it was fed.
+        When uninterrupted audio lines up with the chunk size it all leaves for
+        the queue as whole chunks, leaving `_audio_runs` empty, but the filter
+        still holds the tail of that audio: an interruption must not reset it,
+        or the protected speech loses its end (the `TTSStoppedFrame` flush
+        would have nothing to emit).
+        """
+        transport = await _make_transport(audio_out_sample_rate=8000)
+
+        async def paced_write(frame):
+            # 20 ms per chunk, so the queued chunks can't drain before the
+            # interruption arrives.
+            await asyncio.sleep(0.02)
+            return True
+
+        transport.write_frame.side_effect = paced_write
+        try:
+            # Exactly three output chunks of uninterruptible 24 kHz audio at
+            # an 8 kHz output rate.
+            in_samples = 960 * 3
+            tone = (np.ones(in_samples) * 20000).astype(np.int16).tobytes()
+            frame = TTSAudioRawFrame(tone, 24000, 1)
+            frame.interruptible = False
+            await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            await transport.process_frame(TTSStoppedFrame(), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.4)
+
+            written = self._written(transport)
+            samples = np.frombuffer(written, dtype=np.int16)
+            # The resampler's flush tail survives the interruption: the
+            # pre-queued chunks are written — exactly `expected` samples —
+            # and the tail lands after them, so strictly more than the clip
+            # itself is written. The whole clip (960) plus the tail
+            # (58 with the real sinc filter; a few ms with any streaming
+            # filter) padded to a whole chunk bounds the top end.
+            # (The filter's attack ramp means the tone value itself only shows
+            # up in part of the output, so assert on the length, not values.)
+            expected = in_samples * 8000 // 24000
+            self.assertGreater(len(samples), expected)
+            self.assertLessEqual(len(samples), expected + 320)
         finally:
             await transport.cancel(CancelFrame())
 
