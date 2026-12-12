@@ -773,6 +773,60 @@ class TestFollowUpAfterToolCall:
         assert trace_contents(third)[0] == "(no transcript)"
 
 
+DELEGATE_INIT = {"initSession": {"interactionMode": "DELEGATE", "subscribeToTracingEvents": True}}
+
+
+class TestDelegatedSession:
+    @pytest.mark.asyncio
+    async def test_the_mode_is_read_from_init_session(self):
+        delegated, _ = await make(DELEGATE_INIT)
+        handed_off, _ = await make({"initSession": {"interactionMode": "HANDOFF"}})
+        unspecified, _ = await make(CHAT_INIT)
+
+        assert delegated.is_delegated and delegated.interaction_mode == "DELEGATE"
+        assert not handed_off.is_delegated and handed_off.interaction_mode == "HANDOFF"
+        assert unspecified.interaction_mode == "HANDOFF"
+
+    @pytest.mark.asyncio
+    async def test_a_delegated_session_needs_no_ready_event(self):
+        serializer, _ = await make(DELEGATE_INIT)
+        assert serializer.is_ready
+
+        out = await send(serializer, LLMTextFrame("Approved."), LLMFullResponseEndFrame())
+
+        assert [event_of(r) for r in out] == [
+            "TEXT_RESPONSE_CHUNK",
+            "TRACING_SPAN",
+            "TASK_STATE_COMPLETED",
+        ]
+        assert trace_contents(out)[-1] == "Approved."
+
+    @pytest.mark.asyncio
+    async def test_a_handoff_session_still_waits_for_ready(self):
+        serializer, _ = await make({"initSession": {"interactionMode": "HANDOFF"}})
+        assert not serializer.is_ready
+        assert await send(serializer, LLMTextFrame("Early."), LLMFullResponseEndFrame()) == []
+
+    @pytest.mark.asyncio
+    async def test_the_request_text_reaches_the_pipeline(self):
+        serializer, _ = await make(DELEGATE_INIT)
+        frame = await serializer.deserialize(request(None, parts=[{"text": "12345"}]))
+
+        assert isinstance(frame, InputTransportMessageFrame)
+        assert frame.message["text"] == "12345"
+
+    @pytest.mark.asyncio
+    async def test_finish_is_not_sent(self):
+        serializer, _ = await make(DELEGATE_INIT)
+        assert await send(serializer, finish_message("COMPLETE", "done")) == []
+
+    @pytest.mark.asyncio
+    async def test_a_new_init_session_changes_the_mode(self):
+        serializer, _ = await make(DELEGATE_INIT)
+        await serializer.deserialize(request("INIT_SESSION", {"initSession": {}}))
+        assert not serializer.is_delegated and not serializer.is_ready
+
+
 class TestSessionAccessors:
     @pytest.mark.asyncio
     async def test_init_details_are_exposed(self):

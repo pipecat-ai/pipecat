@@ -17,6 +17,10 @@ each customer message, re-sends the conversation history in ``INIT_SESSION``, an
 replies with text artifacts. Every response is a task: an artifact, a tracing span, then a
 terminal status update.
 
+An agent can also work for Connect's own AI agent instead of talking to the customer
+(``interaction_mode`` ``"DELEGATE"``): Connect sends one text request, with no readiness event,
+and the agent's reply is the result it returns to the orchestrator.
+
 Usage:
     - Run a WebSocket server (for example FastAPI). Reject the upgrade unless the bearer token
       Connect sends matches your API key, and echo the ``A2A-Extensions`` header on accept.
@@ -83,6 +87,8 @@ TEXT_INPUT_MESSAGE_TYPE = "connect_a2a_text"
 _EVENT_TYPE = f"{EXTENSION_URI}/eventType"
 _SUPPORTED_RATES = (8000, 16000, 24000)
 _EMPTY_USER_INPUT = "<EMPTY_USER_INPUT>"
+_HANDOFF = "HANDOFF"
+_DELEGATE = "DELEGATE"
 
 # Keys of transport messages that carry serializer commands through the pipeline.
 _RAW = "connect_a2a_raw"
@@ -189,6 +195,7 @@ class ConnectA2ASerializer(FrameSerializer):
         self._instance_arn: str | None = None
         self._contact_arn: str | None = None
         self._supported_finish_types: list[str] = []
+        self._interaction_mode = _HANDOFF
         self._contact_context: dict[str, Any] | None = None
         self._history: list[dict[str, Any]] = []
         self._audio_session = False
@@ -251,6 +258,20 @@ class ConnectA2ASerializer(FrameSerializer):
     def supported_finish_types(self) -> list[str]:
         """The finish types the orchestrator can route on."""
         return self._supported_finish_types
+
+    @property
+    def interaction_mode(self) -> str:
+        """``"HANDOFF"`` when the agent talks to the customer, ``"DELEGATE"`` when it works for the orchestrator."""
+        return self._interaction_mode
+
+    @property
+    def is_delegated(self) -> bool:
+        """Whether the agent handles actions behind the scenes for Connect's own AI agent.
+
+        The customer then never reaches the agent: each request is one text message, and the
+        reply is the result returned to the orchestrator.
+        """
+        return self._interaction_mode == _DELEGATE
 
     @property
     def is_audio_session(self) -> bool:
@@ -538,6 +559,9 @@ class ConnectA2ASerializer(FrameSerializer):
 
     def _finish(self, spec: dict[str, Any], out: list[str | bytes]) -> None:
         finish_type = spec["type"]
+        if self.is_delegated:
+            logger.warning(f"{self}: FINISH is not used when handling actions behind the scenes")
+            return
         if self._supported_finish_types and finish_type not in self._supported_finish_types:
             logger.warning(
                 f"{self}: FINISH {finish_type} is not in supported types "
@@ -665,8 +689,10 @@ class ConnectA2ASerializer(FrameSerializer):
         self._supported_finish_types = init.get("supportedFinishTypes", [])
         self._contact_context = init.get("contactContext")
         self._history = init.get("history", [])
-        # A reconnect re-initializes the session and is followed by a new READY.
-        self._ready = False
+        self._interaction_mode = init.get("interactionMode", _HANDOFF)
+        # A reconnect re-initializes the session and is followed by a new READY. A delegated
+        # session has no customer channel, so Connect never sends one.
+        self._ready = self.is_delegated
 
         response: dict[str, Any] = {"statusCode": "200"}
         input_config = init.get("audioInputConfiguration")
