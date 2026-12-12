@@ -406,7 +406,8 @@ class ConnectA2ASerializer(FrameSerializer):
             if self._response is not None and self._response.is_open:
                 self._response.tts_text.append(frame.text)
         elif isinstance(frame, LLMTextFrame):
-            self._current().llm_text.append(frame.text)
+            if self._ready:
+                self._current().llm_text.append(frame.text)
             if not self._audio_session:
                 self._text(frame.text, out)
         elif isinstance(frame, TTSStoppedFrame) and self._audio_session:
@@ -462,9 +463,17 @@ class ConnectA2ASerializer(FrameSerializer):
                 "start_ns": time.time_ns(),
             }
         elif isinstance(frame, FunctionCallCancelFrame):
-            self._running_tools.pop(frame.tool_call_id, None)
+            tool = self._running_tools.pop(frame.tool_call_id, None)
             if self._response is not None:
                 self._response.pending_calls.discard(frame.tool_call_id)
+            if frame.run_llm and self._ready:
+                # The call timed out: its trace reports the timeout, and the LLM answers
+                # in this response.
+                response = self._current()
+                response.followup_expected = True
+                if tool is not None:
+                    tool.update(result=None, error="Tool call timed out", end_ns=time.time_ns())
+                    response.tools.append(tool)
         elif isinstance(frame, FunctionCallResultFrame):
             if not getattr(frame.properties, "is_final", True):
                 return  # An intermediate update of an asynchronous call.
@@ -477,7 +486,8 @@ class ConnectA2ASerializer(FrameSerializer):
             }
             tool.update(result=frame.result, error=frame.error, end_ns=now)
             response = self._current()
-            response.tools.append(tool)
+            if self._ready:
+                response.tools.append(tool)
             response.pending_calls.discard(frame.tool_call_id)
             response.followup_expected = response.followup_expected or frame.run_llm is not False
 
@@ -559,6 +569,10 @@ class ConnectA2ASerializer(FrameSerializer):
             )
         )
         out.append(self._status(state, finish=finish, error=error))
+        if not (response.tools or response.pending_calls):
+            # The answer to a tool result reports the customer's last message; any other
+            # response ends the turn it answered.
+            self._user_text = ""
         self._response = None
 
     def _interrupt(self, out: list[str | bytes]) -> None:
@@ -652,6 +666,7 @@ class ConnectA2ASerializer(FrameSerializer):
             return None
         if event == "DTMF_INPUT_COMPLETE":
             digits = part["data"]["dtmfInputComplete"]["inputString"]
+            self._user_text = digits
             await self._call_event_handler("on_dtmf", digits)
             return None
         if event == "ERROR":

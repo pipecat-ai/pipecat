@@ -764,8 +764,55 @@ class TestFollowUpAfterToolCall:
         second = await send(serializer, audio(), TTSTextFrame("Sunny.", "t"), TTSStoppedFrame())
         assert trace_contents(second)[0] == "weather in Seattle"
 
+        third = await send(
+            serializer, audio(), TTSTextFrame("Anything else?", "t"), TTSStoppedFrame()
+        )
+        assert trace_contents(third)[0] == "(no transcript)"
+
 
 class TestResponseBookkeeping:
+    @pytest.mark.asyncio
+    async def test_a_timed_out_tool_call_keeps_the_answer_in_the_same_response(self):
+        serializer, _ = await make(CHAT_INIT)
+        await ready(serializer)
+        out = await send(
+            serializer,
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Checking."),
+            FunctionCallsStartedFrame([call("slow", "c1")]),
+            FunctionCallInProgressFrame("slow", "c1", {}),
+            LLMFullResponseEndFrame(),
+            FunctionCallCancelFrame("slow", "c1", run_llm=True),
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("It timed out."),
+            LLMFullResponseEndFrame(),
+        )
+        assert [event_of(r) for r in out].count("TASK_STATE_COMPLETED") == 1
+        tool_span = spans_of(out)[1]
+        assert tool_span["name"] == "execute_tool slow"
+        assert tool_span["status"]["code"] == 2
+        assert trace_contents(out)[-1] == "Checking. It timed out."
+
+    @pytest.mark.asyncio
+    async def test_a_keypad_entry_is_the_user_text_of_the_next_trace(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        await send(serializer, user_turn("my account number"))
+        await send(serializer, audio(), TTSStoppedFrame())
+        await serializer.deserialize(
+            request("DTMF_INPUT_COMPLETE", {"dtmfInputComplete": {"inputString": "1234"}})
+        )
+        out = await send(serializer, audio(), TTSTextFrame("Thanks.", "t"), TTSStoppedFrame())
+        assert trace_contents(out)[0] == "1234"
+
+    @pytest.mark.asyncio
+    async def test_text_written_before_ready_is_not_reported_after_it(self):
+        serializer, _ = await make(CHAT_INIT)
+        await send(serializer, LLMTextFrame("Too early."), LLMFullResponseEndFrame())
+        await ready(serializer)
+        out = await send(serializer, LLMTextFrame("Hello."), LLMFullResponseEndFrame())
+        assert trace_contents(out)[1] == "Hello."
+
     @pytest.mark.asyncio
     async def test_a_cancelled_tool_call_lets_the_deferred_response_end(self):
         serializer, _ = await make(CHAT_INIT)
