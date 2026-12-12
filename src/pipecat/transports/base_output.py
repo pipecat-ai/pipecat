@@ -652,6 +652,10 @@ class BaseOutputTransport(FrameProcessor):
             # audio first arrives at another rate.
             self._resampler: BaseAudioResampler | None = None
 
+            # The input rate the resampler converts from, so audio arriving at
+            # a different one replaces the resampler.
+            self._resampler_rate: int | None = None
+
             # The user can provide a single mixer, to be used by the default
             # destination, or a destination/mixer mapping.
             self._mixer: BaseAudioMixer | None = None
@@ -965,7 +969,15 @@ class BaseOutputTransport(FrameProcessor):
                 await self._enqueue_audio_chunk(audio + padding, uninterruptible)
 
         async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
-            """Resample the frame's audio to the output sample rate."""
+            """Resample the frame's audio to the output sample rate.
+
+            Audio can arrive at a different rate than the frames before it
+            (a 16 kHz sound file followed by 24 kHz TTS on an 8 kHz transport),
+            and a stream resampler converts between one pair of rates. So when
+            the rate changes, the audio still held in the old resampler is
+            emitted first — it belongs at the end of the audio already buffered
+            — and a fresh resampler converts the new-rate audio.
+            """
             if not self._resampler:
                 destination = f" [{self._destination}]" if self._destination else ""
                 logger.debug(
@@ -973,6 +985,15 @@ class BaseOutputTransport(FrameProcessor):
                     f"{frame.sample_rate} Hz to {self._sample_rate} Hz"
                 )
                 self._resampler = create_stream_resampler()
+            elif self._resampler_rate != frame.sample_rate:
+                tail = await self._resampler.flush()
+                # The tail was delayed by the old resampler's filter, so it
+                # belongs at the end of the audio it was fed: same run
+                # (interruptible or not) as the frames before the rate change.
+                last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
+                self._buffer_audio(tail, uninterruptible=last_uninterruptible)
+                self._resampler = create_stream_resampler()
+            self._resampler_rate = frame.sample_rate
             return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
 
         @property
