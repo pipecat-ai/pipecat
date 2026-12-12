@@ -1029,7 +1029,8 @@ class FrameProcessor(BaseObject):
         else:
             error_message = f"{error.processor} error: {error.error}"
 
-        logger.error(error_message)
+        level = "WARNING" if error.category == ErrorCategory.CONTENT_FILTERED else "ERROR"
+        logger.log(level, error_message)
         await self.push_frame(error, FrameDirection.UPSTREAM)
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
