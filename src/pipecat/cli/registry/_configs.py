@@ -81,6 +81,7 @@ SERVICE_CONFIGS = {
     "sarvam_realtime_stt": 'SarvamRealtimeSTTService(api_key=os.environ["SARVAM_API_KEY"])',
     "smallest_stt": 'SmallestSTTService(api_key=os.environ["SMALLEST_API_KEY"])',
     "soniox_stt": 'SonioxSTTService(api_key=os.environ["SONIOX_API_KEY"])',
+    "spero_stt": 'SperoSTTService(api_key=os.environ["SPERO_API_KEY"])',
     "speechmatics_stt": 'SpeechmaticsSTTService(api_key=os.getenv("SPEECHMATICS_API_KEY"))',
     "together_stt": 'TogetherSTTService(api_key=os.environ["TOGETHER_API_KEY"])',
     "moonshine_stt": (
@@ -659,6 +660,15 @@ SERVICE_CONFIGS = {
         "        ),\n"
         "    )\n"
     ),
+    "spero_tts": (
+        "SperoTTSService(\n"
+        '        api_key=os.environ["SPERO_API_KEY"],\n'
+        "        aiohttp_session=session,\n"
+        "        settings=SperoTTSService.Settings(\n"
+        '            voice=os.getenv("SPERO_VOICE_ID") or "spero-f1",\n'
+        "        ),\n"
+        "    )\n"
+    ),
     "speechmatics_tts": (
         "SpeechmaticsTTSService(\n"
         '        api_key=os.environ["SPEECHMATICS_API_KEY"],\n'
@@ -1070,6 +1080,9 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
     },
     "soniox_tts": {
         "SONIOX_VOICE_ID": "Bryce",
+    },
+    "spero_tts": {
+        "SPERO_VOICE_ID": "spero-f1",
     },
     "speechmatics_tts": {
         "SPEECHMATICS_VOICE_ID": "sarah",

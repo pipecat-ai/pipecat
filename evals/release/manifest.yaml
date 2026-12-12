@@ -172,6 +172,8 @@ suite:
     scenarios: [scripted/capital_question]
   - bot: voice/voice-soniox-turn-detection.py
     scenarios: [scripted/capital_question]
+  - bot: voice/voice-spero.py
+    scenarios: [scripted/capital_question]
   - bot: voice/voice-speechify-http.py
     scenarios: [scripted/capital_question]
   - bot: voice/voice-speechmatics.py
