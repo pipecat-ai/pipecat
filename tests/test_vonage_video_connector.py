@@ -22,6 +22,7 @@ import pytest
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientConnectedFrame,
     EndFrame,
     InputAudioRawFrame,
     InterruptionFrame,
@@ -2695,6 +2696,25 @@ class TestVonageVideoConnectorTransport:
                     "connectionData": "subscriber-conn-data",
                 },
             )
+
+    @pytest.mark.asyncio
+    async def test_vonage_transport_pushes_client_connected_frame(self) -> None:
+        """A subscriber connecting pushes a ClientConnectedFrame from the input."""
+        params = self.VonageVideoConnectorTransportParams()
+        transport = await self._create_transport(params)
+        transport.input()
+
+        mock_subscriber = Mock()
+        mock_subscriber.stream = Mock()
+        mock_subscriber.stream.id = "subscriber-789"
+        mock_subscriber.stream.connection = Mock()
+        mock_subscriber.stream.connection.data = "subscriber-conn-data"
+
+        with patch.object(transport._input, "push_frame", new_callable=AsyncMock) as push_frame:
+            await transport._on_subscriber_connected(mock_subscriber)
+
+        push_frame.assert_called_once()
+        assert isinstance(push_frame.call_args.args[0], ClientConnectedFrame)
 
     @pytest.mark.asyncio
     async def test_vonage_transport_first_participant_flag(self) -> None:
