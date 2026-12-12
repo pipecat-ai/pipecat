@@ -27,9 +27,10 @@ Usage:
     - Create a ``ConnectA2ASerializer`` and feed it the first frame (``INIT_SESSION``).
       ``is_audio_session`` then tells you whether to build a voice or a chat pipeline.
     - Pass the serializer to a WebSocket transport. It follows the response from the frames
-      the transport writes, so the pipeline needs no extra processor. Give it the conversation's
-      ``LLMContext`` with :meth:`ConnectA2ASerializer.set_context` so voice traces can record
-      the customer's words.
+      the transport writes, so the pipeline needs no extra processor. The traces record the
+      customer's words from the ``LLMContextUserTurnFrame`` that the user aggregator broadcasts.
+    - Output is dropped until Connect sends ``CHANNEL_STATE: READY``, so start the conversation
+      (for example the greeting) from the ``on_ready`` event handler.
     - On voice, set ``audio_out_auto_silence=False`` on the transport: its silence filler would
       otherwise open response tasks that never close. Connect also requires cumulative audio
       to be delivered at or ahead of realtime, so send audio faster than the transport's
@@ -52,6 +53,7 @@ import base64
 import json
 import time
 import uuid
+from dataclasses import dataclass, field
 from typing import Any
 
 from loguru import logger
@@ -65,17 +67,16 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InputTransportMessageFrame,
     InterruptionFrame,
+    LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
-    TranscriptionFrame,
     TTSStoppedFrame,
     TTSTextFrame,
 )
-from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.serializers.base_serializer import FrameSerializer
 
 EXTENSION_URI = "https://docs.aws.amazon.com/connect/a2a/ext/v1"
@@ -139,10 +140,72 @@ def _json_text(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, default=str)
 
 
+def _message_event(
+    role: str,
+    message_type: str,
+    participant: str,
+    text: str,
+    timestamp: int,
+    tool_id: str | None = None,
+) -> dict[str, Any]:
+    """A message event of a tracing span."""
+    attributes = [
+        _attr("aws.connect.span.message.role", role),
+        _attr("aws.connect.span.message.type", message_type),
+        _attr("aws.connect.span.message.participant", participant),
+        _attr("aws.connect.span.message.content", text or "(no transcript)"),
+    ]
+    if tool_id:
+        attributes.append(_attr("aws.connect.span.message.tool_id", tool_id))
+    return {
+        "name": "aws.connect.span.message",
+        "timeUnixNano": str(timestamp),
+        "attributes": attributes,
+    }
+
+
+@dataclass
+class _Response:
+    """One agent response: the A2A task that carries it and what its trace reports.
+
+    It is created with the first frame of a response and dropped when the response ends, is
+    interrupted or fails, so nothing of it outlives the response.
+    """
+
+    task_id: str | None = None
+    artifact_id: str = ""
+    artifact_started: bool = False
+    started_ns: int = 0
+    pending_text: str | None = None
+    llm_text: list[str] = field(default_factory=list)
+    tts_text: list[str] = field(default_factory=list)
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    pending_calls: set[str] = field(default_factory=set)
+    followup_expected: bool = False
+    end_deferred: bool = False
+
+    @property
+    def is_open(self) -> bool:
+        """Whether the response has started its task."""
+        return self.task_id is not None
+
+    def open(self, kind: str) -> None:
+        """Start the task if it has not started."""
+        if self.task_id is None:
+            self.task_id = f"task-{uuid.uuid4().hex[:8]}"
+            self.artifact_id = f"resp-{uuid.uuid4().hex[:8]}-{kind}"
+            self.started_ns = time.time_ns()
+
+    @property
+    def agent_text(self) -> str:
+        """What the agent said: the LLM's text, or the spoken words when no LLM wrote it."""
+        return "".join(self.llm_text) or " ".join(self.tts_text)
+
+
 class ConnectA2ASerializer(FrameSerializer):
     """Serializer for Amazon Connect's A2A protocol, for voice (audio streaming) and chat.
 
-    Handles session initialization and audio-format negotiation, holds output until Connect
+    Handles session initialization and audio-format negotiation, drops output until Connect
     reports the channel ready, converts audio in both directions, closes interrupted and
     completed responses, and emits the tracing span that Connect requires for each response,
     with a child span for every tool call the response made.
@@ -202,24 +265,9 @@ class ConnectA2ASerializer(FrameSerializer):
         self._ready = False
         self._finished = False
         self._traceparent: str | None = None
-        self._context: LLMContext | None = None
-        self._reported_user_text = ""
-        self._last_user_text = ""
-        self._followup_after_tools = False
-        self._user_text: list[str] = []
-        self._llm_text: list[str] = []
-        self._tts_text: list[str] = []
+        self._user_text = ""
         self._running_tools: dict[str, dict[str, Any]] = {}
-        self._tools: list[dict[str, Any]] = []
-        self._pending_calls: set[str] = set()
-        self._followup_expected = False
-        self._end_deferred = False
-
-        self._task_id: str | None = None
-        self._artifact_id: str | None = None
-        self._artifact_started = False
-        self._turn_started_ns = 0
-        self._pending_text: str | None = None
+        self._response: _Response | None = None
         self._last_audio_time = 0.0
         self._fragments: dict[str, dict[int, str]] = {}
 
@@ -283,17 +331,6 @@ class ConnectA2ASerializer(FrameSerializer):
         """Whether Connect reported the customer channel live."""
         return self._ready
 
-    def set_context(self, context: LLMContext | None) -> None:
-        """Set the conversation's LLM context.
-
-        Voice traces record the customer's latest message from it, since transcripts don't
-        reach the output transport.
-
-        Args:
-            context: The LLM context of the conversation.
-        """
-        self._context = context
-
     def set_trace_context(self, traceparent: str | None) -> None:
         """Set the W3C ``traceparent`` header Connect sent on the WebSocket upgrade.
 
@@ -350,7 +387,8 @@ class ConnectA2ASerializer(FrameSerializer):
             elif self._finished:
                 return
             elif _FAIL in message:
-                self._fail(message[_FAIL], out)
+                self._close(out, "TASK_STATE_FAILED", error=message[_FAIL])
+                self._finished = True  # A failed task ends the collaboration.
             elif _FINISH in message:
                 self._finish(message[_FINISH], out)
             return
@@ -363,40 +401,59 @@ class ConnectA2ASerializer(FrameSerializer):
             await self._reset_audio_out()
             self._interrupt(out)
         elif isinstance(frame, TTSTextFrame):
-            self._tts_text.append(frame.text)
+            # Words are written on the transport's clock, so those that trail the end of the
+            # speech belong to a response that is already closed.
+            if self._response is not None and self._response.is_open:
+                self._response.tts_text.append(frame.text)
         elif isinstance(frame, LLMTextFrame):
-            self._llm_text.append(frame.text)
+            self._current().llm_text.append(frame.text)
             if not self._audio_session:
                 self._text(frame.text, out)
         elif isinstance(frame, TTSStoppedFrame) and self._audio_session:
-            self._end_turn(out)
+            self._close(out)
         elif isinstance(frame, FunctionCallsStartedFrame):
-            self._pending_calls.update(call.tool_call_id for call in frame.function_calls)
+            self._current().pending_calls.update(call.tool_call_id for call in frame.function_calls)
         elif isinstance(frame, LLMFullResponseStartFrame):
-            self._followup_expected = self._end_deferred = False
+            if self._response is not None:
+                self._response.followup_expected = self._response.end_deferred = False
         elif isinstance(frame, LLMFullResponseEndFrame) and not self._audio_session:
             self._end_text_response(out)
-        elif isinstance(frame, FunctionCallResultFrame) and self._end_deferred:
-            # The response ended while its tool calls ran, and no answer follows them.
-            if not self._pending_calls and not self._followup_expected:
-                self._end_deferred = False
-                self._end_turn(out)
+        elif isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame)):
+            self._close_if_settled(out)
+
+    def _current(self) -> _Response:
+        if self._response is None:
+            self._response = _Response()
+        return self._response
 
     def _end_text_response(self, out: list[str | bytes]) -> None:
-        if self._pending_calls or self._followup_expected:
+        response = self._response
+        if response is not None and (response.pending_calls or response.followup_expected):
             # The LLM answers again once its tool calls return, and that answer belongs to
             # this response: Connect ends the conversation turn when the response closes.
-            self._end_deferred = True
-            if self._llm_text:
-                self._llm_text.append(" ")
+            response.end_deferred = True
+            if response.llm_text:
+                response.llm_text.append(" ")
                 self._text(" ", out)
             return
-        self._end_turn(out)
+        self._close(out)
+
+    def _close_if_settled(self, out: list[str | bytes]) -> None:
+        """Close a response whose end waited for tool calls that no longer have an answer."""
+        response = self._response
+        if (
+            response is not None
+            and response.end_deferred
+            and not response.pending_calls
+            and not response.followup_expected
+        ):
+            self._close(out)
 
     def _observe(self, frame: Frame) -> None:
         """Record the customer's words and the tool calls that the response's trace reports."""
-        if isinstance(frame, TranscriptionFrame):
-            self._user_text.append(frame.text)
+        if isinstance(frame, LLMContextUserTurnFrame):
+            # A later turn replaces an eager one that was answered speculatively.
+            self._user_text = frame.text
         elif isinstance(frame, FunctionCallInProgressFrame):
             self._running_tools[frame.tool_call_id] = {
                 "id": frame.tool_call_id,
@@ -406,6 +463,8 @@ class ConnectA2ASerializer(FrameSerializer):
             }
         elif isinstance(frame, FunctionCallCancelFrame):
             self._running_tools.pop(frame.tool_call_id, None)
+            if self._response is not None:
+                self._response.pending_calls.discard(frame.tool_call_id)
         elif isinstance(frame, FunctionCallResultFrame):
             if not getattr(frame.properties, "is_final", True):
                 return  # An intermediate update of an asynchronous call.
@@ -417,44 +476,10 @@ class ConnectA2ASerializer(FrameSerializer):
                 "start_ns": now,
             }
             tool.update(result=frame.result, error=frame.error, end_ns=now)
-            self._tools.append(tool)
-            self._pending_calls.discard(frame.tool_call_id)
-            self._followup_expected = self._followup_expected or frame.run_llm is not False
-
-    def _new_user_text_from_context(self) -> str:
-        """The customer's latest message, unless an earlier trace already reported it."""
-        if self._context is None:
-            return ""
-        text = ""
-        for message in reversed(self._context.messages):
-            if isinstance(message, dict) and message.get("role") == "user":
-                content = message.get("content")
-                if isinstance(content, list):
-                    content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
-                text = content if isinstance(content, str) else ""
-                break
-        if text == self._reported_user_text:
-            return ""
-        self._reported_user_text = text
-        return text
-
-    def _take_transcripts(self) -> dict[str, Any]:
-        agent = " ".join(self._tts_text) if self._tts_text else "".join(self._llm_text)
-        user = " ".join(self._user_text) or self._new_user_text_from_context()
-        if user:
-            self._last_user_text = user
-        elif self._followup_after_tools:
-            # The LLM's answer to a tool result has no new customer message; it answers the
-            # customer's last one.
-            user = self._last_user_text
-        self._followup_after_tools = bool(self._tools)
-        transcripts = {
-            "user": user,
-            "agent": agent,
-            "tools": self._tools,
-        }
-        self._user_text, self._llm_text, self._tts_text, self._tools = [], [], [], []
-        return transcripts
+            response = self._current()
+            response.tools.append(tool)
+            response.pending_calls.discard(frame.tool_call_id)
+            response.followup_expected = response.followup_expected or frame.run_llm is not False
 
     async def _serialize_audio(self, frame: OutputAudioRawFrame, out: list[str | bytes]) -> None:
         if not self._ready or not self._audio_session:
@@ -462,7 +487,8 @@ class ConnectA2ASerializer(FrameSerializer):
         data = await self._resample_audio_out(frame)
         if not data:
             return
-        self._open_turn("audio")
+        response = self._current()
+        response.open("audio")
         self._last_audio_time = time.monotonic()
         size = self._params.max_audio_chunk_bytes
         out.extend(self._audio_chunk(data[i : i + size]) for i in range(0, len(data), size))
@@ -470,70 +496,77 @@ class ConnectA2ASerializer(FrameSerializer):
     def _text(self, text: str, out: list[str | bytes]) -> None:
         if not self._ready or not text:
             return
-        self._open_turn("text")
+        response = self._current()
+        response.open("text")
         # Hold the newest chunk back so the final one can carry lastChunk without being empty.
-        previous, self._pending_text = self._pending_text, text
+        previous, response.pending_text = response.pending_text, text
         if previous is not None:
             out.append(self._text_chunk(previous, last=False))
 
-    def _open_turn(self, kind: str) -> None:
-        if self._task_id is None:
-            self._task_id = f"task-{uuid.uuid4().hex[:8]}"
-            self._artifact_id = f"resp-{uuid.uuid4().hex[:8]}-{kind}"
-            self._artifact_started = False
-            self._turn_started_ns = time.time_ns()
-
     def _audio_chunk(self, pcm: bytes) -> str:
-        append = self._artifact_started
-        self._artifact_started = True
-        return self._artifact(
+        return self._chunk(
             [{"raw": base64.b64encode(pcm).decode(), "mediaType": "audio/lpcm"}],
             "AUDIO_RESPONSE_CHUNK",
-            append=append,
             last=False,
         )
 
     def _text_chunk(self, text: str, last: bool) -> str:
-        append = self._artifact_started
-        self._artifact_started = True
-        return self._artifact(
-            [{"text": text, "mediaType": "text/plain"}],
-            "TEXT_RESPONSE_CHUNK",
-            append=append,
-            last=last,
+        return self._chunk(
+            [{"text": text, "mediaType": "text/plain"}], "TEXT_RESPONSE_CHUNK", last=last
         )
 
-    def _end_turn(self, out: list[str | bytes], transcripts: dict[str, Any] | None = None) -> None:
-        transcripts = transcripts if transcripts is not None else self._take_transcripts()
-        if self._task_id is None:
-            return
-        if self._audio_session:
-            out.append(
-                self._artifact(
-                    [{"raw": "", "mediaType": "audio/lpcm"}],
-                    "AUDIO_RESPONSE_CHUNK",
-                    append=True,
-                    last=True,
+    def _chunk(self, parts: list[dict], event_type: str, last: bool) -> str:
+        response = self._current()
+        append, response.artifact_started = response.artifact_started, True
+        return self._artifact(parts, event_type, append=append, last=last)
+
+    def _close(
+        self,
+        out: list[str | bytes],
+        state: str = "TASK_STATE_COMPLETED",
+        finish: dict[str, str] | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> None:
+        """End the response: its last chunk, its trace, then the terminal status."""
+        response = self._response
+        if response is None or not response.is_open:
+            if finish is None and error is None:
+                self._response = None  # Nothing was sent for it.
+                return
+            # A finish or a failure needs a task to carry its trace and status.
+            response = self._response = response or _Response()
+            response.open("finish" if finish else "error")
+        if error is None:
+            if self._audio_session and response.artifact_started:
+                out.append(
+                    self._artifact(
+                        [{"raw": "", "mediaType": "audio/lpcm"}],
+                        "AUDIO_RESPONSE_CHUNK",
+                        append=True,
+                        last=True,
+                    )
                 )
-            )
-        elif self._pending_text is not None:
-            out.append(self._text_chunk(self._pending_text, last=True))
-        self._pending_text = None
+            elif response.pending_text is not None:
+                out.append(self._text_chunk(response.pending_text, last=True))
         # Traces follow the response and precede the terminal status.
         out.append(
             self._trace(
-                transcripts.get("user", ""),
-                transcripts.get("agent", ""),
-                self._turn_started_ns,
-                transcripts.get("tools", []),
+                self._user_text,
+                response.agent_text,
+                response.started_ns,
+                response.tools,
+                error=error,
             )
         )
-        out.append(self._status("TASK_STATE_COMPLETED"))
-        self._task_id = None
+        out.append(self._status(state, finish=finish, error=error))
+        self._response = None
 
     def _interrupt(self, out: list[str | bytes]) -> None:
         playing = time.monotonic() - self._last_audio_time < _PLAYBACK_TAIL_SECS
-        if self._task_id is None and not playing:
+        response = self._response
+        if response is not None:
+            response.llm_text, response.tts_text = [], []
+        if (response is None or not response.is_open) and not playing:
             return
         # Connect flushes buffered playback on this event, including audio from a response
         # whose task already closed.
@@ -548,14 +581,12 @@ class ConnectA2ASerializer(FrameSerializer):
             )
         )
         self._last_audio_time = 0.0
-        self._tts_text, self._llm_text = [], []
-        if self._task_id is None:
+        if response is None or not response.is_open:
             return
         # The interrupted artifact is left without a final chunk, as the protocol requires.
-        out.append(self._trace("", "", self._turn_started_ns))
+        out.append(self._trace("", "", response.started_ns, response.tools))
         out.append(self._status("TASK_STATE_COMPLETED"))
-        self._task_id = None
-        self._pending_text = None
+        self._response = None
 
     def _finish(self, spec: dict[str, Any], out: list[str | bytes]) -> None:
         finish_type = spec["type"]
@@ -568,45 +599,8 @@ class ConnectA2ASerializer(FrameSerializer):
                 f"{self._supported_finish_types}"
             )
             return
-        transcripts = self._take_transcripts()
-        if self._task_id is not None:
-            self._end_turn(out, transcripts)
-        else:
-            # The finishing turn is traced like any other.
-            self._open_turn("finish")
-            out.append(
-                self._trace(
-                    transcripts["user"],
-                    transcripts["agent"],
-                    self._turn_started_ns,
-                    transcripts["tools"],
-                )
-            )
-        self._open_turn("finish")
-        out.append(
-            self._status(
-                "TASK_STATE_COMPLETED", finish={"type": finish_type, "reason": spec["reason"]}
-            )
-        )
-        self._task_id = None
+        self._close(out, finish={"type": finish_type, "reason": spec["reason"]})
         self._finished = True  # No further messages after FINISH.
-
-    def _fail(self, error: dict[str, Any], out: list[str | bytes]) -> None:
-        transcripts = self._take_transcripts()
-        self._open_turn("error")
-        # A failed turn is traced like any other, with the error on its span.
-        out.append(
-            self._trace(
-                transcripts["user"],
-                transcripts["agent"],
-                self._turn_started_ns,
-                transcripts["tools"],
-                error=error,
-            )
-        )
-        out.append(self._status("TASK_STATE_FAILED", error=error))
-        self._task_id = None
-        self._finished = True  # A failed task ends the collaboration.
 
     # ------------------------------------------------------------------- inbound
 
@@ -673,7 +667,7 @@ class ConnectA2ASerializer(FrameSerializer):
             return None
         if "text" in part:
             if part["text"] != _EMPTY_USER_INPUT:
-                self._user_text.append(part["text"])
+                self._user_text = part["text"]
             return InputTransportMessageFrame(
                 message={
                     "type": TEXT_INPUT_MESSAGE_TYPE,
@@ -777,10 +771,10 @@ class ConnectA2ASerializer(FrameSerializer):
         return self._rpc_result(
             {
                 "artifactUpdate": {
-                    "taskId": self._task_id,
+                    "taskId": self._current().task_id,
                     "contextId": self._context_id,
                     "artifact": {
-                        "artifactId": artifact_id or self._artifact_id,
+                        "artifactId": artifact_id or self._current().artifact_id,
                         "parts": parts,
                         "metadata": {_EVENT_TYPE: event_type},
                     },
@@ -814,7 +808,7 @@ class ConnectA2ASerializer(FrameSerializer):
         return self._rpc_result(
             {
                 "statusUpdate": {
-                    "taskId": self._task_id,
+                    "taskId": self._current().task_id,
                     "contextId": self._context_id,
                     "status": status,
                 }
@@ -822,16 +816,10 @@ class ConnectA2ASerializer(FrameSerializer):
         )
 
     def _tool_span(
-        self, tool: dict[str, Any], trace_id: str, parent_span_id: str, message_event
+        self, tool: dict[str, Any], trace_id: str, parent_span_id: str
     ) -> dict[str, Any]:
         """A child span for one tool call, carrying its input and its result."""
         name, tool_id = tool["name"], tool["id"]
-
-        def event(role: str, message_type: str, participant: str, content: Any, timestamp: int):
-            built = message_event(role, participant, _json_text(content), timestamp)
-            built["attributes"][1]["value"]["stringValue"] = message_type
-            built["attributes"].append(_attr("aws.connect.span.message.tool_id", tool_id))
-            return built
 
         error = tool.get("error")
         attributes = [
@@ -854,8 +842,22 @@ class ConnectA2ASerializer(FrameSerializer):
             "endTimeUnixNano": str(tool["end_ns"]),
             "attributes": attributes,
             "events": [
-                event("input", "TOOL_USE", "assistant", tool["arguments"], tool["start_ns"]),
-                event("output", "TOOL_RESULT", "tool", tool["result"], tool["end_ns"]),
+                _message_event(
+                    "input",
+                    "TOOL_USE",
+                    "assistant",
+                    _json_text(tool["arguments"]),
+                    tool["start_ns"],
+                    tool_id,
+                ),
+                _message_event(
+                    "output",
+                    "TOOL_RESULT",
+                    "tool",
+                    _json_text(tool["result"]),
+                    tool["end_ns"],
+                    tool_id,
+                ),
             ],
             "status": status,
         }
@@ -874,18 +876,6 @@ class ConnectA2ASerializer(FrameSerializer):
             fields = self._traceparent.split("-")
             if len(fields) >= 3:
                 trace_id, parent_span_id = fields[1], fields[2]
-
-        def message_event(role: str, participant: str, text: str, timestamp: int) -> dict:
-            return {
-                "name": "aws.connect.span.message",
-                "timeUnixNano": str(timestamp),
-                "attributes": [
-                    _attr("aws.connect.span.message.role", role),
-                    _attr("aws.connect.span.message.type", "TEXT_MESSAGE"),
-                    _attr("aws.connect.span.message.participant", participant),
-                    _attr("aws.connect.span.message.content", text or "(no transcript)"),
-                ],
-            }
 
         attributes = [
             _attr("gen_ai.agent.name", self._params.agent_name),
@@ -906,16 +896,14 @@ class ConnectA2ASerializer(FrameSerializer):
             "endTimeUnixNano": str(end_ns),
             "attributes": attributes,
             "events": [
-                message_event("input", "user", user_text, start_ns),
-                message_event("output", "assistant", agent_text, end_ns),
+                _message_event("input", "TEXT_MESSAGE", "user", user_text, start_ns),
+                _message_event("output", "TEXT_MESSAGE", "assistant", agent_text, end_ns),
             ],
             "status": status,
         }
         if parent_span_id:
             span["parentSpanId"] = parent_span_id
-        spans = [span] + [
-            self._tool_span(tool, trace_id, span["spanId"], message_event) for tool in tools or []
-        ]
+        spans = [span] + [self._tool_span(tool, trace_id, span["spanId"]) for tool in tools or []]
         tracing_span = {
             "otlp": {
                 "resourceSpans": [

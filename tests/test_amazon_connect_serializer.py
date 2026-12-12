@@ -21,16 +21,15 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InputTransportMessageFrame,
     InterruptionFrame,
+    LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     OutputAudioRawFrame,
     OutputTransportMessageFrame,
-    TranscriptionFrame,
     TTSStoppedFrame,
     TTSTextFrame,
 )
-from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.serializers.amazon_connect import (
     EXTENSION_URI,
     TEXT_INPUT_MESSAGE_TYPE,
@@ -105,6 +104,10 @@ async def send(serializer, *frames):
     for frame in frames:
         out += await serializer.serialize(frame)
     return [json.loads(text)["result"] for text in out]
+
+
+def user_turn(text):
+    return LLMContextUserTurnFrame(text=text, timestamp="2026-01-01T00:00:00Z")
 
 
 def audio(n=320):
@@ -303,7 +306,7 @@ class TestVoiceOutput:
         await ready(serializer)
         out = await send(
             serializer,
-            TranscriptionFrame("hello", "user", "2026-01-01T00:00:00Z"),
+            user_turn("hello"),
             audio(),
             audio(),
             TTSTextFrame("hi", "t"),
@@ -346,9 +349,10 @@ class TestVoiceOutput:
     async def test_trace_carries_required_fields(self):
         serializer, _ = await make(VOICE_INIT, agent_name="bot", model="m")
         serializer.set_trace_context("00-550e8400e29b41d4a716446655440000-6ba7b8109dad11d1-01")
-        serializer.set_context(LLMContext([{"role": "user", "content": "q"}]))
         await ready(serializer)
-        out = await send(serializer, audio(), TTSTextFrame("a", "t"), TTSStoppedFrame())
+        out = await send(
+            serializer, user_turn("q"), audio(), TTSTextFrame("a", "t"), TTSStoppedFrame()
+        )
         trace = next(r for r in out if "artifactUpdate" in r and event_of(r) == "TRACING_SPAN")
         assert trace["artifactUpdate"]["taskId"] == out[0]["artifactUpdate"]["taskId"]
         span = spans_of(out)[0]
@@ -490,8 +494,13 @@ class TestFinishAndFailure:
             "AUDIO_RESPONSE_CHUNK",
             "TRACING_SPAN",
             "TASK_STATE_COMPLETED",
-            "TASK_STATE_COMPLETED",
         ]
+        status = out[-1]["statusUpdate"]
+        assert status["status"]["message"]["parts"][0]["data"]["finish"] == {
+            "type": "COMPLETE",
+            "reason": "done",
+        }
+        assert len({r.get("artifactUpdate", r.get("statusUpdate"))["taskId"] for r in out}) == 1
 
     @pytest.mark.asyncio
     async def test_failure_sends_a_structured_error_and_ends_the_session(self):
@@ -617,7 +626,7 @@ class TestToolSpans:
         await ready(serializer)
         out = await send(
             serializer,
-            TranscriptionFrame("bye", "user", "2026-01-01T00:00:00Z"),
+            user_turn("bye"),
             *tool_frames("end_call", "c9", {}, {"status": "handing back"}, run_llm=False),
             finish_message("COMPLETE", "done"),
         )
@@ -707,56 +716,44 @@ class TestToolCallFollowUp:
         assert trace_contents(out)[-1] == "Bye. "
 
 
-class TestUserTextFromContext:
+class TestUserText:
     async def close(self, serializer, agent_text):
         out = await send(serializer, audio(), TTSTextFrame(agent_text, "t"), TTSStoppedFrame())
         return trace_contents(out)[0]
 
-    async def started(self, context=None):
-        serializer, _ = await make(VOICE_INIT)
-        serializer.set_context(context)
-        await ready(serializer)
-        return serializer
-
     @pytest.mark.asyncio
-    async def test_the_trace_records_the_latest_user_message_from_the_context(self):
-        context = LLMContext([{"role": "user", "content": "what is my balance"}])
-        serializer = await self.started(context)
+    async def test_the_trace_records_the_latest_user_turn(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        await send(serializer, user_turn("first"))
+        await send(serializer, user_turn("what is my balance"))
         assert await self.close(serializer, "Ten dollars.") == "what is my balance"
 
     @pytest.mark.asyncio
-    async def test_a_message_is_reported_once(self):
-        context = LLMContext([{"role": "user", "content": "hello"}])
-        serializer = await self.started(context)
-        assert await self.close(serializer, "Hi.") == "hello"
-        assert await self.close(serializer, "Anything else?") == "(no transcript)"
+    async def test_a_repeated_message_is_reported_every_time(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        await send(serializer, user_turn("yes"))
+        assert await self.close(serializer, "Done.") == "yes"
+        await send(serializer, user_turn("yes"))
+        assert await self.close(serializer, "Again.") == "yes"
 
     @pytest.mark.asyncio
-    async def test_a_new_user_message_is_reported_on_the_next_turn(self):
-        context = LLMContext([{"role": "user", "content": "first"}])
-        serializer = await self.started(context)
-        await self.close(serializer, "One.")
-        context.add_message({"role": "assistant", "content": "One."})
-        context.add_message({"role": "user", "content": "second"})
-        assert await self.close(serializer, "Two.") == "second"
-
-    @pytest.mark.asyncio
-    async def test_message_parts_are_joined_and_no_context_gives_no_text(self):
-        context = LLMContext([{"role": "user", "content": [{"type": "text", "text": "two parts"}]}])
-        assert await self.close(await self.started(context), "Ok.") == "two parts"
-        assert await self.close(await self.started(), "Ok.") == "(no transcript)"
+    async def test_without_a_turn_there_is_no_transcript(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        assert await self.close(serializer, "Hello.") == "(no transcript)"
 
 
 class TestFollowUpAfterToolCall:
     @pytest.mark.asyncio
     async def test_the_answer_to_a_tool_result_reports_the_customers_last_message(self):
-        context = LLMContext([{"role": "user", "content": "weather in Seattle"}])
         serializer, _ = await make(VOICE_INIT)
-        serializer.set_context(context)
         await ready(serializer)
 
         first = await send(
             serializer,
+            user_turn("weather in Seattle"),
             audio(),
             *tool_frames("weather", "c1"),
             TTSTextFrame("Checking.", "t"),
@@ -767,10 +764,50 @@ class TestFollowUpAfterToolCall:
         second = await send(serializer, audio(), TTSTextFrame("Sunny.", "t"), TTSStoppedFrame())
         assert trace_contents(second)[0] == "weather in Seattle"
 
-        third = await send(
-            serializer, audio(), TTSTextFrame("Anything else?", "t"), TTSStoppedFrame()
+
+class TestResponseBookkeeping:
+    @pytest.mark.asyncio
+    async def test_a_cancelled_tool_call_lets_the_deferred_response_end(self):
+        serializer, _ = await make(CHAT_INIT)
+        await ready(serializer)
+        out = await send(
+            serializer,
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Checking."),
+            FunctionCallsStartedFrame([call("slow", "c1")]),
+            FunctionCallInProgressFrame("slow", "c1", {}),
+            LLMFullResponseEndFrame(),
         )
-        assert trace_contents(third)[0] == "(no transcript)"
+        assert "TASK_STATE_COMPLETED" not in [event_of(r) for r in out]
+
+        out = await send(serializer, FunctionCallCancelFrame("slow", "c1"))
+        assert [event_of(r) for r in out] == [
+            "TEXT_RESPONSE_CHUNK",
+            "TRACING_SPAN",
+            "TASK_STATE_COMPLETED",
+        ]
+
+        later = await send(
+            serializer, LLMFullResponseStartFrame(), LLMTextFrame("Hi."), LLMFullResponseEndFrame()
+        )
+        assert event_of(later[-1]) == "TASK_STATE_COMPLETED"
+
+    @pytest.mark.asyncio
+    async def test_words_that_trail_the_end_of_the_speech_do_not_reach_the_next_trace(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        first = await send(
+            serializer,
+            LLMTextFrame("Hello there."),
+            audio(),
+            TTSTextFrame("Hello", "t"),
+            TTSStoppedFrame(),
+            TTSTextFrame("there.", "t"),
+        )
+        assert trace_contents(first)[1] == "Hello there."
+
+        second = await send(serializer, audio(), TTSTextFrame("Bye.", "t"), TTSStoppedFrame())
+        assert trace_contents(second)[1] == "Bye."
 
 
 DELEGATE_INIT = {"initSession": {"interactionMode": "DELEGATE", "subscribeToTracingEvents": True}}
