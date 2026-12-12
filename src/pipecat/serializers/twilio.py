@@ -334,15 +334,25 @@ class TwilioFrameSerializer(FrameSerializer):
         """
         try:
             message = json.loads(data)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             logger.warning(f"Failed to parse JSON message: {data}")
             return None
 
+        if not isinstance(message, dict):
+            logger.warning(f"Ignoring JSON message that is not an object: {data}")
+            return None
+
         if message.get("event") == "media":
-            payload_base64 = message.get("media", {}).get("payload")
+            media = message.get("media")
+            payload_base64 = media.get("payload") if isinstance(media, dict) else None
             if not payload_base64:
                 return None
-            payload = base64.b64decode(payload_base64)
+            try:
+                payload = base64.b64decode(payload_base64)
+            except (TypeError, ValueError):
+                # ValueError covers binascii.Error; TypeError covers non-string payloads.
+                logger.warning("Failed to decode base64 media payload")
+                return None
 
             audio = await self._resample_audio_in(g711.ulaw_to_pcm(payload))
             if not audio:
@@ -350,7 +360,8 @@ class TwilioFrameSerializer(FrameSerializer):
 
             return InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)
         elif message.get("event") == "dtmf":
-            digit = message.get("dtmf", {}).get("digit")
+            dtmf = message.get("dtmf")
+            digit = dtmf.get("digit") if isinstance(dtmf, dict) else None
 
             try:
                 return InputDTMFFrame(KeypadEntry(digit))
