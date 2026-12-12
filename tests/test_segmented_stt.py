@@ -551,3 +551,28 @@ async def test_segmented_stt_accepts_rate_change_across_native_rate():
     assert len(service.captured) == 3
     durations = [len(_wav_frames(wav)) / (2 * SAMPLE_RATE) for wav in service.captured]
     assert durations == pytest.approx([0.2, 0.2, 0.2], abs=0.03)
+
+
+@pytest.mark.asyncio
+async def test_segmented_stt_flushes_tail_across_native_rate_and_mid_utterance_switch():
+    service = _make_capturing_service(trailing_silence_secs=0)
+    frames = [
+        # 48 kHz -> 16 kHz -> 48 kHz should not leak utterance 1's tail into utterance 3.
+        VADUserStartedSpeakingFrame(),
+        *_sine_wave_frames(sample_rate=48000, duration_secs=0.2),
+        VADUserStoppedSpeakingFrame(),
+        VADUserStartedSpeakingFrame(),
+        *_sine_wave_frames(sample_rate=SAMPLE_RATE, duration_secs=0.2),
+        VADUserStoppedSpeakingFrame(),
+        # Mid-utterance switch: 48 kHz followed directly by 8 kHz in one segment.
+        VADUserStartedSpeakingFrame(),
+        *_sine_wave_frames(sample_rate=48000, duration_secs=0.2),
+        *_sine_wave_frames(sample_rate=8000, duration_secs=0.2),
+        VADUserStoppedSpeakingFrame(),
+    ]
+
+    await run_test(service, frames_to_send=frames)
+
+    assert len(service.captured) == 3
+    durations = [len(_wav_frames(wav)) / (2 * SAMPLE_RATE) for wav in service.captured]
+    assert durations == pytest.approx([0.2, 0.2, 0.4], abs=0.03)
