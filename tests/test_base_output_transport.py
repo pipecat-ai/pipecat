@@ -662,6 +662,50 @@ class TestBaseOutputTransportWriteTimeout(unittest.IsolatedAsyncioTestCase):
         write.assert_awaited_once_with(message)
         self.assertFalse(transport.is_usable)
 
+    async def test_each_dtmf_tone_gets_the_timeout(self):
+        """Tones together can outlast the timeout; each one is a write of its own."""
+
+        async def plays_in_real_time(_frame):
+            await asyncio.sleep(0.2)
+            return True
+
+        for frame_cls in (OutputDTMFUrgentFrame, OutputDTMFFrame):
+            with self.subTest(frame=frame_cls.__name__):
+                write = AsyncMock(side_effect=plays_in_real_time)
+                transport = await _make_wedging_transport(write, timeout=0.5)
+                try:
+                    # Four tones take 0.8s in all, longer than the 0.5s timeout.
+                    dtmf = frame_cls(buttons=[KeypadEntry.ONE] * 4)
+                    await transport.process_frame(dtmf, FrameDirection.DOWNSTREAM)
+                    # A queued frame is written by the sender's own task.
+                    await asyncio.sleep(1.5)
+
+                    tones = [call.args[0] for call in write.call_args_list]
+                    self.assertEqual(len(tones), 4)
+                    self.assertTrue(all(isinstance(t, OutputAudioRawFrame) for t in tones))
+                    self.assertTrue(transport.is_usable)
+                finally:
+                    await transport.cancel(CancelFrame())
+
+    async def test_a_stuck_dtmf_tone_writes_off_the_peer(self):
+        never_returns = asyncio.Event()
+
+        async def wedged(_frame):
+            await never_returns.wait()
+            return True
+
+        write = AsyncMock(side_effect=wedged)
+        transport = await _make_wedging_transport(write, timeout=0.3)
+
+        dtmf = OutputDTMFUrgentFrame(buttons=[KeypadEntry.ONE] * 3)
+        await asyncio.wait_for(
+            transport.process_frame(dtmf, FrameDirection.DOWNSTREAM), timeout=5.0
+        )
+
+        # The first tone is written off; the rest aren't written to a gone peer.
+        self.assertEqual(write.call_count, 1)
+        self.assertFalse(transport.is_usable)
+
     def test_deprecated_audio_out_write_timeout_secs_sets_write_timeout_secs(self):
         with self.assertWarns(DeprecationWarning):
             params = TransportParams(audio_out_write_timeout_secs=3.0)

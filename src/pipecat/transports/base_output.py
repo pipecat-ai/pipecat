@@ -480,14 +480,27 @@ class BaseOutputTransport(FrameProcessor):
         Args:
             frame: The DTMF frame to write.
         """
-        if not frame.buttons:
-            return
-        for button in frame.buttons:
-            dtmf_audio = await load_dtmf_audio(button, sample_rate=self._sample_rate)
-            dtmf_audio_frame = OutputAudioRawFrame(
-                audio=dtmf_audio, sample_rate=self._sample_rate, num_channels=1
-            )
+        for dtmf_audio_frame in await self._dtmf_audio_frames(frame):
             await self._write_frame_or_override(dtmf_audio_frame)
+
+    async def _dtmf_audio_frames(
+        self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame
+    ) -> list[OutputAudioRawFrame]:
+        """Build one audio frame with the tone for each button of a DTMF frame.
+
+        Args:
+            frame: The DTMF frame to play as tones.
+
+        Returns:
+            The tone frames, in button order.
+        """
+        frames = []
+        for button in frame.buttons or []:
+            dtmf_audio = await load_dtmf_audio(button, sample_rate=self._sample_rate)
+            frames.append(
+                OutputAudioRawFrame(audio=dtmf_audio, sample_rate=self._sample_rate, num_channels=1)
+            )
+        return frames
 
     async def send_audio(self, frame: OutputAudioRawFrame):
         """Send an audio frame downstream.
@@ -1134,6 +1147,18 @@ class BaseOutputTransport(FrameProcessor):
             if not self._transport.is_usable:
                 return False
 
+            # Without native DTMF, each button is a tone written as its own audio
+            # frame, so each tone gets the timeout rather than sharing one.
+            if (
+                isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame))
+                and not self._transport._overrides_write_dtmf
+                and not self._transport._supports_native_dtmf()
+            ):
+                written = True
+                for tone in await self._transport._dtmf_audio_frames(frame):
+                    written = await self._write_frame(tone) and written
+                return written
+
             timeout = self._params.write_timeout_secs
             try:
                 return await asyncio.wait_for(self._route_write(frame), timeout=timeout)
@@ -1147,7 +1172,12 @@ class BaseOutputTransport(FrameProcessor):
                 return False
 
         async def _route_write(self, frame: Frame) -> bool:
-            """Write a frame through DTMF handling, a deprecated override or write_frame()."""
+            """Write a frame through DTMF handling, a deprecated override or write_frame().
+
+            DTMF played as tones doesn't get here: ``_write_frame`` writes each
+            tone on its own. A subclass overriding the deprecated ``write_dtmf``
+            still writes its frame here, in one write.
+            """
             is_dtmf = isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame))
             if is_dtmf and self._transport._overrides_write_dtmf:
                 await self._transport.write_dtmf(frame)
