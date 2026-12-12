@@ -134,12 +134,9 @@ class _AudioContextPlayback:
 
     received_audio: bool = False
     stop_frame_due: bool = False
-    # Frames waiting for the audio to reach their text, each with the seconds of
-    # the context's audio that must be pushed first.
-    held_frames: list[tuple[Frame, float]] = field(default_factory=list)
-    audio_seconds: float = 0.0
-    # Characters of untimed (push_text_frames) text queued in the context so far.
-    text_length: int = 0
+    # TTSTextFrames, and any frames queued behind them that arrived before audio,
+    # are held until the audio confirms that the text was actually spoken.
+    held_frames: list[Frame] = field(default_factory=list)
     # The rate of the context's latest audio, and the resampler converting it
     # when it isn't the service's rate.
     audio_rate: int = 0
@@ -360,9 +357,6 @@ class TTSService(AIService):
             )
         self._max_consecutive_zero_audio_contexts: int = max_consecutive_zero_audio_contexts
         self._consecutive_zero_audio_contexts: int = 0
-        # Speaking rate over completed contexts, seeded as 10 s at ~150 words a minute.
-        self._spoken_text_length: int = 140
-        self._spoken_audio_seconds: float = 10.0
         self._append_trailing_space: bool = append_trailing_space
         self._init_sample_rate = sample_rate
         self._sample_rate = 0
@@ -2188,38 +2182,28 @@ class TTSService(AIService):
             )
         )
 
-    def _hold_frame(self, item: Frame, playback: _AudioContextPlayback) -> bool:
-        """Hold a frame back if the text in it isn't being spoken yet."""
-        if isinstance(item, (TTSAudioRawFrame, TTSStoppedFrame)):
+    def _should_hold_frame(self, item: Frame, playback: _AudioContextPlayback) -> bool:
+        """Whether a frame waits for the context's first audio before being pushed."""
+        if playback.received_audio or isinstance(item, (TTSAudioRawFrame, TTSStoppedFrame)):
             return False
-        # Text is queued when sent for synthesis, often before its audio; frames
-        # queued behind it wait too, to keep their order.
-        starts_at = 0.0
-        if isinstance(item, TTSTextFrame) and self._push_text_frames:
-            # A context carries a reply's sentences, and without word timestamps
-            # nothing says where each one's audio starts, so estimate it.
-            rate = self._spoken_text_length / self._spoken_audio_seconds
-            starts_at = playback.text_length / rate
-            playback.text_length += len(item.text)
-        waits_for_audio = isinstance(item, TTSTextFrame) and (
-            not playback.received_audio or playback.audio_seconds < starts_at
-        )
-        if waits_for_audio or playback.held_frames:
-            playback.held_frames.append((item, starts_at))
-            return True
-        return False
+        # Spoken text is queued as soon as it is sent for synthesis, often
+        # before its audio, and only belongs in the context once audio shows it
+        # was spoken. Frames queued behind it wait too, so they keep their order.
+        return isinstance(item, TTSTextFrame) or bool(playback.held_frames)
 
     async def _push_held_frames(self, playback: _AudioContextPlayback):
-        """Push the held frames whose text the context's audio has reached."""
-        while playback.held_frames and playback.held_frames[0][1] <= playback.audio_seconds:
-            frame, _ = playback.held_frames.pop(0)
+        """Push the frames held back until the context's first audio."""
+        for frame in playback.held_frames:
             await self.push_frame(frame)
+        playback.held_frames.clear()
 
-    async def _release_held_frames(self, context_id: str, playback: _AudioContextPlayback):
-        """Push the frames still held as a context ends, dropping its text if it had no audio."""
+    async def _release_held_frames_without_audio(
+        self, context_id: str, playback: _AudioContextPlayback
+    ):
+        """Drop the held spoken text of a context without audio, and push the rest."""
         dropped_text = ""
-        for frame, _ in playback.held_frames:
-            if isinstance(frame, TTSTextFrame) and not playback.received_audio:
+        for frame in playback.held_frames:
+            if isinstance(frame, TTSTextFrame):
                 dropped_text += frame.text
             else:
                 await self.push_frame(frame)
@@ -2315,16 +2299,17 @@ class TTSService(AIService):
             )
         elif isinstance(item, ErrorFrame):
             await self.push_error_frame(item)
-        elif not self._hold_frame(item, playback):
+        elif self._should_hold_frame(item, playback):
+            playback.held_frames.append(item)
+        else:
             if isinstance(item, TTSAudioRawFrame):
                 await self._resample_context_audio(context_id, item, playback)
                 # Set the word-timestamp baseline once, on the first audio chunk.
                 if not playback.received_audio:
                     await self.stop_ttfb_metrics()
                     await self.start_word_timestamps()
+                    await self._push_held_frames(playback)
                 playback.received_audio = True
-                await self._push_held_frames(playback)
-                playback.audio_seconds += item.num_frames / item.sample_rate
                 await self.process_ttfa_metrics(item)
             elif isinstance(item, TTSStartedFrame):
                 playback.stop_frame_due = self._push_stop_frames
@@ -2337,7 +2322,7 @@ class TTSService(AIService):
             elif isinstance(item, TTSStoppedFrame):
                 await self._push_resampler_tail(context_id, playback)
                 # Checking if we have any remaining spoken slots before pushing the TTSStoppedFrame
-                await self._release_held_frames(context_id, playback)
+                await self._release_held_frames_without_audio(context_id, playback)
                 await self._apply_force_complete(context_id, playback.received_audio)
                 playback.stop_frame_due = False
                 # Setting the last word timestamp as the TTSStoppedFrame PTS
@@ -2387,11 +2372,8 @@ class TTSService(AIService):
         """Finish the playing audio context once it ends or goes quiet."""
         await self._push_resampler_tail(context_id, playback)
         # Words the provider never timed come before the stop frame.
-        await self._release_held_frames(context_id, playback)
+        await self._release_held_frames_without_audio(context_id, playback)
         await self._apply_force_complete(context_id, playback.received_audio)
-        if playback.received_audio and playback.text_length:
-            self._spoken_text_length += playback.text_length
-            self._spoken_audio_seconds += playback.audio_seconds
         if playback.stop_frame_due:
             await self.push_frame(TTSStoppedFrame(context_id=context_id))
         await self.reset_word_timestamps()
