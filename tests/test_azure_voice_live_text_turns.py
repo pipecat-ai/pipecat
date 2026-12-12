@@ -6,17 +6,20 @@
 
 """Tests for text-injected user turns in AzureVoiceLiveLLMService.
 
-These tests drive the context handler directly with a fake
+These tests drive the append and context handlers directly with a fake
 ``send_client_event`` and assert on the client events emitted to the service.
-An audio turn reaches Voice Live as audio and gets a response for it; a turn
-that only appears in the context has to be sent.
+An audio turn reaches Voice Live as audio and gets a response for it. A text
+turn arrives as an ``LLMMessagesAppendFrame``, which the service sends, and
+is answered when the assistant aggregator asks.
 """
 
 from typing import Any
 
 import pytest
 
+from pipecat.frames.frames import FunctionCallResultFrame, LLMMessagesAppendFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.azure.voice_live import events
 from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
 
@@ -71,9 +74,29 @@ def _make_service(
 async def _start(service: AzureVoiceLiveLLMService, context: LLMContext) -> None:
     """Hand the service its first context and let the response it asks for finish."""
     await service._handle_context(context)
+    await _run_response(service)
+
+
+async def _run_response(service: AzureVoiceLiveLLMService) -> None:
+    """Have Voice Live announce the response the service asked for, and finish it."""
+    await service._handle_evt_response_created(
+        events.ResponseCreated(type="response.created", response={"id": "resp_0"})
+    )
     await service._handle_evt_response_done(
         events.ResponseDone(type="response.done", response={"id": "resp_0", "status": "completed"})
     )
+
+
+async def _append_text_turn(
+    service: AzureVoiceLiveLLMService, context: LLMContext, content, *, run_llm: bool = True
+) -> None:
+    """Append a user message, as typed input does, and have the assistant aggregator record it."""
+    frame = LLMMessagesAppendFrame(messages=[{"role": "user", "content": content}], run_llm=run_llm)
+    await service._handle_messages_append(frame)
+    context.apply_realtime_patch(frame.realtime_patch)
+    if run_llm:
+        # The assistant aggregator asks for a response.
+        await service._handle_context(context, FrameDirection.UPSTREAM)
 
 
 @pytest.mark.asyncio
@@ -85,11 +108,24 @@ async def test_a_text_user_turn_is_sent_and_answered():
     await _start(service, context)
     recorder.events.clear()
 
-    context.add_message({"role": "user", "content": "What is the capital of France?"})
-    await service._handle_context(context)
+    await _append_text_turn(service, context, "What is the capital of France?")
 
     assert recorder.user_texts() == ["What is the capital of France?"]
-    assert "ResponseCreateEvent" in recorder.kinds()
+    assert recorder.kinds() == ["ConversationItemCreateEvent", "ResponseCreateEvent"]
+
+
+@pytest.mark.asyncio
+async def test_an_appended_message_that_does_not_ask_to_run_gets_no_response():
+    service, recorder = _make_service()
+    context = LLMContext([{"role": "developer", "content": "Be brief."}])
+
+    await _start(service, context)
+    recorder.events.clear()
+
+    await _append_text_turn(service, context, "The caller is in Lisbon.", run_llm=False)
+
+    assert recorder.user_texts() == ["The caller is in Lisbon."]
+    assert "ResponseCreateEvent" not in recorder.kinds()
 
 
 @pytest.mark.asyncio
@@ -102,8 +138,7 @@ async def test_a_text_turn_during_a_response_is_answered_when_it_finishes():
     service._response_in_flight = True
     recorder.events.clear()
 
-    context.add_message({"role": "user", "content": "What is the capital of Japan?"})
-    await service._handle_context(context)
+    await _append_text_turn(service, context, "What is the capital of Japan?")
 
     assert recorder.user_texts() == ["What is the capital of Japan?"]
     assert "ResponseCreateEvent" not in recorder.kinds()
@@ -129,7 +164,7 @@ async def test_a_server_vad_turn_is_not_sent_again():
 
 
 @pytest.mark.asyncio
-async def test_a_tool_result_landing_first_does_not_release_the_server_vad_turn():
+async def test_a_tool_result_landing_first_leaves_the_server_vad_turn_unsent():
     """The transcript is written after the response starts, so a tool result can land first."""
     service, recorder = _make_service()
     context = LLMContext([{"role": "developer", "content": "Be brief."}])
@@ -138,6 +173,14 @@ async def test_a_tool_result_landing_first_does_not_release_the_server_vad_turn(
     await _transcription_completed(service, "What's the weather?")
 
     # The spoken turn's tool call completes before its transcript is written.
+    await service._handle_function_call_result(
+        FunctionCallResultFrame(
+            function_name="get_current_weather",
+            tool_call_id="call_1",
+            arguments={},
+            result={"temp": 75},
+        )
+    )
     context.add_message(
         {
             "role": "assistant",
@@ -151,17 +194,16 @@ async def test_a_tool_result_landing_first_does_not_release_the_server_vad_turn(
         }
     )
     context.add_message({"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 75}'})
-    await service._handle_context(context)
+    await service._handle_context(context, FrameDirection.UPSTREAM)
+    await _run_response(service)
 
     recorder.events.clear()
     context.add_message({"role": "user", "content": "What's the weather?"})
-    await service._handle_context(context)
+    await service._handle_context(context, FrameDirection.UPSTREAM)
 
-    assert recorder.user_texts() == []
-    assert "ResponseCreateEvent" not in recorder.kinds()
+    assert recorder.kinds() == []
 
-    context.add_message({"role": "user", "content": "typed turn"})
-    await service._handle_context(context)
+    await _append_text_turn(service, context, "typed turn")
 
     assert recorder.user_texts() == ["typed turn"]
 
@@ -211,74 +253,6 @@ async def _transcription_completed(service, transcript):
 
 
 @pytest.mark.asyncio
-async def test_an_empty_repeat_transcription_does_not_release_the_claim():
-    """Voice Live reports an empty transcript for an item again once the next audio commits."""
-    service, recorder = _make_service()
-    context = LLMContext([{"role": "developer", "content": "Be brief."}])
-    await _start(service, context)
-
-    await _transcription_completed(service, "What is the capital of France?")
-    await _transcription_completed(service, "")
-    recorder.events.clear()
-
-    context.add_message({"role": "user", "content": "What is the capital of France?"})
-    await service._handle_context(context)
-
-    assert recorder.user_texts() == []
-    assert "ResponseCreateEvent" not in recorder.kinds()
-
-
-def _shorten(context: LLMContext, replace_object: bool) -> LLMContext:
-    """Replace a long history with a short one, in place or with a new context."""
-    short = [{"role": "developer", "content": "Be brief."}]
-    if replace_object:
-        return LLMContext(short)
-    context.set_messages(short)
-    return context
-
-
-@pytest.mark.parametrize("replace_object", [False, True], ids=["set-messages", "new-context"])
-@pytest.mark.asyncio
-async def test_a_text_turn_after_the_context_shrinks_is_sent(replace_object):
-    """New messages are counted from a shorter context's length, not the old one's."""
-    service, recorder = _make_service()
-    context = LLMContext([{"role": "developer", "content": "Be brief."}])
-    await _start(service, context)
-    for i in range(5):
-        context.add_message({"role": "user", "content": f"Question {i}"})
-        context.add_message({"role": "assistant", "content": f"Answer {i}"})
-    await service._handle_context(context)
-
-    context = _shorten(context, replace_object)
-    await service._handle_context(context)
-    recorder.events.clear()
-
-    context.add_message({"role": "user", "content": "What is the capital of Spain?"})
-    await service._handle_context(context)
-
-    assert recorder.user_texts() == ["What is the capital of Spain?"]
-    assert "ResponseCreateEvent" in recorder.kinds()
-
-
-@pytest.mark.asyncio
-async def test_a_transcript_awaited_across_a_shrink_does_not_swallow_a_text_turn():
-    service, recorder = _make_service()
-    context = LLMContext([{"role": "developer", "content": "Be brief."}])
-    await _start(service, context)
-
-    # The caller's transcript is pushed, but the context is replaced before it lands.
-    await _transcription_completed(service, "What is the capital of France?")
-    context.set_messages([])
-    await service._handle_context(context)
-    recorder.events.clear()
-
-    context.add_message({"role": "user", "content": "What is the capital of Spain?"})
-    await service._handle_context(context)
-
-    assert recorder.user_texts() == ["What is the capital of Spain?"]
-
-
-@pytest.mark.asyncio
 async def test_list_content_is_flattened_to_text():
     service, recorder = _make_service()
     context = LLMContext([{"role": "developer", "content": "Be brief."}])
@@ -286,12 +260,10 @@ async def test_list_content_is_flattened_to_text():
     await _start(service, context)
     recorder.events.clear()
 
-    context.add_message(
-        {
-            "role": "user",
-            "content": [{"type": "text", "text": "What is"}, {"type": "text", "text": "the time?"}],
-        }
+    await _append_text_turn(
+        service,
+        context,
+        [{"type": "text", "text": "What is"}, {"type": "text", "text": "the time?"}],
     )
-    await service._handle_context(context)
 
     assert recorder.user_texts() == ["What is the time?"]

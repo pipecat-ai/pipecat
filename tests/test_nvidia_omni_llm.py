@@ -829,9 +829,16 @@ async def test_transcript_is_pushed_upstream_and_not_written_to_the_context():
     assert direction == FrameDirection.UPSTREAM
 
 
-def test_audio_input_announces_a_realtime_service():
-    assert _service().service_metadata_frame().is_realtime_service
-    assert not _service(audio_input=False).service_metadata_frame().is_realtime_service
+def test_audio_input_announces_an_audio_input_service():
+    metadata = _service().service_metadata_frame()
+    assert metadata.is_audio_input_service
+    assert not metadata.is_realtime_service
+    assert not _service(audio_input=False).service_metadata_frame().is_audio_input_service
+
+
+def test_reports_ttfat_in_both_modes():
+    assert _service().reports_ttfat
+    assert _service(audio_input=False).reports_ttfat
 
 
 @pytest.mark.asyncio

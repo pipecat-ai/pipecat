@@ -416,7 +416,7 @@ async def test_a_response_interrupted_before_it_is_announced_is_still_dropped():
     service.send_client_event = record
     service._api_session_ready = True
     service._llm_needs_conversation_setup = False
-    service._context = LLMContext([{"role": "user", "content": "hi"}])
+    service._context_sync._context = LLMContext([{"role": "user", "content": "hi"}])
 
     await service._handle_user_stopped_speaking(None)
     await service._handle_interruption()
@@ -795,7 +795,7 @@ async def test_a_response_asked_for_mid_flight_waits_for_response_done():
     service.send_client_event = record
     service._api_session_ready = True
     service._llm_needs_conversation_setup = False
-    service._context = LLMContext([{"role": "user", "content": "hi"}])
+    service._context_sync._context = LLMContext([{"role": "user", "content": "hi"}])
 
     # A response is running.
     await _drive(service, [{"type": "response.created", "event_id": "e1", "response": {}}])
@@ -825,7 +825,7 @@ async def test_a_response_takes_the_session_modalities():
     service.send_client_event = record
     service._api_session_ready = True
     service._llm_needs_conversation_setup = False
-    service._context = LLMContext([{"role": "user", "content": "hi"}])
+    service._context_sync._context = LLMContext([{"role": "user", "content": "hi"}])
 
     await service._create_response()
 
@@ -848,7 +848,7 @@ async def test_a_deferred_response_survives_a_failed_response():
     service.send_client_event = record
     service._api_session_ready = True
     service._llm_needs_conversation_setup = False
-    service._context = LLMContext([{"role": "user", "content": "hi"}])
+    service._context_sync._context = LLMContext([{"role": "user", "content": "hi"}])
 
     await _drive(service, [{"type": "response.created", "event_id": "e1", "response": {}}])
     await service._create_response()
@@ -887,7 +887,7 @@ def _response_service() -> tuple[AzureVoiceLiveLLMService, list[Any]]:
     service.send_client_event = record
     service._api_session_ready = True
     service._llm_needs_conversation_setup = False
-    service._context = LLMContext([{"role": "user", "content": "hi"}])
+    service._context_sync._context = LLMContext([{"role": "user", "content": "hi"}])
     return service, sent
 
 

@@ -10,10 +10,11 @@ import asyncio
 import copy
 import json
 import time
+import uuid
 from collections import OrderedDict, deque
 from collections.abc import Coroutine
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 from loguru import logger
@@ -39,9 +40,13 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextRealtimeMessageWrittenFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
     LLMServiceMetadataFrame,
     LLMSetToolChoiceFrame,
     LLMSetToolsFrame,
@@ -58,10 +63,16 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    LLMSpecificMessage,
+    standard_message_text,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import LLMService
-from pipecat.services.rime.realtime._adapter import RimeRealtimeLLMAdapter
+from pipecat.services.realtime_context_sync import RealtimeContextSync
+from pipecat.services.rime.realtime._adapter import RimeRealtimeLLMAdapter, message_history_items
 from pipecat.services.rime.realtime._conversation import (
     Conversation,
     RimeStartupParams,
@@ -140,7 +151,14 @@ _SHUTDOWN_TIMEOUT_S = 5.0
 
 @dataclass
 class _Operation:
-    append: list | None = None
+    # History items to write at the end of Prism's history.
+    append: list[r.HistoryItem] | None = None
+    # A history item to write after the item `insert_after` names, which is
+    # "root" for the start of the history.
+    insert: r.HistoryItem | None = None
+    insert_after: str = ""
+    # The id of a history item to remove.
+    delete: str | None = None
     tools: Any = NOT_GIVEN
     tool_choice: Any = NOT_GIVEN
     delta: LLMSettings | None = None
@@ -149,9 +167,12 @@ class _Operation:
     tool: Tool | None = None
     tool_output: str = ""
     tool_final: bool = False
-    # The async-tool message that settles the call after progress was written.
-    tool_message: str = ""
-    # The write is content a reply can answer: appended messages or a tool update.
+    # The async-tool message written beside the call: progress while the call
+    # is open, or the message that settles it after progress was written.
+    tool_message: r.HistoryMessage | None = None
+    # The operation is content a reply can answer: appended messages, a tool
+    # update, or the end of a context update or transform, whose removals and
+    # insertions are operations queued ahead of it.
     answerable: bool = False
     # The reply answers earlier content and is skipped if none since the last
     # reply was written.
@@ -167,19 +188,31 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
     :class:`~pipecat.frames.frames.LLMMessagesAppendFrame` are added to Prism
     history as they arrive; with ``run_llm=True``, Prism replies when the
     assistant aggregator asks for a response, unless a Prism response that
-    started after the write already took them in. The service only appends
-    to Prism history: replacing or transforming context messages
-    mid-conversation does not change it, and an :class:`~pipecat.frames.frames.LLMRunFrame` or
-    a replacement with ``run_llm=True`` after the opening starts no reply. Use
-    ``LLMMessagesAppendFrame(run_llm=True)`` to ask for one. Rejected provider
-    writes do not roll back the local context.
+    started after the write already took them in. An
+    :class:`~pipecat.frames.frames.LLMMessagesUpdateFrame` or an
+    :class:`~pipecat.frames.frames.LLMMessagesTransformFrame` mid-conversation
+    changes the context and Prism history alike (see the context edits below).
+    An inserted message goes in as text, so an inserted function call's result
+    is text the model reads and the call itself is left out. With
+    ``run_llm=True``, Prism replies when the assistant aggregator asks for a
+    response. An :class:`~pipecat.frames.frames.LLMRunFrame` after the opening
+    starts no reply. Use ``LLMMessagesAppendFrame(run_llm=True)`` to ask for
+    one.
+    Rejected provider writes do not roll back the local context.
 
     Tool results reach Prism as they are produced. An intermediate result is a
     history message beside the call, which stays open until its final result
     is submitted. Prism answers results when the assistant aggregator asks for
     a response, continuing the tool round when it is still current. Prism
     mentions an async call's result that arrives after its round closed only
-    when asked, so the service asks for a reply that reports it.
+    when a reply names the call, so the reply to such a result names it.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
 
     Playback positions are estimates and completion receipts are not sent.
     Speech hints do not change output volume.
@@ -270,13 +303,15 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         self._playback: DiscardPlayback | None = None
         self._conversation = Conversation()
         self._tool_choice = "auto"
-        self._reply_owed = False
+        # Whether the reply the assistant aggregator asks for next is spoken.
         self._owed_audio_response = True
-        self._writes_unwritten = 0
-        self._content_written = False
+        # Answerable operations still waiting in the queue.
+        self._content_queued = 0
+        # Answerable content has gone through the queue since the last reply
+        # was requested.
+        self._content_since_reply = False
         # Calls whose final results were written since the last reply.
         self._owed_calls: list[Tool] = []
-        self._early_appends: list[list] = []
         self._interruption_epoch = 0
         self._reply_epoch = 0
         self._response_seen = asyncio.Event()
@@ -303,7 +338,30 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         self._connection_task: asyncio.Task | None = None
         self._tasks: list[asyncio.Task] = []
         self._requests: set[asyncio.Task] = set()
-        self._context: LLMContext | None = None
+        # Carries appended messages, tool results, and the removals and
+        # insertions of an update or a transform to Prism as their frames
+        # pass, and says when the assistant aggregator wants a reply. It asks
+        # this service to act through the `_on_context_sync_*` handlers.
+        self._context_sync = RealtimeContextSync(service_name=self.name)
+        self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_settle_function_call", self._on_context_sync_settle_function_call
+        )
+        self._context_sync.add_event_handler(
+            "on_request_response", self._on_context_sync_request_response
+        )
+        self._context_sync.add_event_handler(
+            "on_delete_provider_item", self._on_context_sync_delete_provider_item
+        )
+        self._context_sync.add_event_handler(
+            "on_insert_message", self._on_context_sync_insert_message
+        )
         # The instructions and tools Prism last accepted.
         self._prism_instructions: str | None = None
         self._prism_tools: list[r.ToolDefinition] = []
@@ -311,12 +369,19 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         self._transcripts: dict[str, str] = {}
         self._reply_lock = asyncio.Lock()
         self._reply_audio_response = True
-        # The requested reply reports a late tool result and survives interruptions.
-        self._reply_reports = False
         # Audio outputs in the order the transport plays them; the first is playing.
         self._playing: deque[_Output] = deque()
         for event in ("on_session_updated", "on_rime_event"):
             self._register_event_handler(event)
+
+    @property
+    def _context(self) -> LLMContext | None:
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
 
     @property
     def _responses(self) -> OrderedDict[str, _Response]:
@@ -431,13 +496,6 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         for coroutine in (self._control_loop(), self._audio_loop()):
             self._tasks.append(self.create_task(coroutine))
 
-    def _bind_context(self, context: LLMContext) -> None:
-        if self._context is not None and context is not self._context:
-            raise ValueError("A Prism conversation requires one shared LLMContext")
-        self._context = context
-        if self._connection_task is None:
-            self._connection_task = self.create_task(self._open())
-
     def _opening_turn_detection(self) -> r.TurnDetection | None:
         rules = self._interruption_rules(self._settings, _INTERRUPTION_RULES)
         given = {
@@ -496,19 +554,17 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             await super().process_frame(frame, direction)
             if isinstance(frame, LLMContextFrame):
                 await self._handle_context(frame, direction)
+            elif isinstance(frame, LLMContextRealtimePreSeedFrame):
+                self._context_sync.handle_pre_seed_context(frame)
+                await self.push_frame(frame, direction)
+            elif isinstance(frame, LLMContextRealtimeMessageWrittenFrame):
+                self._context_sync.handle_message_written(frame)
+                await self.push_frame(frame, direction)
             elif isinstance(frame, LLMMessagesAppendFrame):
-                if self._context is None:
-                    # The assistant aggregator adds these to the context, which
-                    # may happen after the opening context frame is read.
-                    self._early_appends.append(frame.messages)
-                else:
-                    await self._enqueue(
-                        _Operation(append=copy.deepcopy(frame.messages), answerable=True)
-                    )
-                    self._writes_unwritten += 1
-                    self._reply_owed = True
-                    # Output settings apply to the reply as of the append.
-                    self._owed_audio_response = not self._skip_tts
+                await self._context_sync.handle_messages_append(frame)
+                await self.push_frame(frame, direction)
+            elif isinstance(frame, (LLMMessagesUpdateFrame, LLMMessagesTransformFrame)):
+                await self._handle_messages_edit(frame)
                 await self.push_frame(frame, direction)
             elif isinstance(frame, LLMSetToolChoiceFrame):
                 await self._enqueue(_Operation(tool_choice=frame.tool_choice))
@@ -539,10 +595,6 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                 await self.push_frame(frame, direction)
             elif isinstance(frame, InterruptionFrame):
                 self._interruption_epoch += 1
-                # The assistant aggregator drops a held reply request on interruption.
-                self._reply_owed = False
-                self._content_written = False
-                self._settle_owed_calls()
                 playing = self._playing[0] if self._playing else None
                 self._playing.clear()
                 self._spawn_request(self._interrupt(playing))
@@ -555,47 +607,169 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             await self._operation_error(error)
 
     async def _handle_context(self, frame: LLMContextFrame, direction: FrameDirection) -> None:
-        initial = self._context is None
-        self._bind_context(frame.context)
-        if initial:
-            # The opening context becomes the conversation's history, followed
-            # by earlier appends the assistant aggregator has not added yet.
-            messages = frame.context.get_messages()
-            present = {id(message) for message in messages}
-            missing = [
-                message
-                for batch in self._early_appends
-                for message in batch
-                if id(message) not in present
-            ]
-            self._early_appends.clear()
-            append = copy.deepcopy([*messages, *missing])
-            run_llm = True
-            audio_response = not self._skip_tts
-        else:
-            # Appended messages and tool results are already in Prism. A context
-            # frame travelling upstream comes from the assistant aggregator,
-            # asking for a reply to them.
-            append = None
-            run_llm = direction == FrameDirection.UPSTREAM and self._reply_owed
-            audio_response = self._owed_audio_response
-        if run_llm and not initial:
-            self._reply_owed = False
+        if self._context is not None and frame.context is not self._context:
+            raise ValueError("A Prism conversation requires one shared LLMContext")
+        if self._connection_task is None:
+            self._connection_task = self.create_task(self._open())
+        # The context's tools reach Prism ahead of whatever the frame starts.
         await self._enqueue(
-            _Operation(
-                append=append,
-                tools=frame.context.tools,
-                tool_choice=frame.context.tool_choice,
-                run_llm=run_llm,
-                audio_response=audio_response,
-                answers_content=run_llm and not initial,
-            )
+            _Operation(tools=frame.context.tools, tool_choice=frame.context.tool_choice)
         )
+        await self._context_sync.handle_context(frame.context, direction)
+
+    async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync) -> None:
+        """Open the conversation with the context's messages, as the context sync asks.
+
+        The messages become Prism's history, and Prism replies to them.
+        """
+        context = context_sync.current_context
+        assert context is not None
+        self._adapter.warn_if_history_opens_with_system_message(context.get_messages())
+        items = await self._history_items(context.get_messages())
+        if items is not None:
+            await self._enqueue(
+                _Operation(append=items, run_llm=True, audio_response=not self._skip_tts)
+            )
+        context_sync.conversation_set_up()
+
+    async def _history_items(self, messages: list[LLMContextMessage]) -> list[r.HistoryItem] | None:
+        """Convert messages to Prism history items and tell the context sync which are which.
+
+        Each item gets its id here, so the context sync knows the item from
+        the moment its write is queued. A message's text is one item and each
+        function call it makes is another. A function call's result has no
+        record of its own: Prism removes it with its call.
+
+        Returns:
+            The items, or None when Prism's history can't hold the messages,
+            which is reported as a rejected history update.
+        """
+        try:
+            message_items = message_history_items(messages)
+        except Exception as error:
+            if isinstance(error, (ValueError, TypeError)):
+                error = PrismHistoryUpdateError("rejected")
+            await self._operation_error(error)
+            return None
+        items: list[r.HistoryItem] = []
+        for message, item in message_items:
+            item_id = uuid.uuid4().hex
+            if isinstance(item, r.HistoryMessage):
+                item = replace(item, id=item_id)
+                self._context_sync.record_provider_item(item_id, message)
+            elif isinstance(item, r.HistoryFunctionCall):
+                item = replace(item, id=item_id)
+                self._context_sync.record_function_call_provider_item(item_id, item.call_id)
+            items.append(item)
+        return items
+
+    async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync) -> None:
+        """Ask Prism for the reply the context sync asks for."""
+        await self._enqueue(
+            _Operation(run_llm=True, audio_response=self._owed_audio_response, answers_content=True)
+        )
+
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ) -> None:
+        """Add messages to Prism's history, as the context sync asks.
+
+        Before the opening context arrives, nothing is written: the opening
+        writes the context sync's current context, which holds the messages.
+        """
+        if self._context is None:
+            return
+        items = await self._history_items(messages)
+        if items is None:
+            return
+        await self._enqueue(_Operation(append=items, answerable=True))
+        self._content_queued += 1
+        # Output settings apply to the reply as of the append.
+        self._owed_audio_response = not self._skip_tts
+
+    async def _handle_messages_edit(
+        self, frame: LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+    ) -> None:
+        """Have the context sync make an update's or a transform's changes in Prism's history.
+
+        The context sync asks for each removal and insertion through its
+        handlers, which queue them. The edit is content a reply can answer, so
+        it is queued as such behind them, and a reply it asks for takes its
+        turn behind the operations queued ahead of it.
+        """
+        if frame.realtime_patch is not None:
+            # Handled on an earlier pass through the service.
+            return
+        if isinstance(frame, LLMMessagesUpdateFrame):
+            await self._context_sync.handle_messages_update(frame)
+        else:
+            await self._context_sync.handle_messages_transform(frame)
+        if self._context is None:
+            # The opening writes the context sync's current context, which
+            # holds the edit, and Prism replies to it.
+            return
+        await self._enqueue(_Operation(answerable=True))
+        self._content_queued += 1
+        self._owed_audio_response = not self._skip_tts
+
+    async def _on_context_sync_delete_provider_item(
+        self, context_sync: RealtimeContextSync, item_id: str
+    ) -> None:
+        """Queue an item's removal from Prism's history, as the context sync asks."""
+        await self._enqueue(_Operation(delete=item_id))
+
+    async def _on_context_sync_insert_message(
+        self,
+        context_sync: RealtimeContextSync,
+        message: LLMContextMessage,
+        previous_item_id: str | None,
+    ) -> None:
+        """Queue a message for a place inside Prism's history, as the context sync asks.
+
+        The message's text becomes one item, after the item named or first in
+        the history, and each function call it makes becomes another, after
+        that. A function call's result names no place: Prism keeps a result
+        directly after its call, and removes it with its call. A message with
+        no text and no function call gets no item.
+        """
+        if isinstance(message, LLMSpecificMessage):
+            return
+        msg = cast(dict[str, Any], message)
+        text = standard_message_text(message)
+        role = msg.get("role")
+        if role == "tool":
+            result = r.HistoryFunctionResult(call_id=msg["tool_call_id"], output=text)
+            await self._enqueue(_Operation(append=[result]))
+            return
+        items: dict[str, r.HistoryItem] = {}
+        if text:
+            item_id = uuid.uuid4().hex
+            items[item_id] = r.HistoryMessage(
+                role=role if role in ("user", "assistant") else "system", text=text, id=item_id
+            )
+            self._context_sync.record_provider_item(item_id, message)
+        for tool_call in msg.get("tool_calls") or []:
+            item_id = uuid.uuid4().hex
+            items[item_id] = r.HistoryFunctionCall(
+                call_id=tool_call["id"],
+                name=tool_call["function"]["name"],
+                arguments=tool_call["function"]["arguments"],
+                id=item_id,
+            )
+            self._context_sync.record_function_call_provider_item(item_id, tool_call["id"])
+        # Prism's name for the start of the history is "root".
+        insert_after = previous_item_id or "root"
+        for item_id, item in items.items():
+            await self._enqueue(_Operation(insert=item, insert_after=insert_after))
+            insert_after = item_id
 
     async def _control_loop(self) -> None:
         while True:
             operation = await self._controls.get()
-            unwritten = operation.answerable
+            queued = operation.answerable
             try:
                 await self._ready.wait()
                 if self._closing or not self.is_usable:
@@ -604,6 +778,10 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                     if operation.tool_choice not in ("auto", "none", None):
                         raise ValueError("Prism supports automatic or disabled tool selection")
                     self._tool_choice = operation.tool_choice or "auto"
+                if operation.delete is not None:
+                    await self._ledger.delete(operation.delete)
+                if operation.insert is not None:
+                    await self._ledger.insert(operation.insert, operation.insert_after)
                 if operation.append or operation.tool is not None:
                     try:
                         if operation.tool is not None:
@@ -616,19 +794,21 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                         elif operation.append:
                             await self._ledger.append(operation.append)
                     finally:
-                        if unwritten:
-                            unwritten = False
-                            self._writes_unwritten -= 1
-                    if operation.answerable:
-                        self._content_written = True
+                        if queued:
+                            queued = False
+                            self._content_queued -= 1
+                if operation.answerable:
+                    self._content_since_reply = True
                 if is_given(operation.tools) and operation.tools != self._settings.tools:
                     await self._settings_operation(self.Settings(tools=operation.tools))
                 if operation.delta is not None:
                     await self._settings_operation(operation.delta)
-                if operation.run_llm and (not operation.answers_content or self._content_written):
+                if operation.run_llm and (
+                    not operation.answers_content or self._content_since_reply
+                ):
                     parent = tool_call = None
                     if operation.answers_content:
-                        self._content_written = False
+                        self._content_since_reply = False
                         target = self._tool_reply_target()
                         if target is None:
                             continue
@@ -644,8 +824,8 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             except Exception as error:
                 await self._operation_error(error)
             finally:
-                if unwritten:
-                    self._writes_unwritten -= 1
+                if queued:
+                    self._content_queued -= 1
                 self._controls.task_done()
 
     def _tool_reply_target(self) -> tuple[r.ResponseRef | None, r.ToolCallRef | None] | None:
@@ -663,7 +843,9 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             # The reply holds the reference while it reports the call.
             response.operations += 1
         self._settle_owed_calls()
-        if response is None or response.stopped:
+        if response is None or response.stopped or calls[-1].superseded:
+            # The call's round is closed, and Prism mentions its result only
+            # when a reply names the call.
             return None, latest
         if response.continuing and all(
             tool.event.call.response_id == latest.response_id for tool in calls
@@ -746,18 +928,16 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         instruction: str | None,
         disable_tools: bool,
         parent: r.ResponseRef | None,
-        report: bool = False,
     ) -> None:
         epoch = self._interruption_epoch
         async with self._reply_lock:
-            if epoch != self._interruption_epoch and not report:
+            if epoch != self._interruption_epoch:
                 return
             if self._playback:
                 await self._playback.settle()
-            if epoch != self._interruption_epoch and not report:
+            if epoch != self._interruption_epoch:
                 return
             self._reply_epoch = epoch
-            self._reply_reports = report
             self._reply_audio_response = audio_response
             await self.start_ttfb_metrics()
             if not disable_tools:
@@ -1006,6 +1186,9 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         if isinstance(payload, r.SpeechStarted):
             await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
         elif isinstance(payload, r.SpeechStopped):
+            # What the user said. An update that arrives before an aggregator
+            # writes the turn to the context deletes this item too.
+            self._context_sync.record_user_speech_provider_item(payload.item_id)
             await self.start_ttfb_metrics()
             await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
         elif isinstance(payload, (r.TranscriptDelta, r.TranscriptFinal)):
@@ -1024,20 +1207,20 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             else:
                 self._transcripts[payload.item_id] = text
             cls = TranscriptionFrame if final else InterimTranscriptionFrame
-            await self.broadcast_frame_instance(
-                cls(text=text, user_id="", timestamp=time_now_iso8601())
-            )
+            transcription = cls(text=text, user_id="", timestamp=time_now_iso8601())
+            transcription.realtime_provider_item_id = payload.item_id
+            await self.broadcast_frame_instance(transcription)
         elif isinstance(payload, r.TranscriptFailed):
             self._transcripts.pop(payload.item_id, None)
             await self.push_error(str(payload.error), exception=r.RimeRealtimeError(payload.error))
         elif isinstance(payload, r.ResponseStarted):
             response = self._conversation.start(self._sdk, payload)
             self._supersede_open_calls(payload.response.response_id)
-            # A response that starts while content is being written may not
-            # take it in, so the reply stays owed.
-            if not self._writes_unwritten:
-                self._reply_owed = False
-                self._content_written = False
+            # A response that starts while answerable content is still queued
+            # may not take it in, so that content stays unanswered.
+            if not self._content_queued:
+                self._context_sync.response_started()
+                self._content_since_reply = False
                 self._settle_owed_calls()
             if self._request_pending and payload.cause in ("proactive", "tools"):
                 if self._admitted_response is not None:
@@ -1048,9 +1231,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                 self._playback.start(payload.response)
             if payload.cause == "proactive":
                 response.audio_response = self._reply_audio_response
-                response.stopped = (
-                    not self._reply_reports and self._reply_epoch != self._interruption_epoch
-                )
+                response.stopped = self._reply_epoch != self._interruption_epoch
             if payload.parent:
                 parent = self._responses.get(payload.parent.response_id)
                 response.stopped = parent is not None and parent.stopped
@@ -1095,10 +1276,13 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                     raise RuntimeError("Prism output text retention limit exceeded")
                 text = LLMTextFrame(payload.delta)
                 text.append_to_context = False
+                text.realtime_provider_item_id = payload.output.item_id
                 await self.push_frame(text)
             elif isinstance(payload, r.TextDone):
                 output.text = payload.text
-                await self.push_frame(TTSTextFrame(payload.text, text_type=TextType.SENTENCE))
+                spoken = TTSTextFrame(payload.text, text_type=TextType.SENTENCE)
+                spoken.realtime_provider_item_id = payload.output.item_id
+                await self.push_frame(spoken)
             elif isinstance(payload, r.AudioDelta):
                 if response.audio_response:
                     audio = payload.audio
@@ -1133,6 +1317,9 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             if response.tools_disabled:
                 raise RuntimeError("Prism emitted a tool call during a tool-disabled reply")
             self._calls[payload.call.call_id] = Tool(payload)
+            self._context_sync.record_function_call_provider_item(
+                payload.item_id, payload.call.call_id
+            )
             response.calls.add(payload.call.call_id)
             await self.run_function_calls(
                 [
@@ -1221,83 +1408,98 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             direction == FrameDirection.DOWNSTREAM
             and isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame))
             and frame.tool_call_id in self._calls
+            and not self._calls[frame.tool_call_id].final
         ):
-            tool = self._calls[frame.tool_call_id]
-            if not tool.final:
-                final = (
-                    not isinstance(frame, FunctionCallResultFrame)
-                    or not frame.properties
-                    or frame.properties.is_final
-                )
-                tool.final = final
-                tool.report = final and self._reports_late_result(tool, frame)
-                await self._enqueue(
-                    _Operation(
-                        tool=tool,
-                        tool_output=self._tool_output(tool, frame, final=final),
-                        tool_final=final,
-                        tool_message=self._settling_message(tool, frame) if tool.progress else "",
-                        answerable=not tool.report,
-                    )
-                )
-                tool.progress = tool.progress or not final
-                if not tool.report:
-                    self._writes_unwritten += 1
-                    self._reply_owed = True
-                    response = self._responses.get(tool.event.call.response_id)
-                    self._owed_audio_response = (
-                        response.audio_response if response is not None else not self._skip_tts
-                    )
+            if isinstance(frame, FunctionCallResultFrame):
+                await self._context_sync.handle_function_call_result(frame)
+            else:
+                await self._context_sync.handle_function_call_cancel(frame)
         await super().push_frame(frame, direction)
 
-    def _tool_output(
-        self, tool: Tool, frame: FunctionCallResultFrame | FunctionCallCancelFrame, *, final: bool
-    ) -> str:
-        if isinstance(frame, FunctionCallCancelFrame):
-            return "CANCELLED"
+    async def _on_context_sync_send_function_call_result(
+        self, context_sync: RealtimeContextSync, frame: FunctionCallResultFrame
+    ) -> None:
+        """Queue one result of a call for Prism, as the context sync asks.
+
+        A final result settles the call. An intermediate result goes into the
+        history beside the call, which stays open.
+        """
+        tool = self._calls[frame.tool_call_id]
         result = (
             json.dumps(frame.result, ensure_ascii=False)
             if frame.result is not None
             else "COMPLETED"
         )
-        if final:
-            return result
+        if not frame.properties or frame.properties.is_final:
+            await self._enqueue_tool_result(tool, result)
+            return
         message = async_tool_messages.build_intermediate_result_message(
             tool.event.call.call_id, result
         )
-        return str(message.get("content", ""))
+        await self._enqueue_tool_update(
+            tool, message=self._function_call_history_message(tool, message), final=False
+        )
+        tool.progress = True
 
-    def _settling_message(
-        self, tool: Tool, frame: FunctionCallResultFrame | FunctionCallCancelFrame
-    ) -> str:
-        call_id = tool.event.call.call_id
-        if isinstance(frame, FunctionCallCancelFrame):
-            message = async_tool_messages.build_cancelled_message(call_id)
-        else:
-            output = self._tool_output(tool, frame, final=True)
-            message = async_tool_messages.build_final_result_message(call_id, output)
-        return str(message.get("content", ""))
+    async def _on_context_sync_settle_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str | None
+    ) -> None:
+        """Settle a call with a result or a cancellation, as the context sync asks."""
+        tool = self._calls.get(tool_call_id)
+        if tool is None or tool.final:
+            return
+        await self._enqueue_tool_result(tool, result if result is not None else "COMPLETED")
 
-    def _reports_late_result(
-        self, tool: Tool, frame: FunctionCallResultFrame | FunctionCallCancelFrame
-    ) -> bool:
-        """Whether an async call's final result needs a reply of its own.
+    async def _enqueue_tool_result(self, tool: Tool, result: str) -> None:
+        """Queue a call's final result, or ``"CANCELLED"`` for a cancelled call."""
+        message = None
+        if tool.progress:
+            # Prism files the result beside its call, ahead of the progress
+            # written since, so the result is stated again after that progress.
+            call_id = tool.event.call.call_id
+            message = self._function_call_history_message(
+                tool,
+                async_tool_messages.build_cancelled_message(call_id)
+                if result == "CANCELLED"
+                else async_tool_messages.build_final_result_message(call_id, result),
+            )
+        await self._enqueue_tool_update(tool, output=result, message=message, final=True)
 
-        A round closes when a later reply starts or Prism's result deadline
-        passes. Prism keeps a result that arrives after that in its history but
-        mentions it only when asked, and the assistant aggregator drops the
-        reply it holds for the result when the user interrupts.
+    def _function_call_history_message(
+        self, tool: Tool, message: LLMContextMessage
+    ) -> r.HistoryMessage:
+        """Make the Prism history item for an async-tool message about a call.
+
+        The context sync is told the item belongs to the call, so it goes when
+        the call's messages are removed from the context.
         """
-        if not isinstance(frame, FunctionCallResultFrame) or frame.result is None:
-            return False
-        run_llm = frame.run_llm
-        if frame.properties and frame.properties.run_llm is not None:
-            run_llm = frame.properties.run_llm
-        entry = self._functions.get(tool.event.name) or self._functions.get(None)
-        if run_llm is False or entry is None or entry.cancel_on_interruption:
-            return False
+        item_id = uuid.uuid4().hex
+        self._context_sync.record_function_call_provider_item(item_id, tool.event.call.call_id)
+        return r.HistoryMessage(role="system", text=standard_message_text(message), id=item_id)
+
+    async def _enqueue_tool_update(
+        self,
+        tool: Tool,
+        *,
+        output: str = "",
+        message: r.HistoryMessage | None = None,
+        final: bool,
+    ) -> None:
+        tool.final = final
+        await self._enqueue(
+            _Operation(
+                tool=tool,
+                tool_output=output,
+                tool_final=final,
+                tool_message=message,
+                answerable=True,
+            )
+        )
+        self._content_queued += 1
         response = self._responses.get(tool.event.call.response_id)
-        return tool.superseded or response is None or response.stopped
+        self._owed_audio_response = (
+            response.audio_response if response is not None else not self._skip_tts
+        )
 
     def _supersede_open_calls(self, response_id: str) -> None:
         for tool in self._calls.values():
@@ -1305,12 +1507,13 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                 tool.superseded = True
 
     async def _write_tool_update(
-        self, tool: Tool, output: str, *, final: bool, message: str = ""
+        self, tool: Tool, output: str, *, final: bool, message: r.HistoryMessage | None = None
     ) -> None:
         call = tool.event.call
         if not final:
             # Prism keeps one result per call, so progress goes in beside the open call.
-            await self._ledger.append([{"role": "developer", "content": output}])
+            assert message is not None
+            await self._ledger.append([message])
             return
         try:
             async with self._ledger.lock:
@@ -1329,42 +1532,10 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             # Prism files the result beside its call, ahead of progress written
             # since, so the result is stated again after that progress.
             try:
-                await self._ledger.append([{"role": "developer", "content": message}])
+                await self._ledger.append([message])
             except Exception as error:
                 await self._operation_error(error)
-        if tool.report:
-            self._spawn_request(self._report_late_result(tool))
-        else:
-            self._owed_calls.append(tool)
-
-    async def _report_late_result(self, tool: Tool) -> None:
-        call = tool.event.call
-        response = self._responses.get(call.response_id)
-        audio_response = response.audio_response if response is not None else not self._skip_tts
-        try:
-            for attempt in range(2):
-                try:
-                    await self._locked_reply(
-                        audio_response,
-                        tool_call=call,
-                        instruction=None,
-                        disable_tools=self._tool_choice == "none",
-                        parent=None,
-                        report=True,
-                    )
-                    return
-                except (r.RimeRealtimeError, r.RealtimeAdmissionTimeout) as error:
-                    # The caller's speech, or a reply that stays busy, can push
-                    # the report aside. It waits for Prism to be idle again.
-                    if attempt or (
-                        isinstance(error, r.RimeRealtimeError) and error.fault.scope == "session"
-                    ):
-                        raise
-                    logger.debug(f"{self}: requesting the tool result report again: {error}")
-        finally:
-            if response is not None:
-                response.operations -= 1
-                self._conversation.release(response)
+        self._owed_calls.append(tool)
 
     async def _operation_error(self, error: Exception) -> None:
         if isinstance(error, PrismHistoryUpdateError) and error.recoverable:

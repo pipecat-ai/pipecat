@@ -53,12 +53,28 @@ def _result(call_id: str = "call_1", *, is_final: bool, run_llm: bool = True, re
     )
 
 
+def _run_on_context(service, context: LLMContext):
+    """Put a service in a session that already runs on a context.
+
+    A service built on ``RealtimeContextSync`` keeps its context there. The
+    others keep it themselves.
+    """
+    context_sync = getattr(service, "_context_sync", None)
+    if context_sync is not None:
+        context_sync._context = context
+    else:
+        service._context = context
+
+
 class OpenAIProtocolIntermediateResultsTests:
     """The checks every service speaking the OpenAI realtime protocol answers.
 
     Each service has its own module and its own event models, so the suite runs
     once per service rather than testing one and assuming the rest.
     """
+
+    # The role of the item the service makes for a system or a developer message.
+    system_message_item_role = "system"
 
     def _build_service(self):
         raise NotImplementedError
@@ -68,7 +84,7 @@ class OpenAIProtocolIntermediateResultsTests:
         self.service.send_client_event = AsyncMock()
         self.service._api_session_ready = True
         self.service._llm_needs_conversation_setup = False
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         # The API is waiting on this call.
         self.service._open_function_calls.add("call_1")
 
@@ -179,7 +195,7 @@ class OpenAIProtocolIntermediateResultsTests:
 
         (item,) = self._items()
         self.assertEqual(item.type, "message")
-        self.assertEqual(item.role, self._append_role)
+        self.assertEqual(item.role, self.system_message_item_role)
         self.assertEqual(item.content[0].text, "Backend: On it.")
         self.assertEqual(self._responses(), [])
 
@@ -231,8 +247,6 @@ class OpenAIProtocolIntermediateResultsTests:
 class TestOpenAIRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
-    _append_role = "system"
-
     def _build_service(self):
         return OpenAIRealtimeLLMService(api_key="test")
 
@@ -246,7 +260,8 @@ class TestOpenAIRealtimeIntermediateResults(
 class TestGrokRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
-    _append_role = "user"
+    # Grok doesn't answer a "system" item that a conversation ends on.
+    system_message_item_role = "user"
 
     def _build_service(self):
         from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
@@ -264,7 +279,7 @@ class TestInworldRealtimeIntermediateResults(unittest.IsolatedAsyncioTestCase):
         self.service.send_client_event = AsyncMock()
         self.service._api_session_ready = True
         self.service._llm_needs_conversation_setup = False
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         self.service._open_function_calls.add("call_1")
 
     def _items(self) -> list:
@@ -338,10 +353,18 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         # The call stays open for good unless the last response closes it.
         self.assertFalse(response.will_continue)
         self.assertEqual(response.scheduling, "WHEN_IDLE")
-        self.assertIn("call_1", self.service._completed_tool_calls)
+        self.assertIn("call_1", self.service._context_sync._settled_function_calls)
+
+    async def test_a_result_is_left_for_the_model_to_answer_by_itself(self):
+        _run_on_context(self.service, LLMContext())
+        await self.service.push_frame(_result(is_final=True))
+
+        await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
+
+        self.service._session.send_client_content.assert_not_awaited()
 
     async def test_an_appended_message_goes_in_without_completing_the_turn(self):
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
 
         await self.service._handle_messages_append(_append())
 
@@ -350,7 +373,7 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_the_aggregator_asking_to_run_completes_the_turn(self):
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         await self.service._handle_messages_append(_append())
 
         await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
@@ -362,7 +385,7 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.service._session.send_client_content.call_args_list), 2)
 
     async def test_an_interruption_drops_a_reply_owed_for_appended_content(self):
-        self.service._context = LLMContext()
+        _run_on_context(self.service, LLMContext())
         await self.service._handle_messages_append(_append())
 
         await self.service._handle_interruption()
@@ -422,7 +445,20 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._texts(), [])
         self.service._send_tool_result.assert_awaited_once()
-        self.assertIn("call_1", self.service._completed_tool_calls)
+        self.assertIn("call_1", self.service._context_sync._settled_function_calls)
+
+    async def test_a_result_in_the_context_is_sent_and_a_cancelled_call_gets_none(self):
+        context = LLMContext(
+            [
+                {"role": "tool", "tool_call_id": "call_1", "content": "CANCELLED"},
+                {"role": "tool", "tool_call_id": "call_2", "content": '{"temperature": 75}'},
+            ]
+        )
+        _run_on_context(self.service, context)
+
+        await self.service._handle_context(context, FrameDirection.UPSTREAM)
+
+        self.service._send_tool_result.assert_awaited_once_with("call_2", '{"temperature": 75}')
 
     async def test_an_appended_message_goes_in_as_text_interactive_as_asked(self):
         self.service._audio_input_started = True
@@ -496,6 +532,24 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
         (message,) = self._sent()
         self.assertEqual(message["type"], "user_text_message")
         self.assertIn("Async tool result", message["text"])
+
+    async def test_an_appended_message_goes_in_as_text_urgent_as_asked(self):
+        await self.service._handle_messages_append(_append())
+        await self.service._handle_messages_append(
+            _append("Backend (working): read_file()", run_llm=False)
+        )
+
+        self.assertEqual(
+            self._sent(),
+            [
+                {"type": "user_text_message", "text": "Backend: On it.", "urgency": "soon"},
+                {
+                    "type": "user_text_message",
+                    "text": "Backend (working): read_file()",
+                    "urgency": "later",
+                },
+            ],
+        )
 
 
 class _Usage:

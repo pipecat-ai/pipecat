@@ -310,6 +310,13 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
     time limit), the service reconnects and restores the conversation; if
     reconnecting fails, it pushes a permanent error.
 
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
+
     Example::
 
         from pipecat.services.zoom_ai.realtime.events import Speak
@@ -510,13 +517,10 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
 
     async def _restore_conversation(self):
         """Recreate the conversation so far in a new session."""
-        if not self._context or not self._llm_needs_conversation_setup:
+        context = self._context_sync.current_context
+        if not context or not self._llm_needs_conversation_setup:
             return
-        params = await self.get_llm_adapter().get_llm_invocation_params(self._context)
-        for item in params["messages"]:
-            evt = openai_events.ConversationItemCreateEvent(item=item)
-            self._messages_added_manually[evt.item.id] = True
-            await self.send_client_event(evt)
+        await self._send_context_items(context)
         self._llm_needs_conversation_setup = False
 
     async def send_client_event(self, event: openai_events.ClientEvent):
@@ -603,6 +607,7 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         await self.send_client_event(
             openai_events.ConversationItemCreateEvent(previous_item_id=previous, item=item)
         )
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
     async def _handle_evt_session_updated(self, evt):
         self._listen_configured = True
@@ -647,9 +652,10 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         properties = assert_given(self._settings.session_properties)
         adapter = self.get_llm_adapter()
         instructions = properties.instructions
-        if self._context:
+        context = self._context_sync.current_context
+        if context:
             params = await adapter.get_llm_invocation_params(
-                self._context,
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
                 service_tools=properties.tools,
             )

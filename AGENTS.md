@@ -234,6 +234,15 @@ A TTS service performs expressive conversation's tags through an expression adap
 - Set markup apart from the words with spaces, and have the service report provider markup in its word timestamps as one bracketed word, so word tracking lines up.
 - Add an example in `examples/expressive-conversation/` and an entry in `evals/release/manifest.yaml`.
 
+### Realtime services and context edits
+
+`docs/architecture/realtime-context-edits/README.md` records what each realtime (speech-to-speech) LLM service does in its provider's conversation with an `LLMMessagesAppendFrame`, an `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame`: one table row per service, with a notes column for what is particular to it.
+
+- A change to how a service appends, removes or inserts messages, to the role a message gets at the provider, or to how a session starts from a history, changes that service's row.
+- A new realtime service gets a row, and its class docstring points to the file. `tests/test_realtime_context_edits_table.py` checks both.
+- A new limit gets its reason in the file: in the row's notes when the provider imposes it, or as an entry under "Known gaps" when the service could do more.
+- A service whose provider deletes items reports the item of a turn the user spoke as soon as the provider creates it (`RealtimeContextSync.record_user_speech_provider_item`), so an `LLMMessagesUpdateFrame` that arrives before the turn reaches the `LLMContext` deletes it too.
+
 ## Testing
 
 **Unit tests.** Test utilities live in `src/pipecat/tests/utils.py`. Use `run_test()` to send frames through a pipeline and assert expected output frames in each direction. Use `SleepFrame(sleep=N)` to add delays between frames.

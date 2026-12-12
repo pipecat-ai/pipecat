@@ -19,7 +19,11 @@ from typing import Any
 
 import pytest
 
-from pipecat.frames.frames import InputAudioRawFrame
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    LLMMessagesAppendFrame,
+    LLMMessagesUpdateFrame,
+)
 from pipecat.services.openai.realtime import events as openai_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.zoom_ai.realtime import events
@@ -495,6 +499,8 @@ async def test_a_tool_result_is_created_right_after_its_call():
     assert event.previous_item_id == "fc_1"
     assert event.item.type == "function_call_output" and event.item.call_id == "call_1"
     assert "call_1" not in service._open_function_calls
+    # The output is one of the call's items, so an edit that removes the call deletes it too.
+    assert service._context_sync._provider_items[event.item.id] == "call_1"
 
 
 @pytest.mark.asyncio
@@ -655,7 +661,9 @@ async def test_a_retryable_end_reconnects_and_restores_the_conversation(monkeypa
     assert not service._response_active
 
     # In the new session, the conversation so far is created again.
-    service._context = LLMContext(messages=[{"role": "user", "content": "My mug broke."}])
+    service._context_sync._context = LLMContext(
+        messages=[{"role": "user", "content": "My mug broke."}]
+    )
     sent: list[Any] = []
 
     async def _send_client_event(event):
@@ -671,6 +679,56 @@ async def test_a_retryable_end_reconnects_and_restores_the_conversation(monkeypa
     assert not service._llm_needs_conversation_setup
     # the reply the session ended in is asked for again
     assert any(isinstance(e, openai_events.ResponseCreateEvent) for e in sent)
+
+
+@pytest.mark.asyncio
+async def test_a_restored_conversation_has_a_message_the_context_has_yet_to_record():
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
+    service = _service()
+    service._context_sync._context = LLMContext(
+        messages=[{"role": "user", "content": "My mug broke."}]
+    )
+    await service._handle_messages_append(
+        LLMMessagesAppendFrame(
+            messages=[{"role": "developer", "content": "The order has shipped."}]
+        )
+    )
+    sent: list[Any] = []
+
+    async def _send_client_event(event):
+        sent.append(event)
+
+    service.send_client_event = _send_client_event  # type: ignore[method-assign]
+
+    await service._restore_conversation()
+
+    items = json.dumps([e.item.model_dump() for e in sent])
+    assert "My mug broke." in items
+    assert "The order has shipped." in items
+
+
+@pytest.mark.asyncio
+async def test_an_update_deletes_the_item_of_a_restored_message_it_removes():
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
+    service = _service()
+    service._context_sync._context = LLMContext(
+        messages=[{"role": "user", "content": "My mug broke."}]
+    )
+    sent: list[Any] = []
+
+    async def _send_client_event(event):
+        sent.append(event)
+
+    service.send_client_event = _send_client_event  # type: ignore[method-assign]
+    await service._restore_conversation()
+
+    await service._handle_messages_update(LLMMessagesUpdateFrame(messages=[]))
+
+    restored, deleted = sent
+    assert deleted.type == "conversation.item.delete"
+    assert deleted.item_id == restored.item.id
 
 
 @pytest.mark.asyncio

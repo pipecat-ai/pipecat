@@ -42,9 +42,12 @@ from pipecat.frames.frames import (
     InputTextRawFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesTransformFrame,
+    LLMMessagesUpdateFrame,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -65,6 +68,7 @@ from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
+    LLMContextMessage,
     LLMSpecificMessage,
     standard_message_text,
 )
@@ -75,6 +79,7 @@ from pipecat.services.google.utils import (
     update_google_client_http_options,
 )
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
+from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
@@ -164,6 +169,12 @@ AUTOSIZED_USER_AUDIO_PREROLL_MARGIN_SECS = 0.1
 # Pre-roll used before start_secs is known (no SpeechControlParamsFrame yet, or
 # no upstream VAD) and no override is given.
 DEFAULT_USER_AUDIO_PREROLL_SECS = 0.5
+
+
+def _turn_role(message: LLMContextMessage) -> str:
+    """Name the side of the Live API's conversation a context message goes in on."""
+    role = message.get("role") if isinstance(message, dict) else None
+    return "model" if role == "assistant" else "user"
 
 
 def language_to_gemini_language(language: Language) -> str:
@@ -441,6 +452,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     locally, see ``examples/realtime/realtime-gemini-live-locally-driven-turns.py``;
     note that locally-generated turn boundaries are a heuristic and may
     not match Gemini Live's server-side turn decisions.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``. The Live API only adds to the end of its
+    conversation, so an update or a transform that does anything else changes
+    the ``LLMContext`` only.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
     """
 
     Settings = GeminiLiveLLMSettings
@@ -458,6 +478,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         gating as the rest of the async-tool support.
         """
         return self._supports_non_blocking_tools
+
+    @property
+    def _context(self) -> LLMContext | None:
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; emits no server-side turn frames, so recommends no external strategies."""
@@ -792,7 +821,27 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         self._audio_input_paused = start_audio_paused
         self._video_input_paused = start_video_paused
         self._ready_for_realtime_input = False
-        self._context: LLMContext | None = None
+        # Keeps the session in sync with appended messages and function call
+        # results as their frames pass, and says when the assistant aggregator
+        # wants a response. It asks this service to act through the
+        # `_on_context_sync_*` handlers. The API answers a function call
+        # result by itself, as the result's scheduling says.
+        self._context_sync = RealtimeContextSync(
+            service_name=self.name, function_call_results_trigger_response=True
+        )
+        self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_settle_function_call", self._on_context_sync_settle_function_call
+        )
+        self._context_sync.add_event_handler(
+            "on_request_response", self._on_context_sync_request_response
+        )
         self._api_key = api_key
         self._http_options = update_google_client_http_options(http_options)
         self._session: AsyncSession | None = None
@@ -851,17 +900,12 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # A turn_complete held open because the server reported it was still
         # working (see `_handle_server_message`), plus its watchdog.
         self._turn_complete_pending_idle: LiveServerMessage | None = None
-        # Content appended to the session that no turn has answered yet; the
-        # aggregator's next upstream context frame completes the turn.
-        self._content_awaiting_response = False
         self._deferred_turn_complete_timeout_task: asyncio.Task | None = None
         self._warned_interaction_status_unsupported = False
 
         # Initialize the API client. Subclasses can override this if needed.
         self.create_client()
 
-        # Bookkeeping for tool calls
-        self._completed_tool_calls = set()
         # tool_call_id -> tool_name, populated as the model issues tool
         # calls. Used to look up the function name when sending an async
         # tool's final result back to the provider, since the async-tool
@@ -1000,7 +1044,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # The interruption ends the turn, so a held turn_complete is moot, and
         # so is a reply owed for appended content: the user's turn makes one.
         self._discard_deferred_turn()
-        self._content_awaiting_response = False
+        self._context_sync.response_started()
         if self._bot_is_responding:
             await self._set_bot_is_responding(False)
             if self._settings.modalities == GeminiModalities.AUDIO:
@@ -1070,7 +1114,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         await super().push_frame(frame, direction)
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
-        """Send one result to the API, and say whether the model should answer it."""
+        await self._context_sync.handle_function_call_result(frame)
+
+    async def _on_context_sync_send_function_call_result(
+        self, context_sync: RealtimeContextSync, frame: FunctionCallResultFrame
+    ):
+        """Send one result to the API, as the context sync asks.
+
+        The result's scheduling tells the model whether to answer it.
+        """
         is_final = frame.properties.is_final if frame.properties else True
         if not is_final and not self.accepts_intermediate_function_call_results:
             logger.warning(
@@ -1094,8 +1146,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             is_final=is_final,
             spoken=bool(run_llm),
         )
-        if is_final:
-            self._completed_tool_calls.add(frame.tool_call_id)
+
+    async def _on_context_sync_settle_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str | None
+    ):
+        """Send the result of a function call the context holds, as the context sync asks."""
+        tool_name = self._tool_call_id_to_name.get(tool_call_id, "tool_call_result")
+        await self._tool_result(
+            tool_call_id, tool_name, GeminiLiveLLMAdapter.to_function_response_dict(result)
+        )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames for the Gemini Live service.
@@ -1118,6 +1177,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMContextFrame):
             await self._handle_context(frame.context, direction)
+        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
+            self._context_sync.handle_pre_seed_context(frame)
+            await self.push_frame(frame, direction)
         elif isinstance(frame, InputTextRawFrame):
             await self._send_user_text(frame.text)
             await self.push_frame(frame, direction)
@@ -1148,6 +1210,12 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         elif isinstance(frame, LLMMessagesAppendFrame):
             await self._handle_messages_append(frame)
             await self.push_frame(frame, direction)
+        elif isinstance(frame, LLMMessagesUpdateFrame):
+            await self._handle_messages_update(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, LLMMessagesTransformFrame):
+            await self._handle_messages_transform(frame)
+            await self.push_frame(frame, direction)
         elif isinstance(frame, LLMSetToolsFrame):
             # TODO: implement runtime tool updates for Gemini Live.
             pass
@@ -1162,27 +1230,42 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
         """Put appended messages into the session, for the model to take in.
 
-        They go in as client content that does not complete a turn, so the
-        model reads them without answering. Whether it answers is the
-        aggregator's call: an append that asks to run comes back to this
-        service as the context frame the assistant aggregator pushes upstream,
-        which completes the turn (see :meth:`_handle_context`).
-
-        If the session hasn't received its first context yet, the messages
-        aren't sent. The assistant aggregator adds them to the context, and the
-        session starts from that context, so the model gets them then.
+        Whether the model answers them is the aggregator's call: an append
+        that asks to run comes back to this service as the context frame the
+        assistant aggregator pushes upstream, which completes the turn (see
+        :meth:`_handle_context`).
 
         The messages are taken from this frame, not read from the context.
-        ``LLMUserAggregator._realtime_handle_messages_append`` explains why.
+        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+        explains why.
+        """
+        await self._context_sync.handle_messages_append(frame)
+
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ):
+        """Put messages into the session, as the context sync asks.
+
+        They go in as client content that does not complete a turn, so the
+        model reads them without answering. The API takes turns from the user
+        and the model only, so an assistant message goes in as a turn of the
+        model's and any other message as a turn of the user's.
+
+        Before the session has received its first context, nothing is sent:
+        the session starts from the context sync's current context, which
+        holds the messages.
         """
         if self._context is None or self._disconnecting or not self._session:
             return
         turns = cast(
             "list[Content | ContentDict]",
             [
-                {"role": "user", "parts": [{"text": text}]}
-                for text in (standard_message_text(m) for m in frame.messages)
-                if text
+                {"role": _turn_role(message), "parts": [{"text": text}]}
+                for message in messages
+                if (text := standard_message_text(message))
             ],
         )
         if not turns:
@@ -1191,14 +1274,34 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             await self._session.send_client_content(turns=turns, turn_complete=False)
         except Exception as e:
             await self._handle_send_error(e)
-            return
-        self._content_awaiting_response = True
+
+    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
+        """Have the context sync carry an update's changes to the session and the context.
+
+        The API only adds to the end of the session's conversation. The context
+        sync hands this service the messages an update adds at the end as
+        appended ones. An update that removes a message, or adds one anywhere
+        else, changes the context only, and the context sync logs a warning
+        that says so.
+        """
+        await self._context_sync.handle_messages_update(frame)
+
+    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
+        """Have the context sync carry a transform's changes to the session and the context.
+
+        As for an update (see :meth:`_handle_messages_update`).
+        """
+        await self._context_sync.handle_messages_transform(frame)
+
+    async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync):
+        """Complete the turn, as the context sync asks."""
+        await self._complete_turn()
 
     async def _complete_turn(self):
         """Ask the model to answer the content it has been given."""
         if self._disconnecting or not self._session:
             return
-        self._content_awaiting_response = False
+        self._context_sync.response_started()
         logger.debug(f"{self}: completing the turn for appended content")
         try:
             await self._session.send_client_content(turn_complete=True)
@@ -1212,161 +1315,93 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     async def _handle_context(
         self, context: LLMContext, direction: FrameDirection = FrameDirection.DOWNSTREAM
     ):
-        if not self._context:
-            # We got our initial context
-            self._context = context
+        await self._warn_if_async_tools_unsupported(context)
+        await self._context_sync.handle_context(context, direction)
 
-            # Reconnect if the effective system instruction differs from the
-            # one the session was configured with, or the context brings tools
-            # of its own. The adapter determines the effective instruction,
-            # preferring the service's own over a context system message.
-            adapter = self.get_llm_adapter()
-            params = await adapter.get_llm_invocation_params(
-                self._context, system_instruction=assert_given(self._settings.system_instruction)
+    async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
+        """Start the session from its first context, as the context sync asks."""
+        context = context_sync.current_context
+        assert context is not None
+
+        # Reconnect if the effective system instruction differs from the
+        # one the session was configured with, or the context brings tools
+        # of its own. The adapter determines the effective instruction,
+        # preferring the service's own over a context system message.
+        adapter = self.get_llm_adapter()
+        params = await adapter.get_llm_invocation_params(
+            context, system_instruction=assert_given(self._settings.system_instruction)
+        )
+        system_instruction = params["system_instruction"]
+        system_instruction_changed = system_instruction != self._sent_system_instruction
+        # The context bringing tools of its own warrants a reconnect, without
+        # diffing them against the init-provided ones.
+        context_has_tools = is_given(context.tools)
+        if context_has_tools and self._tools_from_init:
+            logger.warning(
+                "Tools provided both at init time and in context; using context-provided value."
             )
-            system_instruction = params["system_instruction"]
-            system_instruction_changed = system_instruction != self._sent_system_instruction
-            # The context bringing tools of its own warrants a reconnect, without
-            # diffing them against the init-provided ones.
-            context_has_tools = is_given(self._context.tools)
-            if context_has_tools and self._tools_from_init:
-                logger.warning(
-                    "Tools provided both at init time and in context; using context-provided value."
+        if system_instruction_changed or context_has_tools:
+            await self._reconnect()
+            # Disconnecting forgot which function calls the context's results
+            # settle.
+            await context_sync.settle_context_function_calls(send_new_results=False)
+
+        # Create initial response if needed, based on conversation history
+        # in context.
+        # (If the context has no messages but the user gave the service a
+        # system instruction, doctor our context now so that we'll have
+        # something to send to the service to trigger a response).
+        messages = params["messages"]
+        if not messages and self._inference_on_context_initialization:
+            if self._base_system_instruction:
+                logger.debug(
+                    "No messages found in initial context; seeding with system instruction to trigger bot response."
                 )
-            if system_instruction_changed or context_has_tools:
-                await self._reconnect()
+                assert self._context is not None
+                self._context.add_message(
+                    {
+                        "role": "developer",
+                        "content": self._base_system_instruction,
+                    }
+                )
+            else:
+                logger.warning(
+                    "No messages found in initial context; cannot trigger initial bot response without messages or system instruction."
+                )
+        await self._create_initial_response()
+        # The session starts with everything delivered so far, and whether the
+        # model answers it is `inference_on_context_initialization`'s call.
+        context_sync.response_started()
 
-            # Initialize our bookkeeping of already-completed tool calls in
-            # the context
-            await self._process_completed_function_calls(send_new_results=False)
+    async def _warn_if_async_tools_unsupported(self, context: LLMContext):
+        """Report, once, an async tool on a model that can't run one.
 
-            # Create initial response if needed, based on conversation history
-            # in context.
-            # (If the context has no messages but the user gave the service a
-            # system instruction, doctor our context now so that we'll have
-            # something to send to the service to trigger a response).
-            messages = params["messages"]
-            if not messages and self._inference_on_context_initialization:
-                if self._base_system_instruction:
-                    logger.debug(
-                        "No messages found in initial context; seeding with system instruction to trigger bot response."
-                    )
-                    self._context.add_message(
-                        {
-                            "role": "developer",
-                            "content": self._base_system_instruction,
-                        }
-                    )
-                else:
-                    logger.warning(
-                        "No messages found in initial context; cannot trigger initial bot response without messages or system instruction."
-                    )
-            await self._create_initial_response()
-        else:
-            # We got an updated context.
-            self._context = context
-            # A context frame from upstream is the aggregator asking for
-            # inference — with the bot speech and user speech it accounts for —
-            # so it is what has the model answer content appended since it
-            # last spoke.
-            if direction == FrameDirection.UPSTREAM and self._content_awaiting_response:
-                await self._complete_turn()
-
-            # Here we assume that the updated context will contain either:
-            # - new messages (that the Gemini Live service, with its own
-            #   context management, is already aware of), or
-            # - tool call results (that we need to tell the remote service
-            #   about).
-            # (In the future, we could do more sophisticated diffing here,
-            # which would enable the user to programmatically manipulate the
-            # context).
-
-            # Send results for newly-completed function calls, if any.
-            await self._process_completed_function_calls(send_new_results=True)
-
-    async def _process_completed_function_calls(self, send_new_results: bool):
-        assert self._context is not None
-
-        # If the user registered a function with cancel_on_interruption=False,
-        # the aggregator emits async-tool-style messages into the context. On
-        # models that don't support NON_BLOCKING tool calls, the conversation
-        # freezes during tool execution, so the "keep talking while the tool
-        # runs" intent of the flag is structurally not achievable. Surface a
-        # one-time warning so users see they're not getting what they expect.
-        if not self._supports_non_blocking_tools and not self._async_tool_warning_logged:
-            for message in self._context.get_messages():
-                if isinstance(message, LLMSpecificMessage):
-                    continue
-                if async_tool_messages.parse_message(message) is not None:
-                    logger.error(
-                        f"{self}: cancel_on_interruption=False is not properly supported "
-                        f"by the current Gemini Live model. Use cancel_on_interruption=True "
-                        f"(the default), or use a non-realtime LLM service if your tool "
-                        f"needs the async semantics."
-                    )
-                    await self.push_error(
-                        error_msg=(
-                            "cancel_on_interruption=False is not properly supported by "
-                            "the current Gemini Live model."
-                        ),
-                    )
-                    self._async_tool_warning_logged = True
-                    break
-
-        # Check for set of completed function calls in the context
-        for message in self._context.get_messages():
-            # LLMSpecificMessages are opaque provider-specific payloads, not
-            # standard tool-result messages — skip them.
+        For a function registered with ``cancel_on_interruption=False`` the
+        aggregator writes async-tool messages into the context. On models
+        that don't support NON_BLOCKING tool calls, the conversation freezes
+        during tool execution, so the "keep talking while the tool runs"
+        intent of the flag is structurally not achievable.
+        """
+        if self._supports_non_blocking_tools or self._async_tool_warning_logged:
+            return
+        for message in context.get_messages():
             if isinstance(message, LLMSpecificMessage):
                 continue
-
-            # Async-tool messages live alongside regular tool messages in the
-            # context; detect and route them before the regular logic so we
-            # don't try to send the async-tool envelope JSON as a tool result.
-            async_payload = async_tool_messages.parse_message(message)
-            if async_payload is not None:
-                if async_payload.tool_call_id in self._completed_tool_calls:
-                    continue
-                if async_payload.kind == "started":
-                    # The provider already issued the tool call and natively
-                    # awaits a result; nothing to send for the started marker.
-                    continue
-                if async_payload.kind == "intermediate":
-                    # Sent as it was produced, keeping the call open for the
-                    # result that settles it.
-                    continue
-                if async_payload.kind == "final":
-                    # Deliver via the formal tool-response channel — same
-                    # path as a synchronous tool result, just delayed.
-                    tool_name = self._tool_call_id_to_name.get(
-                        async_payload.tool_call_id, "tool_call_result"
-                    )
-                    response_dict = GeminiLiveLLMAdapter.to_function_response_dict(
-                        async_payload.result
-                    )
-                    if send_new_results:
-                        await self._tool_result(
-                            async_payload.tool_call_id, tool_name, response_dict
-                        )
-                    self._completed_tool_calls.add(async_payload.tool_call_id)
-                    continue
-                # Defensive: any async-tool message must not fall through
-                # to the regular tool-result block below, even if it
-                # carries a kind we don't recognize.
-                continue
-
-            # Look for newly-completed "regular" (as opposed to async-tool) results
-            if message.get("role") == "tool" and message.get("content") != "IN_PROGRESS":
-                tool_call_id = message.get("tool_call_id")
-                if tool_call_id and tool_call_id not in self._completed_tool_calls:
-                    # Found a newly-completed function call - send the result to the service
-                    tool_name = self._tool_call_id_to_name.get(tool_call_id, "tool_call_result")
-                    response_dict = GeminiLiveLLMAdapter.to_function_response_dict(
-                        message.get("content")
-                    )
-                    if send_new_results:
-                        await self._tool_result(tool_call_id, tool_name, response_dict)
-                    self._completed_tool_calls.add(tool_call_id)
+            if async_tool_messages.parse_message(message) is not None:
+                logger.error(
+                    f"{self}: cancel_on_interruption=False is not properly supported "
+                    f"by the current Gemini Live model. Use cancel_on_interruption=True "
+                    f"(the default), or use a non-realtime LLM service if your tool "
+                    f"needs the async semantics."
+                )
+                await self.push_error(
+                    error_msg=(
+                        "cancel_on_interruption=False is not properly supported by "
+                        "the current Gemini Live model."
+                    ),
+                )
+                self._async_tool_warning_logged = True
+                break
 
     async def _set_bot_is_responding(self, responding: bool):
         if self._bot_is_responding == responding:
@@ -1563,9 +1598,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             # These settings from the context take precedence over the ones
             # provided at initialization time.
             adapter = self.get_llm_adapter()
-            if self._context:
+            context = self._context_sync.current_context
+            if context:
                 params = await adapter.get_llm_invocation_params(
-                    self._context,
+                    context,
                     system_instruction=assert_given(self._settings.system_instruction),
                     service_tools=self._tools_from_init,
                 )
@@ -1873,7 +1909,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             if self._session:
                 await self._session.close()
                 self._session = None
-            self._completed_tool_calls = set()
+            self._context_sync.session_ended()
             self._tool_call_id_to_name = {}
             self._async_tool_warning_logged = False
             self._ready_for_realtime_input = False
@@ -2075,16 +2111,18 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             self._run_llm_when_session_ready = True
             return
 
-        assert self._context is not None
+        context = self._context_sync.current_context
+        assert context is not None
 
         adapter = self.get_llm_adapter()
         messages = cast(
             "list[Content | ContentDict]",
-            (await adapter.get_llm_invocation_params(self._context)).get("messages", []),
+            (await adapter.get_llm_invocation_params(context)).get("messages", []),
         )
         if not messages:
             # No messages to seed convo with, so we're ready for realtime input right away
             self._ready_for_realtime_input = True
+            self._context_sync.conversation_set_up()
             return
 
         # On reconnect, Gemini 2.5 needs us to force an inference so the user
@@ -2096,7 +2134,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         else:
             trigger_inference = self._inference_on_context_initialization
 
-        self._log_llm_conversation_setup(self._context)
+        self._log_llm_conversation_setup(context)
 
         # Enforce Gemini 2.5's "seed must end with user turn" requirement.
         seed_messages = messages
@@ -2125,6 +2163,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             self._needs_initial_turn_complete_message = True
 
         self._ready_for_realtime_input = True
+        self._context_sync.conversation_set_up()
 
     async def _tool_result(
         self,
@@ -2198,6 +2237,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             # Reconnect with session resumption: the server will restore
             # session state, so we can accept realtime input right away.
             self._ready_for_realtime_input = True
+            self._context_sync.conversation_set_up()
         elif self._context:
             # Reconnect without session resumption (e.g. error occurred
             # before server sent a resumption handle): re-seed conversation

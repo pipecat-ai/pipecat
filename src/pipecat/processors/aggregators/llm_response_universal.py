@@ -51,6 +51,8 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimeMessageWrittenFrame,
+    LLMContextRealtimePreSeedFrame,
     LLMContextSummaryRequestFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
@@ -493,6 +495,9 @@ class LLMContextAggregator(FrameProcessor):
         self._add_tool_change_messages = add_tool_change_messages
 
         self._aggregation: list[TextPartForConcatenation] = []
+        # The ids of the realtime LLM service's provider items that the
+        # aggregated text is from, in the order the text arrived.
+        self._aggregation_provider_item_ids: list[str] = []
 
     def _maybe_add_tool_change_messages(self, new_tools: ToolsSchema | NotGiven) -> None:
         """Append a developer message describing tool add/remove deltas.
@@ -631,6 +636,35 @@ class LLMContextAggregator(FrameProcessor):
     async def reset(self):
         """Reset the aggregation state."""
         self._aggregation = []
+        self._aggregation_provider_item_ids = []
+
+    def _aggregate_provider_item(self, frame: TextFrame):
+        """Note the provider item a realtime LLM service says an aggregated frame's text is from."""
+        item_id = frame.realtime_provider_item_id
+        if item_id and item_id not in self._aggregation_provider_item_ids:
+            self._aggregation_provider_item_ids.append(item_id)
+
+    async def _push_realtime_message_written(
+        self,
+        message: LLMContextMessage,
+        provider_item_ids: list[str],
+        direction: FrameDirection,
+    ):
+        """Tell the realtime LLM service which provider items a message was written from.
+
+        Args:
+            message: The message just added to the context.
+            provider_item_ids: The ids of the provider items its text is from.
+                With none, as in a cascade pipeline, this pushes nothing.
+            direction: The direction the service is in.
+        """
+        if provider_item_ids:
+            await self.push_frame(
+                LLMContextRealtimeMessageWrittenFrame(
+                    message=message, provider_item_ids=provider_item_ids
+                ),
+                direction,
+            )
 
     @abstractmethod
     async def push_aggregation(self) -> str:
@@ -761,11 +795,24 @@ class LLMUserAggregator(LLMContextAggregator):
         self._register_event_handler("on_user_mute_stopped")
         self._register_event_handler("on_user_backchannel")
 
-        # Realtime-mode wiring. None (the default) means auto-configure from
-        # service metadata: cascade behavior until a realtime service announces
-        # itself, at which point _handle_llm_service_metadata flips this to True.
-        # Explicit True/False force the mode on or off (legacy context writes).
+        # Two facts about the LLM service, each deciding a behavior of its own:
+        #
+        # - _llm_hears_user_audio: the service hears the user's audio itself,
+        #   so the user's transcript can arrive after the turn has ended. The
+        #   user message is then written when the assistant response starts,
+        #   and turn strategies don't wait for a transcript.
+        # - _llm_keeps_own_conversation_history: the service's provider keeps
+        #   its own copy of the conversation, so a context edit (an
+        #   LLMMessagesAppendFrame, LLMMessagesUpdateFrame or
+        #   LLMMessagesTransformFrame) goes on to the service.
+        #
+        # An explicit realtime_service_mode sets both: True as for a realtime
+        # service, False as for a cascade LLM (legacy context writes). Left at
+        # None (the default), both start as for a cascade LLM and follow the
+        # LLM service's metadata (see _handle_llm_service_metadata).
         self._realtime_service_mode = _realtime_service_mode
+        self._llm_hears_user_audio = bool(_realtime_service_mode)
+        self._llm_keeps_own_conversation_history = bool(_realtime_service_mode)
 
         user_turn_strategies = self._params.user_turn_strategies or UserTurnStrategies()
 
@@ -793,11 +840,10 @@ class LLMUserAggregator(LLMContextAggregator):
         # frames report end-of-speech.
         #
         # This only runs here when realtime mode was explicitly enabled. When
-        # it's auto-configured (the default — _realtime_service_mode is None
-        # until a realtime service announces itself), the mutation is deferred
-        # to _handle_llm_service_metadata, which also applies it on top of any
+        # it's auto-configured (the default), the mutation is deferred to
+        # _handle_llm_service_metadata, which also applies it on top of any
         # service-recommended external strategies.
-        if self._realtime_service_mode:
+        if self._llm_hears_user_audio:
             self._apply_realtime_mode_strategy_mutations(
                 user_turn_strategies,
                 are_user_provided_custom_strategies=self._params.user_turn_strategies is not None,
@@ -806,8 +852,9 @@ class LLMUserAggregator(LLMContextAggregator):
 
         self._user_is_muted = False
         self._user_turn_start_timestamp = ""
-        # One-shot guard: whether the first realtime LLM service metadata frame
-        # has been handled this session — see _handle_llm_service_metadata.
+        # One-shot guard: whether the first metadata frame of an LLM service
+        # that hears the user's audio has been handled this session — see
+        # _handle_llm_service_metadata.
         self._realtime_metadata_handled = False
         # Realtime-mode deferred-flush state. Realtime mode treats the
         # assistant response start as the "user turn ended" signal for
@@ -1052,8 +1099,13 @@ class LLMUserAggregator(LLMContextAggregator):
         aggregation = self.aggregation_string()
         perception = self._perception
         content = f"{format_perception(perception)} {aggregation}" if perception else aggregation
+        provider_item_ids = self._aggregation_provider_item_ids
         await self.reset()
-        self._context.add_message(cast(LLMContextMessage, {"role": self.role, "content": content}))
+        message = cast(LLMContextMessage, {"role": self.role, "content": content})
+        self._context.add_message(message)
+        await self._push_realtime_message_written(
+            message, provider_item_ids, FrameDirection.DOWNSTREAM
+        )
         await self.broadcast_frame(
             LLMContextUserTurnFrame,
             text=aggregation,
@@ -1081,7 +1133,7 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._start_controllers()
 
     async def _stop(self, frame: EndFrame):
-        if self._realtime_service_mode:
+        if self._llm_hears_user_audio:
             # Realtime mode: cancel any pending deferred handoff flush
             # and commit trailing user content directly. The
             # on_user_turn_stopped event already fired (if turn frames
@@ -1094,7 +1146,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
     async def _cancel(self, frame: CancelFrame):
         # See _stop — same realtime-mode vs cascade dispatch.
-        if self._realtime_service_mode:
+        if self._llm_hears_user_audio:
             await self._cancel_realtime_handoff_flush_task()
             await self.push_aggregation()
         else:
@@ -1302,32 +1354,45 @@ class LLMUserAggregator(LLMContextAggregator):
     async def _handle_llm_service_metadata(self, frame: LLMServiceMetadataFrame):
         """Handle an ``LLMServiceMetadataFrame`` broadcast by an LLM service.
 
-        Non-realtime services need no configuration. For a realtime service,
-        auto-configure ``realtime_service_mode`` (once) when the user left it unset
-        (``None``); an explicit ``True``/``False`` is honored as-is (``False`` opts
-        out silently). When the mode is active, strip transcript dependence from
+        A cascade LLM needs no configuration. For a service that hears the
+        user's audio itself (a realtime or an audio-input service), record what
+        the service says about itself when the user left
+        ``realtime_service_mode`` unset (``None``); an explicit
+        ``True``/``False`` is honored as-is (``False`` opts out silently). When
+        the service hears the user's audio, strip transcript dependence from
         the active strategies — including any external strategies
         ``_handle_service_metadata`` just adopted.
 
         The strategy mutation re-runs on every broadcast (so a re-adopted
         recommendation is re-mutated, e.g. after a ServiceSwitcher switch); only
-        the auto-configuration + log is one-shot. ``update_strategies`` is
-        idempotent, so re-applying is safe.
+        the log is one-shot. ``update_strategies`` is idempotent, so
+        re-applying is safe.
+
+        A service that keeps its own conversation history is sent the context
+        in an ``LLMContextRealtimePreSeedFrame``, on every broadcast, so that
+        a service a ServiceSwitcher switches to gets it too.
         """
-        if not frame.is_realtime_service:
+        if not frame.hears_user_audio:
             return
 
-        # Auto-configure + log once per session.
+        if self._realtime_service_mode is None:
+            self._llm_hears_user_audio = True
+            self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
+
+        if self._llm_keeps_own_conversation_history:
+            await self.push_frame(LLMContextRealtimePreSeedFrame(context=self._context))
+
+        # Log once per session.
         if not self._realtime_metadata_handled:
             self._realtime_metadata_handled = True
             if self._realtime_service_mode is None:
-                self._realtime_service_mode = True
+                kind = "realtime" if frame.is_realtime_service else "audio-input"
                 logger.debug(
-                    f"{self}: detected realtime service `{frame.service_name}`; "
-                    "auto-enabled realtime_service_mode."
+                    f"{self}: detected {kind} service `{frame.service_name}`; "
+                    "auto-configured for it."
                 )
 
-        if not self._realtime_service_mode:
+        if not self._llm_hears_user_audio:
             # Explicitly disabled — honor it silently; the user opted out.
             return
 
@@ -1390,33 +1455,29 @@ class LLMUserAggregator(LLMContextAggregator):
             await self.cancel_task(self._realtime_handoff_flush_task)
         self._realtime_handoff_flush_task = None
 
-    async def _realtime_handle_messages_append(self, frame: LLMMessagesAppendFrame):
-        """Pass appended messages on, so the realtime service can take them in straight away.
+    async def _realtime_handle_context_edit(
+        self, frame: LLMMessagesAppendFrame | LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+    ):
+        """Pass a context edit on, so the realtime service can take it in straight away.
 
-        In a cascade pipeline, the user aggregator handles an appended message:
-        it adds it to the context and triggers an LLM run. In a realtime
-        pipeline, it passes the append on. The realtime service takes the
-        messages into its session straight away, and the assistant aggregator
-        adds them to the context and decides when the model should answer
-        them, waiting for the bot and the user to stop talking. (The paths
-        differ because a cascade LLM only reads new messages when it runs,
-        while a realtime service takes them in without answering, so they're
-        already in its session for whatever it answers next.)
+        In a cascade pipeline, the user aggregator handles an
+        ``LLMMessagesAppendFrame``, an ``LLMMessagesUpdateFrame`` or an
+        ``LLMMessagesTransformFrame``: it changes the context and triggers an
+        LLM run. In a realtime pipeline, it passes the frame on. The realtime
+        service takes the change into its session straight away, and the
+        assistant aggregator records it in the context and decides when the
+        model should answer it, waiting for the bot and the user to stop
+        talking. (The paths differ because a cascade LLM only reads the
+        context when it runs, while a realtime service takes a change in
+        without answering, so it's already in its session for whatever it
+        answers next.)
 
-        Why the service takes the messages from the frame, not from the
-        context:
+        An audio-input service reads the context each time it runs, as a
+        cascade LLM does, so its context edits take the cascade path.
 
-        - Timing. A realtime service doesn't wait for a context frame before it
-          answers the user. It answers as soon as the user stops talking, using
-          only what's already in its session. The assistant aggregator may send
-          the context much later (after the bot finishes speaking, for
-          example), or not at all (when the append doesn't ask the model to
-          answer). Messages that only arrived with the context could miss the
-          model's next answer.
-        - Telling messages apart. The user's own speech also ends up in the
-          context, sometimes late. The service has already heard that speech,
-          so it mustn't send it again, but in the context it looks just like an
-          appended message.
+        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+        explains why the service takes the change from the frame, not from
+        the context.
         """
         await self.push_frame(frame)
 
@@ -1488,19 +1549,25 @@ class LLMUserAggregator(LLMContextAggregator):
         await self.push_context_frame()
 
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
-        if self._realtime_service_mode:
-            await self._realtime_handle_messages_append(frame)
+        if self._llm_keeps_own_conversation_history:
+            await self._realtime_handle_context_edit(frame)
             return
         self.add_messages(frame.messages)
         if frame.run_llm:
             await self.push_context_frame()
 
     async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
+        if self._llm_keeps_own_conversation_history:
+            await self._realtime_handle_context_edit(frame)
+            return
         self.set_messages(frame.messages)
         if frame.run_llm:
             await self.push_context_frame()
 
     async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
+        if self._llm_keeps_own_conversation_history:
+            await self._realtime_handle_context_edit(frame)
+            return
         self.transform_messages(frame.transform)
         if frame.run_llm:
             await self.push_context_frame()
@@ -1534,6 +1601,7 @@ class LLMUserAggregator(LLMContextAggregator):
                 text, includes_inter_part_spaces=frame.includes_inter_frame_spaces
             )
         )
+        self._aggregate_provider_item(frame)
 
     async def _queued_broadcast_frame(self, frame_cls: type[Frame], **kwargs):
         """Broadcasts a frame upstream and queues it for internal processing.
@@ -1632,7 +1700,7 @@ class LLMUserAggregator(LLMContextAggregator):
         strategy: BaseUserTurnStopStrategy,
         speculation: UserTurnSpeculation | None = None,
     ):
-        if self._realtime_service_mode:
+        if self._llm_hears_user_audio:
             # Realtime mode: the assistant response start, not turn
             # frames, is the signal that the user turn has ended for
             # context-writing purposes. Fire the event without pushing
@@ -1734,7 +1802,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
         await self._user_idle_controller.process_frame(UserStoppedSpeakingFrame())
 
-        if self._realtime_service_mode:
+        if self._llm_hears_user_audio:
             # Realtime mode: the user message isn't finalized at
             # turn-stop time — the assistant response start is the
             # effective end-of-turn signal, and the user message is
@@ -1958,9 +2026,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         )
         self._params = params
 
-        # Realtime-mode wiring. None (the default) auto-configures from service
-        # metadata, mirroring the user half (see LLMUserAggregator.__init__).
+        # Whether the LLM service hears the user's audio itself, and whether
+        # its provider keeps its own copy of the conversation, mirroring the
+        # user half (see LLMUserAggregator.__init__): set by an explicit
+        # realtime_service_mode, and otherwise by the LLM service's metadata.
         self._realtime_service_mode = _realtime_service_mode
+        self._llm_hears_user_audio = bool(_realtime_service_mode)
+        self._llm_keeps_own_conversation_history = bool(_realtime_service_mode)
         self._paired_user_aggregator = _paired_user_aggregator
 
         self._function_calls_in_progress: dict[str, FunctionCallInProgressFrame | None] = {}
@@ -1979,18 +2051,18 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._user_speaking: bool = False
         self._bot_speaking: bool = False
 
-        # When a function call result arrives while the bot is speaking, we defer the LLM
-        # re-invocation until the bot stops speaking. This flag is set to True in that case
-        # so that `BotStoppedSpeakingFrame` knows to push a context frame. Multiple results
-        # arriving in the same speaking window are bundled into a single deferred push.
+        # A context push is being held until the bot stops speaking. A function call result or a
+        # context edit (an append, update or transform of the messages) that asks to run the LLM
+        # while the bot is speaking sets this, and `BotStoppedSpeakingFrame` makes the push.
+        # Several arriving in the same stretch of speech share the one push.
         self._push_context_on_bot_stopped_speaking: bool = False
 
-        # A function call result asked to run inference and the push hasn't happened yet:
-        # it was held for results still queued, or for a user who is speaking. Whichever
-        # result is handled once the way is clear makes the push, whatever its own
-        # `run_llm` says. A run that starts meanwhile, such as the one the user's turn
-        # brings, settles it: that run sees the context as it stands. A user turn with
-        # nothing in it brings no run, so the push stays owed until the next arrival.
+        # A function call result or a context edit asked to run the LLM and the push hasn't
+        # happened yet: it was held for results or edits still queued, or for a user who is
+        # speaking. Whichever result or edit is handled once the way is clear makes the push,
+        # whatever its own `run_llm` says. A run that starts meanwhile, such as the one the
+        # user's turn brings, settles it: that run sees the context as it stands. A user turn
+        # with nothing in it brings no run, so the push stays owed until the next arrival.
         self._context_push_owed: bool = False
 
         self._assistant_turn_start_timestamp = ""
@@ -2174,15 +2246,16 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 logger.debug(f"{self}: Bot stopped speaking — pushing deferred context frame!")
                 await self.push_context_frame(FrameDirection.UPSTREAM)
         elif isinstance(frame, LLMServiceMetadataFrame):
-            # Auto-configure realtime mode on the assistant half too — the
-            # broadcast reaches both halves. The assistant only needs the flag
-            # for its trailing flush; the user half owns the strategy mutations.
-            if frame.is_realtime_service and self._realtime_service_mode is None:
-                self._realtime_service_mode = True
-                # The mode just auto-enabled: the trailing flush needs the
-                # back-reference to the user half (always wired by the pair —
-                # this surfaces unsupported direct construction instead of
-                # silently dropping user messages).
+            # Auto-configure the assistant half too — the broadcast reaches
+            # both halves. The assistant needs the facts for its trailing
+            # flush and for its warning about a context edit the service never
+            # handled; the user half owns the strategy mutations.
+            if frame.hears_user_audio and self._realtime_service_mode is None:
+                self._llm_hears_user_audio = True
+                self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
+                # The trailing flush needs the back-reference to the user half
+                # (always wired by the pair — this surfaces unsupported direct
+                # construction instead of silently dropping user messages).
                 self._require_paired_user_aggregator()
             await self.push_frame(frame, direction)
         elif isinstance(frame, ProposedUserStartedSpeakingFrame):
@@ -2207,26 +2280,27 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self._summarizer.process_frame(frame)
 
     async def _start(self, frame: StartFrame):
-        if self._realtime_service_mode:
+        if self._llm_hears_user_audio:
             self._require_paired_user_aggregator()
 
     def _require_paired_user_aggregator(self):
-        """Raise if realtime mode is active without a paired user aggregator.
+        """Raise if the LLM service hears the user's audio and no user aggregator is paired.
 
-        Realtime mode needs the assistant half to hold a back-reference to the
-        user half so it can flush the user message on ``LLMFullResponseStartFrame``.
-        The pair wires this unconditionally (so the halves are always configured
+        The assistant half then needs a back-reference to the user half so it
+        can flush the user message on ``LLMFullResponseStartFrame``. The pair
+        wires this unconditionally (so the halves are always configured
         together); this guards unsupported direct construction, surfacing the
         missing flush loudly instead of silently dropping user messages. Checked
-        at ``StartFrame`` for an explicit mode and again when the mode auto-enables.
+        at ``StartFrame`` for an explicit mode and again when the LLM service's
+        metadata arrives.
         """
         if self._paired_user_aggregator is None:
             raise RuntimeError(
-                f"{self}: realtime_service_mode is enabled but this assistant "
-                "aggregator has no paired user aggregator. Build both aggregators "
-                "with LLMContextAggregatorPair(context) rather than constructing "
-                "them individually, so realtime mode is configured once and shared "
-                "across both halves."
+                f"{self}: this assistant aggregator writes the user message when "
+                "the assistant response starts, and has no paired user aggregator "
+                "to write it. Build both aggregators with "
+                "LLMContextAggregatorPair(context) rather than constructing them "
+                "individually, so both halves are configured together."
             )
 
     async def push_aggregation(self) -> str:
@@ -2259,6 +2333,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return ""
 
         aggregation = self.aggregation_string()
+        provider_item_ids = self._aggregation_provider_item_ids
         await self.reset()
 
         # The LLM writes its own replies' tags, or a tagger writes them and
@@ -2267,7 +2342,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             aggregation = strip_expression_tags(aggregation)
             if not aggregation:
                 return ""
-        self._context.add_message({"role": "assistant", "content": aggregation})
+        message: LLMContextMessage = {"role": "assistant", "content": aggregation}
+        self._context.add_message(message)
+        await self._push_realtime_message_written(
+            message, provider_item_ids, FrameDirection.UPSTREAM
+        )
 
         return aggregation
 
@@ -2291,29 +2370,61 @@ class LLMAssistantAggregator(LLMContextAggregator):
         await self.push_context_frame(FrameDirection.UPSTREAM)
 
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
-        # An LLMMessagesAppendFrame with run_llm=True is treated as a
-        # FunctionCallResultFrame with run_llm=True is: held while the bot
-        # speaks, owed while the user speaks, and bundled with the appends and
-        # results queued behind it. Run at once, a message appended
-        # mid-sentence runs the model on a context that lacks the answer in
-        # progress, and the model answers it again.
-        self.add_messages(frame.messages)
-        if frame.run_llm:
+        if frame.realtime_patch is not None:
+            self._context.apply_realtime_patch(frame.realtime_patch)
+        else:
+            self._warn_if_realtime_service_never_handled(frame)
+            self.add_messages(frame.messages)
+        await self._push_context_when_its_turn(frame.run_llm)
+
+    async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
+        if frame.realtime_patch is not None:
+            self._context.apply_realtime_patch(frame.realtime_patch)
+        else:
+            self._warn_if_realtime_service_never_handled(frame)
+            self.set_messages(frame.messages)
+        await self._push_context_when_its_turn(frame.run_llm)
+
+    async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
+        if frame.realtime_patch is not None:
+            self._context.apply_realtime_patch(frame.realtime_patch)
+        else:
+            self._warn_if_realtime_service_never_handled(frame)
+            self.transform_messages(frame.transform)
+        await self._push_context_when_its_turn(frame.run_llm)
+
+    def _warn_if_realtime_service_never_handled(
+        self, frame: LLMMessagesAppendFrame | LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+    ):
+        """Warn that a context edit with no patch leaves a realtime service's provider unchanged.
+
+        A realtime LLM service puts a patch on every context edit it handles,
+        having made the change in its provider's conversation. An edit that
+        arrives here with no patch got here another way, such as from a
+        processor placed after the service, so only the context changes.
+        """
+        if self._llm_keeps_own_conversation_history:
+            logger.warning(
+                f"{self}: {frame.name} changes the context only: it reached the assistant "
+                "aggregator without passing through the realtime LLM service. The provider's "
+                "conversation is unchanged, so the model still has the earlier messages."
+            )
+
+    async def _push_context_when_its_turn(self, run_llm: bool | None):
+        """Push a context frame for a context edit once the bot and the user are done talking.
+
+        An edit with run_llm=True is treated as a FunctionCallResultFrame with
+        run_llm=True is: held while the bot speaks, owed while the user
+        speaks, and bundled with the edits and results queued behind it. Run
+        at once, a message appended mid-sentence runs the model on a context
+        that lacks the answer in progress, and the model answers it again.
+        """
+        if run_llm:
             self._context_push_owed = True
         if self._context_push_owed and not self._user_speaking:
             await self._maybe_push_context()
         elif self._context_push_owed:
             logger.debug(f"{self}: User is speaking — context frame push owed until the turn ends.")
-
-    async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
-        self.set_messages(frame.messages)
-        if frame.run_llm:
-            await self.push_context_frame(FrameDirection.UPSTREAM)
-
-    async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
-        self.transform_messages(frame.transform)
-        if frame.run_llm:
-            await self.push_context_frame(FrameDirection.UPSTREAM)
 
     async def _handle_interruptions(self, frame: InterruptionFrame):
         # The output transport sends a BotStoppedSpeakingFrame right after the
@@ -2483,34 +2594,41 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._context_updated_tasks.add(task)
             task.add_done_callback(self._context_updated_task_finished)
 
-    async def _maybe_push_context(self) -> None:
-        """Decide whether to push a context frame after a function call settles or a message is appended.
+    def _has_queued_context_push(self) -> bool:
+        """Report whether a queued frame's handler makes a context push that is owed."""
+        return any(
+            self.has_queued_frame(frame_type)
+            for frame_type in (
+                FunctionCallResultFrame,
+                LLMMessagesAppendFrame,
+                LLMMessagesUpdateFrame,
+                LLMMessagesTransformFrame,
+            )
+        )
 
-        Push an ``LLMContextFrame`` upstream (with care to avoid duplicate
-        pushes while results or appends are queued or the bot is still
-        speaking). Cascade LLMs use the context frame to re-run inference
-        with the new tool result in scope. Realtime LLMs read the new tool
-        result out of the context the same way — they don't get function
-        results from ``FunctionCallResultFrame`` directly — so the same push
-        is load-bearing for both modes.
+    async def _maybe_push_context(self) -> None:
+        """Push the context frame a function call result or a context edit asked for, or hold it.
+
+        The ``LLMContextFrame`` goes upstream and asks the LLM to run: a
+        cascade LLM runs inference on the context, which now holds the result
+        or the edit, and a realtime LLM service asks its provider for a
+        response. It is held while more results or edits are queued, so that
+        they share one run, and while the bot is speaking.
         """
-        if self.has_queued_frame(FunctionCallResultFrame) or self.has_queued_frame(
-            LLMMessagesAppendFrame
-        ):
-            # Another result or append is already queued. Defer the context push
+        if self._has_queued_context_push():
+            # Another result or context edit is already queued. Defer the context push
             # to bundle them all into a single LLM call instead of triggering one
             # inference pass per frame. The push is owed until it happens, so the last
             # frame in the queue makes it whether or not that frame asks to run —
             # a burst can end with an intermediate result, or an
             # LLMMessagesAppendFrame with run_llm=False, that doesn't.
-            logger.debug(f"{self}: More results or appends queued — deferring context frame push.")
+            logger.debug(f"{self}: More results or edits queued — deferring context frame push.")
         elif self._bot_speaking:
-            # Defer the context frame push until the bot finishes speaking. If multiple
-            # function call results arrive while the bot is speaking, they all accumulate
-            # in the context and a single push is performed once speaking stops, preventing
-            # the LLM from running multiple times and producing duplicated responses.
-            # This should be an edge case, since it would require a FunctionCallResultFrame
-            # being queued between an LLM response start and end frame.
+            # Hold the push until the bot stops speaking. Results and edits that arrive
+            # while it speaks share the one push made then, so the LLM runs once for all
+            # of them. On a realtime LLM service an edit made mid-reply can get here
+            # mid-speech: the service passes it on at once, and the rest of the reply's
+            # audio follows it.
             logger.debug(f"{self}: Bot is speaking — deferring context frame push.")
             self._push_context_on_bot_stopped_speaking = True
         else:
@@ -2677,7 +2795,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Realtime mode treats LLMFullResponseStartFrame as the user
         # turn's end signal for context-writing purposes — see
         # _realtime_handle_llm_start.
-        if self._realtime_service_mode:
+        if self._llm_hears_user_audio:
             await self._realtime_handle_llm_start()
             return
         await self._trigger_assistant_turn_started()
@@ -2701,7 +2819,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Cancel any still-pending deferred handoff flush and commit
         # the user message now so it precedes the assistant message in
         # context.
-        if self._realtime_service_mode and self._paired_user_aggregator is not None:
+        if self._llm_hears_user_audio and self._paired_user_aggregator is not None:
             await self._paired_user_aggregator._realtime_handoff_flush_immediate()
         await self._trigger_assistant_turn_stopped()
 
@@ -2761,6 +2879,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 text, includes_inter_part_spaces=frame.includes_inter_frame_spaces
             )
         )
+        self._aggregate_provider_item(frame)
 
     async def _handle_marker_frame(self, frame: LLMMarkerFrame):
         self._seen_turn_markers.add(frame.marker)
@@ -2795,6 +2914,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # after it was read.
         if frame.kind == "silent":
             self._aggregation = []
+            self._aggregation_provider_item_ids = []
 
     async def _handle_thought_start(self, frame: LLMThoughtStartFrame):
         await self._reset_thought_aggregation()
@@ -3026,17 +3146,31 @@ class LLMContextAggregatorPair:
                 diff is empty by the time it sees the frame). Leave as
                 ``None`` to respect per-params settings.
             realtime_service_mode: Configures the pair for use with a realtime
-                (speech-to-speech) LLM service. When enabled, context writes
-                become trailing — driven by the content stream itself
-                (transcripts, ``LLMFullResponseStartFrame``) rather than turn
-                frames — turn-end strategies stop waiting for transcripts, and
-                an ``LLMMessagesAppendFrame`` goes on to the service, which
-                takes its messages into its session, and to the assistant
-                aggregator, which adds them to the context and decides when
-                the model answers them.
-                ``None`` (the default) auto-configures: the mode turns on when a
-                realtime service announces itself via service metadata, and
-                stays off otherwise. ``True`` / ``False`` force it on or off
+                (speech-to-speech) LLM service. Enabling it has two separate
+                effects:
+
+                - The pair allows for the user's transcript arriving late, as
+                  it does from a service that hears the user's audio itself.
+                  Context writes become trailing — driven by the content
+                  stream itself (transcripts, ``LLMFullResponseStartFrame``)
+                  rather than turn frames — and turn-end strategies stop
+                  waiting for transcripts.
+                - The pair sends context edits directly to the service, whose
+                  provider keeps its own copy of the conversation. An
+                  ``LLMMessagesAppendFrame``, ``LLMMessagesUpdateFrame`` or
+                  ``LLMMessagesTransformFrame`` goes on to the service, which
+                  takes its change into its session, before going to the
+                  assistant aggregator, which records it in the context and
+                  decides when the model answers it. The pair also sends
+                  the service the context when the service announces itself
+                  (``LLMContextRealtimePreSeedFrame``), so that the service
+                  can work out an edit that reaches it before its first
+                  ``LLMContextFrame``.
+
+                ``None`` (the default) auto-configures from the LLM service's
+                metadata: a realtime service turns both effects on, an
+                audio-input service turns on the first alone, and a cascade
+                LLM neither. ``True`` / ``False`` force both on or off
                 (``False`` keeps legacy pre-realtime context-write behavior).
                 Both halves share this setting.
         """
