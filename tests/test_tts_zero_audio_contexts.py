@@ -13,6 +13,7 @@ to do its job so the pipeline worker and any ServiceSwitcher can act on it.
 """
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
 
@@ -523,3 +524,54 @@ async def test_slow_first_audio_is_not_a_silent_context(push_text_frames):
     assert "".join(_context_text(down)).strip() == "Hello there."
     kinds = [type(f) for f in down if isinstance(f, (TTSAudioRawFrame, TTSStoppedFrame))]
     assert kinds == [TTSAudioRawFrame, TTSStoppedFrame]
+
+
+class MockAlnumOnlyTTSService(TTSService):
+    """HTTP-style service that, like NvidiaTTSService, skips text with no words.
+
+    Uses the default stop timeout, so a context left to time out is noticeable.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            push_start_frame=True,
+            push_stop_frames=True,
+            sample_rate=_SAMPLE_RATE,
+            **kwargs,
+        )
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        if not any(c.isalnum() for c in text):
+            return
+        yield TTSAudioRawFrame(
+            audio=_FAKE_AUDIO,
+            sample_rate=_SAMPLE_RATE,
+            num_channels=1,
+            context_id=context_id,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_wordless_last_request_does_not_hold_the_turn_open():
+    """A reply ending in an emoji ends with its audio, not a stop timeout later."""
+    tts = MockAlnumOnlyTTSService()
+
+    start = time.monotonic()
+    down, up = await run_test(
+        tts,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Sure, I can help with that."),
+            LLMTextFrame(" \N{THUMBS UP SIGN}"),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    elapsed = time.monotonic() - start
+
+    assert _errors(up) == []
+    kinds = [type(f) for f in down if isinstance(f, (TTSAudioRawFrame, TTSStoppedFrame))]
+    assert kinds == [TTSAudioRawFrame, TTSStoppedFrame]
+    assert elapsed < tts._stop_frame_timeout_s / 2
