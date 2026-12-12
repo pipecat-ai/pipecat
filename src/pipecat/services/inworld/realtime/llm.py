@@ -1141,6 +1141,10 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         if evt.item.role == "assistant":
             self._current_assistant_response = evt.item
             await self.push_frame(LLMFullResponseStartFrame())
+        elif evt.item.role == "user":
+            # What the user said. An update that arrives before an aggregator
+            # writes the turn to the context deletes this item too.
+            self._context_sync.record_user_speech_provider_item(evt.item.id)
 
     async def _handle_evt_input_audio_transcription_delta(self, evt):
         """Handle streaming input audio transcription delta.

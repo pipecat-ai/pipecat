@@ -81,9 +81,13 @@ class ProviderRemovalTests:
     def _build_service(self):
         raise NotImplementedError
 
+    async def _api_reports_an_item(self, item):
+        """Have the API report an item it added to the conversation."""
+        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
+
     async def _api_reports_a_function_call(self, item):
         """Have the API report the item of a function call the model made."""
-        await self.service._handle_evt_conversation_item_added(SimpleNamespace(item=item))
+        await self._api_reports_an_item(item)
         self.service._open_function_calls.add(item.call_id)
 
     async def _api_transcribes_the_user(self, item_id: str, transcript: str):
@@ -328,6 +332,36 @@ class ProviderRemovalTests:
         (tts_text,) = self._pushed(TTSTextFrame)
         self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
         self.assertEqual(tts_text.realtime_provider_item_id, "item_reply")
+
+    async def test_an_update_removes_what_the_user_said_before_the_context_records_it(self):
+        # A function call's handler resets the context with an update, and the model made
+        # the call the moment the user asked, without speaking first. The user's request is
+        # an item at the API and no message in the context yet. The update has to delete it:
+        # left there, the model reads the request again after the reset and makes the same
+        # call again, in a loop.
+        question = {"role": "user", "content": "What's the weather?"}
+        (question_item_id,) = await self._set_up_conversation([question])
+        await self._api_reports_an_item(
+            SimpleNamespace(id="item_request", type="message", role="user")
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_request", question_item_id])
+        self.assertEqual(self._context_only_warnings(), [])
+
+    async def test_a_user_message_the_service_added_is_not_taken_for_an_unrecorded_turn(self):
+        # The API reports every item it adds, the ones the service created included. An
+        # update that keeps such a message must leave its item where it is.
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+        (item,) = [e.item for e in self._sent() if e.type == "conversation.item.create"]
+        self.service.send_client_event.reset_mock()
+        await self._api_reports_an_item(item)
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [])
 
     async def test_an_update_removes_what_the_user_and_the_bot_said(self):
         opening = {"role": "user", "content": "Hello."}
@@ -646,8 +680,11 @@ class AzureVoiceLiveContextEditTests(ProviderRemovalTests, SetUpItemPerMessageTe
             settings=AzureVoiceLiveLLMService.Settings(model=self.model),
         )
 
-    async def _api_reports_a_function_call(self, item):
+    async def _api_reports_an_item(self, item):
         await self.service._handle_evt_conversation_item_created(SimpleNamespace(item=item))
+
+    async def _api_reports_a_function_call(self, item):
+        await self._api_reports_an_item(item)
 
     def _end_response(self):
         self.service._response_in_flight = False
@@ -802,6 +839,23 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         (item_id,) = self._created_item_ids()
         self.service.send_client_event.reset_mock()
         return item_id
+
+    async def test_an_update_removes_what_the_user_said_before_the_context_records_it(self):
+        # A function call's handler resets the context with an update, and the model made
+        # the call the moment the user asked, without speaking first. The user's request is
+        # an item at the API and no message in the context yet. The update has to delete it,
+        # ahead of the older items: left there, the model reads the request again after the
+        # reset and makes the same call again, in a loop.
+        question = {"role": "user", "content": "What's the weather?"}
+        (question_item_id,) = await self._start_session(LLMContext([question]))
+        await self.service._handle_evt_conversation_item_added(
+            SimpleNamespace(item=SimpleNamespace(id="item_request", type="message", role="user"))
+        )
+
+        await self._process(LLMMessagesUpdateFrame(messages=[]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_request", question_item_id])
+        self.assertEqual(self._context_only_warnings(), [])
 
     async def test_an_update_removes_the_last_messages_last_to_first(self):
         question = {"role": "user", "content": "What's the weather?"}

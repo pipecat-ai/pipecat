@@ -1162,6 +1162,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         if evt.item.role == "assistant":
             self._current_assistant_response = evt.item
             await self.push_frame(LLMFullResponseStartFrame())
+        elif evt.item.role == "user":
+            # What the user said. An update that arrives before an aggregator
+            # writes the turn to the context deletes this item too.
+            self._context_sync.record_user_speech_provider_item(evt.item.id)
 
     async def _handle_evt_conversation_item_done(self, evt):
         """Handle conversation.item.done event - item is fully completed."""

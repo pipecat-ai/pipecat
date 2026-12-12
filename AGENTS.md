@@ -241,6 +241,7 @@ A TTS service performs expressive conversation's tags through an expression adap
 - A change to how a service appends, removes or inserts messages, to the role a message gets at the provider, or to how a session starts from a history, changes that service's row.
 - A new realtime service gets a row, and its class docstring points to the file. `tests/test_realtime_context_edits_table.py` checks both.
 - A new limit gets its reason in the file: in the row's notes when the provider imposes it, or as an entry under "Known gaps" when the service could do more.
+- A service whose provider deletes items reports the item of a turn the user spoke as soon as the provider creates it (`RealtimeContextSync.record_user_speech_provider_item`), so an `LLMMessagesUpdateFrame` that arrives before the turn reaches the `LLMContext` deletes it too.
 
 ## Testing
 

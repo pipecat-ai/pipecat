@@ -143,7 +143,11 @@ class RealtimeContextSync(BaseObject):
     (``TextFrame.realtime_provider_item_id``), and the aggregator that writes
     a message from them sends back an
     ``LLMContextRealtimeMessageWrittenFrame`` naming the message and its
-    items (:meth:`handle_message_written`).
+    items (:meth:`handle_message_written`). The service also reports the item
+    for something the user said as soon as the provider creates it
+    (:meth:`record_user_speech_provider_item`), because an
+    ``LLMMessagesUpdateFrame`` can arrive before the turn's message is
+    written, and it replaces the whole conversation, that item included.
 
     The messages of a function call are written to the context by the
     assistant aggregator, so the service can't name them when it records the
@@ -330,8 +334,12 @@ class RealtimeContextSync(BaseObject):
         self._conversation_set_up = False
         # What each provider item stands for, by item id, in the order the
         # service recorded them: context messages, or the id of the function
-        # call whose messages it stands for.
+        # call whose messages it stands for. An item for something the user
+        # said stands for no message until an aggregator writes the turn.
         self._provider_items: dict[str, list[LLMContextMessage] | str] = {}
+        # The items for something the user said that an update deleted before
+        # an aggregator wrote the turn's message.
+        self._deleted_user_speech_item_ids: set[str] = set()
         # The context messages known to have no provider item: the ones the
         # service has handled and recorded none for, and the ones a patch
         # added to the context only.
@@ -399,6 +407,7 @@ class RealtimeContextSync(BaseObject):
         self._settled_function_calls = set()
         self._conversation_set_up = False
         self._provider_items = {}
+        self._deleted_user_speech_item_ids = set()
         self._messages_without_provider_item = []
 
     def record_provider_item(self, item_id: str, message: LLMContextMessage):
@@ -432,6 +441,29 @@ class RealtimeContextSync(BaseObject):
         """
         self._provider_items[item_id] = tool_call_id
 
+    def record_user_speech_provider_item(self, item_id: str):
+        """Record a provider item for something the user said, ahead of the turn's message.
+
+        The provider creates the item when the user stops speaking. An
+        aggregator writes the turn's message to the context later, once the
+        transcript has arrived, and :meth:`handle_message_written` then says
+        which message the item stands for. A service whose provider deletes
+        items calls this when the provider reports the item, so that an
+        ``LLMMessagesUpdateFrame`` that arrives in between deletes it with
+        the rest of the conversation.
+
+        The case this is for: a function call's handler resets the context
+        with an ``LLMMessagesUpdateFrame``, and the model made the call the
+        moment the user asked, without speaking first. The user's request is
+        an item at the provider and no message in the context yet. If the
+        update left it there, the model would read the request again after
+        the reset and make the same call again, in a loop.
+
+        Args:
+            item_id: The provider's id for the item.
+        """
+        self._provider_items.setdefault(item_id, [])
+
     def handle_message_written(self, frame: LLMContextRealtimeMessageWrittenFrame):
         """Record the provider items a message was written from.
 
@@ -440,11 +472,21 @@ class RealtimeContextSync(BaseObject):
         which items those are. A provider item stands for every message
         written from it.
 
+        A message written from items that an update has deleted (see
+        :meth:`record_user_speech_provider_item`) is noted as one with no
+        provider item.
+
         Args:
             frame: The frame from the aggregator that wrote the message.
         """
+        deleted_item_ids = self._deleted_user_speech_item_ids.intersection(frame.provider_item_ids)
         for item_id in frame.provider_item_ids:
-            self.record_provider_item(item_id, frame.message)
+            if item_id not in deleted_item_ids:
+                self.record_provider_item(item_id, frame.message)
+        if deleted_item_ids:
+            self._deleted_user_speech_item_ids -= deleted_item_ids
+            if len(deleted_item_ids) == len(set(frame.provider_item_ids)):
+                self._messages_without_provider_item.append(frame.message)
 
     def handle_pre_seed_context(self, frame: LLMContextRealtimePreSeedFrame):
         """Keep the context the user aggregator sends ahead of the session's first context frame.
@@ -692,6 +734,19 @@ class RealtimeContextSync(BaseObject):
                 [message for insertion in patch.insertions for message in insertion.messages]
             )
             item_ids = self._items_to_delete(patch, messages, item_messages)
+            user_speech_item_ids: list[str] = []
+            if isinstance(frame, LLMMessagesUpdateFrame):
+                # An update replaces the whole conversation, so it also deletes
+                # what the user said that the context has yet to record: after
+                # a reset from a function call's handler, the model mustn't
+                # find the request that asked for the reset still there. These
+                # are the conversation's newest items, so they go first.
+                user_speech_item_ids = [
+                    item_id
+                    for item_id, stands_for in self._provider_items.items()
+                    if stands_for == []
+                ][::-1]
+                item_ids = [*user_speech_item_ids, *item_ids]
             previous_item_ids = [
                 self._item_to_insert_after(insertion.after, kept_messages, item_messages)
                 for insertion in insertions
@@ -729,6 +784,7 @@ class RealtimeContextSync(BaseObject):
         for item_id in item_ids:
             await self._call_event_handler("on_delete_provider_item", item_id)
             del self._provider_items[item_id]
+        self._deleted_user_speech_item_ids.update(user_speech_item_ids)
         for insertion, previous_item_id in zip(insertions, previous_item_ids):
             for message in insertion.messages:
                 await self._call_event_handler("on_insert_message", message, previous_item_id)

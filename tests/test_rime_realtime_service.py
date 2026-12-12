@@ -422,6 +422,24 @@ async def test_update_removes_what_the_user_said_from_provider_history():
 
 
 @pytest.mark.asyncio
+async def test_update_removes_what_the_user_said_before_the_context_records_it():
+    # A function call's handler resets the context with an update, and the model made
+    # the call the moment the user asked, without speaking first. The user's request is
+    # an item in Prism's history and no message in the context yet. The update has to
+    # delete it: left there, the model reads the request again after the reset and makes
+    # the same call again.
+    async with conversation() as (peer, service, worker, *_):
+        await peer.emit("input_audio_buffer.speech_started", item_id="speech-1", audio_start_ms=0)
+        await peer.emit("input_audio_buffer.speech_stopped", item_id="speech-1", audio_end_ms=100)
+        await worker.queue_frame(
+            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "Replacement"}])
+        )
+        await until(lambda: bool(deleted_ids(peer)))
+        assert deleted_ids(peer) == ["speech-1"]
+        assert service.is_usable
+
+
+@pytest.mark.asyncio
 async def test_refused_removal_is_reported_and_the_conversation_carries_on():
     context = LLMContext(
         [{"role": "user", "content": "First"}, {"role": "user", "content": "Last"}]

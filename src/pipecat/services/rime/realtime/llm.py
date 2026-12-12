@@ -1186,6 +1186,9 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         if isinstance(payload, r.SpeechStarted):
             await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
         elif isinstance(payload, r.SpeechStopped):
+            # What the user said. An update that arrives before an aggregator
+            # writes the turn to the context deletes this item too.
+            self._context_sync.record_user_speech_provider_item(payload.item_id)
             await self.start_ttfb_metrics()
             await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
         elif isinstance(payload, (r.TranscriptDelta, r.TranscriptFinal)):

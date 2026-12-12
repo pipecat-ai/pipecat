@@ -1233,7 +1233,7 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         await self._call_event_handler("on_conversation_item_created", evt.item.id, evt.item)
 
     async def _track_item(self, item: events.ConversationItem):
-        """Track a function call or open the assistant response for a new item."""
+        """Track a new item: a function call, the assistant's response, or what the user said."""
         if item.type == "function_call":
             self._context_sync.record_function_call_provider_item(item.id, cast(str, item.call_id))
             if item.call_id not in self._pending_function_calls:
@@ -1249,6 +1249,10 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
             self._current_assistant_response = item
             if not already_open:
                 await self.push_frame(LLMFullResponseStartFrame())
+        elif item.role == "user":
+            # What the user said. An update that arrives before an aggregator
+            # writes the turn to the context deletes this item too.
+            self._context_sync.record_user_speech_provider_item(item.id)
 
     async def _handle_evt_input_audio_transcription_delta(self, evt):
         """Handle streaming input audio transcription delta.
