@@ -8,16 +8,16 @@
 
 ``pipecat init`` initializes a new Pipecat project, then routes you to a build method:
 
-- ``AGENTS.md`` — the coding-agent guide (read natively by most coding agents).
-- ``CLAUDE.md`` — a one-line ``@AGENTS.md`` import so Claude Code loads it too.
+- ``AGENTS.md`` — the coding-agent guide (read natively by Claude Code, Codex, and most
+  other coding agents).
 - ``GETTING_STARTED.md`` — for the *developer*: how to drive the agent well
   (MCP setup, how to write the first prompt, what to expect in a session).
-  Deliberately not in CLAUDE.md/AGENTS.md — those cost agent context every
+  Deliberately not in AGENTS.md — that costs agent context every
   session, and this guidance is for the human. Written only on the coding-agent
   path: it's onboarding for commissioning a build, so it doesn't fit a project
   that's already been scaffolded (where the README is the start-here).
 
-``init`` is also the scaffolder. After writing AGENTS.md + CLAUDE.md it either:
+``init`` is also the scaffolder. After writing AGENTS.md it either:
 
 - builds the project from flags or a config file when any scaffold option is given
   (``pipecat init . --bot-type web -t daily …``) — the non-interactive path coding
@@ -56,12 +56,11 @@ from pipecat.cli.scaffold import (
 console = Console()
 
 
-# Directory holding the bundled AGENTS.md / CLAUDE.md (shipped as package data; see
+# Directory holding the bundled guide files (shipped as package data; see
 # pyproject [tool.setuptools.package-data] "pipecat.cli" and MANIFEST.in).
 _AGENT_TEMPLATES = Path(pipecat.cli.__file__).parent / "agent_templates"
 
 _AGENTS_FILE = "AGENTS.md"
-_CLAUDE_FILE = "CLAUDE.md"
 _GETTING_STARTED_FILE = "GETTING_STARTED.md"
 
 # Fixed destination for `pipecat init quickstart`.
@@ -116,19 +115,18 @@ def _stamped_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _write_guide_file(path: Path, content: str, *, stamped: bool, overwrite: bool) -> str:
+def _write_guide_file(path: Path, content: str, *, overwrite: bool) -> str:
     """Write one guide file under the uniform preserve-by-default rule.
 
     Absent → write it. Present → keep it (never clobber silently) unless ``overwrite``.
-    ``stamped`` appends the provenance footer, so the file can be recognized and
-    version-checked on a later run; pass it for pipecat-owned guides (AGENTS.md,
-    GETTING_STARTED.md), not the trivial ``@AGENTS.md`` pointer in CLAUDE.md.
+    The written file ends with a provenance footer, so it can be recognized and
+    version-checked on a later run.
 
     Prints a per-file line and returns a status — ``"wrote"``, ``"overwrote"``,
     ``"kept"``, or ``"kept-stale"`` (kept, but written by a different pipecat-ai) — that
     the caller folds into a single refresh summary. Raises ``OSError`` on a write failure.
     """
-    body = content + _guide_footer() if stamped else content
+    body = content + _guide_footer()
 
     if not path.exists():
         path.write_text(body, encoding="utf-8")
@@ -146,7 +144,7 @@ def _write_guide_file(path: Path, content: str, *, stamped: bool, overwrite: boo
     if stamped_ver is not None and stamped_ver != pipecat.__version__:
         console.print(f"[yellow]•[/yellow] Kept {path} (written by pipecat-ai {stamped_ver})")
         return "kept-stale"
-    if stamped and stamped_ver is None:
+    if stamped_ver is None:
         console.print(f"[yellow]•[/yellow] Kept {path} (your own file)")
         return "kept"
     console.print(f"[yellow]•[/yellow] Kept {path}")
@@ -196,12 +194,11 @@ def _offer_refresh(target_dir: Path) -> bool:
 
 
 def _write_agent_guide(target_dir: Path, overwrite: bool) -> list[str]:
-    """Write the core agent guide — AGENTS.md and CLAUDE.md — into a directory.
+    """Write the core agent guide, AGENTS.md, into a directory.
 
-    Wanted on *every* path (coding agent, scaffold-now, quickstart), so they're written
-    upfront. Both follow the uniform rule (:func:`_write_guide_file`): an existing file is
-    kept unless ``overwrite``. AGENTS.md carries a provenance footer (so a re-run can spot
-    a stale guide); CLAUDE.md is the trivial ``@AGENTS.md`` pointer and is left unstamped.
+    Wanted on *every* path (coding agent, scaffold-now, quickstart), so it's written
+    upfront. It follows the uniform rule (:func:`_write_guide_file`): an existing file is
+    kept unless ``overwrite``.
 
     Returns the per-file statuses so the caller can follow up — a passive refresh nudge,
     or an interactive offer to refresh. The developer guide (``GETTING_STARTED.md``) is
@@ -210,21 +207,13 @@ def _write_agent_guide(target_dir: Path, overwrite: bool) -> list[str]:
     """
     try:
         agents_src = (_AGENT_TEMPLATES / _AGENTS_FILE).read_text(encoding="utf-8")
-        claude_src = (_AGENT_TEMPLATES / _CLAUDE_FILE).read_text(encoding="utf-8")
     except OSError as e:  # bundled data missing — a packaging regression
         console.print(f"[red]Error: bundled agent guide not found:[/red] {e}")
         raise typer.Exit(1)
 
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        return [
-            _write_guide_file(
-                target_dir / _AGENTS_FILE, agents_src, stamped=True, overwrite=overwrite
-            ),
-            _write_guide_file(
-                target_dir / _CLAUDE_FILE, claude_src, stamped=False, overwrite=overwrite
-            ),
-        ]
+        return [_write_guide_file(target_dir / _AGENTS_FILE, agents_src, overwrite=overwrite)]
     except OSError as e:
         console.print(f"[red]Error writing files:[/red] {e}")
         raise typer.Exit(1)
@@ -247,9 +236,7 @@ def _write_developer_guide(target_dir: Path, overwrite: bool) -> None:
 
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        _write_guide_file(
-            target_dir / _GETTING_STARTED_FILE, src, stamped=True, overwrite=overwrite
-        )
+        _write_guide_file(target_dir / _GETTING_STARTED_FILE, src, overwrite=overwrite)
     except OSError as e:
         console.print(f"[red]Error writing files:[/red] {e}")
         raise typer.Exit(1)
@@ -509,8 +496,8 @@ def _route_build_method(target_dir: Path, overwrite_guide: bool, context_hub: bo
         return
 
     # Scaffold now: run the wizard in-place. The scaffold lands in the same directory that
-    # already holds AGENTS.md/CLAUDE.md (in-place mode preserves CLAUDE.md), and its README
-    # carries the start-here guidance — so no GETTING_STARTED.md here.
+    # already holds AGENTS.md, and its README carries the start-here guidance — so no
+    # GETTING_STARTED.md here.
     from pipecat.cli.scaffold import scaffold_interactive
 
     try:
@@ -542,7 +529,7 @@ def _init_quickstart(overwrite_guide: bool) -> None:
     from pipecat.cli.scaffold import scaffold_quickstart
 
     target_dir = Path(_QUICKSTART_DIR)
-    # AGENTS.md + CLAUDE.md only — _write_agent_guide never writes GETTING_STARTED.md.
+    # AGENTS.md only — _write_agent_guide never writes GETTING_STARTED.md.
     # Quickstart is a fixed, non-interactive preset, so a stale guide just gets the nudge.
     _print_refresh_summary(_write_agent_guide(target_dir, overwrite_guide))
     try:
@@ -601,8 +588,8 @@ def init_command(
     overwrite_guide: bool = typer.Option(
         False,
         "--overwrite-guide",
-        help=f"Overwrite existing guide files ({_AGENTS_FILE}, {_CLAUDE_FILE}, "
-        f"{_GETTING_STARTED_FILE}). By default existing files are kept.",
+        help=f"Overwrite existing guide files ({_AGENTS_FILE}, {_GETTING_STARTED_FILE}). "
+        "By default existing files are kept.",
     ),
     context_hub: bool = typer.Option(
         True,
@@ -760,7 +747,7 @@ def init_command(
 ):
     r"""Initialize a new Pipecat project — and optionally scaffold it.
 
-    Writes the coding-agent guide (AGENTS.md, CLAUDE.md). Pass scaffold options (or
+    Writes the coding-agent guide (AGENTS.md). Pass scaffold options (or
     ``--config``) to also build a runnable bot in place; with none, ``init`` asks how you
     want to build.
 
