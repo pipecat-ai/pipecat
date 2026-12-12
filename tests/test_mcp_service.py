@@ -321,12 +321,19 @@ class TestTools(MCPClientTestBase):
         await client.close()
 
     async def test_tools_respects_tools_filter(self):
-        client, server = self._make_client(
-            [_tool("tool_a"), _tool("tool_b")], tools_filter=["tool_b"]
-        )
-        tools_schema = await client.tools()
-        self.assertEqual({s.name for s in tools_schema.standard_tools}, {"tool_b"})
-        await client.close()
+        for tools_filter, expected in (
+            (None, ["tool_a", "tool_b"]),
+            ([], []),
+            (["tool_b"], ["tool_b"]),
+            (["unknown"], []),
+        ):
+            with self.subTest(tools_filter=tools_filter):
+                client, _ = self._make_client(
+                    [_tool("tool_a"), _tool("tool_b")], tools_filter=tools_filter
+                )
+                tools_schema = await client.tools()
+                self.assertEqual([s.name for s in tools_schema.standard_tools], expected)
+                await client.close()
 
     async def test_handler_calls_tool_and_delivers_result(self):
         client, server = self._make_client([_tool("tool_a", properties={"x": {"type": "string"}})])
@@ -937,6 +944,22 @@ class TestLifecycle(MCPClientTestBase):
 
 class TestDeprecatedRegistrationApi(MCPClientTestBase):
     """register_tools/register_tools_schema/get_tools_schema are deprecated but work."""
+
+    async def test_get_tools_schema_with_empty_filter_returns_no_tools(self):
+        client, _ = self._make_client([_tool("tool_a")], tools_filter=[])
+        await client.start()
+        with self.assertWarns(DeprecationWarning):
+            tools_schema = await client.get_tools_schema()
+        self.assertEqual(tools_schema.standard_tools, [])
+
+    async def test_register_tools_with_empty_filter_registers_nothing(self):
+        client, _ = self._make_client([_tool("tool_a")], tools_filter=[])
+        llm = MagicMock(spec=LLMService)
+        await client.start()
+        with self.assertWarns(DeprecationWarning):
+            tools_schema = await client.register_tools(llm)
+        self.assertEqual(tools_schema.standard_tools, [])
+        llm.register_function.assert_not_called()
 
     async def test_get_tools_schema_warns_and_returns_handlerless_schemas(self):
         client, server = self._make_client([_tool("tool_a")])
