@@ -73,6 +73,9 @@ class OpenAIProtocolIntermediateResultsTests:
     once per service rather than testing one and assuming the rest.
     """
 
+    # The role of the item the service makes for a system or a developer message.
+    system_message_item_role = "system"
+
     def _build_service(self):
         raise NotImplementedError
 
@@ -192,7 +195,7 @@ class OpenAIProtocolIntermediateResultsTests:
 
         (item,) = self._items()
         self.assertEqual(item.type, "message")
-        self.assertEqual(item.role, "system")
+        self.assertEqual(item.role, self.system_message_item_role)
         self.assertEqual(item.content[0].text, "Backend: On it.")
         self.assertEqual(self._responses(), [])
 
@@ -257,6 +260,9 @@ class TestOpenAIRealtimeIntermediateResults(
 class TestGrokRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
+    # Grok doesn't answer a "system" item that a conversation ends on.
+    system_message_item_role = "user"
+
     def _build_service(self):
         from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
 

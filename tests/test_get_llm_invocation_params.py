@@ -3734,7 +3734,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
 
 
 class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
-    """An adapter sets a conversation up with an item for each message, in the message's role."""
+    """An adapter sets a conversation up with an item for each message."""
 
     # Each adapter, with the content type of an assistant item's text.
     adapters = {
@@ -3743,10 +3743,15 @@ class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
         AzureVoiceLiveLLMAdapter: "text",
         GrokRealtimeLLMAdapter: "output_text",
     }
+    # The adapters that make a "user" item for a system or a developer message. With a
+    # Gemini model, Inworld fails on a conversation that holds only "system" items, and
+    # Grok doesn't answer a "system" item that a conversation ends on.
+    system_messages_as_user = (InworldRealtimeLLMAdapter, GrokRealtimeLLMAdapter)
 
-    async def test_each_message_gets_an_item_in_its_own_role(self):
+    async def test_each_message_gets_an_item_in_the_role_the_adapter_gives_it(self):
         for cls in self.adapters:
             with self.subTest(adapter=cls.__name__):
+                system_role = "user" if cls in self.system_messages_as_user else "system"
                 messages: list[LLMStandardMessage] = [
                     {"role": "user", "content": "Hello"},
                     {"role": "assistant", "content": "Hi there."},
@@ -3761,8 +3766,8 @@ class TestRealtimeSetUpItemPerMessage(unittest.IsolatedAsyncioTestCase):
                     [
                         ("message", "user", "Hello"),
                         ("message", "assistant", "Hi there."),
-                        ("message", "system", "The caller is a Platinum member."),
-                        ("message", "system", "Keep it short."),
+                        ("message", system_role, "The caller is a Platinum member."),
+                        ("message", system_role, "Keep it short."),
                     ],
                 )
                 self.assertEqual(
@@ -3856,7 +3861,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    async def test_developer_message_becomes_a_system_item(self):
+    async def test_developer_message_becomes_a_user_item(self):
         """A developer message opening the context is an item, not the system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -3866,10 +3871,10 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
-        self.assertEqual([item.role for item in params["messages"]], ["system", "user"])
+        self.assertEqual([item.role for item in params["messages"]], ["user", "user"])
 
-    async def test_subsequent_developer_message_becomes_a_system_item(self):
-        """A developer message after the system instruction is a system item."""
+    async def test_subsequent_developer_message_becomes_a_user_item(self):
+        """A developer message after the system instruction is a user item."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
@@ -3878,7 +3883,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
-        self.assertEqual([item.role for item in params["messages"]], ["system"])
+        self.assertEqual([item.role for item in params["messages"]], ["user"])
 
     async def test_empty_messages(self):
         """Empty messages list returns empty."""

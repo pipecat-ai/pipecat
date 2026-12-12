@@ -184,10 +184,14 @@ class InworldRealtimeLLMAdapter(BaseLLMAdapter):
         return items
 
     def message_item(self, text: str, role: str | None) -> events.ConversationItem:
-        """Build the message item that carries text in a context message's role.
+        """Build the message item that carries a context message's text.
 
-        A "user" or an "assistant" message keeps its role. Any other becomes a
-        "system" item, since the API has no "developer" item.
+        An "assistant" message keeps its role. Any other becomes a "user"
+        item. Inworld serves models from several providers, and a "system"
+        item isn't safe with all of them: with a Gemini model, a response to
+        a conversation that holds only "system" items fails with "contents is
+        not specified", so a bot that opens with a developer message such as
+        "Say hello." never greets.
 
         Args:
             text: The text of the item.
@@ -196,13 +200,13 @@ class InworldRealtimeLLMAdapter(BaseLLMAdapter):
         Returns:
             The message item.
         """
-        item_role = role if role in ("user", "assistant") else "system"
+        item_role = "assistant" if role == "assistant" else "user"
         # An assistant message's text is output_text. Any other message's is
         # input_text.
         content_type = "output_text" if item_role == "assistant" else "input_text"
         return events.ConversationItem(
             type="message",
-            role=item_role,  # type: ignore[arg-type]
+            role=item_role,
             content=[events.ItemContent(type=content_type, text=text)],
         )
 

@@ -184,10 +184,13 @@ class GrokRealtimeLLMAdapter(BaseLLMAdapter):
         return items
 
     def message_item(self, text: str, role: str | None) -> events.ConversationItem:
-        """Build the message item that carries text in a context message's role.
+        """Build the message item that carries a context message's text.
 
-        A "user" or an "assistant" message keeps its role. Any other becomes a
-        "system" item, since the API has no "developer" item.
+        An "assistant" message keeps its role. Any other becomes a "user"
+        item. The model doesn't answer a "system" item that a conversation
+        ends on: when a developer message such as "Tell the user their
+        package has arrived." goes in as one and a response is requested,
+        the model answers the user's last turn again.
 
         Args:
             text: The text of the item.
@@ -196,13 +199,13 @@ class GrokRealtimeLLMAdapter(BaseLLMAdapter):
         Returns:
             The message item.
         """
-        item_role = role if role in ("user", "assistant") else "system"
+        item_role = "assistant" if role == "assistant" else "user"
         # An assistant message's text is output_text. Any other message's is
         # input_text.
         content_type = "output_text" if item_role == "assistant" else "input_text"
         return events.ConversationItem(
             type="message",
-            role=item_role,  # type: ignore[arg-type]
+            role=item_role,
             content=[events.ItemContent(type=content_type, text=text)],
         )
 

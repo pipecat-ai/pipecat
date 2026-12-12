@@ -388,6 +388,9 @@ class SetUpItemPerMessageTests:
     Used with :class:`ProviderRemovalTests`.
     """
 
+    # The role of the item the service makes for a system or a developer message.
+    system_message_item_role = "system"
+
     CALL = {
         "role": "assistant",
         "tool_calls": [
@@ -423,7 +426,7 @@ class SetUpItemPerMessageTests:
                 ("function_call", None),
                 ("function_call_output", None),
                 ("message", "assistant"),
-                ("message", "system"),
+                ("message", self.system_message_item_role),
             ],
         )
 
@@ -619,6 +622,8 @@ class TestInworldRealtimeContextEdits(
 ):
     events = inworld_events
     refused_change_error_codes = ("item_not_found",)
+    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
+    system_message_item_role = "user"
 
     def _build_service(self):
         return InworldRealtimeLLMService(api_key="test")
@@ -963,7 +968,7 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
                 ("function_call", None),
                 ("function_call_output", None),
                 ("message", "assistant"),
-                ("message", "system"),
+                ("message", "user"),
             ],
         )
 

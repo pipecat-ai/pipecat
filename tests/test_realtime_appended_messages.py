@@ -28,6 +28,8 @@ class OpenAIProtocolAppendedMessageTests:
 
     # The content type the service's API takes for an assistant message's text.
     assistant_content_type = "output_text"
+    # The role of the item the service makes for a system or a developer message.
+    system_message_item_role = "system"
 
     def _build_service(self):
         raise NotImplementedError
@@ -61,13 +63,13 @@ class OpenAIProtocolAppendedMessageTests:
         self.assertEqual(item.role, "user")
         self.assertEqual(item.content[0].type, "input_text")
 
-    async def test_an_appended_system_or_developer_message_goes_in_as_a_system_message(self):
+    async def test_an_appended_system_or_developer_message_gets_the_services_item_role(self):
         for role in ("system", "developer"):
             with self.subTest(role=role):
                 self.service.send_client_event.reset_mock()
                 item = await self._append(role)
 
-                self.assertEqual(item.role, "system")
+                self.assertEqual(item.role, self.system_message_item_role)
                 self.assertEqual(item.content[0].type, "input_text")
 
     async def test_an_appended_assistant_message_does_not_start_a_response(self):
@@ -91,6 +93,9 @@ class TestOpenAIRealtimeAppendedMessages(
 class TestGrokRealtimeAppendedMessages(
     OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
 ):
+    # Grok doesn't answer a "system" item that a conversation ends on.
+    system_message_item_role = "user"
+
     def _build_service(self):
         from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
 
@@ -100,6 +105,9 @@ class TestGrokRealtimeAppendedMessages(
 class TestInworldRealtimeAppendedMessages(
     OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
 ):
+    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
+    system_message_item_role = "user"
+
     def _build_service(self):
         from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 
