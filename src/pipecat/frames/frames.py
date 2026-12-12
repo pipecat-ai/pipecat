@@ -2674,8 +2674,11 @@ class BotConnectedFrame(SystemFrame):
 class ClientConnectedFrame(SystemFrame):
     """Frame indicating that a client has connected to the transport.
 
-    Pushed downstream by the input transport when a client (participant)
-    connects. Used by observers to measure transport readiness timing.
+    Every transport with a remote or local user pushes it downstream from
+    its input when that user connects, alongside the transport's
+    ``on_client_connected`` event. A transport with several participants
+    pushes it for each one. Local transports push it when their input
+    starts, since the user is present from the beginning.
     """
 
     pass

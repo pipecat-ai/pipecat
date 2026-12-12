@@ -71,6 +71,7 @@ import pipecat.transports.moq.transport as moq_transport  # noqa: E402
 from pipecat.clocks.system_clock import SystemClock  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
     CancelFrame,
+    ClientConnectedFrame,
     InterruptionFrame,
     StartFrame,
     TTSAudioRawFrame,
@@ -1803,6 +1804,16 @@ class TestClientEventHandlerSignatures(unittest.IsolatedAsyncioTestCase):
         await transport._on_client_connected()
         await self._settle(seen)
         self.assertEqual(seen, [{"id": transport._params.peer_id}])
+
+    async def test_a_connecting_client_pushes_client_connected_frame(self):
+        transport = self._make_transport()
+        transport.input()
+
+        with patch.object(transport._input, "push_frame", new_callable=AsyncMock) as push_frame:
+            await transport._on_client_connected()
+
+        push_frame.assert_called_once()
+        self.assertIsInstance(push_frame.call_args.args[0], ClientConnectedFrame)
 
     async def test_a_legacy_single_argument_handler_still_fires(self):
         transport = self._make_transport()

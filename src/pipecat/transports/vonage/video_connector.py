@@ -11,6 +11,7 @@ from loguru import logger
 
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientConnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -522,6 +523,8 @@ class VonageVideoConnectorTransport(BaseTransport):
                 "connectionData": subscriber.stream.connection.data,
             },
         )
+        if self._input:
+            await self._input.push_frame(ClientConnectedFrame())
 
     async def _on_subscriber_disconnected(self, subscriber: Subscriber) -> None:
         """Handle subscriber disconnected event.
