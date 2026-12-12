@@ -517,6 +517,49 @@ class TestDroppedOutputTrack(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.write.done())
 
 
+class TestRawAudioTrack(unittest.IsolatedAsyncioTestCase):
+    async def test_stereo_audio_uses_stereo_10ms_frames(self):
+        track = RawAudioTrack(16_000, auto_silence=False, num_channels=2)
+        samples = np.arange(640, dtype=np.int16)
+        write = track.add_audio_bytes(samples.tobytes())
+
+        frames = [await track.recv(), await track.recv()]
+
+        self.assertEqual([frame.layout.name for frame in frames], ["stereo", "stereo"])
+        self.assertEqual([frame.samples for frame in frames], [160, 160])
+        self.assertEqual([frame.pts for frame in frames], [0, 160])
+        np.testing.assert_array_equal(
+            np.concatenate([frame.to_ndarray().reshape(-1) for frame in frames]), samples
+        )
+        self.assertTrue(write.done())
+        self.assertEqual(track._timestamp, 320)
+
+    async def test_stereo_silence_has_stereo_layout(self):
+        track = RawAudioTrack(16_000, auto_silence=True, num_channels=2)
+
+        frame = await track.recv()
+
+        self.assertEqual(frame.layout.name, "stereo")
+        self.assertEqual(frame.samples, 160)
+        self.assertEqual(frame.to_ndarray().nbytes, 640)
+
+
+class TestClientAudioOutputChannels(unittest.IsolatedAsyncioTestCase):
+    async def test_client_configures_track_channels_from_transport_params(self):
+        client, connection = _make_client()
+        connection.audio_input_track = MagicMock(return_value=None)
+        connection.video_input_track = MagicMock(return_value=None)
+        connection.screen_video_input_track = MagicMock(return_value=None)
+        connection.replace_audio_track = MagicMock()
+        client._params = TransportParams(audio_out_enabled=True, audio_out_channels=2)
+        client._out_sample_rate = 16_000
+
+        await client._handle_client_connected()
+
+        self.assertEqual(client._audio_output_track._num_channels, 2)
+        await connection._pc.close()
+
+
 class TestRestartPeerConnection(unittest.IsolatedAsyncioTestCase):
     """A `restart_pc` reconnect moves the media to a new peer connection for the same client."""
 
