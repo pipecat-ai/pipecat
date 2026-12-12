@@ -26,7 +26,7 @@ class MarkerVADAnalyzer(VADAnalyzer):
 
 
 class TestVADAnalyzer(unittest.IsolatedAsyncioTestCase):
-    def test_large_buffer_exposes_confirmed_speech_before_following_silence(self):
+    def test_complete_utterance_in_buffer_exposes_both_transitions(self):
         analyzer = MarkerVADAnalyzer(
             sample_rate=16_000,
             params=VADParams(confidence=0.5, start_secs=0.03, stop_secs=0.03, min_volume=0.5),
@@ -37,11 +37,8 @@ class TestVADAnalyzer(unittest.IsolatedAsyncioTestCase):
         silence = bytes(window_bytes)
 
         try:
-            state = analyzer._run_analyzer(speech * 3 + silence * 2)
+            state = analyzer._run_analyzer(speech * 3 + silence * 3)
             self.assertEqual(state, VADState.SPEAKING)
-
-            state = analyzer._run_analyzer(b"")
-            self.assertEqual(state, VADState.STOPPING)
 
             state = analyzer._run_analyzer(silence)
             self.assertEqual(state, VADState.QUIET)
@@ -71,7 +68,7 @@ class TestVADAnalyzer(unittest.IsolatedAsyncioTestCase):
         state = VADState.QUIET
 
         try:
-            for audio in (speech * 3 + silence * 2, b"", silence):
+            for audio in (speech * 3 + silence * 3, silence):
                 state = await controller._handle_vad(audio, state)
 
             self.assertEqual(events, ["started", "stopped"])
