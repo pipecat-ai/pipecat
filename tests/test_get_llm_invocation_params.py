@@ -517,6 +517,34 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         """Sets up a common adapter instance for all tests."""
         self.adapter = GeminiLLMAdapter()
 
+    async def test_tool_call_with_empty_arguments_string(self):
+        """A tool call whose arguments are an empty string is a call without arguments.
+
+        Some OpenAI-compatible providers send "" instead of "{}" for a function
+        that takes no parameters, so a context built from their history must
+        convert instead of raising on json.loads("").
+        """
+        messages = [
+            {"role": "user", "content": "What time is it?"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": ""},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "noon"},
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        function_call = params["messages"][1].parts[0].function_call
+        self.assertEqual(function_call.name, "get_time")
+        self.assertEqual(function_call.args, {})
+
     async def test_malformed_message_raises_conversion_error(self):
         """Test that a malformed message raises LLMContextConversionError, preserving the underlying cause."""
         # A data URL with no comma has no base64 payload, so the adapter's
@@ -1370,6 +1398,34 @@ class TestAnthropicGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         """Sets up a common adapter instance for all tests."""
         self.adapter = AnthropicLLMAdapter()
 
+    async def test_tool_call_with_empty_arguments_string(self):
+        """A tool call whose arguments are an empty string is a call without arguments.
+
+        Some OpenAI-compatible providers send "" instead of "{}" for a function
+        that takes no parameters, so a context built from their history must
+        convert instead of raising on json.loads("").
+        """
+        messages = [
+            {"role": "user", "content": "What time is it?"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": ""},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "noon"},
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+
+        tool_use = params["messages"][1]["content"][0]
+        self.assertEqual(tool_use["name"], "get_time")
+        self.assertEqual(tool_use["input"], {})
+
     async def test_malformed_message_raises_conversion_error(self):
         """Test that a malformed message raises LLMContextConversionError, preserving the underlying cause."""
         # A data URL with no comma has no base64 payload, so the adapter's
@@ -2029,6 +2085,34 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Sets up a common adapter instance for all tests."""
         self.adapter = AWSBedrockLLMAdapter()
+
+    async def test_tool_call_with_empty_arguments_string(self):
+        """A tool call whose arguments are an empty string is a call without arguments.
+
+        Some OpenAI-compatible providers send "" instead of "{}" for a function
+        that takes no parameters, so a context built from their history must
+        convert instead of raising on json.loads("").
+        """
+        messages = [
+            {"role": "user", "content": "What time is it?"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": ""},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "noon"},
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        tool_use = params["messages"][1]["content"][0]["toolUse"]
+        self.assertEqual(tool_use["name"], "get_time")
+        self.assertEqual(tool_use["input"], {})
 
     async def test_malformed_message_raises_conversion_error(self):
         """Test that a malformed message raises LLMContextConversionError, preserving the underlying cause."""

@@ -587,7 +587,7 @@ class GeminiLLMAdapter(BaseLLMAdapter[GeminiLLMInvocationParams]):
                         function_call=FunctionCall(
                             id=id,
                             name=name,
-                            args=json.loads(tc["function"]["arguments"]),
+                            args=json.loads(tc["function"]["arguments"] or "{}"),
                         )
                     )
                 )
