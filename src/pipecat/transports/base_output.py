@@ -841,6 +841,11 @@ class BaseOutputTransport(FrameProcessor):
             resampled = frame.audio
             if frame.sample_rate != self._sample_rate:
                 resampled = await self._resample(frame)
+            elif self._resampler:
+                # Audio at the transport's own rate ends the resampled stream,
+                # so the tail the resampler still holds belongs before it, not
+                # after. Flush it into the buffer first so it plays in order.
+                await self._flush_resampler_tail()
 
             cls = type(frame)
             self._audio_buffer_cls = cls
@@ -946,9 +951,7 @@ class BaseOutputTransport(FrameProcessor):
             """
             # The resampler holds the tail of the audio it was fed, which
             # belongs at the end of this speech run, with the last run's flag.
-            tail = await self._resampler.flush() if self._resampler else b""
-            last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
-            self._buffer_audio(tail, uninterruptible=last_uninterruptible)
+            await self._flush_resampler_tail()
 
             if not self._audio_runs:
                 return
@@ -974,6 +977,18 @@ class BaseOutputTransport(FrameProcessor):
                 )
                 self._resampler = create_stream_resampler()
             return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
+
+        async def _flush_resampler_tail(self):
+            """Buffer the audio the resampler still holds, with the last run's flag.
+
+            The tail is the end of the audio the resampler was fed, so it takes
+            that run's interruptibility and lands ahead of whatever is buffered
+            next. Used both at the end of a speech run and when native-rate
+            audio follows resampled audio.
+            """
+            tail = await self._resampler.flush() if self._resampler else b""
+            last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
+            self._buffer_audio(tail, uninterruptible=last_uninterruptible)
 
         @property
         def _buffered_audio_bytes(self) -> int:
