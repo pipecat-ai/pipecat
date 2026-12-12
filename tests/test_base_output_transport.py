@@ -849,6 +849,54 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             await transport.cancel(CancelFrame())
             logger.remove(handler_id)
 
+    async def test_native_rate_audio_after_resampled_plays_the_tail_first(self):
+        """Native-rate audio right after resampled audio plays the old tail first.
+
+        The resampler holds the last few milliseconds of the stream it
+        converted. When audio already at the transport's rate arrives next,
+        that held tail is the end of the earlier resampled sound, so it must
+        play before the native audio. Without flushing on the rate match, the
+        tail waits for the next ``TTSStoppedFrame`` and lands after the native
+        audio instead.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            # A resampled sound: a positive tone at TTS_RATE, converted down.
+            resampled = TTSAudioRawFrame(
+                audio=(np.ones(3200) * 8000).astype(np.int16).tobytes(),
+                sample_rate=self.TTS_RATE,
+                num_channels=1,
+                context_id="ctx1",
+            )
+            await transport.process_frame(resampled, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            # Then audio already at the transport's rate: a negative tone.
+            native = TTSAudioRawFrame(
+                audio=(np.ones(1600) * -8000).astype(np.int16).tobytes(),
+                sample_rate=self.OUT_RATE,
+                num_channels=1,
+                context_id="ctx1",
+            )
+            await transport.process_frame(native, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.3)
+
+            audio = np.frombuffer(self._written(transport), dtype=np.int16)
+            negative = np.flatnonzero(audio < -2000)
+            self.assertGreater(len(negative), 0, "the native-rate audio was written")
+            # The resampled tail is positive; once the native negative audio
+            # starts, nothing positive may follow it.
+            self.assertLessEqual(
+                int(np.max(audio[negative[0] :])),
+                2000,
+                "the resampled tail leaked in after the native-rate audio",
+            )
+        finally:
+            await transport.cancel(CancelFrame())
+
 
 class TestBaseOutputTransportAudioFilter(unittest.IsolatedAsyncioTestCase):
     """The output filter runs on the audio the pipeline sends, before it is written."""
