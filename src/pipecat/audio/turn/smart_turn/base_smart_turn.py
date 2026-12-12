@@ -115,7 +115,8 @@ class BaseSmartTurn(BaseTurnAnalyzer):
         # so by reassigning frame.audio to a new bytes object, never by
         # mutating the buffer this view points at.
         audio_int16 = np.frombuffer(buffer, dtype=np.int16)
-        self._audio_buffer.append((time.monotonic(), audio_int16))
+        frame_time = time.monotonic()
+        self._audio_buffer.append((frame_time, audio_int16))
 
         state = EndOfTurnState.INCOMPLETE
 
@@ -124,7 +125,8 @@ class BaseSmartTurn(BaseTurnAnalyzer):
             self._silence_ms = 0
             self._speech_triggered = True
             if self._speech_start_time == 0:
-                self._speech_start_time = time.monotonic()
+                # With no pre-roll, the cutoff must still include this frame.
+                self._speech_start_time = frame_time
         else:
             if self._speech_triggered:
                 chunk_duration_ms = len(audio_int16) / (self._sample_rate / 1000)

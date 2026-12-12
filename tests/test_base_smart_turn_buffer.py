@@ -17,7 +17,9 @@ appended audio frame. These tests verify:
 """
 
 import time
+from itertools import count
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -130,6 +132,24 @@ def test_segment_audio_is_normalized_float32():
     assert float(np.max(np.abs(analyzer2.captured_segment))) <= 1.0
     # The constant 16000 / 32768 ≈ 0.48828125 should appear throughout.
     assert np.allclose(analyzer2.captured_segment, 16_000 / 32768.0)
+
+
+def test_zero_pre_speech_keeps_the_first_speech_frame():
+    """With no pre-roll, the first speech frame still belongs to the segment."""
+    analyzer = _RecordingSmartTurn(params=SmartTurnParams(pre_speech_ms=0))
+    analyzer.set_sample_rate(16_000)
+    speech = np.full(320, 16_000, dtype=np.int16)
+    silence = np.zeros_like(speech)
+
+    with patch("pipecat.audio.turn.smart_turn.base_smart_turn.time") as clock:
+        clock.monotonic.side_effect = count(1, 0.02)
+        analyzer.append_audio(_pcm_bytes(silence), is_speech=False)
+        analyzer.append_audio(_pcm_bytes(speech), is_speech=True)
+        analyzer.append_audio(_pcm_bytes(silence), is_speech=False)
+
+    analyzer._process_speech_segment(analyzer._audio_buffer)
+    expected = np.concatenate([speech, silence]).astype(np.float32) / 32768.0
+    np.testing.assert_array_equal(analyzer.captured_segment, expected)
 
 
 def test_pre_speech_buffer_trim_still_bounds_growth():
