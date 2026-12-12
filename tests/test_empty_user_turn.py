@@ -7,6 +7,7 @@
 import unittest
 
 from pipecat.frames.frames import (
+    BackgroundWorkStartedFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     Frame,
@@ -35,6 +36,7 @@ from pipecat.turns.empty_user_turn import (
     DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT,
     EmptyUserTurnConfig,
 )
+from pipecat.turns.user_mute import BaseUserMuteStrategy
 from pipecat.turns.user_start import (
     TranscriptionUserTurnStartStrategy,
     VADUserTurnStartStrategy,
@@ -108,6 +110,52 @@ def _bot_speaking() -> list[Frame]:
         TTSTextFrame("Where would", text_type=TextType.WORD),
         SleepFrame(),
     ]
+
+
+def _function_call_started(tool_call_id: str) -> FunctionCallsStartedFrame:
+    return FunctionCallsStartedFrame(
+        function_calls=[
+            FunctionCallFromLLM(
+                function_name="get_weather",
+                tool_call_id=tool_call_id,
+                arguments={},
+                context=None,
+            )
+        ]
+    )
+
+
+def _bot_speaking_with_async_function_call() -> list[Frame]:
+    """A bot response that keeps being spoken while an async function call runs."""
+    return [
+        LLMRunFrame(),
+        SleepFrame(),
+        _function_call_started("1"),
+        # The LLM service announces every async call (cancel_on_interruption=False)
+        # as background work.
+        BackgroundWorkStartedFrame(work_id="1"),
+        LLMFullResponseStartFrame(),
+        BotStartedSpeakingFrame(),
+        TTSTextFrame("I'm checking. Meanwhile, where", text_type=TextType.WORD),
+        SleepFrame(),
+    ]
+
+
+class MuteAfterUserSpeech(BaseUserMuteStrategy):
+    """Mutes the user from the first frame after their speech stops.
+
+    The user turn is still open when the mute starts, so it ends muted.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._muted = False
+
+    async def process_frame(self, frame: Frame) -> bool:
+        await super().process_frame(frame)
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._muted = True
+        return self._muted
 
 
 def _developer_messages(context: LLMContext) -> list[str]:
@@ -208,26 +256,36 @@ class TestEmptyUserTurn(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(_developer_messages(context), [INTERRUPTED_PROMPT, INTERRUPTED_PROMPT])
 
-    async def test_function_call_in_progress_not_recovered(self):
+    async def test_synchronous_function_call_in_progress_not_recovered(self):
         # The function call's result will run the LLM on its own.
         context, inferences = await self._run(
             [
                 LLMRunFrame(),
                 *_bot_idle(),
-                FunctionCallsStartedFrame(
-                    function_calls=[
-                        FunctionCallFromLLM(
-                            function_name="get_weather",
-                            tool_call_id="1",
-                            arguments={},
-                            context=None,
-                        )
-                    ]
-                ),
+                _function_call_started("1"),
                 SleepFrame(),
                 *_empty_turn(),
             ],
             empty_user_turn=self._config(),
+        )
+        self.assertEqual(_developer_messages(context), [])
+        self.assertEqual(inferences, 1)
+
+    async def test_async_function_call_in_progress_recovered(self):
+        # The async call survives the interruption and its result may be far
+        # off, so nothing else will make the cut-off bot speak again.
+        context, inferences = await self._run(
+            [*_bot_speaking_with_async_function_call(), *_empty_turn()],
+            empty_user_turn=self._config(),
+        )
+        self.assertEqual(_developer_messages(context), [INTERRUPTED_PROMPT])
+        self.assertEqual(inferences, 2)
+
+    async def test_muted_user_not_recovered(self):
+        context, inferences = await self._run(
+            [*_bot_speaking_with_async_function_call(), *_empty_turn()],
+            empty_user_turn=self._config(),
+            user_mute_strategies=[MuteAfterUserSpeech()],
         )
         self.assertEqual(_developer_messages(context), [])
         self.assertEqual(inferences, 1)
