@@ -11,10 +11,21 @@ import time
 import unittest
 from unittest.mock import AsyncMock, PropertyMock, call
 
+import websockets
+from fastapi import FastAPI, WebSocket
 from loguru import logger
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from pipecat.frames.frames import Frame, OutputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InputAudioRawFrame,
+    OutputAudioRawFrame,
+    TextFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.websocket.fastapi import (
@@ -24,6 +35,13 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketTransport,
     _WebSocketMessageIterator,
 )
+from pipecat.workers.runner import WorkerRunner
+
+try:
+    import uvicorn
+except ModuleNotFoundError:
+    # uvicorn comes with the `runner` extra.
+    uvicorn = None
 
 
 class TestWebSocketMessageIterator(unittest.IsolatedAsyncioTestCase):
@@ -527,6 +545,193 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(written)
         output._write_audio_sleep.assert_not_awaited()
+
+
+class _RawAudioSerializer(FrameSerializer):
+    """Sends output audio as its raw bytes and reads incoming bytes as input audio."""
+
+    async def serialize(self, frame: Frame) -> str | bytes | None:
+        """Return the audio of an output audio frame, nothing for other frames."""
+        return frame.audio if isinstance(frame, OutputAudioRawFrame) else None
+
+    async def deserialize(self, data: str | bytes) -> Frame | None:
+        """Wrap incoming bytes in an input audio frame."""
+        if isinstance(data, bytes):
+            return InputAudioRawFrame(audio=data, sample_rate=8000, num_channels=1)
+        return None
+
+
+class TestInputReadsAfterEndFrame(unittest.IsolatedAsyncioTestCase):
+    """The input transport keeps reading the WebSocket after the ``EndFrame``.
+
+    The ``EndFrame`` stops the input transport while the output transport may
+    still hold audio to play, and the WebSocket stays open until that audio is
+    out. A telephony peer keeps sending audio during that time. Left unread, it
+    fills the ASGI server's receive queue; the server then stops reading the
+    socket, never sees the replies to its own keepalive pings, and closes the
+    connection with a keepalive ping timeout, so the rest of the bot's audio is
+    lost.
+    """
+
+    SAMPLE_RATE = 8000
+
+    def _audio(self, secs: float) -> OutputAudioRawFrame:
+        return OutputAudioRawFrame(
+            audio=b"\x01\x00" * int(self.SAMPLE_RATE * secs),
+            sample_rate=self.SAMPLE_RATE,
+            num_channels=1,
+        )
+
+    def _make_worker(self, websocket) -> tuple[FastAPIWebsocketTransport, PipelineWorker]:
+        transport = FastAPIWebsocketTransport(
+            websocket,
+            FastAPIWebsocketParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                # No trailing silence, so the bytes sent can be counted.
+                audio_out_end_silence_secs=0,
+                serializer=_RawAudioSerializer(),
+            ),
+        )
+        worker = PipelineWorker(
+            Pipeline([transport.input(), transport.output()]),
+            params=PipelineParams(
+                audio_in_sample_rate=self.SAMPLE_RATE, audio_out_sample_rate=self.SAMPLE_RATE
+            ),
+        )
+        return transport, worker
+
+    @staticmethod
+    async def _run(worker: PipelineWorker):
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        await runner.run()
+
+    def _make_mock_websocket(self):
+        """A connected WebSocket whose peer sends nothing and never disconnects.
+
+        ``mock_ws.reads`` counts the calls to ``receive()`` and
+        ``mock_ws.reading`` tells whether one is waiting for a message.
+        """
+        never = asyncio.Event()
+        mock_ws = AsyncMock()
+        type(mock_ws).client_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        type(mock_ws).application_state = PropertyMock(return_value=WebSocketState.CONNECTED)
+        mock_ws.reads = 0
+        mock_ws.reading = False
+
+        async def receive():
+            mock_ws.reads += 1
+            mock_ws.reading = True
+            try:
+                await never.wait()
+            finally:
+                mock_ws.reading = False
+
+        mock_ws.receive = receive
+        return mock_ws
+
+    @unittest.skipIf(uvicorn is None, "uvicorn (the `runner` extra) is not installed")
+    async def test_audio_outlasting_the_keepalive_reaches_a_peer_that_keeps_sending(self):
+        """Audio queued with the ``EndFrame`` arrives in full, past the server's keepalive.
+
+        A real uvicorn server runs the transport and a real WebSocket client
+        stands in for a telephony media stream. The keepalive is shortened from
+        uvicorn's default of 20 seconds to 0.5, so audio of 2.4 seconds outlasts
+        it. Without the read after the ``EndFrame`` the server closes the
+        connection with code 1011 (keepalive ping timeout) about a second in
+        and the client receives less than half of the audio.
+        """
+        keepalive_secs = 0.5
+        audio = self._audio(2.4)
+
+        app = FastAPI()
+
+        @app.websocket("/ws")
+        async def endpoint(websocket: WebSocket):
+            await websocket.accept()
+            _, worker = self._make_worker(websocket)
+            # The bot's last words and the end of the session arrive together.
+            await worker.queue_frames([audio, EndFrame()])
+            await self._run(worker)
+
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=0,
+                log_level="error",
+                ws_ping_interval=keepalive_secs,
+                ws_ping_timeout=keepalive_secs,
+            )
+        )
+        serving = asyncio.create_task(server.serve())
+        while not server.started:
+            await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        received = 0
+        try:
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws", ping_interval=None) as peer:
+
+                async def keep_sending():
+                    # A telephony peer sends about 50 messages a second; faster
+                    # here, to fill the server's receive queue sooner.
+                    while True:
+                        await peer.send(b"\x00" * 160)
+                        await asyncio.sleep(0.005)
+
+                sending = asyncio.create_task(keep_sending())
+                try:
+                    async for message in peer:
+                        received += len(message)
+                except websockets.ConnectionClosed:
+                    pass
+                finally:
+                    sending.cancel()
+                close_code = peer.close_code
+        finally:
+            server.should_exit = True
+            await serving
+
+        self.assertEqual(close_code, 1000)
+        self.assertEqual(received, len(audio.audio))
+
+    async def test_cancel_stops_the_read_after_end_frame(self):
+        """A ``CancelFrame`` stops the read at once, while audio is still playing."""
+        mock_ws = self._make_mock_websocket()
+        transport, worker = self._make_worker(mock_ws)
+        await worker.queue_frames([self._audio(10), EndFrame()])
+        running = asyncio.create_task(self._run(worker))
+
+        try:
+            # The first read is the receive loop's, which the EndFrame stops.
+            # The second is the read that goes on while the audio plays.
+            async with asyncio.timeout(2):
+                while not (mock_ws.reads == 2 and mock_ws.reading):
+                    await asyncio.sleep(0.01)
+        finally:
+            # A CancelFrame queued on the worker would wait behind the EndFrame.
+            await transport.input().queue_frame(CancelFrame())
+            await asyncio.wait_for(running, timeout=2)
+
+        self.assertFalse(mock_ws.reading)
+        self.assertEqual(mock_ws.reads, 2)
+
+    async def test_read_after_end_frame_ends_with_the_pipeline(self):
+        """Once the output transport has closed the WebSocket, nothing is left reading."""
+        mock_ws = self._make_mock_websocket()
+        _, worker = self._make_worker(mock_ws)
+        await worker.queue_frames([self._audio(0.2), EndFrame()])
+
+        await asyncio.wait_for(self._run(worker), timeout=5)
+
+        mock_ws.close.assert_awaited_once()
+        self.assertFalse(mock_ws.reading)
+        self.assertEqual(
+            sum(len(call.args[0]) for call in mock_ws.send_bytes.await_args_list),
+            int(self.SAMPLE_RATE * 0.2) * 2,
+        )
 
 
 if __name__ == "__main__":
