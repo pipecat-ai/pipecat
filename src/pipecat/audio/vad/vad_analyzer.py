@@ -231,19 +231,24 @@ class VADAnalyzer(ABC):
                     case VADState.STOPPING:
                         self._vad_stopping_count += 1
 
-        if (
-            self._vad_state == VADState.STARTING
-            and self._vad_starting_count >= self._vad_start_frames
-        ):
-            self._vad_state = VADState.SPEAKING
-            self._vad_starting_count = 0
+            # Return confirmed transitions before consuming later windows in
+            # the same input buffer. The remainder stays buffered for the next
+            # audio frame, so callers can observe both sides of a short turn.
+            if (
+                self._vad_state == VADState.STARTING
+                and self._vad_starting_count >= self._vad_start_frames
+            ):
+                self._vad_state = VADState.SPEAKING
+                self._vad_starting_count = 0
+                break
 
-        if (
-            self._vad_state == VADState.STOPPING
-            and self._vad_stopping_count >= self._vad_stop_frames
-        ):
-            self._vad_state = VADState.QUIET
-            self._vad_stopping_count = 0
+            if (
+                self._vad_state == VADState.STOPPING
+                and self._vad_stopping_count >= self._vad_stop_frames
+            ):
+                self._vad_state = VADState.QUIET
+                self._vad_stopping_count = 0
+                break
 
         return self._vad_state
 
