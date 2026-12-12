@@ -50,11 +50,11 @@ class ResembleAITTSSettings(TTSSettings):
 
 
 class ResembleAITTSService(WebsocketTTSService):
-    """Resemble AI TTS service with WebSocket streaming and word timestamps.
+    """Resemble AI TTS service with WebSocket streaming.
 
-    Provides text-to-speech using Resemble AI's streaming WebSocket API.
-    Supports word-level timestamps and audio context management for handling
-    multiple simultaneous synthesis requests with proper interruption support.
+    Provides text-to-speech using Resemble AI's streaming WebSocket API, with
+    audio context management for handling multiple simultaneous synthesis
+    requests with proper interruption support.
     """
 
     Settings = ResembleAITTSSettings
@@ -357,21 +357,11 @@ class ResembleAITTSService(WebsocketTTSService):
                     )
                     await self.append_to_audio_context(context_id, frame)
 
-                # Process timestamps if available
-                timestamps = msg.get("audio_timestamps", {})
-                if timestamps:
-                    graph_chars = timestamps.get("graph_chars", [])
-                    graph_times = timestamps.get("graph_times", [])
-
-                    # Convert graph_times (start, end pairs) to word timestamps
-                    word_times = []
-                    for char, times in zip(graph_chars, graph_times):
-                        if times and len(times) >= 2:
-                            start_time = times[0]
-                            word_times.append((char, start_time))
-
-                    if word_times:
-                        await self.add_word_timestamps(word_times, context_id)
+                # "audio_timestamps" are per character ("graph_chars"), not per
+                # word, and this service pushes each sentence's text itself
+                # (push_text_frames), so they are not turned into word
+                # timestamps: that would add the text to the context a second
+                # time, one character per word.
 
             elif msg_type == "audio_end":
                 await self.stop_ttfb_metrics()
