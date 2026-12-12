@@ -1128,6 +1128,31 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.sent, [("append", ["42"], None)])
 
+    async def test_a_function_call_result_a_context_only_update_adds_is_not_sent(self):
+        # Restoring a saved history that holds a function call, on a service that can't
+        # remove the messages the update replaces: the provider never made the call, so it
+        # mustn't get the result at the next context frame. Nova Sonic closes its stream on
+        # a result for a call it doesn't know.
+        async def settle_function_call(context_sync, tool_call_id, result):
+            self.sent.append(("settle", tool_call_id))
+
+        self.context_sync.add_event_handler("on_settle_function_call", settle_function_call)
+        await self._set_up()
+        call = {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ],
+        }
+        update = await self._update([call, _tool_result("call_1", "42")])
+        self.context.apply_realtime_patch(update.realtime_patch)
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
+
+        await self.context_sync.handle_context(self.context, FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.sent, [])
+
     async def test_an_appended_message_the_service_made_no_item_for_can_be_removed(self):
         await self._set_up(deletes_items=True)
         note = _message("C", role="developer")
@@ -1336,6 +1361,35 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
         (warning,) = self.warnings
         self.assertIn("changes the context only", warning)
         self.assertIn("can't add an assistant message", warning)
+
+    async def test_a_function_call_result_a_context_only_append_adds_is_not_sent(self):
+        # The append holds a function call the provider never made, and the provider can't
+        # take its assistant message. The call's result mustn't reach the provider at the
+        # next context frame: Nova Sonic closes its stream on a result for a call it
+        # doesn't know.
+        settled: list[str] = []
+
+        async def settle_function_call(context_sync, tool_call_id, result):
+            settled.append(tool_call_id)
+
+        self.context_sync.add_event_handler("on_settle_function_call", settle_function_call)
+        await self._set_up()
+        call = {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ],
+        }
+        append = LLMMessagesAppendFrame(messages=[call, _tool_result("call_1", "42")])
+        await self.context_sync.handle_messages_append(append)
+        self.context.apply_realtime_patch(append.realtime_patch)
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
+
+        await self.context_sync.handle_context(self.context, FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.sent, [])
+        self.assertEqual(settled, [])
 
     async def test_an_append_with_an_assistant_message_among_others_sends_none_of_them(self):
         await self._set_up()

@@ -1349,6 +1349,34 @@ class TestNovaSonicContextEdits(unittest.IsolatedAsyncioTestCase):
         (sent,) = self.service.send_text.call_args_list
         self.assertEqual(sent.args[:2], ("The user is in Lisbon.", "USER"))
 
+    async def test_a_function_call_result_a_context_only_edit_adds_is_not_sent(self):
+        # A transform adds a function call and its result, which Nova Sonic can't take: the
+        # edit changes the context only. Nova never made the call, and closes its stream
+        # ("Not expecting a tool result") if the result is sent at the next context frame.
+        question = {"role": "user", "content": "What's the weather?"}
+        context = LLMContext([question])
+        await self._start_session(context)
+        self.service._send_tool_result = AsyncMock()
+        call = {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+            ],
+        }
+        result = {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+
+        frame = LLMMessagesTransformFrame(transform=lambda messages: [*messages, call, result])
+        await self._process(frame)
+        context.apply_realtime_patch(frame.realtime_patch)
+        await self.service.process_frame(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual(len([w for w in self.warnings if "changes the context only" in w]), 1)
+        self.service._send_tool_result.assert_not_awaited()
+
     async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
         question = {"role": "user", "content": "What's the weather?"}
         await self._start_session(LLMContext([question]))

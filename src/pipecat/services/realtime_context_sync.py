@@ -496,6 +496,7 @@ class RealtimeContextSync(BaseObject):
             self._check_provider_takes(frame.messages)
         except _ConversationEditError as e:
             self._warn_context_only(frame, e)
+            await self._settle_context_only_function_calls(frame.messages)
         else:
             await self._append_messages(frame.messages, frame.run_llm)
         self._has_unanswered_content = True
@@ -707,9 +708,11 @@ class RealtimeContextSync(BaseObject):
             self._warn_context_only(frame, e)
             # The context gets the messages the patch adds, and the provider
             # doesn't.
-            self._messages_without_provider_item.extend(
+            added_messages = [
                 message for insertion in patch.insertions for message in insertion.messages
-            )
+            ]
+            self._messages_without_provider_item.extend(added_messages)
+            await self._settle_context_only_function_calls(added_messages)
             return
         finally:
             # The context loses the patch's removals either way.
@@ -750,6 +753,23 @@ class RealtimeContextSync(BaseObject):
         if self._conversation_set_up:
             self._note_messages_without_provider_item(messages)
             await self._settle_function_calls_in(messages, send=False)
+
+    async def _settle_context_only_function_calls(self, messages: list[LLMContextMessage]):
+        """Settle, sending nothing, the function calls that context-only messages hold a result for.
+
+        A function call result among messages that reached the context only
+        answers a call the provider never made. An example is a saved history
+        with a function call in it that an ``LLMMessagesUpdateFrame``
+        restores, on a service that can't remove the messages the update
+        replaces. Left unsettled, the result would be found in the context by
+        :meth:`settle_context_function_calls` at the next context frame and
+        sent, and Nova Sonic closes its stream on a result for a call it
+        doesn't know.
+
+        Args:
+            messages: The messages a frame added to the context only.
+        """
+        await self._settle_function_calls_in(messages, send=False)
 
     def _note_messages_without_provider_item(self, messages: list[LLMContextMessage]):
         """Note which of the messages the service has just handled it recorded no item for."""
