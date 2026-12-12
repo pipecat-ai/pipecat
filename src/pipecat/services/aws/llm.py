@@ -64,6 +64,18 @@ except ModuleNotFoundError as e:
     raise ImportError(f"Missing module: {e}") from e
 
 
+def _bedrock_model_name(model: str) -> str:
+    """The model name a Bedrock model id refers to.
+
+    ``us.anthropic.claude-opus-5-5``, ``anthropic.claude-haiku-4-5-20251001-v1:0``
+    and a foundation-model ARN ending in ``anthropic.claude-opus-5-5`` name
+    ``claude-opus-5-5`` and ``claude-haiku-4-5``.
+    """
+    name = model.lower().rsplit("/", 1)[-1].rsplit(".", 1)[-1]
+    name = re.sub(r"-v\d+(:\d+)?$", "", name)
+    return re.sub(r"-\d{8}$", "", name)
+
+
 @dataclass
 class AWSBedrockLLMSettings(LLMSettings):
     """Settings for AWSBedrockLLMService.
@@ -266,6 +278,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
         self._retry_timeout_secs = retry_timeout_secs
         self._retry_on_timeout = retry_on_timeout
+        self._warned_forced_tool_choice: set[str] = set()
 
         logger.info(f"Using AWS Bedrock model: {self._settings.model}")
         if self._settings.system_instruction:
@@ -424,6 +437,72 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             }
         }
 
+    # Models that reject a forced tool choice: Converse's toolChoice "any" or
+    # "tool" fails with 'tool_choice: type "tool" and "any" are not supported
+    # for this model.' This is a property of the model, not of its thinking
+    # settings. Listed by exact name, see:
+    # https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use
+    _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS = frozenset(
+        {
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-mythos-5-2",
+            "claude-mythos-5-1",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+        }
+    )
+
+    def _converse_tool_choice(self, tool_choice: Any) -> dict[str, Any] | None:
+        """Translate the context's ``tool_choice`` into Converse's ``toolChoice``.
+
+        "required" becomes ``{"any": {}}`` and a named function becomes
+        ``{"tool": {...}}``. A model in ``_FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS``,
+        or a request with extended thinking enabled in
+        ``additional_model_request_fields``, gets ``{"auto": {}}`` instead, with
+        a warning, since Bedrock would reject the request. "none" has no
+        Converse equivalent and is handled by not offering the tools at all.
+
+        Args:
+            tool_choice: The context's tool choice.
+
+        Returns:
+            The ``toolChoice`` to send, or None to send none.
+        """
+        if tool_choice == "auto":
+            return {"auto": {}}
+        if tool_choice == "required":
+            forced = {"any": {}}
+        elif isinstance(tool_choice, dict) and "function" in tool_choice:
+            forced = {"tool": {"name": tool_choice["function"]["name"]}}
+        else:
+            return None
+
+        model = assert_given(self._settings.model) or ""
+        if _bedrock_model_name(model) in self._FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS:
+            reason = f"{model} does not support a forced tool choice"
+        elif self._thinking_enabled():
+            # Claude rejects a forced tool choice while extended thinking is on:
+            # "Thinking may not be enabled when tool_choice forces tool use."
+            reason = (
+                f"extended thinking is enabled for {model}, which rules out a forced tool choice"
+            )
+        else:
+            return forced
+        if reason not in self._warned_forced_tool_choice:
+            self._warned_forced_tool_choice.add(reason)
+            logger.warning(
+                f"{self}: {reason}, so tool_choice={tool_choice!r} is sent as auto "
+                "and the model may answer without calling a tool"
+            )
+        return {"auto": {}}
+
+    def _thinking_enabled(self) -> bool:
+        """Whether ``additional_model_request_fields`` turns on extended thinking."""
+        fields = self._settings.additional_model_request_fields
+        thinking = fields.get("thinking") if isinstance(fields, dict) else None
+        return isinstance(thinking, dict) and thinking.get("type", "disabled") != "disabled"
+
     # Claude models known to support assistant message prefilling (a request
     # whose message list ends with an assistant message). Anthropic dropped
     # prefill support starting with the 4.6-generation models, so this is a
@@ -530,6 +609,10 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                 if has_tool_content:
                     break
 
+            # Converse has no "none" tool choice, so "none" offers no tools.
+            if tool_choice == "none":
+                tools = []
+
             # Handle tools: use current tools, or no-op if tool content exists but no current tools
             if has_tool_content and not tools:
                 tools = [self._create_no_op_tool()]
@@ -540,15 +623,9 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
                 # Only add tool_choice if we have real tools (not just no-op)
                 if not using_noop_tool and tool_choice:
-                    if tool_choice == "auto":
-                        tool_config["toolChoice"] = {"auto": {}}
-                    elif tool_choice == "none":
-                        # Skip adding toolChoice for "none"
-                        pass
-                    elif isinstance(tool_choice, dict) and "function" in tool_choice:
-                        tool_config["toolChoice"] = {
-                            "tool": {"name": tool_choice["function"]["name"]}
-                        }
+                    converse_tool_choice = self._converse_tool_choice(tool_choice)
+                    if converse_tool_choice:
+                        tool_config["toolChoice"] = converse_tool_choice
 
                 request_params["toolConfig"] = tool_config
 
