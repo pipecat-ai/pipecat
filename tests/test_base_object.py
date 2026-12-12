@@ -86,3 +86,31 @@ class TestBaseObjectEventHandlers(unittest.IsolatedAsyncioTestCase):
 
     async def test_task_handlers_overlap_by_default(self):
         self.assertEqual(await self._calls_while_running("on_task_event"), 2)
+
+    async def test_handler_object_with_async_call_runs(self):
+        events = _Events()
+        calls = []
+
+        class Handler:
+            async def __call__(self, obj):
+                calls.append("handler")
+
+        events.add_event_handler("on_sync_event", Handler())
+
+        await events._call_event_handler("on_sync_event")
+        self.assertEqual(calls, ["handler"])
+
+    async def test_sync_handler_returning_a_coroutine_runs(self):
+        events = _Events()
+        calls = []
+
+        async def handler(obj):
+            calls.append("handler")
+
+        def wrapper(obj):
+            return handler(obj)
+
+        events.add_event_handler("on_sync_event", wrapper)
+
+        await events._call_event_handler("on_sync_event")
+        self.assertEqual(calls, ["handler"])
