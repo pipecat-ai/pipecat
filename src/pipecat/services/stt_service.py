@@ -1169,6 +1169,7 @@ class SegmentedSTTService(STTService):
         self._wave = None
         self._speech_buffer = SpeechSegmentBuffer()
         self._segment_resampler = create_file_resampler()
+        self._input_resampler_rate: int | None = None
         # Numbers the user's speech segments, so a transcript can tell whether
         # its segment is still the latest.
         self._segment_count = 0
@@ -1400,6 +1401,16 @@ class SegmentedSTTService(STTService):
 
         if not frame.audio:
             return
+
+        # A stream resampler converts from one rate, so audio arriving at
+        # another rate starts a new resampler.
+        if frame.sample_rate != self.send_sample_rate:
+            if (
+                self._input_resampler_rate is not None
+                and frame.sample_rate != self._input_resampler_rate
+            ):
+                self._send_resampler = create_stream_resampler()
+            self._input_resampler_rate = frame.sample_rate
 
         audio = await self._resample_audio_frame(frame)
         if not audio:

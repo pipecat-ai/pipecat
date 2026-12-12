@@ -511,3 +511,43 @@ async def test_input_audio_is_resampled_before_segment_sample_rate_conversion():
     assert len(service.captured) == 1
     out_duration = len(service.captured[0]) / (target_segment_rate * 2)
     assert out_duration == pytest.approx(duration_secs, abs=0.05)
+
+
+@pytest.mark.asyncio
+async def test_segmented_stt_accepts_two_input_rates():
+    service = _make_capturing_service(trailing_silence_secs=0)
+    frames = []
+    for rate in (48000, 8000):
+        frames.extend(
+            [
+                VADUserStartedSpeakingFrame(),
+                *_sine_wave_frames(sample_rate=rate, duration_secs=0.2),
+                VADUserStoppedSpeakingFrame(),
+            ]
+        )
+
+    await run_test(service, frames_to_send=frames)
+
+    assert len(service.captured) == 2
+    durations = [len(_wav_frames(wav)) / (2 * SAMPLE_RATE) for wav in service.captured]
+    assert durations == pytest.approx([0.2, 0.2], abs=0.03)
+
+
+@pytest.mark.asyncio
+async def test_segmented_stt_accepts_rate_change_across_native_rate():
+    service = _make_capturing_service(trailing_silence_secs=0)
+    frames = []
+    for rate in (48000, SAMPLE_RATE, 8000):
+        frames.extend(
+            [
+                VADUserStartedSpeakingFrame(),
+                *_sine_wave_frames(sample_rate=rate, duration_secs=0.2),
+                VADUserStoppedSpeakingFrame(),
+            ]
+        )
+
+    await run_test(service, frames_to_send=frames)
+
+    assert len(service.captured) == 3
+    durations = [len(_wav_frames(wav)) / (2 * SAMPLE_RATE) for wav in service.captured]
+    assert durations == pytest.approx([0.2, 0.2, 0.2], abs=0.03)
