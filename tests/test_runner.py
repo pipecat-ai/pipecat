@@ -72,6 +72,41 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(runner_started.is_set())
 
+    async def test_auto_end_waits_for_roots_that_have_not_started(self):
+        """A root that finishes during startup leaves pending roots running."""
+
+        class ImmediateWorker(BaseWorker):
+            async def run(self, params):
+                await self.start()
+                await self.stop()
+
+        class WaitingWorker(StubTask):
+            async def run(self, params):
+                self._finished_event.clear()
+                await super().run(params)
+
+            async def _handle_worker_end(self, message):
+                terminal_messages.append("end")
+                await super()._handle_worker_end(message)
+
+            async def _handle_worker_cancel(self, message):
+                terminal_messages.append("cancel")
+                await super()._handle_worker_cancel(message)
+
+        terminal_messages = []
+        runner = WorkerRunner(handle_sigint=False)
+        waiting = WaitingWorker("waiting")
+        await runner.add_workers(ImmediateWorker("immediate"), waiting)
+
+        @runner.event_handler("on_ready")
+        async def on_ready(runner):
+            await runner.bus.send(BusEndWorkerMessage(source=runner.name, target=waiting.name))
+
+        for _ in range(2):
+            await asyncio.wait_for(runner.run(), timeout=5.0)
+
+        self.assertEqual(terminal_messages, ["end", "end"])
+
     async def test_end_is_idempotent(self):
         """end() is idempotent — subsequent calls are no-ops."""
         runner = WorkerRunner(handle_sigint=False)
