@@ -1,8 +1,8 @@
 # Getting Started — Building Pipecat Bots with a Coding Agent
 
-**This file is for you**: how to drive your coding agent well. The other
-files here (`AGENTS.md`, `CLAUDE.md`) are the agent's guide, instructing
-it how to write, run, and test Pipecat code.
+**This file is for you**: how to drive your coding agent well. `AGENTS.md`
+is the agent's guide, instructing it how to write, run, and test Pipecat
+code.
 
 ## The Context Hub
 
