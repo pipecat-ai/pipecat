@@ -409,6 +409,48 @@ async def test_flux_tts_late_speech_interrupted_corrects_only_the_interrupted_tu
 
 
 @pytest.mark.asyncio
+async def test_flux_tts_wait_for_spoken_text_until_context_corrected():
+    """A text-triggered turn can wait until the context holds only the words played."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    context = LLMContext([{"role": "assistant", "content": "Hello from Flux. Another sentence."}])
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+    ):
+        await tts_service.push_frame(TTSTextFrame("Hello from Flux.", "sentence", context_id="a"))
+        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="a"))
+        clock.return_value = 10.5
+        await tts_service.on_audio_context_interrupted("a")
+        waiter = asyncio.create_task(tts_service.wait_for_spoken_text())
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello "}
+        )
+        await asyncio.sleep(0.01)
+        assert not waiter.done()
+        context.transform_messages(push.call_args.args[0].transform)
+        assert await waiter
+        assert context.messages == [{"role": "assistant", "content": "Hello"}]
+
+        # An Interrupt Flux ignores settles at once; one it never answers times out.
+        await tts_service.push_frame(TTSTextFrame("Second turn.", "sentence", context_id="b"))
+        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="b"))
+        clock.return_value = 11.5
+        await tts_service.on_audio_context_interrupted("b")
+        await tts_service._handle_message({"type": "Warning", "code": "NO_ACTIVE_SPEECH"})
+        assert await tts_service.wait_for_spoken_text(timeout=0.01)
+        await tts_service.push_frame(TTSTextFrame("Third turn.", "sentence", context_id="c"))
+        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="c"))
+        clock.return_value = 12.5
+        await tts_service.on_audio_context_interrupted("c")
+        assert not await tts_service.wait_for_spoken_text(timeout=0.01)
+        assert await tts_service.wait_for_spoken_text(timeout=0.01)
+
+
+@pytest.mark.asyncio
 async def test_flux_tts_interruption_leaves_no_active_audio_context():
     """A barge-in sends Interrupt and leaves no context for in-flight audio.
 
