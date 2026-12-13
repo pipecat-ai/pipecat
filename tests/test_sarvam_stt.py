@@ -2120,6 +2120,39 @@ async def test_legacy_drop_mid_speech_ends_the_speech(monkeypatch):
     assert broadcasted == [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
 
 
+@pytest.mark.asyncio
+async def test_legacy_settings_reconnect_mid_speech_ends_the_speech(monkeypatch):
+    """A settings change mid-speech reconnects, so it ends the speech like a drop does."""
+    handshakes = []
+    start_speech = json.dumps(
+        {"type": "events", "data": {"signal_type": "START_SPEECH", "occured_at": 1.0}}
+    )
+
+    async def endpoint(websocket):
+        handshakes.append(websocket)
+        if len(handshakes) == 1:
+            await websocket.send(start_speech)
+        await websocket.wait_closed()
+
+    broadcasted = []
+    async with serve(endpoint, "127.0.0.1", 0) as server:
+        service = _legacy_service_for(
+            server.sockets[0].getsockname()[1],
+            settings=SarvamSTTService.Settings(model="saaras:v3", vad_signals=True),
+        )
+        monkeypatch.setattr(service, "broadcast_frame", _capture_class(broadcasted))
+        await service.setup(frame_processor_setup(TaskManager()))
+        try:
+            await _wait_for(lambda: service._speech_active)
+            await service._update_settings(SarvamSTTService.Settings(language=Language.EN_IN))
+            await _wait_for(lambda: len(handshakes) == 2 and service._socket_client is not None)
+        finally:
+            await service._disconnect()
+            await service.cleanup()
+
+    assert broadcasted == [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
+
+
 # ---------------------------------------------------------------------------
 # SarvamHttpSTTService (REST)
 # ---------------------------------------------------------------------------

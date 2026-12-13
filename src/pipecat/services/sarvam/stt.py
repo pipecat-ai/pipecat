@@ -582,6 +582,7 @@ class SarvamSTTService(STTService):
         }
         if changed.keys() & reconnect_fields:
             await self._disconnect()
+            await self._end_speech_cut_short()
             await self._connect()
 
         unhandled = {k: v for k, v in changed.items() if k not in reconnect_fields}
