@@ -73,3 +73,6 @@ jobs:
 
       - name: Changelog fragment names
         run: uv run python scripts/check-changelog-fragments.py
+
+      - name: Tests use the public API
+        run: uv run python scripts/check-test-private-access.py
