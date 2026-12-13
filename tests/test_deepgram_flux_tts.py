@@ -379,6 +379,36 @@ async def test_flux_tts_interruption_corrects_assistant_context():
 
 
 @pytest.mark.asyncio
+async def test_flux_tts_late_speech_interrupted_corrects_only_the_interrupted_turn():
+    """A late SpeechInterrupted still corrects the reply after the user's next message, never a newer reply."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    text = TTSTextFrame("Hello from Flux.", text_type="sentence", context_id="turn")
+    audio = TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="turn")
+    interrupted = {"role": "assistant", "content": "Hello from Flux. Another sentence."}
+    user = {"role": "user", "content": "Wait, actually"}
+    newer = {"role": "assistant", "content": "Sure, what would you like?"}
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+    ):
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        clock.return_value = 10.5
+        await tts_service.on_audio_context_interrupted("turn")
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello from "}
+        )
+
+    transform = push.call_args.args[0].transform
+    assert transform([interrupted, user]) == [{**interrupted, "content": "Hello from"}, user]
+    assert transform([interrupted, user, newer]) == [interrupted, user, newer]
+
+
+@pytest.mark.asyncio
 async def test_flux_tts_interruption_leaves_no_active_audio_context():
     """A barge-in sends Interrupt and leaves no context for in-flight audio.
 
