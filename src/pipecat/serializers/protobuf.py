@@ -77,38 +77,38 @@ class ProtobufFrameSerializer(FrameSerializer):
         # these messages, so we disable the filter.
         self._params.ignore_rtvi_messages = False
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serialize a frame to Protocol Buffer binary format.
 
         Args:
             frame: The frame to serialize.
 
         Returns:
-            Serialized frame as bytes, or None if frame type is not serializable.
+            The serialized frame as bytes, or an empty list if the frame type is not
+            serializable.
         """
         # Wrapping this messages as a JSONFrame to send
         serializable: Frame | MessageFrame = frame
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
+                return []
             serializable = MessageFrame(
                 data=json.dumps(frame.message),
             )
 
         proto_frame = frame_protos.Frame()  # type: ignore[attr-defined]
         if type(serializable) not in self.SERIALIZABLE_TYPES:
-            logger.warning(f"Frame type {type(serializable)} is not serializable")
-            return None
+            return []
 
         # ignoring linter errors; we check that type(frame) is in this dict above
         proto_optional_name = self.SERIALIZABLE_TYPES[type(serializable)]  # type: ignore
         proto_attr = getattr(proto_frame, proto_optional_name)
         for field in dataclasses.fields(serializable):  # type: ignore
             value = getattr(serializable, field.name)
-            if value and hasattr(proto_attr, field.name):
+            if value is not None and hasattr(proto_attr, field.name):
                 setattr(proto_attr, field.name, value)
 
-        return proto_frame.SerializeToString()
+        return [proto_frame.SerializeToString()]
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Deserialize Protocol Buffer binary data to a frame.
@@ -138,7 +138,7 @@ class ProtobufFrameSerializer(FrameSerializer):
         # Remove special fields if needed
         id = getattr(args, "id", None)
         name = getattr(args, "name", None)
-        pts = getattr(args, "pts", None)
+        pts = args.pts if "pts" in args_dict and args.HasField("pts") else None
         if "id" in args_dict:
             del args_dict["id"]
         if "name" in args_dict:
@@ -164,7 +164,7 @@ class ProtobufFrameSerializer(FrameSerializer):
             instance.id = id
         if name:
             instance.name = name
-        if pts:
+        if pts is not None:
             instance.pts = pts
 
         return instance

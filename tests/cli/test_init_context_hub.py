@@ -246,7 +246,7 @@ class TestRegistrationOutcomes:
         self._install(monkeypatch, 3)
         _setup_context_hub()
         out = capsys.readouterr().out
-        assert "pipecat context-hub install" in out
+        assert "pipecat context-hub install --print-config" in out
         assert "Registered" not in out
 
     def test_a_rejected_registration_is_surfaced(self, monkeypatch, capsys):
@@ -258,6 +258,7 @@ class TestRegistrationOutcomes:
         out = capsys.readouterr().out
         assert "Could not register" in out
         assert "boom" in out
+        assert "pipecat context-hub install --no-refresh" in out
 
 
 class TestFailureIsNeverFatal:
@@ -273,4 +274,4 @@ class TestFailureIsNeverFatal:
         result = runner.invoke(app, ["init", "."])
         assert result.exit_code == 0, result.output
         assert (tmp_path / "AGENTS.md").exists()
-        assert "pipecat context-hub install" in result.output
+        assert "pipecat context-hub install --no-refresh" in result.output

@@ -10,6 +10,7 @@ import io
 import json
 import math
 import os
+import re
 import ssl
 import struct
 import wave
@@ -121,6 +122,7 @@ class TestGoogleDecisionsClient:
         def handler(request: httpx.Request) -> httpx.Response:
             seen["url"] = str(request.url)
             seen["key"] = request.headers["x-goog-api-key"]
+            seen["api_client"] = request.headers["x-goog-api-client"]
             seen["body"] = json.loads(request.content)
             return _reply(_noul(0.9))
 
@@ -133,6 +135,7 @@ class TestGoogleDecisionsClient:
         assert (usage.input_tokens, usage.output_tokens) == (12, 0)
         assert seen["url"] == "https://generativelanguage.googleapis.com/v1beta/decisions"
         assert seen["key"] == "key"
+        assert re.search(r"(^| )pipecat/\S+", seen["api_client"])
         assert seen["body"] == {
             "model": "gemini-decision-1",
             "input": "hello",

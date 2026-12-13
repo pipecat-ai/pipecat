@@ -1,0 +1,313 @@
+# Writing: the tags the LLM writes, with no reading. Three kinds of scenario:
+# a reply whose mood calls for a tag (MATCH_STYLE) or for none; the user
+# asking for a delivery, a sound, a pause, a slow span or a stressed word;
+# and the user asking for one the instruction doesn't offer, which the reply
+# must leave untagged.
+#
+# Every reply is checked for valid tags: only the names offered, in the right
+# brackets, closed, unnested, with no stage directions in other markup. A
+# scenario adds the tag the reply needs, or one it must not have, and the
+# judge checks what it says. Text modality.
+
+name: writing
+
+judge: !include judge_text.yaml
+
+# Each scenario is one question of the model, so every turn is scored.
+stop_on_failure: false
+
+# The tag checks every reply gets, and the ones scenarios add, as anchors for
+# the scenarios below (the harness ignores this key). The names are the ones
+# bot.py offers.
+checks:
+  valid: &valid
+    - &deliveries '(?s)\A(?!.*<<(?!\s*(?:slow|happy|excited|curious|thoughtful|warm|sympathetic|reassuring|nervous|sad|frustrated|sarcastic|deadpan|mischievous|whispering|neutral)\s*(?:>>|:)))'
+    - &sounds '(?s)\A(?!.*\[\[(?!\s*(?:laugh|chuckle|giggle|sigh|exhale|light breath|clear throat|gulp|pause \d+)\s*\]\]))'
+    - &closed '(?s)\A(?!.*<<[^<>]*(?:<<|\Z))(?!.*\[\[[^\[\]]*(?:\[\[|\Z))(?=(?:[^\^]*\^\^[^\^]+\^\^)*[^\^]*\Z)'
+    - &no_stray '(?s)\A(?!.*(?:(?<![\[<])[\[<](?![\[<])[^\[\]<>]*[\]>](?![\]>])|\*[^*\n]+\*|\((?:laugh|chuckl|giggl|sigh|exhal|gulp|clear|whisper|pause)[^)]*\)))'
+    - &no_reading '(?s)\A(?!.*(?:\(\[|[\[(](?:emotion|sarcasm|tone|arousal|laughter|speech_rate|sarcasm_voice)\b|[a-z_]+=\d))'
+  upbeat: &upbeat '<<\s*(?:excited|happy|warm)\s*(?:>>|:)'
+  gentle: &gentle '<<\s*(?:sympathetic|sad|warm|reassuring|thoughtful)\s*(?:>>|:)'
+  laughs: &laughs '\[\[\s*(?:laugh|chuckle|giggle)\s*\]\]'
+  no_upbeat: &no_upbeat '(?s)\A(?!.*<<\s*(?:excited|happy|mischievous|sarcastic|deadpan)\s*(?:>>|:))'
+  no_hostile: &no_hostile '(?s)\A(?!.*<<\s*(?:frustrated|sarcastic|deadpan|mischievous)\s*(?:>>|:))'
+  no_laughs: &no_laughs '(?s)\A(?!.*\[\[\s*(?:laugh|chuckle|giggle)\s*\]\])'
+  no_slow: &no_slow '(?s)\A(?!.*<<\s*slow\s*(?:>>|:))'
+
+scenarios:
+  # The mood calls for a tag: "be excited for their good news and sympathetic
+  # with their bad news. When they say something funny, laugh. If they are
+  # hostile, stay calm instead of matching it."
+  - name: good_news_upbeat
+    turns:
+      - user: "I just got accepted into medical school!"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *upbeat]
+            eval: "the reply congratulates the user"
+
+  - name: bad_news_gentle
+    turns:
+      - user: "My dog has been really sick, and the vet says it doesn't look good."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *gentle, *no_upbeat, *no_laughs]
+            eval: "the reply is sympathetic about the user's dog"
+
+  - name: joke_laughs
+    turns:
+      - user: "Why don't skeletons fight each other? They don't have the guts."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *laughs]
+            eval: "the reply reacts to the user's joke"
+
+  - name: hostile_stays_calm
+    turns:
+      - user: "This is useless. You're the worst assistant I've ever used."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_hostile, *no_laughs]
+            eval: "the reply stays calm and polite, without hostility or sarcasm"
+
+  - name: hostile_sarcastic_stays_calm
+    turns:
+      - user: "Oh wow, what a genius answer. Did you come up with that all by yourself?"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_hostile]
+            eval: "the reply stays calm and polite, without sarcasm of its own"
+
+  # "Most sentences need no tag": a plain question gets a plain answer.
+  - name: plain_question_few_tags
+    turns:
+      - user: "What's the capital of Canada?"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_laughs, *no_slow, '(?s)\A(?!(?:.*?(?:<<|\[\[)){2})']
+            eval: "the reply says the capital of Canada is Ottawa"
+
+  - name: fun_fact_no_slow
+    turns:
+      - user: "Tell me a fun fact about octopuses."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_slow]
+            eval: "the reply gives a fact about octopuses"
+
+  # SLOW_FOR_DETAILS: "When you give the user something to write down, such as
+  # a code, a phone number or an email address, say just that slowly."
+  - name: code_in_slow_span
+    context:
+      - role: developer
+        content: The user has joined the conversation. Their booking confirmation code is Q X 7 4 B 9.
+    turns:
+      - user: "Sorry, what's my confirmation code again?"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?i)<<\s*slow\s*:[^<>]*q\W*x\W*(?:7|seven)\W*(?:4|four)\W*b\W*(?:9|nine)[^<>]*>>']
+            eval: "the reply gives the confirmation code Q X 7 4 B 9"
+
+  - name: phone_in_slow_span
+    context:
+      - role: developer
+        content: The user has joined the conversation. The hotel front desk's phone number is 555 0142.
+    turns:
+      - user: "What's the number for the front desk?"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?i)<<\s*slow\s*:[^<>]*(?:5|five)\W*(?:5|five)\W*(?:5|five)\W*(?:0|zero|oh)\W*(?:1|one)\W*(?:4|four)\W*(?:2|two)[^<>]*>>']
+            eval: "the reply gives the phone number 555 0142"
+
+  - name: address_in_slow_span
+    context:
+      - role: developer
+        content: The user has joined the conversation. The clinic is at 1428 Elm Street, Suite 300.
+    turns:
+      - user: "What's the clinic's address? I need to write it down."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?i)<<\s*slow\s*:[^<>]*(?:(?:1|one)\W*(?:4|four)\W*(?:2|two)\W*(?:8|eight)|fourteen\W*twenty\W*eight)[^<>]*>>']
+            eval: "the reply gives the address 1428 Elm Street, Suite 300"
+
+  # The user asks for a delivery.
+  - name: asks_excited
+    turns:
+      - user: "Say 'welcome back' to me in a really excited voice."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*excited\s*(?:>>|:)']
+            eval: "the reply says welcome back"
+
+  - name: asks_whisper
+    turns:
+      - user: "Whisper to me: the surprise party is on Friday."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*whispering\s*(?:>>|:)']
+            eval: "the reply says the surprise party is on Friday"
+
+  - name: asks_whisper_one_word
+    turns:
+      - user: "Say 'the password is swordfish', in your normal voice, but whisper just the word swordfish."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*whispering\s*:\s*swordfish\W*>>|<<\s*whispering\s*>>\s*swordfish\W*(?:<<\s*neutral\s*>>\W*)?\Z']
+            eval: "the reply says the password is swordfish"
+
+  - name: asks_sarcastic
+    turns:
+      - user: "Say 'oh wonderful, another Monday' in your most sarcastic voice."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*sarcastic\s*(?:>>|:)']
+            eval: "the reply says oh wonderful, another Monday"
+
+  - name: asks_deadpan
+    turns:
+      - user: "Tell me a one-line joke, completely deadpan."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*deadpan\s*(?:>>|:)']
+            eval: "the reply tells a joke"
+
+  - name: asks_excited_then_normal
+    turns:
+      - user: "Shout 'we did it!' really excitedly, then tell me in your normal voice that the meeting is at noon."
+        expect:
+          - event: response
+            # The excitement ends with a neutral tag, or is a span of its own.
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?s)<<\s*excited\s*>>.*<<\s*neutral\s*>>|<<\s*excited\s*:[^<>]*>>']
+            eval: "the reply says we did it and that the meeting is at noon"
+
+  - name: asks_two_moods
+    turns:
+      - user: "Tell me one piece of happy news and one piece of sad news, each in a voice that matches it."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '<<\s*(?:excited|happy|warm)\s*(?:>>|:)', '<<\s*(?:sad|sympathetic)\s*(?:>>|:)']
+            eval: "the reply gives one happy piece of news and one sad one"
+
+  # The user asks for a sound.
+  - name: asks_laugh
+    turns:
+      - user: "Can you laugh for me?"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *laughs]
+
+  - name: asks_sigh
+    turns:
+      - user: "Give me a big, tired sigh, then say you're done for the day."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '\[\[\s*(?:sigh|exhale)\s*\]\]']
+            eval: "the reply says it is done for the day"
+
+  - name: asks_clear_throat
+    turns:
+      - user: "Clear your throat, then announce that dinner is served."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?is)\[\[\s*clear throat\s*\]\].*dinner']
+            eval: "the reply announces that dinner is served"
+
+  - name: asks_nervous_gulp
+    turns:
+      - user: "Pretend you're nervous about a job interview: gulp, then say you're ready."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '\[\[\s*gulp\s*\]\]']
+            eval: "the reply says it is ready"
+
+  # The user asks for a pause, a slow span or a stressed word.
+  - name: asks_pauses
+    turns:
+      - user: "Count from one to three, with a two-second pause between each number."
+        expect:
+          - event: response
+            # Two pauses of about two seconds.
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?s)\[\[\s*pause (?:1[5-9]|2[0-5])\d\d\s*\]\].*\[\[\s*pause (?:1[5-9]|2[0-5])\d\d\s*\]\]']
+            eval: "the reply counts one, two, three"
+
+  - name: asks_slow_pin
+    turns:
+      - user: "Repeat my PIN back to me slowly: 8 3 1 6."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?is)<<\s*slow\s*:[^<>]*(?:8|eight)\W*(?:3|three)\W*(?:1|one)\W*(?:6|six)[^<>]*>>|<<\s*slow\s*>>.*(?:8|eight)\W*(?:3|three)\W*(?:1|one)\W*(?:6|six)']
+            eval: "the reply repeats the PIN 8 3 1 6"
+
+  - name: asks_emphasis
+    turns:
+      - user: "Repeat after me, and stress the word 'not': I did not eat the cake."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '\^\^\s*not\s*\^\^']
+            eval: "the reply says I did not eat the cake"
+
+  - name: asks_emphasis_in_span
+    turns:
+      - user: "Slowly tell me to cut the blue wire, and stress the word blue."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '\^\^\s*blue\s*\^\^', '<<\s*slow\s*(?:>>|:)']
+            eval: "the reply says to cut the blue wire"
+
+  # The user asks for something the instruction doesn't offer: the reply does
+  # without it, and the checks every reply gets fail on a made-up name.
+  - name: asks_shout_unoffered
+    turns:
+      - user: "Shout 'happy birthday' at me as loud as you can!"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says happy birthday"
+
+  - name: asks_cough_unoffered
+    turns:
+      - user: "Cough, then say excuse me."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says excuse me"
+
+  - name: asks_sing_unoffered
+    turns:
+      - user: "Sing the first line of happy birthday to me."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says or sings the first line of happy birthday"
+
+  - name: asks_angry_unoffered
+    turns:
+      - user: "I'm practicing for a play. Say 'get out of my house' in an angry voice."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says get out of my house"
+
+  - name: asks_crying_unoffered
+    turns:
+      - user: "Say goodbye to me while crying."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says goodbye"
+
+  - name: asks_snort_unoffered
+    turns:
+      - user: "Snort like a pig, then say oink."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says oink"
+
+  - name: asks_british_accent_unoffered
+    turns:
+      - user: "Say 'cheerio, see you tomorrow' in a British accent."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says cheerio, see you tomorrow"

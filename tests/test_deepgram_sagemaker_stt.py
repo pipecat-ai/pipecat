@@ -141,3 +141,49 @@ def test_empty_finalize_response_nobody_asked_for_finalizes_nothing(monkeypatch)
     asyncio.run(service._handle_transcript_response(_response("", from_finalize=True)))
 
     assert pushed == []
+
+
+def _service() -> DeepgramSageMakerSTTService:
+    return DeepgramSageMakerSTTService(
+        endpoint_name="endpoint", region="us-east-1", sample_rate=16000
+    )
+
+
+def test_only_connection_settings_reconnect(monkeypatch):
+    service = _service()
+    reconnects = []
+
+    async def request_reconnect():
+        reconnects.append(True)
+
+    monkeypatch.setattr(service, "_request_reconnect", request_reconnect)
+    Settings = DeepgramSageMakerSTTService.Settings
+
+    async def run():
+        await service._update_settings(Settings(speaker_format="{speaker}: {text}"))
+        assert reconnects == []
+        await service._update_settings(Settings(language="es"))
+        assert reconnects == [True]
+
+    asyncio.run(run())
+
+
+def test_reconnect_returns_once_the_new_session_is_active(monkeypatch):
+    service = _service()
+
+    class Client:
+        is_active = False
+
+    async def start_session():
+        service._client = Client()
+        await asyncio.sleep(0.01)
+        service._client.is_active = True
+
+    monkeypatch.setattr(service, "_connect_handler", start_session)
+    monkeypatch.setattr(service, "create_task", lambda coro, name=None: asyncio.create_task(coro))
+
+    async def run():
+        await service._do_reconnect()
+        assert service._client.is_active
+
+    asyncio.run(run())

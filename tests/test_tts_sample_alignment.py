@@ -28,7 +28,7 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 from pipecat.pipeline.worker import PipelineParams
-from pipecat.services.tts_service import TTSService
+from pipecat.services.tts_service import TextAggregationMode, TTSService
 from pipecat.tests.utils import SleepFrame, run_test
 
 _SAMPLE_RATE = 16000
@@ -130,16 +130,21 @@ async def test_trailing_partial_sample_is_padded_at_end_of_context():
 
 @pytest.mark.asyncio
 async def test_context_timeout_drops_partial_sample():
-    # The response stalls mid-sample until its audio context times out.
-    service = MockTTSService([_PCM[:1023]], delay_s=0.3, stop_frame_timeout_s=0.1)
+    # A request ends mid-sample and the turn stalls until its audio context times out.
+    service = MockTTSService(
+        [_PCM[:1023]],
+        stop_frame_timeout_s=0.1,
+        text_aggregation_mode=TextAggregationMode.TOKEN,
+    )
 
     await run_test(
         service,
         frames_to_send=[
             LLMFullResponseStartFrame(),
             TextFrame("Hello."),
+            SleepFrame(sleep=0.3),
             LLMFullResponseEndFrame(),
-            SleepFrame(sleep=0.5),
+            SleepFrame(sleep=0.2),
         ],
     )
 

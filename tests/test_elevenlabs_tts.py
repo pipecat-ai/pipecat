@@ -6,6 +6,7 @@
 
 """Tests for ElevenLabs TTS alignment handling."""
 
+import base64
 import json
 import unittest
 import unittest.mock
@@ -19,9 +20,16 @@ from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagExpressionAdapter
+from pipecat.clocks.system_clock import SystemClock
 from pipecat.expressive.formatter import ExpressionFormatter
-from pipecat.frames.frames import TTSMetadataFrame, TTSUpdateSettingsFrame
+from pipecat.frames.frames import (
+    TTSAudioRawFrame,
+    TTSMetadataFrame,
+    TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
+)
 from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.elevenlabs.tts import (
     ElevenLabsHttpTTSService,
     ElevenLabsTTSService,
@@ -39,6 +47,7 @@ from pipecat.services.elevenlabs.tts_base import (
     language_to_elevenlabs_language,
 )
 from pipecat.tests.utils import run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 
 _WS_ALIGNMENT_KEYS = ("chars", "charStartTimesMs", "charDurationsMs")
@@ -833,3 +842,69 @@ async def test_http_alignment_is_left_as_is_without_expressive_conversation():
         pass
 
     assert reported == ["Press", "[", "to", "open", "the", "menu", "now."]
+
+
+@pytest.mark.asyncio
+async def test_http_audio_at_unsupported_rate_is_resampled_to_the_pipeline_rate():
+    """ElevenLabs has no pcm_12000, so it synthesizes at 24 kHz. That audio must be
+    labeled 24 kHz so it gets resampled, not played as 12 kHz (at half speed)."""
+    # 0.1s of 24 kHz audio.
+    audio_24k = b"\x00\x00" * 2400
+    requests = []
+
+    class _Session:
+        def post(self, url, json=None, headers=None, params=None):
+            requests.append(params)
+            return _StreamingHttpResponse(
+                [{"audio_base64": base64.b64encode(audio_24k).decode("ascii")}]
+            )
+
+    service = ElevenLabsHttpTTSService(
+        api_key="test-key",
+        aiohttp_session=_Session(),
+        settings=ElevenLabsHttpTTSService.Settings(voice="test-voice"),
+    )
+
+    down, _ = await run_test(
+        service,
+        frames_to_send=[TTSSpeakFrame(text="Hello there.")],
+        pipeline_params=PipelineParams(audio_out_sample_rate=12000),
+    )
+
+    assert requests[0]["output_format"] == "pcm_24000"
+    audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+    assert audio_frames
+    assert all(f.sample_rate == 12000 for f in audio_frames)
+    # 0.1s at 12 kHz is 2400 bytes (plus the resampler's tail); unresampled
+    # 24 kHz audio would be 4800.
+    assert sum(len(f.audio) for f in audio_frames) == pytest.approx(2400, rel=0.1)
+
+
+@pytest.mark.asyncio
+async def test_websocket_audio_at_unsupported_rate_carries_the_synthesis_rate():
+    """The websocket service must label its audio with the rate it asked ElevenLabs
+    for, so the base class resamples it to the pipeline's rate."""
+    service = _make_service()
+    appended = []
+
+    async def _append(context_id, frame):
+        appended.append(frame)
+
+    service.append_to_audio_context = _append
+    setup = FrameProcessorSetup(
+        clock=SystemClock(),
+        task_manager=TaskManager(),
+        pipeline_worker=unittest.mock.MagicMock(),
+        audio_out_sample_rate=12000,
+    )
+    with unittest.mock.patch.object(service, "_connect", unittest.mock.AsyncMock()):
+        await service.setup(setup)
+    await service.create_audio_context("ctx-1")
+    service._websocket = _MessagesWebSocket(
+        [{"contextId": "ctx-1", "audio": base64.b64encode(b"\x00\x00" * 240).decode("ascii")}]
+    )
+
+    await service._receive_messages()
+
+    assert service._output_format == "pcm_24000"
+    assert [f.sample_rate for f in appended if isinstance(f, TTSAudioRawFrame)] == [24000]

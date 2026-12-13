@@ -140,7 +140,7 @@ async def test_stop_flushes_trailing_audio_usage():
             InputAudioRawFrame,
             MetricsFrame,
         ],
-        pipeline_params=PipelineParams(enable_usage_metrics=True),
+        pipeline_params=PipelineParams(enable_metrics=False, enable_usage_metrics=True),
     )
 
     metrics_frame = received_down[-1]

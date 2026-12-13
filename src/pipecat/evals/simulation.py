@@ -104,7 +104,9 @@ Fields:
     (default 30 s), so a bot that never greets, or stops answering, ends the
     run as ``silence`` instead of running out the clock. A run they end has
     not succeeded. A failure of the harness's own pipeline, the persona LLM
-    first among them, ends the run at once as an error.
+    first among them, ends the run at once as an error. Waiting on the
+    persona's LLM is not a lull: a reply it hasn't finished within 60 s ends
+    the run as an error too.
 
 ``runs``
     how many times the suite runs the simulation (default 1). Every run must
@@ -112,6 +114,7 @@ Fields:
     anecdote and three are a check.
 """
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -476,8 +479,8 @@ def _positive_int(data: dict, key: str, default: int, path: Path) -> int:
 
 def _positive_number(data: dict, key: str, default: float, path: Path) -> float:
     value = data.get(key, default)
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{path}: '{key}:' must be a positive number")
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value < math.inf:
+        raise ValueError(f"{path}: '{key}:' must be a finite positive number")
     return float(value)
 
 

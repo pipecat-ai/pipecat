@@ -23,7 +23,9 @@ The sharing model, from the outside in:
 - **One user agent — one registration — per address-of-record.** Cached
   and shared: any number of connections on the same account reuse it, and
   the last of them to disconnect unregisters it, so a closed bot leaves no
-  binding behind at the registrar.
+  binding behind at the registrar. A registered account sends its calls
+  through the registrar too, on the connection the registration keeps
+  alive (see ``registrar`` on :class:`SIPConnection`).
 - **N connections per address-of-record, one call per connection.** A
   connection is a call slot. Each inbound INVITE is routed to the first
   idle connection bound to the account — the claim is synchronous, so
@@ -46,6 +48,7 @@ from typing import Optional
 
 from loguru import logger
 
+from pipecat.transports.sip.media_encryption import SIPMediaEncryption
 from pipecat.utils.base_object import BaseObject
 from pipecat.utils.shared import acquires, releases
 
@@ -56,6 +59,7 @@ try:
         AudioRestarted,
         BaresipError,
         Call,
+        CloseCause,
         Config,
         Event,
         Runtime,
@@ -114,12 +118,9 @@ _STDLIB_LOG_LEVELS = {
     "error": logging.ERROR,
 }
 
-# The exact close reason baresip reports on the leg it transferred away when a
-# REFER (blind or with Replaces) it sent completes — mirrors baresip-python's
-# ``Call._TRANSFER_SUCCESS`` (its own spelling). Distinguishes a transfer from a
-# hangup on the close, so the flag that requests a transfer need not be trusted
-# across the close race.
-_TRANSFER_CLOSE_REASON = "Call transfered"
+# The close reason reported when a call's audio received nothing for
+# ``rtp_timeout`` seconds.
+RTP_TIMEOUT_CLOSE_REASON = "rtp timeout"
 
 # How long a closing connection waits for the registrar to confirm the
 # unregister before giving up on it: a dead registrar must not hold up
@@ -162,6 +163,93 @@ def _normalize_jitter_buffer(mode: str | None, ms: tuple | None) -> tuple[str | 
     return mode or "fixed", (lo, hi)
 
 
+def _validate_sip_port(port: int | None) -> int | None:
+    """Check a ``sip_port``: an integer from 1 to 65535, or None."""
+    if port is None:
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        raise ValueError(f"sip_port must be an integer in 1-65535, got {port!r}")
+    return port
+
+
+def _validate_extra_config(lines: tuple | None) -> tuple:
+    """Check ``extra_config`` lines and return them as a tuple.
+
+    Raises:
+        ValueError: ``lines`` is a bare string, or an entry is not a
+            non-empty single line.
+    """
+    if lines is None:
+        return ()
+    if isinstance(lines, str):
+        raise ValueError("extra_config must be a tuple of lines, not a single string")
+    checked = tuple(lines)
+    for line in checked:
+        if not isinstance(line, str) or not line.strip() or any(c in line for c in "\n\r\0"):
+            raise ValueError(f"extra_config entries must be non-empty single lines, got {line!r}")
+    return checked
+
+
+# Headers the stack writes on every message it sends, with their compact
+# forms. A custom one would sit next to the stack's own, and the far end would
+# read a malformed message.
+_STACK_HEADERS = frozenset(
+    {"via", "from", "to", "call-id", "cseq", "max-forwards", "content-length"}
+    | {"v", "f", "t", "i", "l"}
+)
+
+# The stack's buffer for the custom headers of the message that ends a call,
+# in bytes. The headers are held there as ``"Name: value\r\n"`` lines with a
+# terminator, so their lines must come to less than this.
+_HEADERS_MAX_BYTES = 2048
+
+
+def _validate_header(name, value) -> str:
+    """Check one custom SIP header and return its value as a string.
+
+    Raises:
+        ValueError: A name that is empty, holds a colon, a space or a line
+            break, or is one the stack writes itself; a value that is None,
+            or holds a line break or a NUL.
+    """
+    if not isinstance(name, str) or not name or any(c in name for c in "\r\n: "):
+        raise ValueError(f"invalid SIP header name {name!r}")
+    if name.lower() in _STACK_HEADERS:
+        raise ValueError(f"SIP header {name} is written by the SIP stack and cannot be set")
+    if value is None:
+        raise ValueError(f"SIP header {name}: the value is None")
+    value = str(value)
+    if any(c in value for c in "\r\n\0"):
+        raise ValueError(f"SIP header {name}: the value must be a single line of text")
+    return value
+
+
+def _validate_headers(headers: dict | None) -> dict | None:
+    """Check custom SIP headers and return a copy, or None for no headers.
+
+    Hang-up headers, refusals and transfers all run this check, so their
+    headers are accepted or refused the same way, and headers stored for
+    later (see :meth:`SIPConnection.set_hangup_headers`) fail where they
+    were given and not while the call is being torn down.
+
+    Raises:
+        ValueError: ``headers`` is not a dict, a header fails
+            :func:`_validate_header`, or the headers are too long for the
+            stack to carry.
+    """
+    if not headers:
+        return None
+    if not isinstance(headers, dict):
+        raise ValueError(f"SIP headers must be a dict of names to values, got {headers!r}")
+    checked = {name: _validate_header(name, value) for name, value in headers.items()}
+    size = sum(len(f"{name}: {value}\r\n".encode()) for name, value in checked.items())
+    if size >= _HEADERS_MAX_BYTES:
+        raise ValueError(
+            f"SIP headers must come to less than {_HEADERS_MAX_BYTES} bytes, got {size}"
+        )
+    return checked
+
+
 @dataclass(frozen=True)
 class _RuntimeSettings:
     """Runtime-wide baresip settings, fixed by the first connection.
@@ -172,9 +260,10 @@ class _RuntimeSettings:
     """
 
     net_interface: str | None = None
+    sip_port: int | None = None
     expose_headers: tuple = ()
     max_concurrent_calls: int | None = 2
-    rtp_timeout: int = 0
+    rtp_timeout: int = 30
     instance_id: str | None = None
     video_size: tuple = (640, 480)
     video_fps: float = 30.0
@@ -183,6 +272,7 @@ class _RuntimeSettings:
     sip_trace: bool = False
     jitter_buffer_mode: str | None = None
     jitter_buffer_ms: tuple | None = None
+    extra_config: tuple = ()
 
     def to_config(self) -> Config:
         """These settings as the binding's ``Config`` object.
@@ -202,8 +292,22 @@ class _RuntimeSettings:
             video_bitrate=self.video_bitrate,
             native_log_level=self.native_log_level,
             sip_trace=self.sip_trace,
-            extra_config_text=self._jitter_buffer_config(),
+            extra_config_text=(
+                self._sip_listen_config() + self._jitter_buffer_config() + self._extra_config_text()
+            ),
         )
+
+    def _sip_listen_config(self) -> str:
+        """The SIP port as the stack's own ``sip_listen`` config line.
+
+        ``Config`` has no typed field for it. The stack requires an address
+        in the line but binds the port on each interface it uses (see
+        ``net_interface``), so the address is always ``0.0.0.0``. Unset
+        renders nothing, and the stack binds an ephemeral port.
+        """
+        if self.sip_port is None:
+            return ""
+        return f"sip_listen 0.0.0.0:{self.sip_port}\n"
 
     def _jitter_buffer_config(self) -> str:
         """The receive jitter buffer as the stack's own config lines.
@@ -222,6 +326,15 @@ class _RuntimeSettings:
             lines.append(f"audio_jitter_buffer_ms {lo}-{hi}")
         return "".join(f"{line}\n" for line in lines)
 
+    def _extra_config_text(self) -> str:
+        """The application's own ``extra_config`` lines, one per line.
+
+        They come after the lines this class renders. The stack reads the
+        first line for a setting, so they cannot override a setting the
+        other arguments make. Nothing given renders nothing.
+        """
+        return "".join(f"{line}\n" for line in self.extra_config)
+
     @property
     def stdlib_log_level(self) -> int:
         """The stdlib level for the ``baresip`` logger these settings need.
@@ -232,6 +345,23 @@ class _RuntimeSettings:
         if self.sip_trace:
             return logging.DEBUG
         return _STDLIB_LOG_LEVELS.get(self.native_log_level, logging.WARNING)
+
+
+def _failed(future: asyncio.Future) -> bool:
+    """Whether a finished future ended in an error or a cancellation."""
+    return future.done() and (future.cancelled() or future.exception() is not None)
+
+
+def _consume_exception(future: asyncio.Future):
+    """Mark a background future's error as seen; its awaiters report it."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _cancel_registration(entry: tuple | None):
+    """Cancel an account's registration that nobody is left to wait for."""
+    if entry is not None and not entry[1].done():
+        entry[1].cancel()
 
 
 class _SharedRuntime:
@@ -253,6 +383,7 @@ class _SharedRuntime:
         self._ua_accounts: dict = {}
         self._ua_users: dict = {}
         self._bindings: dict = {}
+        self._registrations: dict = {}
         self._pending_tasks: set = set()
 
     async def acquire(self, settings: _RuntimeSettings) -> Runtime:
@@ -282,10 +413,10 @@ class _SharedRuntime:
                 raise ValueError(
                     "the SIP runtime is already up with different runtime-wide "
                     f"settings ({self._settings!r}); all SIPConnections in a process "
-                    "must agree on net_interface, expose_headers, "
+                    "must agree on net_interface, sip_port, expose_headers, "
                     "max_concurrent_calls, rtp_timeout, instance_id, "
-                    "native_log_level, sip_trace, the jitter buffer, and the "
-                    "video parameters"
+                    "native_log_level, sip_trace, the jitter buffer, extra_config, "
+                    "and the video parameters"
                 )
             self._owners += 1
             return self._runtime
@@ -305,6 +436,9 @@ class _SharedRuntime:
             self._ua_accounts.clear()
             self._ua_users.clear()
             self._bindings.clear()
+            for entry in self._registrations.values():
+                _cancel_registration(entry)
+            self._registrations.clear()
         if runtime is not None:
             await runtime.close()
 
@@ -327,7 +461,8 @@ class _SharedRuntime:
                     f"a user agent for {aor} is already up with different account "
                     "parameters; connections sharing an address-of-record must agree "
                     "on transport, registrar, password, auth_user, audio_codecs, "
-                    "dtmf_mode, and extra_params (only reg_interval may differ)"
+                    "dtmf_mode, media_encryption, and extra_params (only "
+                    "reg_interval may differ)"
                 )
             if aor not in self._uas:
                 ua = await UserAgent.create(self._runtime, account)
@@ -350,13 +485,47 @@ class _SharedRuntime:
                 connections.append(connection)
             return self._uas[aor]
 
+    async def register_ua(self, aor: str, ua: UserAgent):
+        """Register an account's user agent once for all its connections.
+
+        Every register request makes the stack replace the account's
+        registration, and the replaced one is withdrawn with an
+        ``expires=0`` REGISTER for the same contact, which a registrar can
+        apply after the new binding and so remove it. The first connection
+        to need the registration sends it; the others await its outcome.
+        A failed registration is not kept, so a later connection tries
+        again.
+
+        The registration runs in its own task, so a connection cancelled
+        while it waits leaves the registration to the others. The
+        account's last connection cancels a registration still in flight
+        when it unbinds.
+
+        Args:
+            aor: The account's address-of-record.
+            ua: The account's shared user agent, from :meth:`bind_ua`.
+
+        Raises:
+            RegistrationError: The registration failed.
+        """
+        async with self._lock:
+            entry = self._registrations.get(aor)
+            if entry is None or entry[0] is not ua or _failed(entry[1]):
+                registration = asyncio.create_task(ua.register(), name=f"sip-register-{aor}")
+                registration.add_done_callback(_consume_exception)
+                self._registrations[aor] = (ua, registration)
+            else:
+                registration = entry[1]
+        await asyncio.shield(registration)
+
     async def unbind(self, aor: str, connection: "SIPConnection"):
         """Stop routing inbound calls to a connection.
 
         The account's last connection also unregisters the user agent, so
         the registrar stops forwarding calls to a bot that is gone. A
         failed or unanswered unregister is logged and otherwise ignored:
-        the binding expires at the registrar on its own.
+        the binding expires at the registrar on its own. A registration
+        still in flight is cancelled, since nobody is left to wait for it.
         """
         async with self._lock:
             connections = self._bindings.get(aor)
@@ -369,6 +538,7 @@ class _SharedRuntime:
             self._ua_users.pop(aor, None)
             ua = self._uas.pop(aor, None)
             self._ua_accounts.pop(aor, None)
+            _cancel_registration(self._registrations.pop(aor, None))
         if ua is None:
             return
         try:
@@ -397,9 +567,9 @@ class SIPConnection(BaseObject):
     arguments are plain types only — the binding never appears in
     application signatures.
 
-    Runtime-wide arguments (``net_interface``, ``expose_headers``,
+    Runtime-wide arguments (``net_interface``, ``sip_port``, ``expose_headers``,
     ``max_concurrent_calls``, the jitter buffer, the logging parameters,
-    and the video parameters) configure the process-wide SIP stack and are
+    ``extra_config``, and the video parameters) configure the process-wide SIP stack and are
     fixed by the first connection to connect; every later connection must
     pass the same values.
 
@@ -423,6 +593,12 @@ class SIPConnection(BaseObject):
       ``message``.
     - dtmf: the far end pressed a key; receives the binding's DigitEvent
       and the call's session id.
+    - info: the far end sent a SIP INFO request on the call; receives a
+      payload dict with ``sessionId``, ``contentType`` (empty when the
+      request had none) and ``body`` (the raw bytes, exactly as sent). A
+      PBX or contact-center platform uses INFO to pass an application
+      event inside a call; what the body means is between the two sides.
+      DTMF sent as INFO arrives as ``dtmf``, not here.
     - remote_hold: the far end put the call on hold or resumed it;
       receives a payload dict with ``on`` (bool).
     - renegotiated: an established call renegotiated (a mid-call
@@ -492,19 +668,22 @@ class SIPConnection(BaseObject):
         reg_interval: int = 240,
         audio_codecs: tuple | None = None,
         dtmf_mode: str = "rtpevent",
+        media_encryption: SIPMediaEncryption = SIPMediaEncryption.NONE,
         extra_params: tuple | None = None,
         jitter_buffer_mode: str | None = None,
         jitter_buffer_ms: tuple | None = None,
         net_interface: str | None = None,
+        sip_port: int | None = None,
         expose_headers: tuple = (),
         max_concurrent_calls: int | None = 2,
-        rtp_timeout: int = 0,
+        rtp_timeout: int = 30,
         instance_id: str | None = None,
         video_size: tuple = (640, 480),
         video_fps: float = 30.0,
         video_bitrate: int = 1_000_000,
         native_log_level: str = "warning",
         sip_trace: bool = False,
+        extra_config: tuple | None = None,
         route_inbound: bool = True,
         **kwargs,
     ):
@@ -516,9 +695,41 @@ class SIPConnection(BaseObject):
             password: Authentication password; may be empty.
             auth_user: Digest username when the credential store keys it
                 differently from ``user`` (credential-list trunks).
-            transport: SIP transport: "udp", "tcp", or "tls".
-            registrar: Outbound proxy to register through, when that is
-                not the domain itself.
+            transport: SIP transport: "udp", "tcp", or "tls". Over TLS the
+                server's certificate is verified: it has to chain to a
+                trusted CA and name the host connected to, or registration
+                and calls fail. For a server with a private or self-signed
+                certificate, point the ``SIP_CA_FILE`` environment variable
+                at its CA certificate; a server reached by IP address needs
+                a certificate that carries that address.
+            registrar: The server the account registers with and sends
+                every call through, the way a desk phone or softphone
+                does. None (the default) means the account's own domain,
+                ``sip:<domain>;transport=<transport>``; give an address
+                when the server is another host, such as a session border
+                controller in front of the domain. The bot then holds one
+                connection, which the registration refresh keeps alive, so
+                the far end's hang-up reaches it on a long call too.
+
+                Two things follow. The far end sees the registrar's
+                address, not the bot's, so an address-based access list on
+                a trunk has to admit the registrar. And a registrar that
+                does not relay calls to other domains refuses them. To
+                call such a domain directly, use a connection that does
+                not register, addressed at that domain::
+
+                    carrier = SIPConnection(
+                        user="bot", domain="trunk.carrier.example.com", reg_interval=0
+                    )
+
+                It needs an address of its own: a connection on a
+                registered account's address shares that account's
+                route.
+
+                An account that does not register has no registrar: with
+                None its calls go straight to the host in the address
+                dialled. An ``outbound=`` entry in ``extra_params`` names
+                the server itself, and None then adds nothing.
             reg_interval: Seconds between registration refreshes. The
                 stack refreshes at about 90% of the interval, and over
                 TCP or TLS that refresh is the only traffic on the
@@ -535,6 +746,13 @@ class SIPConnection(BaseObject):
             audio_codecs: Codec preference order by stack name; None uses
                 the binding's default.
             dtmf_mode: How DTMF is sent: "rtpevent", "info", or "auto".
+            media_encryption: Whether call media is encrypted, a
+                :class:`~pipecat.transports.sip.media_encryption.SIPMediaEncryption`.
+                ``NONE`` (the default) places unencrypted calls and accepts
+                a received call either way, encrypting it when the caller
+                offers SRTP. ``SRTP`` encrypts every call and refuses a
+                received one that offers none. :attr:`media_encrypted`
+                reports what the active call ended up with.
             extra_params: Extra baresip account parameters, each a
                 ``"key=value"`` string, appended verbatim to the SIP
                 address-of-record — the escape hatch for account directives
@@ -573,17 +791,40 @@ class SIPConnection(BaseObject):
                 host. This is a restriction filter, not a listen address:
                 a value like ``"0.0.0.0"`` matches no real interface and
                 breaks all address selection. Runtime-wide.
+            sip_port: The local SIP port, e.g. ``5060``. The stack binds it
+                on each interface it uses, so ``net_interface`` decides
+                the addresses. UDP and TCP listen on this port. The stack
+                also opens the next port for TLS (``5060`` gives
+                ``5061``), but it has no server certificate, so a TLS
+                connection from a peer fails its handshake there: a fixed
+                port cannot take inbound calls over TLS. None (the
+                default) binds an ephemeral port, which is correct for a
+                registering connection: the registration tells the server
+                where the bot is. Set it for trunk mode (``reg_interval=0``)
+                behind a carrier that routes INVITEs to a fixed
+                ``host:port``. Interface discovery skips loopback, so a
+                test with both ends on one machine also needs
+                ``net_interface="127.0.0.1"``. A fixed port does not cross
+                NAT: the host still needs a public address or a port
+                forward. One process holds the port, so bots that share a
+                host need distinct ports. Runtime-wide.
             expose_headers: SIP header names whose values ride on call
                 events. Runtime-wide.
             max_concurrent_calls: Stack-wide simultaneous-call cap;
                 further inbound INVITEs are refused with 486. None means
                 unlimited. Runtime-wide.
-            rtp_timeout: Seconds without received RTP after which a call
-                is declared dead and closed (close reason
-                ``"rtp stream error"``) — catches peers that vanish
-                without a BYE. Direction-aware: held and send-only
-                streams are not checked. 0 (the default) disables
-                detection. Runtime-wide.
+            rtp_timeout: Seconds without received audio after which a
+                call is declared dead and closed (close reason
+                ``"rtp timeout"``) — catches peers that vanish without a
+                BYE, and a BYE that never arrives because the path it
+                would travel on has gone. Only the audio stream is timed,
+                so video that carries no picture never closes a call, and
+                RTCP counts as well as RTP. The clock starts when the call
+                is established and starts again whenever its media
+                changes, so a hold by either side never trips it; a call
+                that is answered and never receives audio is closed after
+                this many seconds. Defaults to 30; 0 disables detection.
+                Runtime-wide.
             instance_id: A canonical lowercase UUID identifying this
                 endpoint across restarts, carried on registration
                 Contacts as ``+sip.instance`` (RFC 5626): a supporting
@@ -602,6 +843,19 @@ class SIPConnection(BaseObject):
                 the tool for signaling and SDP/media-path debugging. The
                 trace contains call metadata and digest authentication
                 material, so keep it off in production. Runtime-wide.
+            extra_config: Extra lines for the SIP stack's configuration,
+                each a ``"key value"`` string in baresip's own config
+                syntax, appended verbatim after the lines the other
+                arguments produce — the escape hatch for stack settings
+                pipecat does not model. The stack reads the first line for
+                a setting, so a line for one that an argument here already
+                sets is ignored: use the argument. One use is a development server
+                whose TLS certificate cannot be verified:
+                ``("sip_verify_server no",)`` turns verification off for
+                every TLS connection, so never set it for production
+                traffic; a private or self-signed certificate is better
+                served by pointing ``SIP_CA_FILE`` at its CA. None (the
+                default) adds nothing. Runtime-wide.
             route_inbound: Whether the shared inbound dispatcher routes
                 incoming calls to this connection (per-connection, not
                 runtime-wide). A consult/transfer leg sets ``False`` so an
@@ -611,15 +865,18 @@ class SIPConnection(BaseObject):
             **kwargs: Additional arguments passed to the parent.
         """
         super().__init__(**kwargs)
+        media_encryption = SIPMediaEncryption.parse(media_encryption)
         account_args: dict = dict(
             user=user,
             domain=domain,
             password=password,
-            registrar=registrar,
+            registrar=registrar
+            or self._default_registrar(domain, transport, reg_interval, extra_params),
             reg_interval=reg_interval,
             transport=transport,
             dtmf_mode=dtmf_mode,
             auth_user=auth_user,
+            media_encryption=media_encryption.value,
         )
         if audio_codecs is not None:
             account_args["audio_codecs"] = tuple(audio_codecs)
@@ -637,6 +894,7 @@ class SIPConnection(BaseObject):
             registrar=registrar,
             audio_codecs=tuple(audio_codecs) if audio_codecs is not None else None,
             dtmf_mode=dtmf_mode,
+            media_encryption=media_encryption,
             extra_params=tuple(extra_params) if extra_params is not None else None,
         )
         jitter_buffer_mode, jitter_buffer_ms = _normalize_jitter_buffer(
@@ -644,6 +902,7 @@ class SIPConnection(BaseObject):
         )
         self._settings = _RuntimeSettings(
             net_interface=net_interface,
+            sip_port=_validate_sip_port(sip_port),
             rtp_timeout=rtp_timeout,
             instance_id=instance_id,
             expose_headers=tuple(expose_headers),
@@ -655,6 +914,7 @@ class SIPConnection(BaseObject):
             sip_trace=sip_trace,
             jitter_buffer_mode=jitter_buffer_mode,
             jitter_buffer_ms=jitter_buffer_ms,
+            extra_config=_validate_extra_config(extra_config),
         )
         # Per-connection: a consult/transfer leg opts out of inbound routing so a
         # call never lands on it while it is briefly idle between connect and dial.
@@ -679,6 +939,7 @@ class SIPConnection(BaseObject):
         self._establish_task: asyncio.Task | None = None
         self._call_listener = None
         self._dtmf_listener = None
+        self._info_listener = None
         self._warning_listener = None
         self._emit_tasks: set = set()
 
@@ -693,6 +954,7 @@ class SIPConnection(BaseObject):
         self._register_event_handler("call_closed")
         self._register_event_handler("call_failed")
         self._register_event_handler("dtmf")
+        self._register_event_handler("info")
         self._register_event_handler("audio_warning")
         self._register_event_handler("media_restarted")
 
@@ -780,7 +1042,7 @@ class SIPConnection(BaseObject):
         self._ua = ua
         try:
             if self._account.reg_interval != 0:
-                await ua.register()
+                await _SHARED.register_ua(self.aor, ua)
                 await self._call_event_handler("registered", self.aor)
         except BaseException:
             await _SHARED.unbind(self.aor, self)
@@ -907,18 +1169,79 @@ class SIPConnection(BaseObject):
         call = self._require_call()
         await call.wait_established(timeout)
 
-    async def reject(self):
-        """Decline the active inbound call with 486 Busy Here."""
+    async def reject(
+        self, status: int = 486, reason: str | None = None, headers: dict | None = None
+    ):
+        """Refuse the active inbound call before it is answered.
+
+        The status tells the far end what to do next, and switches and
+        contact-center platforms act on it: 486 (the default) says this
+        endpoint is busy, 480 that it is unavailable for now, 503 that the
+        call should be tried elsewhere, 603 that it is declined. With no
+        arguments the call is refused with ``486 Busy Here``.
+
+        Example::
+
+            @connection.event_handler("incoming")
+            async def on_incoming(connection, data):
+                if overloaded():
+                    await connection.reject(503, headers={"Retry-After": "30"})
+
+        Args:
+            status: The SIP status of the refusal, 300 to 699.
+            reason: The reason phrase; None sends the standard phrase for
+                the status.
+            headers: Extra headers for the refusal, name to value.
+
+        Raises:
+            ValueError: A status outside 300-699, or a header name or
+                value that cannot go on the wire.
+        """
         call = self._require_call()
-        await call.reject()
+        await call.reject(status=status, reason=reason, headers=_validate_headers(headers))
 
     async def hangup(self):
-        """Hang up the active call; valid in any state."""
+        """Hang up the active call; valid in any state.
+
+        The BYE carries the headers given to :meth:`set_hangup_headers`,
+        if any.
+        """
         call = self._require_call()
         # Local hangup of a still-ringing dial is a stop, not a failure;
         # the establishment watcher stays quiet on the close it causes.
         self._hangup_requested = True
         await call.hangup()
+
+    async def set_hangup_headers(self, headers: dict | None):
+        """Set the custom headers for the message that ends the active call.
+
+        A contact-center platform reads its routing instructions from the
+        BYE the bot sends: where the caller goes next, and why. The stack
+        keeps the headers and sends them however the call ends: on the BYE
+        from :meth:`hangup` or :meth:`disconnect` (which is how a
+        pipeline's ``EndFrame`` ends it), on the BYE sent when the call
+        receives no audio for ``rtp_timeout`` seconds, and on this side's
+        answer when the far end hangs up first. Call it at any time once
+        the call is answered; each call replaces the headers set before.
+
+        The headers belong to the active call only and are dropped when it
+        ends.
+
+        Example::
+
+            await connection.set_hangup_headers({"X-RouteType": "queue", "X-RouteValue": "billing"})
+
+        Args:
+            headers: Header names to values, or None to send none.
+
+        Raises:
+            RuntimeError: No call is active, or it is not answered yet.
+            ValueError: A header name or value that cannot go on the wire.
+        """
+        call = self._require_call()
+        if not self._answered:
+            raise RuntimeError("SIPConnection: hang-up headers need an answered call")
+        await call.set_hangup_headers(_validate_headers(headers))
 
     async def send_dtmf(self, digits: str):
         """Send DTMF digits on the active call."""
@@ -935,16 +1258,28 @@ class SIPConnection(BaseObject):
         call = self._require_call()
         await call.resume()
 
-    async def transfer(self, uri: str):
+    async def transfer(self, uri: str, headers: dict | None = None):
         """Blind-transfer the active call (REFER).
 
         On success the call closes — that is the protocol, not an error.
 
+        Args:
+            uri: The SIP URI the far end should call.
+            headers: Context for the party the far end calls, such as
+                ``{"User-to-User": "56a390f3;encoding=hex"}`` or a case
+                number in an ``X-`` header. They travel attached to
+                ``uri``, escaped, and the far end sets them on the call it
+                places; whether it does is the far end's choice. None
+                sends the bare URI.
+
         Raises:
+            ValueError: A header with an invalid name or value, or one
+                that defines the call itself (From, To, Call-ID, Via,
+                Contact and the like).
             TransferFailed: The far end refused or the transfer failed.
         """
         call = self._require_call()
-        await call.transfer(uri)
+        await call.transfer(uri, headers=_validate_headers(headers))
 
     async def attended_transfer(self, consult: "SIPConnection"):
         """Splice the active call together with a consult call.
@@ -957,6 +1292,39 @@ class SIPConnection(BaseObject):
         if consult_call is None:
             raise RuntimeError("consult SIPConnection has no active call")
         await call.attended_transfer(consult_call)
+
+    @staticmethod
+    def _default_registrar(
+        domain: str, transport: str, reg_interval: int, extra_params: tuple | None
+    ) -> str | None:
+        """Pick the registrar for an account that was given none.
+
+        A registering account uses its own domain, so its registration
+        and its calls travel on one connection that the registration
+        refresh keeps alive. Two accounts get no registrar, and their
+        calls go straight to the host in the address dialled: one that
+        does not register, and one whose ``extra_params`` already name
+        the server.
+
+        Args:
+            domain: The account's registration domain; may carry a port.
+            transport: The account's SIP transport: "udp", "tcp" or "tls".
+            reg_interval: Seconds between registration refreshes; 0 means
+                the account does not register.
+            extra_params: The account's raw stack parameters, or None.
+
+        Returns:
+            The registrar as ``sip:<domain>;transport=<transport>``, or
+            None for no registrar.
+        """
+        # The stack's raw account parameters that name the server every
+        # request is sent through: ``outbound`` for one server, and
+        # ``outbound1`` / ``outbound2`` for a first and a second. An account
+        # that sets any of them has chosen its own server.
+        raw = ("outbound=", "outbound1=", "outbound2=")
+        if reg_interval == 0 or any(p.startswith(raw) for p in extra_params or ()):
+            return None
+        return f"sip:{domain};transport={transport}"
 
     def consult_connection(self) -> "SIPConnection":
         """A second connection on this account for a transfer/consult leg.
@@ -1131,6 +1499,16 @@ class SIPConnection(BaseObject):
         return self._account.dtmf_mode
 
     @property
+    def media_encrypted(self) -> bool:
+        """Whether the active call's audio is encrypted with SRTP.
+
+        True once the stack reports the audio stream secured, which happens
+        as the call is established; False before that, on an unencrypted
+        call, and without a call.
+        """
+        return self._call is not None and bool(self._call.media_encrypted)
+
+    @property
     def call_direction(self) -> str | None:
         """``"in"`` or ``"out"`` for the active call, None without one."""
         if self._call is None:
@@ -1173,14 +1551,24 @@ class SIPConnection(BaseObject):
         def on_dtmf(digit_event):
             self._emit("dtmf", digit_event, session_id)
 
+        def on_info(info_event):
+            payload = {
+                "sessionId": session_id,
+                "contentType": info_event.content_type,
+                "body": info_event.body,
+            }
+            self._emit("info", payload)
+
         def on_warning(warning):
             self._emit("audio_warning", warning, direction, session_id)
 
         self._call_listener = on_event
         self._dtmf_listener = on_dtmf
+        self._info_listener = on_info
         self._warning_listener = on_warning
         call.on(on_event)
         call.on_dtmf(on_dtmf)
+        call.on_info(on_info)
         call.on_audio_warning(on_warning)
 
     def _detach_call(self):
@@ -1191,11 +1579,14 @@ class SIPConnection(BaseObject):
             call.off(self._call_listener)
         if self._dtmf_listener is not None:
             call.off_dtmf(self._dtmf_listener)
+        if self._info_listener is not None:
+            call.off_info(self._info_listener)
         if self._warning_listener is not None:
             call.off_audio_warning(self._warning_listener)
         self._call = None
         self._call_listener = None
         self._dtmf_listener = None
+        self._info_listener = None
         self._warning_listener = None
 
     def _on_call_event(self, call: Call, event: StackEvent):
@@ -1235,10 +1626,17 @@ class SIPConnection(BaseObject):
         elif event.event is Event.CALL_CLOSED:
             self._final_stats = call.final_stats
             reason = event.text or ""
+            if call.close_cause is CloseCause.TIMEOUT:
+                reason = RTP_TIMEOUT_CLOSE_REASON
+                logger.warning(
+                    "SIP: closing the call: it received no audio for "
+                    f"{self._settings.rtp_timeout} s (rtp_timeout). The far end is gone, "
+                    "or its hang-up never arrived."
+                )
             payload = self._call_payload(
                 reason=reason,
                 established=self._call_established,
-                transferred=reason == _TRANSFER_CLOSE_REASON,
+                transferred=call.close_cause is CloseCause.TRANSFERRED,
             )
             self._detach_call()
             self._emit("call_closed", payload)

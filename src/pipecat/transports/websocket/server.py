@@ -33,8 +33,6 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
-    OutputTransportMessageFrame,
-    OutputTransportMessageUrgentFrame,
     StartFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -344,7 +342,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
 
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
@@ -403,7 +401,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         # All pending output has been written; release our hold on the shared
         # server. Since the input released its hold as soon as the EndFrame
         # passed it, this last release drives the graceful drain — the client
@@ -417,7 +415,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
 
     async def cleanup(self):
         """Cleanup resources and parent transport."""
@@ -434,20 +432,28 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InterruptionFrame):
-            await self._write_frame(frame)
+            await self._send_frame(frame)
             self._next_send_time = 0
 
-    async def send_message(
-        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ):
-        """Send a transport message frame to the client.
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame to the WebSocket client through the serializer.
+
+        Audio is paced as if played by an audio device; any other frame is
+        handed to the serializer as it arrives.
 
         Args:
-            frame: The transport message frame to send.
-        """
-        await self._write_frame(frame)
+            frame: The frame to write.
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+        Returns:
+            Whether the transport took the frame.
+        """
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        else:
+            written = await self._send_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket client with timing control.
 
         Args:
@@ -472,7 +478,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if not await self._send_frame(frame):
             return False
 
         # Simulate audio playback with a sleep.
@@ -480,7 +486,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_frame(self, frame: Frame) -> bool:
+    async def _send_frame(self, frame: Frame) -> bool:
         """Serialize and send a frame to the WebSocket client.
 
         Returns:
@@ -492,9 +498,9 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            payload = await self._params.serializer.serialize(frame)
-            if payload and self._websocket:
-                await self._websocket.send(payload)
+            for payload in await self._params.serializer.serialize(frame):
+                if self._websocket:
+                    await self._websocket.send(payload)
         except websockets.ConnectionClosed:
             # The client went away mid-send (a normal race on disconnect, e.g.
             # while still streaming TTS audio). Not an error.

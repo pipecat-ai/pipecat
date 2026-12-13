@@ -20,12 +20,19 @@ from aws_sdk_sagemaker_runtime_http2.models import (  # noqa: E402
 
 import pipecat.services.deepgram.sagemaker.tts as deepgram_sagemaker_tts  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    MetricsFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
 )
+from pipecat.metrics.metrics import TTSUsageMetricsData  # noqa: E402
+from pipecat.pipeline.worker import PipelineParams  # noqa: E402
 from pipecat.services.deepgram.sagemaker.tts import DeepgramSageMakerTTSService  # noqa: E402
+from pipecat.services.tts_service import TextAggregationMode  # noqa: E402
 from pipecat.tests.utils import run_test  # noqa: E402
 
 
@@ -78,3 +85,42 @@ async def test_flushed_ends_the_audio_context(monkeypatch):
         TTSAudioRawFrame,
         TTSStoppedFrame,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, expected_usage",
+    [(TextAggregationMode.SENTENCE, [7, 9]), (TextAggregationMode.TOKEN, [12])],
+)
+async def test_deepgram_sagemaker_reports_tts_usage(monkeypatch, mode, expected_usage):
+    monkeypatch.setattr(deepgram_sagemaker_tts, "SageMakerBidiClient", _FakeBidiClient)
+    service = DeepgramSageMakerTTSService(
+        endpoint_name="endpoint", region="us-east-2", sample_rate=16000, text_aggregation_mode=mode
+    )
+    if mode == TextAggregationMode.SENTENCE:
+        frames = [TTSSpeakFrame("Hello."), TTSSpeakFrame("Goodbye.")]
+    else:
+        frames = [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello"),
+            LLMTextFrame(" there."),
+            LLMFullResponseEndFrame(),
+        ]
+
+    down, _ = await asyncio.wait_for(
+        run_test(
+            service,
+            frames_to_send=frames,
+            pipeline_params=PipelineParams(enable_usage_metrics=True),
+        ),
+        timeout=8,
+    )
+
+    assert any(isinstance(frame, TTSAudioRawFrame) for frame in down)
+    assert [
+        item.value
+        for frame in down
+        if isinstance(frame, MetricsFrame)
+        for item in frame.data
+        if isinstance(item, TTSUsageMetricsData)
+    ] == expected_usage
