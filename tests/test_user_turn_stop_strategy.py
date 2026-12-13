@@ -53,6 +53,78 @@ class TestSpeechTimeoutUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         )
         return strategy
 
+    async def _start_turn_with_pending_interim(
+        self, *, user_speech_timeout=0.05, wait_for_transcript=True
+    ):
+        strategy = await self._create_strategy(user_speech_timeout=user_speech_timeout)
+        strategy.wait_for_transcript = wait_for_transcript
+        self.addAsyncCleanup(strategy.cleanup)
+        stops = asyncio.Queue()
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            await strategy.handle_user_turn_stopped()
+            stops.put_nowait(params)
+
+        await strategy.process_frame(STTMetadataFrame(service_name="test", ttfs_p99_latency=0.4))
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame("Book a flight", "user", ""))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await strategy.process_frame(InterimTranscriptionFrame("to Delhi", "user", ""))
+        return strategy, stops
+
+    async def test_pending_interim_holds_turn_until_late_transcript(self):
+        strategy, stops = await self._start_turn_with_pending_interim()
+
+        # Both ordinary timers have elapsed, but the transcript is still pending.
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(stops.get(), timeout=0.28)
+
+        await strategy.process_frame(TranscriptionFrame("", "user", ""))
+        self.assertTrue(stops.empty(), "an empty transcript should leave the hold in place")
+        await strategy.process_frame(TranscriptionFrame(" to Delhi", "user", ""))
+        self.assertEqual(
+            stops.qsize(), 1, "the late transcript should release the turn immediately"
+        )
+
+    async def test_pending_interim_releases_on_finalization_without_text(self):
+        strategy, stops = await self._start_turn_with_pending_interim()
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(stops.get(), timeout=0.28)
+
+        await strategy.process_frame(TranscriptionFinalizedFrame())
+        self.assertEqual(stops.qsize(), 1)
+
+    async def test_pending_interim_updates_do_not_extend_grace(self):
+        # The speech wait expires after the 200 ms STT wait. The extra window
+        # still ends at 400 ms, even if STT keeps emitting interim results.
+        strategy, stops = await self._start_turn_with_pending_interim(user_speech_timeout=0.3)
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(stops.get(), timeout=0.33)
+
+        async with asyncio.timeout(0.15):
+            while stops.empty():
+                await strategy.process_frame(InterimTranscriptionFrame("to Delhi", "user", ""))
+                await asyncio.sleep(0.02)
+        self.assertEqual(stops.qsize(), 1)
+
+    async def test_resumed_speech_discards_pending_interim(self):
+        strategy, stops = await self._start_turn_with_pending_interim()
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(stops.get(), timeout=0.28)
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(stops.get(), timeout=0.18)
+
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await asyncio.wait_for(stops.get(), timeout=0.3)
+        self.assertTrue(stops.empty())
+
+    async def test_pending_interim_does_not_hold_transcript_independent_turn(self):
+        _, stops = await self._start_turn_with_pending_interim(wait_for_transcript=False)
+        await asyncio.wait_for(stops.get(), timeout=0.3)
+
     async def test_ste(self):
         strategy = await self._create_strategy()
 
