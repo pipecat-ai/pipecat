@@ -1,0 +1,75 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Tests for scripts/check-test-private-access.py, which keeps tests on the public API."""
+
+import ast
+import importlib.util
+import textwrap
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent.parent / "scripts" / "check-test-private-access.py"
+spec = importlib.util.spec_from_file_location("check_test_private_access", SCRIPT)
+assert spec and spec.loader
+check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check)
+
+
+def flagged(source: str) -> list[str]:
+    return [name for _, name in check.private_accesses(ast.parse(textwrap.dedent(source)))]
+
+
+class TestPrivateAccesses(unittest.TestCase):
+    def test_a_private_attribute_of_another_object_is_flagged(self):
+        self.assertEqual(flagged("service._client\nservice._client = None"), ["_client"] * 2)
+
+    def test_a_private_name_given_as_a_string_is_flagged(self):
+        source = """
+            setattr(service, "_ws", None)
+            getattr(service, "_ws")
+            patch.object(service, "_connect")
+        """
+        self.assertEqual(flagged(source), ["_ws", "_ws", "_connect"])
+
+    def test_a_private_patch_target_under_pipecat_is_flagged(self):
+        source = """
+            patch("pipecat.services.foo.FooService._connect")
+            patch("pipecat.services._sdk.client")
+            patch("pipecat.services.foo.websocket_connect")
+            patch("other._module.thing")
+        """
+        self.assertEqual(flagged(source), ["_connect", "_sdk"])
+
+    def test_a_private_import_from_pipecat_is_flagged(self):
+        source = """
+            from pipecat.services.foo import _helper, FooService
+            from pipecat.services._sdk import client
+            from other import _thing
+        """
+        self.assertEqual(flagged(source), ["_helper", "_sdk"])
+
+    def test_the_test_objects_own_members_are_not_flagged(self):
+        source = """
+            class _Fake(Base):
+                def __init__(self):
+                    self._own = 1
+                    super()._setup()
+
+                @classmethod
+                def make(cls):
+                    return cls._default
+
+            fake = _Fake()
+            fake._own
+            setattr(fake, "_own", 2)
+            obj.__class__
+        """
+        self.assertEqual(flagged(source), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
