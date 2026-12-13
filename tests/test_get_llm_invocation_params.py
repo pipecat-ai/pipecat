@@ -3157,6 +3157,24 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
         self.assertEqual(params["input"][0], {"role": "user", "content": "Hello"})
         self.assertEqual(params["input"][1], {"role": "assistant", "content": "Hi there!"})
 
+    async def test_assistant_text_parts_become_output_text(self):
+        """Assistant text parts are sent as output_text, which the Responses API requires."""
+        messages: list[LLMStandardMessage] = [
+            {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Hi there!"}]},
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        self.assertEqual(
+            params["input"][0],
+            {"role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
+        )
+        self.assertEqual(
+            params["input"][1],
+            {"role": "assistant", "content": [{"type": "output_text", "text": "Hi there!"}]},
+        )
+
     async def test_system_role_converted_to_developer(self):
         """System role messages are converted to developer role."""
         messages: list[LLMStandardMessage] = [
