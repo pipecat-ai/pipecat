@@ -81,7 +81,8 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
 
     It asks once the pause's words are in: when the STT finalizes their
     transcript, or when the STT's p99 latency has passed since the user
-    stopped. Asking sooner could judge the turn without its last words.
+    stopped. A pending interim can extend that wait by up to one more STT
+    latency window, until its transcript arrives or the STT finalizes.
 
     If the classifier fails or takes longer than ``classification_timeout``, it
     reports right away, so a turn never waits on a classifier that can't
@@ -151,6 +152,8 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
         # words doesn't ask again.
         self._classified_text: str | None = None
         self._stt_timeout = 0.0
+        self._interim_resolved = asyncio.Event()
+        self._interim_resolved.set()
         self._transcript_finalized = False
         self._classify_task: asyncio.Task | None = None
         self._wait_task: asyncio.Task | None = None
@@ -187,6 +190,7 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._turn_open = True
         self._text = ""
         self._classified_text = None
+        self._interim_resolved.set()
         self._transcript_finalized = False
 
     async def handle_user_turn_stopped(self):
@@ -196,6 +200,7 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._turn_open = False
         self._text = ""
         self._classified_text = None
+        self._interim_resolved.set()
         self._transcript_finalized = False
 
     async def process_frame(self, frame: Frame):
@@ -210,12 +215,14 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
             await self._handle_speech_stopped()
         elif isinstance(frame, InterimTranscriptionFrame):
             # More of the user's words are on their way.
+            self._interim_resolved.clear()
             self._transcript_finalized = False
         elif isinstance(frame, TranscriptionFrame):
             await self._handle_transcription(frame)
         elif isinstance(frame, TranscriptionFinalizedFrame):
             # The words already collected are all of them; the confirmation
             # came without text of its own.
+            self._interim_resolved.set()
             self._transcript_finalized = True
             await self._maybe_classify()
 
@@ -225,6 +232,7 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
         # still on its way is about words the user has gone past.
         self._user_speaking = True
         self._classified_text = None
+        self._interim_resolved.set()
         self._transcript_finalized = False
         await self._cancel_pending()
         await self._cancel_stt_wait()
@@ -233,21 +241,25 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
         # The STT's p99 latency counts from when the user stopped speaking,
         # which VAD reports stop_secs later.
         deadline = frame.timestamp - frame.stop_secs + self._stt_timeout
-        await self._handle_speech_stopped(deadline - time.time())
+        stt_wait = deadline - time.time()
+        extra_wait = self._stt_timeout + min(0.0, stt_wait)
+        await self._handle_speech_stopped(stt_wait, extra_wait)
 
-    async def _handle_speech_stopped(self, stt_wait: float = 0.0):
+    async def _handle_speech_stopped(self, stt_wait: float = 0.0, extra_wait: float = 0.0):
         self._user_speaking = False
         await self._cancel_stt_wait()
-        if stt_wait > 0:
+        if stt_wait > 0 or (extra_wait > 0 and not self._interim_resolved.is_set()):
             self._stt_wait_task = self.create_task(
-                self._wait_for_stt(stt_wait), f"{self}::_wait_for_stt"
+                self._wait_for_stt(max(0.0, stt_wait), extra_wait), f"{self}::_wait_for_stt"
             )
         await self._maybe_classify()
 
     async def _handle_transcription(self, frame: TranscriptionFrame):
         if frame.finalized:
+            self._interim_resolved.set()
             self._transcript_finalized = True
         if frame.text.strip():
+            self._interim_resolved.set()
             self._text = f"{self._text} {frame.text.strip()}".strip()
         await self._maybe_classify()
 
@@ -297,8 +309,14 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._wait_task = None
         await self.report_user_turn_stopped()
 
-    async def _wait_for_stt(self, seconds: float):
+    async def _wait_for_stt(self, seconds: float, extra_wait: float):
         await asyncio.sleep(seconds)
+        if extra_wait > 0 and not self._interim_resolved.is_set():
+            try:
+                async with asyncio.timeout(extra_wait):
+                    await self._interim_resolved.wait()
+            except TimeoutError:
+                pass
         self._stt_wait_task = None
         await self._maybe_classify()
 

@@ -220,6 +220,38 @@ class TestClassifierUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.classifier.asked, [{"user": "book a"}])
 
+    async def test_late_transcription_releases_the_interim_wait(self):
+        await self._start("complete", stt_latency=0.5)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.4))
+        await self.strategy.process_frame(_heard("table"))
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.classifier.asked, [])
+
+        await self.strategy.process_frame(_said("table"))
+        await asyncio.sleep(SETTLE)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a table"}])
+        self.assertEqual(len(self.stopped), 1)
+
+    async def test_repeated_interims_do_not_extend_the_stt_wait(self):
+        await self._start("complete", stt_latency=0.3)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        for _ in range(4):
+            await self.strategy.process_frame(_heard("table"))
+            await asyncio.sleep(0.06)
+        self.assertEqual(self.classifier.asked, [])
+
+        for _ in range(5):
+            await self.strategy.process_frame(_heard("table"))
+            await asyncio.sleep(0.06)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a"}])
+        self.assertEqual(len(self.stopped), 1)
+
     async def test_a_proposed_stop_does_not_wait_for_the_stt_latency(self):
         """A service proposes the stop after pushing the transcription."""
         await self._start("complete", stt_latency=1.0)
