@@ -609,7 +609,6 @@ class AudioBufferProcessor(FrameProcessor):
         return await self._input_resampler.resample(audio, frame.sample_rate, self._sample_rate)
 
     async def _resample_output_audio(self, frame: OutputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        return await self._output_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._output_resampler.resample(audio, frame.sample_rate, self._sample_rate)

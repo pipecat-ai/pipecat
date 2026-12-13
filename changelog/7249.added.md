@@ -1,0 +1,1 @@
+- Added `prompt_cache_key` to `MistralLLMSettings`, grouping a conversation's requests so each turn reuses the prompt cache the earlier turns filled, which Mistral bills at a reduced rate.

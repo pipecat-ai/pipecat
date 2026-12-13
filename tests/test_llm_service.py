@@ -269,6 +269,56 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
             _expected_missing_tool_message("doomed_tool"),
         )
 
+    async def _record_started_and_in_progress(self, service: MockLLMService):
+        recorded_frames = []
+
+        async def mock_broadcast_frame(frame_cls, **kwargs):
+            recorded_frames.append(frame_cls(**kwargs))
+
+        service.broadcast_frame = mock_broadcast_frame
+
+        async def handler(params):
+            await params.result_callback({})
+
+        service.register_function("tool_a", handler)
+        service.register_function("tool_b", handler)
+        await service.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name=name,
+                    tool_call_id=f"call_{name}",
+                    arguments={},
+                    context=LLMContext(),
+                )
+                for name in ("tool_a", "tool_b")
+            ]
+        )
+        started = [f for f in recorded_frames if isinstance(f, FunctionCallsStartedFrame)]
+        in_progress = [f for f in recorded_frames if isinstance(f, FunctionCallInProgressFrame)]
+        return started, in_progress
+
+    async def test_function_calls_started_frame_carries_the_group_id(self):
+        """The aggregator learns each call's group before its in-progress frame (#4908)."""
+        service = MockLLMService()
+        service._call_event_handler = AsyncMock()
+        await self._run_function_calls_inline(service)
+
+        started, in_progress = await self._record_started_and_in_progress(service)
+
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].group_id)
+        self.assertEqual([f.group_id for f in in_progress], [started[0].group_id] * 2)
+
+    async def test_function_calls_started_frame_has_no_group_when_not_grouping(self):
+        service = MockLLMService(group_parallel_tools=False)
+        service._call_event_handler = AsyncMock()
+        await self._run_function_calls_inline(service)
+
+        started, in_progress = await self._record_started_and_in_progress(service)
+
+        self.assertIsNone(started[0].group_id)
+        self.assertEqual([f.group_id for f in in_progress], [None, None])
+
     async def test_missing_function_call_dev_error_logged_as_error(self):
         """Tool advertised to the LLM but missing a handler → logger.error."""
         service = MockLLMService()
@@ -858,6 +908,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
             tool_call_id="call_1",
             arguments={},
             context=LLMContext(),
+            in_progress_sent=True,
         )
 
         # No task is tracked for this call, exactly as when the handler beat
@@ -895,6 +946,53 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(rolled_back, ["call_1"])
         self.assertFalse(any(isinstance(frame, FunctionCallResultFrame) for frame in frames))
+
+    async def test_a_call_cancelled_before_it_starts_still_sends_its_in_progress_frame(self):
+        """The aggregator settles a cancel against the call's in-progress frame."""
+        service, frames = self._service()
+        ran = []
+
+        async def tool(params: FunctionCallParams):
+            ran.append(params.tool_call_id)
+
+        service.register_function("tool", tool)
+        await self._run_call(service, "tool")
+        # Cancel before the call's task gets its first step.
+        await service.cancel_function_calls()
+        await asyncio.sleep(self.TIMEOUT)
+
+        self.assertEqual(ran, [])
+        self.assertEqual(
+            [type(frame) for frame in frames],
+            [FunctionCallsStartedFrame, FunctionCallInProgressFrame, FunctionCallCancelFrame],
+        )
+
+    async def test_a_call_that_reported_its_result_is_not_cancelled(self):
+        """A handler still running after its final result keeps that result."""
+        service, frames = self._service()
+        cancelled = []
+        cleaned_up = []
+
+        @service.event_handler("on_function_calls_cancelled")
+        async def on_cancelled(service, function_calls):
+            cancelled.extend(f.tool_call_id for f in function_calls)
+
+        async def tool(params: FunctionCallParams):
+            await params.result_callback({"answer": 42})
+            await asyncio.sleep(self.TIMEOUT)
+            cleaned_up.append(params.tool_call_id)
+
+        service.register_function("tool", tool)
+        await self._run_call(service, "tool")
+        await asyncio.sleep(self.TIMEOUT / 2)
+
+        self.assertEqual(await service.cancel_function_calls(), [])
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(cleaned_up, ["call_1"])
+        self.assertEqual(cancelled, [])
+        self.assertFalse(any(isinstance(frame, FunctionCallCancelFrame) for frame in frames))
+        self.assertEqual(frames[-1].result, {"answer": 42})
 
     async def test_per_tool_timeout_overrides_the_global_one(self):
         service, frames = self._service(function_call_timeout_secs=10.0)

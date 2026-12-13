@@ -155,12 +155,13 @@ def test_non_blocking_tool_support_by_model(model, expected):
         "models/gemini-3-pro-preview",
         "models/gemini-3.8-live",
         "models/gemini-3.8-live-extended-thinking",
+        "models/gemini-4-live",
     ],
 )
 def test_gemini_3_protocol_detection(model):
-    """Every Gemini 3.x model, including the 3.8 Live family, uses the 3.x protocol."""
+    """Gemini 3.x and newer, the 3.8 Live family and Gemini 4 Live included, use the 3.x protocol."""
     service = _make_service(model=model)
-    assert service._is_gemini_3 is True
+    assert service._uses_gemini_3_protocol is True
 
 
 @pytest.mark.parametrize(

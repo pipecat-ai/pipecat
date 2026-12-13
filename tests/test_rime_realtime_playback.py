@@ -12,7 +12,12 @@ import pytest
 
 pytest.importorskip("rimelabs_sdk")
 
-from pipecat.frames.frames import BotStoppedSpeakingFrame, ErrorFrame, InterruptionFrame
+from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
+    ErrorFrame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+)
 from tests.rime_realtime_peer import conversation, until
 from tests.test_rime_realtime_service import sent
 
@@ -25,18 +30,19 @@ def gate_writes(output, count):
     """Hold each of the first ``count`` audio writes until its event is set."""
     writing = [asyncio.Event() for _ in range(count)]
     release = [asyncio.Event() for _ in range(count)]
-    write_audio = output.write_audio_frame
+    write_audio = output.write_frame
     writes = 0
 
     async def gated_write(frame):
         nonlocal writes
-        index, writes = writes, writes + 1
-        if index < count:
-            writing[index].set()
-            await release[index].wait()
+        if isinstance(frame, OutputAudioRawFrame):
+            index, writes = writes, writes + 1
+            if index < count:
+                writing[index].set()
+                await release[index].wait()
         return await write_audio(frame)
 
-    output.write_audio_frame = gated_write
+    output.write_frame = gated_write
     return writing, release
 
 
@@ -173,12 +179,13 @@ async def test_playback_stop_waits_for_the_transport_write():
         writing = asyncio.Event()
         release_write = asyncio.Event()
         acknowledged = asyncio.Event()
-        write_audio = output.write_audio_frame
+        write_audio = output.write_frame
         process_frame = service.process_frame
 
         async def gated_write(frame):
-            writing.set()
-            await release_write.wait()
+            if isinstance(frame, OutputAudioRawFrame):
+                writing.set()
+                await release_write.wait()
             return await write_audio(frame)
 
         async def observe_acknowledgment(frame, direction):
@@ -186,7 +193,7 @@ async def test_playback_stop_waits_for_the_transport_write():
             if isinstance(frame, BotStoppedSpeakingFrame):
                 acknowledged.set()
 
-        output.write_audio_frame = gated_write
+        output.write_frame = gated_write
         service.process_frame = observe_acknowledgment
         try:
             response = await peer.start()

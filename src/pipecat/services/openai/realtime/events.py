@@ -102,12 +102,17 @@ class TurnDetection(BaseModel):
         threshold: Voice activity detection threshold (0.0-1.0). Defaults to 0.5.
         prefix_padding_ms: Padding before speech starts in milliseconds. Defaults to 300.
         silence_duration_ms: Silence duration to detect speech end in milliseconds. Defaults to 500.
+        idle_timeout_ms: How long the user may stay silent before the server
+            prompts them, in milliseconds, counted from the end of the last
+            response's audio. Useful where a long pause is unexpected, such as
+            a phone call. Left unset, the user is never prompted.
     """
 
     type: Literal["server_vad"] | None = "server_vad"
     threshold: float | None = 0.5
     prefix_padding_ms: int | None = 300
     silence_duration_ms: int | None = 500
+    idle_timeout_ms: int | None = None
 
 
 class SemanticTurnDetection(BaseModel):
@@ -183,7 +188,7 @@ class AudioConfiguration(BaseModel):
 
 
 class Reasoning(BaseModel):
-    """Reasoning configuration for reasoning-capable Realtime models (e.g. ``gpt-realtime-2``).
+    """Reasoning configuration for reasoning-capable Realtime models (e.g. ``gpt-realtime-2.1``).
 
     Parameters:
         effort: How much reasoning effort the model should apply. ``None``
@@ -258,7 +263,7 @@ class SessionProperties(BaseModel):
         expires_at: Session expiration timestamp.
         include: Additional fields to include in server outputs.
         reasoning: Reasoning configuration. Only supported by reasoning-capable
-            Realtime models such as ``gpt-realtime-2``.
+            Realtime models such as ``gpt-realtime-2.1``.
         truncation: What the server does once the conversation outgrows the
             model's input token limit, which only long sessions reach.
             ``"auto"`` (the server's default) drops the oldest messages, only

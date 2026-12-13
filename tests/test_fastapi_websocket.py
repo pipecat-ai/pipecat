@@ -9,7 +9,7 @@ import contextlib
 import io
 import time
 import unittest
-from unittest.mock import AsyncMock, PropertyMock
+from unittest.mock import AsyncMock, PropertyMock, call
 
 from loguru import logger
 from starlette.websockets import WebSocketDisconnect, WebSocketState
@@ -87,11 +87,13 @@ class TestProtobufReceive(unittest.IsolatedAsyncioTestCase):
         serializer = ProtobufFrameSerializer()
         text = TextFrame(text="Still connected")
         audio = OutputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+        [text_data] = await serializer.serialize(text)
+        [audio_data] = await serializer.serialize(audio)
         mock_ws = AsyncMock()
         mock_ws.receive.side_effect = [
             {"type": "websocket.receive", "bytes": b"\x80"},
-            {"type": "websocket.receive", "bytes": await serializer.serialize(text)},
-            {"type": "websocket.receive", "bytes": await serializer.serialize(audio)},
+            {"type": "websocket.receive", "bytes": text_data},
+            {"type": "websocket.receive", "bytes": audio_data},
             {"type": "websocket.disconnect"},
         ]
         transport = FastAPIWebsocketTransport(
@@ -434,12 +436,12 @@ class _CoalescingSerializer(FrameSerializer):
         super().__init__()
         self._seen = 0
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Emit the accumulated block on every third frame."""
         self._seen += 1
         if self._seen % 3:
-            return None
-        return b"\x00" * 960
+            return []
+        return [b"\x00" * 960]
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Unused; only the output transport is exercised here."""
@@ -475,11 +477,45 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
         """Pacing follows the frames taken, not the payloads that go out."""
         output, mock_ws = self._make_output(_CoalescingSerializer())
 
-        written = [await output.write_audio_frame(self._audio_frame()) for _ in range(9)]
+        written = [await output.write_frame(self._audio_frame()) for _ in range(9)]
 
         self.assertEqual(written, [True] * 9)
         self.assertEqual(output._write_audio_sleep.await_count, 9)
         self.assertEqual(mock_ws.send_bytes.await_count, 3)
+
+    async def test_other_frames_go_to_the_serializer_unpaced(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=["hello"])
+        output, mock_ws = self._make_output(serializer)
+        frame = TextFrame("hello")
+
+        written = await output.write_frame(frame)
+
+        self.assertTrue(written)
+        serializer.serialize.assert_awaited_once_with(frame)
+        mock_ws.send_text.assert_awaited_once_with("hello")
+        output._write_audio_sleep.assert_not_awaited()
+
+    async def test_every_payload_of_a_list_is_sent_in_order(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=["first", b"second"])
+        output, mock_ws = self._make_output(serializer)
+
+        self.assertTrue(await output.write_frame(TextFrame("hello")))
+
+        sends = [made for made in mock_ws.mock_calls if made[0] in ("send_text", "send_bytes")]
+        self.assertEqual(sends, [call.send_text("first"), call.send_bytes(b"second")])
+
+    async def test_payloads_are_cut_into_fixed_size_packets(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=[b"\x01" * 6, b"\x02" * 2])
+        output, mock_ws = self._make_output(serializer)
+        output._params.fixed_audio_packet_size = 4
+
+        self.assertTrue(await output.write_frame(TextFrame("hello")))
+
+        sent = [made.args[0] for made in mock_ws.send_bytes.await_args_list]
+        self.assertEqual(sent, [b"\x01" * 4, b"\x01\x01\x02\x02"])
 
     async def test_frame_is_not_written_when_serializing_fails(self):
         """A serializer that raises leaves the frame unwritten, and unpaced."""
@@ -487,7 +523,7 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
         serializer.serialize = AsyncMock(side_effect=RuntimeError("cannot serialize"))
         output, _ = self._make_output(serializer)
 
-        written = await output.write_audio_frame(self._audio_frame())
+        written = await output.write_frame(self._audio_frame())
 
         self.assertFalse(written)
         output._write_audio_sleep.assert_not_awaited()

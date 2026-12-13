@@ -425,11 +425,18 @@ class TestRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_gemini_25_runs_at_googles_default_without_warning(self):
         """Test Gemini 2.5, whose default is a budget, getting no level and no warning."""
-        for model in ("gemini-2.5-flash", "gemini-2.5-flash-preview"):
+        for model in ("gemini-2.5-flash-lite", "gemini-2.5-flash-preview"):
             with self.subTest(model=model):
                 config, warnings = await self.thinking_for(model)
                 self.assertNotIn("thinking_level", config)
                 self.assertNotIn("thinking default", warnings)
+
+    async def test_rerouted_gemini_25_models_get_their_successors_level(self):
+        """Test gemini-2.5-flash and -pro, served by Gemini 3 models, getting a level."""
+        for model, level in (("gemini-2.5-flash", "minimal"), ("gemini-2.5-pro", "low")):
+            with self.subTest(model=model):
+                config, _ = await self.thinking_for(model)
+                self.assertEqual(config["thinking_level"], level)
 
     async def test_thinking_settings(self):
         """Test an explicit thinking level and thought summaries replacing the default."""

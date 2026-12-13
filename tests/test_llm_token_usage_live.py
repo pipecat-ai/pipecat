@@ -110,7 +110,7 @@ def _openai():
 
     return OpenAILLMService(
         api_key=os.environ["OPENAI_API_KEY"],
-        settings=OpenAILLMService.Settings(model="gpt-5-mini"),
+        settings=OpenAILLMService.Settings(model="gpt-6.1-terra"),
     )
 
 

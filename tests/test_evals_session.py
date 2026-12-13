@@ -21,6 +21,7 @@ Two layers:
 import asyncio
 import base64
 import dataclasses
+import inspect
 import json
 import socket
 import tempfile
@@ -796,10 +797,14 @@ class TestBotTurn(unittest.IsolatedAsyncioTestCase):
     """The bot's finished spoken turn is the reply only once its LLM has answered the input."""
 
     async def _responses(self, s: EvalEventStream) -> list[str]:
+        """The responses an expectation can match, in order."""
         out = []
-        while not s._queue.empty():
-            out.append(s._queue.get_nowait()["text"])
-        return out
+        while True:
+            try:
+                event = await s.next_event("response", time.monotonic() + 0.01)
+            except TimeoutError:
+                return out
+            out.append(event["text"])
 
     async def test_turn_after_input_and_llm_restart_is_the_reply(self):
         s = _stream(bot_audio=True)
@@ -823,6 +828,41 @@ class TestBotTurn(unittest.IsolatedAsyncioTestCase):
         s = _stream(bot_audio=True)
         await s.bot_turn_stopped("")
         self.assertEqual(await self._responses(s), [])
+
+    def _bot(self, s: EvalEventStream, *msg_types: str) -> None:
+        for msg_type in msg_types:
+            s.rtvi_message_to_event(_bot_message(msg_type))
+
+    async def test_a_send_that_cuts_into_a_reply_drops_its_tail(self):
+        # The rest of the reply the send talked over is not the reply to it,
+        # however late its turn ends.
+        s = _session(bot_audio=True)._stream
+        self._bot(s, "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        s.input_sent()
+        self._bot(s, "user-started-speaking", "bot-interrupted", "bot-stopped-speaking")
+        await s.bot_turn_stopped("We're open Monday to Friday, nine to")
+        self._bot(s, "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        await s.bot_turn_stopped("On weekends we're open ten to four.")
+        self.assertEqual(await self._responses(s), ["On weekends we're open ten to four."])
+
+    async def test_a_reply_the_bot_cuts_short_itself_is_matched_from_its_next_response(self):
+        # The bot's turn detection starts a user turn while nobody speaks, and
+        # the bot starts its reply over: the scripted turn's reply is the new one.
+        s = _session(bot_audio=True)._stream
+        s.input_sent()
+        self._bot(s, "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        self._bot(s, "user-started-speaking", "bot-interrupted", "bot-stopped-speaking")
+        await s.bot_turn_stopped("Yes, on Fridays we're open a bit later, from")
+        self._bot(s, "user-stopped-speaking", "bot-llm-started", "bot-started-speaking")
+        s.bot_turn_started()
+        await s.bot_turn_stopped("Sorry, I missed that. On Fridays we're open until eleven.")
+        self.assertEqual(
+            await self._responses(s),
+            ["Sorry, I missed that. On Fridays we're open until eleven."],
+        )
 
 
 class TestInterruptionKeepsTheUsersTurn(unittest.IsolatedAsyncioTestCase):
@@ -2015,6 +2055,12 @@ class TestBotFrameSink(unittest.IsolatedAsyncioTestCase):
         await self._push(sink, interruption, run)
         self.assertEqual(nxt.frames, [interruption, run])
 
+    async def test_handing_the_persona_a_turn_notes_the_reply_it_owes(self):
+        persona = _persona()
+        sink, _ = await self._sink(persona=persona)
+        await self._push(sink, LLMContextFrame(persona.context))
+        self.assertIsNotNone(sink._stream.persona_asked_at)
+
     async def test_hang_up_silences_the_persona(self):
         persona = _persona()
         context = persona.context
@@ -2141,6 +2187,17 @@ class TestPersonaTurnRelay(unittest.IsolatedAsyncioTestCase):
             await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
         self.assertEqual(relay._stream.events_seen, [])
 
+    async def test_a_finished_or_cut_off_response_is_no_longer_owed(self):
+        relay, _, _ = await self._relay()
+        relay._stream.persona_asked()
+        for frame in _persona_response("Hi.", skip_tts=True):
+            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
+        self.assertIsNone(relay._stream.persona_asked_at)
+        relay._stream.persona_asked()
+        for frame in (LLMFullResponseStartFrame(), InterruptionFrame()):
+            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
+        self.assertIsNone(relay._stream.persona_asked_at)
+
     async def test_an_end_call_made_while_the_response_is_spoken_follows_its_turn(self):
         # In audio mode the persona calls end_call before the TTS has spoken
         # the response it came with.
@@ -2202,6 +2259,32 @@ class TestPersonaTurnRelay(unittest.IsolatedAsyncioTestCase):
                 {"type": "end_call", "text": "done"},
             ],
         )
+
+
+class TestCutOffPersona(unittest.IsolatedAsyncioTestCase):
+    """The end of a simulation cancels a reply the persona's LLM still owes, and nothing else."""
+
+    async def _cut_off(self, *, owed: bool) -> list:
+        """What cutting off the persona pushes past the sink."""
+        stream = _stream()
+        client = EvalClient("ws://localhost:0", stream=stream, trace=EvalTrace())
+        sink = _BotFrameSink(stream, persona=_persona())
+        await sink.setup(frame_processor_setup(TaskManager()))
+        self.addAsyncCleanup(sink.cleanup)
+        nxt = _Collector()
+        sink.link(nxt)
+        client._sink = sink
+        if owed:
+            stream.persona_asked()
+        await client.cut_off_persona()
+        return nxt.frames
+
+    async def test_a_reply_still_owed_is_interrupted(self):
+        frames = await self._cut_off(owed=True)
+        self.assertEqual([type(f) for f in frames], [InterruptionFrame])
+
+    async def test_no_reply_owed_pushes_nothing(self):
+        self.assertEqual(await self._cut_off(owed=False), [])
 
 
 class TestAudioSender(unittest.IsolatedAsyncioTestCase):
@@ -3476,7 +3559,9 @@ class TestDeprecatedTeardownParams(unittest.TestCase):
             with self.subTest(field=field):
                 with self.assertWarns(DeprecationWarning) as cm:
                     EvalSessionParams(**{field: True})
+                    lineno = inspect.currentframe().f_lineno - 1
                 self.assertIn(f"`EvalSessionParams.{field}`", str(cm.warning))
+                self.assertEqual((cm.filename, cm.lineno), (__file__, lineno))
 
     def test_defaults_and_a_round_trip_do_not_warn(self):
         with warnings.catch_warnings(record=True) as caught:

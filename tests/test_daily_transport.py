@@ -398,7 +398,7 @@ async def test_dtmf_frame_pushes_error_when_send_fails():
     output._client.send_dtmf = AsyncMock(return_value="Can't send DTMF if 'sessionId' is not set")
     output.push_error = AsyncMock()
 
-    await output._write_dtmf_native(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
+    await output.write_frame(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
 
     output.push_error.assert_awaited_once_with(
         "Unable to send DTMF: Can't send DTMF if 'sessionId' is not set"
@@ -412,7 +412,7 @@ async def test_dtmf_frame_pushes_no_error_when_send_succeeds():
     output._client.send_dtmf = AsyncMock(return_value=None)
     output.push_error = AsyncMock()
 
-    await output._write_dtmf_native(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
+    await output.write_frame(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
 
     output._client.send_dtmf.assert_awaited_once()
     output.push_error.assert_not_awaited()
@@ -751,7 +751,7 @@ async def test_output_reports_failed_sends_once_until_one_succeeds():
     )
 
     for n in range(4):
-        await output.send_message(OutputTransportMessageUrgentFrame(message={"n": n}))
+        await output.write_frame(OutputTransportMessageUrgentFrame(message={"n": n}))
 
     assert output.push_error.await_count == 2
 

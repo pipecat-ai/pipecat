@@ -9,6 +9,7 @@
 import pytest
 
 from pipecat.adapters.tts.services.azure_adapter import AzureHDExpressionAdapter
+from pipecat.adapters.tts.services.camb_adapter import CambExpressionAdapter
 from pipecat.adapters.tts.services.cartesia_adapter import CartesiaExpressionAdapter
 from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagExpressionAdapter
 from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
@@ -33,6 +34,7 @@ from pipecat.expressive.processors.tone_tagger._labels import LabelSpace
 
 ADAPTERS = [
     AzureHDExpressionAdapter,
+    CambExpressionAdapter,
     CartesiaExpressionAdapter,
     ElevenLabsAudioTagExpressionAdapter,
     FishAudioS2ExpressionAdapter,
@@ -120,6 +122,7 @@ def test_the_tagger_writes_each_core_name_the_service_performs_as_itself(adapter
     "adapter,kinds",
     [
         (AzureHDExpressionAdapter, ["light breath"]),
+        (CambExpressionAdapter, []),
         (CartesiaExpressionAdapter, []),
         (ElevenLabsAudioTagExpressionAdapter, ["light breath", "deep breath", "exhale"]),
         (FishAudioS2ExpressionAdapter, ["light breath", "deep breath", "exhale"]),

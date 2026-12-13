@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pipecat.frames.frames import CancelFrame, EndFrame, Frame, InputAudioRawFrame, TextFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.sync_parallel_pipeline import FrameOrder, SyncParallelPipeline
-from pipecat.pipeline.worker import PipelineWorker
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.sentence import SentenceAggregator
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -61,7 +61,9 @@ async def end_pipeline(pipeline: SyncParallelPipeline, frames: list[Frame]) -> l
     head = IdentityFilter()
     received = asyncio.Queue()
     sink = QueuedFrameProcessor(queue=received, queue_direction=FrameDirection.DOWNSTREAM)
-    worker = PipelineWorker(Pipeline([head, pipeline, sink]))
+    worker = PipelineWorker(
+        Pipeline([head, pipeline, sink]), params=PipelineParams(enable_metrics=False)
+    )
     await worker.queue_frames([*frames, EndFrame()])
 
     runner = WorkerRunner()

@@ -39,6 +39,37 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("#", result)
         self.assertIn("Title", result)
 
+    async def test_atx_headers(self):
+        for level in range(1, 7):
+            marker = "#" * level
+            with self.subTest(level=level):
+                self.assertEqual(await strip_markdown(f"{marker} Title {marker}", "*"), "Title")
+
+        cases = {
+            "## Subtitle ###": "Subtitle",
+            "## Title ##\n\nBody": "Title\n\nBody",
+            "## Title ##  \r\nBody": "Title\r\nBody",
+            "## ##": "",
+            "#\nBody": "\nBody",
+            "#\r\nBody": "\r\nBody",
+            "## Title   ": "Title",
+            "# Press `#`": "Press #",
+            "# **Title ##**": "Title ##",
+            "# [Press #](https://example.com)": "Press #",
+            "# Press #```removed```": "Press",
+            "# - item ##": "item",
+            "## C#": "C#",
+            "## Title#": "Title#",
+            r"## Literal \#": "Literal #",
+            "#hashtag": "#hashtag",
+            "####### Literal ##": "####### Literal ##",
+            "Text # Title ##": "Text # Title ##",
+            "> ## Quoted ##": "Quoted",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await strip_markdown(text, "*"), expected)
+
     async def test_inline_code(self):
         result = await strip_markdown("`code`", "*")
         self.assertEqual(result, "code")
@@ -137,6 +168,21 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
             "2*3*4 is 24": "2*3*4 is 24",
             "2**3 is 8": "2**3 is 8",
             "Type \\*literal\\* asterisks": "Type *literal* asterisks",
+        }
+        for text, expected in cases.items():
+            self.assertEqual(await strip_markdown(text, "*"), expected, text)
+
+    async def test_escaped_characters_kept_as_text(self):
+        cases = {
+            "Set my\\_var\\_name first": "Set my_var_name first",
+            "Use \\_init\\_ here": "Use _init_ here",
+            "\\# Not a heading": "# Not a heading",
+            "\\- Not a bullet": "- Not a bullet",
+            "\\[Not a link\\](x)": "[Not a link](x)",
+            "Keep \\~\\~this\\~\\~": "Keep ~~this~~",
+            "A \\\\ backslash": "A \\ backslash",
+            "Code `a\\_b` stays": "Code a\\_b stays",
+            "C:\\Users\\me": "C:\\Users\\me",
         }
         for text, expected in cases.items():
             self.assertEqual(await strip_markdown(text, "*"), expected, text)
@@ -447,6 +493,18 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await transform("0.25%", "*"), "zero point two five percent")
         self.assertEqual(await transform("50%", "*"), "fifty percent")
 
+    async def test_decimal_without_leading_zero(self):
+        # ".5%" is "0.5%", not a stray dot in front of "five percent".
+        self.assertEqual(
+            await expand_percentages()("a .5% fee", "*"), "a zero point five percent fee"
+        )
+        self.assertEqual(
+            await expand_percentages()("up .25 %", "*"), "up zero point two five percent"
+        )
+        self.assertEqual(await expand_percentages()("-.5%", "*"), "minus zero point five percent")
+        transform = expand_percentages(read_trailing_zeros=True)
+        self.assertEqual(await transform(".50%", "*"), "zero point five zero percent")
+
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
     async def test_degrees(self):
@@ -459,8 +517,6 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("1°C warmer", "*"), "1 degree Celsius warmer")
         self.assertEqual(await expand_units("a 90° turn", "*"), "a 90 degrees turn")
         self.assertEqual(await expand_units("1.0°C", "*"), "1.0 degrees Celsius")
-        self.assertEqual(await expand_units("-1°C", "*"), "-1 degree Celsius")
-        self.assertEqual(await expand_units("-5°C", "*"), "-5 degrees Celsius")
         self.assertEqual(await expand_units("72 ° F", "*"), "72 degrees Fahrenheit")
         # Lowercase scale letters are the same units; informal text often uses them.
         self.assertEqual(
@@ -476,6 +532,75 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("25°celsius", "*"), "25°celsius")
         # Degrees-minutes coordinates are left alone.
         self.assertEqual(await expand_units("40°30′N", "*"), "40°30′N")
+
+    async def test_range(self):
+        # The dash of a range is read as "to", not left between a digit and the unit.
+        self.assertEqual(await expand_units("a 5-10km run", "*"), "a 5 to 10 kilometers run")
+        self.assertEqual(await expand_units("a 5–10km run", "*"), "a 5 to 10 kilometers run")
+        self.assertEqual(await expand_units("20-25°C", "*"), "20 to 25 degrees Celsius")
+        self.assertEqual(await expand_units("20–25°C", "*"), "20 to 25 degrees Celsius")
+        self.assertEqual(
+            await expand_units("2.5 - 3°C overnight", "*"), "2.5 to 3 degrees Celsius overnight"
+        )
+        self.assertEqual(await expand_units("5 - 10 km", "*"), "5 to 10 kilometers")
+        self.assertEqual(await expand_units("5km-10km", "*"), "5 kilometers to 10 kilometers")
+        self.assertEqual(
+            await expand_units("5°C-10°C", "*"), "5 degrees Celsius to 10 degrees Celsius"
+        )
+        self.assertEqual(await expand_units("5-10 m/s", "*"), "5 to 10 meters per second")
+
+    async def test_range_lookalikes_unchanged(self):
+        # A dash that is not a range between two standalone unit quantities is left alone.
+        self.assertEqual(await expand_units("Q3-5km", "*"), "Q3-5 kilometers")
+        self.assertEqual(await expand_units("1-2-3km", "*"), "1-2-3 kilometers")
+        self.assertEqual(await expand_units("2025-2026", "*"), "2025-2026")
+        self.assertEqual(await expand_units("5-10%", "*"), "5-10%")
+        self.assertEqual(await expand_units("5-10 people", "*"), "5-10 people")
+        # Uneven spacing is a minus sign, not a range, matching expand_percentages.
+        self.assertEqual(await expand_units("5km -2km", "*"), "5 kilometers minus 2 kilometers")
+        # A "+/-" tolerance is not a minus sign, matching expand_percentages.
+        self.assertEqual(
+            await expand_units("accurate to +/-0.5°C", "*"),
+            "accurate to +/-0.5 degrees Celsius",
+        )
+        self.assertEqual(await expand_units("+/-2km", "*"), "+/-2 kilometers")
+        self.assertEqual(await expand_units("5km/-3km", "*"), "5 kilometers/-3 kilometers")
+
+    async def test_negative(self):
+        # A leading minus sign is spoken, not left as a hyphen in front of the unit.
+        self.assertEqual(await expand_units("-1°C", "*"), "minus 1 degree Celsius")
+        self.assertEqual(await expand_units("-5°C", "*"), "minus 5 degrees Celsius")
+        self.assertEqual(await expand_units("−5°C", "*"), "minus 5 degrees Celsius")
+        self.assertEqual(
+            await expand_units("down -5°C today", "*"), "down minus 5 degrees Celsius today"
+        )
+        self.assertEqual(await expand_units("(-5°C)", "*"), "(minus 5 degrees Celsius)")
+        self.assertEqual(await expand_units("-5km", "*"), "minus 5 kilometers")
+        self.assertEqual(await expand_units("-5m", "*"), "minus 5 meters")
+        self.assertEqual(await expand_units("-9.8 m/s", "*"), "minus 9.8 meters per second")
+        self.assertEqual(await expand_units("-100 km/h", "*"), "minus 100 kilometers per hour")
+        # A +/- tolerance is not a minus sign, matching expand_percentages.
+        self.assertEqual(await expand_units("+/-0.5°C", "*"), "+/-0.5 degrees Celsius")
+        # Negative ranges speak both signs and still read the dash as "to".
+        self.assertEqual(await expand_units("-10–-5°C", "*"), "minus 10 to minus 5 degrees Celsius")
+        self.assertEqual(await expand_units("−5–10°C", "*"), "minus 5 to 10 degrees Celsius")
+        self.assertEqual(
+            await expand_units("-5km–-2km", "*"),
+            "minus 5 kilometers to minus 2 kilometers",
+        )
+        # An evenly spaced dash between a number and a unit is a range, as with percentages.
+        self.assertEqual(await expand_units("10 - 5km", "*"), "10 to 5 kilometers")
+        # A spaced dash after a non-number is a separator, not a minus.
+        self.assertEqual(
+            await expand_units("Distance - 5km left", "*"), "Distance - 5 kilometers left"
+        )
+        # A hyphen joined to a preceding word is not a minus.
+        self.assertEqual(await expand_units("COVID-19", "*"), "COVID-19")
+        # The default VoiceFormatter enables expand_units but not expand_numbers.
+        self.assertEqual(
+            await VoiceFormatter()("down -5°C today", "*"),
+            "down minus 5 degrees Celsius today",
+        )
 
     async def test_rate_written_with_a_slash(self):
         # A unit over time expands as a whole, not just the part before the slash.
@@ -564,6 +689,17 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("Add 200g of flour", "*"), "Add 200 grams of flour")
         self.assertEqual(await expand_units("Buy 2L of milk", "*"), "Buy 2 liters of milk")
 
+    async def test_decimal_without_leading_zero(self):
+        # ".1km" is "0.1km": a decimal, so the unit takes the plural.
+        cases = {
+            "only .1km left": "only 0.1 kilometers left",
+            ".5 kg of flour": "0.5 kilograms of flour",
+            "-.5°C": "minus 0.5 degrees Celsius",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), expected)
+
 
 class TestExpandUnitsSingular(unittest.IsolatedAsyncioTestCase):
     """A quantity of exactly one takes the singular form of the unit."""
@@ -621,6 +757,60 @@ class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
     async def test_ghz_with_space(self):
         result = await expand_units("3 GHz processor", "*")
         self.assertIn("gigahertz", result)
+
+    async def test_informal_plurals(self):
+        # "lbs" is a plural abbreviation and reads as pounds, so the metric and
+        # time ones should read the same way rather than being left for the TTS.
+        self.assertEqual(await expand_units("The bag is 20 kgs", "*"), "The bag is 20 kilograms")
+        self.assertEqual(await expand_units("It is 5kms away", "*"), "It is 5 kilometers away")
+        self.assertEqual(await expand_units("Give me 5 mins", "*"), "Give me 5 minutes")
+        self.assertEqual(await expand_units("Wait 30 secs", "*"), "Wait 30 seconds")
+        self.assertEqual(await expand_units("5 hrs later", "*"), "5 hours later")
+
+    async def test_time_abbreviations(self):
+        # These exist only as the thing after a slash ("5 km/h"), so a bare
+        # "30 sec" was left unexpanded.
+        self.assertEqual(await expand_units("in 30 sec", "*"), "in 30 seconds")
+        self.assertEqual(await expand_units("in 5 min", "*"), "in 5 minutes")
+        self.assertEqual(await expand_units("in 2 hr", "*"), "in 2 hours")
+
+    async def test_time_abbreviation_keeps_rate_reading(self):
+        # Adding the bare forms must not change how a rate is read.
+        self.assertEqual(await expand_units("at 5 km/h", "*"), "at 5 kilometers per hour")
+        self.assertEqual(await expand_units("at 10 m/s", "*"), "at 10 meters per second")
+
+    async def test_plural_abbreviation_is_still_one_quantity(self):
+        self.assertEqual(await expand_units("a 5-10kgs bag", "*"), "a 5 to 10 kilograms bag")
+        self.assertEqual(await expand_units("1 kgs left", "*"), "1 kilogram left")
+
+    async def test_time_abbreviations_not_read_inside_words(self):
+        for text in ("5 minor issues", "3 seconds", "2 hours", "1 in 5", "5 minimum", "7 section"):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), text)
+
+    async def test_time_abbreviations_in_rates(self):
+        self.assertEqual(await expand_units("5 kms/h", "*"), "5 kilometers per hour")
+        self.assertEqual(await expand_units("30 sec/min", "*"), "30 seconds per minute")
+
+    async def test_time_abbreviation_singular_and_case(self):
+        self.assertEqual(await expand_units("1 min left", "*"), "1 minute left")
+        self.assertEqual(await expand_units("1 hr", "*"), "1 hour")
+        self.assertEqual(await expand_units("5 Mins", "*"), "5 minutes")
+        self.assertEqual(await expand_units("2.5 hrs", "*"), "2.5 hours")
+
+    async def test_all_caps_time_abbreviations_left_as_acronyms(self):
+        for text in (
+            "Please see the Q3 HR report.",
+            "Call our 24/7 HR helpline.",
+            "Read the 2024 SEC filing.",
+            "the 2025 MIN number",
+            "Open 24 HRS",
+            "Wait 10 MINS",
+            "5 SECS",
+            "30 SEC/MIN",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), text)
 
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
@@ -768,6 +958,26 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_currency("$3.567", "*"), "three dollars and fifty-six cents")
         self.assertEqual(await expand_currency("£1.999", "*"), "one pound and ninety-nine pence")
 
+    async def test_sub_cent_amount_not_read_as_zero(self):
+        # A price under one cent has no whole cents, so it is read digit by digit
+        # rather than as "zero dollars". Per-minute and per-token rates look like this.
+        self.assertEqual(
+            await expand_currency("Calls are $0.0085 per minute", "*"),
+            "Calls are zero point zero zero eight five dollars per minute",
+        )
+        self.assertEqual(await expand_currency("$0.005", "*"), "zero point zero zero five dollars")
+        self.assertEqual(await expand_currency("€0.001", "*"), "zero point zero zero one euros")
+        # An amount of a cent or more keeps the cent reading, and zero stays zero.
+        self.assertEqual(await expand_currency("$0.015", "*"), "zero dollars and one cent")
+        self.assertEqual(await expand_currency("$0.000", "*"), "zero dollars")
+        # Longer fractions and trailing zeros follow the scaled-amount reading.
+        self.assertEqual(
+            await expand_currency("$0.00849", "*"), "zero point zero zero eight four nine dollars"
+        )
+        self.assertEqual(await expand_currency("$0.0050", "*"), "zero point zero zero five dollars")
+        # The same holds with a whole part: the sub-cent remainder is not dropped.
+        self.assertEqual(await expand_currency("$1.005", "*"), "one point zero zero five dollars")
+
     async def test_scaled_amount_drops_trailing_zeros(self):
         # "$2.50 million" is two and a half million, so the zero is not read out.
         self.assertEqual(
@@ -841,7 +1051,6 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
     async def test_leading_minus_is_read_as_minus(self):
         # "-$5" used to expand to "-five dollars", leaving a bare hyphen that
         # TTS often skips or reads as "dash". A Unicode minus is the same.
-        # A range such as "$10-$20" must keep the hyphen (it is not a negative).
         self.assertEqual(await expand_currency("-$5", "*"), "minus five dollars")
         self.assertEqual(
             await expand_currency("Your balance is -$2.50", "*"),
@@ -849,12 +1058,10 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await expand_currency("−€3", "*"), "minus three euros")
         self.assertEqual(await expand_currency("(-$5)", "*"), "(minus five dollars)")
-        self.assertEqual(await expand_currency("$10-$20", "*"), "ten dollars-twenty dollars")
         # A spaced hyphen is a dash separator, not a minus sign.
         self.assertEqual(
             await expand_currency("Latte - $4.50", "*"), "Latte - four dollars and fifty cents"
         )
-        self.assertEqual(await expand_currency("$10 - $20", "*"), "ten dollars - twenty dollars")
         self.assertEqual(
             await VoiceFormatter()("charged -$5 last month", "*"),
             "charged minus five dollars last month",
@@ -887,6 +1094,149 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             await expand_currency("₹12,34,567m", "*"),
             "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees",
         )
+
+    async def test_indian_scale_words(self):
+        # Lakh and crore scale the amount the way thousand/million/billion do;
+        # left unread they are glued after the unit ("two rupees crore").
+        self.assertEqual(await expand_currency("₹2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("₹1.5 crore", "*"), "one point five crore rupees")
+        self.assertEqual(await expand_currency("₹5 lakh", "*"), "five lakh rupees")
+        self.assertEqual(await expand_currency("₹2.5 lakh", "*"), "two point five lakh rupees")
+
+    async def test_indian_scale_words_are_spoken_singular(self):
+        # Indian English says "five lakh rupees", never "five lakhs rupees".
+        self.assertEqual(await expand_currency("₹5 lakhs", "*"), "five lakh rupees")
+        self.assertEqual(await expand_currency("₹2 crores", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("₹2.5 lac", "*"), "two point five lakh rupees")
+
+    async def test_indian_scale_abbreviation(self):
+        self.assertEqual(await expand_currency("₹1.5cr", "*"), "one point five crore rupees")
+
+    async def test_stacked_scale_words(self):
+        # Large Indian amounts stack scales: a lakh crore is 10^12.
+        self.assertEqual(
+            await expand_currency("₹1.5 lakh crore", "*"), "one point five lakh crore rupees"
+        )
+        self.assertEqual(
+            await expand_currency("₹45 lakh crores", "*"), "forty-five lakh crore rupees"
+        )
+        self.assertEqual(
+            await expand_currency("₹5 lakh crorepati", "*"), "five lakh rupees crorepati"
+        )
+
+    async def test_scale_word_with_lookalike_letters(self):
+        # IGNORECASE matches "ſ" as "s": the word is a scale the table doesn't name.
+        self.assertEqual(await expand_currency("$5 thouſand", "*"), "five thouſand dollars")
+
+    async def test_indian_scale_word_in_a_sentence(self):
+        self.assertEqual(
+            await expand_currency("The flat costs ₹1.5 crore in Pune.", "*"),
+            "The flat costs one point five crore rupees in Pune.",
+        )
+
+    async def test_scale_word_must_be_a_word(self):
+        # A word that merely starts with a scale name is not a scale.
+        self.assertEqual(await expand_currency("₹5 lakeside", "*"), "five rupees lakeside")
+
+    async def test_amount_without_leading_zero(self):
+        # "$.99" is "$0.99": it is read like any other amount, not left as written.
+        cases = {
+            "Only $.99 today": "Only zero dollars and ninety-nine cents today",
+            "£.50": "zero pounds and fifty pence",
+            "-$.25": "minus zero dollars and twenty-five cents",
+            "$.0085 per minute": "zero point zero zero eight five dollars per minute",
+            "$.5m": "zero point five million dollars",
+            # A dotted sequence after the symbol is still not an amount.
+            "$.1.2": "$.1.2",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), expected)
+
+    async def test_range(self):
+        self.assertEqual(await expand_currency("$10-$20", "*"), "ten dollars to twenty dollars")
+        self.assertEqual(await expand_currency("€5–€8", "*"), "five euros to eight euros")
+        self.assertEqual(
+            await expand_currency("$150 - $200 a night", "*"),
+            "one hundred and fifty dollars to two hundred dollars a night",
+        )
+        self.assertEqual(await expand_currency("$10 -$5", "*"), "ten dollars minus five dollars")
+        self.assertEqual(await expand_currency("$10–$20", "*"), "ten dollars to twenty dollars")
+        self.assertEqual(
+            await expand_currency("$10k-$20k", "*"),
+            "ten thousand dollars to twenty thousand dollars",
+        )
+        self.assertEqual(
+            await expand_currency("₹1,00,000-₹2,00,000", "*"),
+            "one hundred thousand rupees to two hundred thousand rupees",
+        )
+        self.assertEqual(
+            await VoiceFormatter()("$10-$20 or 5-10%", "*"),
+            "ten dollars to twenty dollars or 5 to ten percent",
+        )
+
+    async def test_range_with_one_symbol(self):
+        cases = {
+            "$10-20": "ten dollars to twenty dollars",
+            "€5–8 each": "five euros to eight euros each",
+            "$1.50-2.50": "one dollar and fifty cents to two dollars and fifty cents",
+            "$5M-10M": "five million dollars to ten million dollars",
+            "$500k-1M": "five hundred thousand dollars to one million dollars",
+            # A scale written once applies to both amounts.
+            "$20-30 million": "twenty million dollars to thirty million dollars",
+            "$2-3bn": "two billion dollars to three billion dollars",
+            "₹2-3 lakh crore": "two lakh crore rupees to three lakh crore rupees",
+            "Rs 10-20": "ten rupees to twenty rupees",
+            # The second number is not a price.
+            "$10-20%": "ten dollars-20%",
+            "$50-3-day pass": "fifty dollars-3-day pass",
+            "$5–30–day pass": "five dollars–30–day pass",
+            "$3-4 million-a-year": "three dollars-4 million-a-year",
+            "$99-12 month plan": "ninety-nine dollars-12 month plan",
+            "$50 - 2 nights": "fifty dollars - 2 nights",
+            "$100-2026-01-05": "one hundred dollars-2026-01-05",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter()("It costs $10-20 a month", "*"),
+            "It costs ten dollars to twenty dollars a month",
+        )
+
+    async def test_currency_codes(self):
+        # "Rs" is how Indian amounts are written when no symbol is available.
+        self.assertEqual(await expand_currency("Rs 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs. 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency("Rs.500", "*"), "five hundred rupees")
+
+    async def test_currency_code_scales_and_subunits(self):
+        self.assertEqual(await expand_currency("Rs 2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency("Rs 2.5 lakh", "*"), "two point five lakh rupees")
+        self.assertEqual(await expand_currency("Rs 42.50", "*"), "forty-two rupees and fifty paise")
+
+    async def test_currency_code_must_start_a_word(self):
+        # A code is case-sensitive and must not start inside a word: "RS232 port",
+        # "Audi RS3" and "cars" all keep their letters, not rupees.
+        for text in (
+            "cars 500",
+            "Mrs 500",
+            "Audi RS3 costs more",
+            "RS232 port",
+            "RS 500",
+            "rs 500",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), text)
+
+    async def test_currency_code_range_and_minus(self):
+        self.assertEqual(await expand_currency("Rs 10-Rs 20", "*"), "ten rupees to twenty rupees")
+        self.assertEqual(await expand_currency("-Rs 5", "*"), "minus five rupees")
+        self.assertEqual(await expand_currency("-Rs 500", "*"), "minus five hundred rupees")
+        # A code that only starts a word ("-Rsvp") or the wrong case ("-RS") is not a
+        # negative amount.
+        self.assertEqual(await expand_currency("-Rsvp now", "*"), "-Rsvp now")
+        self.assertEqual(await expand_currency("-RS 500", "*"), "-RS 500")
 
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
@@ -991,6 +1341,45 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
         result = await expand_numbers(digit_cutoff=2025)("opens in 2026", "*")
         self.assertIn("2 0 2 6", result)
 
+    async def test_grouped_number_above_cutoff_expands_to_words(self):
+        # Thousand separators mark a quantity, so the cutoff for IDs and years doesn't apply.
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "5,000 people": "five thousand people",
+            "10,000,000": "ten million",
+            "12,345.5": "twelve thousand, three hundred and forty-five point five",
+            "5000 people": "5 0 0 0 people",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
+    async def test_indian_digit_grouping(self):
+        # Indian lakh/crore grouping (2-digit groups before the last 3 digits) must
+        # be read as a single quantity, matching expand_currency, rather than split
+        # at the first comma ("1,00,000" -> "one,zero").
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "1,00,000 people": "one hundred thousand people",
+            "2,50,000": "two hundred and fifty thousand",
+            "2,50,000.50": "two hundred and fifty thousand point five zero",
+            "10,00,000": "one million",
+            "1,23,45,678": (
+                "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight"
+            ),
+            "-1,00,000": "minus one hundred thousand",
+            "1, 20, 300": "one, twenty, three hundred",
+            "1,2,3": "one,two,three",
+            "10,20,30": "ten,twenty,thirty",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter(expand_numbers=True)("Population is 1,00,000.", "*"),
+            "Population is one hundred thousand.",
+        )
+
     async def test_cutoff_is_inclusive(self):
         # The cutoff uses `>` not `>=`, so a number equal to it is still expanded.
         result = await expand_numbers(digit_cutoff=2025)("2025", "*")
@@ -1064,6 +1453,36 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_clock_time_left_alone(self):
+        # "9:05" read as two numbers becomes "nine:five", which loses the "oh"; TTS
+        # engines read a clock time or a ratio correctly as written.
+        transform = expand_numbers(digit_cutoff=None)
+        cases = {
+            "The meeting is at 9:05 today.": "The meeting is at 9:05 today.",
+            "Doors open at 12:00.": "Doors open at 12:00.",
+            "It ran for 1:30:45": "It ran for 1:30:45",
+            "Mix it 3:1 with water": "Mix it 3:1 with water",
+            "Step 1: open 2 files": "Step one: open two files",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
+    async def test_decimal_without_leading_zero(self):
+        # ".5" is "0.5": the fraction is read as a decimal, not left behind a stray dot.
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "a .5 chance": "a zero point five chance",
+            "a rate of .25": "a rate of zero point two five",
+            "(.75)": "(zero point seven five)",
+            "-.5": "minus zero point five",
+            # A dotted sequence is still left whole.
+            "version 1.2.3": "version 1.2.3",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
 
 class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
     """``expand_units`` and ``expand_numbers`` have to agree on decimal quantities.
@@ -1093,6 +1512,7 @@ class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
             "2.0km left": "two point zero kilometers left",
             "1.5km left": "one point five kilometers left",
             "1.0hz tone": "one point zero hertz tone",
+            ".1km left": "zero point one kilometers left",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
