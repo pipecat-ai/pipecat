@@ -47,6 +47,7 @@ def _make_tts_app(
     status: int = 200,
     error_body: dict | None = None,
     wav: bool = False,
+    sample_rate: int = 24000,
     truncate_stream: bool = False,
 ):
     async def handler(request):
@@ -57,7 +58,7 @@ def _make_tts_app(
                 status=status,
             )
 
-        payload = pcm_to_wav(audio, 24000) if wav else audio
+        payload = pcm_to_wav(audio, sample_rate) if wav else audio
         if truncate_stream:
             response = web.StreamResponse(
                 status=200,
@@ -206,10 +207,57 @@ def test_split_text_respects_600_char_and_single_paragraph_limits():
     assert all(len(p) <= 600 and "\n" not in p for p in pieces)
 
 
-def test_invalid_response_format_raises():
-    """Streaming mode rejects non-PCM/WAV formats at initialization."""
-    with pytest.raises(ValueError, match="Streaming Spero TTS"):
-        SperoTTSService(api_key="test-key", aiohttp_session=None, response_format="mp3")  # type: ignore[arg-type]
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("response_format", ["mp3", "flac", "opus", "ulaw", "unknown"])
+def test_invalid_response_format_raises(stream, response_format):
+    """Both streaming and file modes reject non-PCM/WAV formats at initialization."""
+    with pytest.raises(ValueError, match="raw PCM16 / WAV audio"):
+        SperoTTSService(
+            api_key="test-key",
+            aiohttp_session=None,  # type: ignore[arg-type]
+            stream=stream,
+            response_format=response_format,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["wav", "pcm"])
+@pytest.mark.parametrize("sample_rate", [8000, 16000, 24000])
+async def test_spero_tts_file_mode_formats_and_sample_rates(
+    aiohttp_client, response_format, sample_rate
+):
+    """Non-streaming file mode supports wav and pcm across 8000/16000/24000 Hz."""
+    requests: list = []
+    pcm_audio = b"\x01\x02" * 1024
+    client = await aiohttp_client(
+        _make_tts_app(
+            requests,
+            pcm_audio,
+            wav=(response_format == "wav"),
+            sample_rate=sample_rate,
+        )
+    )
+
+    async with _tts_service(
+        client,
+        sample_rate=sample_rate,
+        stream=False,
+        response_format=response_format,
+    ) as tts:
+        down_frames, _ = await run_test(tts, frames_to_send=[TTSSpeakFrame(text="File mode.")])
+
+    assert requests[0]["body"] == {
+        "model": "spero-v1",
+        "input": "File mode.",
+        "voice": "spero-f1",
+        "response_format": response_format,
+        "stream": False,
+        "sample_rate": sample_rate,
+    }
+    audio_frames = [f for f in down_frames if isinstance(f, TTSAudioRawFrame)]
+    assert audio_frames
+    assert all(f.sample_rate == sample_rate and f.num_channels == 1 for f in audio_frames)
+    assert b"".join(f.audio for f in audio_frames) == pcm_audio
 
 
 @pytest.mark.asyncio

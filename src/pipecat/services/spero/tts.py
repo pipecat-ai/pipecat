@@ -45,8 +45,9 @@ SPERO_VOICES = ("spero-f1", "spero-m1")
 DEFAULT_VOICE = "spero-f1"
 DEFAULT_MODEL = "spero-v1"
 
-_STREAM_FORMATS = ("pcm", "wav")
-_FILE_FORMATS = ("mp3", "wav", "flac", "opus", "pcm", "ulaw")
+# Pipecat's SperoTTSService frames raw 16-bit linear PCM / WAV audio and does not
+# decode compressed (mp3, flac, opus) or µ-law (ulaw) formats.
+_VALID_FORMATS = ("wav", "pcm")
 
 _PLAINTEXT_SCHEMES = ("http", "ws")
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -169,22 +170,20 @@ class SperoTTSService(TTSService):
                 and ``24000`` are requested directly.
             stream: Whether to stream PCM/WAV chunks (``True``, ~330 ms TTFB)
                 or request complete audio files (``False``).
-            response_format: Audio format. Streaming supports ``"pcm"``
-                (default) or ``"wav"``; non-streaming supports ``"mp3"``,
-                ``"wav"``, ``"flac"``, ``"opus"``, ``"pcm"``, or ``"ulaw"``.
+            response_format: Audio format. Both streaming and non-streaming
+                modes support ``"pcm"`` (default) and ``"wav"``, as
+                ``SperoTTSService`` frames raw 16-bit linear PCM / WAV audio
+                and does not decode compressed or µ-law formats.
             zero_data_retention: Whether to send ``X-Data-Retention: zero`` on
                 HTTP requests.
             settings: Runtime-updatable settings.
             **kwargs: Additional keyword arguments passed to ``TTSService``.
         """
-        if stream and response_format not in _STREAM_FORMATS:
+        if response_format not in _VALID_FORMATS:
             raise ValueError(
-                f"Streaming Spero TTS requires response_format in {_STREAM_FORMATS}, "
+                f"Pipecat's SperoTTSService frames raw PCM16 / WAV audio and does not decode "
+                f"compressed or µ-law formats; response_format must be in {_VALID_FORMATS}, "
                 f"got {response_format!r}"
-            )
-        if not stream and response_format not in _FILE_FORMATS:
-            raise ValueError(
-                f"Spero TTS requires response_format in {_FILE_FORMATS}, got {response_format!r}"
             )
 
         default_settings = self.Settings(
