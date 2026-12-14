@@ -30,7 +30,7 @@ from pipecat.frames.frames import (  # noqa: E402
     TTSAudioRawFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection  # noqa: E402
-from pipecat.tests.utils import run_test  # noqa: E402
+from pipecat.tests.utils import SleepFrame, run_test  # noqa: E402
 from pipecat.transports.base_output import BaseOutputTransport  # noqa: E402
 from pipecat.transports.sip.connection import SIPConnection  # noqa: E402
 from pipecat.transports.sip.transport import (  # noqa: E402
@@ -1848,6 +1848,43 @@ async def test_a_queued_call_transfer_does_not_wait_for_a_call_that_stopped_send
     await output.write_frame(SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"}))
 
     connection.audio_info.assert_called_once()
+    target.dial.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_queued_call_transfer_survives_the_caller_talking_over_the_bot():
+    transport, connection, target = _in_a_call(audio_out_sample_rate=8000)
+    # The call's transmit buffer drains in real time, so the speech plays at its own length.
+    sent = {"bytes": 0, "at": asyncio.get_running_loop().time()}
+
+    def buffered():
+        now = asyncio.get_running_loop().time()
+        sent["bytes"] = max(0, sent["bytes"] - int((now - sent["at"]) * 16000))
+        sent["at"] = now
+        return sent["bytes"]
+
+    def write_audio(pcm):
+        sent["bytes"] = buffered() + len(pcm)
+        return len(pcm)
+
+    connection.audio_info = Mock(side_effect=lambda: tx_info(tx_buffered=buffered()))
+    connection.write_audio = Mock(side_effect=write_audio)
+    output = SIPOutputTransport(transport, connection, transport._params)
+    speech = TTSAudioRawFrame(audio=b"\x01\x00" * 4000, sample_rate=8000, num_channels=1)
+    transfer = SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"})
+
+    # The caller talks a tenth of a second into the half-second sentence.
+    await run_test(
+        output,
+        frames_to_send=[
+            speech,
+            transfer,
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+            SleepFrame(sleep=0.6),
+        ],
+    )
+
     target.dial.assert_awaited_once()
 
 

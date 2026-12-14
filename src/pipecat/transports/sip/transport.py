@@ -367,12 +367,18 @@ class SIPCallTransferFrame(DataFrame):
     its sentence first. A transfer that cannot start is pushed as an
     error.
 
+    The frame is uninterruptible, so a caller who talks over the bot does
+    not call the transfer off. Set ``interruptible = False`` on the
+    ``TTSSpeakFrame`` before it too, or the caller can cut that sentence
+    short.
+
     Parameters:
         settings: The call transfer settings, as
             :meth:`SIPTransport.sip_call_transfer` takes them.
     """
 
     settings: Mapping[str, Any] = field(default_factory=dict)
+    interruptible: bool = field(default=False, init=False)
 
 
 class _RingToneMixer(BaseAudioMixer):
