@@ -8,7 +8,7 @@ import asyncio
 import unittest
 import warnings
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from loguru import logger
@@ -20,6 +20,7 @@ from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMAdapter
 from pipecat.frames.frames import (
     BackgroundWorkFinishedFrame,
     BackgroundWorkStartedFrame,
+    EndFrame,
     FunctionCallCancelFrame,
     FunctionCallFromLLM,
     FunctionCallInProgressFrame,
@@ -30,11 +31,13 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
+    StartFrame,
 )
 from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import (
     FunctionCallParams,
+    FunctionCallRegistryItem,
     FunctionCallRunnerItem,
     LLMService,
 )
@@ -76,6 +79,31 @@ class MockLLMService(LLMService):
         )
 
 
+async def _set_up(service: LLMService):
+    """Set the service up outside a pipeline, so it runs its function calls in tasks."""
+    await service.setup(
+        frame_processor_setup(
+            TaskManager(),
+            pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None),
+        )
+    )
+
+
+async def _finish_function_calls(service: LLMService):
+    """Wait until the service has no function call in flight."""
+    while service.running_function_calls():
+        await asyncio.sleep(0.01)
+
+
+async def _sync_tools(service: LLMService, context: LLMContext | None = None):
+    """Have the service sync its tools, as it does on every inference."""
+    await service.process_frame(LLMContextFrame(context or LLMContext()), FrameDirection.DOWNSTREAM)
+
+
+async def _update_settings(service: LLMService, delta: LLMSettings):
+    await service.process_frame(LLMUpdateSettingsFrame(delta=delta), FrameDirection.DOWNSTREAM)
+
+
 class TestUnparameterizedSubclass(unittest.TestCase):
     """Backward-compat coverage: third-party providers subclass LLMService
     without specifying a generic adapter parameter. That should keep working
@@ -96,18 +124,9 @@ class TestUnparameterizedSubclass(unittest.TestCase):
 
 
 class TestLLMService(unittest.IsolatedAsyncioTestCase):
-    async def _run_function_calls_inline(self, service: MockLLMService):
-        async def run_inline(runner_items):
-            for runner_item in runner_items:
-                await service._run_function_call(runner_item)
-
-        service._run_parallel_function_calls = run_inline
-        service._run_sequential_function_calls = run_inline
-
     async def test_missing_function_call_emits_terminal_result(self):
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         recorded_frames = []
 
@@ -127,6 +146,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
             )
+            await _finish_function_calls(service)
 
         self.assertEqual(
             [type(frame) for frame in recorded_frames],
@@ -152,8 +172,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
     async def test_handler_that_raises_settles_the_call_with_the_failure(self):
         """The LLM reads a stand-in message; the frame says what went wrong."""
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         async def explode(params):
             raise RuntimeError("the API is down")
@@ -178,6 +197,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        await _finish_function_calls(service)
 
         result = recorded_frames[-1]
         self.assertIsInstance(result, FunctionCallResultFrame)
@@ -189,8 +209,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_call_that_returns_carries_no_error(self):
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         async def handler(params):
             await params.result_callback({"temperature": 12})
@@ -214,6 +233,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        await _finish_function_calls(service)
 
         result = recorded_frames[-1]
         self.assertEqual(result.result, {"temperature": 12})
@@ -222,7 +242,6 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
     async def test_function_unregistered_between_queue_and_execute(self):
         """Function unregistered between queuing and execution still terminates."""
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
 
         async def real_handler(params):
             await params.result_callback("should not be called")
@@ -235,15 +254,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
             recorded_frames.append(frame_cls(**kwargs))
 
         service.broadcast_frame = mock_broadcast_frame
-
-        async def run_inline(runner_items):
-            # Simulate the function being unregistered after queuing but before execution.
-            service.unregister_function("doomed_tool")
-            for runner_item in runner_items:
-                await service._run_function_call(runner_item)
-
-        service._run_parallel_function_calls = run_inline
-        service._run_sequential_function_calls = run_inline
+        await _set_up(service)
 
         await service.run_function_calls(
             [
@@ -255,6 +266,9 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        # The call is queued, and its task hasn't taken its first step yet.
+        service.unregister_function("doomed_tool")
+        await _finish_function_calls(service)
 
         self.assertEqual(
             [type(frame) for frame in recorded_frames],
@@ -293,6 +307,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                 for name in ("tool_a", "tool_b")
             ]
         )
+        await _finish_function_calls(service)
         started = [f for f in recorded_frames if isinstance(f, FunctionCallsStartedFrame)]
         in_progress = [f for f in recorded_frames if isinstance(f, FunctionCallInProgressFrame)]
         return started, in_progress
@@ -300,8 +315,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
     async def test_function_calls_started_frame_carries_the_group_id(self):
         """The aggregator learns each call's group before its in-progress frame (#4908)."""
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         started, in_progress = await self._record_started_and_in_progress(service)
 
@@ -311,8 +325,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
 
     async def test_function_calls_started_frame_has_no_group_when_not_grouping(self):
         service = MockLLMService(group_parallel_tools=False)
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         started, in_progress = await self._record_started_and_in_progress(service)
 
@@ -322,8 +335,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
     async def test_missing_function_call_dev_error_logged_as_error(self):
         """Tool advertised to the LLM but missing a handler → logger.error."""
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
         service.broadcast_frame = AsyncMock()
 
         context = LLMContext(
@@ -350,6 +362,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
             )
+            await _finish_function_calls(service)
 
         errors = [c.args[0] for c in mock_logger.error.call_args_list]
         warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
@@ -365,8 +378,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
     async def test_missing_function_call_hallucination_logged_as_warning(self):
         """Tool not advertised to the LLM → logger.warning (hallucination)."""
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
         service.broadcast_frame = AsyncMock()
 
         context = LLMContext(
@@ -393,6 +405,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
             )
+            await _finish_function_calls(service)
 
         warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
         errors = [c.args[0] for c in mock_logger.error.call_args_list]
@@ -408,8 +421,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
     async def test_catch_all_handler_suppresses_missing_warnings(self):
         """register_function(None, ...) suppresses both dev-error and hallucination logs."""
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
         service.broadcast_frame = AsyncMock()
 
         async def catch_all(params):
@@ -428,6 +440,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
             )
+            await _finish_function_calls(service)
 
         errors = [c.args[0] for c in mock_logger.error.call_args_list]
         warnings = [c.args[0] for c in mock_logger.warning.call_args_list]
@@ -436,8 +449,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_function_call_allows_user_mute_cleanup(self):
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         recorded_frames = []
 
@@ -456,6 +468,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        await _finish_function_calls(service)
 
         strategy = FunctionCallUserMuteStrategy()
         muted = False
@@ -470,8 +483,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
         tracking.
         """
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         async def async_tool(params: FunctionCallParams):
             await params.result_callback("done")
@@ -479,7 +491,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
         service.register_function(
             "async_tool", async_tool, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
 
         recorded_frames = []
 
@@ -498,6 +510,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        await _finish_function_calls(service)
 
         self.assertNotIn(FunctionCallsStartedFrame, [type(frame) for frame in recorded_frames])
 
@@ -513,8 +526,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
         update, so the mute strategy sees the same tool call id finish twice.
         """
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
-        await self._run_function_calls_inline(service)
+        await _set_up(service)
 
         async def async_tool(params: FunctionCallParams):
             await params.result_callback(
@@ -525,7 +537,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
         service.register_function(
             "async_tool", async_tool, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
 
         recorded_frames = []
 
@@ -544,6 +556,7 @@ class TestLLMService(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        await _finish_function_calls(service)
 
         self.assertEqual(
             len([f for f in recorded_frames if isinstance(f, FunctionCallResultFrame)]), 2
@@ -561,14 +574,7 @@ class TestBackgroundWorkFrames(unittest.IsolatedAsyncioTestCase):
     """An async call is work the conversation waits on; a synchronous one holds it."""
 
     async def _frames_for(self, service: MockLLMService, function_name: str) -> list:
-        service._call_event_handler = AsyncMock()
-
-        async def run_inline(runner_items):
-            for runner_item in runner_items:
-                await service._run_function_call(runner_item)
-
-        service._run_parallel_function_calls = run_inline
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _set_up(service)
 
         frames = []
 
@@ -586,6 +592,7 @@ class TestBackgroundWorkFrames(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        await _finish_function_calls(service)
         return frames
 
     async def test_an_async_call_is_bracketed_by_the_work_frames(self):
@@ -640,11 +647,12 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
     HANDLER_DURATION = 0.4
     SETTLE = 0.6
 
-    def _service(self, **kwargs) -> tuple[MockLLMService, list]:
+    async def _service(self, **kwargs) -> tuple[MockLLMService, list]:
         service = MockLLMService(**kwargs)
-        # These tests exercise real function call tasks, so the service needs
-        # the task manager a pipeline would otherwise hand it.
-        service._task_manager = TaskManager()
+        await _set_up(service)
+        # The sequential runner starts with the service.
+        await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        self.addAsyncCleanup(service.cleanup)
 
         broadcast_frames = []
 
@@ -667,12 +675,9 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         )
 
     async def _assert_timeout_cancels_handler(self, run_in_parallel: bool):
-        service, frames = self._service(
+        service, frames = await self._service(
             function_call_timeout_secs=self.TIMEOUT, run_in_parallel=run_in_parallel
         )
-        if not run_in_parallel:
-            await service._create_sequential_runner_task()
-
         side_effects = []
         rolled_back = []
 
@@ -700,9 +705,6 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        if not run_in_parallel:
-            await service._cancel_sequential_runner_task()
-
     async def test_timeout_cancels_handler_before_its_side_effect(self):
         await self._assert_timeout_cancels_handler(run_in_parallel=True)
 
@@ -710,7 +712,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         await self._assert_timeout_cancels_handler(run_in_parallel=False)
 
     async def test_timeout_notifies_application_code(self):
-        service, _ = self._service(function_call_timeout_secs=self.TIMEOUT)
+        service, _ = await self._service(function_call_timeout_secs=self.TIMEOUT)
         cancelled = []
 
         @service.event_handler("on_function_calls_cancelled")
@@ -728,7 +730,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_timeout_asks_for_inference(self):
         """Nothing else follows up on a deadline, so it has to run the LLM."""
-        service, frames = self._service(function_call_timeout_secs=self.TIMEOUT)
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
 
         async def slow(params: FunctionCallParams):
             await asyncio.sleep(self.HANDLER_DURATION)
@@ -742,7 +744,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_interruption_does_not_ask_for_inference(self):
         """The user is talking; a cancelled call must not answer over them."""
-        service, frames = self._service()
+        service, frames = await self._service()
 
         async def slow(params: FunctionCallParams):
             await asyncio.sleep(self.HANDLER_DURATION)
@@ -750,7 +752,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         service.register_function("slow", slow)
         await self._run_call(service, "slow")
         await asyncio.sleep(self.TIMEOUT)
-        await service._handle_interruptions(InterruptionFrame())
+        await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
         await asyncio.sleep(self.SETTLE)
 
         self.assertIsInstance(frames[-1], FunctionCallCancelFrame)
@@ -758,7 +760,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_llm_requested_cancellation_does_not_ask_for_inference(self):
         """The cancelling tool's own result runs the LLM; a second run would double up."""
-        service, frames = self._service()
+        service, frames = await self._service()
 
         async def slow(params: FunctionCallParams):
             await asyncio.sleep(self.HANDLER_DURATION)
@@ -775,10 +777,9 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_sequential_runner_survives_a_timeout(self):
         """A cancelled call must not take the sequential runner down with it."""
-        service, frames = self._service(
+        service, frames = await self._service(
             function_call_timeout_secs=self.TIMEOUT, run_in_parallel=False
         )
-        await service._create_sequential_runner_task()
 
         completed = []
 
@@ -798,13 +799,10 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(self.SETTLE)
 
         self.assertEqual(completed, ["call_2"])
-        self.assertFalse(service._sequential_runner_task.done())
-
-        await service._cancel_sequential_runner_task()
 
     async def test_result_delivered_after_a_timeout_is_rejected(self):
         """A handler that outlives its deadline can't settle the call late."""
-        service, frames = self._service(function_call_timeout_secs=self.TIMEOUT)
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
 
         async def stubborn(params: FunctionCallParams):
             try:
@@ -823,7 +821,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_result_delivered_after_an_interruption_is_rejected(self):
         """Cancellation settles a call whatever triggered it, not just a timeout."""
-        service, frames = self._service()
+        service, frames = await self._service()
 
         async def stubborn(params: FunctionCallParams):
             try:
@@ -835,14 +833,14 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         service.register_function("stubborn", stubborn)
         await self._run_call(service, "stubborn")
         await asyncio.sleep(self.TIMEOUT)
-        await service._handle_interruptions(InterruptionFrame())
+        await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
         await asyncio.sleep(self.SETTLE)
 
         self.assertFalse(any(isinstance(frame, FunctionCallResultFrame) for frame in frames))
         self.assertIsInstance(frames[-1], FunctionCallCancelFrame)
 
     async def test_handler_finishing_within_the_deadline_is_untouched(self):
-        service, frames = self._service(function_call_timeout_secs=self.HANDLER_DURATION)
+        service, frames = await self._service(function_call_timeout_secs=self.HANDLER_DURATION)
 
         async def quick(params: FunctionCallParams):
             await asyncio.sleep(self.TIMEOUT)
@@ -860,7 +858,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_deferred_result_after_the_handler_returns_is_delivered(self):
         """The deadline covers the handler; a call it deferred still settles."""
-        service, frames = self._service(function_call_timeout_secs=self.TIMEOUT)
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
         deferred = {}
 
         async def defer(params: FunctionCallParams):
@@ -891,7 +889,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         has already settled the call and rejected its result, so the pipeline
         still has to be told the call is over.
         """
-        service, frames = self._service(function_call_timeout_secs=self.TIMEOUT)
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
         cancelled = []
 
         @service.event_handler("on_function_calls_cancelled")
@@ -903,7 +901,9 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
         service.register_function("quick", quick)
         runner_item = FunctionCallRunnerItem(
-            registry_item=service._functions["quick"],
+            registry_item=FunctionCallRegistryItem(
+                function_name="quick", handler=quick, cancel_on_interruption=True
+            ),
             function_name="quick",
             tool_call_id="call_1",
             arguments={},
@@ -913,7 +913,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
         # No task is tracked for this call, exactly as when the handler beat
         # the timeout to the finish.
-        self.assertEqual(service._function_call_tasks, {})
+        self.assertEqual(service.running_function_calls(), [])
         await service._timeout_function_call(runner_item)
         # Event handlers run in their own task.
         await asyncio.sleep(self.TIMEOUT)
@@ -924,8 +924,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelling_the_sequential_runner_cancels_its_call(self):
         """A runner going away takes the call it was running with it."""
-        service, frames = self._service(run_in_parallel=False)
-        await service._create_sequential_runner_task()
+        service, frames = await self._service(run_in_parallel=False)
 
         rolled_back = []
 
@@ -941,7 +940,8 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         await self._run_call(service, "slow")
         await asyncio.sleep(self.TIMEOUT)
 
-        await service._cancel_sequential_runner_task()
+        # Stopping the service takes its sequential runner away.
+        await service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
         await asyncio.sleep(self.SETTLE)
 
         self.assertEqual(rolled_back, ["call_1"])
@@ -949,7 +949,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_call_cancelled_before_it_starts_still_sends_its_in_progress_frame(self):
         """The aggregator settles a cancel against the call's in-progress frame."""
-        service, frames = self._service()
+        service, frames = await self._service()
         ran = []
 
         async def tool(params: FunctionCallParams):
@@ -969,7 +969,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_call_that_reported_its_result_is_not_cancelled(self):
         """A handler still running after its final result keeps that result."""
-        service, frames = self._service()
+        service, frames = await self._service()
         cancelled = []
         cleaned_up = []
 
@@ -995,7 +995,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[-1].result, {"answer": 42})
 
     async def test_per_tool_timeout_overrides_the_global_one(self):
-        service, frames = self._service(function_call_timeout_secs=10.0)
+        service, frames = await self._service(function_call_timeout_secs=10.0)
 
         async def slow(params: FunctionCallParams):
             await asyncio.sleep(self.HANDLER_DURATION)
@@ -1008,7 +1008,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(frames[-1], FunctionCallCancelFrame)
 
     async def test_no_timeout_configured_leaves_the_call_running(self):
-        service, frames = self._service()
+        service, frames = await self._service()
 
         async def slow(params: FunctionCallParams):
             await asyncio.sleep(self.HANDLER_DURATION)
@@ -1023,7 +1023,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_intermediate_result_does_not_disarm_the_deadline(self):
         """An update isn't a result, so it can't buy the handler more time."""
-        service, frames = self._service()
+        service, frames = await self._service()
         side_effects = []
         rolled_back = []
 
@@ -1066,7 +1066,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_hanging_async_tool_times_out_without_any_update(self):
         """Control for the test above, differing only in the missing update."""
-        service, frames = self._service()
+        service, frames = await self._service()
         rolled_back = []
 
         async def hang(params: FunctionCallParams):
@@ -1106,9 +1106,12 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
     TIMEOUT = 0.1
     SETTLE = 0.6
 
-    def _service(self, **kwargs) -> tuple[MockLLMService, list, list]:
+    async def _service(self, **kwargs) -> tuple[MockLLMService, list, list]:
         service = MockLLMService(**kwargs)
-        service._task_manager = TaskManager()
+        await _set_up(service)
+        # The sequential runner starts with the service.
+        await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        self.addAsyncCleanup(service.cleanup)
 
         broadcast_frames = []
         errors = []
@@ -1136,7 +1139,7 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_raising_handler_settles_its_call(self):
-        service, frames, errors = self._service()
+        service, frames, errors = await self._service()
 
         async def boom(params: FunctionCallParams):
             raise RuntimeError("kaboom")
@@ -1152,7 +1155,7 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[-1].result, "The function `boom` failed and returned no result.")
 
     async def test_a_raising_handler_still_reports_the_error_upstream(self):
-        service, _, errors = self._service()
+        service, _, errors = await self._service()
 
         async def boom(params: FunctionCallParams):
             raise RuntimeError("kaboom")
@@ -1167,7 +1170,7 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_exception_is_kept_out_of_the_llm_context(self):
         """Exception text reaches the user through the LLM; the ErrorFrame carries it instead."""
-        service, frames, _ = self._service()
+        service, frames, _ = await self._service()
 
         async def boom(params: FunctionCallParams):
             raise RuntimeError("connection refused: token=sk-secret")
@@ -1180,7 +1183,7 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("connection refused", frames[-1].result)
 
     async def test_a_handler_that_reports_then_raises_keeps_its_result(self):
-        service, frames, _ = self._service()
+        service, frames, _ = await self._service()
 
         async def report_then_boom(params: FunctionCallParams):
             await params.result_callback({"ok": True})
@@ -1196,7 +1199,7 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_raising_handler_does_not_also_time_out(self):
         """The deadline is cancelled on the way out, so the call settles once."""
-        service, frames, _ = self._service(function_call_timeout_secs=self.TIMEOUT)
+        service, frames, _ = await self._service(function_call_timeout_secs=self.TIMEOUT)
 
         async def boom(params: FunctionCallParams):
             raise RuntimeError("kaboom")
@@ -1208,8 +1211,7 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(isinstance(f, FunctionCallCancelFrame) for f in frames))
 
     async def test_the_sequential_runner_survives_a_raising_handler(self):
-        service, frames, _ = self._service(run_in_parallel=False)
-        await service._create_sequential_runner_task()
+        service, frames, _ = await self._service(run_in_parallel=False)
 
         async def boom(params: FunctionCallParams):
             raise RuntimeError("kaboom")
@@ -1227,8 +1229,6 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f.tool_call_id for f in results], ["call_1", "call_2"])
         self.assertEqual(results[-1].result, {"ok": True})
 
-        await service._cancel_sequential_runner_task()
-
 
 class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):
     """Coverage for `LLMService.append_system_instruction`."""
@@ -1241,20 +1241,20 @@ class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):
     def test_append_preserves_existing_prompt(self):
         service = self._service("APP")
         service.append_system_instruction("GUIDE")
-        self.assertEqual(service._settings.system_instruction, "APP\n\nGUIDE")
+        self.assertEqual(service.settings.system_instruction, "APP\n\nGUIDE")
 
     def test_append_with_no_base_uses_text_alone(self):
         service = self._service(None)
         service.append_system_instruction("GUIDE")
-        self.assertEqual(service._settings.system_instruction, "GUIDE")
+        self.assertEqual(service.settings.system_instruction, "GUIDE")
 
     def test_multiple_appends_join_in_order(self):
         service = self._service("APP")
         service.append_system_instruction("G1")
         service.append_system_instruction("G2")
-        self.assertEqual(service._settings.system_instruction, "APP\n\nG1\n\nG2")
+        self.assertEqual(service.settings.system_instruction, "APP\n\nG1\n\nG2")
 
-    def test_composition_is_logged_only_when_it_changes(self):
+    async def test_composition_is_logged_only_when_it_changes(self):
         service = self._service("APP")
         logged: list[str] = []
         handler_id = logger.add(
@@ -1263,8 +1263,8 @@ class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):
         try:
             service.append_system_instruction("GUIDE")
             # Every tool sync recomposes; an unchanged instruction stays quiet.
-            service._compose_system_instruction()
-            service._compose_system_instruction()
+            await _sync_tools(service)
+            await _sync_tools(service)
             service.append_system_instruction("MORE")
         finally:
             logger.remove(handler_id)
@@ -1278,15 +1278,15 @@ class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):
         service.append_system_instruction("GUIDE")
 
         # Enabling turn completion composes after the appended guide, once.
-        await service._update_settings(LLMSettings(extensions=[LLMTurnCompletionLLMExtension]))
-        composed = service._settings.system_instruction
+        await _update_settings(service, LLMSettings(extensions=[LLMTurnCompletionLLMExtension]))
+        composed = service.settings.system_instruction
         self.assertTrue(composed.startswith("APP\n\nGUIDE\n\n"))
         self.assertEqual(composed.count("GUIDE"), 1)
 
         # Disabling restores base + guide (without the turn instructions).
         with self.assertWarns(DeprecationWarning):
-            await service._update_settings(LLMSettings(filter_incomplete_user_turns=False))
-        self.assertEqual(service._settings.system_instruction, "APP\n\nGUIDE")
+            await _update_settings(service, LLMSettings(filter_incomplete_user_turns=False))
+        self.assertEqual(service.settings.system_instruction, "APP\n\nGUIDE")
 
     async def test_runtime_system_instruction_update_preserves_appended(self):
         service = self._service("APP")
@@ -1294,18 +1294,18 @@ class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):
 
         # A runtime system_instruction change replaces the base but keeps the
         # appended guide composed onto the end.
-        await service._update_settings(LLMSettings(system_instruction="NEW"))
-        self.assertEqual(service._settings.system_instruction, "NEW\n\nGUIDE")
+        await _update_settings(service, LLMSettings(system_instruction="NEW"))
+        self.assertEqual(service.settings.system_instruction, "NEW\n\nGUIDE")
 
     async def test_base_set_after_append_composes(self):
         # No base at construction; the guide is appended first, then the user
         # sets a system_instruction at runtime. The guide is retained.
         service = self._service(None)
         service.append_system_instruction("GUIDE")
-        self.assertEqual(service._settings.system_instruction, "GUIDE")
+        self.assertEqual(service.settings.system_instruction, "GUIDE")
 
-        await service._update_settings(LLMSettings(system_instruction="APP"))
-        self.assertEqual(service._settings.system_instruction, "APP\n\nGUIDE")
+        await _update_settings(service, LLMSettings(system_instruction="APP"))
+        self.assertEqual(service.settings.system_instruction, "APP\n\nGUIDE")
 
     async def test_appended_guide_survives_async_tool_cancellation(self):
         async def handler(params):
@@ -1319,8 +1319,8 @@ class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):
         service.register_function(
             "write_report", handler, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        service._sync_registered_tool_handlers(NOT_GIVEN)
-        composed = service._settings.system_instruction
+        await _sync_tools(service)
+        composed = service.settings.system_instruction
         self.assertTrue(composed.startswith("APP\n\nGUIDE\n\n"))
         self.assertEqual(composed.count("GUIDE"), 1)
         self.assertNotEqual(composed, "APP\n\nGUIDE")
@@ -1331,84 +1331,94 @@ class TestCancellationToolBehaviour(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     async def _handler(params):
-        pass
+        # Runs until it is cancelled.
+        await asyncio.Event().wait()
 
-    def _service_with_running_calls(self) -> MockLLMService:
-        """A service holding two in-flight calls, one cancellable and one not."""
-        service = MockLLMService()
+    async def _service(self, **kwargs) -> tuple[MockLLMService, list]:
+        """A set-up service, and the frames it broadcasts."""
+        service = MockLLMService(**kwargs)
+        frames = []
+
+        async def record_broadcast(frame_cls, **frame_kwargs):
+            frames.append(frame_cls(**frame_kwargs))
+
+        service.broadcast_frame = record_broadcast
         service.register_function(
             "write_report", self._handler, cancel_on_interruption=False, cancellable_by_llm=True
         )
         service.register_function(
             "get_current_weather", self._handler, cancel_on_interruption=False
         )
-        service._sync_registered_tool_handlers(NOT_GIVEN)
-        # A None task stands for a call with no live asyncio task behind it, which
-        # is what lets these run without a task manager.
-        for task, (name, call_id) in zip(
-            (None, object()),
-            (("write_report", "call-1"), ("get_current_weather", "call-2")),
-        ):
-            service._function_call_tasks[task] = FunctionCallRunnerItem(  # type: ignore[index]
-                registry_item=service._functions[name],
-                function_name=name,
-                tool_call_id=call_id,
-                arguments={},
-                context=None,
-            )
-        return service
+        await _set_up(service)
+        self.addAsyncCleanup(service.cleanup)
+        return service, frames
 
-    async def _invoke(self, service, name: str, arguments: dict):
-        results = []
-
-        async def result_callback(result, *, properties=None):
-            results.append(result)
-
-        await service._functions[name].handler(
-            FunctionCallParams(
-                function_name=name,
-                tool_call_id="builtin-call",
-                arguments=arguments,
-                llm=service,
-                pipeline_worker=service.pipeline_worker,
-                context=None,
-                result_callback=result_callback,
-                app_resources=None,
-            )
+    async def _service_with_running_calls(self) -> tuple[MockLLMService, list]:
+        """A service running two calls, one cancellable and one not."""
+        service, frames = await self._service()
+        await self._start_calls(
+            service, ("write_report", "call-1"), ("get_current_weather", "call-2")
         )
-        return results[0]
+        return service, frames
+
+    async def _start_calls(self, service: MockLLMService, *calls: tuple[str, str]):
+        await service.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name=name, tool_call_id=call_id, arguments={}, context=LLMContext()
+                )
+                for name, call_id in calls
+            ]
+        )
+
+    async def _invoke(self, service, frames: list, name: str, arguments: dict):
+        await service.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name=name,
+                    tool_call_id="builtin-call",
+                    arguments=arguments,
+                    context=LLMContext(),
+                )
+            ]
+        )
+        while not (
+            results := [
+                f
+                for f in frames
+                if isinstance(f, FunctionCallResultFrame) and f.tool_call_id == "builtin-call"
+            ]
+        ):
+            await asyncio.sleep(0.01)
+        return results[0].result
 
     async def test_cancelling_falls_back_to_the_only_running_call(self):
         # Omitting tool_call_id with one call running means that call, which is
         # why the schema doesn't ask for it.
-        service = self._service_with_running_calls()
-        result = await self._invoke(service, cancel_tool_name("write_report"), {})
+        service, frames = await self._service_with_running_calls()
+        result = await self._invoke(service, frames, cancel_tool_name("write_report"), {})
         self.assertEqual(result["cancelled"], "call-1")
+        self.assertEqual(
+            [f.tool_call_id for f in frames if isinstance(f, FunctionCallCancelFrame)], ["call-1"]
+        )
 
     async def test_cancelling_by_tool_call_id(self):
-        service = self._service_with_running_calls()
+        service, frames = await self._service_with_running_calls()
         result = await self._invoke(
-            service, cancel_tool_name("write_report"), {"tool_call_id": "call-1"}
+            service, frames, cancel_tool_name("write_report"), {"tool_call_id": "call-1"}
         )
         self.assertEqual(result["cancelled"], "call-1")
 
     async def test_refused_when_no_such_call_is_running(self):
-        service = self._service_with_running_calls()
-        service._function_call_tasks.clear()
-        result = await self._invoke(service, cancel_tool_name("write_report"), {})
+        service, frames = await self._service()
+        result = await self._invoke(service, frames, cancel_tool_name("write_report"), {})
         self.assertIsNone(result["cancelled"])
 
     async def test_ambiguous_call_asks_for_a_tool_call_id(self):
-        service = self._service_with_running_calls()
+        service, frames = await self._service_with_running_calls()
         # A second call of the same tool: the tool name no longer picks one out.
-        service._function_call_tasks[object()] = FunctionCallRunnerItem(  # type: ignore[index]
-            registry_item=service._functions["write_report"],
-            function_name="write_report",
-            tool_call_id="call-3",
-            arguments={},
-            context=None,
-        )
-        result = await self._invoke(service, cancel_tool_name("write_report"), {})
+        await self._start_calls(service, ("write_report", "call-3"))
+        result = await self._invoke(service, frames, cancel_tool_name("write_report"), {})
         self.assertIsNone(result["cancelled"])
         self.assertEqual({r["tool_call_id"] for r in result["running"]}, {"call-1", "call-3"})
 
@@ -1418,17 +1428,18 @@ class TestCancellationToolBehaviour(unittest.IsolatedAsyncioTestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             service = MockLLMService(enable_async_tool_cancellation=True)
-        service.register_function("write_report", self._handler, cancel_on_interruption=False)
-        service._sync_registered_tool_handlers(NOT_GIVEN)
-        service._function_call_tasks[None] = FunctionCallRunnerItem(  # type: ignore[index]
-            registry_item=service._functions["write_report"],
-            function_name="write_report",
-            tool_call_id="call-1",
-            arguments={},
-            context=None,
-        )
+        frames = []
 
-        result = await self._invoke(service, cancel_tool_name("write_report"), {})
+        async def record_broadcast(frame_cls, **frame_kwargs):
+            frames.append(frame_cls(**frame_kwargs))
+
+        service.broadcast_frame = record_broadcast
+        service.register_function("write_report", self._handler, cancel_on_interruption=False)
+        await _set_up(service)
+        self.addAsyncCleanup(service.cleanup)
+        await self._start_calls(service, ("write_report", "call-1"))
+
+        result = await self._invoke(service, frames, cancel_tool_name("write_report"), {})
 
         self.assertEqual(result["cancelled"], "call-1")
 
@@ -1440,45 +1451,45 @@ class TestAsyncToolCancellationExposure(unittest.IsolatedAsyncioTestCase):
     async def _handler(params):
         pass
 
-    def _sync(self, service):
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+    async def _sync(self, service):
+        await _sync_tools(service)
 
     def _advertised(self, service) -> set:
         return set(service.get_llm_adapter().builtin_tools)
 
-    def test_a_cancellable_tool_gets_its_own_cancel_tool(self):
+    async def test_a_cancellable_tool_gets_its_own_cancel_tool(self):
         service = MockLLMService()
         service.register_function(
             "write_report", self._handler, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        self._sync(service)
+        await self._sync(service)
         self.assertEqual(self._advertised(service), {cancel_tool_name("write_report")})
-        self.assertIn(cancel_tool_name("write_report"), service._functions)
+        self.assertTrue(service.has_function(cancel_tool_name("write_report")))
 
-    def test_built_in_tools_are_sent_alone_when_there_are_no_others(self):
+    async def test_built_in_tools_are_sent_alone_when_there_are_no_others(self):
         service = MockLLMService()
         service.register_function(
             "write_report", self._handler, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        self._sync(service)
+        await self._sync(service)
         converted = service.get_llm_adapter().from_standard_tools(NOT_GIVEN)
         self.assertEqual(
             [t["function"]["name"] for t in converted], [cancel_tool_name("write_report")]
         )
 
-    def test_the_cancel_tool_does_not_ask_for_a_tool_call_id(self):
+    async def test_the_cancel_tool_does_not_ask_for_a_tool_call_id(self):
         # Requiring it would make every cancellation go looking for an id first,
         # including the common case of one call running.
         service = MockLLMService()
         service.register_function(
             "write_report", self._handler, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        self._sync(service)
-        schema = service._adapter.builtin_tools[cancel_tool_name("write_report")]
+        await self._sync(service)
+        schema = service.get_llm_adapter().builtin_tools[cancel_tool_name("write_report")]
         self.assertEqual(schema.required, [])
         self.assertIn("tool_call_id", schema.properties)
 
-    def test_a_tool_that_did_not_opt_in_gets_none(self):
+    async def test_a_tool_that_did_not_opt_in_gets_none(self):
         service = MockLLMService()
         service.register_function(
             "write_report", self._handler, cancel_on_interruption=False, cancellable_by_llm=True
@@ -1486,49 +1497,48 @@ class TestAsyncToolCancellationExposure(unittest.IsolatedAsyncioTestCase):
         service.register_function(
             "get_current_weather", self._handler, cancel_on_interruption=False
         )
-        self._sync(service)
+        await self._sync(service)
         # The weather tool has no cancel tool, so there is nothing to call against it.
         self.assertNotIn(cancel_tool_name("get_current_weather"), self._advertised(service))
 
-    def test_nothing_advertised_without_a_cancellable_tool(self):
+    async def test_nothing_advertised_without_a_cancellable_tool(self):
         service = MockLLMService()
         service.register_function(
             "get_current_weather", self._handler, cancel_on_interruption=False
         )
-        self._sync(service)
+        await self._sync(service)
         self.assertEqual(self._advertised(service), set())
 
-    def test_withdrawn_when_the_cancellable_tool_goes(self):
+    async def test_withdrawn_when_the_cancellable_tool_goes(self):
         service = MockLLMService()
         service.register_function(
             "write_report", self._handler, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        self._sync(service)
+        await self._sync(service)
         service.unregister_function("write_report")
-        self._sync(service)
+        await self._sync(service)
         self.assertEqual(self._advertised(service), set())
 
-    def test_cancellable_by_llm_ignored_on_a_synchronous_tool(self):
+    async def test_cancellable_by_llm_ignored_on_a_synchronous_tool(self):
         # There is no moment at which the LLM could cancel a call it is waiting on.
         service = MockLLMService()
         service.register_function("lookup", self._handler, cancellable_by_llm=True)
-        self._sync(service)
-        self.assertFalse(service._functions["lookup"].cancellable_by_llm)
+        await self._sync(service)
         self.assertEqual(self._advertised(service), set())
 
-    def test_deprecated_flag_covers_every_async_tool(self):
+    async def test_deprecated_flag_covers_every_async_tool(self):
         with self.assertWarns(DeprecationWarning):
             service = MockLLMService(enable_async_tool_cancellation=True)
         service.register_function(
             "get_current_weather", self._handler, cancel_on_interruption=False
         )
-        self._sync(service)
+        await self._sync(service)
         self.assertIn(cancel_tool_name("get_current_weather"), self._advertised(service))
 
-    def test_deprecated_flag_needs_an_async_tool(self):
+    async def test_deprecated_flag_needs_an_async_tool(self):
         with self.assertWarns(DeprecationWarning):
             service = MockLLMService(enable_async_tool_cancellation=True)
-        self._sync(service)
+        await self._sync(service)
         self.assertEqual(self._advertised(service), set())
 
 
@@ -1540,40 +1550,49 @@ class TestAsyncToolInstructions(unittest.IsolatedAsyncioTestCase):
         pass
 
     def _composed(self, service) -> str:
-        return service._settings.system_instruction or ""
+        return service.settings.system_instruction or ""
 
-    def test_manual_async_registration(self):
+    async def test_manual_async_registration(self):
         service = MockLLMService(system_instruction="BASE")
         service.register_function("weather", self._handler, cancel_on_interruption=False)
         # A manual registration never goes through the advertised-tool path, and a
         # context can advertise nothing at all; the sync still settles the registry.
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
         self.assertIn("ASYNC TOOLS:", self._composed(service))
 
-    def test_advertised_async_tool(self):
+    async def test_advertised_async_tool(self):
         service = MockLLMService(system_instruction="BASE")
         service.register_function("weather", self._handler, cancel_on_interruption=False)
-        service._sync_registered_tool_handlers(LLMContext(tools=NOT_GIVEN).tools)
+        await _sync_tools(service, LLMContext(tools=NOT_GIVEN))
         self.assertIn("ASYNC TOOLS:", self._composed(service))
 
-    def test_absent_without_async_tools(self):
+    async def test_absent_without_async_tools(self):
         service = MockLLMService(system_instruction="BASE")
         service.register_function("weather", self._handler)
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
         self.assertNotIn("ASYNC TOOLS:", self._composed(service))
         self.assertEqual(self._composed(service), "BASE")
 
-    def test_absent_for_a_cancel_tool_alone(self):
+    async def test_absent_for_a_cancel_tool_alone(self):
         # A cancel tool registers as synchronous, so it never brings the async
         # guidance in on its own.
         service = MockLLMService(system_instruction="BASE")
         service.register_function(
             "write_report", self._handler, cancel_on_interruption=False, cancellable_by_llm=True
         )
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
         service.unregister_function("write_report")
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
         self.assertNotIn("ASYNC TOOLS:", self._composed(service))
+
+
+async def get_current_weather(params: FunctionCallParams, location: str):
+    """Get the current weather.
+
+    Args:
+        location: The city and state, e.g. "San Francisco, CA".
+    """
+    await params.result_callback({"conditions": "sunny"})
 
 
 class TestProcessFrameToolWiring(unittest.IsolatedAsyncioTestCase):
@@ -1581,19 +1600,18 @@ class TestProcessFrameToolWiring(unittest.IsolatedAsyncioTestCase):
 
     async def test_context_frame_syncs_registered_direct_functions(self):
         service = MockLLMService()
-        service._sync_registered_tool_handlers = Mock()
-        ctx = LLMContext(tools=NOT_GIVEN)
+        ctx = LLMContext(tools=[get_current_weather])
         await service.process_frame(LLMContextFrame(context=ctx), FrameDirection.DOWNSTREAM)
-        service._sync_registered_tool_handlers.assert_called_once_with(ctx.tools)
+        self.assertTrue(service.has_function("get_current_weather"))
 
     async def test_base_service_does_not_handle_set_tools_frame(self):
         # The base service syncs handlers only from the context frame. An
         # LLMSetToolsFrame is a pure aggregator concern here; only realtime
         # services that run continuously handle it for handler sync.
         service = MockLLMService()
-        service._sync_registered_tool_handlers = Mock()
-        await service.process_frame(LLMSetToolsFrame(tools=NOT_GIVEN), FrameDirection.DOWNSTREAM)
-        service._sync_registered_tool_handlers.assert_not_called()
+        tools = LLMContext(tools=[get_current_weather]).tools
+        await service.process_frame(LLMSetToolsFrame(tools=tools), FrameDirection.DOWNSTREAM)
+        self.assertFalse(service.has_function("get_current_weather"))
 
 
 class TestTurnCompletionSettingsDeprecation(unittest.IsolatedAsyncioTestCase):
@@ -1634,7 +1652,7 @@ class TestTurnCompletionSettingsDeprecation(unittest.IsolatedAsyncioTestCase):
                 ),
                 FrameDirection.DOWNSTREAM,
             )
-        self.assertIsInstance(service._extensions[0], LLMTurnCompletionLLMExtension)
+        self.assertIsNotNone(service.get_extension(LLMTurnCompletionLLMExtension))
 
     async def test_the_flag_in_a_settings_update_warns_and_installs_the_extension(self):
         service = MockLLMService()
@@ -1643,7 +1661,7 @@ class TestTurnCompletionSettingsDeprecation(unittest.IsolatedAsyncioTestCase):
                 LLMUpdateSettingsFrame(delta=LLMSettings(filter_incomplete_user_turns=True)),
                 FrameDirection.DOWNSTREAM,
             )
-        self.assertIsInstance(service._extensions[0], LLMTurnCompletionLLMExtension)
+        self.assertIsNotNone(service.get_extension(LLMTurnCompletionLLMExtension))
 
 
 class TestToolHandlerErrorClassification(unittest.IsolatedAsyncioTestCase):
@@ -1651,7 +1669,6 @@ class TestToolHandlerErrorClassification(unittest.IsolatedAsyncioTestCase):
 
     async def _run_failing_tool(self, exception: Exception) -> list:
         service = MockLLMService()
-        service._call_event_handler = AsyncMock()
         service.broadcast_frame = AsyncMock()
 
         async def failing_handler(params):
@@ -1665,13 +1682,7 @@ class TestToolHandlerErrorClassification(unittest.IsolatedAsyncioTestCase):
             errors.append(error)
 
         service.push_error_frame = capture_error
-
-        async def run_inline(runner_items):
-            for runner_item in runner_items:
-                await service._run_function_call(runner_item)
-
-        service._run_parallel_function_calls = run_inline
-        service._run_sequential_function_calls = run_inline
+        await _set_up(service)
 
         await service.run_function_calls(
             [
@@ -1683,6 +1694,7 @@ class TestToolHandlerErrorClassification(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
+        await _finish_function_calls(service)
 
         return service, errors
 

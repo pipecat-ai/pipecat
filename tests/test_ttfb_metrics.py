@@ -14,13 +14,20 @@ can reach it by measuring to a transcript from an earlier segment.
 """
 
 import time
-from unittest.mock import AsyncMock
 
 import pytest
 
+from pipecat.frames.frames import (
+    MetricsFrame,
+    TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
 from pipecat.metrics.metrics import TTFBMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.metrics.frame_processor_metrics import FrameProcessorMetrics
 from pipecat.services.stt_service import STTService
+from pipecat.tests.utils import SleepFrame, run_test
 
 
 def _metrics() -> FrameProcessorMetrics:
@@ -76,71 +83,100 @@ class TestStopTTFBMetrics:
         assert await _metrics().stop_ttfb_metrics() is None
 
 
+class TimeoutSTTService(STTService):
+    """STT service whose transcripts are sent through it by the test."""
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
+    async def run_stt(self, audio):
+        if False:
+            yield audio
+
+
+async def _stt_ttfb_values(frames) -> list[float]:
+    """Run the frames through an STT service and return the TTFB values it reported."""
+    service = TimeoutSTTService(stt_ttfb_timeout=TTFB_TIMEOUT)
+    down, _ = await run_test(
+        service,
+        frames_to_send=frames,
+        pipeline_params=PipelineParams(enable_metrics=True),
+    )
+    # The worker reports zeroed metrics on start.
+    _, *reported = [frame for frame in down if isinstance(frame, MetricsFrame)]
+    return [
+        data.value for frame in reported for data in frame.data if isinstance(data, TTFBMetricsData)
+    ]
+
+
+def _transcript(**kwargs) -> TranscriptionFrame:
+    return TranscriptionFrame(text="hello", user_id="user", timestamp="", **kwargs)
+
+
+TTFB_TIMEOUT = 0.3
+STOP_SECS = 0.2
+
+
 class TestSTTTTFBTimeout:
     """Tests for the transcript the STT timeout path measures to."""
 
-    @pytest.fixture
-    def service(self):
-        class _StubSTT(STTService):
-            def can_generate_metrics(self) -> bool:
-                return True
+    @pytest.mark.asyncio
+    async def test_measures_to_the_last_transcript(self):
+        """The transcript that arrived is what TTFB measures to, not the timeout."""
+        values = await _stt_ttfb_values(
+            [
+                VADUserStartedSpeakingFrame(),
+                VADUserStoppedSpeakingFrame(stop_secs=STOP_SECS),
+                _transcript(),
+                SleepFrame(sleep=TTFB_TIMEOUT + 0.2),
+            ]
+        )
 
-            @property
-            def metrics_enabled(self) -> bool:
-                # Enabled by pipeline setup, which these tests bypass. Without
-                # it every measurement call is a no-op and the assertions here
-                # hold for the wrong reason.
-                return True
-
-            async def run_stt(self, audio):
-                if False:
-                    yield audio
-
-        service = _StubSTT()
-        service._stt_ttfb_timeout = 0.0
-        service.stop_ttfb_metrics = AsyncMock()
-        return service
+        # Measured from the end of speech (STOP_SECS before the VAD stop) to
+        # the transcript, which arrived right after the VAD stop.
+        assert len(values) == 1
+        assert STOP_SECS <= values[0] < STOP_SECS + TTFB_TIMEOUT / 2
 
     @pytest.mark.asyncio
-    async def test_measures_to_the_last_transcript(self, service):
-        """The transcript that arrived is what TTFB measures to."""
-        service._last_transcript_time = 1000.4
-
-        await service._ttfb_timeout_handler()
-
-        service.stop_ttfb_metrics.assert_awaited_once_with(end_time=1000.4)
-
-    @pytest.mark.asyncio
-    async def test_a_transcript_from_before_speech_ended_reports_nothing(self, service):
+    async def test_a_transcript_from_before_speech_ended_reports_nothing(self):
         """A transcript the service finalized earlier is not this utterance's.
 
         The service finalized an earlier segment on its own endpointing, and no
         transcript arrived for the final segment at all. Measuring to it is
-        refused where the speech end time lives, rather than compared again
-        here.
+        refused, and the measurement is closed rather than left open for a
+        later transcript.
         """
-        service.stop_ttfb_metrics = STTService.stop_ttfb_metrics.__get__(service)
-        service.push_frame = AsyncMock()
-        await service.start_ttfb_metrics(start_time=1000.0)
-        assert service._metrics._start_ttfb_time == 1000.0
-        service._last_transcript_time = 999.6
+        values = await _stt_ttfb_values(
+            [
+                VADUserStartedSpeakingFrame(),
+                _transcript(),
+                SleepFrame(sleep=0.1),
+                # Speech ended after the transcript arrived.
+                VADUserStoppedSpeakingFrame(stop_secs=0.01, timestamp=time.time() + 1.0),
+                # A transcript after the end of speech, had the measurement
+                # been left open, would be measured.
+                SleepFrame(sleep=1.2),
+                _transcript(finalized=True),
+            ]
+        )
 
-        await service._ttfb_timeout_handler()
-
-        service.push_frame.assert_not_awaited()
-        assert service._metrics._start_ttfb_time == 0
+        assert values == []
 
     @pytest.mark.asyncio
-    async def test_an_utterance_with_no_transcript_at_all_reports_nothing(self, service):
+    async def test_an_utterance_with_no_transcript_at_all_reports_nothing(self):
         """No transcript since the last VAD start means nothing to measure."""
-        service._last_transcript_time = 0
+        values = await _stt_ttfb_values(
+            [
+                VADUserStartedSpeakingFrame(),
+                VADUserStoppedSpeakingFrame(stop_secs=STOP_SECS),
+                SleepFrame(sleep=TTFB_TIMEOUT + 0.2),
+            ]
+        )
 
-        await service._ttfb_timeout_handler()
-
-        service.stop_ttfb_metrics.assert_not_awaited()
+        assert values == []
 
     @pytest.mark.asyncio
-    async def test_an_utterance_with_no_transcript_closes_the_measurement(self, service):
+    async def test_an_utterance_with_no_transcript_closes_the_measurement(self):
         """An abandoned utterance cannot be measured against later.
 
         Leaving it open would let the next transcript -- which the service may
@@ -148,10 +184,13 @@ class TestSTTTTFBTimeout:
         speech end of an utterance that never got an answer, reporting a large
         and entirely fictional latency.
         """
-        await service.start_ttfb_metrics(start_time=1000.0)
-        assert service._metrics._start_ttfb_time == 1000.0
-        service._last_transcript_time = 0
+        values = await _stt_ttfb_values(
+            [
+                VADUserStartedSpeakingFrame(),
+                VADUserStoppedSpeakingFrame(stop_secs=STOP_SECS),
+                SleepFrame(sleep=TTFB_TIMEOUT + 0.2),
+                _transcript(finalized=True),
+            ]
+        )
 
-        await service._ttfb_timeout_handler()
-
-        assert service._metrics._start_ttfb_time == 0
+        assert values == []
