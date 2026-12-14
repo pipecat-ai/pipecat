@@ -408,6 +408,32 @@ async def test_flux_tts_interrupted_speech_outside_context_corrects_nothing():
 
 
 @pytest.mark.asyncio
+async def test_flux_tts_interruption_without_spoken_words_keeps_the_message():
+    """No whole word reported played leaves the interrupted message as it is."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    text = TTSTextFrame("1,2,3,4,5,6,7,8,9,10", text_type="sentence", context_id="turn")
+    audio = TTSAudioRawFrame(b"\0" * 96000, 24000, 1, context_id="turn")
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+    ):
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        clock.return_value = 11.0
+        await tts_service.on_audio_context_interrupted("turn")
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 1000, "text_spoken": ""}
+        )
+
+    pushed = [call.args[0] for call in push.call_args_list]
+    assert not any(isinstance(frame, LLMMessagesTransformFrame) for frame in pushed)
+
+
+@pytest.mark.asyncio
 async def test_flux_tts_interruption_corrects_assistant_context():
     """Flux's spoken text replaces only the matching interrupted assistant message."""
     tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)

@@ -549,6 +549,10 @@ class DeepgramFluxTTSBase(TTSService):
             return
 
         spoken = text_spoken.strip()
+        # Flux reports whole words only, so nothing reported doesn't mean
+        # nothing was heard (e.g. a long token without spaces partly played).
+        if not spoken:
+            return
 
         def transform(messages: list[LLMContextMessage]) -> list[LLMContextMessage]:
             for index in range(len(messages) - 1, -1, -1):
@@ -559,10 +563,8 @@ class DeepgramFluxTTSBase(TTSService):
                 if not isinstance(content, str):
                     continue
                 if " ".join(content.split()).startswith(prefix):
-                    replacement = (
-                        [cast(LLMContextMessage, {**message, "content": spoken})] if spoken else []
-                    )
-                    return messages[:index] + replacement + messages[index + 1 :]
+                    replacement = cast(LLMContextMessage, {**message, "content": spoken})
+                    return messages[:index] + [replacement] + messages[index + 1 :]
                 break
             return messages
 
