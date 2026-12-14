@@ -1080,18 +1080,18 @@ class TestScenarioRecords(unittest.IsolatedAsyncioTestCase):
         )
 
 
-class TestSimulationRecords(unittest.IsolatedAsyncioTestCase):
-    @staticmethod
-    def _run(base: Path, scenario: str = "book", **kwargs) -> EvalRun:
-        return EvalRun(
-            bot="flows/x.py",
-            scenario=scenario,
-            scenario_path=base / "book.yaml",
-            bot_path=base / "x.py",
-            kind=EvalKind.SIMULATION,
-            **kwargs,
-        )
+def _simulation_run(base: Path, scenario: str = "book", **kwargs) -> EvalRun:
+    return EvalRun(
+        bot="flows/x.py",
+        scenario=scenario,
+        scenario_path=base / "book.yaml",
+        bot_path=base / "x.py",
+        kind=EvalKind.SIMULATION,
+        **kwargs,
+    )
 
+
+class TestSimulationRecords(unittest.IsolatedAsyncioTestCase):
     async def test_result_roundtrips_through_the_worker_json(self):
         result = EvalSimulationResult(
             simulation_name="book",
@@ -1128,7 +1128,7 @@ class TestSimulationRecords(unittest.IsolatedAsyncioTestCase):
             bot_metrics=[{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}],
         )
         with tempfile.TemporaryDirectory() as tmp:
-            run = self._run(Path(tmp))
+            run = _simulation_run(Path(tmp))
             await _run_with_results(Path(tmp), [run], {"book": _worker_json(result)})
         self.assertEqual(run.result, result)
 
@@ -1145,7 +1145,7 @@ class TestSimulationRecords(unittest.IsolatedAsyncioTestCase):
         without_kind = {k: v for k, v in saved.items() if k != "failure_kind"}
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run, old_run = self._run(base), self._run(base, scenario="old")
+            run, old_run = _simulation_run(base), _simulation_run(base, scenario="old")
             records = await _run_with_results(
                 base, [run, old_run], {"book": saved, "old": without_kind}
             )
@@ -1173,7 +1173,7 @@ class TestSimulationRecords(unittest.IsolatedAsyncioTestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = self._run(base, attempts=3, attempt=2)
+            run = _simulation_run(base, attempts=3, attempt=2)
             [record] = await _run_with_results(base, [run], {"book": _worker_json(result)})
         self.assertEqual(record["scenario"], "book")
         self.assertEqual(record["name"], "flows/x.py")
@@ -1203,7 +1203,7 @@ class TestSimulationConversationFile(unittest.IsolatedAsyncioTestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = TestSimulationRecords._run(base)
+            run = _simulation_run(base)
             [record] = await _run_with_results(base, [run], {"book": _worker_json(result)})
             path = Path(record["artifacts"]["conversation"])
             self.assertEqual(path.parent, base)

@@ -395,17 +395,7 @@ tests/test_evals_session.py _BotSegmentTranscribedFrame 1
 tests/test_evals_session.py _BotSegmentTranscriptionFrame 1
 tests/test_evals_session.py _BotSpeechGate 1
 tests/test_evals_session.py _PersonaTurnRelay 1
-tests/test_evals_session.py _bot_turn_aggregator 2
-tests/test_evals_session.py _bot_turns 2
-tests/test_evals_session.py _client 2
-tests/test_evals_session.py _driver 2
-tests/test_evals_session.py _matcher 2
-tests/test_evals_session.py _params 6
-tests/test_evals_session.py _queue 6
-tests/test_evals_session.py _sink 2
-tests/test_evals_session.py _stream 57
 tests/test_evals_session.py _tag_bot_segments 1
-tests/test_evals_suite.py _run 1
 tests/test_fal_stt.py _session 4
 tests/test_fastapi_websocket.py _WebSocketMessageIterator 1
 tests/test_fastapi_websocket.py _client 1
