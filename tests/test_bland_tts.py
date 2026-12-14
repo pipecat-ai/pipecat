@@ -535,10 +535,14 @@ async def test_bland_tts_init_timeout_closes_provisional_connection(monkeypatch)
     """A peer that upgrades but never acknowledges init cannot hang startup."""
     captured: dict = {"messages": []}
     real_wait_for = asyncio.wait_for
+    shortened = []
 
     async def wait_for(awaitable, timeout):
         # Give up on the 10 s wait for `ready` after 50 ms.
-        return await real_wait_for(awaitable, 0.05 if timeout == 10.0 else timeout)
+        if timeout == 10.0:
+            shortened.append(timeout)
+            timeout = 0.05
+        return await real_wait_for(awaitable, timeout)
 
     monkeypatch.setattr(asyncio, "wait_for", wait_for)
 
@@ -553,6 +557,7 @@ async def test_bland_tts_init_timeout_closes_provisional_connection(monkeypatch)
         )
         down_frames, up_frames = await run_test(tts, frames_to_send=[])
 
+    assert shortened, "the wait for `ready` is no longer 10 s"
     errors = [f for f in down_frames + up_frames if isinstance(f, ErrorFrame)]
     assert errors
 

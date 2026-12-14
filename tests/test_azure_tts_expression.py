@@ -73,7 +73,16 @@ async def test_markers_are_split_out_of_word_boundaries(monkeypatch):
         settings=AzureTTSService.Settings(voice="en-US-Ava:DragonHDLatestNeural"),
     )
 
-    down, _ = await run_test(service, frames_to_send=[TTSSpeakFrame("It's is A")])
+    down, _ = await run_test(
+        service, frames_to_send=[TTSSpeakFrame("[sighing] [sympathetic] It's is [slow] A")]
+    )
 
-    # Each word is reported on its own, without the markers around it.
-    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["It's", "is", "A"]
+    # Each marker and each word is reported on its own.
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == [
+        "[sighing]",
+        "[sympathetic]",
+        "It's",
+        "is",
+        "[slow]",
+        "A",
+    ]

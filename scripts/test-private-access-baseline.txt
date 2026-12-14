@@ -163,6 +163,7 @@ tests/test_deepgram_flux_tts.py _hold_flush_probe 2
 tests/test_deepgram_flux_tts.py _release_flush_probes 1
 tests/test_deepgram_llm.py _client 2
 tests/test_deepgram_llm.py _transport 1
+tests/test_elevenlabs_dialogue_tts.py _word_clocks 1
 tests/test_elevenlabs_tts.py _word_clocks 1
 tests/test_evals_session.py _BotFrameSink 1
 tests/test_evals_session.py _BotSegmentTranscribedFrame 1

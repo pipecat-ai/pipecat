@@ -465,6 +465,8 @@ async def test_soniox_connect_failure_reports_error_with_exception(monkeypatch):
         run_test(service, frames_to_send=[TTSSpeakFrame("Hello.")]), timeout=5
     )
 
+    # The first error is the connection failing as the service starts, and it
+    # carries the exception that failed it.
     assert isinstance(_errors(up)[0].exception, TimeoutError)
 
 

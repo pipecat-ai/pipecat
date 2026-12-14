@@ -255,22 +255,41 @@ class OnInterruption(BaseObserver):
 
 @pytest.mark.asyncio
 async def test_interruption_cancels_the_contexts_response(monkeypatch):
-    server = FakeRealtime(monkeypatch, respond=created_only)
+    late = b"\x07\x08" * 480
+
+    def silent_then_speak(message: dict, response_id: str, ws: FakeRealtimeWebsocket):
+        if response_id == "resp-1":
+            created_only(message, response_id, ws)
+            return
+        # The cancelled response's audio keeps arriving among the next one's.
+        ws.feed(_created(message["response"]["metadata"]["context_id"], response_id))
+        ws.feed(_delta("resp-1", late))
+        ws.feed(_delta(response_id, AUDIO))
+        ws.feed(_done(response_id))
+
+    server = FakeRealtime(monkeypatch, respond=silent_then_speak)
     service = _service()
 
     def send_late_audio():
-        # Audio for the cancelled response still arriving is dropped.
-        server.connections[0].feed(_delta("resp-1", AUDIO))
+        server.connections[0].feed(_delta("resp-1", late))
 
     down, _ = await _run(
         service,
-        [TTSSpeakFrame("Hello."), SleepFrame(sleep=0.2), InterruptionFrame(), SleepFrame(0.2)],
+        [
+            TTSSpeakFrame("Hello."),
+            SleepFrame(sleep=0.2),
+            InterruptionFrame(),
+            SleepFrame(0.2),
+            TTSSpeakFrame("Again."),
+        ],
         observers=[OnInterruption(service, send_late_audio)],
     )
 
     cancels = [m for m in server.sent if m["type"] == "response.cancel"]
     assert cancels == [{"type": "response.cancel", "response_id": "resp-1"}]
-    assert _audio_by_context(down) == {}
+    # Only the cancelled response's audio is dropped; the next turn's plays.
+    next_context = server.responses[1]["metadata"]["context_id"]
+    assert _audio_by_context(down) == {next_context: AUDIO}
 
 
 @pytest.mark.asyncio
