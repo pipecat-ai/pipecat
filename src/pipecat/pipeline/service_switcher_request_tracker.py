@@ -59,9 +59,10 @@ class _ServiceSwitcherRequestTracker:
        unanswered.
     2. :meth:`wait_until_failed_service_finishes` queues a frame behind it on
        the failed service, once the switcher has failed over. There is no time
-       limit: a service stuck on the request holds the retry until it gives
-       up, or until an interruption cancels its work and drops the queued
-       frame.
+       limit: a service stuck on the request holds the frame until it gives
+       up. The failed service is inactive, so an interruption doesn't reach
+       it; it makes the request outdated instead, and the retry is dropped
+       when the frame comes out.
     3. When that frame comes out of the failed service,
        :meth:`is_failed_service_finished` recognizes it and
        :meth:`request_to_retry` returns the request, unless an interruption or

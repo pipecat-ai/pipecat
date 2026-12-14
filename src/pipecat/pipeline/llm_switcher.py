@@ -77,7 +77,10 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
                 already have heard part of it or a tool may have run. The
                 retry waits until the failed LLM is done with the request,
                 with no time limit; if that LLM is stuck, the user speaking
-                again interrupts it and the next turn goes to the new LLM.
+                again drops the retry and the next turn goes to the new LLM.
+                A speculative inference isn't retried: the turn that confirms
+                it doesn't run inference again, so a failure during a
+                speculative inference leaves that turn unanswered.
         """
         super().__init__(cast(list[FrameProcessor], llms), strategy_type)
         self._retry_on_failover = retry_on_failover
@@ -149,8 +152,8 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         ):
             self._requests.forget_request()
         elif isinstance(frame, LLMContextFrame):
-            # A speculative inference's response never reaches the user, and the
-            # confirmed turn runs its own.
+            # Speculative inferences aren't retried. Confirming one doesn't run
+            # inference again, so a failed speculation leaves the turn unanswered.
             if frame.speculation:
                 self._requests.forget_request()
             else:
