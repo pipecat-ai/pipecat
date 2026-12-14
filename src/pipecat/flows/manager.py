@@ -772,6 +772,9 @@ class FlowManager(BaseObject):
         if not self._initialized:
             raise FlowTransitionError(f"{self.__class__.__name__} must be initialized first")
 
+        previous_node = self._current_node
+        previous_post_actions: list[ActionConfig] = []
+        took_over = False
         try:
             # Clear any pending transition state when starting a new node
             # This ensures clean state regardless of how we arrived here:
@@ -783,8 +786,9 @@ class FlowManager(BaseObject):
             node_config = self._render_node(node_id, node_config)
             logger.debug(f"Setting node: {node_id}")
 
-            # Clear any deferred post-actions from previous node
-            self._action_manager.clear_deferred_post_actions()
+            # Set aside the previous node's deferred post-actions, so they can't
+            # run while this node is set up, and are back if setup fails.
+            previous_post_actions = self._action_manager.clear_deferred_post_actions()
 
             # Register action handlers from config
             for action_list in [
@@ -863,6 +867,7 @@ class FlowManager(BaseObject):
                 parent=node_config.get("parent"),
             )
             self._current_node = node_id
+            took_over = True
             self._current_functions = new_functions
             self._current_function_metadata = new_function_metadata
 
@@ -887,6 +892,10 @@ class FlowManager(BaseObject):
             logger.debug(f"Successfully set node: {node_id}")
 
         except Exception as e:
+            # A pre-action may itself have moved the flow on; the previous
+            # node's post-actions only come back if it is still current.
+            if not took_over and self._current_node == previous_node and previous_post_actions:
+                self._schedule_deferred_post_actions(post_actions=previous_post_actions)
             logger.error(f"Error setting node {node_id}: {str(e)}")
             raise FlowError(f"Failed to set node {node_id}: {str(e)}") from e
 

@@ -34,6 +34,7 @@ from pipecat.flows.types import (
     flows_tool_options,
 )
 from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
     LLMMessagesAppendFrame,
     LLMMessagesUpdateFrame,
     LLMSetToolsFrame,
@@ -1859,3 +1860,61 @@ class TestNodeEnteredEvent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             with_handler.queue_frame.call_count, without_handler.queue_frame.call_count
         )
+
+
+class TestDeferredPostActions(unittest.IsolatedAsyncioTestCase):
+    """Post-actions a node defers until the bot finishes its first reply."""
+
+    async def asyncSetUp(self):
+        self.mock_worker = make_mock_worker()
+        assistant = MagicMock()
+        type(assistant).has_function_calls_in_progress = PropertyMock(return_value=False)
+        context_aggregator = MagicMock()
+        context_aggregator.assistant = MagicMock(return_value=assistant)
+        self.flow_manager = FlowManager(
+            worker=self.mock_worker,
+            llm=OpenAILLMService(api_key="test-key"),
+            context_aggregator=context_aggregator,
+        )
+        self.ran: list[str] = []
+
+        async def record(action, flow_manager):
+            self.ran.append(action["name"])
+
+        await self.flow_manager.initialize(
+            {
+                "name": "a",
+                "task_messages": [{"role": "developer", "content": "a"}],
+                "post_actions": [{"type": "function", "handler": record, "name": "a_post"}],
+                "respond_immediately": False,
+            }
+        )
+
+    async def bot_stops_speaking(self):
+        await self.mock_worker.on_frame_reached_downstream(
+            self.mock_worker, BotStoppedSpeakingFrame()
+        )
+
+    async def test_failed_transition_keeps_the_previous_nodes_post_actions(self):
+        async def fail(action, flow_manager):
+            raise RuntimeError("pre-action failed")
+
+        broken: NodeConfig = {
+            "name": "b",
+            "task_messages": [{"role": "developer", "content": "b"}],
+            "pre_actions": [{"type": "fail", "handler": fail}],
+        }
+        with self.assertRaises(FlowError):
+            await self.flow_manager.set_node_from_config(broken)
+
+        self.assertEqual(self.flow_manager.current_node, "a")
+        await self.bot_stops_speaking()
+        self.assertEqual(self.ran, ["a_post"])
+
+    async def test_entered_node_drops_the_previous_nodes_post_actions(self):
+        await self.flow_manager.set_node_from_config(
+            {"name": "b", "task_messages": [{"role": "developer", "content": "b"}]}
+        )
+
+        await self.bot_stops_speaking()
+        self.assertEqual(self.ran, [])
