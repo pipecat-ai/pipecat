@@ -221,6 +221,10 @@ class TestScenarioGroups(unittest.TestCase):
             EvalScenarioFile.load(_write("scenarios: [{name: a, turns: []}]\n"))
         self.assertIn("missing or invalid 'name:'", str(cm.exception))
 
+    def test_a_file_that_is_not_valid_yaml_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not valid YAML"):
+            EvalScenarioFile.load(_write("name: broken\nscenarios: [\n"))
+
     def test_group_needs_entries(self):
         with self.assertRaises(ValueError) as cm:
             EvalScenarioFile.load(_write("name: g\nscenarios: []\n"))
