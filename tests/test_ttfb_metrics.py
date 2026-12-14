@@ -133,9 +133,10 @@ class TestSTTTTFBTimeout:
         )
 
         # Measured from the end of speech (STOP_SECS before the VAD stop) to
-        # the transcript, which arrived right after the VAD stop.
+        # the transcript, which arrived right after the VAD stop. Measured to
+        # the timeout, it would be at least STOP_SECS + TTFB_TIMEOUT.
         assert len(values) == 1
-        assert STOP_SECS <= values[0] < STOP_SECS + TTFB_TIMEOUT / 2
+        assert STOP_SECS <= values[0] < STOP_SECS + TTFB_TIMEOUT
 
     @pytest.mark.asyncio
     async def test_a_transcript_from_before_speech_ended_reports_nothing(self):

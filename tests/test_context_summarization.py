@@ -14,16 +14,18 @@ from unittest.mock import AsyncMock
 
 from pipecat.frames.frames import (
     AudioRawFrame,
+    EndWorkerFrame,
     ErrorFrame,
     Frame,
     LLMContextSummaryRequestFrame,
     LLMContextSummaryResultFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import LLMSettings
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import run_test
 from pipecat.utils.context.llm_context_summarization import (
     LLMAutoContextSummarizationConfig,
     LLMContextSummarizationConfig,
@@ -756,11 +758,26 @@ def _summary_request(request_id: str = "test", **kwargs) -> LLMContextSummaryReq
     )
 
 
+class _EndOnSummaryResult(FrameProcessor):
+    """Ends the pipeline once a summary result has passed."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+        if isinstance(frame, LLMContextSummaryResultFrame):
+            await self.push_frame(EndWorkerFrame(), FrameDirection.UPSTREAM)
+
+
 async def _summarize(
-    llm_service: LLMService, frame: LLMContextSummaryRequestFrame, wait: float = 0.2
+    llm_service: LLMService, frame: LLMContextSummaryRequestFrame
 ) -> tuple[LLMContextSummaryResultFrame, list[ErrorFrame]]:
     """Send a summary request through the service and return its result and errors."""
-    down, up = await run_test(llm_service, frames_to_send=[frame, SleepFrame(sleep=wait)])
+    async with asyncio.timeout(5):
+        down, up = await run_test(
+            Pipeline([llm_service, _EndOnSummaryResult()]),
+            frames_to_send=[frame],
+            send_end_frame=False,
+        )
     [result] = [f for f in down if isinstance(f, LLMContextSummaryResultFrame)]
     errors = [f for f in up if isinstance(f, ErrorFrame)]
     return result, errors
@@ -836,7 +853,6 @@ class TestSummaryGeneration(unittest.IsolatedAsyncioTestCase):
         result, errors = await _summarize(
             llm_service,
             _summary_request("timeout_test", summarization_timeout=0.1),
-            wait=0.3,
         )
 
         self.assertEqual(result.request_id, "timeout_test")
@@ -855,6 +871,10 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.utils.asyncio.task_manager import TaskManager
 
         self.task_manager = TaskManager()
+
+    async def _summaries_done(self):
+        """Wait for the summaries the dedicated LLM is generating."""
+        await asyncio.gather(*self.task_manager.current_tasks())
 
     def _create_context_and_config(self, dedicated_llm):
         """Create a context with enough messages and a config with a dedicated LLM."""
@@ -898,8 +918,7 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
 
-        # Wait for the background task to complete
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
 
         # The event should NOT have fired (dedicated LLM handles it internally)
         self.assertFalse(event_fired)
@@ -947,15 +966,14 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
 
-        # Wait for the background task to complete (timeout + some buffer)
-        await asyncio.sleep(0.3)
+        await self._summaries_done()
 
         # Context should be unchanged (timeout = error = no summary applied)
         self.assertEqual(len(context.messages), original_message_count)
 
         # Summarization state should be cleared so new requests can be made
         await summarizer.process_frame(LLMFullResponseStartFrame())
-        await asyncio.sleep(0.05)
+        await self._summaries_done()
         self.assertEqual(calls, 2)
 
         await summarizer.cleanup()
@@ -978,15 +996,14 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
 
-        # Wait for the background task to complete
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
 
         # Context should be unchanged (exception = error = no summary applied)
         self.assertEqual(len(context.messages), original_message_count)
 
         # Summarization state should be cleared so new requests can be made
         await summarizer.process_frame(LLMFullResponseStartFrame())
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
         self.assertEqual(dedicated_llm.run_inference.call_count, 2)
 
         await summarizer.cleanup()
@@ -1012,7 +1029,7 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.frames.frames import LLMFullResponseStartFrame
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
 
         self.assertFalse(event_fired)
 
