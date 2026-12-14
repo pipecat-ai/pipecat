@@ -629,10 +629,14 @@ async def test_heygen_websocket_keepalive_never_names_a_closed_context(monkeypat
     """Keepalives name only an open context; HeyGen opens a context for any other."""
     heygen = _FakeHeyGen(final_delay=0.3)
     real_sleep = asyncio.sleep
+    shortened = []
 
     async def sleep(delay, *args, **kwargs):
         # Send the 10 s keepalives every 50 ms.
-        await real_sleep(0.05 if delay == 10 else delay, *args, **kwargs)
+        if delay == 10:
+            shortened.append(delay)
+            delay = 0.05
+        await real_sleep(delay, *args, **kwargs)
 
     monkeypatch.setattr(asyncio, "sleep", sleep)
 
@@ -649,6 +653,7 @@ async def test_heygen_websocket_keepalive_never_names_a_closed_context(monkeypat
             ],
         )
 
+    assert shortened, "the keepalive interval is no longer 10 s"
     context_id = _spoken_contexts(heygen)[0]
     assert {"text": "", "context_id": context_id} in heygen.messages
     assert any(m.get("close_context") and m["context_id"] != context_id for m in heygen.messages)

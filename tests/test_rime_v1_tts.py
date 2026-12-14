@@ -543,6 +543,7 @@ _RESPONSE_ENVELOPES = {
     ),
     "audio": ({"contextId": "ctx", "audio": "AAH+/w=="}, "0a0363747822040001feff"),
     "done": ({"contextId": "ctx", "done": {}}, "0a036374782a00"),
+    "cancelled": ({"contextId": "ctx", "cancelled": {}}, "0a036374783200"),
     "error": (
         {
             "contextId": "ctx",
@@ -646,6 +647,16 @@ async def test_responses_match_fixed_wire_envelopes(protocol: str) -> None:
     assert sum(isinstance(frame, TTSStoppedFrame) for frame in down_frames) == 2
     errors = [frame.error for frame in up_frames if isinstance(frame, ErrorFrame)]
     assert errors[0] == "Rime error (invalid_input): test error (request ID: req)"
+
+
+def test_cancelled_matches_its_fixed_wire_envelope() -> None:
+    # The service ignores a cancelled context's confirmation, so the schema
+    # itself is what's pinned.
+    envelope, binary = _RESPONSE_ENVELOPES["cancelled"]
+    response = proto.WebSocketResponse(context_id="ctx", cancelled=proto.WebSocketCancelled())
+
+    assert json.loads(json_format.MessageToJson(response)) == envelope
+    assert response.SerializeToString().hex() == binary
 
 
 # ---------------------------------------------------------------------------

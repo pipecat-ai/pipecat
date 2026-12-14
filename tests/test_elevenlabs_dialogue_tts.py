@@ -176,12 +176,17 @@ def server():
 def fast_keepalive():
     """Make the 10s keepalive interval last 10ms."""
     sleep = asyncio.sleep
+    shortened = []
 
     async def fast_sleep(delay, *args, **kwargs):
-        return await sleep(0.01 if delay == 10 else delay, *args, **kwargs)
+        if delay == 10:
+            shortened.append(delay)
+            delay = 0.01
+        return await sleep(delay, *args, **kwargs)
 
     with patch("asyncio.sleep", fast_sleep):
         yield
+    assert shortened, "the keepalive interval is no longer 10 s"
 
 
 class OnFirstPush(BaseObserver):
@@ -650,37 +655,42 @@ def test_dialogue_non_dialogue_model_warns_without_raising():
 @pytest.mark.parametrize("pause_frame_processing", [True, False])
 async def test_dialogue_pause_frame_processing_is_configurable(server, pause_frame_processing):
     """Holding frames per turn is the default; turning it off lets contexts overlap."""
-    second_registered = asyncio.Event()
     events: list[str] = []
+    closed: list[str] = []
+    held: list[dict] = []
 
-    async def final_after_next_registration(socket: FakeDialogueSocket, message: dict):
+    def final(socket: FakeDialogueSocket, message: dict):
+        events.append("final")
+        socket.feed(message)
+
+    async def hold_the_first_final(socket: FakeDialogueSocket, message: dict):
         await answer_inputs(socket, message)
         if "voices" in message and message["context_id"] != KEEPALIVE_CONTEXT_ID:
             events.append("registered")
-            if len(events) > 1:
-                second_registered.set()
+            if held:
+                final(socket, held.pop())
         elif message.get("close_context"):
-            context_id = message["context_id"]
+            closed.append(message["context_id"])
+            message = {"context_id": message["context_id"], "is_final": True}
+            if len(closed) > 1:
+                final(socket, message)
+            elif pause_frame_processing:
+                asyncio.get_running_loop().call_later(0.1, final, socket, message)
+            else:
+                # Overlapping, the next context registers while this one is open.
+                held.append(message)
 
-            async def final_later():
-                # The next context, if it overlaps, is registered before this one ends.
-                try:
-                    await asyncio.wait_for(second_registered.wait(), timeout=0.3)
-                except TimeoutError:
-                    pass
-                events.append("final")
-                socket.feed({"context_id": context_id, "is_final": True})
-
-            asyncio.get_running_loop().create_task(final_later())
-
-    server.answer = final_after_next_registration
+    server.answer = hold_the_first_final
     kwargs = {} if pause_frame_processing else {"pause_frame_processing": False}
-    service = _make_service(**kwargs)
+    # A service that pauses when it shouldn't waits for the first context to
+    # end, which the long stop frame timeout puts past the test's own.
+    service = _make_service(stop_frame_timeout_s=10, **kwargs)
 
-    await run_test(
-        service,
-        frames_to_send=[TTSSpeakFrame("First."), TTSSpeakFrame("Second."), SleepFrame(sleep=0.5)],
-    )
+    async with asyncio.timeout(5):
+        await run_test(
+            service,
+            frames_to_send=[TTSSpeakFrame("First."), TTSSpeakFrame("Second.")],
+        )
 
     if pause_frame_processing:
         assert events[:3] == ["registered", "final", "registered"]
@@ -754,9 +764,10 @@ async def test_dialogue_drained_alignment_does_not_disturb_the_next_turn(server)
             socket.feed({"context_id": message["context_id"], "is_final": True})
 
     server.answer = stream_late
+    service = _make_dialogue_service()
 
     down, _ = await run_test(
-        _make_dialogue_service(),
+        service,
         frames_to_send=[
             LLMFullResponseStartFrame(),
             LLMTextFrame("Hello there. How"),
@@ -770,6 +781,8 @@ async def test_dialogue_drained_alignment_does_not_disturb_the_next_turn(server)
     interrupted, next_turn = server.context_ids()
     assert [w for w, _ in _words(down) if w in ("stale", "words")] == []
     assert _offsets(_words(down, next_turn)) == {"Next": 0.0, "turn.": pytest.approx(0.05)}
+    # Word clocks aren't public; late alignment re-creating one would leak it.
+    assert not service._word_clocks, "late alignment re-created the word clock"
 
 
 @pytest.mark.asyncio

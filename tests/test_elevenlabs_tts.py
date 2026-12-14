@@ -370,11 +370,17 @@ async def test_alignment_choice_with_a_pronunciation_dictionary(monkeypatch, mes
 def fast_keepalive(monkeypatch):
     """Send the service's 10-second keepalive every 20ms."""
     sleep = asyncio.sleep
+    shortened = []
 
     async def fast_sleep(delay, *args, **kwargs):
-        return await sleep(0.02 if delay == 10 else delay, *args, **kwargs)
+        if delay == 10:
+            shortened.append(delay)
+            delay = 0.02
+        return await sleep(delay, *args, **kwargs)
 
     monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+    yield
+    assert shortened, "the keepalive interval is no longer 10 s"
 
 
 def _is_keepalive(message: dict) -> bool:
@@ -665,21 +671,36 @@ def test_word_ends_run_to_the_end_of_the_following_space():
     assert second == [("there", pytest.approx(0.3), pytest.approx(0.9))]
 
 
-class _SlowFinalWebSocket(_SpeakingWebSocket):
-    """Answers a closed context's isFinal after a while; logs what goes each way."""
+class _HeldFinalWebSocket(_SpeakingWebSocket):
+    """Holds back the first context's isFinal; logs what goes each way.
 
-    def __init__(self):
+    With ``until_second``, the isFinal waits for "Second." to arrive, so the
+    service sends it while the first context is still open. Without it, the
+    isFinal comes a moment after the context closes.
+    """
+
+    def __init__(self, until_second: bool):
         super().__init__(_alignments("Hi "))
         self.log: list[tuple[str, dict]] = []
+        self._until_second = until_second
+        self._held: dict | None = None
+        self._first_closed = False
 
     async def send(self, data: str):
         self.log.append(("sent", json.loads(data)))
         await super().send(data)
 
     def replies_to(self, message: dict) -> list[dict]:
-        if message.get("close_context"):
+        if message.get("text") == "Second." and self._held:
+            self.receive(self._held)
+            self._held = None
+        if message.get("close_context") and not self._first_closed:
+            self._first_closed = True
             final = {"contextId": message["context_id"], "isFinal": True}
-            asyncio.get_running_loop().call_later(0.2, self.receive, final)
+            if self._until_second:
+                self._held = final
+            else:
+                asyncio.get_running_loop().call_later(0.1, self.receive, final)
             return []
         return super().replies_to(message)
 
@@ -692,13 +713,17 @@ class _SlowFinalWebSocket(_SpeakingWebSocket):
 @pytest.mark.asyncio
 async def test_pause_frame_processing_is_configurable(monkeypatch, pause):
     """Contexts overlap by default; turning the pause on holds frames per turn."""
-    websocket = _SlowFinalWebSocket()
+    # Unpaused, "Second." has to go out while the first context is open. A
+    # service that pauses waits for the context to end, which the long stop
+    # frame timeout puts past the test's own.
+    websocket = _HeldFinalWebSocket(until_second=not pause)
     _serve(monkeypatch, lambda: websocket)
 
-    await run_test(
-        _make_service(pause_frame_processing=pause),
-        frames_to_send=[TTSSpeakFrame("First."), TTSSpeakFrame("Second.")],
-    )
+    async with asyncio.timeout(5):
+        await run_test(
+            _make_service(pause_frame_processing=pause, stop_frame_timeout_s=10),
+            frames_to_send=[TTSSpeakFrame("First."), TTSSpeakFrame("Second.")],
+        )
 
     first_final = next(
         i for i, (way, m) in enumerate(websocket.log) if way == "received" and m.get("isFinal")
