@@ -14,11 +14,11 @@ from pydantic import model_validator
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -74,7 +74,7 @@ class VonageFrameSerializer(FrameSerializer):
                     "`VonageFrameSerializer.InputParams.vonage_sample_rate` is deprecated since "
                     "1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
                     "`audio_out_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
                 data.setdefault("audio_in_sample_rate", data["vonage_sample_rate"])
                 data.setdefault("audio_out_sample_rate", data["vonage_sample_rate"])
@@ -83,7 +83,7 @@ class VonageFrameSerializer(FrameSerializer):
                     "`VonageFrameSerializer.InputParams.sample_rate` is deprecated since 1.16.0 "
                     "and will be removed in 2.0.0. Use `PipelineParams.audio_in_sample_rate` "
                     "instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
@@ -97,7 +97,7 @@ class VonageFrameSerializer(FrameSerializer):
         super().__init__(params)
         self._params: VonageFrameSerializer.InputParams = params
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Vonage WebSocket format.
 
         Handles conversion of various frame types to Vonage WebSocket messages.
@@ -106,27 +106,27 @@ class VonageFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string (JSON commands) or bytes (audio), or None if the frame isn't handled.
+            JSON commands as strings or audio as bytes, or an empty list if the frame isn't handled.
         """
         if isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
             # Clear the audio buffer to stop playback immediately
             answer = {"action": "clear"}
-            return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
+            return [json.dumps(answer)]
+        elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
-                return None
+                return []
 
             # Vonage expects raw binary PCM data (not base64 encoded)
-            return data
+            return [data]
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
+                return []
             # Allow sending custom JSON commands (e.g., notify)
-            return json.dumps(frame.message)
+            return [json.dumps(frame.message)]
 
-        return None
+        return []
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Deserializes Vonage WebSocket data to Pipecat frames.

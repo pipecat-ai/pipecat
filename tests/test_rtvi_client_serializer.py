@@ -106,7 +106,8 @@ class TestRTVIClientSerialize(unittest.IsolatedAsyncioTestCase):
 
     async def test_output_audio_becomes_raw_audio(self):
         frame = OutputAudioRawFrame(audio=b"\x01\x02\x03\x04", sample_rate=16000, num_channels=1)
-        out = json.loads(await self.s.serialize(frame))
+        [payload] = await self.s.serialize(frame)
+        out = json.loads(payload)
         self.assertEqual(out["label"], RTVI.MESSAGE_LABEL)
         self.assertEqual(out["type"], "raw-audio")
         self.assertEqual(out["data"]["sampleRate"], 16000)
@@ -120,12 +121,13 @@ class TestRTVIClientSerialize(unittest.IsolatedAsyncioTestCase):
             "id": "1",
             "data": {"content": "hi", "options": {"run_immediately": True}},
         }
-        out = json.loads(await self.s.serialize(OutputTransportMessageFrame(message=msg)))
+        [payload] = await self.s.serialize(OutputTransportMessageFrame(message=msg))
+        out = json.loads(payload)
         self.assertEqual(out, msg)
 
     async def test_non_rtvi_transport_message_dropped(self):
         out = await self.s.serialize(OutputTransportMessageFrame(message={"foo": "bar"}))
-        self.assertIsNone(out)
+        self.assertEqual(out, [])
 
 
 if __name__ == "__main__":
