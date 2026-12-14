@@ -17,12 +17,11 @@ import base64
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from unittest.mock import AsyncMock
 
 import pytest
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.server import serve
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError
+from websockets.exceptions import ConnectionClosed
 
 from pipecat.frames.frames import ErrorFrame, TTSAudioRawFrame, TTSSpeakFrame
 from pipecat.services.inworld.tts import InworldTTSService
@@ -116,19 +115,19 @@ def _sends_text(text: str) -> Callable[[dict], bool]:
     return lambda m: m.get("send_text", {}).get("text", "").strip() == text
 
 
-def _fast_failures(service: InworldTTSService):
-    service._ws_send_timeout = 0.1
-    service._reconnect_backoff_min_wait = 0.05
-    service._reconnect_backoff_max_wait = 0.05
+# Fails a stalled send and reconnects quickly.
+FAST_FAILURES = {
+    "ws_send_timeout": 0.1,
+    "reconnect_backoff_min_wait": 0.05,
+    "reconnect_backoff_max_wait": 0.05,
+}
 
 
-async def _run(server: _FakeInworld, turns: list[str], configure=None):
+async def _run(server: _FakeInworld, turns: list[str], **kwargs):
     async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
         service = InworldTTSService(
-            api_key="test-key", url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
+            api_key="test-key", url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}", **kwargs
         )
-        if configure:
-            configure(service)
         frames = []
         for text in turns:
             frames += [TTSSpeakFrame(text), SleepFrame(sleep=0.5)]
@@ -156,7 +155,7 @@ async def test_a_stalled_send_fails_its_turn_and_the_next_turn_is_spoken(monkeyp
     _stall_sends(monkeypatch, _sends_text(TURNS[1]))
     server = _FakeInworld()
 
-    service, down, up = await _run(server, TURNS, configure=_fast_failures)
+    service, down, up = await _run(server, TURNS, **FAST_FAILURES)
 
     assert server.handshakes == 2
     assert server.texts_sent(1) == [TURNS[2]]
@@ -183,9 +182,10 @@ async def test_a_turn_starting_while_reconnecting_does_not_open_a_second_connect
 
     async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
         service = InworldTTSService(
-            api_key="test-key", url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
+            api_key="test-key",
+            url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}",
+            **FAST_FAILURES,
         )
-        _fast_failures(service)
         frames = []
         for text in TURNS:
             frames += [TTSSpeakFrame(text), SleepFrame(sleep=0.5)]

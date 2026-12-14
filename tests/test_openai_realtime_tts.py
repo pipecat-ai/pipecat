@@ -6,41 +6,32 @@
 
 """Tests for how OpenAIRealtimeTTSService maps Realtime responses to audio contexts."""
 
+import asyncio
 import base64
-from unittest.mock import AsyncMock
+import json
+from collections.abc import Callable
 
 import pytest
+from websockets.protocol import State
 
-from pipecat.frames.frames import TTSAudioRawFrame, TTSStoppedFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+    TTSStoppedFrame,
+    TTSUpdateSettingsFrame,
+)
+from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.openai.tts import OpenAIRealtimeTTSService
+from pipecat.tests.utils import SleepFrame, run_test
 
-
-def _service(monkeypatch, **settings) -> tuple[OpenAIRealtimeTTSService, list[dict], list, set]:
-    """Build a service that records what it sends and appends to audio contexts."""
-    service = OpenAIRealtimeTTSService(
-        api_key="test-key", settings=OpenAIRealtimeTTSService.Settings(**settings)
-    )
-    sent: list[dict] = []
-    appended: list = []
-    contexts = {"ctx-a", "ctx-b"}
-
-    async def ws_send(message: dict):
-        sent.append(message)
-
-    async def append(context_id, item):
-        appended.append((context_id, item))
-
-    async def remove(context_id):
-        appended.append((context_id, None))
-        contexts.discard(context_id)
-
-    monkeypatch.setattr(service, "_ws_send", ws_send)
-    monkeypatch.setattr(service, "append_to_audio_context", append)
-    monkeypatch.setattr(service, "remove_audio_context", remove)
-    monkeypatch.setattr(service, "audio_context_available", lambda c: c in contexts)
-    for name in ("stop_ttfb_metrics", "stop_all_metrics"):
-        monkeypatch.setattr(service, name, AsyncMock())
-    return service, sent, appended, contexts
+# 0.1 s of 24 kHz audio.
+AUDIO = b"\x01\x02" * 2400
 
 
 def _created(context_id: str, response_id: str) -> dict:
@@ -62,21 +53,126 @@ def _delta(response_id: str, audio: bytes) -> dict:
     }
 
 
-def test_each_sentence_gets_its_own_audio_context():
+class FakeRealtimeWebsocket:
+    """A Realtime API connection that records what the service sends.
+
+    ``respond`` is called with each ``response.create`` message, its response
+    ID and the connection, and feeds the server's events back.
+    """
+
+    def __init__(self, respond: Callable[[dict, str, "FakeRealtimeWebsocket"], None]):
+        self.state = State.OPEN
+        self.sent: list[dict] = []
+        self._respond = respond
+        self._incoming: asyncio.Queue[str] = asyncio.Queue()
+
+    @property
+    def responses(self) -> list[dict]:
+        return [m["response"] for m in self.sent if m["type"] == "response.create"]
+
+    def feed(self, event: dict):
+        self._incoming.put_nowait(json.dumps(event))
+
+    async def send(self, data: str):
+        message = json.loads(data)
+        self.sent.append(message)
+        if message["type"] == "response.create":
+            self._respond(message, f"resp-{len(self.responses)}", self)
+
+    async def close(self):
+        self.state = State.CLOSED
+
+    async def __aiter__(self):
+        while True:
+            yield await self._incoming.get()
+
+
+def speak(message: dict, response_id: str, ws: FakeRealtimeWebsocket):
+    """Answer a response.create with one chunk of audio."""
+    ws.feed(_created(message["response"]["metadata"]["context_id"], response_id))
+    ws.feed(_delta(response_id, AUDIO))
+    ws.feed(_done(response_id))
+
+
+def stay_silent(message: dict, response_id: str, ws: FakeRealtimeWebsocket):
+    """Leave a response.create unanswered."""
+
+
+class FakeRealtime:
+    """Opens a FakeRealtimeWebsocket for each connection the service makes."""
+
+    def __init__(self, monkeypatch, respond=speak):
+        self.uris: list[str] = []
+        self.connections: list[FakeRealtimeWebsocket] = []
+        self._respond = respond
+        monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", self.connect)
+
+    async def connect(self, uri: str, **kwargs):
+        self.uris.append(uri)
+        self.connections.append(FakeRealtimeWebsocket(self._respond))
+        return self.connections[-1]
+
+    @property
+    def responses(self) -> list[dict]:
+        return [r for ws in self.connections for r in ws.responses]
+
+    @property
+    def sent(self) -> list[dict]:
+        return [m for ws in self.connections for m in ws.sent]
+
+
+def _service(**settings) -> OpenAIRealtimeTTSService:
+    return OpenAIRealtimeTTSService(
+        api_key="test-key", settings=OpenAIRealtimeTTSService.Settings(**settings)
+    )
+
+
+def _audio_by_context(frames) -> dict[str, bytes]:
+    audio: dict[str, bytes] = {}
+    for frame in frames:
+        if isinstance(frame, TTSAudioRawFrame):
+            audio[frame.context_id] = audio.get(frame.context_id, b"") + frame.audio
+    return audio
+
+
+async def _run(service, frames, **kwargs):
+    kwargs.setdefault("pipeline_params", PipelineParams(audio_out_sample_rate=24000))
+    return await asyncio.wait_for(run_test(service, frames_to_send=frames, **kwargs), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_each_sentence_gets_its_own_audio_context(monkeypatch):
     # Responses run in parallel, so sentences sharing a context would interleave.
-    service = OpenAIRealtimeTTSService(api_key="test-key")
-    assert service._reuse_context_id_within_turn is False
+    server = FakeRealtime(monkeypatch)
+
+    down, _ = await _run(
+        _service(),
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello there. "),
+            LLMTextFrame("Goodbye now."),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+
+    context_ids = [r["metadata"]["context_id"] for r in server.responses]
+    assert len(context_ids) == 2
+    assert len(set(context_ids)) == 2
+    assert set(_audio_by_context(down)) == set(context_ids)
 
 
 @pytest.mark.asyncio
 async def test_response_is_out_of_band_and_names_its_context(monkeypatch):
-    service, sent, _, _ = _service(monkeypatch, voice="cedar", instructions="Speak slowly.")
+    server = FakeRealtime(monkeypatch)
 
-    await service._send_response_create("Hello.", "ctx-a")
+    down, _ = await _run(
+        _service(voice="cedar", instructions="Speak slowly."), [TTSSpeakFrame("Hello.")]
+    )
 
-    response = sent[-1]["response"]
+    [response] = server.responses
+    [context_id] = _audio_by_context(down)
     assert response["conversation"] == "none"
-    assert response["metadata"] == {"context_id": "ctx-a"}
+    assert response["metadata"] == {"context_id": context_id}
     assert response["input"][0]["content"][0]["text"] == "Hello."
     assert response["audio"]["output"]["voice"] == "cedar"
     assert "Speak slowly." in response["instructions"]
@@ -84,79 +180,132 @@ async def test_response_is_out_of_band_and_names_its_context(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_parallel_responses_append_to_their_own_contexts(monkeypatch):
-    service, _, appended, _ = _service(monkeypatch)
+    first = b"\x01\x02" * 480
+    second = b"\x03\x04" * 480
+    pending: list[str] = []
 
-    await service._handle_response_created(_created("ctx-a", "resp-a"))
-    await service._handle_response_created(_created("ctx-b", "resp-b"))
-    await service._handle_audio_delta(_delta("resp-b", b"\x03\x04"))
-    await service._handle_audio_delta(_delta("resp-a", b"\x01\x02"))
-    await service._handle_audio_delta(_delta("resp-unknown", b"\x05\x06"))
+    def respond_once_both_are_requested(message, response_id, ws):
+        pending.append(message["response"]["metadata"]["context_id"])
+        if len(pending) < 2:
+            return
+        ws.feed(_created(pending[0], "resp-a"))
+        ws.feed(_created(pending[1], "resp-b"))
+        ws.feed(_delta("resp-b", second))
+        ws.feed(_delta("resp-a", first))
+        ws.feed(_delta("resp-unknown", b"\x05\x06" * 480))
+        ws.feed(_done("resp-a"))
+        ws.feed(_done("resp-b"))
 
-    audio = [(c, f.audio) for c, f in appended if isinstance(f, TTSAudioRawFrame)]
-    assert audio == [("ctx-b", b"\x03\x04"), ("ctx-a", b"\x01\x02")]
+    FakeRealtime(monkeypatch, respond=respond_once_both_are_requested)
+
+    down, _ = await _run(_service(), [TTSSpeakFrame("Hello."), TTSSpeakFrame("Goodbye.")])
+
+    assert _audio_by_context(down) == {pending[0]: first, pending[1]: second}
 
 
 @pytest.mark.asyncio
-async def test_audio_is_labelled_with_the_sessions_24khz_rate(monkeypatch):
+async def test_audio_is_resampled_from_the_sessions_24khz_rate(monkeypatch):
     # The base class resamples to the pipeline's rate only when the label differs.
-    service, _, appended, _ = _service(monkeypatch)
-    service._sample_rate = 8000
+    FakeRealtime(monkeypatch)
 
-    await service._handle_response_created(_created("ctx-a", "resp-a"))
-    await service._handle_audio_delta(_delta("resp-a", b"\x01\x02"))
+    down, _ = await _run(
+        _service(),
+        [TTSSpeakFrame("Hello.")],
+        pipeline_params=PipelineParams(audio_out_sample_rate=8000),
+    )
 
-    _, frame = appended[0]
-    assert frame.sample_rate == 24000
+    audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+    assert audio_frames
+    assert all(f.sample_rate == 8000 for f in audio_frames)
+    # 0.1 s at 8 kHz is 1600 bytes (plus the resampler's tail); unresampled
+    # 24 kHz audio would be 4800.
+    assert sum(len(f.audio) for f in audio_frames) == pytest.approx(1600, rel=0.1)
 
 
 @pytest.mark.asyncio
 async def test_response_done_closes_its_context(monkeypatch):
-    service, _, appended, _ = _service(monkeypatch)
+    FakeRealtime(monkeypatch)
+    # A context left open would only end after this timeout.
+    service = OpenAIRealtimeTTSService(api_key="test-key", stop_frame_timeout_s=30)
 
-    await service._handle_response_created(_created("ctx-a", "resp-a"))
-    await service._handle_response_done(_done("resp-a"))
+    down, _ = await _run(service, [TTSSpeakFrame("Hello.")])
 
-    assert [(c, type(item)) for c, item in appended] == [
-        ("ctx-a", TTSStoppedFrame),
-        ("ctx-a", type(None)),
-    ]
+    [context_id] = _audio_by_context(down)
+    stopped = [f for f in down if isinstance(f, TTSStoppedFrame)]
+    assert [f.context_id for f in stopped] == [context_id]
+
+
+def created_only(message: dict, response_id: str, ws: FakeRealtimeWebsocket):
+    """Answer a response.create with its response.created event only."""
+    ws.feed(_created(message["response"]["metadata"]["context_id"], response_id))
+
+
+class OnInterruption(BaseObserver):
+    """Calls ``callback`` once the service has pushed an interruption on."""
+
+    def __init__(self, service: OpenAIRealtimeTTSService, callback: Callable[[], None]):
+        super().__init__()
+        self._service = service
+        self._callback = callback
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, InterruptionFrame) and data.source is self._service:
+            self._callback()
 
 
 @pytest.mark.asyncio
 async def test_interruption_cancels_the_contexts_response(monkeypatch):
-    service, sent, appended, contexts = _service(monkeypatch)
-    await service._handle_response_created(_created("ctx-a", "resp-a"))
-    await service._handle_response_created(_created("ctx-b", "resp-b"))
+    server = FakeRealtime(monkeypatch, respond=created_only)
+    service = _service()
 
-    await service.on_audio_context_interrupted("ctx-a")
-    contexts.discard("ctx-a")
+    def send_late_audio():
+        # Audio for the cancelled response still arriving is dropped.
+        server.connections[0].feed(_delta("resp-1", AUDIO))
 
-    assert sent == [{"type": "response.cancel", "response_id": "resp-a"}]
-    await service._handle_audio_delta(_delta("resp-a", b"\x01\x02"))
-    await service._handle_audio_delta(_delta("resp-b", b"\x03\x04"))
-    assert [c for c, f in appended if isinstance(f, TTSAudioRawFrame)] == ["ctx-b"]
+    down, _ = await _run(
+        service,
+        [TTSSpeakFrame("Hello."), SleepFrame(sleep=0.2), InterruptionFrame(), SleepFrame(0.2)],
+        observers=[OnInterruption(service, send_late_audio)],
+    )
+
+    cancels = [m for m in server.sent if m["type"] == "response.cancel"]
+    assert cancels == [{"type": "response.cancel", "response_id": "resp-1"}]
+    assert _audio_by_context(down) == {}
 
 
 @pytest.mark.asyncio
 async def test_response_for_an_interrupted_context_is_cancelled_when_created(monkeypatch):
-    service, sent, _, contexts = _service(monkeypatch)
-    contexts.discard("ctx-a")
+    server = FakeRealtime(monkeypatch, respond=stay_silent)
+    service = _service()
 
-    await service._handle_response_created(_created("ctx-a", "resp-a"))
+    def create_the_response():
+        context_id = server.responses[0]["metadata"]["context_id"]
+        server.connections[-1].feed(_created(context_id, "resp-late"))
 
-    assert sent == [{"type": "response.cancel", "response_id": "resp-a"}]
+    await _run(
+        service,
+        [TTSSpeakFrame("Hello."), SleepFrame(sleep=0.2), InterruptionFrame(), SleepFrame(0.2)],
+        observers=[OnInterruption(service, create_the_response)],
+    )
+
+    cancels = [m for m in server.sent if m["type"] == "response.cancel"]
+    assert cancels == [{"type": "response.cancel", "response_id": "resp-late"}]
 
 
 @pytest.mark.asyncio
 async def test_error_events_are_reported_without_closing_the_session(monkeypatch):
-    service, _, _, _ = _service(monkeypatch)
-    push_error = AsyncMock()
-    monkeypatch.setattr(service, "push_error", push_error)
+    def fail_then_speak(message, response_id, ws):
+        ws.feed({"type": "error", "error": {"code": "invalid_value"}})
+        ws.feed({"type": "error", "error": {"code": "response_cancel_not_active"}})
+        speak(message, response_id, ws)
 
-    await service._handle_error({"type": "error", "error": {"code": "invalid_value"}})
-    await service._handle_error({"type": "error", "error": {"code": "response_cancel_not_active"}})
+    server = FakeRealtime(monkeypatch, respond=fail_then_speak)
 
-    push_error.assert_awaited_once()
+    down, up = await _run(_service(), [TTSSpeakFrame("Hello.")])
+
+    assert len([f for f in up if isinstance(f, ErrorFrame)]) == 1
+    assert len(server.connections) == 1
+    assert _audio_by_context(down)
 
 
 @pytest.mark.asyncio
@@ -170,35 +319,49 @@ async def test_error_events_are_reported_without_closing_the_session(monkeypatch
     ],
 )
 async def test_reasoning_is_sent_only_to_reasoning_models(monkeypatch, model, expected):
-    service, sent, _, _ = _service(monkeypatch, model=model)
+    server = FakeRealtime(monkeypatch)
 
-    await service._send_response_create("Hello.", "ctx-a")
+    await _run(_service(model=model), [TTSSpeakFrame("Hello.")])
 
-    assert sent[-1]["response"].get("reasoning") == expected
+    assert server.responses[-1].get("reasoning") == expected
+
+
+def _session_updates(ws: FakeRealtimeWebsocket) -> list[dict]:
+    return [m["session"] for m in ws.sent if m["type"] == "session.update"]
 
 
 @pytest.mark.asyncio
 async def test_model_change_reconnects_and_speed_change_updates_the_session(monkeypatch):
-    service, sent, _, _ = _service(monkeypatch)
-    calls: list[str] = []
-    monkeypatch.setattr(service, "_disconnect", AsyncMock(side_effect=lambda: calls.append("d")))
-    monkeypatch.setattr(service, "_connect", AsyncMock(side_effect=lambda: calls.append("c")))
+    server = FakeRealtime(monkeypatch)
 
-    await service._update_settings(OpenAIRealtimeTTSService.Settings(speed=1.2))
-    assert calls == []
-    assert sent[-1]["type"] == "session.update"
-    assert sent[-1]["session"]["audio"]["output"]["speed"] == 1.2
+    await _run(
+        _service(),
+        [
+            TTSUpdateSettingsFrame(delta=OpenAIRealtimeTTSService.Settings(speed=1.2)),
+            SleepFrame(sleep=0.1),
+            TTSUpdateSettingsFrame(
+                delta=OpenAIRealtimeTTSService.Settings(model="gpt-realtime-2.1")
+            ),
+        ],
+    )
 
-    await service._update_settings(OpenAIRealtimeTTSService.Settings(model="gpt-realtime-2.1"))
-    assert calls == ["d", "c"]
+    first = server.connections[0]
+    assert _session_updates(first)[-1]["audio"]["output"]["speed"] == 1.2
+    assert len(_session_updates(first)) == 2
+    assert len(server.uris) == 2
+    assert server.uris[1].endswith("?model=gpt-realtime-2.1")
 
 
 @pytest.mark.asyncio
 async def test_clearing_speed_resets_the_session_to_normal_speed(monkeypatch):
     # session.update keeps fields it leaves out, so a cleared speed must be sent.
-    service, sent, _, _ = _service(monkeypatch, speed=1.5)
+    server = FakeRealtime(monkeypatch)
 
-    await service._update_settings(OpenAIRealtimeTTSService.Settings(speed=None))
+    await _run(
+        _service(speed=1.5),
+        [TTSUpdateSettingsFrame(delta=OpenAIRealtimeTTSService.Settings(speed=None))],
+    )
 
-    assert sent[-1]["type"] == "session.update"
-    assert sent[-1]["session"]["audio"]["output"]["speed"] == 1.0
+    [initial, cleared] = _session_updates(server.connections[0])
+    assert initial["audio"]["output"]["speed"] == 1.5
+    assert cleared["audio"]["output"]["speed"] == 1.0

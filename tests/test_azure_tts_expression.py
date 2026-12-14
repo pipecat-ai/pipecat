@@ -12,7 +12,10 @@ pytest.importorskip("azure.cognitiveservices.speech")
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter  # noqa: E402
 from pipecat.adapters.tts.services.azure_adapter import AzureHDExpressionAdapter  # noqa: E402
+from pipecat.frames.frames import TTSSpeakFrame, TTSTextFrame  # noqa: E402
 from pipecat.services.azure.tts import AzureHttpTTSService, AzureTTSService  # noqa: E402
+from pipecat.tests.utils import run_test  # noqa: E402
+from tests.azure_tts_helpers import fake_azure  # noqa: E402
 
 
 class TestAzureHDExpressionAdapter:
@@ -59,15 +62,18 @@ def test_expression_adapter_follows_the_voice(service_class, voice, adapter):
     assert type(service.get_expression_adapter()) is adapter
 
 
-def test_markers_are_split_out_of_word_boundaries():
+@pytest.mark.asyncio
+async def test_markers_are_split_out_of_word_boundaries(monkeypatch):
+    # Azure reports markers across boundaries, joined to the words around them.
+    boundaries = ["[", "sighing] [", "sympathetic] It's", "is", "[", "slow] A"]
+    fake_azure(monkeypatch, lambda synthesizer: synthesizer.say(*boundaries))
     service = AzureTTSService(
         api_key="key",
         region="eastus",
         settings=AzureTTSService.Settings(voice="en-US-Ava:DragonHDLatestNeural"),
     )
-    # Azure reports markers across boundaries, joined to the words around them.
-    boundaries = ["[", "sighing] [", "sympathetic] It's", "is", "[", "slow] A"]
 
-    words = [word for boundary in boundaries for word in service._split_style_markers(boundary)]
+    down, _ = await run_test(service, frames_to_send=[TTSSpeakFrame("It's is A")])
 
-    assert words == ["[sighing]", "[sympathetic]", "It's", "is", "[slow]", "A"]
+    # Each word is reported on its own, without the markers around it.
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["It's", "is", "A"]

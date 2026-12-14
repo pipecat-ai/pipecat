@@ -17,6 +17,7 @@ import websockets
 from google.protobuf import json_format
 from loguru import logger
 from rime_api import text_to_speech_pb2 as proto
+from websockets.asyncio.client import connect as websocket_connect
 from websockets.asyncio.server import serve
 
 from pipecat.frames.frames import (
@@ -24,6 +25,7 @@ from pipecat.frames.frames import (
     AggregationType,
     BotStoppedSpeakingFrame,
     ErrorFrame,
+    Frame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -33,6 +35,7 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.services.rime.tts_v1 import RimeV1TTSService
 from pipecat.services.tts_service import TextAggregationMode
@@ -40,7 +43,8 @@ from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
-Reply = Callable[[proto.WebSocketRequest], list[proto.WebSocketResponse]]
+# A reply is a list of responses, or of encoded messages sent as they are.
+Reply = Callable[[proto.WebSocketRequest], list[proto.WebSocketResponse | str | bytes]]
 
 
 def _started(request: proto.WebSocketRequest) -> proto.WebSocketResponse:
@@ -75,7 +79,7 @@ def warning_log() -> Iterator[list[str]]:
 def _speaking_reply(audio: bytes = b"\x01\x02") -> Reply:
     """Reply like Rime: started on start, audio per text, done on end."""
 
-    def reply(request: proto.WebSocketRequest) -> list[proto.WebSocketResponse]:
+    def reply(request: proto.WebSocketRequest) -> list[proto.WebSocketResponse | str | bytes]:
         payload = request.WhichOneof("payload")
         if payload == "start":
             return [_started(request)]
@@ -92,21 +96,29 @@ def _speaking_reply(audio: bytes = b"\x01\x02") -> Reply:
 async def _rime_server(
     reply: Reply,
     *,
-    ready: proto.WebSocketResponse | None = None,
+    ready: proto.WebSocketResponse | str | bytes | None = None,
+    received: list[str | bytes] | None = None,
 ) -> AsyncIterator[tuple[str, list[proto.WebSocketRequest]]]:
-    """Serve Rime v1 locally; yield the server's base URL and the requests it receives."""
+    """Serve Rime v1 locally; yield the server's base URL and the requests it receives.
+
+    Messages are also appended to ``received`` as they arrive on the wire.
+    """
     requests: list[proto.WebSocketRequest] = []
     ready = ready or proto.WebSocketResponse(ready=proto.WebSocketReady(protocol=1))
 
     async def handler(websocket) -> None:
         binary = websocket.subprotocol == "rime.v1.binary"
 
-        def encode(response: proto.WebSocketResponse) -> str | bytes:
+        def encode(response: proto.WebSocketResponse | str | bytes) -> str | bytes:
+            if isinstance(response, (str, bytes)):
+                return response
             return response.SerializeToString() if binary else json_format.MessageToJson(response)
 
         await websocket.send(encode(ready))
         try:
             async for message in websocket:
+                if received is not None:
+                    received.append(message)
                 request = proto.WebSocketRequest()
                 if binary:
                     request.ParseFromString(message)
@@ -121,6 +133,36 @@ async def _rime_server(
     async with serve(handler, "127.0.0.1", 0, subprotocols=["rime.v1.binary", "rime.v1.json"]) as s:
         host, port = next(iter(s.sockets)).getsockname()[:2]
         yield f"ws://{host}:{port}", requests
+
+
+def _dial_local(monkeypatch, url: str) -> list[tuple[str, dict[str, Any]]]:
+    """Connect to ``url`` whatever endpoint the service dials; return what it dialed."""
+    dialed: list[tuple[str, dict[str, Any]]] = []
+
+    async def connect(uri: str, **kwargs):
+        dialed.append((uri, kwargs))
+        return await websocket_connect(url, **kwargs)
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    return dialed
+
+
+async def _speak(
+    monkeypatch, service: RimeV1TTSService, frames: list[Frame] | None = None
+) -> tuple[list[proto.WebSocketRequest], list[tuple[str, dict[str, Any]]]]:
+    """Run ``frames`` (one spoken turn by default) through ``service`` on a local Rime.
+
+    Returns the requests Rime received and the endpoints the service dialed.
+    """
+    frames = frames or [TTSSpeakFrame(text="Hello."), SleepFrame(sleep=0.1)]
+    async with _rime_server(_speaking_reply()) as (url, requests):
+        dialed = _dial_local(monkeypatch, url)
+        await run_test(service, frames_to_send=frames, start_timeout=3.0)
+    return requests, dialed
+
+
+def _starts(requests: list[proto.WebSocketRequest]) -> list[proto.SynthesisRequest]:
+    return [request.start for request in requests if request.HasField("start")]
 
 
 def _payloads(requests: list[proto.WebSocketRequest]) -> list[str | None]:
@@ -140,21 +182,38 @@ def _audio_bytes(frames: list[Any]) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def test_coda_uses_binary_and_public_endpoint() -> None:
+@pytest.mark.asyncio
+async def test_coda_uses_binary_and_public_endpoint(monkeypatch) -> None:
     service = RimeV1TTSService(settings=RimeV1TTSService.Settings(model="coda"), api_key="key")
 
-    assert service._websocket_url == "wss://coda.api.rime.ai/ws"
-    assert service._websocket_protocol == "binary"
-    assert service._settings.model == "coda"
-    assert service._text_aggregation_mode is TextAggregationMode.SENTENCE
+    _, dialed = await _speak(monkeypatch, service)
+
+    [(url, kwargs)] = dialed
+    assert url == "wss://coda.api.rime.ai/ws"
+    assert kwargs["subprotocols"] == ["rime.v1.binary"]
+    assert service.settings.model == "coda"
 
 
-def test_spell_tag_aggregator_keeps_the_settings_language() -> None:
+@pytest.mark.asyncio
+async def test_spell_tag_aggregator_keeps_the_settings_language(monkeypatch) -> None:
+    # French doesn't take "ex." as the end of a sentence, English does.
     service = RimeV1TTSService(
         api_key="key", settings=RimeV1TTSService.Settings(model="coda", language=Language.FR)
     )
 
-    assert service._text_aggregator.language == "fr"
+    requests, _ = await _speak(
+        monkeypatch,
+        service,
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Voir p. ex. ceci. Ok"),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.1),
+        ],
+    )
+
+    texts = [request.text for request in requests if request.HasField("text")]
+    assert texts[0] == "Voir p. ex. ceci. "
 
 
 @pytest.mark.parametrize(
@@ -164,10 +223,14 @@ def test_spell_tag_aggregator_keeps_the_settings_language() -> None:
         ("mistv3", "wss://mist.api.rime.ai/ws"),
     ],
 )
-def test_model_selects_the_public_endpoint(model: str, url: str) -> None:
+@pytest.mark.asyncio
+async def test_model_selects_the_public_endpoint(monkeypatch, model: str, url: str) -> None:
     service = RimeV1TTSService(api_key="key", settings=RimeV1TTSService.Settings(model=model))
-    assert service._websocket_url == url
-    assert service._settings.model == model
+
+    _, dialed = await _speak(monkeypatch, service)
+
+    assert [uri for uri, _ in dialed] == [url]
+    assert service.settings.model == model
 
 
 @pytest.mark.parametrize(
@@ -180,15 +243,28 @@ def test_model_selects_the_public_endpoint(model: str, url: str) -> None:
         "wss://api.rime.ai/mist/ws",
     ],
 )
-def test_custom_endpoint_uses_the_explicit_model(url: str) -> None:
+@pytest.mark.asyncio
+async def test_custom_endpoint_uses_the_explicit_model(
+    monkeypatch, url: str, warning_log: list[str]
+) -> None:
+    # The endpoint serves the explicit model, whatever its URL looks like, so
+    # neither coda nor mist settings apply to it.
     service = RimeV1TTSService(
         api_key="key",
         websocket_url=url,
-        settings=RimeV1TTSService.Settings(model="custom-model"),
+        settings=RimeV1TTSService.Settings(
+            model="custom-model", text_lookahead_tokens=4, save_oovs=True
+        ),
     )
-    assert service._websocket_url == url
-    assert service._settings.model == "custom-model"
-    assert service._endpoint_model == "custom-model"
+
+    requests, dialed = await _speak(monkeypatch, service)
+
+    assert [uri for uri, _ in dialed] == [url]
+    assert service.settings.model == "custom-model"
+    [start] = _starts(requests)
+    assert not start.HasField("coda_parameters")
+    assert not start.HasField("mist_parameters")
+    assert any("custom-model does not accept it" in message for message in warning_log)
 
 
 def test_custom_model_requires_an_endpoint() -> None:
@@ -266,35 +342,40 @@ def test_service_rejects_non_websocket_urls(url: str) -> None:
         ),
     ],
 )
-def test_settings_the_model_does_not_accept_are_left_out_with_a_warning(
-    url: str, settings: dict[str, Any], ignored: str, warning_log: list[str]
+@pytest.mark.asyncio
+async def test_settings_the_model_does_not_accept_are_left_out_with_a_warning(
+    monkeypatch, url: str, settings: dict[str, Any], ignored: str, warning_log: list[str]
 ) -> None:
     service = RimeV1TTSService(
         api_key="key", websocket_url=url, settings=RimeV1TTSService.Settings(**settings)
     )
-    service._sample_rate = 24000
 
-    start = service._build_start_request("turn").start
+    requests, _ = await _speak(monkeypatch, service)
+
+    [start] = _starts(requests)
     assert not start.coda_parameters.HasField("text_lookahead_tokens")
     assert not start.HasField("mist_parameters")
     assert not start.audio_parameters.HasField("time_scale_factor")
-    assert getattr(service._settings, ignored) == settings[ignored]
+    assert getattr(service.settings, ignored) == settings[ignored]
     assert any(ignored in message for message in warning_log)
 
 
-def test_unknown_settings_are_ignored() -> None:
+@pytest.mark.asyncio
+async def test_unknown_settings_are_ignored(monkeypatch) -> None:
     service = RimeV1TTSService(
         api_key="key",
         settings=RimeV1TTSService.Settings.from_mapping(
             {"model": "coda", "repetition_penalty": 1.1}
         ),
     )
-    service._sample_rate = 24000
 
-    assert service._build_start_request("turn").start.speaker == ""
+    requests, _ = await _speak(monkeypatch, service)
+
+    assert _starts(requests)[0].speaker == ""
 
 
-def test_coda_settings_map_to_the_start_request() -> None:
+@pytest.mark.asyncio
+async def test_coda_settings_map_to_the_start_request(monkeypatch) -> None:
     service = RimeV1TTSService(
         api_key="key",
         sample_rate=22050,
@@ -306,9 +387,10 @@ def test_coda_settings_map_to_the_start_request() -> None:
             time_scale_factor=1.2,
         ),
     )
-    service._sample_rate = 22050
 
-    start = service._build_start_request("turn").start
+    requests, _ = await _speak(monkeypatch, service)
+
+    [start] = _starts(requests)
     assert start.speaker == "astra"
     assert start.language == "en"
     assert start.audio_parameters.audio_format == "audio/pcm"
@@ -319,34 +401,48 @@ def test_coda_settings_map_to_the_start_request() -> None:
     assert not start.HasField("mist_parameters")
 
 
-def test_token_mode_asks_rime_to_accumulate_sentences() -> None:
+@pytest.mark.asyncio
+async def test_token_mode_asks_rime_to_accumulate_sentences(monkeypatch) -> None:
     sentences = RimeV1TTSService(settings=RimeV1TTSService.Settings(model="coda"), api_key="key")
-    sentences._sample_rate = 24000
-    assert not sentences._build_start_request("turn").start.HasField("split_strategy")
+    requests, _ = await _speak(monkeypatch, sentences)
+    assert not _starts(requests)[0].HasField("split_strategy")
 
     tokens = RimeV1TTSService(
         settings=RimeV1TTSService.Settings(model="coda"),
         api_key="key",
         text_aggregation_mode=TextAggregationMode.TOKEN,
     )
-    tokens._sample_rate = 24000
-    start = tokens._build_start_request("turn").start
-    assert start.split_strategy == proto.SPLIT_STRATEGY_ACCUMULATE_SENTENCE
+    requests, _ = await _speak(monkeypatch, tokens)
+    assert _starts(requests)[0].split_strategy == proto.SPLIT_STRATEGY_ACCUMULATE_SENTENCE
+
+
+def _two_turns(update: RimeV1TTSService.Settings) -> list[Frame]:
+    """Speak a turn, update the settings, then speak another turn."""
+    return [
+        TTSSpeakFrame(text="First turn."),
+        SleepFrame(sleep=0.1),
+        BotStoppedSpeakingFrame(),
+        TTSUpdateSettingsFrame(delta=update),
+        TTSSpeakFrame(text="Second turn."),
+        SleepFrame(sleep=0.1),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_languages_map_to_bcp47_tags() -> None:
+async def test_languages_map_to_bcp47_tags(monkeypatch) -> None:
     service = RimeV1TTSService(
         api_key="key", settings=RimeV1TTSService.Settings(model="coda", language="ja-JP")
     )
-    service._sample_rate = 24000
-    assert service._build_start_request("turn").start.language == "ja"
 
-    await service._update_settings(RimeV1TTSService.Settings(language=Language.DE_DE))
-    assert service._build_start_request("turn").start.language == "de"
+    requests, _ = await _speak(
+        monkeypatch, service, _two_turns(RimeV1TTSService.Settings(language=Language.DE_DE))
+    )
+
+    assert [start.language for start in _starts(requests)] == ["ja", "de"]
 
 
-def test_mist_settings_map_to_the_start_request() -> None:
+@pytest.mark.asyncio
+async def test_mist_settings_map_to_the_start_request(monkeypatch) -> None:
     service = RimeV1TTSService(
         api_key="key",
         websocket_url="wss://mist.api.rime.ai/ws",
@@ -354,30 +450,34 @@ def test_mist_settings_map_to_the_start_request() -> None:
             model="mistv3", pause_between_brackets=True, save_oovs=False
         ),
     )
-    service._sample_rate = 24000
 
-    start = service._build_start_request("turn").start
+    requests, _ = await _speak(monkeypatch, service)
+
+    [start] = _starts(requests)
     assert start.mist_parameters.pause_between_brackets is True
     assert start.mist_parameters.save_oovs is False
     assert not start.HasField("coda_parameters")
 
 
 @pytest.mark.asyncio
-async def test_runtime_settings_apply_to_the_next_context(warning_log: list[str]) -> None:
+async def test_runtime_settings_apply_to_the_next_context(
+    monkeypatch, warning_log: list[str]
+) -> None:
     service = RimeV1TTSService(
         api_key="key", settings=RimeV1TTSService.Settings(model="coda", voice="old")
     )
-    service._sample_rate = 24000
-
-    changed = await service._update_settings(RimeV1TTSService.Settings(voice="new"))
-    assert changed == {"voice": "old"}
-    assert service._build_start_request("turn").start.speaker == "new"
+    requests, _ = await _speak(
+        monkeypatch, service, _two_turns(RimeV1TTSService.Settings(voice="new"))
+    )
+    assert [start.speaker for start in _starts(requests)] == ["old", "new"]
     assert not warning_log
 
     # The endpoint serves one model, so a model change is reported, not applied.
-    await service._update_settings(RimeV1TTSService.Settings(model="mistv3"))
-    start = service._build_start_request("turn").start
-    assert not start.HasField("mist_parameters")
+    service = RimeV1TTSService(api_key="key", settings=RimeV1TTSService.Settings(model="coda"))
+    requests, _ = await _speak(
+        monkeypatch, service, _two_turns(RimeV1TTSService.Settings(model="mistv3"))
+    )
+    assert not _starts(requests)[1].HasField("mist_parameters")
     assert any("mistv3 is not applied" in message for message in warning_log)
 
     mist = RimeV1TTSService(
@@ -385,9 +485,10 @@ async def test_runtime_settings_apply_to_the_next_context(warning_log: list[str]
         api_key="key",
         websocket_url="wss://mist.api.rime.ai/ws",
     )
-    mist._sample_rate = 24000
-    await mist._update_settings(RimeV1TTSService.Settings(text_lookahead_tokens=4))
-    assert not mist._build_start_request("turn").start.HasField("coda_parameters")
+    requests, _ = await _speak(
+        monkeypatch, mist, _two_turns(RimeV1TTSService.Settings(text_lookahead_tokens=4))
+    )
+    assert not _starts(requests)[1].HasField("coda_parameters")
     assert any("text_lookahead_tokens" in message for message in warning_log)
 
 
@@ -395,9 +496,21 @@ async def test_runtime_settings_apply_to_the_next_context(warning_log: list[str]
 # Wire format
 # ---------------------------------------------------------------------------
 
-# Fixed envelopes for each message the service sends or reads. The local server
-# below shares the installed rime-api schema with the service, so only these
-# catch a schema release that renumbers or renames a field.
+# Fixed envelopes for each message the service sends or reads, with the context
+# id "ctx" standing in for the one the service picks. The local server shares
+# the installed rime-api schema with the service, so only these catch a schema
+# release that renumbers or renames a field.
+_CONTEXT_PREFIX = "0a03637478"
+
+# What the service sends for one interrupted turn of "Hello." with
+# _WIRE_SETTINGS, in order: start, text, end, cancel.
+_WIRE_SETTINGS = RimeV1TTSService.Settings(
+    model="coda",
+    voice="luna",
+    language=Language.EN,
+    time_scale_factor=1.25,
+    text_lookahead_tokens=0,
+)
 _REQUEST_ENVELOPES = [
     (
         {
@@ -405,66 +518,134 @@ _REQUEST_ENVELOPES = [
             "start": {
                 "language": "en",
                 "speaker": "luna",
-                "text": "Hello.",
                 "audioParameters": {
                     "audioFormat": "audio/pcm",
                     "samplingRate": 24000,
                     "timeScaleFactor": 1.25,
                 },
-                "splitStrategy": "SPLIT_STRATEGY_NONE",
                 "codaParameters": {"textLookaheadTokens": 0},
             },
         },
-        "0a036374781a2e1202656e1a046c756e61220648656c6c6f2e2a140a09617564696f2f70636d"
-        "10c0bb011d0000a03f300242024000",
+        "0a036374781a241202656e1a046c756e612a140a09617564696f2f70636d10c0bb011d0000a03f42024000",
     ),
-    ({"contextId": "ctx", "text": "Hello."}, "0a03637478220648656c6c6f2e"),
+    ({"contextId": "ctx", "text": "Hello. "}, "0a03637478220748656c6c6f2e20"),
     ({"contextId": "ctx", "end": {}}, "0a036374782a00"),
     ({"contextId": "ctx", "cancel": {}}, "0a036374783200"),
 ]
-_RESPONSE_ENVELOPES = [
-    (
+_RESPONSE_ENVELOPES = {
+    "ready": (
         {"ready": {"protocol": 1, "languages": ["en", "es"], "defaultLanguage": "en"}},
         "120e08011202656e120265731a02656e",
     ),
-    ({"contextId": "ctx", "started": {"requestId": "req"}}, "0a036374781a050a03726571"),
-    ({"contextId": "ctx", "audio": "AAH+/w=="}, "0a0363747822040001feff"),
-    ({"contextId": "ctx", "done": {}}, "0a036374782a00"),
-    ({"contextId": "ctx", "cancelled": {}}, "0a036374783200"),
-    (
+    "started": (
+        {"contextId": "ctx", "started": {"requestId": "req"}},
+        "0a036374781a050a03726571",
+    ),
+    "audio": ({"contextId": "ctx", "audio": "AAH+/w=="}, "0a0363747822040001feff"),
+    "done": ({"contextId": "ctx", "done": {}}, "0a036374782a00"),
+    "error": (
         {
             "contextId": "ctx",
             "error": {"kind": "invalid_input", "message": "test error", "requestId": "req"},
         },
         "0a036374783a200a0d696e76616c69645f696e707574120a74657374206572726f721a03726571",
     ),
-]
+}
 
 
-@pytest.mark.parametrize("envelope, binary", _REQUEST_ENVELOPES)
-def test_requests_match_fixed_wire_envelopes(envelope: dict[str, Any], binary: str) -> None:
-    request = json_format.ParseDict(envelope, proto.WebSocketRequest())
+def _in_context(envelope: dict[str, Any], binary: str, context_id: str, protocol: str):
+    """Encode a fixed envelope for ``protocol`` with ``context_id`` in place of "ctx"."""
+    if protocol == "json":
+        return json.dumps(
+            envelope | {"contextId": context_id} if "contextId" in envelope else envelope
+        )
+    if not binary.startswith(_CONTEXT_PREFIX):
+        return bytes.fromhex(binary)
+    rest = bytes.fromhex(binary.removeprefix(_CONTEXT_PREFIX))
+    return b"\x0a" + bytes([len(context_id)]) + context_id.encode() + rest
 
-    assert RimeV1TTSService(
-        settings=RimeV1TTSService.Settings(model="coda"), api_key="key"
-    )._encode(request) == bytes.fromhex(binary)
-    encoded_json = RimeV1TTSService(
-        settings=RimeV1TTSService.Settings(model="coda"), api_key="key", websocket_protocol="json"
-    )._encode(request)
-    assert json.loads(encoded_json) == envelope
+
+@pytest.mark.parametrize("protocol", ["binary", "json"])
+@pytest.mark.asyncio
+async def test_requests_match_fixed_wire_envelopes(protocol: str) -> None:
+    def reply(request: proto.WebSocketRequest) -> list[proto.WebSocketResponse | str | bytes]:
+        return [_started(request)] if request.HasField("start") else []
+
+    received: list[str | bytes] = []
+    async with _rime_server(reply, received=received) as (url, requests):
+        service = RimeV1TTSService(
+            api_key="key",
+            websocket_url=url,
+            websocket_protocol=protocol,
+            sample_rate=24000,
+            settings=_WIRE_SETTINGS,
+        )
+        await run_test(
+            service,
+            frames_to_send=[
+                TTSSpeakFrame(text="Hello."),
+                SleepFrame(sleep=0.1),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.1),
+            ],
+            start_timeout=3.0,
+        )
+
+    context_id = requests[0].context_id
+    expected = [
+        _in_context(envelope, binary, context_id, protocol)
+        for envelope, binary in _REQUEST_ENVELOPES
+    ]
+    if protocol == "json":
+        assert [json.loads(message) for message in received] == [
+            json.loads(message) for message in expected
+        ]
+    else:
+        assert received == expected
 
 
-@pytest.mark.parametrize("envelope, binary", _RESPONSE_ENVELOPES)
-def test_responses_match_fixed_wire_envelopes(envelope: dict[str, Any], binary: str) -> None:
-    from_binary = RimeV1TTSService(
-        settings=RimeV1TTSService.Settings(model="coda"), api_key="key"
-    )._decode(bytes.fromhex(binary))
-    from_json = RimeV1TTSService(
-        settings=RimeV1TTSService.Settings(model="coda"), api_key="key", websocket_protocol="json"
-    )._decode(json.dumps(envelope))
+@pytest.mark.parametrize("protocol", ["binary", "json"])
+@pytest.mark.asyncio
+async def test_responses_match_fixed_wire_envelopes(protocol: str) -> None:
+    def envelope(name: str, request: proto.WebSocketRequest) -> str | bytes:
+        return _in_context(*_RESPONSE_ENVELOPES[name], request.context_id, protocol)
 
-    assert json_format.MessageToDict(from_binary) == envelope
-    assert json_format.MessageToDict(from_json) == envelope
+    def reply(request: proto.WebSocketRequest) -> list[proto.WebSocketResponse | str | bytes]:
+        payload = request.WhichOneof("payload")
+        if payload == "start":
+            return [envelope("started", request)]
+        if payload == "text" and request.text.startswith("Fail"):
+            return [envelope("error", request)]
+        if payload == "text":
+            return [envelope("audio", request)]
+        if payload == "end":
+            return [envelope("done", request)]
+        return []
+
+    ready = _in_context(*_RESPONSE_ENVELOPES["ready"], "", protocol)
+    async with _rime_server(reply, ready=ready) as (url, _):
+        service = RimeV1TTSService(
+            api_key="key",
+            websocket_url=url,
+            websocket_protocol=protocol,
+            settings=RimeV1TTSService.Settings(model="coda"),
+        )
+        down_frames, up_frames = await run_test(
+            service,
+            frames_to_send=[
+                TTSSpeakFrame(text="Hello."),
+                SleepFrame(sleep=0.2),
+                BotStoppedSpeakingFrame(),
+                TTSSpeakFrame(text="Fail."),
+                SleepFrame(sleep=0.2),
+            ],
+            start_timeout=3.0,
+        )
+
+    assert _audio_bytes(down_frames) == b"\x00\x01\xfe\xff"
+    assert sum(isinstance(frame, TTSStoppedFrame) for frame in down_frames) == 2
+    errors = [frame.error for frame in up_frames if isinstance(frame, ErrorFrame)]
+    assert errors[0] == "Rime error (invalid_input): test error (request ID: req)"
 
 
 # ---------------------------------------------------------------------------

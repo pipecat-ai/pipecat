@@ -40,6 +40,8 @@ from pipecat.transcriptions.language import Language
 AUDIO_CHUNK = b"\x01\x02" * 1920
 CHUNK_MS = 80
 WORD_MS = 50
+# Audrey, the voice the service sends when no voice is set and the language is English or unset.
+AUDREY_VOICE_ID = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"
 
 
 @pytest.mark.asyncio
@@ -601,21 +603,28 @@ async def test_chinese_turn_has_no_space_between_sentences():
 
 
 @pytest.mark.asyncio
-async def test_missing_word_boundaries_still_close_the_context(monkeypatch):
+async def test_missing_word_boundaries_still_close_the_context():
     """Without WordBoundaries the context closes after the grace period and keeps its text."""
-    monkeypatch.setattr(assemblyai_tts, "_WORD_BOUNDARIES_GRACE_S", 0.05)
     captured: dict = {"messages": []}
-    async with serve(_server(captured, word_boundaries=False), "127.0.0.1", 0) as server:
+    # Begin promises WordBoundaries, but none ever arrive.
+    server_handler = _server(
+        captured, word_boundaries=False, configuration={"word_boundaries": True}
+    )
+    async with serve(server_handler, "127.0.0.1", 0) as server:
         down_frames, _ = await run_test(
             _service(server),
             frames_to_send=[
                 TTSSpeakFrame(text="Hello from AssemblyAI."),
-                SleepFrame(sleep=0.3),
+                # The grace period for WordBoundaries is a second.
+                SleepFrame(sleep=1.5),
                 BotStoppedSpeakingFrame(),
             ],
         )
 
     assert sum(isinstance(f, TTSStoppedFrame) for f in down_frames) == 1
+    # The context closes within the sleep, ahead of the frame sent after it.
+    types = [type(f) for f in down_frames]
+    assert types.index(TTSStoppedFrame) < types.index(BotStoppedSpeakingFrame)
     text = " ".join(f.text for f in down_frames if isinstance(f, TTSTextFrame))
     assert text == "Hello from AssemblyAI."
 
@@ -930,13 +939,28 @@ async def test_context_recreated_after_quiet_timeout_restarts_word_times():
     assert offsets_ms == [0, WORD_MS, 0, WORD_MS, 2 * WORD_MS, 2 * CHUNK_MS]
 
 
-def test_language_is_sent_when_set():
-    service = AssemblyAITTSService(
-        api_key="test-key",
-        settings=AssemblyAITTSService.Settings(voice="aai-jane", language=Language.ES),
+async def _connect_query(
+    settings: AssemblyAITTSService.Settings | None = None, sample_rate: int = 24000
+) -> dict[str, list[str]]:
+    """Connect to the fake server and return the connect URL's query."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured), "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        service = AssemblyAITTSService(
+            api_key="test-key",
+            url=f"ws://127.0.0.1:{port}/v1/ws",
+            sample_rate=sample_rate,
+            settings=settings,
+        )
+        await run_test(service, frames_to_send=[])
+    return parse_qs(urlparse(captured["path"]).query)
+
+
+@pytest.mark.asyncio
+async def test_language_is_sent_when_set():
+    query = await _connect_query(
+        AssemblyAITTSService.Settings(voice="aai-jane", language=Language.ES), sample_rate=16000
     )
-    service._sample_rate = 16000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
     assert query["voice_id"] == ["aai-jane"]
     assert query["language"] == ["spanish"]
     assert query["sample_rate"] == ["16000"]
@@ -947,48 +971,38 @@ def test_language_enum_maps_to_language_name():
         api_key="test-key",
         settings=AssemblyAITTSService.Settings(language=Language.DE_DE),
     )
-    assert service._settings.language == "german"
+    assert service.settings.language == "german"
 
 
-def test_default_voice_is_sent_and_language_is_left_to_the_server():
-    service = AssemblyAITTSService(api_key="test-key")
-    service._sample_rate = 24000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
-    assert query["voice_id"] == [assemblyai_tts._DEFAULT_VOICE_ID]
+@pytest.mark.asyncio
+async def test_default_voice_is_sent_and_language_is_left_to_the_server():
+    query = await _connect_query()
+    assert query["voice_id"] == [AUDREY_VOICE_ID]
     assert "language" not in query
 
 
-def _query(service: AssemblyAITTSService) -> dict[str, list[str]]:
-    service._sample_rate = 24000
-    return parse_qs(urlparse(service._build_websocket_url()).query)
-
-
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "language",
     [None, Language.EN, Language.EN_GB, "english"],
 )
-def test_audrey_speaks_english_without_a_voice(language):
-    service = AssemblyAITTSService(
-        api_key="test-key",
-        settings=AssemblyAITTSService.Settings(voice=None, language=language),
-    )
-    assert _query(service)["voice_id"] == [assemblyai_tts._DEFAULT_VOICE_ID]
+async def test_audrey_speaks_english_without_a_voice(language):
+    query = await _connect_query(AssemblyAITTSService.Settings(voice=None, language=language))
+    assert query["voice_id"] == [AUDREY_VOICE_ID]
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("language", [Language.JA, Language.ES, "korean"])
-def test_other_languages_without_a_voice_use_the_language_default_voice(language):
-    service = AssemblyAITTSService(
-        api_key="test-key", settings=AssemblyAITTSService.Settings(language=language)
-    )
-    assert "voice_id" not in _query(service)
+async def test_other_languages_without_a_voice_use_the_language_default_voice(language):
+    query = await _connect_query(AssemblyAITTSService.Settings(language=language))
+    assert "voice_id" not in query
 
 
-def test_voice_is_sent_in_any_language():
-    service = AssemblyAITTSService(
-        api_key="test-key",
-        settings=AssemblyAITTSService.Settings(voice="aai-jane", language=Language.JA),
+@pytest.mark.asyncio
+async def test_voice_is_sent_in_any_language():
+    query = await _connect_query(
+        AssemblyAITTSService.Settings(voice="aai-jane", language=Language.JA)
     )
-    query = _query(service)
     assert query["voice_id"] == ["aai-jane"]
     assert query["language"] == ["japanese"]
 
@@ -1032,16 +1046,14 @@ def test_assemblyai_tts_1_1_languages_map_to_language_names(language, name):
     assert assemblyai_tts.language_to_assemblyai_tts_language(language) == name
 
 
-def test_cloned_voice_and_model_are_sent():
-    service = AssemblyAITTSService(
-        api_key="test-key",
-        settings=AssemblyAITTSService.Settings(
+@pytest.mark.asyncio
+async def test_cloned_voice_and_model_are_sent():
+    query = await _connect_query(
+        AssemblyAITTSService.Settings(
             voice="01a142a4-66f3-7315-b15f-668b6edfb595",
             model="assemblyai-tts-1",
-        ),
+        )
     )
-    service._sample_rate = 24000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
     assert query["voice_id"] == ["01a142a4-66f3-7315-b15f-668b6edfb595"]
     assert query["model_id"] == ["assemblyai-tts-1"]
     assert "voice" not in query
