@@ -125,10 +125,27 @@ def svc():
 _GRACE_SECS = 0.05
 
 
+class _GraceAsyncio:
+    """``asyncio`` for the tracing decorators, with a fixed grace period.
+
+    The reply export grace period is the decorators' only sleep, so every
+    sleep there lasts ``grace_secs``.
+    """
+
+    def __init__(self, grace_secs: float):
+        self.grace_secs = grace_secs
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    async def sleep(self, delay, result=None):
+        return await asyncio.sleep(self.grace_secs, result)
+
+
 @pytest.fixture(autouse=True)
 def short_grace(monkeypatch):
     """Replies that answer speech export after the grace period; keep it short."""
-    monkeypatch.setattr(service_decorators, "_REALTIME_REPLY_EXPORT_GRACE_SECS", _GRACE_SECS)
+    monkeypatch.setattr(service_decorators, "asyncio", _GraceAsyncio(_GRACE_SECS))
 
 
 async def _settle():
@@ -491,7 +508,7 @@ async def test_pipeline_end_exports_a_pending_reply(exporter, svc):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("closer", ["end_frame", "next_reply"])
 async def test_exporting_a_reply_cancels_its_grace_timer(exporter, svc, monkeypatch, closer):
-    monkeypatch.setattr(service_decorators, "_REALTIME_REPLY_EXPORT_GRACE_SECS", 10.0)
+    monkeypatch.setattr(service_decorators, "asyncio", _GraceAsyncio(10.0))
     await svc.push_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())

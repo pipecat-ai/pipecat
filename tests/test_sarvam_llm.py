@@ -5,26 +5,78 @@
 #
 
 import asyncio
+import platform
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
 
+from pipecat import version as pipecat_version
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
-from pipecat.frames.frames import LLMContextFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InterruptionFrame,
+    LLMContextFrame,
+    LLMUpdateSettingsFrame,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.services.sarvam._sdk import sdk_headers
 from pipecat.services.sarvam.llm import SarvamLLMService
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.types import NotGiven
 
+PIPECAT_USER_AGENT = f"Pipecat/{pipecat_version()} Python/{platform.python_version()}"
 
-def _mock_adapter() -> MagicMock:
-    """Adapter mock with an async get_llm_invocation_params."""
-    adapter = MagicMock()
-    adapter.get_llm_invocation_params = AsyncMock()
-    return adapter
+IMAGE_MESSAGE = {
+    "role": "user",
+    "content": [
+        {"type": "text", "text": "Describe this image."},
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo...", "detail": "auto"},
+        },
+    ],
+}
+
+
+def _service(**kwargs) -> tuple[SarvamLLMService, AsyncMock]:
+    """A service and the mock OpenAI client it sends its requests to."""
+    client = AsyncMock()
+    with patch("pipecat.services.openai.base_llm.AsyncOpenAI", return_value=client):
+        service = SarvamLLMService(api_key="test-key", **kwargs)
+    return service, client
+
+
+def _completion(text: str) -> MagicMock:
+    response = MagicMock()
+    response.choices = [MagicMock()]
+    response.choices[0].message.content = text
+    return response
+
+
+def _hello() -> LLMContext:
+    return LLMContext(messages=[{"role": "user", "content": "Hello"}])
+
+
+async def _errors(service: SarvamLLMService, context: LLMContext) -> list[str]:
+    """The errors the service reports while answering a context in a pipeline."""
+    _, up = await run_test(service, frames_to_send=[LLMContextFrame(context)])
+    return [frame.error for frame in up if isinstance(frame, ErrorFrame)]
+
+
+class HangingStream:
+    """A chunk stream that sends one empty chunk and then waits forever, recording its close."""
+
+    def __init__(self):
+        self.closed = False
+
+    async def __aiter__(self):
+        yield SimpleNamespace(usage=None, model=None, choices=[])
+        await asyncio.Event().wait()
+
+    async def close(self):
+        self.closed = True
 
 
 class _FakeSarvamError(Exception):
@@ -75,13 +127,13 @@ def test_sarvam_llm_constructor_accepts_supported_models(model):
             api_key="test-key",
             settings=SarvamLLMService.Settings(model=model),
         )
-    assert service._settings.model == model
+    assert service.settings.model == model
 
 
 def test_sarvam_llm_default_model_is_sarvam_105b():
     with patch.object(SarvamLLMService, "create_client"):
         service = SarvamLLMService(api_key="test-key")
-    assert service._settings.model == "sarvam-105b"
+    assert service.settings.model == "sarvam-105b"
 
 
 @pytest.mark.parametrize(
@@ -139,7 +191,7 @@ def test_sarvam_llm_create_client_injects_required_headers():
     kwargs = create_mock.call_args.kwargs
     headers = kwargs["default_headers"]
     assert headers["api-subscription-key"] == "test-key"
-    assert headers["User-Agent"] == sdk_headers()["User-Agent"]
+    assert headers["User-Agent"] == PIPECAT_USER_AGENT
 
 
 @pytest.mark.parametrize("reasoning_effort", ["none", "low", "medium", "high", "max"])
@@ -182,7 +234,7 @@ def test_sarvam_llm_create_client_merges_default_headers():
     headers = kwargs["default_headers"]
     assert headers["X-Test-Header"] == "enabled"
     assert headers["api-subscription-key"] == "test-key"
-    assert headers["User-Agent"] == sdk_headers()["User-Agent"]
+    assert headers["User-Agent"] == PIPECAT_USER_AGENT
 
 
 def test_sarvam_llm_build_params_excludes_pipecat_not_given_sentinel():
@@ -357,29 +409,15 @@ def test_sarvam_llm_extra_body_merges_with_user_extra():
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_tool_choice_requires_non_empty_tools():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
 
-    pushed_errors = []
-
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
-
-    context = LLMContext(
-        messages=[{"role": "user", "content": "Hello"}],
-        tool_choice="required",
+    errors = await _errors(
+        service, LLMContext(messages=[{"role": "user", "content": "Hello"}], tool_choice="required")
     )
-    await service._process_context(context)
 
-    assert len(pushed_errors) == 1
-    service._client.chat.completions.create.assert_not_called()
-    assert "requires non-empty `tools`" in pushed_errors[0]
+    assert len(errors) == 1
+    client.chat.completions.create.assert_not_called()
+    assert "requires non-empty `tools`" in errors[0]
 
 
 def test_sarvam_llm_tool_choice_with_tools_is_allowed():
@@ -417,42 +455,13 @@ def test_sarvam_llm_tool_choice_with_tools_is_allowed():
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_rejects_image_input_on_non_vision_model():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
 
-    pushed_errors = []
+    errors = await _errors(service, LLMContext(messages=[IMAGE_MESSAGE]))
 
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
-
-    context = LLMContext(
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image."},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": "data:image/png;base64,iVBORw0KGgo...",
-                            "detail": "auto",
-                        },
-                    },
-                ],
-            }
-        ],
-    )
-    await service._process_context(context)
-
-    assert len(pushed_errors) == 1
-    service._client.chat.completions.create.assert_not_called()
-    assert "does not support image input" in pushed_errors[0]
+    assert len(errors) == 1
+    client.chat.completions.create.assert_not_called()
+    assert "does not support image input" in errors[0]
 
 
 @pytest.mark.parametrize("model", ["gemma4", "qwen38-27b"])
@@ -488,96 +497,43 @@ def test_sarvam_llm_accepts_image_input_on_vision_models(model):
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_conversations_rejects_reasoning_effort():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(
-                model="sarvam-105b-conversations",
-                reasoning_effort="high",
-            ),
+    service, client = _service(
+        settings=SarvamLLMService.Settings(
+            model="sarvam-105b-conversations", reasoning_effort="high"
         )
-        service._client = AsyncMock()
+    )
 
-    pushed_errors = []
+    errors = await _errors(service, _hello())
 
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
-
-    context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-    await service._process_context(context)
-
-    assert len(pushed_errors) == 1
-    service._client.chat.completions.create.assert_not_called()
-    assert "does not support reasoning_effort" in pushed_errors[0]
+    assert len(errors) == 1
+    client.chat.completions.create.assert_not_called()
+    assert "does not support reasoning_effort" in errors[0]
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_conversations_rejects_wiki_grounding():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(
-                model="sarvam-105b-conversations",
-                wiki_grounding=True,
-            ),
-        )
-        service._client = AsyncMock()
+    service, client = _service(
+        settings=SarvamLLMService.Settings(model="sarvam-105b-conversations", wiki_grounding=True)
+    )
 
-    pushed_errors = []
+    errors = await _errors(service, _hello())
 
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
-
-    context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-    await service._process_context(context)
-
-    assert len(pushed_errors) == 1
-    service._client.chat.completions.create.assert_not_called()
-    assert "does not support wiki_grounding" in pushed_errors[0]
+    assert len(errors) == 1
+    client.chat.completions.create.assert_not_called()
+    assert "does not support wiki_grounding" in errors[0]
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_conversations_rejects_image_input():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b-conversations"),
-        )
-        service._client = AsyncMock()
-
-    pushed_errors = []
-
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
-
-    context = LLMContext(
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image."},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": "data:image/png;base64,iVBORw0KGgo...",
-                            "detail": "auto",
-                        },
-                    },
-                ],
-            }
-        ],
+    service, client = _service(
+        settings=SarvamLLMService.Settings(model="sarvam-105b-conversations")
     )
-    await service._process_context(context)
 
-    assert len(pushed_errors) == 1
-    service._client.chat.completions.create.assert_not_called()
-    assert "does not support image input" in pushed_errors[0]
+    errors = await _errors(service, LLMContext(messages=[IMAGE_MESSAGE]))
+
+    assert len(errors) == 1
+    client.chat.completions.create.assert_not_called()
+    assert "does not support image input" in errors[0]
 
 
 def test_sarvam_llm_conversations_supports_tool_calling():
@@ -631,81 +587,39 @@ def test_sarvam_llm_glm53_supports_reasoning_effort():
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_glm53_rejects_wiki_grounding():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(
-                model="glm5.3",
-                wiki_grounding=True,
-            ),
-        )
-        service._client = AsyncMock()
+    service, client = _service(
+        settings=SarvamLLMService.Settings(model="glm5.3", wiki_grounding=True)
+    )
 
-    pushed_errors = []
+    errors = await _errors(service, _hello())
 
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
-
-    context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-    await service._process_context(context)
-
-    assert len(pushed_errors) == 1
-    service._client.chat.completions.create.assert_not_called()
-    assert "does not support wiki_grounding" in pushed_errors[0]
+    assert len(errors) == 1
+    client.chat.completions.create.assert_not_called()
+    assert "does not support wiki_grounding" in errors[0]
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_glm53_rejects_image_input():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="glm5.3"),
-        )
-        service._client = AsyncMock()
+    service, client = _service(settings=SarvamLLMService.Settings(model="glm5.3"))
 
-    pushed_errors = []
+    errors = await _errors(service, LLMContext(messages=[IMAGE_MESSAGE]))
 
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
-
-    context = LLMContext(
-        messages=[
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "Describe this image."},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": "data:image/png;base64,iVBORw0KGgo...",
-                            "detail": "auto",
-                        },
-                    },
-                ],
-            }
-        ],
-    )
-    await service._process_context(context)
-
-    assert len(pushed_errors) == 1
-    service._client.chat.completions.create.assert_not_called()
-    assert "does not support image input" in pushed_errors[0]
+    assert len(errors) == 1
+    client.chat.completions.create.assert_not_called()
+    assert "does not support image input" in errors[0]
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_update_settings_applies_runtime_sarvam_fields():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
+    service, _ = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
 
-    changed = await service._update_settings(
-        SarvamLLMService.Settings(wiki_grounding=True, reasoning_effort="low")
+    await run_test(
+        service,
+        frames_to_send=[
+            LLMUpdateSettingsFrame(
+                delta=SarvamLLMService.Settings(wiki_grounding=True, reasoning_effort="low")
+            )
+        ],
     )
 
     invocation = OpenAILLMInvocationParams(
@@ -715,88 +629,52 @@ async def test_sarvam_llm_update_settings_applies_runtime_sarvam_fields():
     )
     built_params = service.build_chat_completion_params(invocation)
 
-    assert "wiki_grounding" in changed
-    assert "reasoning_effort" in changed
     assert built_params["extra_body"]["wiki_grounding"] is True
     assert built_params["reasoning_effort"] == "low"
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_vision_validation_skips_non_dict_messages():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
-
-    pushed_errors = []
-
-    async def mock_push_error(error_msg, **kw):
-        pushed_errors.append(error_msg)
-
-    service.push_error = mock_push_error
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
+    client.chat.completions.create.return_value = _completion("Hi")
 
     # Non-dict entries should be skipped by vision validation, not cause an error
-    mock_adapter = _mock_adapter()
-    mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-        messages=[
-            "not a dict",
-            None,
-            {"role": "user", "content": "Hello"},
-        ],
-        tools=OPENAI_NOT_GIVEN,
-        tool_choice=OPENAI_NOT_GIVEN,
+    adapter = MagicMock()
+    adapter.get_llm_invocation_params = AsyncMock(
+        return_value=OpenAILLMInvocationParams(
+            messages=["not a dict", None, {"role": "user", "content": "Hello"}],
+            tools=OPENAI_NOT_GIVEN,
+            tool_choice=OPENAI_NOT_GIVEN,
+        )
     )
-    service.get_llm_adapter = MagicMock(return_value=mock_adapter)
+    service.get_llm_adapter = MagicMock(return_value=adapter)
 
-    with patch.object(OpenAILLMService, "_process_context", new=AsyncMock()) as base_process:
-        await service._process_context(LLMContext())
+    result = await service.run_inference(LLMContext())
 
-    assert len(pushed_errors) == 0
-    base_process.assert_awaited_once()
+    assert result == "Hi"
+    client.chat.completions.create.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_run_inference_with_llm_context():
-    with patch.object(SarvamLLMService, "create_client"):
-        settings = SarvamLLMService.Settings(
-            model="sarvam-105b",
-            temperature=0.7,
-            max_tokens=100,
-            frequency_penalty=0.5,
-            seed=42,
-            wiki_grounding=True,
-            reasoning_effort="high",
-        )
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=settings,
-        )
-        service._client = AsyncMock()
+    settings = SarvamLLMService.Settings(
+        model="sarvam-105b",
+        temperature=0.7,
+        max_tokens=100,
+        frequency_penalty=0.5,
+        seed=42,
+        wiki_grounding=True,
+        reasoning_effort="high",
+        system_instruction="You are a helpful assistant",
+    )
+    service, client = _service(settings=settings)
+    client.chat.completions.create.return_value = _completion("Hello! How can I help you today?")
+    context = LLMContext(messages=[{"role": "user", "content": "Hello, world!"}])
 
-        mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = _mock_adapter()
-        test_messages = [
-            {"role": "system", "content": "You are a helpful assistant"},
-            {"role": "user", "content": "Hello, world!"},
-        ]
-        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-            messages=test_messages,
-            tools=OPENAI_NOT_GIVEN,
-            tool_choice=OPENAI_NOT_GIVEN,
-        )
-        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "Hello! How can I help you today?"
-        service._client.chat.completions.create.return_value = mock_response
-
-        result = await service.run_inference(mock_context)
+    result = await service.run_inference(context)
 
     assert result == "Hello! How can I help you today?"
-    call_kwargs = service._client.chat.completions.create.call_args.kwargs
+    call_kwargs = client.chat.completions.create.call_args.kwargs
     assert call_kwargs["stream"] is False
     assert "stream_options" not in call_kwargs
     assert "max_completion_tokens" not in call_kwargs
@@ -808,56 +686,29 @@ async def test_sarvam_llm_run_inference_with_llm_context():
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_run_inference_with_llm_context_object():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b", wiki_grounding=True),
-        )
-        service._client = AsyncMock()
+    service, client = _service(
+        settings=SarvamLLMService.Settings(model="sarvam-105b", wiki_grounding=True)
+    )
+    client.chat.completions.create.return_value = _completion("Hello from LLM context")
 
-        context = LLMContext(
-            messages=[{"role": "user", "content": "Hello"}],
-        )
-
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "Hello from LLM context"
-        service._client.chat.completions.create.return_value = mock_response
-
-        result = await service.run_inference(context)
+    result = await service.run_inference(_hello())
 
     assert result == "Hello from LLM context"
-    call_kwargs = service._client.chat.completions.create.call_args.kwargs
+    call_kwargs = client.chat.completions.create.call_args.kwargs
     assert "wiki_grounding" not in call_kwargs
     assert call_kwargs["extra_body"]["wiki_grounding"] is True
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_run_inference_max_tokens_override():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b", max_tokens=100),
-        )
-        service._client = AsyncMock()
+    service, client = _service(
+        settings=SarvamLLMService.Settings(model="sarvam-105b", max_tokens=100)
+    )
+    client.chat.completions.create.return_value = _completion("token override")
 
-        mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = _mock_adapter()
-        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-            messages=[{"role": "user", "content": "Hello"}],
-            tools=OPENAI_NOT_GIVEN,
-            tool_choice=OPENAI_NOT_GIVEN,
-        )
-        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
+    await service.run_inference(_hello(), max_tokens=23)
 
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "token override"
-        service._client.chat.completions.create.return_value = mock_response
-
-        await service.run_inference(mock_context, max_tokens=23)
-
-    call_kwargs = service._client.chat.completions.create.call_args.kwargs
+    call_kwargs = client.chat.completions.create.call_args.kwargs
     assert call_kwargs["max_tokens"] == 23
     assert "max_completion_tokens" not in call_kwargs
 
@@ -865,219 +716,88 @@ async def test_sarvam_llm_run_inference_max_tokens_override():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("override, expected_max_tokens", [(None, 100), (23, 23)])
 async def test_sarvam_llm_run_inference_max_completion_tokens(override, expected_max_tokens):
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b", max_completion_tokens=100),
-        )
-        service._client = AsyncMock()
+    service, client = _service(
+        settings=SarvamLLMService.Settings(model="sarvam-105b", max_completion_tokens=100)
+    )
+    client.chat.completions.create.return_value = _completion("token limit")
 
-        mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = _mock_adapter()
-        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-            messages=[{"role": "user", "content": "Hello"}],
-            tools=OPENAI_NOT_GIVEN,
-            tool_choice=OPENAI_NOT_GIVEN,
-        )
-        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
+    await service.run_inference(_hello(), max_tokens=override)
 
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "token limit"
-        service._client.chat.completions.create.return_value = mock_response
-
-        await service.run_inference(mock_context, max_tokens=override)
-
-    call_kwargs = service._client.chat.completions.create.call_args.kwargs
+    call_kwargs = client.chat.completions.create.call_args.kwargs
     assert call_kwargs["max_tokens"] == expected_max_tokens
     assert "max_completion_tokens" not in call_kwargs
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_run_inference_forwards_system_instruction():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
+    client.chat.completions.create.return_value = _completion("instruction override")
 
-        mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = _mock_adapter()
-        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-            messages=[{"role": "user", "content": "Hello"}],
-            tools=OPENAI_NOT_GIVEN,
-            tool_choice=OPENAI_NOT_GIVEN,
-        )
-        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
+    await service.run_inference(_hello(), system_instruction="You are a concise assistant.")
 
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "instruction override"
-        service._client.chat.completions.create.return_value = mock_response
-
-        await service.run_inference(
-            mock_context,
-            system_instruction="You are a concise assistant.",
-        )
-
-    adapter_kwargs = mock_adapter.get_llm_invocation_params.call_args.kwargs
-    assert adapter_kwargs["system_instruction"] == "You are a concise assistant."
+    messages = client.chat.completions.create.call_args.kwargs["messages"]
+    assert messages[0] == {"role": "system", "content": "You are a concise assistant."}
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_timeout_errors_are_not_wrapped():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
+    client.chat.completions.create.side_effect = TimeoutError()
 
-        mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = _mock_adapter()
-        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-            messages=[{"role": "user", "content": "Hello"}],
-            tools=OPENAI_NOT_GIVEN,
-            tool_choice=OPENAI_NOT_GIVEN,
-        )
-        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-        service._client.chat.completions.create.side_effect = TimeoutError()
-
-        with pytest.raises(asyncio.TimeoutError):
-            await service.run_inference(mock_context)
+    with pytest.raises(asyncio.TimeoutError):
+        await service.run_inference(_hello())
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_run_inference_surfaces_raw_server_error():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
+    client.chat.completions.create.side_effect = _FakeSarvamError(
+        {"error": {"message": "model is not available for this account"}}
+    )
 
-        mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = _mock_adapter()
-        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-            messages=[{"role": "user", "content": "Hello"}],
-            tools=OPENAI_NOT_GIVEN,
-            tool_choice=OPENAI_NOT_GIVEN,
-        )
-        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-        service._client.chat.completions.create.side_effect = _FakeSarvamError(
-            {"error": {"message": "model is not available for this account"}}
-        )
-
-        with pytest.raises(_FakeSarvamError) as exc_info:
-            await service.run_inference(mock_context)
+    with pytest.raises(_FakeSarvamError) as exc_info:
+        await service.run_inference(_hello())
 
     assert exc_info.value.body["error"]["message"] == "model is not available for this account"
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_get_chat_completions_propagates_response_error():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
-        service._client.chat.completions.create.side_effect = _FakeSarvamResponseError(
-            "invalid request format"
-        )
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
+    client.chat.completions.create.side_effect = _FakeSarvamResponseError("invalid request format")
 
-        mock_context = MagicMock(spec=LLMContext)
-        mock_adapter = _mock_adapter()
-        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
-            messages=[{"role": "user", "content": "Hello"}],
-            tools=OPENAI_NOT_GIVEN,
-            tool_choice=OPENAI_NOT_GIVEN,
-        )
-        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-
-        with pytest.raises(_FakeSarvamResponseError, match="invalid request format"):
-            await service.get_chat_completions(mock_context)
+    with pytest.raises(_FakeSarvamResponseError, match="invalid request format"):
+        await service.get_chat_completions(_hello())
 
 
 @pytest.mark.asyncio
 async def test_sarvam_llm_process_frame_surfaces_raw_server_error():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
-        service._client.chat.completions.create.side_effect = _FakeSarvamError(
-            {"error": {"message": "tool schema is invalid"}}
-        )
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
+    client.chat.completions.create.side_effect = _FakeSarvamError(
+        {"error": {"message": "tool schema is invalid"}}
+    )
 
-        pushed_errors = []
+    _, up = await run_test(service, frames_to_send=[LLMContextFrame(_hello())])
 
-        async def mock_push_error(error_msg, exception=None, **kwargs):
-            pushed_errors.append({"error_msg": error_msg, "exception": exception})
-
-        service.push_error = mock_push_error
-        service.push_frame = AsyncMock()
-        service.start_processing_metrics = AsyncMock()
-        service.stop_processing_metrics = AsyncMock()
-        service.start_ttfb_metrics = AsyncMock()
-
-        context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-        await service.process_frame(
-            LLMContextFrame(context),
-            FrameDirection.DOWNSTREAM,
-        )
-
-    assert len(pushed_errors) == 1
-    assert "Error during completion: Request failed" in pushed_errors[0]["error_msg"]
-    assert isinstance(pushed_errors[0]["exception"], _FakeSarvamError)
-    assert pushed_errors[0]["exception"].body["error"]["message"] == "tool schema is invalid"
+    (error,) = [frame for frame in up if isinstance(frame, ErrorFrame)]
+    assert "Error during completion: Request failed" in error.error
+    assert isinstance(error.exception, _FakeSarvamError)
+    assert error.exception.body["error"]["message"] == "tool schema is invalid"
 
 
 @pytest.mark.asyncio
-async def test_sarvam_llm_stream_closed_on_cancellation():
-    with patch.object(SarvamLLMService, "create_client"):
-        service = SarvamLLMService(
-            api_key="test-key",
-            settings=SarvamLLMService.Settings(model="sarvam-105b"),
-        )
-        service._client = AsyncMock()
+async def test_sarvam_llm_stream_closed_on_interruption():
+    service, client = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
+    stream = HangingStream()
+    client.chat.completions.create.return_value = stream
 
-        stream_closed = False
+    await run_test(
+        service,
+        frames_to_send=[LLMContextFrame(_hello()), SleepFrame(sleep=0.2), InterruptionFrame()],
+    )
 
-        class MockAsyncStream:
-            def __init__(self):
-                self.iteration_count = 0
-
-            async def close(self):
-                nonlocal stream_closed
-                stream_closed = True
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                self.iteration_count += 1
-                if self.iteration_count > 1:
-                    raise asyncio.CancelledError()
-                mock_chunk = AsyncMock()
-                mock_chunk.usage = None
-                mock_chunk.model = None
-                mock_chunk.choices = []
-                return mock_chunk
-
-        mock_stream = MockAsyncStream()
-        service._client.chat.completions.create.return_value = mock_stream
-        service.start_ttfb_metrics = AsyncMock()
-        service.stop_ttfb_metrics = AsyncMock()
-        service.start_llm_usage_metrics = AsyncMock()
-
-        context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-        with pytest.raises(asyncio.CancelledError):
-            await service._process_context(context)
-
-    assert stream_closed
+    client.chat.completions.create.assert_awaited_once()
+    assert stream.closed
 
 
 def _thinking_params(service: SarvamLLMService) -> dict:
