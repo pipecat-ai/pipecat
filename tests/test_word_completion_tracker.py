@@ -1764,7 +1764,7 @@ class TestUserFacingTextStrayAngleBracket(unittest.TestCase):
 
 class TestWordBelongsHereLiteralAngleBracketWord(unittest.TestCase):
     """End-to-end companion to
-    TestClassifyHopLiteralMatchHandlesStrayAngleBracket (test_text_segment_map.py):
+    TestLiteralAngleBracketWord (test_text_segment_map.py):
     a literal '<3' arriving as its own word-timestamp token, mid-stream, is
     recognized by literal matching and consumed normally -- not rejected as
     an unrecognized word, and not force-completing the frame.
@@ -2034,18 +2034,21 @@ class TestWordCompletionTrackerWithTransforms(unittest.TestCase):
         for word in words:
             tracker.add_word_and_check_complete(word)
 
-    # --- segment map construction ---
+    # --- tracking through the transform ---
 
-    def test_segment_map_built_when_alnum_differs(self):
-        """Segment map is created when tts_text and user_facing_text differ in alnum content."""
-        self.assertIsNotNone(self._tracker()._segment_map)
+    def test_transformed_text_is_tracked_to_the_end(self):
+        """Every word of a text whose alnum content differs from the TTS text is tracked."""
+        tracker = self._tracker()
+        self._advance(tracker, *_BILLING_WORDS)
+        self.assertTrue(tracker.is_complete)
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), _BILLING_UF)
 
-    def test_segment_map_always_built(self):
-        """A segment map is always built, regardless of whether alnum sequences differ."""
-        from pipecat.utils.context.text_segment_map import TextSegmentMap
-
+    def test_untransformed_text_is_tracked_word_by_word(self):
+        """Without a transform the user-facing cursor follows each word."""
         tracker = WordCompletionTracker("hello world")
-        self.assertIsInstance(tracker._segment_map, TextSegmentMap)
+        tracker.add_word_and_check_complete("hello")
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), "hello")
+        self.assertFalse(tracker.suppress_in_context())
 
     # --- suppress_in_context ---
 
@@ -2083,22 +2086,23 @@ class TestWordCompletionTrackerWithTransforms(unittest.TestCase):
     # --- user-facing cursor alignment ---
 
     def test_user_facing_pos_held_during_transformed_segment(self):
-        """user_facing_pos must not advance while 'five' is in the transformed segment."""
+        """The user-facing cursor must not advance while 'five' is in the transformed segment."""
         tracker = self._tracker()
         self._advance(tracker, "Your", "balance", "is")
-        pos_after_seg1 = tracker._user_facing_pos
+        accumulated_after_seg1 = tracker.get_accumulated_user_facing_text()
         tracker.add_word_and_check_complete("five")
-        self.assertEqual(tracker._user_facing_pos, pos_after_seg1)
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), accumulated_after_seg1)
 
     def test_user_facing_pos_jumps_when_segment_completes(self):
-        """user_facing_pos jumps to end of '$5,' after 'dollars,' is processed."""
+        """The user-facing cursor jumps to the end of '$5,' after 'dollars,' is processed."""
         tracker = self._tracker()
         self._advance(tracker, "Your", "balance", "is", "five")
-        pos_before = tracker._user_facing_pos
+        pos_before = len(tracker.get_accumulated_user_facing_text())
         tracker.add_word_and_check_complete("dollars,")
+        pos_after = len(tracker.get_accumulated_user_facing_text())
         expected = _BILLING_UF.index("$5,") + len("$5,")  # 16 + 3 = 19
-        self.assertEqual(tracker._user_facing_pos, expected)
-        self.assertGreater(tracker._user_facing_pos, pos_before)
+        self.assertEqual(pos_after, expected)
+        self.assertGreater(pos_after, pos_before)
 
     def test_accumulated_user_facing_after_transform_segment(self):
         """get_accumulated_user_facing_text() equals 'Your balance is $5,' after 'dollars,'."""
