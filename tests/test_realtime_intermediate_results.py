@@ -66,6 +66,10 @@ def _result(call_id: str = "call_1", *, is_final: bool, run_llm: bool = True, re
     )
 
 
+def _cancel(call_id: str = "call_1", *, run_llm: bool = False):
+    return FunctionCallCancelFrame(function_name="delegate", tool_call_id=call_id, run_llm=run_llm)
+
+
 def _setup():
     """A setup outside a pipeline, with the worker a function call reads its resources from."""
     return frame_processor_setup(
@@ -230,7 +234,8 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
     once per service rather than testing one and assuming the rest.
     """
 
-    _append_role: str
+    # The role of the item the service makes for a system or a developer message.
+    system_message_item_role = "system"
 
     async def asyncSetUp(self):
         await self._start()
@@ -323,10 +328,8 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
 
         self.assertEqual(self._responses(), [])
 
-    async def test_a_cancelled_call_is_settled(self):
-        await self.service.push_frame(
-            FunctionCallCancelFrame(function_name="delegate", tool_call_id="call_1")
-        )
+    async def test_a_cancelled_call_is_answered_as_cancelled(self):
+        await self.service.push_frame(_cancel())
 
         (item,) = self._items()
         self.assertEqual(item["type"], "function_call_output")
@@ -337,7 +340,7 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
 
         (item,) = self._items()
         self.assertEqual(item["type"], "message")
-        self.assertEqual(item["role"], self._append_role)
+        self.assertEqual(item["role"], self.system_message_item_role)
         self.assertEqual(item["content"][0]["text"], "Backend: On it.")
         self.assertEqual(self._responses(), [])
 
@@ -358,7 +361,7 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
 
         self.assertEqual(self._items(), [])
 
-    async def test_the_context_scan_neither_errors_nor_resends(self):
+    async def test_the_results_the_context_records_are_not_sent_again(self):
         await self.service.push_frame(_result(is_final=False))
         await self.service.push_frame(_result(is_final=True))
         sent = len(self._items())
@@ -396,7 +399,8 @@ class TestGrokRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
     module = "pipecat.services.xai.realtime.llm"
-    _append_role = "user"
+    # Grok doesn't answer a "system" item that a conversation ends on.
+    system_message_item_role = "user"
 
     def _build_service(self):
         from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
