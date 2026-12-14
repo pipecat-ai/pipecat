@@ -692,6 +692,70 @@ class _CycleDriver:
         """Let the event handler task deliver the breakdown."""
         await asyncio.sleep(0.01)
 
+    async def _cycle(self, *, filtered=True, holds=0, tools="none", aggregation=0.0):
+        """Drive one turn of the given shape and return its breakdown."""
+        self.silence_at = self.clock - 0.2
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
+        self._wait(0.1)
+        await self._push(
+            TranscriptionFrame(user_id="u", text="hello", timestamp=""), source="STT#0"
+        )
+        self._wait(0.05)
+
+        async def inference():
+            await self._push(LLMFullResponseStartFrame(), source="LLM#0")
+            self._wait(0.3)
+            await self._push(MetricsFrame(data=[TTFBMetricsData(processor="LLM#0", value=0.3)]))
+
+        for _ in range(holds):
+            await inference()
+            self._wait(0.02)
+            await self._push(LLMMarkerFrame("◐"))
+            self._wait(1.0)
+
+        if tools != "none":
+            await inference()
+            self._wait(0.05)
+            names = ["get_weather"] if tools == "one" else ["get_weather", "get_food"]
+            for index, name in enumerate(names):
+                await self._push(
+                    FunctionCallInProgressFrame(
+                        function_name=name,
+                        tool_call_id=str(index),
+                        arguments={},
+                        cancel_on_interruption=False,
+                    )
+                )
+            self._wait(0.2)
+            for index, name in enumerate(names):
+                await self._push(
+                    FunctionCallResultFrame(
+                        function_name=name, tool_call_id=str(index), arguments={}, result={}
+                    )
+                )
+
+        await inference()
+        if filtered:
+            await self._push(LLMMarkerFrame("●", append_to_context_immediately=False))
+            self._wait(0.03)
+        await self._push(LLMTextFrame("Hello there."), source="LLM#0")
+        if aggregation:
+            self._wait(aggregation)
+            await self._push(
+                MetricsFrame(
+                    data=[TextAggregationMetricsData(processor="TTS#0", value=aggregation)]
+                )
+            )
+        self._wait(0.15)
+        await self._push(
+            TTSAudioRawFrame(audio=b"", sample_rate=24000, num_channels=1), source="TTS#0"
+        )
+        self._wait(0.01)
+        await self._push(BotStartedSpeakingFrame(), source="Transport#0")
+        self.spoke_at = self.clock
+        await self._settle()
+        return self.breakdowns[-1]
+
 
 class TestLatencyContributions(_CycleDriver, unittest.IsolatedAsyncioTestCase):
     """Contributions name each part of a cycle and sum to its latency."""
@@ -1130,70 +1194,6 @@ class TestLatencyContributionInvariants(_CycleDriver, unittest.IsolatedAsyncioTe
     moments fails here rather than quietly becoming pipeline time.
     """
 
-    async def _cycle(self, *, filtered=True, holds=0, tools="none", aggregation=0.0):
-        """Drive one turn of the given shape and return its breakdown."""
-        self.silence_at = self.clock - 0.2
-        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
-        self._wait(0.1)
-        await self._push(
-            TranscriptionFrame(user_id="u", text="hello", timestamp=""), source="STT#0"
-        )
-        self._wait(0.05)
-
-        async def inference():
-            await self._push(LLMFullResponseStartFrame(), source="LLM#0")
-            self._wait(0.3)
-            await self._push(MetricsFrame(data=[TTFBMetricsData(processor="LLM#0", value=0.3)]))
-
-        for _ in range(holds):
-            await inference()
-            self._wait(0.02)
-            await self._push(LLMMarkerFrame("◐"))
-            self._wait(1.0)
-
-        if tools != "none":
-            await inference()
-            self._wait(0.05)
-            names = ["get_weather"] if tools == "one" else ["get_weather", "get_food"]
-            for index, name in enumerate(names):
-                await self._push(
-                    FunctionCallInProgressFrame(
-                        function_name=name,
-                        tool_call_id=str(index),
-                        arguments={},
-                        cancel_on_interruption=False,
-                    )
-                )
-            self._wait(0.2)
-            for index, name in enumerate(names):
-                await self._push(
-                    FunctionCallResultFrame(
-                        function_name=name, tool_call_id=str(index), arguments={}, result={}
-                    )
-                )
-
-        await inference()
-        if filtered:
-            await self._push(LLMMarkerFrame("●", append_to_context_immediately=False))
-            self._wait(0.03)
-        await self._push(LLMTextFrame("Hello there."), source="LLM#0")
-        if aggregation:
-            self._wait(aggregation)
-            await self._push(
-                MetricsFrame(
-                    data=[TextAggregationMetricsData(processor="TTS#0", value=aggregation)]
-                )
-            )
-        self._wait(0.15)
-        await self._push(
-            TTSAudioRawFrame(audio=b"", sample_rate=24000, num_channels=1), source="TTS#0"
-        )
-        self._wait(0.01)
-        await self._push(BotStartedSpeakingFrame(), source="Transport#0")
-        self.spoke_at = self.clock
-        await self._settle()
-        return self.breakdowns[-1]
-
     def _assert_invariants(self, breakdown):
         """Check what must hold of any timeline."""
         contributions = breakdown.contributions
@@ -1403,10 +1403,9 @@ class TestObserverEdges(_CycleDriver, unittest.IsolatedAsyncioTestCase):
 
     async def test_one_cycle_does_not_reach_the_next(self):
         """Back to back turns are measured independently."""
-        driver = TestLatencyContributionInvariants._cycle
-        first = await driver(self, holds=1)
+        first = await self._cycle(holds=1)
         first_total = sum(c.duration_secs for c in first.contributions)
-        second = await driver(self)
+        second = await self._cycle()
         second_total = sum(c.duration_secs for c in second.contributions)
 
         self.assertAlmostEqual(second_total, self.spoke_at - self.silence_at, places=6)

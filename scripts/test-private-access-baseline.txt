@@ -1732,7 +1732,6 @@ tests/test_ultravox_async_tool_results.py _send 4
 tests/test_ultravox_async_tool_results.py _send_user_text 5
 tests/test_ultravox_async_tool_results.py _started_placeholder_sent 3
 tests/test_universal_names.py _labels 1
-tests/test_user_bot_latency_observer.py _cycle 1
 tests/test_version_banner.py _should_log_version_banner 2
 tests/test_video_in_sources.py _PEER_ID 1
 tests/test_video_in_sources.py _VideoInSampler 1
