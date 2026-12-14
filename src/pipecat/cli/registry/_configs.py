@@ -370,7 +370,7 @@ SERVICE_CONFIGS = {
         "AssemblyAITTSService(\n"
         '        api_key=os.environ["ASSEMBLYAI_API_KEY"],\n'
         "        settings=AssemblyAITTSService.Settings(\n"
-        '            voice=os.getenv("ASSEMBLYAI_VOICE_ID") or "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",\n'
+        '            voice=os.getenv("ASSEMBLYAI_VOICE_ID") or "aai-montgomery",\n'
         "        ),\n"
         "    )\n"
     ),
@@ -963,7 +963,7 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "TOGETHER_MODEL": "zai-org/GLM-5.2",
     },
     "assemblyai_tts": {
-        "ASSEMBLYAI_VOICE_ID": "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",
+        "ASSEMBLYAI_VOICE_ID": "aai-montgomery",
     },
     "asyncai_tts": {
         "ASYNCAI_VOICE_ID": None,
