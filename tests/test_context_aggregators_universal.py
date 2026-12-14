@@ -4196,8 +4196,13 @@ class TestLLMAssistantAggregatorDeferredClose(unittest.IsolatedAsyncioTestCase):
             await self.aggregator.process_frame(frame, FrameDirection.DOWNSTREAM)
 
     async def _settle(self):
-        """Let the event handler tasks run."""
-        await asyncio.sleep(0.01)
+        """Run the event handlers the frames so far have started.
+
+        Each handler runs in a task started while its frame was processed, and
+        the test's handler waits on nothing, so one pass of the event loop
+        finishes them all.
+        """
+        await asyncio.sleep(0)
 
     def _closing_frame(self) -> Frame:
         """The frame the aggregator queued to itself on the last interruption."""
