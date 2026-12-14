@@ -58,7 +58,8 @@ Supported transports:
 - Daily - Creates rooms and tokens, runs bot as participant
 - LiveKit - Mints room tokens, runs bot as participant
 - MOQ - Media over QUIC, connects to a MOQ relay for pub/sub streaming
-- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel
+- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel,
+  and Amazon Connect (WebSocket only; set AMAZON_CONNECT_A2A_API_KEY)
 - WebRTC - Provides local WebRTC interface with prebuilt UI
 
 The ``/start`` endpoint accepts::
@@ -180,7 +181,7 @@ except ImportError as e:
 load_dotenv(override=True)
 os.environ["ENV"] = "local"
 
-TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel"]
+TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel", "amazon_connect"]
 TRANSPORT_ROUTE_DEPENDENCIES = {
     "daily": ("daily",),
     "livekit": ("livekit.api",),
@@ -595,7 +596,7 @@ def _print_startup_message(args: argparse.Namespace):
         else:
             print(f"   → Open: {_runner_url(args)}")
     elif args.transport in TELEPHONY_TRANSPORTS:
-        print(f"🚀 Bot ready! ({args.transport.capitalize()})")
+        print(f"🚀 Bot ready! ({args.transport.replace('_', ' ').title()})")
         if not _transport_routes_enabled(args.transport):
             print(f"   → Telephony disabled ({TRANSPORT_INSTALL_HINTS['telephony']})")
         else:
@@ -1793,7 +1794,7 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
     if not _transport_routes_enabled("telephony"):
         return
 
-    if args.transport in TELEPHONY_TRANSPORTS:
+    if args.transport in TELEPHONY_TRANSPORTS and args.transport != "amazon_connect":
         # XML response templates (Exotel doesn't use XML webhooks)
         XML_TEMPLATES = {
             "twilio": f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1830,7 +1831,35 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
                 xml_content = XML_TEMPLATES.get(args.transport, "<Response></Response>")
                 return HTMLResponse(content=xml_content, media_type="application/xml")
 
+    def _is_amazon_connect_request(websocket: WebSocket) -> bool:
+        # Connect marks its upgrade request with the A2A extensions header, which lets the
+        # runner tell it apart from other providers before the connection is accepted.
+        if args.transport == "amazon_connect":
+            return True
+        return args.transport is None and "a2a-extensions" in websocket.headers
+
+    async def _handle_amazon_connect_ws(websocket: WebSocket):
+        """Authenticate with the API key Connect sends as a bearer token, then run the bot."""
+        from pipecat.serializers.amazon_connect import EXTENSION_URI
+
+        api_key = os.environ.get("AMAZON_CONNECT_A2A_API_KEY", "")
+        bearer = websocket.headers.get("authorization", "")
+        if not api_key or not hmac.compare_digest(bearer.encode(), f"Bearer {api_key}".encode()):
+            logger.warning(
+                "Amazon Connect connection rejected: invalid bearer token"
+                if api_key
+                else "Amazon Connect connection rejected: AMAZON_CONNECT_A2A_API_KEY is not set"
+            )
+            # Closing before accepting fails the upgrade with an HTTP 403.
+            await websocket.close()
+            return
+        await websocket.accept(headers=[(b"a2a-extensions", EXTENSION_URI.encode())])
+        await _run_telephony_bot(websocket, args)
+
     async def _handle_telephony_ws(websocket: WebSocket, path_token: str | None = None):
+        if _is_amazon_connect_request(websocket):
+            await _handle_amazon_connect_ws(websocket)
+            return
         if args.ws_auth == "token":
             token = path_token or _extract_ws_token(websocket)
             if not token or not _verify_and_consume_ws_token(ws_used_tokens, token):
@@ -1844,6 +1873,8 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
             return
         await websocket.accept()
         logger.debug("WebSocket connection accepted")
+        # Admitted without Connect's bearer token, so it cannot become a Connect session.
+        websocket.state.pipecat_generic_telephony = True
         await _run_telephony_bot(websocket, args)
 
     @app.websocket("/ws")
