@@ -1009,7 +1009,7 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
             flow.initial_node["task_messages"][0]["content"], "Greet the {{ caller }}."
         )
 
-    async def test_render_node_walks_into_mappings(self):
+    async def test_prepare_node_walks_into_mappings(self):
         flow_manager = self.make_manager(make_flow(config()))
         flow_manager.state["order"] = {"size": "large", "type": "cheese"}
         node = {
@@ -1021,8 +1021,9 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
                 {"type": "tts_say", "text": "One {{order.type}} pizza."},
                 {"type": "function", "handler": check_kitchen_status},
             ],
+            "render_placeholders": True,
         }
-        rendered = flow_manager._render_node("n", node)
+        rendered = flow_manager._prepare_node("n", node)
         self.assertEqual(rendered["role_message"], "You work for Luigi's.")
         self.assertEqual(rendered["task_messages"][0]["content"], "Confirm the large pizza.")
         self.assertEqual(rendered["post_actions"][0]["text"], "One cheese pizza.")
@@ -1033,9 +1034,10 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
         node = {
             "task_messages": [
                 {"role": "developer", "content": "Write \\{{ caller }} for {{ caller }}."}
-            ]
+            ],
+            "render_placeholders": True,
         }
-        rendered = flow_manager._render_node("n", node)
+        rendered = flow_manager._prepare_node("n", node)
         self.assertEqual(rendered["task_messages"][0]["content"], "Write {{ caller }} for friend.")
 
     async def test_missing_state_key_fails_on_entry(self):
@@ -1113,6 +1115,26 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
         contents = [m["content"] for m in self.queued_messages()]
         self.assertIn("Apologize that {{ booking.card_last4 }} is not available.", contents)
         self.assertFalse(any("4242" in c for c in contents if isinstance(c, str)))
+
+    async def test_entering_a_node_leaves_it_unshared(self):
+        for render in (False, True):
+            with self.subTest(render_placeholders=render):
+                flow_manager = self.make_manager(make_flow(config()))
+                node: NodeConfig = {
+                    "name": "shared",
+                    "task_messages": [{"role": "developer", "content": "Greet the caller."}],
+                    "post_actions": [{"type": "function", "handler": check_kitchen_status}],
+                    "respond_immediately": False,
+                    "render_placeholders": render,
+                }
+                await flow_manager.initialize(node)
+
+                message = node["task_messages"][0]
+                self.assertFalse(any(m is message for m in self.queued_messages()))
+                deferred = flow_manager._action_manager._deferred_post_actions
+                self.assertEqual(len(deferred), 1)
+                self.assertIsNot(deferred, node["post_actions"])
+                self.assertFalse(any(a is node["post_actions"][0] for a in deferred))
 
     async def test_contract_violation_reaches_llm_as_error(self):
         flow = make_flow(single_node({"name": "returns_bare"}))
