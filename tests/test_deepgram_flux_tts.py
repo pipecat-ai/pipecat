@@ -483,10 +483,19 @@ class _SendText(FrameProcessor):
         return await self.pipeline_worker.flush_pipeline(timeout=2.0)
 
 
-async def _flush_after_barge_in(*, flux_answers_after: float | None, playing: bool = True):
+_SPEECH_INTERRUPTED = {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello "}
+
+
+async def _flush_after_barge_in(
+    *,
+    flux_answers_after: float | None,
+    flux_answer: dict = _SPEECH_INTERRUPTED,
+    playing: bool = True,
+):
     """Barge in on a finished Flux turn and flush; return what the flush saw.
 
-    Flux answers the Interrupt ``flux_answers_after`` seconds later (never when None).
+    Flux answers the Interrupt with ``flux_answer`` ``flux_answers_after`` seconds
+    later (never when None).
     """
     context = LLMContext(
         [
@@ -504,9 +513,7 @@ async def _flush_after_barge_in(*, flux_answers_after: float | None, playing: bo
 
         async def answer():
             await asyncio.sleep(flux_answers_after)
-            await tts_service._handle_message(
-                {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello "}
-            )
+            await tts_service._handle_message(flux_answer)
 
         asyncio.get_running_loop().create_task(answer())
 
@@ -560,6 +567,18 @@ async def test_flux_tts_flush_stops_waiting_when_flux_never_answers():
     assert result["flushed"]
     assert result["assistant"] == "Hello from Flux. Another sentence."
     assert 0.45 < result["waited"] < 0.8
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_settles_when_flux_ignores_the_interrupt():
+    """An Interrupt Flux ignores, with no words to report, releases the flush at once."""
+    result = await _flush_after_barge_in(
+        flux_answers_after=0.1, flux_answer={"type": "Warning", "code": "NO_ACTIVE_SPEECH"}
+    )
+
+    assert result["flushed"]
+    assert result["assistant"] == "Hello from Flux. Another sentence."
+    assert 0.05 < result["waited"] < 0.4
 
 
 @pytest.mark.asyncio
