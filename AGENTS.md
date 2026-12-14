@@ -213,6 +213,8 @@ This applies to everything that documents the code — comments, docstrings, com
 
 ## Service Implementation
 
+Before writing a new service, plan it with the `pipecat-architecture` skill (`.claude/skills/pipecat-architecture/SKILL.md`, `new <what to build>`): it picks the base class, lists what the base already handles so the service doesn't rebuild it or keep its own copy of that state, and names the sibling services to follow.
+
 When adding a new service:
 
 1. Extend the appropriate base class (`STTService`, `TTSService`, `LLMService`, etc.)
