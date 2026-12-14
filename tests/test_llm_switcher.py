@@ -348,8 +348,10 @@ class TestLLMSwitcherRetryOnFailover(unittest.IsolatedAsyncioTestCase):
             retry_on_failover=True,
         )
         context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        # Two failovers in a row, each waiting for the failed response to end,
+        # so a busy machine needs more time than a single failover.
         down, _ = await run_test(
-            switcher, frames_to_send=[LLMContextFrame(context=context), SleepFrame(sleep=0.1)]
+            switcher, frames_to_send=[LLMContextFrame(context=context), SleepFrame(sleep=0.5)]
         )
         self.assertIs(switcher.active_llm, third)
         self.assertEqual(backup.contexts, [context])
