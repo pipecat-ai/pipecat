@@ -643,8 +643,18 @@ class FakeBedrockStream:
                 texts.append((text["content"], interactive[text["contentName"]]))
         return texts
 
-    def tool_results(self) -> list[dict]:
-        return [e["toolResult"] for e in self.events if "toolResult" in e]
+    def tool_results(self) -> list[tuple[str, str]]:
+        """Each tool result sent, as the id of the call it answers and its content."""
+        call_ids = {}
+        tool_results = []
+        for event in self.events:
+            if "contentStart" in event and event["contentStart"]["type"] == "TOOL":
+                start = event["contentStart"]
+                call_ids[start["contentName"]] = start["toolResultInputConfiguration"]["toolUseId"]
+            elif "toolResult" in event:
+                tool_result = event["toolResult"]
+                tool_results.append((call_ids[tool_result["contentName"]], tool_result["content"]))
+        return tool_results
 
 
 class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
@@ -705,8 +715,8 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await self.service.push_frame(_result(is_final=True))
 
         self.assertEqual(self.stream.texts(), [])
-        (tool_result,) = self.stream.tool_results()
-        self.assertEqual(json.loads(tool_result["content"]), WEATHER)
+        ((_, content),) = self.stream.tool_results()
+        self.assertEqual(json.loads(content), WEATHER)
 
         # Settled: the result, once the aggregator records it, isn't sent again.
         self.context.add_message(
@@ -716,6 +726,22 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
             LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
         )
         self.assertEqual(len(self.stream.tool_results()), 1)
+
+    async def test_a_call_cancelled_by_its_timeout_is_answered_as_cancelled(self):
+        await self._set_up_session()
+        await self.service.push_frame(_cancel(run_llm=True))
+
+        # Nova Sonic takes a tool result as JSON.
+        self.assertEqual(self.stream.tool_results(), [("call_1", '{"status": "CANCELLED"}')])
+
+    async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
+        # Nova Sonic folds every tool result into what it says next, so one
+        # sent here would have the model start speaking after the interruption.
+        await self._set_up_session()
+        await self.service.push_frame(_cancel())
+
+        self.assertEqual(self.stream.tool_results(), [])
+        self.assertEqual(self.stream.texts(), [])
 
     async def test_an_appended_message_goes_in_as_text_interactive_as_asked(self):
         await self._set_up_session()
