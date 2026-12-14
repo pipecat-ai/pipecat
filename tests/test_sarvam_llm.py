@@ -613,7 +613,7 @@ async def test_sarvam_llm_glm53_rejects_image_input():
 async def test_sarvam_llm_update_settings_applies_runtime_sarvam_fields():
     service, _ = _service(settings=SarvamLLMService.Settings(model="sarvam-105b"))
 
-    await run_test(
+    _, up = await run_test(
         service,
         frames_to_send=[
             LLMUpdateSettingsFrame(
@@ -629,6 +629,7 @@ async def test_sarvam_llm_update_settings_applies_runtime_sarvam_fields():
     )
     built_params = service.build_chat_completion_params(invocation)
 
+    assert not any(isinstance(frame, ErrorFrame) for frame in up)
     assert built_params["extra_body"]["wiki_grounding"] is True
     assert built_params["reasoning_effort"] == "low"
 
