@@ -60,7 +60,7 @@ class TestPrivateAccesses(unittest.TestCase):
         """
         self.assertEqual(flagged(source), ["_sdk"])
 
-    def test_the_test_objects_own_members_are_not_flagged(self):
+    def test_members_reached_through_self_cls_or_super_are_not_flagged(self):
         source = """
             class _Fake(Base):
                 def __init__(self):
@@ -71,12 +71,21 @@ class TestPrivateAccesses(unittest.TestCase):
                 def make(cls):
                     return cls._default
 
-            fake = _Fake()
-            fake._own
-            setattr(fake, "_own", 2)
             obj.__class__
         """
         self.assertEqual(flagged(source), [])
+
+    def test_a_fake_member_read_from_outside_is_flagged(self):
+        source = """
+            class _Fake:
+                def __init__(self):
+                    self._own = 1
+
+            fake = _Fake()
+            fake._own
+            setattr(fake, "_own", 2)
+        """
+        self.assertEqual(flagged(source), ["_own", "_own"])
 
 
 if __name__ == "__main__":
