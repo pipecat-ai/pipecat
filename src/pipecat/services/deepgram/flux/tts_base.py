@@ -24,6 +24,7 @@ from pipecat.frames.frames import (
     Frame,
     InterruptionFrame,
     LLMMessagesTransformFrame,
+    PipelineFlushFrame,
     TTSAudioRawFrame,
     TTSStoppedFrame,
     TTSTextFrame,
@@ -72,6 +73,10 @@ _IGNORED_INTERRUPT_WARNINGS = (
     "INTERRUPT_IN_PROGRESS",
     "INVALID_INTERRUPT_OFFSET",
 )
+
+# How long a pipeline flush waits for Flux to say which words of an interrupted
+# turn were played. Flux answers in about a network round trip.
+_FLUSH_HOLD_TIMEOUT_S = 0.5
 
 
 @dataclass
@@ -175,10 +180,8 @@ class DeepgramFluxTTSBase(TTSService):
         self._played: _PlayedContext | None = None
         self._interrupt_sent = False
         self._pending_interrupts: deque[str | None] = deque()
-        # Interrupts whose correction the context doesn't hold yet.
-        self._unapplied_corrections = 0
-        self._corrections_applied = asyncio.Event()
-        self._corrections_applied.set()
+        self._held_flush_probes: list[PipelineFlushFrame] = []
+        self._flush_hold_task: asyncio.Task | None = None
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate metrics.
@@ -352,6 +355,11 @@ class DeepgramFluxTTSBase(TTSService):
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Track the audio and assistant text sent downstream for barge-in.
 
+        A pipeline flush started after an interruption is held here until Flux
+        says which words were played and the context is corrected, so whoever
+        flushes before running the LLM (e.g. RTVI's ``send-text``) sees only
+        the words the user heard.
+
         Args:
             frame: The frame to push.
             direction: The direction of frame flow in the pipeline.
@@ -370,7 +378,40 @@ class DeepgramFluxTTSBase(TTSService):
                 prefix = " ".join(frame.text.split())
                 if prefix and not self._played.prefix:
                     self._played.prefix = prefix
+            elif (
+                isinstance(frame, PipelineFlushFrame)
+                and not frame.returning
+                and any(self._pending_interrupts)
+            ):
+                self._hold_flush_probe(frame)
+                return
         await super().push_frame(frame, direction)
+
+    def _hold_flush_probe(self, probe: PipelineFlushFrame):
+        self._held_flush_probes.append(probe)
+        if not self._flush_hold_task:
+            self._flush_hold_task = self.create_task(
+                self._release_flush_probes_on_timeout(), f"{self}::flush_hold"
+            )
+
+    async def _release_flush_probes_on_timeout(self):
+        await asyncio.sleep(_FLUSH_HOLD_TIMEOUT_S)
+        self._flush_hold_task = None
+        # A correction this late would land after the turn that needed it.
+        self._pending_interrupts = deque(None for _ in self._pending_interrupts)
+        await self._release_flush_probes()
+
+    async def _release_flush_probes(self):
+        if self._flush_hold_task:
+            await self.cancel_task(self._flush_hold_task)
+            self._flush_hold_task = None
+        probes, self._held_flush_probes = self._held_flush_probes, []
+        for probe in probes:
+            await super().push_frame(probe)
+
+    async def _release_settled_flush_probes(self):
+        if self._held_flush_probes and not any(self._pending_interrupts):
+            await self._release_flush_probes()
 
     async def on_audio_context_interrupted(self, context_id: str):
         """Cancel the turn on the Flux connection when the user barges in.
@@ -418,44 +459,13 @@ class DeepgramFluxTTSBase(TTSService):
             message["playback_offset"] = {"type": "time_ms", "value": offset_ms}
             logger.debug(f"{self}: interrupt with playback offset {offset_ms}ms")
         self._pending_interrupts.append(spoken_prefix if advances else None)
-        if advances and spoken_prefix:
-            self._unapplied_corrections += 1
-            self._corrections_applied.clear()
         try:
             await self._transport_send_json(message)
             if advances:
                 self._last_interrupt_offset_ms = offset_ms
         except Exception as e:
-            if self._pending_interrupts.pop():
-                self._correction_done()
+            self._pending_interrupts.pop()
             logger.error(f"{self} error sending Interrupt message: {e}")
-
-    async def wait_for_spoken_text(self, timeout: float = 0.5) -> bool:
-        """Wait until the context holds only the words Flux played of interrupted turns.
-
-        Flux reports them about a round trip after the barge-in. Call this after
-        an interruption has passed this service and before running the LLM on a
-        text-triggered turn, which would otherwise see the unheard words.
-
-        Args:
-            timeout: Seconds to wait for Flux and the context aggregator.
-
-        Returns:
-            False if the timeout expired first.
-        """
-        try:
-            await asyncio.wait_for(self._corrections_applied.wait(), timeout)
-            return True
-        except TimeoutError:
-            # A correction this late is lost (e.g. dropped by a second interruption).
-            self._unapplied_corrections = 0
-            self._corrections_applied.set()
-            return False
-
-    def _correction_done(self):
-        self._unapplied_corrections = max(0, self._unapplied_corrections - 1)
-        if not self._unapplied_corrections:
-            self._corrections_applied.set()
 
     async def flush_audio(self, context_id: str | None = None):
         """Flush any pending audio synthesis by sending a Flush message.
@@ -530,20 +540,12 @@ class DeepgramFluxTTSBase(TTSService):
         if isinstance(audio_played_ms, (int, float)):
             self._audio_pushed_s = audio_played_ms / 1000
             self._playout_ends_at = 0.0
-        if not prefix:
-            return
-        if not isinstance(text_spoken, str):
-            self._correction_done()
+        if not prefix or not isinstance(text_spoken, str):
             return
 
         spoken = text_spoken.strip()
-        applied = False
 
         def transform(messages: list[LLMContextMessage]) -> list[LLMContextMessage]:
-            nonlocal applied
-            if not applied:
-                applied = True
-                self._correction_done()
             for index in range(len(messages) - 1, -1, -1):
                 message = messages[index]
                 if not isinstance(message, dict) or message.get("role") != "assistant":
@@ -571,8 +573,7 @@ class DeepgramFluxTTSBase(TTSService):
             self._last_interrupt_offset_ms = 0
             self._played = None
             self._pending_interrupts.clear()
-            self._unapplied_corrections = 0
-            self._corrections_applied.set()
+            await self._release_flush_probes()
             logger.debug(
                 f"{self}: connected (request_id: {msg.get('request_id')}, "
                 f"model: {msg.get('model_name')})"
@@ -596,6 +597,7 @@ class DeepgramFluxTTSBase(TTSService):
             await self.remove_audio_context(ctx_id)
         elif msg_type == "SpeechInterrupted":
             await self._handle_speech_interrupted(msg)
+            await self._release_settled_flush_probes()
         elif msg_type == "SessionMetadata":
             logger.debug(f"{self}: session totals: {msg}")
         elif msg_type == "ConfigureSuccess":
@@ -613,8 +615,8 @@ class DeepgramFluxTTSBase(TTSService):
         elif msg_type == "Warning":
             code = msg.get("code")
             if code in _IGNORED_INTERRUPT_WARNINGS and self._pending_interrupts:
-                if self._pending_interrupts.popleft():
-                    self._correction_done()
+                self._pending_interrupts.popleft()
+                await self._release_settled_flush_probes()
             if code == "NO_ACTIVE_SPEECH":
                 # Routine: an audio context outlives the turn that filled it, so
                 # a barge-in late in playback sends an Interrupt the server has

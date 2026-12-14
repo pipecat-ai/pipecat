@@ -8,6 +8,7 @@
 
 import asyncio
 import json
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -23,6 +24,7 @@ from websockets.protocol import State
 
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
+    EndFrame,
     ErrorFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
@@ -37,12 +39,16 @@ from pipecat.frames.frames import (
     TTSUpdateSettingsFrame,
     VADUserStartedSpeakingFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.flux import tts_base
 from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService
 from pipecat.services.tts_service import TextAggregationMode, TTSContext, TTSService
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.workers.runner import WorkerRunner
 
 AUDIO_CHUNK_1 = b"\x00\x01" * 512
 AUDIO_CHUNK_2 = b"\x02\x03" * 512
@@ -465,46 +471,104 @@ async def test_flux_tts_late_speech_interrupted_corrects_only_the_interrupted_tu
     assert transform([interrupted, user, newer]) == [interrupted, user, newer]
 
 
-@pytest.mark.asyncio
-async def test_flux_tts_wait_for_spoken_text_until_context_corrected():
-    """A text-triggered turn can wait until the context holds only the words played."""
+class _SendText(FrameProcessor):
+    """Interrupts and flushes the way RTVI's ``send-text`` does before running the LLM."""
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+    async def interrupt_and_flush(self) -> bool:
+        await self.broadcast_interruption()
+        return await self.pipeline_worker.flush_pipeline(timeout=2.0)
+
+
+async def _flush_after_barge_in(*, flux_answers_after: float | None, playing: bool = True):
+    """Barge in on a finished Flux turn and flush; return what the flush saw.
+
+    Flux answers the Interrupt ``flux_answers_after`` seconds later (never when None).
+    """
+    context = LLMContext(
+        [
+            {"role": "user", "content": "Tell me something."},
+            {"role": "assistant", "content": "Hello from Flux. Another sentence."},
+        ]
+    )
     tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
     websocket = AsyncMock()
     websocket.state = State.OPEN
-    tts_service._websocket = websocket
-    context = LLMContext([{"role": "assistant", "content": "Hello from Flux. Another sentence."}])
+
+    async def send(raw: str):
+        if json.loads(raw)["type"] != "Interrupt" or flux_answers_after is None:
+            return
+
+        async def answer():
+            await asyncio.sleep(flux_answers_after)
+            await tts_service._handle_message(
+                {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello "}
+            )
+
+        asyncio.get_running_loop().create_task(answer())
+
+    websocket.send.side_effect = send
+    send_text = _SendText()
+    worker = PipelineWorker(
+        Pipeline([send_text, tts_service, LLMContextAggregatorPair(context).assistant()]),
+        cancel_on_idle_timeout=False,
+    )
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+    started = asyncio.Event()
+    worker.event_handler("on_pipeline_started")(lambda *_: started.set())
+    result = {}
+
+    async def drive():
+        await started.wait()
+        tts_service._websocket = websocket
+        tts_service._played = tts_base._PlayedContext("turn", True, "Hello from Flux.")
+        tts_service._audio_pushed_s = 2.0
+        tts_service._playout_ends_at = time.monotonic() + (1.5 if playing else -1.0)
+        start = time.monotonic()
+        result["flushed"] = await send_text.interrupt_and_flush()
+        result["waited"] = time.monotonic() - start
+        result["assistant"] = context.messages[-1]["content"]
+        await worker.queue_frame(EndFrame())
 
     with (
-        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
-        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+        patch.object(DeepgramFluxTTSService, "_connect", new=AsyncMock()),
+        patch.object(DeepgramFluxTTSService, "_disconnect", new=AsyncMock()),
     ):
-        await tts_service.push_frame(TTSTextFrame("Hello from Flux.", "sentence", context_id="a"))
-        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="a"))
-        clock.return_value = 10.5
-        await tts_service.on_audio_context_interrupted("a")
-        waiter = asyncio.create_task(tts_service.wait_for_spoken_text())
-        await tts_service._handle_message(
-            {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello "}
-        )
-        await asyncio.sleep(0.01)
-        assert not waiter.done()
-        context.transform_messages(push.call_args.args[0].transform)
-        assert await waiter
-        assert context.messages == [{"role": "assistant", "content": "Hello"}]
+        await asyncio.wait_for(asyncio.gather(runner.run(), drive()), timeout=10)
+    return result
 
-        # An Interrupt Flux ignores settles at once; one it never answers times out.
-        await tts_service.push_frame(TTSTextFrame("Second turn.", "sentence", context_id="b"))
-        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="b"))
-        clock.return_value = 11.5
-        await tts_service.on_audio_context_interrupted("b")
-        await tts_service._handle_message({"type": "Warning", "code": "NO_ACTIVE_SPEECH"})
-        assert await tts_service.wait_for_spoken_text(timeout=0.01)
-        await tts_service.push_frame(TTSTextFrame("Third turn.", "sentence", context_id="c"))
-        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="c"))
-        clock.return_value = 12.5
-        await tts_service.on_audio_context_interrupted("c")
-        assert not await tts_service.wait_for_spoken_text(timeout=0.01)
-        assert await tts_service.wait_for_spoken_text(timeout=0.01)
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_after_barge_in_waits_for_spoken_text():
+    """A flush after a barge-in settles once the context holds only the words played."""
+    result = await _flush_after_barge_in(flux_answers_after=0.2)
+
+    assert result["flushed"]
+    assert result["assistant"] == "Hello"
+    assert 0.15 < result["waited"] < 0.45
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_stops_waiting_when_flux_never_answers():
+    """A flush waits for Flux's answer only so long, once per flush."""
+    result = await _flush_after_barge_in(flux_answers_after=None)
+
+    assert result["flushed"]
+    assert result["assistant"] == "Hello from Flux. Another sentence."
+    assert 0.45 < result["waited"] < 0.8
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_without_barge_in_is_not_held():
+    """A flush with nothing playing, so no Interrupt sent, is not held."""
+    result = await _flush_after_barge_in(flux_answers_after=0.2, playing=False)
+
+    assert result["flushed"]
+    assert result["waited"] < 0.1
 
 
 @pytest.mark.asyncio
