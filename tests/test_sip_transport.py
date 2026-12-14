@@ -1818,9 +1818,7 @@ async def test_a_queued_call_transfer_starts_after_the_speech_before_it_is_sent(
     connection.audio_info = Mock(side_effect=audio_info)
     target.dial = AsyncMock(side_effect=lambda *args, **kwargs: order.append("dial"))
 
-    await output.write_transport_frame(
-        SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"})
-    )
+    await output.write_frame(SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"}))
 
     assert order == ["buffered 320", "buffered 160", "buffered 0", "dial"]
     assert transport._transfer is not None
@@ -1833,7 +1831,7 @@ async def test_a_queued_call_transfer_that_cannot_start_is_an_error():
     output.push_error = AsyncMock()
     connection.audio_info = Mock(return_value=None)
 
-    await output.write_transport_frame(SIPCallTransferFrame(settings={"toEndPoint": "9196"}))
+    await output.write_frame(SIPCallTransferFrame(settings={"toEndPoint": "9196"}))
 
     error = output.push_error.await_args.args[0]
     assert error.startswith("Unable to transfer SIP call: toEndPoint: 9196 must start with")
@@ -1847,9 +1845,7 @@ async def test_a_queued_call_transfer_does_not_wait_for_a_call_that_stopped_send
     # Audio is left in the buffer, but the call no longer sends: no waiting.
     connection.audio_info = Mock(return_value=tx_info(tx_buffered=320, tx_ready=False))
 
-    await output.write_transport_frame(
-        SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"})
-    )
+    await output.write_frame(SIPCallTransferFrame(settings={"toEndPoint": "sip:9196@example.com"}))
 
     connection.audio_info.assert_called_once()
     target.dial.assert_awaited_once()

@@ -822,7 +822,10 @@ class SIPOutputTransport(BaseOutputTransport):
                     self._connection.write_audio(audio)
 
     async def write_frame(self, frame: Frame) -> bool:
-        """Write audio and video frames and DTMF to the call.
+        """Write audio and video frames and DTMF to the call, and start a call transfer.
+
+        A ``SIPCallTransferFrame`` reaches this after the speech queued before
+        it, and the transfer starts once that speech has been sent.
 
         Args:
             frame: The frame to write.
@@ -837,6 +840,9 @@ class SIPOutputTransport(BaseOutputTransport):
             written = await self._write_video_frame(frame)
         elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
             await self._write_dtmf(frame)
+            written = True
+        elif isinstance(frame, SIPCallTransferFrame):
+            await self._start_call_transfer(frame)
             written = True
         return written
 
@@ -904,13 +910,12 @@ class SIPOutputTransport(BaseOutputTransport):
             logger.warning(f"{self} video frame refused: {e}")
             return False
 
-    async def write_transport_frame(self, frame: Frame):
+    async def _start_call_transfer(self, frame: SIPCallTransferFrame):
         """Start a queued call transfer once the speech before it has been sent."""
-        if isinstance(frame, SIPCallTransferFrame):
-            await self._drain_tx()
-            error = await self._transport.sip_call_transfer(frame.settings)
-            if error:
-                await self.push_error(f"Unable to transfer SIP call: {error}")
+        await self._drain_tx()
+        error = await self._transport.sip_call_transfer(frame.settings)
+        if error:
+            await self.push_error(f"Unable to transfer SIP call: {error}")
 
     async def _drain_tx(self):
         """Wait until the call has sent what was written to it."""
