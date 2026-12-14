@@ -85,9 +85,9 @@ class _FakeInworld:
     async def _send(websocket, context_id: str | None, **result):
         await websocket.send(json.dumps({"result": {"contextId": context_id, **result}}))
 
-    @staticmethod
-    async def _send_status(websocket, context_id: str | None, code: int, message: str):
-        await _FakeInworld._send(websocket, context_id, status={"code": code, "message": message})
+    @classmethod
+    async def _send_status(cls, websocket, context_id: str | None, code: int, message: str):
+        await cls._send(websocket, context_id, status={"code": code, "message": message})
 
     def texts_sent(self, index: int) -> list[str]:
         return [
