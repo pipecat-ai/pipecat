@@ -6,33 +6,83 @@
 
 """Tests for AWS Transcribe automatic language identification."""
 
-from unittest.mock import AsyncMock
+import asyncio
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
+from websockets.protocol import State
 
-from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
-from pipecat.services.aws import stt as aws_stt
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InputAudioRawFrame,
+    InterimTranscriptionFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+)
 from pipecat.services.aws.stt import AWSTranscribeSTTService
 from pipecat.services.aws.utils import get_presigned_url
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
 Settings = AWSTranscribeSTTService.Settings
 
-_CREDENTIALS = {"access_key": "key-id", "secret_key": "secret", "session_token": None}
+CREDENTIALS = {"access_key": "key-id", "secret_key": "secret", "session_token": None}
+
+LANGUAGE_PARAMS = {
+    "language_code",
+    "identify_language",
+    "identify_multiple_languages",
+    "language_options",
+    "preferred_language",
+}
 
 
-class _FakeWebsocket:
-    def __init__(self, messages):
-        self._messages = messages
+class FakeWebsocket:
+    """An AWS Transcribe connection that answers the first audio with ``replies``."""
 
-    def __aiter__(self):
-        return self._iter_messages()
+    def __init__(self, replies):
+        self.state = State.OPEN
+        self.replies = list(replies)
+        self.incoming = asyncio.Queue()
 
-    async def _iter_messages(self):
-        for message in self._messages:
+    async def send(self, message):
+        if isinstance(message, bytes):
+            for reply in self.replies:
+                self.incoming.put_nowait(reply)
+            self.replies = []
+
+    async def close(self):
+        self.state = State.CLOSED
+        self.incoming.put_nowait(None)
+
+    async def __aiter__(self):
+        while (message := await self.incoming.get()) is not None:
             yield message
+
+
+class FakeAWS:
+    """Records the language parameters of every connection AWS Transcribe receives."""
+
+    def __init__(self, monkeypatch, replies=()):
+        self.replies = replies
+        self.connections = []
+        monkeypatch.setattr("pipecat.services.aws.stt.get_presigned_url", self.presigned_url)
+        monkeypatch.setattr(
+            "pipecat.services.websocket_service.websocket_connect", self.websocket_connect
+        )
+        # The fake connection carries decoded payloads.
+        monkeypatch.setattr(
+            "pipecat.services.aws.stt.decode_event",
+            lambda message: ({":message-type": "event"}, message),
+        )
+
+    def presigned_url(self, **kwargs):
+        self.connections.append({k: v for k, v in kwargs.items() if k in LANGUAGE_PARAMS})
+        return get_presigned_url(**kwargs)
+
+    async def websocket_connect(self, url, **kwargs):
+        return FakeWebsocket(self.replies)
 
 
 def _service(**settings) -> AWSTranscribeSTTService:
@@ -44,13 +94,11 @@ def _service(**settings) -> AWSTranscribeSTTService:
     )
 
 
-def _connected_service(**settings) -> AWSTranscribeSTTService:
-    service = _service(**settings)
-    service._websocket = object()
-    service._disconnect = AsyncMock()
-    service._connect = AsyncMock()
-    service.push_error = AsyncMock()
-    return service
+async def _language_params(monkeypatch, **settings) -> dict:
+    """The language parameters the service connects with."""
+    aws = FakeAWS(monkeypatch)
+    await run_test(_service(**settings), frames_to_send=[])
+    return aws.connections[0]
 
 
 def _query(url: str) -> list[tuple[str, str]]:
@@ -60,7 +108,7 @@ def _query(url: str) -> list[tuple[str, str]]:
 def test_presigned_url_identifies_language_among_options():
     url = get_presigned_url(
         region="us-east-1",
-        credentials=_CREDENTIALS,
+        credentials=CREDENTIALS,
         identify_language=True,
         language_options=["en-US", "es-US"],
         preferred_language="es-US",
@@ -77,7 +125,7 @@ def test_presigned_url_identifies_language_among_options():
 def test_presigned_url_keeps_signed_parameters_in_name_order():
     url = get_presigned_url(
         region="us-east-1",
-        credentials=_CREDENTIALS,
+        credentials=CREDENTIALS,
         identify_multiple_languages=True,
         language_options=["en-US", "es-US"],
         preferred_language="en-US",
@@ -89,10 +137,9 @@ def test_presigned_url_keeps_signed_parameters_in_name_order():
     assert names == sorted(names)
 
 
-def test_configured_language_is_sent_without_language_options():
-    service = _service(language=Language.ES)
-
-    assert service._language_params() == {"language_code": "es-ES"}
+@pytest.mark.asyncio
+async def test_configured_language_is_sent_without_language_options(monkeypatch):
+    assert await _language_params(monkeypatch, language=Language.ES) == {"language_code": "es-ES"}
 
 
 @pytest.mark.parametrize(
@@ -132,10 +179,9 @@ def test_configured_language_is_sent_without_language_options():
         ),
     ],
 )
-def test_language_options_replace_the_configured_language(settings, expected):
-    service = _service(language=Language.DE, **settings)
-
-    assert service._language_params() == expected
+@pytest.mark.asyncio
+async def test_language_options_replace_the_configured_language(monkeypatch, settings, expected):
+    assert await _language_params(monkeypatch, language=Language.DE, **settings) == expected
 
 
 @pytest.mark.parametrize(
@@ -156,73 +202,95 @@ def test_conflicting_settings_fail_at_construction(settings, match):
         _service(**settings)
 
 
-def test_preferred_language_matches_options_by_aws_code():
+@pytest.mark.asyncio
+async def test_preferred_language_matches_options_by_aws_code(monkeypatch):
     # The listed Language.EN and the preferred Language.EN_US are both en-US to AWS.
-    service = _service(
-        language_options=[Language.EN, Language.ES], preferred_language=Language.EN_US
+    params = await _language_params(
+        monkeypatch,
+        language_options=[Language.EN, Language.ES],
+        preferred_language=Language.EN_US,
     )
 
-    assert service._language_params()["preferred_language"] == "en-US"
+    assert params["preferred_language"] == "en-US"
 
 
 @pytest.mark.asyncio
-async def test_runtime_update_turns_language_identification_on_and_reconnects():
-    service = _connected_service()
+async def test_runtime_update_turns_language_identification_on_and_reconnects(monkeypatch):
+    aws = FakeAWS(monkeypatch)
+    service = _service()
 
-    changed = await service._update_settings(
-        Settings(language_options=[Language.EN, Language.ES], preferred_language=Language.ES)
+    await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(
+                delta=Settings(
+                    language_options=[Language.EN, Language.ES], preferred_language=Language.ES
+                )
+            )
+        ],
     )
 
-    assert changed.keys() == {"language_options", "preferred_language"}
-    service._disconnect.assert_awaited_once()
-    service._connect.assert_awaited_once()
-    assert service._language_params()["language_options"] == ["en-US", "es-ES"]
+    assert len(aws.connections) == 2
+    assert aws.connections[1]["language_options"] == ["en-US", "es-ES"]
+    assert aws.connections[1]["preferred_language"] == "es-ES"
 
 
 @pytest.mark.asyncio
-async def test_runtime_update_is_checked_against_the_settings_it_joins():
-    service = _connected_service(language_options=[Language.EN, Language.ES])
+async def test_runtime_update_is_checked_against_the_settings_it_joins(monkeypatch):
+    aws = FakeAWS(monkeypatch)
+    service = _service(language_options=[Language.EN, Language.ES])
 
-    changed = await service._update_settings(Settings(preferred_language=Language.ES))
+    await run_test(
+        service,
+        frames_to_send=[STTUpdateSettingsFrame(delta=Settings(preferred_language=Language.ES))],
+    )
 
-    assert changed.keys() == {"preferred_language"}
-    assert service._language_params()["preferred_language"] == "es-ES"
+    assert service.settings.preferred_language == Language.ES
+    assert aws.connections[-1]["preferred_language"] == "es-ES"
 
 
 @pytest.mark.asyncio
-async def test_conflicting_runtime_update_is_rejected_whole():
-    service = _connected_service(
-        language_options=[Language.EN, Language.ES], preferred_language=Language.ES
-    )
+async def test_conflicting_runtime_update_is_rejected_whole(monkeypatch):
+    aws = FakeAWS(monkeypatch)
+    service = _service(language_options=[Language.EN, Language.ES], preferred_language=Language.ES)
 
     # Dropping the options while the preferred language is still set conflicts,
     # so the stability change in the same delta is not applied either.
-    changed = await service._update_settings(
-        Settings(language_options=None, partial_results_stability="low")
+    _, up = await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(
+                delta=Settings(language_options=None, partial_results_stability="low")
+            )
+        ],
     )
 
-    assert changed == {}
-    service._disconnect.assert_not_awaited()
-    service._connect.assert_not_awaited()
-    service.push_error.assert_awaited_once()
-    assert "preferred_language requires" in service.push_error.await_args.args[0]
-    assert service.push_error.await_args.kwargs["category"] is ErrorCategory.APPLICATION
-    assert service._settings.language_options == [Language.EN, Language.ES]
-    assert service._settings.partial_results_stability == "high"
+    assert len(aws.connections) == 1
+    errors = [frame for frame in up if isinstance(frame, ErrorFrame)]
+    assert len(errors) == 1
+    assert "preferred_language requires" in errors[0].error
+    assert errors[0].category is ErrorCategory.APPLICATION
+    assert service.settings.language_options == [Language.EN, Language.ES]
+    assert service.settings.partial_results_stability == "high"
 
 
 @pytest.mark.asyncio
-async def test_runtime_update_turns_language_identification_off():
-    service = _connected_service(
+async def test_runtime_update_turns_language_identification_off(monkeypatch):
+    aws = FakeAWS(monkeypatch)
+    service = _service(
         language=Language.FR,
         language_options=[Language.EN, Language.ES],
         preferred_language=Language.ES,
     )
 
-    await service._update_settings(Settings(language_options=None, preferred_language=None))
+    await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(delta=Settings(language_options=None, preferred_language=None))
+        ],
+    )
 
-    service._connect.assert_awaited_once()
-    assert service._language_params() == {"language_code": "fr-FR"}
+    assert aws.connections[1:] == [{"language_code": "fr-FR"}]
 
 
 def _result(transcript: str, is_partial: bool, language_code: str | None) -> dict:
@@ -233,22 +301,14 @@ def _result(transcript: str, is_partial: bool, language_code: str | None) -> dic
 
 
 async def _transcription_frames(service, payloads, monkeypatch):
-    pushed = []
+    FakeAWS(monkeypatch, replies=payloads)
+    audio = InputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
 
-    async def fake_push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    monkeypatch.setattr(
-        aws_stt, "decode_event", lambda message: ({":message-type": "event"}, message)
-    )
-    service.push_frame = fake_push_frame
-    service._websocket = _FakeWebsocket(payloads)
-
-    await service._receive_messages()
+    down, _ = await run_test(service, frames_to_send=[audio, SleepFrame(sleep=0.1)])
 
     return [
         frame
-        for frame in pushed
+        for frame in down
         if isinstance(frame, (InterimTranscriptionFrame, TranscriptionFrame))
     ]
 
