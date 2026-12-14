@@ -6,20 +6,87 @@
 
 """Tests for SmallestSTTService's Pulse 2.0 model support."""
 
-from unittest.mock import AsyncMock
+import asyncio
+import json
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from websockets.protocol import State
 
-from pipecat.frames.frames import TranscriptionFrame, TranscriptionSpeaker
+from pipecat.frames.frames import (
+    ErrorFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+    TranscriptionSpeaker,
+    UserAudioRawFrame,
+)
 from pipecat.services.smallest.stt import SmallestSTTModel, SmallestSTTService
 from pipecat.services.stt_service import STTSettings
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+
+
+class FakeWebsocket:
+    """A Smallest connection that records what is sent and replies once audio arrives.
+
+    The iterator parks until ``close()``, so the receive loop never reconnects
+    on its own.
+    """
+
+    def __init__(self, url: str, replies: list[dict]):
+        self.query = parse_qs(urlparse(url).query)
+        self.state = State.OPEN
+        self.sent: list[str | bytes] = []
+        self._replies = replies
+        self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def send(self, message: str | bytes):
+        self.sent.append(message)
+        if isinstance(message, bytes):
+            for reply in self._replies:
+                self._incoming.put_nowait(json.dumps(reply))
+            self._replies = []
+
+    async def ping(self):
+        pass
+
+    async def close(self):
+        self.state = State.CLOSED
+        self._incoming.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        message = await self._incoming.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+
+def _patch_server(monkeypatch, replies: list[dict] | None = None) -> list[FakeWebsocket]:
+    """Answer each connection with a fake socket, returning the sockets opened."""
+    connections: list[FakeWebsocket] = []
+
+    async def fake_websocket_connect(url, **kwargs):
+        connections.append(FakeWebsocket(url, list(replies or [])))
+        return connections[-1]
+
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
+    )
+    return connections
+
+
+def _audio(user_id: str = "") -> UserAudioRawFrame:
+    return UserAudioRawFrame(
+        audio=b"\x00" * 320, sample_rate=16000, num_channels=1, user_id=user_id
+    )
 
 
 def test_default_model_is_pulse():
     service = SmallestSTTService(api_key="test-key")
-    assert service._settings.model == SmallestSTTModel.PULSE.value
+    assert service.settings.model == SmallestSTTModel.PULSE.value
 
 
 def test_pulse_2_defaults_to_english():
@@ -27,7 +94,7 @@ def test_pulse_2_defaults_to_english():
         api_key="test-key",
         settings=SmallestSTTService.Settings(model=SmallestSTTModel.PULSE_2.value),
     )
-    assert service._settings.language == "en"
+    assert service.settings.language == "en"
 
 
 def test_pulse_2_accepts_regional_english_string():
@@ -37,7 +104,7 @@ def test_pulse_2_accepts_regional_english_string():
             model=SmallestSTTModel.PULSE_2.value, language="en-US"
         ),
     )
-    assert service._settings.language == "en"
+    assert service.settings.language == "en"
 
 
 def test_pulse_2_rejects_non_english_language_at_construction():
@@ -56,126 +123,125 @@ def test_pulse_rejects_english_only_restriction_does_not_apply():
         api_key="test-key",
         settings=SmallestSTTService.Settings(language=Language.HI),
     )
-    assert service._settings.language == "hi"
+    assert service.settings.language == "hi"
 
 
 @pytest.mark.asyncio
-async def test_switching_to_pulse_2_with_non_english_language_raises():
+async def test_switching_to_pulse_2_with_non_english_language_raises(monkeypatch):
+    connections = _patch_server(monkeypatch)
     service = SmallestSTTService(api_key="test-key")
 
-    with pytest.raises(ValueError, match="English-only"):
-        await service._update_settings(
-            STTSettings(model=SmallestSTTModel.PULSE_2.value, language=Language.HI)
-        )
-
-
-@pytest.mark.asyncio
-async def test_switching_to_pulse_2_with_regional_english_string_succeeds():
-    service = SmallestSTTService(api_key="test-key")
-    service._disconnect = AsyncMock()
-    service._connect = AsyncMock()
-
-    await service._update_settings(
-        STTSettings(model=SmallestSTTModel.PULSE_2.value, language="en-US")
+    _, up = await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(
+                delta=STTSettings(model=SmallestSTTModel.PULSE_2.value, language=Language.HI)
+            )
+        ],
     )
-    assert service._settings.model == SmallestSTTModel.PULSE_2.value
+
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert len(errors) == 1
+    assert "English-only" in errors[0].error
+    assert service.settings.model == SmallestSTTModel.PULSE.value
+    assert len(connections) == 1
+
+
+@pytest.mark.asyncio
+async def test_switching_to_pulse_2_with_regional_english_string_succeeds(monkeypatch):
+    connections = _patch_server(monkeypatch)
+    service = SmallestSTTService(api_key="test-key")
+
+    await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(
+                delta=STTSettings(model=SmallestSTTModel.PULSE_2.value, language="en-US")
+            )
+        ],
+    )
+
+    assert service.settings.model == SmallestSTTModel.PULSE_2.value
+    assert len(connections) == 2
+    assert connections[-1].query["model"] == [SmallestSTTModel.PULSE_2.value]
+    assert connections[-1].query["language"] == ["en"]
 
 
 def test_emotion_and_gender_detection_default_on():
     service = SmallestSTTService(api_key="test-key")
-    assert service._settings.emotion_detection is True
-    assert service._settings.gender_detection is True
+    assert service.settings.emotion_detection is True
+    assert service.settings.gender_detection is True
 
 
 def test_eou_timeout_ms_defaults_unset():
     service = SmallestSTTService(api_key="test-key")
-    assert service._settings.eou_timeout_ms is None
+    assert service.settings.eou_timeout_ms is None
 
 
 @pytest.mark.asyncio
-async def test_eou_timeout_ms_omitted_from_url_by_default():
-    service = SmallestSTTService(api_key="test-key")
-    service._websocket_connect = AsyncMock()
-    service._call_event_handler = AsyncMock()
+async def test_eou_timeout_ms_omitted_from_url_by_default(monkeypatch):
+    connections = _patch_server(monkeypatch)
 
-    await service._connect_websocket()
+    await run_test(SmallestSTTService(api_key="test-key"), frames_to_send=[])
 
-    url = service._websocket_connect.call_args.args[0]
-    assert "eou_timeout_ms" not in url
+    assert "eou_timeout_ms" not in connections[0].query
 
 
 @pytest.mark.asyncio
-async def test_eou_timeout_ms_included_in_url_when_set():
+async def test_eou_timeout_ms_included_in_url_when_set(monkeypatch):
+    connections = _patch_server(monkeypatch)
     service = SmallestSTTService(
         api_key="test-key",
         settings=SmallestSTTService.Settings(eou_timeout_ms=300),
     )
-    service._websocket_connect = AsyncMock()
-    service._call_event_handler = AsyncMock()
 
-    await service._connect_websocket()
+    await run_test(service, frames_to_send=[])
 
-    url = service._websocket_connect.call_args.args[0]
-    assert "eou_timeout_ms=300" in url
-
-
-async def _connect_query(service: SmallestSTTService) -> dict[str, list[str]]:
-    """Return the query the service connects with, without opening a socket."""
-    urls = []
-
-    async def fake_websocket_connect(url, **kwargs):
-        urls.append(url)
-        raise ConnectionError("not connecting in tests")
-
-    service._websocket_connect = fake_websocket_connect
-    service.push_error = AsyncMock()
-    service._call_event_handler = AsyncMock()
-    service._sample_rate = 16000
-    await service._connect_websocket()
-    return parse_qs(urlparse(urls[0]).query)
+    assert connections[0].query["eou_timeout_ms"] == ["300"]
 
 
 @pytest.mark.asyncio
-async def test_diarize_requests_word_timestamps():
+async def test_diarize_requests_word_timestamps(monkeypatch):
+    connections = _patch_server(monkeypatch)
     service = SmallestSTTService(
         api_key="test-key",
         settings=SmallestSTTService.Settings(diarize=True, speaker_format="{speaker}: {text}"),
     )
 
-    query = await _connect_query(service)
+    await run_test(service, frames_to_send=[])
 
+    query = connections[0].query
     assert query["diarize"] == ["true"]
     assert query["word_timestamps"] == ["true"]
     assert "speaker_format" not in query
 
 
 @pytest.mark.asyncio
-async def test_diarized_final_emits_one_frame_per_speaker_run():
+async def test_diarized_final_emits_one_frame_per_speaker_run(monkeypatch):
+    _patch_server(
+        monkeypatch,
+        replies=[
+            {
+                "transcript": "Hello, there. Hi.",
+                "is_final": True,
+                "words": [
+                    {"word": "Hello,", "speaker": 0},
+                    {"word": "there.", "speaker": 0},
+                    {"word": "Hi.", "speaker": 1},
+                ],
+            }
+        ],
+    )
     service = SmallestSTTService(
         api_key="test-key",
         settings=SmallestSTTService.Settings(diarize=True, speaker_format="{speaker}: {text}"),
     )
-    service._user_id = "session-user"
-    pushed = []
 
-    async def fake_push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    service.push_frame = fake_push_frame
-
-    await service._process_response(
-        {
-            "transcript": "Hello, there. Hi.",
-            "is_final": True,
-            "words": [
-                {"word": "Hello,", "speaker": 0},
-                {"word": "there.", "speaker": 0},
-                {"word": "Hi.", "speaker": 1},
-            ],
-        }
+    down, _ = await run_test(
+        service, frames_to_send=[_audio("session-user"), SleepFrame(sleep=0.2)]
     )
 
-    frames = [f for f in pushed if isinstance(f, TranscriptionFrame)]
+    frames = [f for f in down if isinstance(f, TranscriptionFrame)]
     assert [(f.speaker, f.text) for f in frames] == [
         (TranscriptionSpeaker("0", 1), "0: Hello, there."),
         (TranscriptionSpeaker("1", 2), "1: Hi."),
@@ -184,14 +250,18 @@ async def test_diarized_final_emits_one_frame_per_speaker_run():
 
 
 @pytest.mark.asyncio
-async def test_speaker_format_update_does_not_reconnect():
+async def test_speaker_format_update_does_not_reconnect(monkeypatch):
+    connections = _patch_server(monkeypatch)
     service = SmallestSTTService(api_key="test-key")
-    service._disconnect = AsyncMock()
-    service._connect = AsyncMock()
 
-    changed = await service._update_settings(
-        SmallestSTTService.Settings(speaker_format="{speaker}: {text}")
+    await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(
+                delta=SmallestSTTService.Settings(speaker_format="{speaker}: {text}")
+            )
+        ],
     )
 
-    assert "speaker_format" in changed
-    service._disconnect.assert_not_awaited()
+    assert service.settings.speaker_format == "{speaker}: {text}"
+    assert len(connections) == 1

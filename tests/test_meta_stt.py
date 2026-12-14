@@ -6,83 +6,138 @@
 
 """Tests for the Meta streaming STT service handshake and event handling."""
 
+import asyncio
 import json
-from unittest.mock import AsyncMock
 
 import pytest
 from websockets.protocol import State
 
 from pipecat import version as pipecat_version
-from pipecat.frames.frames import InputAudioRawFrame, InterimTranscriptionFrame, TranscriptionFrame
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.frames.frames import (
+    ErrorFrame,
+    Frame,
+    InputAudioRawFrame,
+    InterimTranscriptionFrame,
+    MetricsFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+    UserAudioRawFrame,
+)
+from pipecat.metrics.metrics import STTUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.meta.stt import MetaSTTService
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
 
-class _FakeWebsocket:
-    """A websocket that replays server messages and records what was sent."""
+class FakeWebsocket:
+    """A Meta connection that acknowledges the handshake and records what is sent.
 
-    def __init__(self, messages=None, *, ack=None, state=State.OPEN):
-        self._messages = messages or []
-        self._ack = json.dumps({"sessionId": "stream-123"} if ack is None else ack)
-        self.state = state
-        self.sent = []
+    The server messages it was given are delivered once audio arrives, and the
+    iterator then parks until ``close()``, so the receive loop never reconnects
+    on its own.
+    """
+
+    def __init__(self, messages: list[str], ack: dict, connect_kwargs: dict):
+        self.state = State.OPEN
+        self.sent: list[str | bytes] = []
         self.closed = False
-        self.connect_kwargs = {}
+        self.connect_kwargs = connect_kwargs
+        self._messages = messages
+        self._ack = json.dumps(ack)
+        self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
 
-    async def send(self, payload):
+    async def send(self, payload: str | bytes):
         self.sent.append(payload)
+        if isinstance(payload, bytes):
+            for message in self._messages:
+                self._incoming.put_nowait(message)
+            self._messages = []
 
-    async def recv(self):
+    async def recv(self) -> str:
         return self._ack
+
+    async def ping(self):
+        pass
 
     async def close(self):
         self.closed = True
         self.state = State.CLOSED
+        self._incoming.put_nowait(None)
 
     def __aiter__(self):
-        return self._iter_messages()
+        return self
 
-    async def _iter_messages(self):
-        for message in self._messages:
-            yield message
+    async def __anext__(self) -> str:
+        message = await self._incoming.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+    def handshake(self) -> dict:
+        return json.loads(self.sent[0])
+
+    def audio(self) -> bytes:
+        return b"".join(chunk for chunk in self.sent if isinstance(chunk, bytes))
 
 
-def _patch_connect(monkeypatch, websocket: _FakeWebsocket) -> _FakeWebsocket:
+def _patch_server(
+    monkeypatch, messages: list[str] | None = None, *, ack: dict | None = None
+) -> list[FakeWebsocket]:
+    """Answer each connection with a fake socket, returning the sockets opened."""
+    connections: list[FakeWebsocket] = []
+
     async def fake_websocket_connect(*args, **kwargs):
-        websocket.connect_kwargs = kwargs
-        return websocket
+        connections.append(
+            FakeWebsocket(
+                list(messages or []), {"sessionId": "stream-123"} if ack is None else ack, kwargs
+            )
+        )
+        return connections[-1]
 
     monkeypatch.setattr(
         "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
     )
-    return websocket
+    return connections
 
 
-def _service(sample_rate: int = 16000, **kwargs) -> MetaSTTService:
-    service = MetaSTTService(api_key="test-key", **kwargs)
-    # sample_rate is normally set from StartFrame, which these tests skip.
-    service._sample_rate = sample_rate
-    return service
+async def _run(
+    service: MetaSTTService,
+    frames: list[Frame],
+    *,
+    sample_rate: int = 16000,
+    usage_metrics: bool = False,
+):
+    return await run_test(
+        service,
+        frames_to_send=frames,
+        pipeline_params=PipelineParams(
+            audio_in_sample_rate=sample_rate,
+            enable_metrics=usage_metrics,
+            enable_usage_metrics=usage_metrics,
+        ),
+    )
 
 
-def _handshake(websocket: _FakeWebsocket) -> dict:
-    return json.loads(websocket.sent[0])
+async def _transcribe(service: MetaSTTService, **kwargs) -> list[Frame]:
+    """Send audio so the server replies, and return the frames the service pushed."""
+    audio = UserAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
+    down, _ = await _run(service, [audio, SleepFrame(sleep=0.2)], **kwargs)
+    return [f for f in down if not isinstance(f, UserAudioRawFrame)]
 
 
-async def _connected(monkeypatch, sample_rate: int = 16000, **kwargs):
-    websocket = _patch_connect(monkeypatch, _FakeWebsocket())
-    service = _service(sample_rate, **kwargs)
-    await service._connect_websocket()
-    return service, websocket
+def _transcriptions(frames: list[Frame]) -> list[Frame]:
+    return [f for f in frames if isinstance(f, (InterimTranscriptionFrame, TranscriptionFrame))]
 
 
 @pytest.mark.asyncio
 async def test_handshake_carries_credential_and_session_config(monkeypatch):
-    service, websocket = await _connected(monkeypatch)
+    connections = _patch_server(monkeypatch)
 
-    handshake = _handshake(websocket)
+    await _run(MetaSTTService(api_key="test-key"), [])
+
+    handshake = connections[0].handshake()
     assert handshake["authorization"]["accessToken"] == "Bearer test-key"
     assert handshake["model"] == "muse-voice-transcribe-1.0"
     assert handshake["mode"] == "ENDPOINTING"
@@ -93,27 +148,35 @@ async def test_handshake_carries_credential_and_session_config(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_connect_identifies_the_pipecat_integration(monkeypatch):
-    _, websocket = await _connected(monkeypatch)
+    connections = _patch_server(monkeypatch)
 
-    user_agent = websocket.connect_kwargs["additional_headers"]["User-Agent"]
+    await _run(MetaSTTService(api_key="test-key"), [])
+
+    user_agent = connections[0].connect_kwargs["additional_headers"]["User-Agent"]
     assert user_agent == f"Meta/1.0 (integration=Pipecat/{pipecat_version()})"
 
 
 @pytest.mark.asyncio
 async def test_handshake_language_bias_replaces_the_single_language(monkeypatch):
-    _, websocket = await _connected(
-        monkeypatch,
+    connections = _patch_server(monkeypatch)
+    service = MetaSTTService(
+        api_key="test-key",
         settings=MetaSTTService.Settings(language_bias=[Language.EN, Language.FR]),
     )
 
-    assert _handshake(websocket)["languageBias"] == ["English", "French"]
+    await _run(service, [])
+
+    assert connections[0].handshake()["languageBias"] == ["English", "French"]
 
 
 @pytest.mark.asyncio
 async def test_handshake_omits_language_bias_when_language_is_unset(monkeypatch):
-    _, websocket = await _connected(monkeypatch, settings=MetaSTTService.Settings(language=None))
+    connections = _patch_server(monkeypatch)
+    service = MetaSTTService(api_key="test-key", settings=MetaSTTService.Settings(language=None))
 
-    assert "languageBias" not in _handshake(websocket)
+    await _run(service, [])
+
+    assert "languageBias" not in connections[0].handshake()
 
 
 @pytest.mark.asyncio
@@ -122,63 +185,67 @@ async def test_handshake_omits_language_bias_when_language_is_unset(monkeypatch)
     [(16000, "PCM_16KHZ"), (24000, "PCM_24KHZ"), (8000, "PCM_16KHZ")],
 )
 async def test_audio_encoding_follows_the_pipeline_sample_rate(monkeypatch, sample_rate, encoding):
-    _, websocket = await _connected(monkeypatch, sample_rate)
+    connections = _patch_server(monkeypatch)
 
-    assert _handshake(websocket)["audioEncoding"] == encoding
+    await _run(MetaSTTService(api_key="test-key"), [], sample_rate=sample_rate)
+
+    assert connections[0].handshake()["audioEncoding"] == encoding
 
 
 @pytest.mark.asyncio
 async def test_off_rate_audio_is_resampled_before_it_is_sent(monkeypatch):
-    service, websocket = await _connected(monkeypatch, 8000)
+    connections = _patch_server(monkeypatch)
+    frames = [
+        InputAudioRawFrame(audio=b"\x00" * 1600, sample_rate=8000, num_channels=1)
+        for _ in range(10)
+    ]
 
-    for _ in range(10):
-        frame = InputAudioRawFrame(audio=b"\x00" * 1600, sample_rate=8000, num_channels=1)
-        await service.process_audio_frame(frame, FrameDirection.DOWNSTREAM)
+    await _run(MetaSTTService(api_key="test-key"), frames, sample_rate=8000)
 
-    audio_sent = b"".join(chunk for chunk in websocket.sent if isinstance(chunk, bytes))
     # 8 kHz in, 16 kHz out: twice the bytes, less what the resampler still holds.
-    assert 0.9 < len(audio_sent) / (2 * 10 * 1600) <= 1.0
+    assert 0.9 < len(connections[0].audio()) / (2 * 10 * 1600) <= 1.0
 
 
 @pytest.mark.asyncio
 async def test_native_rate_audio_is_sent_unchanged(monkeypatch):
-    service, websocket = await _connected(monkeypatch, 24000)
+    connections = _patch_server(monkeypatch)
+    frame = InputAudioRawFrame(audio=b"\x01" * 480, sample_rate=24000, num_channels=1)
 
-    async for _ in service.run_stt(b"\x01" * 480):
-        pass
+    await _run(MetaSTTService(api_key="test-key"), [frame], sample_rate=24000)
 
-    assert websocket.sent[-1] == b"\x01" * 480
+    assert connections[0].audio() == b"\x01" * 480
 
 
 @pytest.mark.asyncio
 async def test_accepted_handshake_readies_the_session(monkeypatch):
-    service, _ = await _connected(monkeypatch)
+    connections = _patch_server(monkeypatch)
+    frame = InputAudioRawFrame(audio=b"\x01" * 320, sample_rate=16000, num_channels=1)
 
-    assert service._session_ready.is_set()
-    assert service._session_id == "stream-123"
+    _, up = await _run(MetaSTTService(api_key="test-key"), [frame])
+
+    assert connections[0].audio() == b"\x01" * 320
+    assert not [f for f in up if isinstance(f, ErrorFrame)]
 
 
 @pytest.mark.asyncio
 async def test_rejected_handshake_makes_the_service_unusable(monkeypatch):
-    websocket = _patch_connect(
-        monkeypatch, _FakeWebsocket(ack={"type": "error", "message": "invalid credential"})
-    )
-    service = _service()
-    errors = []
-    service.push_frame = AsyncMock(side_effect=lambda frame, *a, **kw: errors.append(frame))
+    connections = _patch_server(monkeypatch, ack={"type": "error", "message": "invalid credential"})
+    service = MetaSTTService(api_key="test-key")
+    frame = InputAudioRawFrame(audio=b"\x01" * 320, sample_rate=16000, num_channels=1)
 
-    await service._connect_websocket()
+    _, up = await _run(service, [frame])
 
-    assert service._websocket is None
-    assert websocket.closed
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert connections[0].closed
+    assert connections[0].audio() == b""
     assert not service.is_usable
     assert errors[0].category == ErrorCategory.AUTHENTICATION
 
 
 @pytest.mark.asyncio
 async def test_endpointing_turn_emits_interims_then_the_completed_transcript(monkeypatch):
-    service = _service()
-    service._websocket = _FakeWebsocket(
+    _patch_server(
+        monkeypatch,
         [
             json.dumps({"type": "speechStart", "turnId": 1, "audioProcessedMs": 100}),
             json.dumps({"type": "transcript", "transcript": "what is the", "final": False}),
@@ -192,13 +259,10 @@ async def test_endpointing_turn_emits_interims_then_the_completed_transcript(mon
                     "audioProcessedMs": 900,
                 }
             ),
-        ]
+        ],
     )
-    frames = []
-    monkeypatch.setattr(service, "push_frame", AsyncMock(side_effect=lambda f: frames.append(f)))
-    monkeypatch.setattr(service, "emit_stt_usage_metrics", AsyncMock())
 
-    await service._receive_messages()
+    frames = _transcriptions(await _transcribe(MetaSTTService(api_key="test-key")))
 
     assert [type(frame) for frame in frames] == [
         InterimTranscriptionFrame,
@@ -212,76 +276,73 @@ async def test_endpointing_turn_emits_interims_then_the_completed_transcript(mon
 
 @pytest.mark.asyncio
 async def test_final_transcript_is_interim_until_the_turn_completes(monkeypatch):
-    service = _service()
-    service._websocket = _FakeWebsocket(
-        [json.dumps({"type": "transcript", "transcript": "Berlin.", "final": True})]
+    _patch_server(
+        monkeypatch, [json.dumps({"type": "transcript", "transcript": "Berlin.", "final": True})]
     )
-    frames = []
-    monkeypatch.setattr(service, "push_frame", AsyncMock(side_effect=lambda f: frames.append(f)))
 
-    await service._receive_messages()
+    frames = _transcriptions(await _transcribe(MetaSTTService(api_key="test-key")))
 
     assert [type(frame) for frame in frames] == [InterimTranscriptionFrame]
 
 
 @pytest.mark.asyncio
 async def test_final_transcript_ends_the_turn_in_push_to_talk(monkeypatch):
-    service = _service(settings=MetaSTTService.Settings(mode="PUSH_TO_TALK"))
-    service._websocket = _FakeWebsocket(
-        [json.dumps({"type": "transcript", "transcript": "Berlin.", "final": True})]
+    _patch_server(
+        monkeypatch, [json.dumps({"type": "transcript", "transcript": "Berlin.", "final": True})]
     )
-    frames = []
-    monkeypatch.setattr(service, "push_frame", AsyncMock(side_effect=lambda f: frames.append(f)))
-    monkeypatch.setattr(service, "emit_stt_usage_metrics", AsyncMock())
+    service = MetaSTTService(
+        api_key="test-key", settings=MetaSTTService.Settings(mode="PUSH_TO_TALK")
+    )
 
-    await service._receive_messages()
+    frames = _transcriptions(await _transcribe(service))
 
     assert [type(frame) for frame in frames] == [TranscriptionFrame]
 
 
 @pytest.mark.asyncio
 async def test_usage_is_reported_before_the_transcription_frame(monkeypatch):
-    service = _service()
-    service._websocket = _FakeWebsocket(
-        [json.dumps({"type": "speechComplete", "turnId": 1, "transcript": "Berlin."})]
-    )
-    events = []
-    monkeypatch.setattr(
-        service, "push_frame", AsyncMock(side_effect=lambda f: events.append(type(f).__name__))
-    )
-    monkeypatch.setattr(
-        service, "emit_stt_usage_metrics", AsyncMock(side_effect=lambda: events.append("usage"))
+    _patch_server(
+        monkeypatch, [json.dumps({"type": "speechComplete", "turnId": 1, "transcript": "Berlin."})]
     )
 
-    await service._receive_messages()
+    frames = await _transcribe(MetaSTTService(api_key="test-key"), usage_metrics=True)
 
-    assert events == ["usage", "TranscriptionFrame"]
+    events = [
+        "usage" if isinstance(f, MetricsFrame) else "transcription"
+        for f in frames
+        if isinstance(f, TranscriptionFrame)
+        or (isinstance(f, MetricsFrame) and any(isinstance(d, STTUsageMetricsData) for d in f.data))
+    ]
+    assert events[:2] == ["usage", "transcription"]
 
 
 @pytest.mark.asyncio
 async def test_error_event_is_reported(monkeypatch):
-    service = _service()
-    service._websocket = _FakeWebsocket(
-        [json.dumps({"type": "error", "message": "backend failure", "sessionId": "stream-123"})]
+    _patch_server(
+        monkeypatch,
+        [json.dumps({"type": "error", "message": "backend failure", "sessionId": "stream-123"})],
     )
-    push_error = AsyncMock()
-    monkeypatch.setattr(service, "push_error", push_error)
+    audio = UserAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
 
-    await service._receive_messages()
+    _, up = await _run(MetaSTTService(api_key="test-key"), [audio, SleepFrame(sleep=0.2)])
 
-    assert "backend failure" in push_error.await_args.kwargs["error_msg"]
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert len(errors) == 1
+    assert "backend failure" in errors[0].error
 
 
 @pytest.mark.asyncio
 async def test_settings_change_reconnects(monkeypatch):
-    service = _service()
-    reconnect = AsyncMock()
-    monkeypatch.setattr(service, "_request_reconnect", reconnect)
+    connections = _patch_server(monkeypatch)
+    service = MetaSTTService(api_key="test-key")
 
-    await service._update_settings(MetaSTTService.Settings(keywords=["Pipecat"]))
+    await _run(
+        service, [STTUpdateSettingsFrame(delta=MetaSTTService.Settings(keywords=["Pipecat"]))]
+    )
 
-    assert service._settings.keywords == ["Pipecat"]
-    reconnect.assert_awaited_once()
+    assert service.settings.keywords == ["Pipecat"]
+    assert len(connections) == 2
+    assert connections[1].handshake()["keywords"] == ["Pipecat"]
 
 
 def _diarized_turn(turn_id: int, label: str, transcript: str) -> list[str]:
@@ -295,28 +356,22 @@ def _diarized_turn(turn_id: int, label: str, transcript: str) -> list[str]:
     ]
 
 
-def _final_frames(monkeypatch, service) -> list[TranscriptionFrame]:
-    frames = []
-    monkeypatch.setattr(service, "push_frame", AsyncMock(side_effect=lambda f: frames.append(f)))
-    monkeypatch.setattr(service, "emit_stt_usage_metrics", AsyncMock())
-    return frames
-
-
 @pytest.mark.asyncio
 async def test_diarized_turns_carry_their_speaker(monkeypatch):
-    service = _service(
-        settings=MetaSTTService.Settings(
-            mode="DIARIZATION", speaker_format="[Speaker {speaker_number}] {text}"
-        )
-    )
-    service._websocket = _FakeWebsocket(
+    _patch_server(
+        monkeypatch,
         _diarized_turn(0, "A", "My favorite fruit is the mango.")
         + _diarized_turn(1, "B", "Mine is the banana.")
-        + _diarized_turn(2, "A", "I take the train.")
+        + _diarized_turn(2, "A", "I take the train."),
     )
-    frames = _final_frames(monkeypatch, service)
+    service = MetaSTTService(
+        api_key="test-key",
+        settings=MetaSTTService.Settings(
+            mode="DIARIZATION", speaker_format="[Speaker {speaker_number}] {text}"
+        ),
+    )
 
-    await service._receive_messages()
+    frames = _transcriptions(await _transcribe(service))
 
     finals = [f for f in frames if isinstance(f, TranscriptionFrame)]
     assert [(f.speaker.label, f.speaker.number, f.text) for f in finals] == [
@@ -329,8 +384,8 @@ async def test_diarized_turns_carry_their_speaker(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_speaker_belongs_to_the_turn_open_when_it_arrives(monkeypatch):
-    service = _service(settings=MetaSTTService.Settings(mode="DIARIZATION"))
-    service._websocket = _FakeWebsocket(
+    _patch_server(
+        monkeypatch,
         [
             json.dumps({"type": "speechStart", "turnId": 0}),
             json.dumps({"type": "speaker", "label": "A"}),
@@ -340,55 +395,60 @@ async def test_speaker_belongs_to_the_turn_open_when_it_arrives(monkeypatch):
             json.dumps({"type": "speechComplete", "turnId": 0, "transcript": "Hello."}),
             json.dumps({"type": "speaker", "label": "B"}),
             json.dumps({"type": "speechComplete", "turnId": 1, "transcript": "Hi."}),
-        ]
+        ],
     )
-    frames = _final_frames(monkeypatch, service)
+    service = MetaSTTService(
+        api_key="test-key", settings=MetaSTTService.Settings(mode="DIARIZATION")
+    )
 
-    await service._receive_messages()
+    frames = _transcriptions(await _transcribe(service))
 
     assert [(f.speaker.label, f.text) for f in frames] == [("A", "Hello."), ("B", "Hi.")]
 
 
 @pytest.mark.asyncio
 async def test_turn_with_several_speakers_is_not_labelled(monkeypatch):
-    service = _service(settings=MetaSTTService.Settings(mode="DIARIZATION"))
-    service._websocket = _FakeWebsocket(
+    _patch_server(
+        monkeypatch,
         [
             json.dumps({"type": "speechStart", "turnId": 0}),
             json.dumps({"type": "speaker", "label": "A"}),
             json.dumps({"type": "speaker", "label": "B"}),
             json.dumps({"type": "speechComplete", "turnId": 0, "transcript": "Hello. Hi."}),
-        ]
+        ],
     )
-    frames = _final_frames(monkeypatch, service)
+    service = MetaSTTService(
+        api_key="test-key", settings=MetaSTTService.Settings(mode="DIARIZATION")
+    )
 
-    await service._receive_messages()
+    [frame] = _transcriptions(await _transcribe(service))
 
-    [frame] = frames
     assert frame.speaker is None
     assert frame.text == "Hello. Hi."
 
 
 @pytest.mark.asyncio
 async def test_speaker_format_change_does_not_reconnect(monkeypatch):
-    service = _service()
-    reconnect = AsyncMock()
-    monkeypatch.setattr(service, "_request_reconnect", reconnect)
-
-    changed = await service._update_settings(
-        MetaSTTService.Settings(speaker_format="{speaker}: {text}")
+    connections = _patch_server(monkeypatch)
+    service = MetaSTTService(
+        api_key="test-key", settings=MetaSTTService.Settings(speaker_format="[{speaker}] {text}")
     )
 
-    assert "speaker_format" in changed
-    reconnect.assert_not_awaited()
-    assert "speaker_format" not in json.dumps(service._build_handshake())
+    await _run(
+        service,
+        [STTUpdateSettingsFrame(delta=MetaSTTService.Settings(speaker_format="{speaker}: {text}"))],
+    )
+
+    assert service.settings.speaker_format == "{speaker}: {text}"
+    assert len(connections) == 1
+    assert "speaker_format" not in connections[0].sent[0]
 
 
 @pytest.mark.asyncio
 async def test_disconnect_half_closes_the_input_stream(monkeypatch):
-    service, websocket = await _connected(monkeypatch)
+    connections = _patch_server(monkeypatch)
 
-    await service._disconnect()
+    await _run(MetaSTTService(api_key="test-key"), [])
 
-    assert json.loads(websocket.sent[-1]) == {"type": "endStream"}
-    assert websocket.closed
+    assert json.loads(connections[0].sent[-1]) == {"type": "endStream"}
+    assert connections[0].closed

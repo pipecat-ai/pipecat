@@ -6,25 +6,59 @@
 
 """Tests for AWS Transcribe speaker diarization."""
 
-from unittest.mock import AsyncMock
+import asyncio
 
 import pytest
+from websockets.protocol import State
 
-from pipecat.frames.frames import TranscriptionFrame, TranscriptionSpeaker
-from pipecat.services.aws import stt as aws_stt
+from pipecat.frames.frames import (
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+    TranscriptionSpeaker,
+    UserAudioRawFrame,
+)
 from pipecat.services.aws.stt import AWSTranscribeSTTService
+from pipecat.tests.utils import SleepFrame, run_test
 
 
-class _FakeWebsocket:
-    def __init__(self, messages):
-        self._messages = messages
+class FakeWebsocket:
+    """An AWS Transcribe connection that answers the first audio with ``replies``."""
 
-    def __aiter__(self):
-        return self._iter_messages()
+    def __init__(self, replies):
+        self.state = State.OPEN
+        self.replies = list(replies)
+        self.incoming = asyncio.Queue()
 
-    async def _iter_messages(self):
-        for message in self._messages:
+    async def send(self, message):
+        if isinstance(message, bytes):
+            for reply in self.replies:
+                self.incoming.put_nowait(reply)
+            self.replies = []
+
+    async def close(self):
+        self.state = State.CLOSED
+        self.incoming.put_nowait(None)
+
+    async def __aiter__(self):
+        while (message := await self.incoming.get()) is not None:
             yield message
+
+
+def _fake_aws(monkeypatch, replies=()) -> list[FakeWebsocket]:
+    """Connect the service to fake connections, returning the ones opened."""
+    connections = []
+
+    async def websocket_connect(url, **kwargs):
+        connections.append(FakeWebsocket(replies))
+        return connections[-1]
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", websocket_connect)
+    # The fake connection carries decoded payloads.
+    monkeypatch.setattr(
+        "pipecat.services.aws.stt.decode_event",
+        lambda message: ({":message-type": "event"}, message),
+    )
+    return connections
 
 
 def _service(**settings) -> AWSTranscribeSTTService:
@@ -58,26 +92,19 @@ def _punctuation(content: str) -> dict:
 
 
 async def _final_frames(service, payload, monkeypatch) -> list[TranscriptionFrame]:
-    pushed = []
-
-    async def fake_push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    monkeypatch.setattr(
-        aws_stt, "decode_event", lambda message: ({":message-type": "event"}, message)
+    _fake_aws(monkeypatch, replies=[payload])
+    audio = UserAudioRawFrame(
+        audio=b"\x00" * 320, sample_rate=16000, num_channels=1, user_id="session-user"
     )
-    service.push_frame = fake_push_frame
-    service._websocket = _FakeWebsocket([payload])
 
-    await service._receive_messages()
+    down, _ = await run_test(service, frames_to_send=[audio, SleepFrame(sleep=0.1)])
 
-    return [frame for frame in pushed if isinstance(frame, TranscriptionFrame)]
+    return [frame for frame in down if isinstance(frame, TranscriptionFrame)]
 
 
 @pytest.mark.asyncio
 async def test_diarized_final_result_emits_one_frame_per_speaker_run(monkeypatch):
     service = _service(show_speaker_label=True, speaker_format="{speaker}: {text}")
-    service._user_id = "session-user"
     payload = _final_result(
         "Hi there. Hello.",
         [
@@ -109,15 +136,18 @@ async def test_final_result_is_not_split_without_speaker_labels(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_speaker_format_update_does_not_reconnect():
+async def test_speaker_format_update_does_not_reconnect(monkeypatch):
+    connections = _fake_aws(monkeypatch)
     service = _service()
-    service._websocket = object()
-    service._disconnect = AsyncMock()
-    service._connect = AsyncMock()
 
-    changed = await service._update_settings(
-        AWSTranscribeSTTService.Settings(speaker_format="{speaker}: {text}")
+    await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(
+                delta=AWSTranscribeSTTService.Settings(speaker_format="{speaker}: {text}")
+            )
+        ],
     )
 
-    assert "speaker_format" in changed
-    service._disconnect.assert_not_awaited()
+    assert service.settings.speaker_format == "{speaker}: {text}"
+    assert len(connections) == 1

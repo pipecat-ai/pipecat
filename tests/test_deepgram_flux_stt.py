@@ -4,472 +4,719 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+"""Deepgram Flux STT against a fake Flux endpoint.
+
+The WebSocket service talks to a local fake Flux server and the SageMaker one
+to a fake BiDi session. Each test runs the service in a pipeline, plays the
+endpoint's side of the Flux protocol and checks the frames the service pushes
+and the messages it sends.
+"""
+
 import asyncio
 import dataclasses
-import unittest
+import json
+import time
+from contextlib import asynccontextmanager, contextmanager
+from http import HTTPStatus
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from websockets.datastructures import Headers
-from websockets.exceptions import InvalidStatus
-from websockets.http11 import Response
+from loguru import logger
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from pipecat.frames.frames import (
+    DataFrame,
+    EndFrame,
+    ErrorFrame,
+    Frame,
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
-from pipecat.services.deepgram.flux.stt_base import (
-    DeepgramFluxSTTBase,
-    DeepgramFluxSTTSettings,
-    FluxConnectionNotConfirmedError,
-    FluxFatalError,
-)
-from pipecat.services.stt_service import STTService
+from pipecat.services.deepgram.flux.stt_base import DeepgramFluxSTTSettings, FluxFatalError
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import (
     EagerUserTurnStrategies,
     ExternalUserTurnStrategies,
 )
 from pipecat.utils.errors import ErrorCategory
+from pipecat.workers.runner import WorkerRunner
 
 pytest.importorskip("aws_sdk_sagemaker_runtime_http2")
+
+from aws_sdk_sagemaker_runtime_http2.models import (  # noqa: E402
+    ResponsePayloadPart,
+    ResponseStreamEventPayloadPart,
+)
 
 from pipecat.services.deepgram.flux.sagemaker.stt import (  # noqa: E402
     DeepgramFluxSageMakerSTTService,
 )
 
 
-def _make_fake_flux_service(vad_force_turn_endpoint=False):
-    """Build a minimal concrete Flux service for exercising the protocol logic.
-
-    The subclass is defined lazily inside this factory (not at module level) so
-    it never registers in ``AIService.__subclasses__()`` during import. That
-    keeps it out of the auto-discovery in ``tests/test_service_init.py``, which
-    walks every ``AIService`` subclass at collection time.
-
-    The returned instance records every JSON message sent, every frame pushed
-    and every frame class broadcast, so tests can assert both what goes out to
-    Flux and what reaches the pipeline.
-
-    Args:
-        vad_force_turn_endpoint: Whether the pipeline, not Flux, decides turns.
-    """
-
-    class _FakeFluxService(DeepgramFluxSTTBase):
-        def __init__(self):
-            # Bypass STTService.__init__ (needs a pipeline); wire up only the
-            # state the methods under test touch.
-            self._name = "FakeFlux"
-            self._settings = DeepgramFluxSTTSettings(model="flux-general-en", min_confidence=None)
-            self._configure_in_flight = False
-            self._configure_sent_at = None
-            self._configure_pending_fields = None
-            self._active = True
-            self._vad_force_turn_endpoint = vad_force_turn_endpoint
-            self._user_is_speaking = False
-            self._user_id = ""
-            self._finalize_requested = False
-            self._finalize_pending = False
-            self.sent_messages = []
-            self.errors = []
-            self.reconnect_requests = 0
-            self.connection_events = []
-            self.pushed_frames = []
-            self.broadcast_frames = []
-
-        async def _transport_send_audio(self, audio: bytes):
-            pass
-
-        async def _transport_send_json(self, message: dict):
-            self.sent_messages.append(message)
-
-        def _transport_is_active(self) -> bool:
-            return self._active
-
-        async def _connect(self):
-            self.connection_events.append("connect")
-
-        async def _disconnect(self):
-            self.connection_events.append("disconnect")
-
-        async def _request_reconnect(self):
-            self.reconnect_requests += 1
-
-        async def set_usable(self, usable: bool):
-            pass
-
-        async def run_stt(self, audio: bytes):
-            yield None
-
-        async def push_error(self, error_msg, exception=None):
-            self.errors.append(error_msg)
-
-        async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
-            self.pushed_frames.append(frame)
-
-        async def broadcast_frame(self, frame_cls, **kwargs):
-            self.broadcast_frames.append(frame_cls)
-
-        async def _call_event_handler(self, name, *args, **kwargs):
-            pass
-
-        async def emit_stt_usage_metrics(self):
-            pass
-
-        async def _handle_transcription(self, transcript, is_final, language=None):
-            pass
-
-    return _FakeFluxService()
-
-
-async def _noop_process_frame(self, frame, direction):
-    """Stand in for STTService.process_frame, which needs a live pipeline."""
-    pass
-
-
-def _turn_info(event, **extra):
-    """Build a TurnInfo message payload."""
+def _turn_info(event: str, **extra) -> dict:
+    """Build a TurnInfo message."""
     return {"type": "TurnInfo", "event": event, "transcript": "hello there", **extra}
 
 
-@pytest.mark.asyncio
-async def test_send_configure_sends_immediately_when_idle():
-    """With nothing in flight, _send_configure sends right away and marks in-flight."""
-    service = _make_fake_flux_service()
-    service._settings.eot_threshold = 0.8
-
-    await service._send_configure({"eot_threshold"})
-
-    assert service.sent_messages == [{"type": "Configure", "thresholds": {"eot_threshold": 0.8}}]
-    assert service._configure_in_flight
-    assert service._configure_sent_at is not None
+def _configure(**fields) -> dict:
+    return {"type": "Configure", **fields}
 
 
-@pytest.mark.asyncio
-async def test_send_configure_coalesces_burst_while_in_flight():
-    """A burst of sends while one is in flight is coalesced, not replayed one at a time."""
-    service = _make_fake_flux_service()
-    service._settings.eot_threshold = 0.1
-    service._settings.eager_eot_threshold = 0.2
-
-    await service._send_configure({"eot_threshold"})
-    assert len(service.sent_messages) == 1
-
-    # These arrive while the first is still in flight: coalesced, not sent.
-    await service._send_configure({"eager_eot_threshold"})
-    service._settings.eager_eot_threshold = 0.9
-    await service._send_configure({"eager_eot_threshold"})
-
-    assert len(service.sent_messages) == 1
-    assert service._configure_pending_fields == {"eager_eot_threshold"}
-
-    # Acking the first flushes the coalesced update, built from *current*
-    # settings — not whatever value was in effect when it was queued.
-    await service._handle_message({"type": "ConfigureSuccess"})
-
-    assert service.sent_messages == [
-        {"type": "Configure", "thresholds": {"eot_threshold": 0.1}},
-        {"type": "Configure", "thresholds": {"eager_eot_threshold": 0.9}},
-    ]
-    assert service._configure_in_flight  # the flushed Configure is now in flight
-    assert service._configure_pending_fields is None
+def _configures(messages: list[dict]) -> list[dict]:
+    return [m for m in messages if m["type"] == "Configure"]
 
 
-@pytest.mark.asyncio
-async def test_send_configure_failure_flushes_pending_and_pushes_error():
-    """A ConfigureFailure still flushes any coalesced update and pushes an error."""
-    service = _make_fake_flux_service()
-    service._settings.eot_threshold = 0.5
-
-    await service._send_configure({"eot_threshold"})
-    await service._send_configure({"eager_eot_threshold"})  # coalesced
-
-    await service._handle_message(
-        {"type": "ConfigureFailure", "error_code": "bad", "description": "nope"}
-    )
-
-    assert service.errors == ["Configure rejected: [bad] nope"]
-    assert len(service.sent_messages) == 2  # the coalesced update was still flushed
-    assert service._configure_pending_fields is None
+async def _eventually(condition, timeout: float = 2.0):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.01)
 
 
-@pytest.mark.asyncio
-async def test_send_configure_supersedes_stale_in_flight_instead_of_coalescing():
-    """A Configure whose ack never arrives must not block later updates forever."""
-    service = _make_fake_flux_service()
-    service._CONFIGURE_ACK_TIMEOUT = 0.01
-
-    await service._send_configure({"eot_threshold"})
-    assert len(service.sent_messages) == 1
-
-    await asyncio.sleep(0.02)  # let the in-flight Configure go stale
-
-    # No ack ever arrived, but this must send now rather than coalesce forever.
-    await service._send_configure({"eager_eot_threshold"})
-
-    assert len(service.sent_messages) == 2
-    assert service._configure_pending_fields is None
+@contextmanager
+def _warnings():
+    """Collect the warnings logged while the block runs."""
+    messages = []
+    handler = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    try:
+        yield messages
+    finally:
+        logger.remove(handler)
 
 
-@pytest.mark.asyncio
-async def test_on_configure_acked_drops_pending_fields_when_transport_inactive():
-    """An ack shouldn't try to flush a pending update once the transport is dead.
+def _unsupported_updates(warnings: list[str]) -> list[str]:
+    return [w for w in warnings if "is not currently supported" in w]
 
-    Otherwise the flush's send raises inside _handle_message, which both
-    swallows whatever error/success handling comes after it and (without a
-    reconnect to clean up afterwards) leaves _configure_in_flight stuck True.
+
+class _FakeFlux:
+    """A local Deepgram Flux WebSocket endpoint.
+
+    Confirms each connection with ``Connected`` and records the JSON messages
+    received on it. With ``refusal`` it refuses every handshake with HTTP 400,
+    giving the reason in the ``dg-error`` header as Deepgram does.
     """
-    service = _make_fake_flux_service()
 
-    await service._send_configure({"eot_threshold"})
-    await service._send_configure({"eager_eot_threshold"})  # coalesced
+    def __init__(self, refusal: str | None = None):
+        self.refusal = refusal
+        self.connections = []
+        self.received: list[list[dict]] = []
+        self.events: list[tuple[str, int]] = []
 
-    service._active = False  # transport has gone away before the ack arrives
-    await service._handle_message({"type": "ConfigureSuccess"})
+    async def process_request(self, connection, request):
+        if self.refusal is None:
+            return None
+        response = connection.respond(HTTPStatus.BAD_REQUEST, "Bad Request\n")
+        response.headers["dg-error"] = self.refusal
+        return response
 
-    assert len(service.sent_messages) == 1  # the pending Configure was not sent
-    assert not service._configure_in_flight
-    assert service._configure_pending_fields is None
+    async def handle(self, websocket):
+        index = len(self.connections)
+        self.connections.append(websocket)
+        self.received.append([])
+        self.events.append(("open", index))
+        try:
+            await websocket.send(json.dumps({"type": "Connected", "request_id": "test"}))
+            async for message in websocket:
+                if isinstance(message, str):
+                    self.received[index].append(json.loads(message))
+        except ConnectionClosed:
+            pass
+        finally:
+            self.events.append(("close", index))
+
+    async def send(self, message: dict):
+        """Send a message on the latest connection."""
+        await self.connections[-1].send(json.dumps(message))
+
+    def drop(self):
+        """Drop the latest connection without a closing handshake."""
+        self.connections[-1].transport.abort()
+
+    def query(self, index: int) -> dict[str, list[str]]:
+        return parse_qs(urlsplit(self.connections[index].request.path).query)
+
+
+class _FakeBidiSession:
+    """A SageMaker BiDi session with a fake Flux endpoint behind it."""
+
+    def __init__(self, events: list[tuple[str, int]], index: int, confirm: bool):
+        self.is_active = False
+        self.received: list[dict] = []
+        self.events = events
+        self.index = index
+        self.confirm = confirm
+        self.responses: asyncio.Queue = asyncio.Queue()
+
+    async def start_session(self):
+        self.is_active = True
+        self.events.append(("open", self.index))
+        if self.confirm:
+            await self.send({"type": "Connected", "request_id": "test"})
+
+    async def close_session(self):
+        self.is_active = False
+        self.events.append(("close", self.index))
+        self.end()
+
+    async def send_audio_chunk(self, audio: bytes):
+        pass
+
+    async def send_json(self, data: dict):
+        if not self.is_active:
+            raise RuntimeError("session is closed")
+        self.received.append(data)
+
+    async def receive_response(self):
+        response, last = await self.responses.get()
+        if last:
+            self.is_active = False
+        return response
+
+    async def send(self, message: dict, last: bool = False):
+        """Send a message to the service; with ``last`` the session ends with it."""
+        payload = json.dumps(message).encode("utf-8")
+        part = ResponseStreamEventPayloadPart(value=ResponsePayloadPart(bytes_=payload))
+        await self.responses.put((part, last))
+
+    def end(self):
+        """End the response stream."""
+        self.responses.put_nowait((None, False))
+
+
+class _FakeSageMaker:
+    """Stands in for ``SageMakerBidiClient``, opening a fake session per connection."""
+
+    def __init__(self, confirm: bool = True):
+        self.confirm = confirm
+        self.sessions: list[_FakeBidiSession] = []
+        self.queries: list[str] = []
+        self.events: list[tuple[str, int]] = []
+
+    def __call__(self, **kwargs):
+        session = _FakeBidiSession(self.events, len(self.sessions), self.confirm)
+        self.sessions.append(session)
+        self.queries.append(kwargs["model_query_string"])
+        return session
+
+    @property
+    def received(self) -> list[list[dict]]:
+        return [session.received for session in self.sessions]
+
+    async def send(self, message: dict):
+        """Send a message on the latest session."""
+        await self.sessions[-1].send(message)
+
+    def query(self, index: int) -> dict[str, list[str]]:
+        return parse_qs(self.queries[index])
+
+
+class _Recorder(FrameProcessor):
+    """Records the frames that pass through it in one direction."""
+
+    def __init__(self, direction: FrameDirection):
+        super().__init__(enable_direct_mode=True)
+        self.direction = direction
+        self.frames: list[Frame] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if direction == self.direction:
+            self.frames.append(frame)
+        await self.push_frame(frame, direction)
+
+
+class _Marker(DataFrame):
+    """Passes through the service once it has handled every frame queued before it."""
+
+
+class _Session:
+    """A Flux service running in a pipeline, with what it pushes and reports."""
+
+    def __init__(self, service, wait_connected: bool):
+        self.service = service
+        self.wait_connected = wait_connected
+        self.up = _Recorder(FrameDirection.UPSTREAM)
+        self.down = _Recorder(FrameDirection.DOWNSTREAM)
+        self.connections = 0
+        self.connection_errors: list[str] = []
+        self.syncs = 0
+        self.worker = PipelineWorker(
+            Pipeline([self.up, service, self.down]),
+            cancel_on_idle_timeout=False,
+            enable_rtvi=False,
+        )
+        self.runner = WorkerRunner(handle_sigint=False)
+        self.run_task: asyncio.Task | None = None
+
+        @service.event_handler("on_connected")
+        async def on_connected(service):
+            self.connections += 1
+
+        @service.event_handler("on_connection_error")
+        async def on_connection_error(service, error):
+            self.connection_errors.append(error)
+
+    async def __aenter__(self):
+        started = asyncio.Event()
+
+        @self.worker.event_handler("on_pipeline_started")
+        async def on_pipeline_started(worker, frame):
+            started.set()
+
+        await self.runner.add_workers(self.worker)
+        self.run_task = asyncio.create_task(self.runner.run())
+        await asyncio.wait_for(started.wait(), 5)
+        if self.wait_connected:
+            await _eventually(lambda: self.connections == 1)
+        return self
+
+    async def __aexit__(self, *args):
+        assert self.run_task is not None
+        await self.worker.queue_frame(EndFrame())
+        try:
+            await asyncio.wait_for(self.run_task, 10)
+        except TimeoutError:
+            await self.runner.cancel()
+            raise
+
+    @property
+    def errors(self) -> list[ErrorFrame]:
+        return [f for f in self.up.frames if isinstance(f, ErrorFrame)]
+
+    @property
+    def interims(self) -> list[InterimTranscriptionFrame]:
+        return [f for f in self.down.frames if isinstance(f, InterimTranscriptionFrame)]
+
+    @property
+    def transcriptions(self) -> list[tuple[str, bool]]:
+        frames = [f for f in self.down.frames if isinstance(f, TranscriptionFrame)]
+        return [(f.text, f.finalized) for f in frames]
+
+    def proposals(self, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> list[type]:
+        """The turn proposals broadcast, in the frames gone one way."""
+        frames = self.down.frames if direction == FrameDirection.DOWNSTREAM else self.up.frames
+        proposals = (ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame)
+        return [type(f) for f in frames if isinstance(f, proposals)]
+
+    async def queue_frame(self, frame: Frame):
+        await self.worker.queue_frame(frame)
+
+    async def flush(self):
+        """Wait until the service has handled every frame queued so far."""
+        marker = _Marker()
+        await self.worker.queue_frame(marker)
+        await _eventually(lambda: marker in self.down.frames)
+
+    async def update(self, **fields):
+        """Change settings mid-session, as an application does."""
+        await self.queue_frame(STTUpdateSettingsFrame(delta=self.service.Settings(**fields)))
+        await self.flush()
+
+    async def sync(self, endpoint):
+        """Wait until the service has handled every message the endpoint sent so far."""
+        self.syncs += 1
+        text = f"(sync {self.syncs})"
+        await endpoint.send(_turn_info("Update", transcript=text))
+        await _eventually(lambda: text in [f.text for f in self.interims])
+
+
+@asynccontextmanager
+async def _websocket_service(endpoint: _FakeFlux | None, **kwargs):
+    server = endpoint or _FakeFlux()
+    async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
+        url = f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
+        yield server, DeepgramFluxSTTService(api_key="test-key", url=url, **kwargs)
+
+
+@asynccontextmanager
+async def _sagemaker_service(endpoint: _FakeSageMaker | None, **kwargs):
+    sagemaker = endpoint or _FakeSageMaker()
+    with patch("pipecat.services.deepgram.flux.sagemaker.stt.SageMakerBidiClient", new=sagemaker):
+        yield (
+            sagemaker,
+            DeepgramFluxSageMakerSTTService(
+                endpoint_name="test-endpoint", region="us-east-2", **kwargs
+            ),
+        )
+
+
+_TRANSPORTS = {"websocket": _websocket_service, "sagemaker": _sagemaker_service}
+
+
+@asynccontextmanager
+async def _flux(transport="websocket", *, endpoint=None, wait_connected=True, **kwargs):
+    """Run a Flux service against a fake endpoint, yielding the endpoint and the session."""
+    async with _TRANSPORTS[transport](endpoint, **kwargs) as (endpoint, service):
+        async with _Session(service, wait_connected) as session:
+            yield endpoint, session
+
+
+# ---------------------------------------------------------------------------
+# Configure
+#
+# Flux caps the number of un-acked Configure messages, so the service keeps at
+# most one in flight and coalesces the updates made meanwhile.
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_stray_ack_is_ignored():
-    """An ack with no Configure in flight should be ignored gracefully."""
-    service = _make_fake_flux_service()
+async def test_a_settings_update_is_sent_as_configure():
+    async with _flux() as (server, session):
+        await session.update(eot_threshold=0.8)
+        await _eventually(lambda: server.received[0])
 
-    # No send in flight; this must not raise.
-    await service._handle_message({"type": "ConfigureSuccess"})
-
-    assert not service._configure_in_flight
-    assert service._configure_pending_fields is None
+        assert server.received[0] == [_configure(thresholds={"eot_threshold": 0.8})]
 
 
 @pytest.mark.asyncio
-async def test_reset_configure_state_clears_in_flight_and_pending():
-    """Teardown must clear both the in-flight and any coalesced pending update."""
-    service = _make_fake_flux_service()
+async def test_updates_made_while_a_configure_is_in_flight_are_coalesced():
+    async with _flux() as (server, session):
+        await session.update(eot_threshold=0.1)
+        await _eventually(lambda: len(server.received[0]) == 1)
 
-    await service._send_configure({"eot_threshold"})
-    await service._send_configure({"eager_eot_threshold"})  # coalesced
+        await session.update(eager_eot_threshold=0.2)
+        await session.update(eager_eot_threshold=0.9)
+        await session.sync(server)
+        assert len(server.received[0]) == 1
 
-    service._reset_configure_state()
+        # The ack sends the coalesced update, built from the current settings.
+        await server.send({"type": "ConfigureSuccess"})
+        await _eventually(lambda: len(server.received[0]) == 2)
 
-    assert not service._configure_in_flight
-    assert service._configure_sent_at is None
-    assert service._configure_pending_fields is None
+        # That Configure is in flight in turn, so the next update waits for its ack.
+        await session.update(eot_timeout_ms=3000)
+        await session.sync(server)
+        assert len(server.received[0]) == 2
 
+        await server.send({"type": "ConfigureSuccess"})
+        await _eventually(lambda: len(server.received[0]) == 3)
 
-def test_reset_configure_state_with_nothing_in_flight_is_safe():
-    """Calling the reset helper with nothing in flight must not raise."""
-    service = _make_fake_flux_service()
-
-    service._reset_configure_state()
-
-    assert not service._configure_in_flight
-    assert service._configure_pending_fields is None
-
-
-@pytest.mark.asyncio
-async def test_do_reconnect_tears_down_before_re_establishing():
-    """A reconnect drops the current connection before opening a new one."""
-    service = _make_fake_flux_service()
-
-    await service._do_reconnect()
-
-    assert service.connection_events == ["disconnect", "connect"]
+        assert server.received[0] == [
+            _configure(thresholds={"eot_threshold": 0.1}),
+            _configure(thresholds={"eager_eot_threshold": 0.9}),
+            _configure(thresholds={"eot_timeout_ms": 3000}),
+        ]
 
 
 @pytest.mark.asyncio
-async def test_update_settings_reconnects_for_connection_only_field():
-    """Fields Flux only reads from the connection URL are applied by reconnecting."""
-    service = _make_fake_flux_service()
+async def test_a_rejected_configure_sends_the_coalesced_update_and_pushes_an_error():
+    async with _flux() as (server, session):
+        await session.update(eot_threshold=0.5)
+        await _eventually(lambda: len(server.received[0]) == 1)
+        await session.update(eager_eot_threshold=0.3)
 
-    await service._update_settings(DeepgramFluxSTTSettings(redact="numbers"))
+        await server.send({"type": "ConfigureFailure", "error_code": "bad", "description": "nope"})
+        await _eventually(lambda: len(server.received[0]) == 2 and session.errors)
 
-    assert service.reconnect_requests == 1
-    assert service.sent_messages == []
-
-
-@pytest.mark.asyncio
-async def test_update_settings_configures_without_reconnecting():
-    """Configure-able fields reach the live connection without dropping it."""
-    service = _make_fake_flux_service()
-
-    await service._update_settings(DeepgramFluxSTTSettings(eot_threshold=0.9))
-
-    assert service.sent_messages == [{"type": "Configure", "thresholds": {"eot_threshold": 0.9}}]
-    assert service.reconnect_requests == 0
+        assert server.received[0][1] == _configure(thresholds={"eager_eot_threshold": 0.3})
+        assert [e.error for e in session.errors] == ["Configure rejected: [bad] nope"]
 
 
-@pytest.mark.asyncio
-async def test_update_settings_configures_numerals():
-    """Numerals are toggled over the live connection rather than by reconnecting."""
-    service = _make_fake_flux_service()
+class _Clock:
+    """Monotonic time that a test can move forward."""
 
-    await service._update_settings(DeepgramFluxSTTSettings(numerals=True))
+    def __init__(self):
+        self.offset = 0.0
 
-    assert service.sent_messages == [{"type": "Configure", "numerals": True}]
-    assert service.reconnect_requests == 0
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
 
 
 @pytest.mark.asyncio
-async def test_update_settings_configures_redact_usage_on():
-    """Turning redact_usage on goes over the live connection."""
-    service = _make_fake_flux_service()
+async def test_a_configure_never_acked_stops_holding_updates_back():
+    clock = _Clock()
+    with patch("pipecat.services.deepgram.flux.stt_base.time", clock):
+        async with _flux() as (server, session):
+            await session.update(eot_threshold=0.8)
+            await _eventually(lambda: len(server.received[0]) == 1)
 
-    await service._update_settings(DeepgramFluxSTTSettings(redact_usage=True))
+            # An in-flight Configure is trusted for five seconds.
+            clock.offset = 6
+            await session.update(eager_eot_threshold=0.3)
+            await _eventually(lambda: len(server.received[0]) == 2)
 
-    assert service.sent_messages == [{"type": "Configure", "redact_usage": True}]
-    assert service.reconnect_requests == 0
-
-
-@pytest.mark.asyncio
-async def test_update_settings_reconnects_to_turn_redact_usage_off():
-    """Flux keeps redact_usage on for the connection, so turning it off reconnects."""
-    service = _make_fake_flux_service()
-    service._settings.redact_usage = True
-
-    await service._update_settings(DeepgramFluxSTTSettings(redact_usage=False))
-
-    assert service.reconnect_requests == 1
-    assert service.sent_messages == []
+            assert server.received[0][1] == _configure(thresholds={"eager_eot_threshold": 0.3})
 
 
 @pytest.mark.asyncio
-async def test_fatal_error_reports_code_and_description():
-    """A FatalError raises with the code and description Flux sends."""
-    service = _make_fake_flux_service()
+async def test_an_ack_after_the_session_ended_drops_the_coalesced_update():
+    async with _flux("sagemaker") as (sagemaker, session):
+        await session.update(eot_threshold=0.8)
+        await session.update(eager_eot_threshold=0.3)
+        await sagemaker.send(_turn_info("StartOfTurn"))
 
-    with pytest.raises(Exception) as excinfo:
-        await service._handle_fatal_error(
+        # The session ends with the ack. Ending it ends the turn too, so the
+        # turn's transcript shows the ack has been handled.
+        await sagemaker.sessions[0].send({"type": "ConfigureSuccess"}, last=True)
+        await _eventually(lambda: session.transcriptions)
+
+        assert sagemaker.received[0] == [_configure(thresholds={"eot_threshold": 0.8})]
+        assert session.errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_stray_ack_is_ignored():
+    async with _flux() as (server, session):
+        await server.send({"type": "ConfigureSuccess"})
+        await session.sync(server)
+
+        # Nothing is left in flight, so the next update goes out at once.
+        await session.update(eot_threshold=0.8)
+        await _eventually(lambda: server.received[0])
+
+        assert server.received[0] == [_configure(thresholds={"eot_threshold": 0.8})]
+        assert session.errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_connection_does_not_wait_for_the_old_ones_configure():
+    async with _flux() as (server, session):
+        await session.update(eot_threshold=0.8)
+        await _eventually(lambda: len(server.received[0]) == 1)
+        await session.update(eager_eot_threshold=0.3)
+
+        # The connection drops with a Configure in flight and another waiting.
+        server.drop()
+        await _eventually(lambda: session.connections == 2)
+        await session.update(eot_timeout_ms=3000)
+        await _eventually(lambda: server.received[1])
+
+        assert server.received[1] == [_configure(thresholds={"eot_timeout_ms": 3000})]
+
+
+# ---------------------------------------------------------------------------
+# Settings
+#
+# Every setting reaches Flux one way: sent over the live connection
+# (Configure), applied by reconnecting, applied locally, or reported as
+# unsupported. The tests run with the multilingual model, the only one that
+# takes language hints.
+# ---------------------------------------------------------------------------
+
+_MULTI = DeepgramFluxSTTSettings(model="flux-general-multi")
+
+# A new value for each setting sent with Configure, and what the message carries.
+_CONFIGURED = {
+    "eager_eot_threshold": (0.3, {"thresholds": {"eager_eot_threshold": 0.3}}),
+    "eot_threshold": (0.9, {"thresholds": {"eot_threshold": 0.9}}),
+    "eot_timeout_ms": (3000, {"thresholds": {"eot_timeout_ms": 3000}}),
+    "keyterm": (["Pipecat"], {"keyterms": ["Pipecat"]}),
+    "language_hints": ([Language.ES], {"language_hints": ["es"]}),
+    "numerals": (True, {"numerals": True}),
+    "profanity_filter": (True, {"profanity_filter": True}),
+    "redact_usage": (True, {"redact_usage": True}),
+}
+# Flux reads these only from the connection URL.
+_RECONNECTING = {"model": "flux-general-en", "redact": "numbers"}
+# Applied to results as they arrive.
+_LOCAL = {"min_confidence": 0.5}
+# Flux has no `language` parameter; `language_hints` covers multilingual input.
+_UNSUPPORTED = {"language": Language.ES}
+
+
+@pytest.mark.parametrize(
+    "settings", [DeepgramFluxSTTService.Settings, DeepgramFluxSageMakerSTTService.Settings]
+)
+def test_every_setting_is_covered(settings):
+    """The tests below cover every setting, so none can go unclassified."""
+    fields = {f.name for f in dataclasses.fields(settings)} - {"extra"}
+
+    assert fields == _CONFIGURED.keys() | _RECONNECTING.keys() | _LOCAL.keys() | _UNSUPPORTED.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("field", _CONFIGURED)
+async def test_a_configurable_setting_is_sent_over_the_live_connection(transport, field):
+    value, message = _CONFIGURED[field]
+    with _warnings() as warnings:
+        async with _flux(transport, settings=_MULTI) as (endpoint, session):
+            await session.update(**{field: value})
+            await _eventually(lambda: _configures(endpoint.received[0]))
+
+            assert _configures(endpoint.received[0]) == [_configure(**message)]
+            assert len(endpoint.received) == 1
+
+    assert _unsupported_updates(warnings) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("field", _RECONNECTING)
+async def test_a_connection_setting_is_applied_by_reconnecting(transport, field):
+    value = _RECONNECTING[field]
+    with _warnings() as warnings:
+        async with _flux(transport, settings=_MULTI) as (endpoint, session):
+            await session.update(**{field: value})
+            await _eventually(lambda: session.connections == 2)
+
+            assert endpoint.query(1)[field] == [value]
+            # The old connection closes before the new one opens.
+            assert endpoint.events == [("open", 0), ("close", 0), ("open", 1)]
+            assert [_configures(messages) for messages in endpoint.received] == [[], []]
+
+    assert _unsupported_updates(warnings) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+async def test_turning_redact_usage_off_reconnects(transport):
+    """Flux keeps redact_usage on for the rest of a connection once it is enabled."""
+    settings = DeepgramFluxSTTSettings(redact_usage=True)
+    async with _flux(transport, settings=settings) as (endpoint, session):
+        await session.update(redact_usage=False)
+        await _eventually(lambda: session.connections == 2)
+
+        assert endpoint.query(1)["redact_usage"] == ["false"]
+        assert [_configures(messages) for messages in endpoint.received] == [[], []]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+async def test_min_confidence_is_applied_to_results_as_they_arrive(transport):
+    low = {"words": [{"word": "hello", "confidence": 0.3}]}
+    high = {"words": [{"word": "hi", "confidence": 0.9}]}
+    with _warnings() as warnings:
+        async with _flux(transport) as (endpoint, session):
+            await session.update(min_confidence=0.5)
+            await endpoint.send(_turn_info("EndOfTurn", transcript="hello", **low))
+            await endpoint.send(_turn_info("EndOfTurn", transcript="hi", **high))
+            await _eventually(lambda: session.transcriptions)
+            await session.sync(endpoint)
+
+            assert session.transcriptions == [("hi", True)]
+            assert endpoint.received[0] == []
+            assert len(endpoint.received) == 1
+
+    assert _unsupported_updates(warnings) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+async def test_language_is_reported_as_unsupported(transport):
+    with _warnings() as warnings:
+        async with _flux(transport) as (endpoint, session):
+            await session.update(language=Language.ES)
+
+            assert endpoint.received[0] == []
+            assert len(endpoint.received) == 1
+
+    assert len(_unsupported_updates(warnings)) == 1
+    assert "[language]" in _unsupported_updates(warnings)[0]
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_fatal_error_is_reported_with_its_flux_code():
+    async with _flux() as (server, session):
+        await server.send(
             {
+                "type": "Error",
                 "code": "UNPARSABLE_CLIENT_MESSAGE",
                 "description": "Could not deserialize last text message",
             }
         )
+        await _eventually(lambda: session.errors)
 
-    assert "UNPARSABLE_CLIENT_MESSAGE" in str(excinfo.value)
-    assert "Could not deserialize last text message" in str(excinfo.value)
-
-
-# ---------------------------------------------------------------------------
-# Settings capabilities
-#
-# Every field is classified by how it reaches Flux: sent over the live
-# connection (Configure), applied by reconnecting, applied locally, or
-# reported as unsupported.
-# ---------------------------------------------------------------------------
-
-
-def _settings_fields():
-    """Every declared Flux setting, minus the inherited overflow dict."""
-    return {f.name for f in dataclasses.fields(DeepgramFluxSTTSettings)} - {"extra"}
-
-
-# Flux has no `language` parameter; `language_hints` covers multilingual input.
-_UNSUPPORTED_FIELDS = {"language"}
-
-
-@pytest.mark.parametrize("service", [DeepgramFluxSTTService, DeepgramFluxSageMakerSTTService])
-def test_every_setting_is_classified(service):
-    """No setting on either transport is left unclassified.
-
-    A field added to the settings without being classified would otherwise
-    only show up as a log warning at runtime.
-    """
-    fields = _settings_fields()
-    classified = (
-        service._CONFIGURE_FIELDS
-        | service._CONNECTION_FIELDS
-        | service._LOCAL_FIELDS
-        | _UNSUPPORTED_FIELDS
-    )
-    assert fields - classified == set()
-
-
-def test_no_setting_is_classified_two_ways():
-    """A field belongs to exactly one bucket, on either transport."""
-    for service in (DeepgramFluxSTTService, DeepgramFluxSageMakerSTTService):
-        configure = service._CONFIGURE_FIELDS
-        connection = service._CONNECTION_FIELDS
-        local = service._LOCAL_FIELDS
-        assert configure & connection == set()
-        assert configure & local == set()
-        assert connection & local == set()
+    error = session.errors[0]
+    assert "UNPARSABLE_CLIENT_MESSAGE" in error.error
+    assert "Could not deserialize last text message" in error.error
+    assert isinstance(error.exception, FluxFatalError)
+    assert error.exception.code == "UNPARSABLE_CLIENT_MESSAGE"
+    # Flux reports it over the connection rather than as an HTTP status, and a
+    # retry can't clear it, so the service stops taking work.
+    assert error.category == ErrorCategory.INVALID_REQUEST
+    assert not session.service.is_usable
 
 
 @pytest.mark.asyncio
-async def test_fatal_error_carries_the_flux_code():
-    """A FatalError raises a typed error the service can classify."""
-    service = _make_fake_flux_service()
+async def test_an_unrecognized_fatal_error_code_falls_back_to_the_default_classification():
+    async with _flux() as (server, session):
+        await server.send({"type": "Error", "code": "SOMETHING_NEW", "description": "boom"})
+        await _eventually(lambda: session.errors)
 
-    with pytest.raises(FluxFatalError) as excinfo:
-        await service._handle_fatal_error(
-            {"code": "UNPARSABLE_CLIENT_MESSAGE", "description": "Bad message"}
+    assert session.errors[0].category == ErrorCategory.UNKNOWN
+    assert session.service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_session_is_treated_as_a_rejected_request(monkeypatch):
+    """An endpoint that never confirms the session fails instead of hanging.
+
+    A silent endpoint means the settings were rejected, not that it was slow.
+    """
+    # The wait for Connected can only be shortened through the private constant.
+    monkeypatch.setattr(DeepgramFluxSageMakerSTTService, "_CONNECTION_TIMEOUT", 0.05)
+    endpoint = _FakeSageMaker(confirm=False)
+    async with _flux("sagemaker", endpoint=endpoint, wait_connected=False) as (_, session):
+        await _eventually(lambda: session.errors)
+
+    error = session.errors[0]
+    assert "did not confirm the connection" in error.error
+    assert error.category == ErrorCategory.INVALID_REQUEST
+    assert not session.service.is_usable
+    assert session.connections == 0
+
+
+@pytest.mark.asyncio
+async def test_refused_handshake_reports_deepgram_reason():
+    """Deepgram's reason for refusing the handshake reaches the error and the event."""
+    reason = "eager_eot_threshold cannot be greater than eot_threshold."
+    endpoint = _FakeFlux(refusal=reason)
+    async with _flux(endpoint=endpoint, wait_connected=False) as (_, session):
+        await _eventually(lambda: session.errors and session.connection_errors)
+
+    expected = f"Deepgram refused the connection (HTTP 400): {reason}"
+    assert session.errors[0].error == expected
+    assert isinstance(session.errors[0].exception, InvalidStatus)
+    assert session.connection_errors[0] == expected
+
+
+@pytest.mark.asyncio
+async def test_force_end_turn_losing_the_race_is_not_an_error():
+    """Flux may have ended the turn already; that warning is routine, not a failure."""
+    async with _flux(vad_force_turn_endpoint=True) as (server, session):
+        await server.send(
+            {
+                "type": "Warning",
+                "code": "FORCE_END_TURN_NO_ACTIVE_TURN",
+                "description": "No active turn to end",
+            }
         )
+        await session.sync(server)
 
-    assert excinfo.value.code == "UNPARSABLE_CLIENT_MESSAGE"
-
-
-def test_flux_error_codes_are_classified():
-    """Flux codes a retry can't clear are classified so the service stops taking work.
-
-    Flux reports these over the connection rather than as an HTTP status, so
-    without this they'd be UNKNOWN and the service would keep looking healthy.
-    """
-    service = _make_fake_flux_service()
-
-    unparsable = service._classify_error(
-        FluxFatalError("bad message", code="UNPARSABLE_CLIENT_MESSAGE")
-    )
-
-    assert unparsable == ErrorCategory.INVALID_REQUEST
-    # Permanent categories are what cost the processor its usability.
-    assert unparsable.is_permanent
-
-
-def test_unrecognized_flux_error_code_falls_back():
-    """An unmapped code defers to the default classification."""
-    service = _make_fake_flux_service()
-
-    assert service._classify_error(FluxFatalError("boom", code="SOMETHING_NEW")) is None
+        assert session.errors == []
+        assert session.transcriptions == []
 
 
 @pytest.mark.asyncio
-async def test_connection_wait_times_out_instead_of_hanging():
-    """An endpoint that never confirms the connection fails instead of hanging."""
-    service = _make_fake_flux_service()
-    service._CONNECTION_TIMEOUT = 0.05
-    service._connection_established_event = asyncio.Event()
+async def test_unrecognized_warning_is_not_an_error():
+    """Warnings never interrupt the stream, so none of them push an error."""
+    async with _flux() as (server, session):
+        await server.send({"type": "Warning", "code": "SOMETHING_NEW", "description": "new"})
+        await session.sync(server)
 
-    with pytest.raises(FluxConnectionNotConfirmedError) as excinfo:
-        await service._await_connection_established()
-
-    assert "did not confirm the connection" in str(excinfo.value)
+        assert session.errors == []
 
 
-def test_unconfirmed_connection_is_treated_as_a_rejected_request():
-    """A silent endpoint means the settings were rejected, not that it was slow."""
-    service = _make_fake_flux_service()
-
-    category = service._classify_error(FluxConnectionNotConfirmedError("no confirmation"))
-
-    assert category == ErrorCategory.INVALID_REQUEST
-    assert category.is_permanent
-
-
-@pytest.mark.asyncio
-async def test_connection_wait_returns_once_confirmed():
-    """A confirmed connection returns without waiting out the timeout."""
-    service = _make_fake_flux_service()
-    service._connection_established_event = asyncio.Event()
-    service._connection_established_event.set()
-
-    await service._await_connection_established()
+# ---------------------------------------------------------------------------
+# Turn strategies and transcripts
+# ---------------------------------------------------------------------------
 
 
 def test_flux_recommends_external_strategies_by_default():
@@ -479,7 +726,7 @@ def test_flux_recommends_external_strategies_by_default():
     assert isinstance(strategies, ExternalUserTurnStrategies)
     assert not isinstance(strategies, EagerUserTurnStrategies)
     # Flux reports no prediction without a threshold, so none is asked for.
-    assert service._settings.eager_eot_threshold is None
+    assert service.settings.eager_eot_threshold is None
 
 
 def test_flux_recommends_eager_strategies_and_asks_for_predictions():
@@ -488,7 +735,7 @@ def test_flux_recommends_eager_strategies_and_asks_for_predictions():
     assert isinstance(
         service.service_metadata_frame().user_turn_strategies, EagerUserTurnStrategies
     )
-    assert service._settings.eager_eot_threshold == DeepgramFluxSTTBase._DEFAULT_EAGER_EOT_THRESHOLD
+    assert service.settings.eager_eot_threshold == 0.5
 
 
 def test_flux_keeps_a_configured_eager_threshold():
@@ -498,7 +745,7 @@ def test_flux_keeps_a_configured_eager_threshold():
         settings=DeepgramFluxSTTService.Settings(eager_eot_threshold=0.8),
     )
 
-    assert service._settings.eager_eot_threshold == 0.8
+    assert service.settings.eager_eot_threshold == 0.8
 
 
 def test_flux_rejects_eager_end_of_turn_with_vad_force_turn_endpoint():
@@ -512,198 +759,106 @@ def test_flux_rejects_eager_end_of_turn_with_vad_force_turn_endpoint():
 
 @pytest.mark.asyncio
 async def test_update_pushes_interim_transcription():
-    service = DeepgramFluxSTTService(api_key="test-key")
-    pushed = []
+    message = _turn_info("Update", transcript="so I was thinking")
+    async with _flux() as (server, session):
+        await server.send(message)
+        await _eventually(lambda: session.interims)
 
-    async def push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    service.push_frame = push_frame
-
-    data = {"event": "Update", "transcript": "so I was thinking"}
-    await service._handle_turn_info(data)
-
-    assert len(pushed) == 1
-    frame = pushed[0]
-    assert isinstance(frame, InterimTranscriptionFrame)
+    frame = session.interims[0]
     assert frame.text == "so I was thinking"
     assert frame.language == Language.EN
-    assert frame.result == data
+    assert frame.result == message
 
 
 @pytest.mark.asyncio
 async def test_empty_update_pushes_nothing():
-    service = DeepgramFluxSTTService(api_key="test-key")
-    pushed = []
+    async with _flux() as (server, session):
+        await server.send(_turn_info("Update", transcript=""))
+        await session.sync(server)
 
-    async def push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    service.push_frame = push_frame
-
-    await service._handle_turn_info({"event": "Update", "transcript": ""})
-
-    assert pushed == []
-
-
-@pytest.mark.asyncio
-async def test_refused_handshake_reports_deepgram_reason():
-    """Deepgram's reason for refusing the handshake reaches the error and the event."""
-    service = DeepgramFluxSTTService(api_key="test-key", url="wss://example.invalid/v2/listen")
-    reason = "eager_eot_threshold cannot be greater than eot_threshold."
-    refusal = InvalidStatus(Response(400, "Bad Request", Headers({"dg-error": reason}), b""))
-
-    async def refuse(*args, **kwargs):
-        raise refusal
-
-    errors = []
-    connection_errors = []
-
-    async def record_error(error_msg, exception=None):
-        errors.append((error_msg, exception))
-
-    @service.event_handler("on_connection_error")
-    async def on_connection_error(service, error):
-        connection_errors.append(error)
-
-    service._websocket_connect = refuse
-    service.push_error = record_error
-
-    await service._connect_websocket()
-    # Event handlers run as background tasks; let it finish.
-    await asyncio.sleep(0)
-
-    expected = f"Deepgram refused the connection (HTTP 400): {reason}"
-    assert errors == [(expected, refusal)]
-    assert connection_errors == [expected]
-
-
-# ----------------------------------------------------------------------
-# Turn detection modes
-# ----------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_vad_force_turn_endpoint_force_ends_turn_on_vad_stop(monkeypatch):
-    """The VAD stop signal asks Flux to finalize the audio sent so far."""
-    monkeypatch.setattr(STTService, "process_frame", _noop_process_frame)
-    service = _make_fake_flux_service(vad_force_turn_endpoint=True)
-    service._user_is_speaking = True
-
-    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-
-    assert service.sent_messages == [{"type": "ForceEndTurn"}]
-    assert service._finalize_requested
-
-
-@pytest.mark.asyncio
-async def test_flux_turn_detection_ignores_vad_stop(monkeypatch):
-    """When Flux owns the turn, VAD must not cut it short."""
-    monkeypatch.setattr(STTService, "process_frame", _noop_process_frame)
-    service = _make_fake_flux_service()
-    service._user_is_speaking = True
-
-    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-
-    assert service.sent_messages == []
-
-
-@pytest.mark.asyncio
-async def test_force_end_turn_is_inert_with_no_active_turn():
-    """With no turn in progress there is nothing to finalize."""
-    service = _make_fake_flux_service(vad_force_turn_endpoint=True)
-    service._user_is_speaking = False
-
-    await service.force_end_turn()
-
-    assert service.sent_messages == []
-    assert not service._finalize_requested
-
-
-@pytest.mark.asyncio
-async def test_force_end_turn_is_inert_on_dead_transport():
-    """A closed connection can't carry a ForceEndTurn."""
-    service = _make_fake_flux_service(vad_force_turn_endpoint=True)
-    service._user_is_speaking = True
-    service._active = False
-
-    await service.force_end_turn()
-
-    assert service.sent_messages == []
-
-
-@pytest.mark.asyncio
-async def test_vad_force_turn_endpoint_suppresses_turn_proposals():
-    """The service transcribes only: the configured strategies own the turn."""
-    service = _make_fake_flux_service(vad_force_turn_endpoint=True)
-
-    await service._handle_message(_turn_info("StartOfTurn"))
-    await service._handle_message(_turn_info("EndOfTurn", trigger="manual"))
-
-    assert service.broadcast_frames == []
-    # The transcript still reaches the pipeline; only the proposals are dropped.
-    assert [type(f) for f in service.pushed_frames] == [TranscriptionFrame]
-    assert service.pushed_frames[0].finalized
+    assert [f.text for f in session.interims] == ["(sync 1)"]
 
 
 @pytest.mark.asyncio
 async def test_flux_turn_detection_proposes_both_turn_edges():
     """Flux's turn edges go to the external turn strategies."""
-    service = _make_fake_flux_service()
+    async with _flux() as (server, session):
+        await server.send(_turn_info("StartOfTurn"))
+        await server.send(_turn_info("EndOfTurn", trigger="model"))
+        await _eventually(lambda: len(session.proposals()) == 2)
 
-    await service._handle_message(_turn_info("StartOfTurn"))
-    await service._handle_message(_turn_info("EndOfTurn", trigger="model"))
-
-    assert service.broadcast_frames == [
-        ProposedUserStartedSpeakingFrame,
-        ProposedUserStoppedSpeakingFrame,
-    ]
+    expected = [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
+    assert session.proposals() == expected
+    assert session.proposals(FrameDirection.UPSTREAM) == expected
 
 
-@pytest.mark.asyncio
-async def test_manual_trigger_confirms_a_requested_finalize():
-    """An EndOfTurn we asked for settles the finalize request; one we didn't doesn't."""
-    service = _make_fake_flux_service(vad_force_turn_endpoint=True)
-    service._user_is_speaking = True
-    await service.force_end_turn()
-
-    await service._handle_message(_turn_info("EndOfTurn", trigger="timeout"))
-    assert service._finalize_requested  # still waiting on our own ForceEndTurn
-
-    service._user_is_speaking = True
-    await service._handle_message(_turn_info("EndOfTurn", trigger="manual"))
-    assert not service._finalize_requested
-    assert service._finalize_pending
+# ---------------------------------------------------------------------------
+# Turn detection by the pipeline (vad_force_turn_endpoint)
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_force_end_turn_losing_the_race_is_not_an_error():
-    """Flux may have ended the turn already; that warning is routine, not a failure."""
-    service = _make_fake_flux_service(vad_force_turn_endpoint=True)
+async def test_vad_force_turn_endpoint_force_ends_turn_on_vad_stop():
+    """The VAD stop signal asks Flux to finalize the audio sent so far."""
+    async with _flux(vad_force_turn_endpoint=True) as (server, session):
+        await server.send(_turn_info("StartOfTurn"))
+        await session.sync(server)
 
-    await service._handle_message(
-        {
-            "type": "Warning",
-            "code": "FORCE_END_TURN_NO_ACTIVE_TURN",
-            "description": "No active turn to end",
-        }
-    )
+        await session.queue_frame(VADUserStoppedSpeakingFrame())
+        await _eventually(lambda: server.received[0])
 
-    assert service.errors == []
-    assert service.pushed_frames == []
+        assert server.received[0] == [{"type": "ForceEndTurn"}]
 
 
 @pytest.mark.asyncio
-async def test_unrecognized_warning_is_not_an_error():
-    """Warnings never interrupt the stream, so none of them push an error."""
-    service = _make_fake_flux_service()
+async def test_flux_turn_detection_ignores_vad_stop():
+    """When Flux owns the turn, VAD must not cut it short."""
+    async with _flux() as (server, session):
+        await server.send(_turn_info("StartOfTurn"))
+        await session.sync(server)
 
-    await service._handle_message(
-        {"type": "Warning", "code": "SOMETHING_NEW", "description": "unrecognized"}
-    )
+        await session.queue_frame(VADUserStoppedSpeakingFrame())
+        await session.update(eot_threshold=0.8)
+        await _eventually(lambda: server.received[0])
 
-    assert service.errors == []
+        assert server.received[0] == [_configure(thresholds={"eot_threshold": 0.8})]
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.asyncio
+async def test_force_end_turn_is_inert_with_no_active_turn():
+    """With no turn in progress there is nothing to finalize."""
+    async with _flux(vad_force_turn_endpoint=True) as (server, session):
+        await session.service.force_end_turn()
+        await session.update(eot_threshold=0.8)
+        await _eventually(lambda: server.received[0])
+
+        assert server.received[0] == [_configure(thresholds={"eot_threshold": 0.8})]
+
+
+@pytest.mark.asyncio
+async def test_force_end_turn_is_inert_on_a_closed_session():
+    """A closed session can't carry a ForceEndTurn."""
+    async with _flux("sagemaker", vad_force_turn_endpoint=True) as (sagemaker, session):
+        await sagemaker.send(_turn_info("StartOfTurn"))
+        await session.sync(sagemaker)
+        bidi = sagemaker.sessions[0]
+        bidi.is_active = False
+
+        await session.service.force_end_turn()
+
+        assert bidi.received == []
+        bidi.end()
+
+
+@pytest.mark.asyncio
+async def test_vad_force_turn_endpoint_suppresses_turn_proposals():
+    """The service transcribes only: the configured strategies own the turn."""
+    async with _flux(vad_force_turn_endpoint=True) as (server, session):
+        await server.send(_turn_info("StartOfTurn"))
+        await server.send(_turn_info("EndOfTurn", trigger="manual"))
+        await session.sync(server)
+
+    # The transcript still reaches the pipeline; only the proposals are dropped.
+    assert session.transcriptions == [("hello there", True)]
+    assert session.proposals() == []
+    assert session.proposals(FrameDirection.UPSTREAM) == []
