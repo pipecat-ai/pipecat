@@ -266,6 +266,8 @@ suite:
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-mistral.py
     scenarios: [scripted/weather_function_call]
+  - bot: function-calling/function-calling-modal.py
+    scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-nebius.py
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-novita.py
