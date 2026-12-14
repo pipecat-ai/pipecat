@@ -972,6 +972,27 @@ class TestToolListPagination(MCPClientTestBase):
         self.assertEqual(server.list_cursors, [None, "page-2"])
 
 
+class _EndlessPages(dict):
+    """tools/list pages that always point at a fresh next cursor."""
+
+    def __missing__(self, cursor):
+        n = 1 if cursor is None else int(cursor.split("-")[1])
+        return ([_tool(f"tool_{n}")], f"page-{n + 1}")
+
+
+class TestToolListPageCap(MCPClientTestBase):
+    async def test_tools_stops_at_the_page_cap(self):
+        client, server = self._make_client([])
+        server.tool_pages = _EndlessPages()
+        with patch.object(mcp_service, "_MAX_TOOL_LIST_PAGES", 3):
+            async with client as mcp:
+                tools_schema = await mcp.tools()
+        self.assertEqual(
+            [s.name for s in tools_schema.standard_tools], ["tool_1", "tool_2", "tool_3"]
+        )
+        self.assertEqual(len(server.list_cursors), 3)
+
+
 class TestDeprecatedRegistrationApi(MCPClientTestBase):
     """register_tools/register_tools_schema/get_tools_schema are deprecated but work."""
 

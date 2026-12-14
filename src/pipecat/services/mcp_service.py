@@ -228,6 +228,10 @@ class _ToolWrapperWithCleanup:
         await self._call_tool(params)
 
 
+# Upper bound on tools/list pages, so a server that never stops returning cursors cannot hang the client.
+_MAX_TOOL_LIST_PAGES = 1000
+
+
 class MCPClient(BaseObject):
     """Client for Model Context Protocol (MCP) servers.
 
@@ -711,6 +715,12 @@ class MCPClient(BaseObject):
         while (cursor := getattr(result, "next_cursor", None)) is not None:
             if cursor in seen_cursors:
                 logger.warning(f"{self} MCP server repeated tools/list cursor {cursor!r}")
+                break
+            if len(seen_cursors) + 1 >= _MAX_TOOL_LIST_PAGES:
+                logger.warning(
+                    f"{self} MCP tools/list returned more than {_MAX_TOOL_LIST_PAGES} pages, "
+                    "using the tools read so far"
+                )
                 break
             seen_cursors.add(cursor)
             result = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
