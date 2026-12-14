@@ -987,6 +987,7 @@ tests/test_rime_v1_tts.py _websocket_url 3
 tests/test_rnnoise_filter.py _resampler_in 1
 tests/test_rnnoise_resampling.py _resampler_in 1
 tests/test_rnnoise_resampling.py _resampler_out 1
+tests/test_runner_downloads.py _resolve_download_path 1
 tests/test_sagemaker_bidi_client.py _CONNECT_BACKOFF_MULTIPLIER 1
 tests/test_sambanova_llm.py _client 1
 tests/test_sambanova_llm.py _process_context 1

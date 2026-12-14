@@ -8,6 +8,7 @@
 
 import importlib.util
 import json
+import os
 import unittest
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -28,6 +29,17 @@ from pipecat.transports.base_transport import TransportParams, VideoInSourcePara
 
 DAILY_AVAILABLE = importlib.util.find_spec("daily") is not None
 BARESIP_AVAILABLE = importlib.util.find_spec("baresip") is not None
+WEBRTC_AVAILABLE = importlib.util.find_spec("aiortc") is not None
+
+# The telephony serializers hang up the call through the provider's API, so they need
+# credentials, which create_transport reads from the environment.
+TELEPHONY_ENV = {
+    "TWILIO_ACCOUNT_SID": "AC1",
+    "TWILIO_AUTH_TOKEN": "token",
+    "TELNYX_API_KEY": "key",
+    "PLIVO_AUTH_ID": "id",
+    "PLIVO_AUTH_TOKEN": "token",
+}
 
 # The first message each telephony provider sends on its WebSocket.
 TELEPHONY_HANDSHAKES = {
@@ -131,7 +143,7 @@ async def _transport_params(
 ) -> Any:
     """The parameters create_transport builds the transport for ``key`` with."""
     runner_args, transport_class = _runner_args_and_transport_class(key)
-    with patch(transport_class) as transport_cls:
+    with patch(transport_class) as transport_cls, patch.dict(os.environ, TELEPHONY_ENV):
         if key == "sip":
             with patch("pipecat.transports.sip.connection.SIPConnection"):
                 await create_transport(runner_args, transport_params, **overrides)
@@ -144,7 +156,7 @@ async def _transport_params(
 
 class TestDefaultTransportParams(unittest.IsolatedAsyncioTestCase):
     async def test_audio_on_without_params(self):
-        params = await _transport_params("webrtc")
+        params = await _transport_params("livekit")
         self.assertIsInstance(params, TransportParams)
         self.assertTrue(params.audio_in_enabled)
         self.assertTrue(params.audio_out_enabled)
@@ -170,8 +182,8 @@ class TestDefaultTransportParams(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(await _transport_params("eval"), EvalTransportParams)
 
     async def test_given_dict_still_required_to_have_the_key(self):
-        with self.assertRaisesRegex(ValueError, "'webrtc'"):
-            await _transport_params("webrtc", {"daily": lambda: TransportParams()})
+        with self.assertRaisesRegex(ValueError, "'livekit'"):
+            await _transport_params("livekit", {"daily": lambda: TransportParams()})
 
     async def test_moq_gets_moq_params(self):
         from pipecat.transports.moq.transport import MOQParams
@@ -192,7 +204,9 @@ class TestDefaultTransportParams(unittest.IsolatedAsyncioTestCase):
 class TestTransportOverrides(unittest.IsolatedAsyncioTestCase):
     async def test_overrides_apply_to_every_default_transport(self):
         audio_filter = _Filter()
-        keys = ["webrtc", "livekit", "websocket", "twilio", "eval", "moq"]
+        keys = ["livekit", "websocket", "twilio", "eval", "moq"]
+        if WEBRTC_AVAILABLE:
+            keys.append("webrtc")
         if DAILY_AVAILABLE:
             keys.append("daily")
         if BARESIP_AVAILABLE:
@@ -214,8 +228,8 @@ class TestTransportOverrides(unittest.IsolatedAsyncioTestCase):
 
     async def test_overrides_apply_on_top_of_a_params_dict(self):
         params = await _transport_params(
-            "webrtc",
-            {"webrtc": lambda: TransportParams(audio_in_enabled=True, audio_out_channels=2)},
+            "livekit",
+            {"livekit": lambda: TransportParams(audio_in_enabled=True, audio_out_channels=2)},
             audio_out_enabled=True,
         )
         self.assertTrue(params.audio_in_enabled)
@@ -224,8 +238,8 @@ class TestTransportOverrides(unittest.IsolatedAsyncioTestCase):
 
     async def test_overrides_win_over_the_params_dict(self):
         params = await _transport_params(
-            "webrtc",
-            {"webrtc": lambda: TransportParams(audio_in_enabled=True)},
+            "livekit",
+            {"livekit": lambda: TransportParams(audio_in_enabled=True)},
             audio_in_enabled=False,
         )
         self.assertFalse(params.audio_in_enabled)
@@ -239,7 +253,7 @@ class TestTransportOverrides(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_field_raises(self):
         with self.assertRaisesRegex(ValueError, "Unknown transport setting"):
-            await _transport_params("webrtc", audio_in_enabeld=True)
+            await _transport_params("livekit", audio_in_enabeld=True)
 
     async def test_transport_specific_field_raises(self):
         with self.assertRaisesRegex(ValueError, "Unknown transport setting"):
@@ -247,15 +261,15 @@ class TestTransportOverrides(unittest.IsolatedAsyncioTestCase):
 
     async def test_deprecated_field_raises(self):
         with self.assertRaisesRegex(ValueError, "Unknown transport setting"):
-            await _transport_params("webrtc", video_out_bitrate=1_000_000)
+            await _transport_params("livekit", video_out_bitrate=1_000_000)
 
     async def test_invalid_value_raises(self):
         with self.assertRaises(ValueError):
-            await _transport_params("webrtc", audio_out_channels="stereo")
+            await _transport_params("livekit", audio_out_channels="stereo")
 
     async def test_validators_run_on_overrides(self):
         with self.assertRaises(ValueError):
-            await _transport_params("webrtc", video_in_sources={"camera": VideoInSourceParams()})
+            await _transport_params("livekit", video_in_sources={"camera": VideoInSourceParams()})
 
     async def test_filter_survives_the_moq_conversion(self):
         audio_filter = _Filter()

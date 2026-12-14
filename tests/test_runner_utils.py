@@ -299,7 +299,11 @@ class TestCreateTransportExposesCallData(unittest.IsolatedAsyncioTestCase):
         ws.iter_text.return_value = MockAsyncIterator([twilio_message])
         args = WebSocketRunnerArguments(websocket=ws)  # transport_type=None -> telephony
 
-        with patch("pipecat.transports.websocket.fastapi.FastAPIWebsocketTransport") as cls:
+        twilio_env = {"TWILIO_ACCOUNT_SID": "AC1", "TWILIO_AUTH_TOKEN": "token"}
+        with (
+            patch("pipecat.transports.websocket.fastapi.FastAPIWebsocketTransport") as cls,
+            patch.dict(os.environ, twilio_env),
+        ):
             result = await create_transport(args)
 
         self.assertIs(result, cls.return_value)
