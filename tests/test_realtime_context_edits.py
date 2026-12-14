@@ -43,9 +43,11 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TTSTextFrame,
 )
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams
+from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -674,6 +676,43 @@ class ProviderInsertionTests:
         (event,) = self._sent()
         self.assertEqual(event["type"], "conversation.item.delete")
         self.assertEqual(event["item_id"], item_id)
+
+
+class TestOpenAIRealtimeContextEdits(
+    ProviderRemovalTests,
+    SetUpItemPerMessageTests,
+    ProviderInsertionTests,
+    unittest.IsolatedAsyncioTestCase,
+):
+    module = "pipecat.services.openai.realtime.llm"
+    refused_change_error_codes = (
+        "item_delete_invalid_item_id",
+        "item_create_invalid_previous_item_id",
+    )
+
+    def _build_service(self):
+        return OpenAIRealtimeLLMService(api_key="test")
+
+    async def test_an_update_removes_a_function_calls_intermediate_result_with_the_call(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        call_messages = await self._model_calls_a_function()
+        await self._function_returns("looking", is_final=False)
+        await self._function_returns("sunny")
+        progress_item_id, output_item_id = self._created_item_ids()
+        self.socket.sent.clear()
+        progress = async_tool_messages.build_intermediate_result_message("call_1", "looking")
+        self.context.add_messages([*call_messages, progress])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
+
+    async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
+        await self._api_sends_reply_text("response.output_text.delta")
+
+        (llm_text,) = self._pushed(LLMTextFrame)
+        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
 
 
 if __name__ == "__main__":
