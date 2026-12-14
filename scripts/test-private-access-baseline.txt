@@ -338,8 +338,6 @@ tests/test_telephony_serializer_rates.py _warned_sites 2
 tests/test_text_type_deprecations.py _aggregation_transforms 2
 tests/test_text_type_deprecations.py _skip_text_types 1
 tests/test_text_type_deprecations.py _text_transforms 2
-tests/test_traced_realtime_llm.py _tracing_context 4
-tests/test_traced_realtime_llm.py _tracing_enabled 1
 tests/test_twilio_serializer.py _api_key_secret 1
 tests/test_twilio_serializer.py _api_key_sid 1
 tests/test_twilio_serializer.py _auth_token 1

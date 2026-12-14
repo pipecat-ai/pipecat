@@ -66,9 +66,11 @@ class _Stub:
 
     name = "stub-realtime"
 
-    def __init__(self):
-        self._tracing_enabled = True
-        self._tracing_context = TracingContext()
+    def __init__(self, tracing_enabled: bool = True):
+        self.tracing_context = TracingContext()
+        # The decorator reads these, as it does on a service.
+        self._tracing_enabled = tracing_enabled
+        self._tracing_context = self.tracing_context
         self._model_name = "rt-model"
         self.pushed = []
         self.tasks = []
@@ -451,11 +453,11 @@ async def test_reply_with_no_speech_before_it_has_no_input(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_reply_is_parented_to_the_turn_of_its_speech_end(exporter, svc):
-    turn_a = _turn_context(svc._tracing_context, "turn")
+    turn_a = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
     await svc.push_frame(TranscriptionFrame("Hi", "", "", finalized=False), UP)
     turn_a.end()
-    turn_b = _turn_context(svc._tracing_context, "turn")
+    turn_b = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
     await svc.start_llm_usage_metrics(_usage())
@@ -468,7 +470,7 @@ async def test_reply_is_parented_to_the_turn_of_its_speech_end(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_reply_without_speech_end_is_parented_to_the_current_turn(exporter, svc):
-    turn = _turn_context(svc._tracing_context, "turn")
+    turn = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
     await svc.start_llm_usage_metrics(_usage())
@@ -609,8 +611,8 @@ async def test_partial_usage_reports_are_summed(exporter, svc):
 
 
 @pytest.mark.asyncio
-async def test_tracing_disabled_records_nothing(exporter, svc):
-    svc._tracing_enabled = False
+async def test_tracing_disabled_records_nothing(exporter):
+    svc = Stub(tracing_enabled=False)
     await _normal_reply(svc, speech_end=time.time())
     await svc.push_frame(
         FunctionCallInProgressFrame(function_name="f", tool_call_id="c1", arguments={})
@@ -718,7 +720,7 @@ async def test_interrupted_reply_never_ends_before_its_start(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_tool_call_span_covers_in_progress_to_final_result(exporter, svc):
-    turn = _turn_context(svc._tracing_context, "turn")
+    turn = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(
         FunctionCallInProgressFrame(
             function_name="get_weather", tool_call_id="c1", arguments={"city": "Rome"}
