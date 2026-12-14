@@ -74,6 +74,22 @@ _IGNORED_INTERRUPT_WARNINGS = (
 )
 
 
+@dataclass
+class _PlayedContext:
+    """The audio context whose audio or text was pushed downstream last.
+
+    Parameters:
+        context_id: The context's ID.
+        interruptible: Whether an interruption may discard the context.
+        prefix: The first words of the context's text, when that text goes into
+            the conversation context; they identify the message to correct.
+    """
+
+    context_id: str
+    interruptible: bool
+    prefix: str | None = None
+
+
 class DeepgramFluxTTSBase(TTSService):
     """Base class for Deepgram Flux TTS services across transports.
 
@@ -156,8 +172,7 @@ class DeepgramFluxTTSBase(TTSService):
         self._audio_pushed_s = 0.0
         self._playout_ends_at = 0.0
         self._last_interrupt_offset_ms = 0
-        self._first_spoken_text: dict[str, str] = {}
-        self._last_spoken_text: str | None = None
+        self._played: _PlayedContext | None = None
         self._interrupt_sent = False
         self._pending_interrupts: deque[str | None] = deque()
         # Interrupts whose correction the context doesn't hold yet.
@@ -342,25 +357,20 @@ class DeepgramFluxTTSBase(TTSService):
             direction: The direction of frame flow in the pipeline.
         """
         if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, (TTSAudioRawFrame, TTSTextFrame)) and frame.context_id:
+                if not self._played or self._played.context_id != frame.context_id:
+                    context = self._tts_contexts.get(frame.context_id)
+                    interruptible = context.interruptible if context else True
+                    self._played = _PlayedContext(frame.context_id, interruptible)
             if isinstance(frame, TTSAudioRawFrame):
                 duration = frame.num_frames / frame.sample_rate
                 self._audio_pushed_s += duration
                 self._playout_ends_at = max(monotonic(), self._playout_ends_at) + duration
-            elif isinstance(frame, TTSTextFrame) and frame.context_id and frame.append_to_context:
+            elif isinstance(frame, TTSTextFrame) and self._played and frame.append_to_context:
                 prefix = " ".join(frame.text.split())
-                if prefix and frame.context_id not in self._first_spoken_text:
-                    self._first_spoken_text[frame.context_id] = prefix
-                    self._last_spoken_text = prefix
+                if prefix and not self._played.prefix:
+                    self._played.prefix = prefix
         await super().push_frame(frame, direction)
-
-    async def on_audio_context_completed(self, context_id: str):
-        """Forget the text of a completed context.
-
-        Args:
-            context_id: The ID of the audio context that finished processing.
-        """
-        self._first_spoken_text.pop(context_id, None)
-        await super().on_audio_context_completed(context_id)
 
     async def on_audio_context_interrupted(self, context_id: str):
         """Cancel the turn on the Flux connection when the user barges in.
@@ -371,7 +381,10 @@ class DeepgramFluxTTSBase(TTSService):
         Args:
             context_id: The ID of the audio context that was interrupted.
         """
-        await self._send_interrupt(self._first_spoken_text.pop(context_id, None))
+        played = self._played
+        await self._send_interrupt(
+            played.prefix if played and played.context_id == context_id else None
+        )
         await super().on_audio_context_interrupted(context_id)
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
@@ -379,8 +392,15 @@ class DeepgramFluxTTSBase(TTSService):
         await super()._handle_interruption(frame, direction)
         # Flux generates faster than real time, so a turn it has finished can
         # still be playing; it still reports which of its words were played.
-        if not self._interrupt_sent and self._playback_backlog_s() > 0:
-            await self._send_interrupt(self._last_spoken_text)
+        # Speech that must not be interrupted is left to play out.
+        played = self._played
+        if (
+            not self._interrupt_sent
+            and played
+            and played.interruptible
+            and self._playback_backlog_s() > 0
+        ):
+            await self._send_interrupt(played.prefix)
 
     def _playback_backlog_s(self) -> float:
         return max(0.0, self._playout_ends_at - monotonic())
@@ -549,8 +569,7 @@ class DeepgramFluxTTSBase(TTSService):
             self._audio_pushed_s = 0.0
             self._playout_ends_at = 0.0
             self._last_interrupt_offset_ms = 0
-            self._first_spoken_text.clear()
-            self._last_spoken_text = None
+            self._played = None
             self._pending_interrupts.clear()
             self._unapplied_corrections = 0
             self._corrections_applied.set()

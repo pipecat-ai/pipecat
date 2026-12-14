@@ -41,7 +41,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.flux import tts_base
 from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService
-from pipecat.services.tts_service import TextAggregationMode, TTSService
+from pipecat.services.tts_service import TextAggregationMode, TTSContext, TTSService
 from pipecat.tests.utils import SleepFrame, run_test
 
 AUDIO_CHUNK_1 = b"\x00\x01" * 512
@@ -342,6 +342,63 @@ async def test_flux_tts_interrupts_a_finished_turn_that_is_still_playing():
 
     sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
     assert sent == [{"type": "Interrupt", "playback_offset": {"type": "time_ms", "value": 1500}}]
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_leaves_uninterruptible_speech_playing():
+    """A barge-in while uninterruptible speech plays sends no Interrupt."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    tts_service._tts_contexts["turn"] = TTSContext(interruptible=False)
+    text = TTSTextFrame("Transferring you now.", text_type="sentence", context_id="turn")
+    audio = TTSAudioRawFrame(b"\0" * 96000, 24000, 1, context_id="turn")
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()),
+        patch.object(TTSService, "_handle_interruption", new=AsyncMock()),
+    ):
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        clock.return_value = 10.5
+        await tts_service._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    assert not websocket.send.called
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_interrupted_speech_outside_context_corrects_nothing():
+    """Speech kept out of the context leaves the reply before it uncorrected."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    reply = TTSTextFrame("Reply heard in full.", text_type="sentence", context_id="reply")
+    filler = TTSTextFrame("Let me check.", text_type="sentence", context_id="filler")
+    filler.append_to_context = False
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+        patch.object(TTSService, "_handle_interruption", new=AsyncMock()),
+    ):
+        await tts_service.push_frame(reply)
+        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 4800, 24000, 1, context_id="reply"))
+        clock.return_value = 11.0
+        await tts_service.push_frame(filler)
+        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 96000, 24000, 1, context_id="filler"))
+        clock.return_value = 11.5
+        await tts_service._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 600, "text_spoken": "Let "}
+        )
+
+    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
+    assert [message["type"] for message in sent] == ["Interrupt"]
+    pushed = [call.args[0] for call in push.call_args_list]
+    assert not any(isinstance(frame, LLMMessagesTransformFrame) for frame in pushed)
 
 
 @pytest.mark.asyncio
