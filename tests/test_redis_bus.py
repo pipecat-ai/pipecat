@@ -87,7 +87,7 @@ class FakeRedis:
 
     def __init__(self):
         self.pubsubs: list[FakePubSub] = []
-        self._published: list[tuple[str, bytes]] = []
+        self.published: list[tuple[str, bytes]] = []
 
     def pubsub(self):
         ps = FakePubSub()
@@ -95,7 +95,7 @@ class FakeRedis:
         return ps
 
     async def publish(self, channel: str, data: bytes):
-        self._published.append((channel, data))
+        self.published.append((channel, data))
         # Fan out to all pubsub instances
         for ps in self.pubsubs:
             ps.inject(channel, data)
@@ -120,8 +120,8 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
         msg = BusDataMessage(source="task_a", target="task_b")
         await self.bus.send(msg)
 
-        self.assertEqual(len(self.redis._published), 1)
-        channel, data = self.redis._published[0]
+        self.assertEqual(len(self.redis.published), 1)
+        channel, data = self.redis.published[0]
         self.assertEqual(channel, "test:bus")
         self.assertIsInstance(data, bytes)
 
@@ -144,7 +144,7 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
         await self.bus.stop()
 
         # Not published to Redis
-        self.assertEqual(len(self.redis._published), 0)
+        self.assertEqual(len(self.redis.published), 0)
         # But delivered locally
         self.assertEqual(len(received), 1)
         self.assertIsInstance(received[0], BusAddWorkerMessage)
@@ -239,7 +239,7 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
             channel="custom:channel",
         )
         await bus.send(BusDataMessage(source="a"))
-        self.assertEqual(self.redis._published[0][0], "custom:channel")
+        self.assertEqual(self.redis.published[0][0], "custom:channel")
 
     async def test_stop_cleans_up(self):
         """stop() cancels the reader worker and unsubscribes from Redis."""
