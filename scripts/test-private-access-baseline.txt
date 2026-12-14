@@ -242,7 +242,6 @@ tests/test_base_input_transport.py _audio_in_queue 1
 tests/test_base_input_transport.py _create_audio_task 1
 tests/test_base_input_transport.py _params 1
 tests/test_base_input_transport.py _start_audio_in_streaming 4
-tests/test_base_object.py _call_event_handler 6
 tests/test_base_output_transport.py _audio_queue 3
 tests/test_base_output_transport.py _audio_task 4
 tests/test_base_output_transport.py _bot_speaking 7
@@ -261,8 +260,6 @@ tests/test_bland_tts.py _connect_websocket 1
 tests/test_bland_tts.py _websocket 2
 tests/test_bland_tts.py _websocket_connect 1
 tests/test_bot_capabilities.py _setup 1
-tests/test_bus_json_serializer.py _deserialize_value 3
-tests/test_bus_json_serializer.py _serialize_value 3
 tests/test_cartesia_stt.py _connect_websocket 14
 tests/test_cartesia_stt.py _request_reconnect 1
 tests/test_cartesia_stt.py _sample_rate 1
@@ -825,8 +822,6 @@ tests/test_heygen_video.py _queue 3
 tests/test_heygen_video.py _resampler 2
 tests/test_heygen_video.py _send_resampler_tail 1
 tests/test_heygen_video.py _send_task_handler 2
-tests/test_idle_frame_processor.py _idle_event 3
-tests/test_idle_frame_processor.py _idle_task_handler 1
 tests/test_inworld_realtime_context.py _connect 2
 tests/test_inworld_realtime_context.py _context 1
 tests/test_inworld_realtime_context.py _handle_context 2
@@ -849,7 +844,6 @@ tests/test_inworld_tts_reconnect.py _reconnect_backoff_max_wait 1
 tests/test_inworld_tts_reconnect.py _reconnect_backoff_min_wait 1
 tests/test_inworld_tts_reconnect.py _send 1
 tests/test_inworld_tts_reconnect.py _ws_send_timeout 1
-tests/test_job_group.py _job_groups 6
 tests/test_keenable_web_search.py _SERVER_SEARCH_TOOL 1
 tests/test_keenable_web_search.py _SERVER_URL 1
 tests/test_kokoro_tts_download.py _download_file 1
@@ -1278,25 +1272,13 @@ tests/test_perplexity_agent_llm.py _push_llm_text 1
 tests/test_perplexity_agent_llm.py _settings 1
 tests/test_perplexity_agent_llm.py _token_usage 1
 tests/test_perplexity_agent_llm.py _update_settings 2
-tests/test_pgmq_backends.py _queue_name 1
-tests/test_pgmq_bus.py _backend 4
-tests/test_pgmq_bus.py _peer_cache 4
-tests/test_pgmq_bus.py _queue_name 12
-tests/test_pgmq_bus.py _reader_task 2
 tests/test_pipecat_tone_reader.py _models 1
 tests/test_pipecat_tone_tagger.py _decode 1
 tests/test_pipecat_tone_tagger.py _input 1
 tests/test_pipecat_tone_tagger.py _labels 1
 tests/test_pipecat_tone_tagger.py _models 2
 tests/test_pipecat_voice_reader.py _models 1
-tests/test_pipeline_worker_ui_bridge.py _call_event_handler 1
-tests/test_pipeline_worker_ui_bridge.py _event_tasks 1
-tests/test_pipeline_worker_ui_bridge.py _rtvi 6
 tests/test_plivo_tts.py _receive_task 1
-tests/test_processor_unusable_policy.py _processor_unusable_policy 1
-tests/test_processor_unusable_policy.py _unusable_processors 2
-tests/test_processor_usable.py _update_settings 2
-tests/test_processor_usable_gating.py _speech_buffer 1
 tests/test_provider_watch_scripts.py _find_unit 1
 tests/test_provider_watch_scripts.py _kv_pairs 2
 tests/test_provider_watch_scripts.py _registry_entry 1
@@ -1340,8 +1322,6 @@ tests/test_realtime_tool_result_encoding.py _send_tool_result 5
 tests/test_realtime_tool_sync.py _functions 1
 tests/test_realtime_tool_sync.py _send_session_update 1
 tests/test_redis_bus.py _published 4
-tests/test_redis_bus.py _pubsub 2
-tests/test_redis_bus.py _reader_task 2
 tests/test_resembleai_tts.py _connect_websocket 1
 tests/test_resembleai_tts.py _disconnect_websocket 1
 tests/test_resembleai_tts.py _receive_messages 1
@@ -1704,7 +1684,6 @@ tests/test_stt_usage_metrics.py _stt_span_state 2
 tests/test_stt_usage_metrics.py _stt_usage_pending_seconds 2
 tests/test_stt_usage_metrics.py _tracing_enabled 2
 tests/test_stt_usage_metrics.py _websocket 1
-tests/test_sync_parallel_pipeline.py _frame_order 1
 tests/test_tavus_transport.py _api 4
 tests/test_tavus_transport.py _audio_queue 1
 tests/test_tavus_transport.py _client 8
@@ -1761,12 +1740,6 @@ tests/test_twilio_serializer.py _auth_token 1
 tests/test_twilio_serializer.py _hang_up_call 3
 tests/test_twilio_serializer_base_url.py _base_url 1
 tests/test_twilio_serializer_base_url.py _build_call_resource_url 1
-tests/test_ui_job_lifecycle.py _create_job_group 1
-tests/test_ui_job_lifecycle.py _job_groups 13
-tests/test_ui_job_lifecycle.py _recorded 2
-tests/test_ui_job_lifecycle.py _send_job_request 1
-tests/test_ui_job_lifecycle.py _task_manager 2
-tests/test_ui_job_lifecycle.py _wait_workers_ready 2
 tests/test_ui_tools.py _collect_tools 1
 tests/test_ui_worker.py _call_event_handler 1
 tests/test_ui_worker.py _conversation_id 1
@@ -1796,7 +1769,6 @@ tests/test_user_bot_latency_observer.py _metrics 1
 tests/test_user_bot_latency_observer.py _processor_name 1
 tests/test_user_turn_controller.py _event_handlers 1
 tests/test_user_turn_controller.py _warned_sites 3
-tests/test_utils_startup.py _setup_file_paths 1
 tests/test_version_banner.py _should_log_version_banner 2
 tests/test_video_in_sources.py _PEER_ID 1
 tests/test_video_in_sources.py _VideoInSampler 1
