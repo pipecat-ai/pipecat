@@ -32,6 +32,7 @@ from pipecat.frames.frames import (
     FilterUpdateSettingsFrame,
     Frame,
     FunctionCallInProgressFrame,
+    HeartbeatFrame,
     InputAudioRawFrame,
     InterruptionFrame,
     MixerControlFrame,
@@ -1214,6 +1215,37 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
             self.assertIn(frame, self._written(transport))
         finally:
             await transport.cancel(CancelFrame())
+
+    async def test_heartbeat_passes_queued_audio_while_other_control_frames_wait(self):
+        transport = await _make_transport(audio_out_sample_rate=16000)
+        self.addAsyncCleanup(transport.cleanup)
+        write_started = asyncio.Event()
+        release_write = asyncio.Event()
+
+        async def write(frame: Frame) -> bool:
+            if isinstance(frame, OutputAudioRawFrame):
+                write_started.set()
+                await release_write.wait()
+            return True
+
+        transport.write_frame.side_effect = write
+        await transport.process_frame(_one_second_of_audio(), FrameDirection.DOWNSTREAM)
+        await asyncio.wait_for(write_started.wait(), timeout=1)
+
+        next_turn = TTSStartedFrame()
+        heartbeat = HeartbeatFrame(timestamp=transport.get_clock().get_time())
+        await transport.process_frame(next_turn, FrameDirection.DOWNSTREAM)
+        await transport.process_frame(heartbeat, FrameDirection.DOWNSTREAM)
+        transport.push_frame.assert_any_await(heartbeat, FrameDirection.DOWNSTREAM)
+        self.assertIn(heartbeat, self._written(transport))
+        self.assertNotIn(next_turn, self._written(transport))
+
+        release_write.set()
+        await transport.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+        self.assertIn(next_turn, self._written(transport))
+        self.assertEqual(self._written(transport).count(heartbeat), 1)
+        pushed = [call.args[0] for call in transport.push_frame.await_args_list]
+        self.assertEqual([f for f in pushed if f in (heartbeat, next_turn)], [heartbeat, next_turn])
 
     async def test_input_frames_are_not_written(self):
         transport = await _make_transport()

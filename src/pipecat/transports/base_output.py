@@ -34,6 +34,7 @@ from pipecat.frames.frames import (
     EndFrame,
     FilterControlFrame,
     Frame,
+    HeartbeatFrame,
     InputFrame,
     InterruptionFrame,
     MixerControlFrame,
@@ -348,9 +349,9 @@ class BaseOutputTransport(FrameProcessor):
         the mixer, filter and volume control frames). Output frames from upstream
         arrive only if they are system frames, such as urgent transport messages
         and DTMF: the others are written in order with the audio going downstream.
-        System frames and frames from upstream arrive right away, audio and video
-        frames and frames with a timestamp when they are due to play, and any
-        other frame once the audio queued before it has been sent. The bot
+        System frames, heartbeats and frames from upstream arrive right away.
+        Audio, video and timestamped frames arrive when they are due to play.
+        Other frames arrive once the audio queued before them has been sent. The bot
         started, stopped and speaking frames arrive when the transport creates
         them. Transports override this to write the frames they support.
 
@@ -542,7 +543,8 @@ class BaseOutputTransport(FrameProcessor):
         elif direction == FrameDirection.UPSTREAM:
             await self.push_frame(frame, direction)
             await self._handle_upstream_frame(frame)
-        elif isinstance(frame, SystemFrame):
+        elif isinstance(frame, (SystemFrame, HeartbeatFrame)):
+            # Heartbeats track processor progress independently of audio playout.
             await self.push_frame(frame, direction)
             await self._handle_frame(frame)
         else:
@@ -556,7 +558,7 @@ class BaseOutputTransport(FrameProcessor):
 
         if isinstance(frame, InterruptionFrame):
             await sender.handle_interruptions(frame)
-        elif isinstance(frame, SystemFrame):
+        elif isinstance(frame, (SystemFrame, HeartbeatFrame)):
             await sender.handle_immediate_frame(frame)
         elif isinstance(frame, OutputAudioRawFrame):
             await sender.handle_audio_frame(frame)
