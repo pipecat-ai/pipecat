@@ -1007,6 +1007,7 @@ tests/test_rime_v1_tts.py _websocket_url 3
 tests/test_rnnoise_filter.py _resampler_in 1
 tests/test_rnnoise_resampling.py _resampler_in 1
 tests/test_rnnoise_resampling.py _resampler_out 1
+tests/test_runner_downloads.py _resolve_download_path 1
 tests/test_runner_utils.py _params 2
 tests/test_s3_recording_storage.py _abort 3
 tests/test_s3_recording_storage.py _create_client 1
