@@ -19,6 +19,7 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     EndFrame,
+    ErrorFrame,
     Frame,
     FunctionCallCancelFrame,
     FunctionCallFromLLM,
@@ -83,7 +84,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
     UserBackchannelMessage,
     UserTurnMessageAddedMessage,
     UserTurnStoppedMessage,
-    _AssistantTurnInterruptedFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.tests.utils import SleepFrame, run_test
@@ -102,7 +102,6 @@ from pipecat.turns.user_stop import (
     BaseUserTurnStopStrategy,
     ExternalUserTurnStopStrategy,
     SpeechTimeoutUserTurnStopStrategy,
-    TurnAnalyzerUserTurnStopStrategy,
 )
 from pipecat.turns.user_turn_strategies import (
     ExternalUserTurnStrategies,
@@ -111,7 +110,9 @@ from pipecat.turns.user_turn_strategies import (
     UserTurnStrategies,
     UserTurnStrategiesParams,
 )
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.text.base_text_aggregator import TextType
+from tests.frame_processor_helpers import frame_processor_setup
 
 USER_TURN_STOP_TIMEOUT = 0.2
 TRANSCRIPTION_TIMEOUT = 0.1
@@ -142,6 +143,59 @@ class EndAfterTurnStop(FrameProcessor):
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._turn_stopped.wait(), timeout=5.0)
         await self.push_frame(frame, direction)
+
+
+class _LoggedSpeechTimeoutStop(SpeechTimeoutUserTurnStopStrategy):
+    """Adds itself and each frame it processes to a shared log."""
+
+    def __init__(self, log: list, **kwargs):
+        super().__init__(**kwargs)
+        self.log = log
+
+    async def process_frame(self, frame: Frame):
+        self.log.append((self, frame))
+        return await super().process_frame(frame)
+
+
+class _LoggedExternalStop(ExternalUserTurnStopStrategy):
+    """Adds itself and each frame it processes to a shared log."""
+
+    def __init__(self, log: list, **kwargs):
+        super().__init__(**kwargs)
+        self.log = log
+
+    async def process_frame(self, frame: Frame):
+        self.log.append((self, frame))
+        return await super().process_frame(frame)
+
+
+def _transcription(text: str = "Hello") -> TranscriptionFrame:
+    return TranscriptionFrame(text=text, user_id="", timestamp="now")
+
+
+async def _run_user_turns(
+    user_aggregator: LLMUserAggregator, frames: list[Frame], *, pipeline: Pipeline | None = None
+) -> tuple[list, list]:
+    """Run frames through the user aggregator.
+
+    Returns the strategies that started and stopped user turns, in order. A
+    turn the session end closes is stopped by no strategy (None).
+    """
+    started = []
+    stopped = []
+
+    @user_aggregator.event_handler("on_user_turn_started")
+    async def on_user_turn_started(aggregator, strategy):
+        started.append(strategy)
+
+    @user_aggregator.event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(aggregator, strategy, message):
+        stopped.append(strategy)
+
+    await run_test(
+        pipeline or Pipeline([user_aggregator]), frames_to_send=[*frames, SleepFrame(sleep=0.1)]
+    )
+    return started, stopped
 
 
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
@@ -393,26 +447,34 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
 
     async def test_service_requested_turn_strategies_applied(self):
         """An STTMetadataFrame swaps the defaults when the user set none."""
-        context = LLMContext()
-        user_aggregator = LLMUserAggregator(context)  # no user_turn_strategies
+        log = []
+        recommended_start = ExternalUserTurnStartStrategy()
+        recommended_stop = _LoggedExternalStop(log)
+        user_aggregator = LLMUserAggregator(LLMContext())  # no user_turn_strategies
 
         frame = STTMetadataFrame(
             service_name="some-stt",
             ttfs_p99_latency=0.0,
-            user_turn_strategies=ExternalUserTurnStrategies(),
+            user_turn_strategies=UserTurnStrategies(
+                start=[recommended_start], stop=[recommended_stop]
+            ),
         )
-        await run_test(Pipeline([user_aggregator]), frames_to_send=[frame])
+        probe = _transcription()
+        started, _ = await _run_user_turns(
+            user_aggregator, [frame, probe, SleepFrame(), UserStartedSpeakingFrame()]
+        )
 
-        strategies = user_aggregator._user_turn_controller._user_turn_strategies
-        self.assertTrue(any(isinstance(s, ExternalUserTurnStartStrategy) for s in strategies.start))
-        self.assertTrue(any(isinstance(s, ExternalUserTurnStopStrategy) for s in strategies.stop))
+        # The service's start strategy starts the turn, not the transcription.
+        self.assertEqual(started, [recommended_start])
+        self.assertIn((recommended_stop, probe), log)
 
     async def test_user_strategies_override_service_request(self):
         """A user-provided strategy wins; the service's request is ignored."""
+        log = []
         existing_stop = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
-        context = LLMContext()
+        recommended_stop = _LoggedExternalStop(log)
         user_aggregator = LLMUserAggregator(
-            context,
+            LLMContext(),
             params=LLMUserAggregatorParams(
                 user_turn_strategies=UserTurnStrategies(stop=[existing_stop])
             ),
@@ -421,17 +483,31 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         frame = STTMetadataFrame(
             service_name="some-stt",
             ttfs_p99_latency=0.0,
-            user_turn_strategies=ExternalUserTurnStrategies(),
+            user_turn_strategies=UserTurnStrategies(
+                start=[ExternalUserTurnStartStrategy()], stop=[recommended_stop]
+            ),
         )
-        await run_test(Pipeline([user_aggregator]), frames_to_send=[frame])
+        started, stopped = await _run_user_turns(
+            user_aggregator,
+            [
+                frame,
+                VADUserStartedSpeakingFrame(),
+                _transcription(),
+                SleepFrame(),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+            ],
+        )
 
-        strategies = user_aggregator._user_turn_controller._user_turn_strategies
-        self.assertEqual(strategies.stop, [existing_stop])
-        self.assertFalse(any(isinstance(s, ExternalUserTurnStopStrategy) for s in strategies.stop))
+        self.assertEqual([type(s) for s in started], [VADUserTurnStartStrategy])
+        self.assertEqual(stopped, [existing_stop])
+        self.assertEqual(log, [])
 
     async def test_an_extending_list_joins_the_service_request(self):
         """An extending stop list is added to the service's."""
-        existing_stop = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+        log = []
+        existing_stop = _LoggedSpeechTimeoutStop(log, user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+        recommended_stop = _LoggedExternalStop(log)
         user_aggregator = LLMUserAggregator(
             LLMContext(),
             params=LLMUserAggregatorParams(
@@ -445,20 +521,22 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         frame = STTMetadataFrame(
             service_name="some-stt",
             ttfs_p99_latency=0.0,
-            user_turn_strategies=ExternalUserTurnStrategies(),
+            user_turn_strategies=UserTurnStrategies(
+                start=[ExternalUserTurnStartStrategy()], stop=[recommended_stop]
+            ),
         )
-        await run_test(Pipeline([user_aggregator]), frames_to_send=[frame])
+        probe = _transcription()
+        await _run_user_turns(user_aggregator, [frame, probe])
 
-        strategies = user_aggregator._user_turn_controller._user_turn_strategies
+        # Both stop strategies see the frame, the service's first.
         self.assertEqual(
-            [type(s) for s in strategies.stop or []],
-            [ExternalUserTurnStopStrategy, SpeechTimeoutUserTurnStopStrategy],
+            [strategy for strategy, f in log if f is probe], [recommended_stop, existing_stop]
         )
-        self.assertIs((strategies.stop or [])[-1], existing_stop)
 
     async def test_an_extending_list_joins_the_defaults_without_a_service(self):
         """With no service recommending strategies, an extending stop list joins the defaults."""
-        existing_stop = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+        log = []
+        existing_stop = _LoggedSpeechTimeoutStop(log, user_speech_timeout=TRANSCRIPTION_TIMEOUT)
         user_aggregator = LLMUserAggregator(
             LLMContext(),
             params=LLMUserAggregatorParams(
@@ -469,11 +547,14 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-        strategies = user_aggregator._user_turn_controller._user_turn_strategies
-        self.assertEqual(
-            [type(s) for s in strategies.stop or []],
-            [TurnAnalyzerUserTurnStopStrategy, SpeechTimeoutUserTurnStopStrategy],
+        probe = _transcription()
+        down_frames, _ = await run_test(Pipeline([user_aggregator]), frames_to_send=[probe])
+
+        # The default turn analyzer stop strategy announces its parameters.
+        self.assertTrue(
+            any(isinstance(f, SpeechControlParamsFrame) and f.turn_params for f in down_frames)
         )
+        self.assertIn((existing_stop, probe), log)
 
     async def _resume_after_the_answer_started(
         self, start: UserTurnStrategies, *after: Frame, **params
@@ -1189,9 +1270,9 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
                 filter_incomplete_user_turns=True,
                 user_turn_strategies=UserTurnStrategies(stop=[existing]),
             )
-            aggregator = LLMUserAggregator(context, params=params)
+            LLMUserAggregator(context, params=params)
 
-        stop_strategies = aggregator._params.user_turn_strategies.stop
+        stop_strategies = params.user_turn_strategies.stop
         self.assertEqual(len(stop_strategies), 2)
         self.assertIs(stop_strategies[0], existing)
         self.assertIsInstance(stop_strategies[1], LLMTurnCompletionUserTurnStopStrategy)
@@ -3655,11 +3736,28 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn("`b`", msgs[0])
 
+    async def _announces(self, aggregator, tools, direction=FrameDirection.DOWNSTREAM) -> bool:
+        """Whether the aggregator adds a tool change message for an LLMSetToolsFrame."""
+        before = len(_developer_messages(aggregator.context))
+        await run_test(
+            aggregator,
+            frames_to_send=[LLMSetToolsFrame(tools=tools)],
+            frames_to_send_direction=direction,
+        )
+        return len(_developer_messages(aggregator.context)) > before
+
+    async def _pair_announces(self, pair: LLMContextAggregatorPair) -> tuple[bool, bool]:
+        """Whether each half of the pair announces a tool change."""
+        user = await self._announces(pair.user(), _tools("a"))
+        assistant = await self._announces(
+            pair.assistant(), _tools("a", "b"), FrameDirection.UPSTREAM
+        )
+        return user, assistant
+
     async def test_pair_propagates_flag_to_both(self):
         context = LLMContext()
         pair = LLMContextAggregatorPair(context, add_tool_change_messages=True)
-        self.assertTrue(pair.user()._add_tool_change_messages)
-        self.assertTrue(pair.assistant()._add_tool_change_messages)
+        self.assertEqual(await self._pair_announces(pair), (True, True))
 
     async def test_pair_arg_overrides_per_params_settings(self):
         context = LLMContext()
@@ -3669,8 +3767,7 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
             assistant_params=LLMAssistantAggregatorParams(add_tool_change_messages=False),
             add_tool_change_messages=True,
         )
-        self.assertTrue(pair.user()._add_tool_change_messages)
-        self.assertTrue(pair.assistant()._add_tool_change_messages)
+        self.assertEqual(await self._pair_announces(pair), (True, True))
 
     async def test_pair_default_respects_per_params(self):
         context = LLMContext()
@@ -3679,8 +3776,7 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
             user_params=LLMUserAggregatorParams(add_tool_change_messages=True),
             assistant_params=LLMAssistantAggregatorParams(add_tool_change_messages=False),
         )
-        self.assertTrue(pair.user()._add_tool_change_messages)
-        self.assertFalse(pair.assistant()._add_tool_change_messages)
+        self.assertEqual(await self._pair_announces(pair), (True, False))
 
 
 class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
@@ -3700,81 +3796,98 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         )
         return context, pair
 
+    def _trailing_write_frames(self) -> list[Frame]:
+        """A transcript, then an assistant response, with no user turn frames."""
+        return [
+            _transcription("Hello!"),
+            SleepFrame(),
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hi!"),
+            LLMFullResponseEndFrame(),
+        ]
+
     async def test_pair_propagates_realtime_mode_to_halves(self):
-        _, pair = self._build_pair(realtime_service_mode=True)
-        # Realtime mode is one-way: the assistant holds the back-ref so
-        # it can flush the user on LLMFullResponseStartFrame. The user
-        # has no back-ref — the assistant writes its own message on
-        # LLMFullResponseEndFrame, so it doesn't need to call back.
-        self.assertIs(pair.assistant()._paired_user_aggregator, pair.user())
-        self.assertTrue(pair.user()._realtime_service_mode)
-        self.assertTrue(pair.assistant()._realtime_service_mode)
+        context, pair = self._build_pair(realtime_service_mode=True)
+        started, _ = await _run_user_turns(
+            pair.user(),
+            self._trailing_write_frames(),
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
+        )
+        # In realtime mode the user half doesn't start a turn on a transcript, and the
+        # assistant half writes the user message when its response starts.
+        self.assertEqual(started, [])
+        roles_contents = [(m["role"], m["content"]) for m in context.get_messages()]
+        self.assertEqual(roles_contents, [("user", "Hello!"), ("assistant", "Hi!")])
 
     async def test_pair_defaults_to_auto_mode(self):
-        # Default: realtime_service_mode is auto-configured (None), and the
-        # assistant→user back-reference is always wired so it's ready if a
-        # realtime service later auto-enables the mode.
+        # Default: realtime_service_mode is auto-configured, so until a realtime
+        # service announces itself the pair behaves as in cascade mode.
         _, pair = self._build_pair()
-        self.assertIs(pair.assistant()._paired_user_aggregator, pair.user())
-        self.assertIsNone(pair.user()._realtime_service_mode)
-        self.assertIsNone(pair.assistant()._realtime_service_mode)
+        started, _ = await _run_user_turns(
+            pair.user(), [_transcription()], pipeline=Pipeline([pair.user(), pair.assistant()])
+        )
+        self.assertEqual([type(s) for s in started], [TranscriptionUserTurnStartStrategy])
 
     async def test_realtime_strategy_mutations_with_defaults(self):
         # With realtime_service_mode explicitly enabled, the init-time
-        # mutations apply (drop the transcription start strategy, flip
-        # wait_for_transcript on default stops). No metadata frame has
+        # mutations drop the transcription start strategy. No metadata frame has
         # arrived, so no service-recommended external strategies are installed.
         _, pair = self._build_pair(realtime_service_mode=True)
-        strategies = pair.user()._user_turn_controller._user_turn_strategies
-        for s in strategies.start:
-            self.assertNotIsInstance(s, TranscriptionUserTurnStartStrategy)
-        # Default VAD start strategy is preserved; no External strategies
-        # installed yet.
-        self.assertTrue(any(isinstance(s, VADUserTurnStartStrategy) for s in strategies.start))
-        self.assertFalse(
-            any(isinstance(s, ExternalUserTurnStartStrategy) for s in strategies.start)
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                _transcription(),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                VADUserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
         )
-        self.assertFalse(any(isinstance(s, ExternalUserTurnStopStrategy) for s in strategies.stop))
-        for s in strategies.stop:
-            if hasattr(s, "wait_for_transcript"):
-                self.assertFalse(s.wait_for_transcript)
+        # Only the default VAD start strategy starts the turn.
+        self.assertEqual([type(s) for s in started], [VADUserTurnStartStrategy])
 
     async def test_realtime_metadata_applies_recommended_external_strategies(self):
         # A realtime service recommending ExternalUserTurnStrategies (and no
         # custom user strategies) installs them, then realtime mode mutates
         # them (wait_for_transcript=False).
         _, pair = self._build_pair(realtime_service_mode=True)
-        frames_to_send = [
-            LLMServiceMetadataFrame(
-                service_name="FakeRealtimeLLM",
-                is_realtime_service=True,
-                user_turn_strategies=ExternalUserTurnStrategies(),
-            ),
-        ]
-        await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        strategies = pair.user()._user_turn_controller._user_turn_strategies
-        self.assertEqual(len(strategies.start), 1)
-        self.assertIsInstance(strategies.start[0], ExternalUserTurnStartStrategy)
-        self.assertEqual(len(strategies.stop), 1)
-        self.assertIsInstance(strategies.stop[0], ExternalUserTurnStopStrategy)
+        recommended = ExternalUserTurnStrategies()
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    is_realtime_service=True,
+                    user_turn_strategies=recommended,
+                ),
+                _transcription(),
+                VADUserStartedSpeakingFrame(),
+                SleepFrame(),
+                UserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
+        )
+        # Only the recommended start strategy starts the turn.
+        self.assertEqual(started, recommended.start)
         # Realtime-mode mutation is applied to the recommended stop strategy.
-        self.assertFalse(strategies.stop[0].wait_for_transcript)
+        self.assertFalse(recommended.stop[0].wait_for_transcript)
 
     async def test_realtime_metadata_keeps_defaults_when_service_recommends_nothing(self):
         # A realtime service that recommends no strategies (e.g. one that
         # doesn't emit its own turn frames) keeps the default strategies so
         # locally-driven turns (e.g. local VAD) can fire on_user_turn_* events.
         _, pair = self._build_pair(realtime_service_mode=True)
-        frames_to_send = [
-            LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
-        ]
-        await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        strategies = pair.user()._user_turn_controller._user_turn_strategies
-        self.assertFalse(
-            any(isinstance(s, ExternalUserTurnStartStrategy) for s in strategies.start)
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                VADUserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
         )
-        self.assertFalse(any(isinstance(s, ExternalUserTurnStopStrategy) for s in strategies.stop))
-        self.assertTrue(any(isinstance(s, VADUserTurnStartStrategy) for s in strategies.start))
+        self.assertEqual([type(s) for s in started], [VADUserTurnStartStrategy])
 
     async def test_realtime_metadata_keeps_custom_strategies(self):
         # Custom user_turn_strategies opts out of the recommendation — explicit
@@ -3787,20 +3900,21 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             realtime_service_mode=True,
             user_params=LLMUserAggregatorParams(user_turn_strategies=custom),
         )
-        frames_to_send = [
-            LLMServiceMetadataFrame(
-                service_name="FakeRealtimeLLM",
-                is_realtime_service=True,
-                user_turn_strategies=ExternalUserTurnStrategies(),
-            ),
-        ]
-        await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        strategies = pair.user()._user_turn_controller._user_turn_strategies
-        self.assertFalse(
-            any(isinstance(s, ExternalUserTurnStartStrategy) for s in strategies.start)
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    is_realtime_service=True,
+                    user_turn_strategies=ExternalUserTurnStrategies(),
+                ),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                VADUserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
         )
-        self.assertFalse(any(isinstance(s, ExternalUserTurnStopStrategy) for s in strategies.stop))
-        self.assertTrue(any(isinstance(s, VADUserTurnStartStrategy) for s in strategies.start))
+        self.assertEqual(started, custom.start)
 
     async def test_trailing_write_user_then_assistant_then_user(self):
         _, pair = self._build_pair(realtime_service_mode=True)
@@ -3954,34 +4068,20 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         # Default (auto) pair: a realtime service announcing itself flips both
         # halves into realtime mode with no manual opt-in, and mutates the
         # default strategies for realtime use.
-        _, pair = self._build_pair()
-        user = pair.user()
-
-        frames_to_send = [
-            LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
-        ]
-        await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        self.assertTrue(user._realtime_service_mode)
-        self.assertTrue(pair.assistant()._realtime_service_mode)
-        self.assertTrue(user._realtime_metadata_handled)
-        strategies = user._user_turn_controller._user_turn_strategies
-        for s in strategies.start:
-            self.assertNotIsInstance(s, TranscriptionUserTurnStartStrategy)
-        for s in strategies.stop:
-            if hasattr(s, "wait_for_transcript"):
-                self.assertFalse(s.wait_for_transcript)
-
-    async def test_realtime_metadata_handled_when_explicitly_enabled(self):
-        # With realtime mode explicitly enabled, the metadata frame is processed
-        # and the one-shot guard is set.
-        _, pair = self._build_pair(realtime_service_mode=True)
-        user = pair.user()
-
-        frames_to_send = [
-            LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
-        ]
-        await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        self.assertTrue(user._realtime_metadata_handled)
+        context, pair = self._build_pair()
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+                *self._trailing_write_frames(),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
+        )
+        # In realtime mode the transcript doesn't start a user turn, and the assistant half
+        # writes the user message when its response starts.
+        self.assertEqual(started, [])
+        roles_contents = [(m["role"], m["content"]) for m in context.get_messages()]
+        self.assertEqual(roles_contents, [("user", "Hello!"), ("assistant", "Hi!")])
 
     async def test_external_recommendation_applies_with_realtime_mode_disabled(self):
         # The external-strategy recommendation is decoupled from
@@ -3990,20 +4090,22 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         # are NOT realtime-mutated (wait_for_transcript keeps its default), since
         # realtime mode is off.
         _, pair = self._build_pair(realtime_service_mode=False)
-        frames_to_send = [
-            LLMServiceMetadataFrame(
-                service_name="FakeRealtimeLLM",
-                is_realtime_service=True,
-                user_turn_strategies=ExternalUserTurnStrategies(),
-            ),
-        ]
-        await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        self.assertFalse(pair.user()._realtime_service_mode)
-        strategies = pair.user()._user_turn_controller._user_turn_strategies
-        self.assertIsInstance(strategies.start[0], ExternalUserTurnStartStrategy)
-        self.assertIsInstance(strategies.stop[0], ExternalUserTurnStopStrategy)
+        recommended = ExternalUserTurnStrategies()
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    is_realtime_service=True,
+                    user_turn_strategies=recommended,
+                ),
+                UserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
+        )
+        self.assertEqual(started, recommended.start)
         # Not realtime-mutated: wait_for_transcript keeps its default (True).
-        self.assertTrue(strategies.stop[0].wait_for_transcript)
+        self.assertTrue(recommended.stop[0].wait_for_transcript)
 
     async def test_realtime_metadata_reapplies_mutation_on_rebroadcast(self):
         # Regression: a second metadata broadcast (e.g. a ServiceSwitcher switch)
@@ -4012,62 +4114,94 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         # (No-double-registration is covered at the controller level in
         # test_user_turn_controller.py, since handlers are torn down at session end.)
         _, pair = self._build_pair(realtime_service_mode=True)
-        frames_to_send = [
-            LLMServiceMetadataFrame(
-                service_name="FakeRealtimeLLM",
-                is_realtime_service=True,
-                user_turn_strategies=ExternalUserTurnStrategies(),
-            ),
-            LLMServiceMetadataFrame(
-                service_name="FakeRealtimeLLM",
-                is_realtime_service=True,
-                user_turn_strategies=ExternalUserTurnStrategies(),
-            ),
-        ]
-        await run_test(Pipeline([pair.user(), pair.assistant()]), frames_to_send=frames_to_send)
-        strategies = pair.user()._user_turn_controller.user_turn_strategies
-        self.assertIsInstance(strategies.stop[0], ExternalUserTurnStopStrategy)
+        first = ExternalUserTurnStrategies()
+        second = ExternalUserTurnStrategies()
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    is_realtime_service=True,
+                    user_turn_strategies=first,
+                ),
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    is_realtime_service=True,
+                    user_turn_strategies=second,
+                ),
+                UserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
+        )
+        self.assertEqual(started, second.start)
         # Mutation re-applied after the second broadcast (not skipped by the guard).
-        self.assertFalse(strategies.stop[0].wait_for_transcript)
+        self.assertFalse(second.stop[0].wait_for_transcript)
 
     async def test_realtime_mode_requires_paired_user_aggregator(self):
         # Realtime mode needs the assistant's back-reference to the user half to
         # flush user messages. Constructing the assistant directly (bypassing the
-        # pair) leaves it unpaired; the same check runs at StartFrame for an
-        # explicit mode and at the auto-enable flip. (Called directly so the error
-        # isn't swallowed by the pipeline's exception handler.)
-        context = LLMContext()
-        assistant = LLMAssistantAggregator(context, _realtime_service_mode=True)
-        with self.assertRaises(RuntimeError):
-            assistant._require_paired_user_aggregator()
+        # pair) leaves it unpaired, so a realtime service announcing itself is an
+        # error.
+        assistant = LLMAssistantAggregator(LLMContext())
+        _, up_frames = await run_test(
+            assistant,
+            frames_to_send=[
+                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True)
+            ],
+        )
+        errors = [f for f in up_frames if isinstance(f, ErrorFrame)]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("no paired user aggregator", errors[0].error)
 
 
 if __name__ == "__main__":
     unittest.main()
 
 
+class _QueueCapturingAssistantAggregator(LLMAssistantAggregator):
+    """Keeps the frames it queues to itself, so a test decides when they arrive."""
+
+    def __init__(self, context: LLMContext):
+        super().__init__(context)
+        self.queued: list[Frame] = []
+
+    async def queue_frame(self, frame: Frame, direction=FrameDirection.DOWNSTREAM, callback=None):
+        self.queued.append(frame)
+
+
 class TestLLMAssistantAggregatorDeferredClose(unittest.IsolatedAsyncioTestCase):
-    """Every way an interrupted turn can close, one handler call at a time.
+    """Every way an interrupted turn can close, one frame at a time.
 
     The frame-driven tests leave it to scheduling which frame reaches the
-    aggregator first after an interruption; these pin each path.
+    aggregator first after an interruption; these pin each path by handing the
+    aggregator its frames directly, including the closing frame it queues to
+    itself on an interruption.
     """
 
     async def asyncSetUp(self):
         self.context = LLMContext()
-        self.aggregator = LLMAssistantAggregator(self.context)
+        self.aggregator = _QueueCapturingAssistantAggregator(self.context)
+        await self.aggregator.setup(frame_processor_setup(TaskManager()))
         self.stop_messages: list[AssistantTurnStoppedMessage] = []
 
         @self.aggregator.event_handler("on_assistant_turn_stopped")
         async def on_assistant_turn_stopped(aggregator, message: AssistantTurnStoppedMessage):
             self.stop_messages.append(message)
 
-    async def _settle(self):
-        """Let the event-handler tasks run."""
-        await asyncio.gather(*(task for _, task in self.aggregator._event_tasks))
+    async def asyncTearDown(self):
+        await self.aggregator.cleanup()
 
-    def _closing_frame(self) -> _AssistantTurnInterruptedFrame:
-        return _AssistantTurnInterruptedFrame()
+    async def _process(self, *frames: Frame):
+        for frame in frames:
+            await self.aggregator.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    async def _settle(self):
+        """Let the event handler tasks run."""
+        await asyncio.sleep(0.01)
+
+    def _closing_frame(self) -> Frame:
+        """The frame the aggregator queued to itself on the last interruption."""
+        return self.aggregator.queued[-1]
 
     def _contents(self) -> list[str]:
         return [m["content"] for m in self.context.messages]
@@ -4075,75 +4209,88 @@ class TestLLMAssistantAggregatorDeferredClose(unittest.IsolatedAsyncioTestCase):
     async def _speak_and_get_interrupted(self):
         """Open a turn, speak, get interrupted, then receive the word the
         interruption overtook."""
-        await self.aggregator._trigger_assistant_turn_started()
-        await self.aggregator._handle_text(TTSTextFrame("Hello", text_type=TextType.WORD))
-        await self.aggregator._handle_interruptions(InterruptionFrame())
-        await self.aggregator._handle_text(TTSTextFrame("there", text_type=TextType.WORD))
+        await self._process(
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("Hello", text_type=TextType.WORD),
+            InterruptionFrame(),
+            TTSTextFrame("there", text_type=TextType.WORD),
+        )
 
     async def test_closing_frame_closes_the_interrupted_turn(self):
         await self._speak_and_get_interrupted()
         closing = self._closing_frame()
 
-        await self.aggregator._handle_assistant_turn_interrupted(closing)
+        await self._process(closing)
         await self._settle()
 
         self.assertEqual(self._contents(), ["Hello there"])
         self.assertEqual([m.interrupted for m in self.stop_messages], [True])
         self.assertEqual(self.stop_messages[0].content, "Hello there")
-        self.assertFalse(self.aggregator._assistant_turn_start_timestamp)
+
+        # The turn is closed, so the response's end has nothing left to close.
+        await self._process(LLMFullResponseEndFrame())
+        await self._settle()
+        self.assertEqual(len(self.stop_messages), 1)
 
     async def test_closing_frame_after_the_turn_ended_leaves_the_next_one_open(self):
         await self._speak_and_get_interrupted()
         stale = self._closing_frame()
         # The interruption overtook the turn's own end, which closes it first.
-        await self.aggregator._trigger_assistant_turn_stopped()
-        await self.aggregator._trigger_assistant_turn_started()
-        await self.aggregator._handle_text(TTSTextFrame("Next", text_type=TextType.WORD))
+        await self._process(
+            LLMFullResponseEndFrame(),
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("Next", text_type=TextType.WORD),
+        )
 
-        await self.aggregator._handle_assistant_turn_interrupted(stale)
+        await self._process(stale)
         await self._settle()
 
         self.assertEqual(self._contents(), ["Hello there"])
         self.assertEqual(len(self.stop_messages), 1)
-        self.assertTrue(self.aggregator._assistant_turn_start_timestamp)
+
+        # The next turn is still open, and its end closes it.
+        await self._process(LLMFullResponseEndFrame())
+        await self._settle()
+        self.assertEqual([m.content for m in self.stop_messages], ["Hello there", "Next"])
 
     async def test_end_frame_closes_the_interrupted_turn_as_interrupted(self):
         await self._speak_and_get_interrupted()
         closing = self._closing_frame()
 
-        await self.aggregator._handle_end_or_cancel(EndFrame())
+        await self._process(EndFrame())
         await self._settle()
 
         self.assertEqual(self._contents(), ["Hello there"])
         self.assertEqual([m.interrupted for m in self.stop_messages], [True])
 
         # The closing frame, arriving later, finds nothing left to close.
-        await self.aggregator._handle_assistant_turn_interrupted(closing)
+        await self._process(closing)
         await self._settle()
         self.assertEqual(len(self.stop_messages), 1)
 
     async def test_two_interruptions_close_the_turn_once(self):
         await self._speak_and_get_interrupted()
         first = self._closing_frame()
-        await self.aggregator._handle_interruptions(InterruptionFrame())
+        await self._process(InterruptionFrame())
         second = self._closing_frame()
 
-        await self.aggregator._handle_assistant_turn_interrupted(first)
-        await self.aggregator._handle_assistant_turn_interrupted(second)
+        await self._process(first, second)
         await self._settle()
 
         self.assertEqual(self._contents(), ["Hello there"])
         self.assertEqual([m.interrupted for m in self.stop_messages], [True])
 
     async def test_interruption_with_no_open_turn_arms_no_close(self):
-        await self.aggregator._handle_interruptions(InterruptionFrame())
+        await self._process(InterruptionFrame())
 
-        self.assertFalse(self.aggregator._assistant_turn_interrupted)
+        self.assertEqual(self.aggregator.queued, [])
 
         # The next turn is an ordinary one.
-        await self.aggregator._trigger_assistant_turn_started()
-        await self.aggregator._handle_text(TTSTextFrame("Hello", text_type=TextType.WORD))
-        await self.aggregator._trigger_assistant_turn_stopped()
+        await self._process(
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("Hello", text_type=TextType.WORD),
+            LLMFullResponseEndFrame(),
+        )
         await self._settle()
 
         self.assertEqual(self._contents(), ["Hello"])
