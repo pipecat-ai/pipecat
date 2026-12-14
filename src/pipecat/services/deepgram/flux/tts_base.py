@@ -393,6 +393,32 @@ class DeepgramFluxTTSBase(TTSService):
         await super().push_frame(frame, direction)
 
     def _hold_flush_probe(self, probe: PipelineFlushFrame):
+        """Hold a flush probe until Flux's correction is on its way to the context.
+
+        Why: Flux reports no word timestamps, so each sentence reaches the
+        context whole, when its audio starts playing. After a barge-in the
+        context still holds the words the user never heard, until Flux says
+        which were played, about a network round trip later. (Services with
+        word timestamps don't need this: their words reach the context only
+        as they play, so it is right as soon as the interruption happens.)
+
+        A voice barge-in gives Flux that time: the LLM runs only once the user
+        stops talking. Text typed by the user does not. When a client sends
+        RTVI ``send-text`` while the bot is speaking, ``RTVIProcessor``:
+
+        1. interrupts the bot,
+        2. calls ``PipelineWorker.flush_pipeline()``, which sends a
+           ``PipelineFlushFrame`` through the pipeline and returns once it
+           comes out the end,
+        3. adds the user's text to the context and runs the LLM.
+
+        Without the hold, step 3 runs on the unheard words before Flux answers.
+
+        Holding that frame here until Flux answers, and pushing it right after
+        the correction, makes the flush return only once the context holds
+        just the words that were played. Only its first trip down is held;
+        by its trip back there is nothing left to wait for.
+        """
         self._held_flush_probes.append(probe)
         if not self._flush_hold_task:
             self._flush_hold_task = self.create_task(
@@ -400,6 +426,7 @@ class DeepgramFluxTTSBase(TTSService):
             )
 
     async def _release_flush_probes_on_timeout(self):
+        """Let held probes go if Flux hasn't answered in time."""
         await asyncio.sleep(_FLUSH_HOLD_TIMEOUT_S)
         self._flush_hold_task = None
         # A correction this late would land after the turn that needed it.
@@ -415,6 +442,7 @@ class DeepgramFluxTTSBase(TTSService):
             await super().push_frame(probe)
 
     async def _release_settled_flush_probes(self):
+        """Let held probes go once Flux has answered every Interrupt that owed a correction."""
         if self._held_flush_probes and not any(self._pending_interrupts):
             await self._release_flush_probes()
 
