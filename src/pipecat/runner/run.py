@@ -975,7 +975,7 @@ def _setup_unified_start_route(
 
             existing_room_url = os.getenv("DAILY_ROOM_URL")
             session_id = str(uuid.uuid4())
-            result: StartBotResult | None = None
+            result = StartBotResult(sessionId=session_id)
 
             if create_daily_room or existing_room_url:
                 from pipecat.runner.daily import configure
@@ -1020,17 +1020,14 @@ def _setup_unified_start_route(
                         body=body,
                         session_id=session_id,
                     )
-                    result = StartBotResult(
-                        dailyRoom=room_url,
-                        dailyToken=token,
-                        sessionId=session_id,
-                    )
-                    if upload_url := _advertised_file_upload_url(session_id):
-                        result["fileUploadUrl"] = upload_url
+                    result["dailyRoom"] = room_url
+                    result["dailyToken"] = token
             else:
                 runner_args = RunnerArguments(
                     body=body, session_id=session_id, file_storage=RUNNER_FILE_STORAGE
                 )
+            if upload_url := _advertised_file_upload_url(session_id):
+                result["fileUploadUrl"] = upload_url
 
             runner_args.cli_args = args
 
