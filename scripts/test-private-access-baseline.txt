@@ -257,7 +257,6 @@ tests/test_inworld_realtime_context.py _send_session_update 2
 tests/test_inworld_realtime_context.py _server_vad_handled_turn 3
 tests/test_inworld_realtime_context.py _settings 1
 tests/test_inworld_realtime_context.py _update_settings 1
-tests/test_inworld_tts_reconnect.py _send 1
 tests/test_krisp_ip_user_turn_start_strategy.py _audio_buffer 4
 tests/test_krisp_ip_user_turn_start_strategy.py _decision_made 1
 tests/test_krisp_ip_user_turn_start_strategy.py _ip_session 1
