@@ -27,6 +27,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from loguru import logger
 
 from pipecat.frames.frames import (
@@ -40,6 +41,7 @@ from pipecat.frames.frames import (
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
     LLMTextFrame,
+    StartFrame,
     TranscriptionFrame,
     TTSTextFrame,
 )
@@ -674,6 +676,120 @@ class ProviderInsertionTests:
         (event,) = self._sent()
         self.assertEqual(event["type"], "conversation.item.delete")
         self.assertEqual(event["item_id"], item_id)
+
+
+class FakeUltravoxSocket:
+    """An open Ultravox call that records the messages sent on it."""
+
+    def __init__(self):
+        self.sent: list[dict] = []
+        self._closed = asyncio.Event()
+
+    async def send(self, message: str | bytes):
+        if isinstance(message, str):
+            self.sent.append(json.loads(message))
+
+    async def close(self):
+        self._closed.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        await self._closed.wait()
+        raise StopAsyncIteration
+
+
+class TestUltravoxContextEdits(unittest.IsolatedAsyncioTestCase):
+    """Ultravox only adds to the end of its conversation.
+
+    An edit that removes a message, or adds one anywhere else, changes the
+    context only.
+    """
+
+    async def asyncSetUp(self):
+        mod = pytest.importorskip("pipecat.services.ultravox.llm")
+        self.service = mod.UltravoxRealtimeLLMService(
+            params=mod.JoinUrlInputParams(join_url="wss://ultravox.test/call"),
+        )
+        self.socket = FakeUltravoxSocket()
+
+        async def connect(url):
+            return self.socket
+
+        task_manager = TaskManager()
+        await self.service.setup(frame_processor_setup(task_manager))
+        self.addAsyncCleanup(self._clean_up, task_manager)
+        # The call is connected.
+        with patch(
+            "pipecat.services.ultravox.llm.websocket_client", SimpleNamespace(connect=connect)
+        ):
+            await self._process(StartFrame())
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _clean_up(self, task_manager: TaskManager):
+        await self.service.cleanup()
+        for task in list(task_manager.current_tasks()):
+            await task_manager.cancel_task(task)
+
+    async def _process(self, frame):
+        await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self.socket.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
+
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self.socket.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can only add messages at the end", warning)
+
+    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        (message,) = self.socket.sent
+        self.assertEqual(message["type"], "user_text_message")
+        self.assertEqual(message["text"], "The user is in Lisbon.")
+        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
+
+    async def test_an_appended_assistant_message_changes_the_context_only_and_says_so(self):
+        await self._process(
+            LLMContextFrame(
+                context=LLMContext([{"role": "user", "content": "What's the weather?"}])
+            )
+        )
+        answer = {"role": "assistant", "content": "It's sunny."}
+
+        frame = LLMMessagesAppendFrame(messages=[answer])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.appends, [answer])
+        self.assertEqual(self.socket.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't add an assistant message", warning)
 
 
 if __name__ == "__main__":

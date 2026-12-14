@@ -788,6 +788,21 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["type"], "client_tool_result")
         self.assertEqual(message["invocationId"], "call_1")
 
+    async def test_a_call_cancelled_by_its_timeout_is_answered_as_cancelled(self):
+        await self.service.push_frame(_cancel(run_llm=True))
+
+        (message,) = self.socket.sent
+        self.assertEqual(message["type"], "client_tool_result")
+        self.assertEqual(message["invocationId"], "call_1")
+        self.assertEqual(message["result"], "CANCELLED")
+
+    async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
+        # Ultravox answers a result by itself, so one sent here would have the
+        # model start speaking after the interruption.
+        await self.service.push_frame(_cancel())
+
+        self.assertEqual(self.socket.sent, [])
+
     async def test_a_final_result_for_an_async_call_goes_in_as_text(self):
         # The model calls the async tool, which the placeholder settles at once.
         await self.socket.feed(
@@ -806,3 +821,21 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
         (message,) = self.socket.sent
         self.assertEqual(message["type"], "user_text_message")
         self.assertIn("Async tool result", message["text"])
+
+    async def test_an_appended_message_goes_in_as_text_urgent_as_asked(self):
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
+        await self.service.process_frame(
+            _append("Backend (working): read_file()", run_llm=False), FrameDirection.DOWNSTREAM
+        )
+
+        self.assertEqual(
+            self.socket.sent,
+            [
+                {"type": "user_text_message", "text": "Backend: On it.", "urgency": "soon"},
+                {
+                    "type": "user_text_message",
+                    "text": "Backend (working): read_file()",
+                    "urgency": "later",
+                },
+            ],
+        )
