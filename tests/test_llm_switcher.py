@@ -261,8 +261,13 @@ class TestLLMSwitcherRetryOnFailover(unittest.IsolatedAsyncioTestCase):
         return switcher, context, down
 
     async def test_the_backup_answers_the_request_that_failed(self):
-        primary, backup = _AnsweringLLM("primary", fail="before"), _AnsweringLLM("backup")
-        switcher, context, down = await self._run(primary, backup)
+        # The failed LLM ends its response a while after the error, so the
+        # retry has to wait for it.
+        primary = _AnsweringLLM("primary", fail="before", end_delay=0.1)
+        backup = _AnsweringLLM("backup")
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        frames = [LLMContextFrame(context=context), SleepFrame(sleep=0.3)]
+        switcher, _, down = await self._run(primary, backup, frames=frames)
         self.assertIs(switcher.active_llm, backup)
         self.assertEqual(backup.contexts, [context])
         texts = [f.text for f in down if isinstance(f, LLMTextFrame)]
