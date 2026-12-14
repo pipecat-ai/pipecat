@@ -86,7 +86,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     tts = AssemblyAITTSService(
         api_key=os.environ["ASSEMBLYAI_API_KEY"],
         settings=AssemblyAITTSService.Settings(
-            voice="49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",  # Audrey
+            voice="aai-montgomery",  # Montgomery
         ),
     )
 

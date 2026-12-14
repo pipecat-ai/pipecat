@@ -823,7 +823,7 @@ class ServiceRegistry:
             env_prefix="ASSEMBLYAI",
             include_params=["api_key"],
             settings_params=["voice"],
-            param_defaults={"voice": "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"},
+            param_defaults={"voice": "aai-montgomery"},
         ),
         ServiceDefinition(
             value="asyncai_tts",
