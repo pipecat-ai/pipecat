@@ -11,7 +11,6 @@ import io
 import json
 import struct
 import unittest
-from unittest.mock import patch
 
 import aiohttp
 import pytest
@@ -532,9 +531,16 @@ async def test_bland_tts_rejected_init_surfaces():
 
 
 @pytest.mark.asyncio
-async def test_bland_tts_init_timeout_closes_provisional_connection():
+async def test_bland_tts_init_timeout_closes_provisional_connection(monkeypatch):
     """A peer that upgrades but never acknowledges init cannot hang startup."""
     captured: dict = {"messages": []}
+    real_wait_for = asyncio.wait_for
+
+    async def wait_for(awaitable, timeout):
+        # Give up on the 10 s wait for `ready` after 50 ms.
+        return await real_wait_for(awaitable, 0.05 if timeout == 10.0 else timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", wait_for)
 
     async with serve(
         _ws_server_handler(captured, acknowledge_init=False), "127.0.0.1", 0
@@ -545,8 +551,7 @@ async def test_bland_tts_init_timeout_closes_provisional_connection():
             url=f"ws://{host}:{port}/v2/tts/ws",
             sample_rate=24000,
         )
-        with patch("pipecat.services.bland.tts._READY_TIMEOUT_SECONDS", 0.05):
-            down_frames, up_frames = await run_test(tts, frames_to_send=[])
+        down_frames, up_frames = await run_test(tts, frames_to_send=[])
 
     errors = [f for f in down_frames + up_frames if isinstance(f, ErrorFrame)]
     assert errors

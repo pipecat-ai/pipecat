@@ -9,7 +9,7 @@
 import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -19,7 +19,6 @@ from websockets.asyncio.server import serve
 from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
-from websockets.protocol import State
 
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
@@ -36,8 +35,8 @@ from pipecat.frames.frames import (
     TTSUpdateSettingsFrame,
     VADUserStartedSpeakingFrame,
 )
-from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService
-from pipecat.services.tts_service import TextAggregationMode, TTSService
+from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService, DeepgramFluxTTSSettings
+from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
 
 AUDIO_CHUNK_1 = b"\x00\x01" * 512
@@ -61,6 +60,7 @@ def _flux_server_handler(
 
     async def handler(ws):
         captured["request_path"] = ws.request.path
+        captured.setdefault("request_paths", []).append(ws.request.path)
         captured["auth_header"] = ws.request.headers.get("Authorization")
 
         try:
@@ -279,25 +279,36 @@ async def test_flux_tts_sentence_mode_appends_trailing_space():
 @pytest.mark.asyncio
 async def test_flux_tts_interruption_sends_interrupt_and_keeps_connection():
     """On barge-in the service sends Interrupt and keeps the session open."""
-    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    captured: dict = {"messages": []}
 
-    websocket = AsyncMock()
-    websocket.state = State.OPEN
-    tts_service._websocket = websocket
+    async with serve(_flux_server_handler(captured, end_turn=False), "127.0.0.1", 0) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
 
-    with (
-        patch.object(TTSService, "on_audio_context_interrupted", new=AsyncMock()),
-        patch.object(tts_service, "_connect", new=AsyncMock()) as connect_spy,
-        patch.object(tts_service, "_disconnect", new=AsyncMock()) as disconnect_spy,
-    ):
-        await tts_service.on_audio_context_interrupted("test-context")
+        tts_service = DeepgramFluxTTSService(
+            api_key="test-key",
+            url=f"ws://{host}:{port}/v2/speak",
+            sample_rate=24000,
+        )
 
-    assert not disconnect_spy.called
-    assert not connect_spy.called
+        await run_test(
+            tts_service,
+            frames_to_send=[
+                TTSSpeakFrame(text="Hello from Flux."),
+                SleepFrame(sleep=0.2),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.2),
+                TTSSpeakFrame(text="Still here."),
+                SleepFrame(sleep=0.2),
+            ],
+        )
+
+    assert len(captured["request_paths"]) == 1
     # Interrupt takes no other fields: the schema rejects unknown ones and
     # closes the connection.
-    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
-    assert sent == [{"type": "Interrupt"}]
+    interrupts = [m for m in captured["messages"] if m.get("type") == "Interrupt"]
+    assert interrupts == [{"type": "Interrupt"}]
+    speak_texts = [m["text"] for m in captured["messages"] if m.get("type") == "Speak"]
+    assert speak_texts == ["Hello from Flux.", "Still here."]
 
 
 @pytest.mark.asyncio
@@ -451,7 +462,7 @@ async def test_flux_tts_query_params():
 
     query = parse_qs(urlparse(captured["request_path"]).query)
     assert query["model"] == ["flux-thalia-en"]
-    assert tts_service._settings.model == "flux-thalia-en"
+    assert tts_service.settings.model == "flux-thalia-en"
     assert query["encoding"] == ["linear16"]
     assert query["sample_rate"] == ["8000"]
     assert query["speed"] == ["1.05"]
@@ -483,61 +494,67 @@ async def test_flux_tts_unset_voice_controls_are_omitted():
     assert "normalize_volume" not in query
 
 
-def _connected_service(**kwargs) -> tuple[DeepgramFluxTTSService, AsyncMock]:
-    """Build a service with a stub open websocket, without connecting."""
-    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000, **kwargs)
-    websocket = AsyncMock()
-    websocket.state = State.OPEN
-    tts_service._websocket = websocket
-    return tts_service, websocket
+async def _run_settings_update(
+    delta: DeepgramFluxTTSSettings, **kwargs
+) -> tuple[DeepgramFluxTTSService, dict]:
+    """Connect to a fake Flux server, apply a settings update and return what it received."""
+    captured: dict = {"messages": []}
+
+    async with serve(_flux_server_handler(captured), "127.0.0.1", 0) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
+
+        tts_service = DeepgramFluxTTSService(
+            api_key="test-key",
+            url=f"ws://{host}:{port}/v2/speak",
+            sample_rate=24000,
+            **kwargs,
+        )
+
+        await run_test(
+            tts_service,
+            frames_to_send=[
+                SleepFrame(sleep=0.1),
+                TTSUpdateSettingsFrame(delta=delta),
+                SleepFrame(sleep=0.2),
+            ],
+        )
+
+    return tts_service, captured
 
 
 @pytest.mark.asyncio
 async def test_flux_tts_speed_update_sends_configure():
     """A speed change is applied on the open connection, without reconnecting."""
-    tts_service, websocket = _connected_service()
+    tts_service, captured = await _run_settings_update(DeepgramFluxTTSService.Settings(speed=1.1))
 
-    with (
-        patch.object(tts_service, "_connect", new=AsyncMock()) as connect_spy,
-        patch.object(tts_service, "_disconnect", new=AsyncMock()) as disconnect_spy,
-    ):
-        await tts_service._update_settings(DeepgramFluxTTSService.Settings(speed=1.1))
-
-    assert not disconnect_spy.called
-    assert not connect_spy.called
-    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
-    assert sent == [{"type": "Configure", "speed": 1.1}]
-    assert tts_service._settings.speed == 1.1
+    assert len(captured["request_paths"]) == 1
+    assert captured["messages"] == [{"type": "Configure", "speed": 1.1}]
+    assert tts_service.settings.speed == 1.1
 
 
 @pytest.mark.asyncio
 async def test_flux_tts_cleared_speed_configures_default_rate():
     """Clearing speed restores Flux's default rate explicitly."""
-    tts_service, websocket = _connected_service(
-        settings=DeepgramFluxTTSService.Settings(speed=1.15)
+    _, captured = await _run_settings_update(
+        DeepgramFluxTTSService.Settings(speed=None),
+        settings=DeepgramFluxTTSService.Settings(speed=1.15),
     )
 
-    await tts_service._update_settings(DeepgramFluxTTSService.Settings(speed=None))
-
-    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
-    assert sent == [{"type": "Configure", "speed": 1.0}]
+    assert captured["messages"] == [{"type": "Configure", "speed": 1.0}]
 
 
 @pytest.mark.asyncio
 async def test_flux_tts_expressivity_update_reconnects():
     """Expressivity is fixed for a connection, so a change reconnects."""
-    tts_service, websocket = _connected_service()
+    tts_service, captured = await _run_settings_update(
+        DeepgramFluxTTSService.Settings(expressivity=2)
+    )
 
-    with (
-        patch.object(tts_service, "_connect", new=AsyncMock()) as connect_spy,
-        patch.object(tts_service, "_disconnect", new=AsyncMock()) as disconnect_spy,
-    ):
-        await tts_service._update_settings(DeepgramFluxTTSService.Settings(expressivity=2))
-
-    assert disconnect_spy.called
-    assert connect_spy.called
-    assert not websocket.send.called
-    assert tts_service._settings.expressivity == 2
+    assert len(captured["request_paths"]) == 2
+    assert "expressivity" not in parse_qs(urlparse(captured["request_paths"][0]).query)
+    assert parse_qs(urlparse(captured["request_paths"][1]).query)["expressivity"] == ["2"]
+    assert captured["messages"] == []
+    assert tts_service.settings.expressivity == 2
 
 
 @pytest.mark.asyncio
@@ -587,9 +604,7 @@ async def test_flux_tts_refused_setting_makes_the_service_unusable(monkeypatch):
     async def on_connection_error(service, error):
         connection_errors.append(error)
 
-    await service._connect_websocket()
-    # Event handlers run as background tasks; let it finish.
-    await asyncio.sleep(0)
+    await run_test(service, frames_to_send=[])
 
     assert not service.is_usable
     assert connection_errors == [f"Deepgram refused the connection (HTTP 400): {reason}"]
@@ -606,7 +621,7 @@ async def test_flux_tts_server_error_leaves_the_service_usable(monkeypatch):
 
     service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
 
-    await service._connect_websocket()
+    await run_test(service, frames_to_send=[])
 
     assert service.is_usable
 

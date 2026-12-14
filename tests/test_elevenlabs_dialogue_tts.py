@@ -6,9 +6,12 @@
 
 """Tests for the ElevenLabs Text-to-Dialogue TTS service."""
 
+import asyncio
 import base64
 import json
-import unittest
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -16,38 +19,184 @@ from loguru import logger
 from websockets.protocol import State
 
 from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagExpressionAdapter
-from pipecat.expressive.formatter import ExpressionFormatter
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
+    Frame,
+    InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     TextType,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+    TTSStartedFrame,
+    TTSStoppedFrame,
     TTSTextFrame,
+    TTSUpdateSettingsFrame,
 )
+from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.worker import PipelineParams
-from pipecat.services.elevenlabs.dialogue.tts import (
-    _KEEPALIVE_CONTEXT_ID,
-    ElevenLabsDialogueTTSService,
-    _DialogueContext,
-    _normalize_ttd_alignment,
-)
+from pipecat.services.elevenlabs.dialogue.tts import ElevenLabsDialogueTTSService
 from pipecat.services.elevenlabs.tts import calculate_word_times
 from pipecat.services.tts_service import TextAggregationMode
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 from tests.test_tts_frame_ordering import _MockWordTimestampHttpTTSService
 
-_WS_ALIGNMENT_KEYS = ("chars", "charStartTimesMs", "charDurationsMs")
+#: The context the service registers at connect to keep the connection alive.
+KEEPALIVE_CONTEXT_ID = "pipecat-keepalive"
+
+#: One 24kHz PCM frame of silence, base64-encoded, as the server sends audio.
+SILENCE_B64 = base64.b64encode(b"\x00" * 480).decode()
 
 
-class _FakeWebSocket:
-    """Minimal stand-in for the ElevenLabs websocket that records sends."""
+def _server_message(context_id: str, text: str, durations_ms: Sequence[int] | None = None) -> dict:
+    """Audio and its snake_case alignment for text, one character every 10ms by default."""
+    durations = list(durations_ms) if durations_ms else [10] * len(text)
+    starts = [sum(durations[:i]) for i in range(len(text))]
+    return {
+        "context_id": context_id,
+        "audio": SILENCE_B64,
+        "alignment": {
+            "chars": list(text),
+            "char_start_times_ms": starts,
+            "char_durations_ms": durations,
+        },
+    }
 
-    def __init__(self):
+
+class FakeDialogueSocket:
+    """One connection to the fake server, which the service reads messages from."""
+
+    def __init__(self, server: "FakeDialogueServer"):
         self.state = State.OPEN
         self.sent: list[dict] = []
+        self._server = server
+        self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self._closed = asyncio.Event()
+
+    def feed(self, message: dict):
+        """Send a server message to the service."""
+        self._incoming.put_nowait(json.dumps(message))
 
     async def send(self, data: str):
-        self.sent.append(json.loads(data))
+        message = json.loads(data)
+        self.sent.append(message)
+        self._server.sent.append(message)
+        if message.get("close_socket"):
+            await self.close()
+        else:
+            try:
+                await self._server.answer(self, message)
+            except Exception as e:
+                # A broken script fails the test, not only the service.
+                self._server.errors.append(e)
+                raise
+
+    async def wait_closed(self):
+        await self._closed.wait()
+
+    async def close(self):
+        self.state = State.CLOSED
+        self._closed.set()
+        self._incoming.put_nowait(None)
+
+    async def __aiter__(self):
+        while (message := await self._incoming.get()) is not None:
+            yield message
+
+
+Answer = Callable[[FakeDialogueSocket, dict], Awaitable[None]]
+
+
+class FakeDialogueServer:
+    """Stands in for the Text-to-Dialogue endpoint and records what it's sent.
+
+    By default it answers each input with its audio and alignment, and each
+    context close with the context's ``is_final``. A test replaces ``answer``
+    to script the server's side.
+    """
+
+    def __init__(self):
+        self.urls: list[str] = []
+        self.sockets: list[FakeDialogueSocket] = []
+        self.sent: list[dict] = []
+        self.errors: list[Exception] = []
+        self.answer: Answer = answer_inputs_and_closes
+
+    async def connect(self, url: str, **kwargs) -> FakeDialogueSocket:
+        self.urls.append(url)
+        socket = FakeDialogueSocket(self)
+        self.sockets.append(socket)
+        return socket
+
+    def context_ids(self) -> list[str]:
+        """The contexts registered with a voice, the keepalive context excluded."""
+        return [
+            m["context_id"]
+            for m in self.sent
+            if "voices" in m and m["context_id"] != KEEPALIVE_CONTEXT_ID
+        ]
+
+    def inputs(self) -> list[dict]:
+        """The inputs sent, in order, each with its context."""
+        return [
+            {"context_id": m["context_id"], **m["inputs"][0]} for m in self.sent if "inputs" in m
+        ]
+
+    def closes(self, context_id: str) -> list[dict]:
+        return [m for m in self.sent if m == {"context_id": context_id, "close_context": True}]
+
+
+async def answer_inputs_and_closes(socket: FakeDialogueSocket, message: dict):
+    await answer_inputs(socket, message)
+    if message.get("close_context"):
+        socket.feed({"context_id": message["context_id"], "is_final": True})
+
+
+async def answer_inputs(socket: FakeDialogueSocket, message: dict):
+    if "inputs" in message:
+        socket.feed(_server_message(message["context_id"], message["inputs"][0]["text"]))
+
+
+async def answer_nothing(socket: FakeDialogueSocket, message: dict):
+    pass
+
+
+@pytest.fixture
+def server():
+    server = FakeDialogueServer()
+    with patch("pipecat.services.websocket_service.websocket_connect", server.connect):
+        yield server
+    assert server.errors == []
+
+
+@pytest.fixture
+def fast_keepalive():
+    """Make the 10s keepalive interval last 10ms."""
+    sleep = asyncio.sleep
+
+    async def fast_sleep(delay, *args, **kwargs):
+        return await sleep(0.01 if delay == 10 else delay, *args, **kwargs)
+
+    with patch("asyncio.sleep", fast_sleep):
+        yield
+
+
+class OnFirstPush(BaseObserver):
+    """Runs a callback the first time a frame matching a predicate is pushed."""
+
+    def __init__(self, predicate: Callable[[Frame], bool], callback: Callable[[], None]):
+        super().__init__(observe_every_push=False)
+        self._predicate = predicate
+        self._callback = callback
+        self._called = False
+
+    async def on_push_frame(self, data: FramePushed):
+        if not self._called and self._predicate(data.frame):
+            self._called = True
+            self._callback()
 
 
 def _make_dialogue_service(**settings_kwargs) -> ElevenLabsDialogueTTSService:
@@ -55,307 +204,361 @@ def _make_dialogue_service(**settings_kwargs) -> ElevenLabsDialogueTTSService:
     return ElevenLabsDialogueTTSService(api_key="test-key", settings=settings)
 
 
-#: One 24kHz PCM frame of silence, base64-encoded, as the server sends audio.
-_SILENCE_B64 = base64.b64encode(b"\x00" * 480).decode()
+def _make_service(**kwargs) -> ElevenLabsDialogueTTSService:
+    settings = ElevenLabsDialogueTTSService.Settings(voice="test-voice")
+    return ElevenLabsDialogueTTSService(api_key="test-key", settings=settings, **kwargs)
 
 
-async def _open_dialogue_context(service, ws, context_id="ctx-1"):
-    """Put the service in the state run_tts leaves behind for an open context."""
-    service._websocket = ws
-    service._contexts[context_id] = _DialogueContext()
-    await service._audio_context_manager.create(context_id)
+def _turn(*text: str) -> list[Frame]:
+    return [
+        LLMFullResponseStartFrame(),
+        *(LLMTextFrame(t) for t in text),
+        LLMFullResponseEndFrame(),
+    ]
+
+
+def _words(frames: Sequence[Frame], context_id: str | None = None) -> list[tuple[str, int]]:
+    """The words and sounds reported, with their presentation times."""
+    return [
+        (f.text, f.pts)
+        for f in frames
+        if isinstance(f, TTSTextFrame) and (context_id is None or f.context_id == context_id)
+    ]
+
+
+def _offsets(words: list[tuple[str, int]]) -> dict[str, float]:
+    """Each word's start, in seconds after the first word's."""
+    first = words[0][1]
+    return {word: (pts - first) / 1e9 for word, pts in words}
+
+
+@asynccontextmanager
+async def _connected(service: ElevenLabsDialogueTTSService):
+    """Set the service up, which connects it, outside a pipeline."""
+    await service.setup(frame_processor_setup(TaskManager()))
+    try:
+        yield
+    finally:
+        await service.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_dialogue_text_is_sent_as_inputs():
+async def test_dialogue_text_is_sent_as_inputs(server):
     """Text goes out as an inputs array tagged with the configured voice."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
+    await run_test(_make_dialogue_service(), frames_to_send=[TTSSpeakFrame("Hello there.")])
 
-    await service._send_text("Hello there.", "ctx-1")
-
-    assert ws.sent == [
+    [context_id] = server.context_ids()
+    assert {"context_id": context_id, "voices": ["test-voice"]} in server.sent
+    assert server.inputs() == [
         {
-            "context_id": "ctx-1",
-            "inputs": [{"text": "Hello there.", "voice_id": "test-voice", "new_turn": True}],
+            "context_id": context_id,
+            "text": "Hello there. ",
+            "voice_id": "test-voice",
+            "new_turn": True,
         }
     ]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_new_turn_only_on_first_input():
+async def test_dialogue_new_turn_only_on_first_input(server):
     """new_turn resets prosody once per context, not on every input."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
+    await run_test(
+        _make_dialogue_service(), frames_to_send=_turn("First sentence. Second sentence.")
+    )
 
-    await service._send_text("First sentence.", "ctx-1")
-    await service._send_text("Second sentence.", "ctx-1")
-
-    assert [m["inputs"][0]["new_turn"] for m in ws.sent] == [True, False]
+    assert [i["new_turn"] for i in server.inputs()] == [True, False]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_text_for_unregistered_context_is_dropped():
-    """Messages naming an unregistered context would close the socket with 1008."""
+async def test_dialogue_flush_targets_registered_contexts_only(server):
+    """The server rejects any message naming a context it has closed or never had."""
     service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
 
-    await service._send_text("Hello there.", "ctx-unknown")
-    await service.flush_audio("ctx-unknown")
+    async with _connected(service):
+        async for _ in service.run_tts("Hello there.", "ctx-1"):
+            pass
+        await service.flush_audio("ctx-1")
+        await service.flush_audio("ctx-unknown")
+        await service.on_audio_context_interrupted("ctx-1")
+        await service.flush_audio("ctx-1")
 
-    assert ws.sent == []
+    assert [m for m in server.sent if m.get("flush")] == [{"context_id": "ctx-1", "flush": True}]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_interruption_closes_context_without_reconnect():
+async def test_dialogue_closing_context_is_not_named_again(server):
+    """A voice change closes the open context; later text mustn't name it (1008)."""
+    server.answer = answer_inputs
+
+    await run_test(
+        _make_service(stop_frame_timeout_s=0.2),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("First sentence. Second"),
+            SleepFrame(sleep=0.1),
+            TTSUpdateSettingsFrame(delta=ElevenLabsDialogueTTSService.Settings(stability=0.3)),
+            LLMTextFrame(" sentence. "),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+
+    [context_id] = server.context_ids()
+    close = {"context_id": context_id, "close_context": True}
+    after_close = server.sent[server.sent.index(close) + 1 :]
+    assert [m for m in after_close if m.get("context_id") == context_id] == []
+
+
+@pytest.mark.asyncio
+async def test_dialogue_interruption_closes_context_without_reconnect(server):
     """Interruptions cancel via close_context on the open socket."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
+    server.answer = answer_inputs
 
-    disconnects = []
-    service._disconnect = lambda: disconnects.append(True)
+    await run_test(
+        _make_dialogue_service(),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello there. How"),
+            SleepFrame(sleep=0.2),
+            InterruptionFrame(),
+            SleepFrame(sleep=0.1),
+        ],
+    )
 
-    await service._close_context("ctx-1")
-
-    assert ws.sent == [{"context_id": "ctx-1", "close_context": True}]
-    assert disconnects == []
-    assert service._contexts["ctx-1"].registered is False
-
-
-@pytest.mark.asyncio
-async def test_dialogue_close_context_is_idempotent():
-    """A context already closed by the server isn't closed twice."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
-
-    await service._close_context("ctx-1")
-    await service._close_context("ctx-1")
-
-    assert len(ws.sent) == 1
+    [context_id] = server.context_ids()
+    assert server.closes(context_id) == [{"context_id": context_id, "close_context": True}]
+    assert len(server.urls) == 1
+    assert [m for m in server.sent if m.get("close_socket")] == [server.sent[-1]]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_context_init_is_idempotent():
-    """Re-registering a context the server already has closes the socket."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
+async def test_dialogue_interruption_closes_without_waiting_for_audio(server):
+    """Before generation starts, an immediate close is what cancels the text."""
+    server.answer = answer_nothing
 
-    await service._send_context_init("ctx-1")
-    await service._send_context_init("ctx-1")
+    await run_test(
+        _make_dialogue_service(),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello there. How"),
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+            SleepFrame(sleep=0.1),
+        ],
+    )
 
-    assert ws.sent == [{"context_id": "ctx-1", "voices": ["test-voice"]}]
+    [context_id] = server.context_ids()
+    assert server.closes(context_id) == [{"context_id": context_id, "close_context": True}]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_quiet_context_is_not_registered_again():
+async def test_dialogue_close_context_is_idempotent(server):
+    """A context already closed at the end of its turn isn't closed again on interruption."""
+    server.answer = answer_inputs
+
+    await run_test(
+        _make_dialogue_service(),
+        frames_to_send=[
+            *_turn("Hello there."),
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+            SleepFrame(sleep=0.1),
+        ],
+    )
+
+    [context_id] = server.context_ids()
+    assert len(server.closes(context_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_dialogue_quiet_context_is_not_registered_again(server):
     """The reported 1008: run_tts reopens the audio context, the server's stays."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
-    service._turn_context_id = "ctx-1"
-    await service._send_text("First sentence.", "ctx-1")
+    service = _make_service(stop_frame_timeout_s=0.2)
 
-    # What the base class does when an audio context reaches its idle timeout.
-    service._audio_context_manager.remove("ctx-1")
-    await service.on_audio_context_completed("ctx-1")
-    ws.sent.clear()
+    await run_test(
+        service,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("First sentence. The"),
+            # The audio context reaches its idle timeout.
+            SleepFrame(sleep=0.5),
+            LLMTextFrame(" rest of the turn."),
+            LLMFullResponseEndFrame(),
+        ],
+    )
 
-    async for _ in service.run_tts("The rest of the turn.", "ctx-1"):
-        pass
-
-    assert ws.sent == [
+    [context_id] = server.context_ids()
+    assert server.inputs() == [
         {
-            "context_id": "ctx-1",
-            "inputs": [
-                {"text": "The rest of the turn.", "voice_id": "test-voice", "new_turn": False}
-            ],
-        }
+            "context_id": context_id,
+            "text": "First sentence. ",
+            "voice_id": "test-voice",
+            "new_turn": True,
+        },
+        {
+            "context_id": context_id,
+            "text": "The rest of the turn. ",
+            "voice_id": "test-voice",
+            "new_turn": False,
+        },
     ]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_new_connection_forgets_old_contexts():
+async def test_dialogue_new_connection_forgets_old_contexts(server):
     """A context belongs to the connection that registered it."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
 
-    fresh = _FakeWebSocket()
-    service._websocket = fresh
-    await service._on_websocket_connected()
+    async def drop_connection_after_first_input(socket: FakeDialogueSocket, message: dict):
+        await answer_inputs_and_closes(socket, message)
+        if "inputs" in message:
+            # The connection closes without the service hearing of it, so the
+            # next text reconnects in place.
+            socket.state = State.CLOSED
 
-    assert "ctx-1" not in service._contexts
-    assert fresh.sent == [{"context_id": _KEEPALIVE_CONTEXT_ID, "voices": ["test-voice"]}]
+    server.answer = drop_connection_after_first_input
+
+    await run_test(
+        _make_service(stop_frame_timeout_s=0.2),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("First sentence. Second"),
+            SleepFrame(sleep=0.1),
+            LLMTextFrame(" sentence."),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+
+    first, fresh = server.sockets
+    assert first.sent[0] == {"context_id": KEEPALIVE_CONTEXT_ID, "voices": ["test-voice"]}
+    assert fresh.sent == [
+        {"context_id": KEEPALIVE_CONTEXT_ID, "voices": ["test-voice"]},
+        {"close_socket": True},
+    ]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_keepalive_context_is_registered_on_connect():
+async def test_dialogue_keepalive_context_is_registered_on_connect(server):
     """The connection idles out in 20s without a context to keep alive."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
+    await run_test(_make_dialogue_service(), frames_to_send=[])
 
-    await service._register_keepalive_context()
-
-    keepalive_id = _KEEPALIVE_CONTEXT_ID
-    assert ws.sent == [{"context_id": keepalive_id, "voices": ["test-voice"]}]
-    assert keepalive_id in service._contexts
+    assert server.sent == [
+        {"context_id": KEEPALIVE_CONTEXT_ID, "voices": ["test-voice"]},
+        {"close_socket": True},
+    ]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_keepalive_targets_its_own_context():
+async def test_dialogue_keepalive_targets_its_own_context(server, fast_keepalive):
     """A keep_alive without a registered context_id is rejected with 1008."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
-    await service._register_keepalive_context()
-    ws.sent.clear()
+    await run_test(_make_dialogue_service(), frames_to_send=[SleepFrame(sleep=0.1)])
 
-    await service._send_keepalive()
-
-    assert ws.sent == [{"context_id": _KEEPALIVE_CONTEXT_ID, "keep_alive": True}]
+    keepalives = [m for m in server.sent if m.get("keep_alive")]
+    assert keepalives
+    assert all(m == {"context_id": KEEPALIVE_CONTEXT_ID, "keep_alive": True} for m in keepalives)
 
 
 @pytest.mark.asyncio
-async def test_dialogue_keepalive_silent_before_registration():
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
+async def test_dialogue_keepalive_silent_before_registration(server, fast_keepalive):
+    """Without a voice there's no keepalive context, so no keepalive to send."""
+    service = ElevenLabsDialogueTTSService(api_key="test-key")
 
-    await service._send_keepalive()
+    await run_test(service, frames_to_send=[SleepFrame(sleep=0.1)])
 
-    assert ws.sent == []
-
-
-@pytest.mark.asyncio
-async def test_dialogue_keepalive_context_messages_are_ignored():
-    """Nothing about the keepalive context should reach the audio pipeline."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
-
-    appended = []
-    service.append_to_audio_context = lambda ctx, frame: appended.append((ctx, frame))
-
-    await service._handle_message({"context_id": _KEEPALIVE_CONTEXT_ID, "is_final": True})
-
-    assert appended == []
+    assert server.sent == [{"close_socket": True}]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_flush_targets_registered_contexts_only():
-    """The server rejects any message naming a context it has closed."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
+async def test_dialogue_keepalive_context_messages_are_ignored(server, fast_keepalive):
+    """Nothing the server says about the keepalive context ends it."""
 
-    await service.flush_audio("ctx-1")
-    assert ws.sent == [{"context_id": "ctx-1", "flush": True}]
+    async def end_keepalive_context(socket: FakeDialogueSocket, message: dict):
+        if message.get("keep_alive"):
+            socket.feed({"context_id": KEEPALIVE_CONTEXT_ID, "is_final": True})
 
-    service._contexts["ctx-1"].registered = False
-    await service.flush_audio("ctx-1")
+    server.answer = end_keepalive_context
 
-    assert ws.sent.count({"context_id": "ctx-1", "flush": True}) == 1
+    down, _ = await run_test(_make_dialogue_service(), frames_to_send=[SleepFrame(sleep=0.2)])
+
+    assert len([m for m in server.sent if m.get("keep_alive")]) >= 3
+    assert not [f for f in down if isinstance(f, (TTSStartedFrame, TTSStoppedFrame))]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_turn_end_closes_the_context():
+async def test_dialogue_turn_end_closes_the_context(server):
     """Ending a turn sends the close, which is what generates the turn's tail."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
+    await run_test(_make_dialogue_service(), frames_to_send=_turn("Sure."))
 
-    await service._send_text("Sure.", "ctx-1")
-
-    service._turn_context_id = "ctx-1"
-    await service.on_turn_context_completed()
-
-    assert ws.sent[-1] == {"context_id": "ctx-1", "close_context": True}
+    [context_id] = server.context_ids()
+    assert server.sent[-3:-1] == [
+        {"context_id": context_id, "flush": True},
+        {"context_id": context_id, "close_context": True},
+    ]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_turn_end_closes_a_context_that_went_quiet():
+async def test_dialogue_turn_end_closes_a_context_that_went_quiet(server):
     """A context still generating outlives the audio context that waits on it."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
-    service._turn_context_id = "ctx-1"
+    service = _make_service(stop_frame_timeout_s=0.2)
 
-    # What the base class does when an audio context reaches its idle timeout.
-    service._audio_context_manager.remove("ctx-1")
-    await service.on_audio_context_completed("ctx-1")
+    await run_test(
+        service,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            AggregatedTextFrame("Sure.", TextType.SENTENCE),
+            # The audio context reaches its idle timeout.
+            SleepFrame(sleep=0.5),
+            LLMFullResponseEndFrame(),
+        ],
+    )
 
-    await service.on_turn_context_completed()
-
-    assert ws.sent == [{"context_id": "ctx-1", "close_context": True}]
+    [context_id] = server.context_ids()
+    assert server.closes(context_id) == [{"context_id": context_id, "close_context": True}]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_turn_final_does_not_end_the_audio_context():
+async def test_dialogue_turn_final_does_not_end_the_audio_context(server):
     """Turn finals arrive per generation batch; only is_final ends a context."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
 
-    appended = []
-    service.append_to_audio_context = lambda ctx, frame: appended.append(frame)
+    async def answer_with_turn_finals(socket: FakeDialogueSocket, message: dict):
+        await answer_inputs_and_closes(socket, message)
+        if "inputs" in message:
+            socket.feed({"context_id": message["context_id"], "is_final_audio_for_turn": True})
 
-    await service._handle_message({"context_id": "ctx-1", "is_final_audio_for_turn": True})
+    server.answer = answer_with_turn_finals
 
-    assert appended == []
+    down, _ = await run_test(
+        _make_dialogue_service(), frames_to_send=_turn("First sentence. Second sentence.")
+    )
+
+    kinds = [
+        type(f) for f in down if isinstance(f, (TTSStartedFrame, TTSAudioRawFrame, TTSStoppedFrame))
+    ]
+    assert kinds == [TTSStartedFrame, TTSAudioRawFrame, TTSAudioRawFrame, TTSStoppedFrame]
+    assert [w for w, _ in _words(down)] == ["First", "sentence.", "Second", "sentence."]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_interruption_closes_without_waiting_for_audio():
-    """Before generation starts, an immediate close is what cancels the text."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
+@pytest.mark.parametrize(
+    "settings, voice_settings",
+    [
+        # The API validates the stability range itself; any value in it is passed through.
+        *(({"stability": given}, {"stability": given}) for given in (0.0, 0.25, 0.5, 0.7, 1.0)),
+        # The v4 models read clone_strength; it shapes v4 PVCs.
+        ({"stability": 0.3, "clone_strength": 0.2}, {"stability": 0.3, "clone_strength": 0.2}),
+        ({"clone_strength": 0.2}, {"clone_strength": 0.2}),
+        # eleven_v3 reads stability alone.
+        ({"model": "eleven_v3", "stability": 0.3, "clone_strength": 0.2}, {"stability": 0.3}),
+        # Text-to-Dialogue ignores the other voice settings entirely.
+        ({}, None),
+    ],
+)
+async def test_dialogue_context_registration_carries_voice_settings(
+    server, settings, voice_settings
+):
+    await run_test(_make_dialogue_service(**settings), frames_to_send=[TTSSpeakFrame("Hi.")])
 
-    await service._close_context("ctx-1")
-
-    assert ws.sent == [{"context_id": "ctx-1", "close_context": True}]
-
-
-def test_dialogue_stability_is_passed_through():
-    """The API validates the range itself; it accepts any value in it."""
-    for given in (0.0, 0.25, 0.3, 0.5, 0.7, 1.0):
-        service = _make_dialogue_service(stability=given)
-        assert service._voice_settings == {"stability": given}
-
-
-def test_dialogue_voice_settings_carries_stability_only():
-    """Text-to-Dialogue ignores the other voice settings entirely."""
-    service = _make_dialogue_service(stability=0.3)
-    assert set(service._voice_settings) == {"stability"}
-
-
-def test_dialogue_voice_settings_omitted_when_stability_unset():
-    service = _make_dialogue_service()
-    assert service._voice_settings is None
-
-
-def test_dialogue_clone_strength_is_sent_for_v4_models():
-    """The v4 websocket voice settings read clone_strength; it shapes v4 PVCs."""
-    service = _make_dialogue_service(stability=0.3, clone_strength=0.2)
-    assert service._voice_settings == {"stability": 0.3, "clone_strength": 0.2}
-
-
-def test_dialogue_clone_strength_alone_is_enough():
-    service = _make_dialogue_service(clone_strength=0.2)
-    assert service._voice_settings == {"clone_strength": 0.2}
-
-
-def test_dialogue_clone_strength_is_dropped_for_v3_models():
-    """Only eleven_v4 models read clone_strength; v3 reads stability alone."""
-    service = _make_dialogue_service(model="eleven_v3", stability=0.3, clone_strength=0.2)
-    assert service._voice_settings == {"stability": 0.3}
+    [context_id] = server.context_ids()
+    [registration] = [m for m in server.sent if m.get("context_id") == context_id and "voices" in m]
+    assert registration.get("voice_settings") == voice_settings
 
 
 def test_dialogue_clone_strength_change_does_not_require_reconnect():
@@ -370,10 +573,12 @@ def test_dialogue_voice_change_does_not_require_reconnect():
     assert "voice" in ElevenLabsDialogueTTSService.Settings.VOICE_SETTINGS_FIELDS
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [None, "auto", "on", "off"])
-def test_dialogue_text_normalization_is_sent_only_when_set(mode):
-    service = _make_dialogue_service(apply_text_normalization=mode)
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
+async def test_dialogue_text_normalization_is_sent_only_when_set(server, mode):
+    await run_test(_make_dialogue_service(apply_text_normalization=mode), frames_to_send=[])
+
+    query = parse_qs(urlparse(server.urls[0]).query)
     assert query.get("apply_text_normalization") == ([mode] if mode else None)
 
 
@@ -382,237 +587,227 @@ def test_dialogue_text_normalization_change_requires_reconnect():
     assert "apply_text_normalization" in ElevenLabsDialogueTTSService.Settings.URL_FIELDS
 
 
-def test_dialogue_alignment_is_normalized_for_word_times():
-    """Text-to-Dialogue sends snake_case alignment; shared helpers expect camelCase."""
-    normalized = _normalize_ttd_alignment(
-        {
-            "chars": ["H", "i", " ", "t", "h", "e", "r", "e"],
-            "char_start_times_ms": [0, 50, 100, 120, 170, 220, 270, 320],
-            "char_durations_ms": [50, 50, 20, 50, 50, 50, 50, 50],
-        }
-    )
+@pytest.mark.asyncio
+async def test_dialogue_snake_case_alignment_gives_word_timestamps(server):
+    """Text-to-Dialogue sends its alignment fields in snake_case."""
+    down, _ = await run_test(_make_dialogue_service(), frames_to_send=[TTSSpeakFrame("Hi there")])
 
-    assert set(normalized) == set(_WS_ALIGNMENT_KEYS)
-
-    word_times, partial, _ = calculate_word_times(normalized, 0.0, "", 0.0)
-    assert [word for word, _ in word_times] == ["Hi"]
-    assert partial == "there"
+    assert _offsets(_words(down)) == {"Hi": 0.0, "there": pytest.approx(0.03)}
 
 
 @pytest.mark.asyncio
-async def test_dialogue_wordless_alignment_still_advances_the_clock():
+async def test_dialogue_wordless_alignment_still_advances_the_clock(server):
     """Trailing punctuation arrives on its own; its span must not be dropped."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
 
-    async def _noop(*args, **kwargs):
-        return None
+    async def answer_in_chunks(socket: FakeDialogueSocket, message: dict):
+        if "inputs" in message:
+            context_id = message["context_id"]
+            # "Hi there": completes "Hi", carries "there".
+            socket.feed(_server_message(context_id, "Hi there", [120, 120, 53, 54, 53, 53, 54, 53]))
+            # "!" alone: completes no word, but occupies 320ms of audio.
+            socket.feed(_server_message(context_id, "!", [320]))
+            socket.feed(_server_message(context_id, " Bye. "))
+        elif message.get("close_context"):
+            socket.feed({"context_id": message["context_id"], "is_final": True})
 
-    service.add_word_timestamps = _noop
+    server.answer = answer_in_chunks
 
-    # "Hi there" -- completes "Hi", carries "there".
-    await service._handle_message(
-        {
-            "context_id": "ctx-1",
-            "alignment": {
-                "chars": ["H", "i", " ", "t", "h", "e", "r", "e"],
-                "char_start_times_ms": [0, 120, 240, 293, 347, 400, 453, 507],
-                "char_durations_ms": [120, 120, 53, 54, 53, 53, 54, 53],
-            },
-        }
-    )
-    after_first = service._word_clocks["ctx-1"].cumulative_time
-    assert after_first == pytest.approx(0.560)
-
-    # "!" alone: completes no word, but occupies 320ms of audio.
-    await service._handle_message(
-        {
-            "context_id": "ctx-1",
-            "alignment": {
-                "chars": ["!"],
-                "char_start_times_ms": [0],
-                "char_durations_ms": [320],
-            },
-        }
+    down, _ = await run_test(
+        _make_dialogue_service(), frames_to_send=[TTSSpeakFrame("Hi there! Bye.")]
     )
 
-    assert service._word_clocks["ctx-1"].cumulative_time == pytest.approx(after_first + 0.320), (
-        "word-less alignment chunk dropped from the clock; later word timestamps would run early"
-    )
+    offsets = _offsets(_words(down))
+    assert offsets["there!"] == pytest.approx(0.293)
+    # Later word timestamps would run early if the "!" chunk were dropped from the clock.
+    assert offsets["Bye."] == pytest.approx(0.560 + 0.320 + 0.010)
 
 
-def test_dialogue_appends_trailing_space_to_inputs():
-    """Consecutive inputs are concatenated verbatim by the server."""
-    service = _make_dialogue_service()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [None, TextAggregationMode.TOKEN])
+async def test_dialogue_always_aggregates_sentences(server, mode):
+    """Inputs are concatenated verbatim, so each is a whole sentence with a trailing space."""
+    service = _make_service(text_aggregation_mode=mode)
 
-    assert service._append_trailing_space is True
-    assert service._prepare_text_for_tts("Hi there!") == "Hi there! "
-    assert service._prepare_text_for_tts("Hi there! ") == "Hi there! "
+    await run_test(service, frames_to_send=_turn("Hi", " there", "! How", " are", " you?"))
 
-
-def test_dialogue_always_aggregates_sentences():
-    """Each flush generates independently, so tokens would synthesize out of context."""
-    service = _make_dialogue_service()
-
-    assert service._text_aggregation_mode is TextAggregationMode.SENTENCE
-    assert service._is_streaming_tokens is False
-
-
-def test_dialogue_token_aggregation_is_refused():
-    """Sentence aggregation holds even when the caller asks for tokens."""
-    settings = ElevenLabsDialogueTTSService.Settings(voice="test-voice")
-    service = ElevenLabsDialogueTTSService(
-        api_key="test-key",
-        settings=settings,
-        text_aggregation_mode=TextAggregationMode.TOKEN,
-    )
-
-    assert service._text_aggregation_mode is TextAggregationMode.SENTENCE
-    assert service._is_streaming_tokens is False
+    assert [i["text"] for i in server.inputs()] == ["Hi there! ", "How are you? "]
 
 
 def test_dialogue_defaults_to_eleven_v4_turbo():
     service = _make_dialogue_service()
 
-    assert service._settings.model == "eleven_v4_turbo"
+    assert service.settings.model == "eleven_v4_turbo"
 
 
 def test_dialogue_non_dialogue_model_warns_without_raising():
     """The wrong-model warning names the service, so it needs a constructed one."""
     service = _make_dialogue_service(model="eleven_flash_v2_5")
 
-    assert service._settings.model == "eleven_flash_v2_5"
-
-
-def test_dialogue_appends_trailing_space_under_sentence_aggregation():
-    """Sentence aggregation is what makes the trailing space safe to append."""
-    service = _make_dialogue_service()
-
-    assert service._append_trailing_space is True
-    assert service._prepare_text_for_tts("Hi there!") == "Hi there! "
+    assert service.settings.model == "eleven_flash_v2_5"
 
 
 @pytest.mark.asyncio
-async def test_dialogue_drained_alignment_does_not_disturb_the_next_turn():
-    """An interrupted context keeps streaming; its alignment belongs to nobody."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
+@pytest.mark.parametrize("pause_frame_processing", [True, False])
+async def test_dialogue_pause_frame_processing_is_configurable(server, pause_frame_processing):
+    """Holding frames per turn is the default; turning it off lets contexts overlap."""
+    second_registered = asyncio.Event()
+    events: list[str] = []
 
-    async def _noop(*args, **kwargs):
-        return None
+    async def final_after_next_registration(socket: FakeDialogueSocket, message: dict):
+        await answer_inputs(socket, message)
+        if "voices" in message and message["context_id"] != KEEPALIVE_CONTEXT_ID:
+            events.append("registered")
+            if len(events) > 1:
+                second_registered.set()
+        elif message.get("close_context"):
+            context_id = message["context_id"]
 
-    service.add_word_timestamps = _noop
+            async def final_later():
+                # The next context, if it overlaps, is registered before this one ends.
+                try:
+                    await asyncio.wait_for(second_registered.wait(), timeout=0.3)
+                except TimeoutError:
+                    pass
+                events.append("final")
+                socket.feed({"context_id": context_id, "is_final": True})
 
-    # The next turn is under way.
-    service._audio_context_manager.remove("ctx-1")
-    await service._audio_context_manager.create("ctx-2")
+            asyncio.get_running_loop().create_task(final_later())
 
-    # Late alignment from the interrupted context arrives.
-    await service._handle_message(
-        {
-            "context_id": "ctx-1",
-            "alignment": {
-                "chars": ["s", "t", "a", "l", "e"],
-                "char_start_times_ms": [0, 100, 200, 300, 400],
-                "char_durations_ms": [100, 100, 100, 100, 100],
-            },
-        }
+    server.answer = final_after_next_registration
+    kwargs = {} if pause_frame_processing else {"pause_frame_processing": False}
+    service = _make_service(**kwargs)
+
+    await run_test(
+        service,
+        frames_to_send=[TTSSpeakFrame("First."), TTSSpeakFrame("Second."), SleepFrame(sleep=0.5)],
     )
 
-    assert "ctx-1" not in service._word_clocks, "drained context's alignment was processed"
-    assert "ctx-2" not in service._word_clocks, "drained context disturbed the next turn's clock"
-
-
-def _ttd_message(context_id: str, text: str) -> dict:
-    """A Text-to-Dialogue alignment message for text, one character every 10ms."""
-    alignment = _alignment(text)
-    return {
-        "context_id": context_id,
-        "alignment": {
-            "chars": alignment["chars"],
-            "char_start_times_ms": alignment["charStartTimesMs"],
-            "char_durations_ms": alignment["charDurationsMs"],
-        },
-    }
-
-
-def test_dialogue_pause_frame_processing_is_configurable():
-    """Holding frames per turn is the default; turning it off lets contexts overlap."""
-    assert _make_dialogue_service()._pause_frame_processing is True
-    service = ElevenLabsDialogueTTSService(api_key="test-key", pause_frame_processing=False)
-    assert service._pause_frame_processing is False
+    if pause_frame_processing:
+        assert events[:3] == ["registered", "final", "registered"]
+    else:
+        assert events[:3] == ["registered", "registered", "final"]
 
 
 @pytest.mark.asyncio
-async def test_dialogue_interleaved_contexts_align_words_independently():
+async def test_dialogue_interleaved_contexts_align_words_independently(server):
     """The server generates concurrent contexts together and interleaves their
     alignment on one socket; a word split across one context's chunks must not
     pick up another context's characters or clock."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws, "ctx-1")
-    await _open_dialogue_context(service, ws, "ctx-2")
-    reported = []
 
-    async def _record(word_times, context_id, *args, **kwargs):
-        reported.extend((context_id, word, start) for word, start, *_ in word_times)
+    async def interleave(socket: FakeDialogueSocket, message: dict):
+        context_ids = server.context_ids()
+        if len(context_ids) == 2 and message == {
+            "context_id": context_ids[1],
+            "close_context": True,
+        }:
+            first, second = context_ids
+            for context_id, chunk in (
+                (first, "Hello wor"),
+                (second, "Good mor"),
+                (first, "ld again "),
+                (second, "ning all "),
+            ):
+                socket.feed(_server_message(context_id, chunk))
+            socket.feed({"context_id": first, "is_final": True})
+            socket.feed({"context_id": second, "is_final": True})
 
-    service.add_word_timestamps = _record
+    server.answer = interleave
+    service = _make_service(pause_frame_processing=False)
 
-    for context_id, chunk in (
-        ("ctx-1", "Hello wor"),
-        ("ctx-2", "Good mor"),
-        ("ctx-1", "ld again "),
-        ("ctx-2", "ning all "),
-    ):
-        await service._handle_message(_ttd_message(context_id, chunk))
+    down, _ = await run_test(
+        service,
+        frames_to_send=[
+            TTSSpeakFrame("Hello world again"),
+            TTSSpeakFrame("Good morning all"),
+            SleepFrame(sleep=0.2),
+        ],
+    )
 
-    assert [(c, w) for c, w, _ in reported if c == "ctx-1"] == [
-        ("ctx-1", "Hello"),
-        ("ctx-1", "world"),
-        ("ctx-1", "again"),
-    ]
-    assert [(c, w) for c, w, _ in reported if c == "ctx-2"] == [
-        ("ctx-2", "Good"),
-        ("ctx-2", "morning"),
-        ("ctx-2", "all"),
-    ]
-    # Each context's times run on its own clock: "again" starts after ctx-1's
-    # first chunk (90ms) plus "ld " (30ms), whatever ctx-2 sent in between.
-    starts = {(c, w): t for c, w, t in reported}
-    assert starts[("ctx-1", "world")] == pytest.approx(0.06)
-    assert starts[("ctx-1", "again")] == pytest.approx(0.09 + 0.03)
-    assert starts[("ctx-2", "morning")] == pytest.approx(0.05)
-    assert starts[("ctx-2", "all")] == pytest.approx(0.08 + 0.05)
+    first, second = server.context_ids()
+    # Each context's times run on its own clock: "again" starts after the first
+    # context's first chunk (90ms) plus "ld " (30ms), whatever the second sent
+    # in between.
+    assert _offsets(_words(down, first)) == {
+        "Hello": 0.0,
+        "world": pytest.approx(0.06),
+        "again": pytest.approx(0.09 + 0.03),
+    }
+    assert _offsets(_words(down, second)) == {
+        "Good": 0.0,
+        "morning": pytest.approx(0.05),
+        "all": pytest.approx(0.08 + 0.05),
+    }
 
 
 @pytest.mark.asyncio
-async def test_dialogue_context_completion_resets_only_its_own_clock():
+async def test_dialogue_drained_alignment_does_not_disturb_the_next_turn(server):
+    """An interrupted context keeps streaming; its alignment belongs to nobody."""
+
+    async def stream_late(socket: FakeDialogueSocket, message: dict):
+        context_ids = server.context_ids()
+        if "inputs" in message and message["context_id"] == context_ids[-1]:
+            if len(context_ids) > 1:
+                # Late alignment from the interrupted context arrives first.
+                socket.feed(_server_message(context_ids[0], "stale words "))
+            await answer_inputs(socket, message)
+        elif message.get("close_context") and len(context_ids) > 1:
+            socket.feed({"context_id": message["context_id"], "is_final": True})
+
+    server.answer = stream_late
+
+    down, _ = await run_test(
+        _make_dialogue_service(),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello there. How"),
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+            SleepFrame(sleep=0.1),
+            *_turn("Next turn."),
+        ],
+    )
+
+    interrupted, next_turn = server.context_ids()
+    assert [w for w, _ in _words(down) if w in ("stale", "words")] == []
+    assert _offsets(_words(down, next_turn)) == {"Next": 0.0, "turn.": pytest.approx(0.05)}
+
+
+@pytest.mark.asyncio
+async def test_dialogue_context_completion_resets_only_its_own_clock(server):
     """A context finishing while another is mid-word must not wipe that word."""
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws, "ctx-1")
-    await _open_dialogue_context(service, ws, "ctx-2")
-    reported = []
 
-    async def _record(word_times, context_id, *args, **kwargs):
-        reported.extend((context_id, word) for word, *_ in word_times)
+    async def split_second_word(socket: FakeDialogueSocket, message: dict):
+        context_ids = server.context_ids()
+        if len(context_ids) == 2 and message == {
+            "context_id": context_ids[1],
+            "close_context": True,
+        }:
+            first, second = context_ids
+            socket.feed(_server_message(first, "Done "))
+            socket.feed(_server_message(second, "Kail"))
+            socket.feed({"context_id": first, "is_final": True})
 
-    service.add_word_timestamps = _record
+    def finish_second_word():
+        # The second context plays once the first has completed.
+        second = server.context_ids()[1]
+        server.sockets[-1].feed(_server_message(second, "ash "))
+        server.sockets[-1].feed({"context_id": second, "is_final": True})
 
-    await service._handle_message(_ttd_message("ctx-1", "Done "))
-    await service._handle_message(_ttd_message("ctx-2", "Kail"))
-    service._reset_alignment_state("ctx-1")  # ctx-1's audio context completes
-    await service._handle_message(_ttd_message("ctx-2", "ash "))
+    server.answer = split_second_word
+    service = _make_service(pause_frame_processing=False)
+    second_plays = OnFirstPush(
+        lambda f: isinstance(f, TTSStartedFrame) and f.context_id in server.context_ids()[1:],
+        finish_second_word,
+    )
 
-    assert "ctx-1" not in service._word_clocks
-    assert ("ctx-2", "Kailash") in reported
+    down, _ = await run_test(
+        service,
+        frames_to_send=[TTSSpeakFrame("Done"), TTSSpeakFrame("Kailash"), SleepFrame(sleep=0.3)],
+        observers=[second_plays],
+    )
 
-
-if __name__ == "__main__":
-    unittest.main()
+    # Kailash is timed by its alignment, so it starts where Done ends.
+    assert _offsets(_words(down)) == {"Done": 0.0, "Kailash": pytest.approx(0.05)}
 
 
 def _alignment(text: str, start_ms: int = 0) -> dict:
@@ -645,33 +840,35 @@ def test_an_audio_tag_split_across_chunks_is_one_word():
 
 
 @pytest.mark.asyncio
-async def test_dialogue_word_timestamps_report_audio_tags_as_words():
-    service = _make_dialogue_service()
-    ws = _FakeWebSocket()
-    await _open_dialogue_context(service, ws)
-    reported = []
+async def test_dialogue_word_timestamps_report_audio_tags_as_words(server):
+    """A tag cut across alignment chunks is still one word."""
 
-    async def _record(word_times, *args, **kwargs):
-        reported.extend(word for word, *_ in word_times)
+    async def answer_in_short_chunks(socket: FakeDialogueSocket, message: dict):
+        if "inputs" in message:
+            text = message["inputs"][0]["text"]
+            for i in range(0, len(text), 7):
+                socket.feed(_server_message(message["context_id"], text[i : i + 7]))
+        elif message.get("close_context"):
+            socket.feed({"context_id": message["context_id"], "is_final": True})
 
-    service.add_word_timestamps = _record
-    service._expression_formatter = ExpressionFormatter(service.get_expression_adapter, service)
+    server.answer = answer_in_short_chunks
 
-    for chunk in ("[exci", "ted] Good news [clear th", "roat] it's ", "back."):
-        alignment = _alignment(chunk)
-        await service._handle_message(
-            {
-                "context_id": "ctx-1",
-                "alignment": {
-                    "chars": alignment["chars"],
-                    "char_start_times_ms": alignment["charStartTimesMs"],
-                    "char_durations_ms": alignment["charDurationsMs"],
-                },
-            }
-        )
+    down, _ = await run_test(
+        _make_dialogue_service(),
+        frames_to_send=_turn("<<excited>> Good news [[clears throat]] it's back."),
+        pipeline_params=PipelineParams(enable_expressive_conversation=True),
+    )
 
-    assert reported == ["[excited]", "Good", "news", "[clear throat]", "it's"]
-    assert service._word_clocks["ctx-1"].cumulative_time == pytest.approx(0.05 + 0.24 + 0.11 + 0.05)
+    assert [i["text"] for i in server.inputs()] == [
+        "[excited] Good news [clears throat] it's back. "
+    ]
+    assert _offsets(_words(down)) == {
+        "Good": 0.0,
+        "news": pytest.approx(0.05),
+        "clears throat": pytest.approx(0.10),
+        "it's": pytest.approx(0.26),
+        "back.": pytest.approx(0.31),
+    }
 
 
 class TestAudioTagExpressionAdapter:

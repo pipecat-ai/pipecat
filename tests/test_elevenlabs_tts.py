@@ -4,12 +4,14 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for ElevenLabs TTS alignment handling."""
+"""Tests for the ElevenLabs TTS services."""
 
+import asyncio
 import base64
 import json
 import unittest
 import unittest.mock
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pytest
@@ -21,11 +23,17 @@ from websockets.protocol import State
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagExpressionAdapter
 from pipecat.clocks.system_clock import SystemClock
-from pipecat.expressive.formatter import ExpressionFormatter
 from pipecat.frames.frames import (
+    ErrorFrame,
+    Frame,
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
     TTSAudioRawFrame,
     TTSMetadataFrame,
     TTSSpeakFrame,
+    TTSTextFrame,
     TTSUpdateSettingsFrame,
 )
 from pipecat.pipeline.worker import PipelineParams
@@ -33,9 +41,7 @@ from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.elevenlabs.tts import (
     ElevenLabsHttpTTSService,
     ElevenLabsTTSService,
-    _select_alignment,
-    _strip_utterance_leading_spaces,
-    _word_timestamps_include_inter_frame_spaces,
+    PronunciationDictionaryLocator,
     calculate_word_times,
 )
 from pipecat.services.elevenlabs.tts_base import (
@@ -46,77 +52,165 @@ from pipecat.services.elevenlabs.tts_base import (
     elevenlabs_language_code,
     language_to_elevenlabs_language,
 )
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.transcriptions.language import Language
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 
-_WS_ALIGNMENT_KEYS = ("chars", "charStartTimesMs", "charDurationsMs")
+#: 0.1s of 24 kHz silence, base64-encoded as the server sends audio.
+_AUDIO = base64.b64encode(b"\x00\x00" * 2400).decode("ascii")
 
 
-def _chunk(text: str) -> dict[str, list[Any]]:
+def _chunk(text: str, ms: int = 100) -> dict[str, list[Any]]:
+    """A websocket alignment chunk giving each character ``ms`` milliseconds."""
     chars = list(text)
     return {
         "chars": chars,
-        "charStartTimesMs": [i * 100 for i in range(len(chars))],
-        "charDurationsMs": [100 for _ in chars],
+        "charStartTimesMs": [i * ms for i in range(len(chars))],
+        "charDurationsMs": [ms for _ in chars],
     }
 
 
-def _words_from_chunks(chunks: list[dict[str, list[Any]]]) -> list[str]:
-    cumulative_time = 0.0
-    partial_word = ""
-    partial_word_start_time = 0.0
-    word_times = []
-    alignment_started = False
-
-    for chunk in chunks:
-        alignment = _strip_utterance_leading_spaces(
-            chunk,
-            _WS_ALIGNMENT_KEYS,
-            not alignment_started,
-        )
-        alignment_started = True
-        chunk_word_times, partial_word, partial_word_start_time = calculate_word_times(
-            alignment,
-            cumulative_time,
-            partial_word,
-            partial_word_start_time,
-        )
-        word_times.extend(chunk_word_times)
-
-        starts = alignment["charStartTimesMs"]
-        durations = alignment["charDurationsMs"]
-        if starts and durations:
-            cumulative_time += (starts[-1] + durations[-1]) / 1000.0
-
-    if partial_word:
-        word_times.append((partial_word, partial_word_start_time))
-
-    return [word for word, _ in word_times]
+def _alignments(*texts: str) -> list[dict]:
+    return [{"alignment": _chunk(text)} for text in texts]
 
 
-def _concatenate_words_for_language(words: list[str], language: str) -> str:
-    includes_inter_frame_spaces = _word_timestamps_include_inter_frame_spaces(language)
+class _FakeWebSocket:
+    """Stands in for the ElevenLabs multi-stream websocket.
+
+    Records what the service sends and answers each message with
+    ``replies_to()``: by default, a closed context gets its isFinal.
+    """
+
+    def __init__(self):
+        self.state = State.OPEN
+        self.sent: list[dict] = []
+        self._incoming: asyncio.Queue[str] = asyncio.Queue()
+
+    async def send(self, data: str):
+        message = json.loads(data)
+        self.sent.append(message)
+        for reply in self.replies_to(message):
+            self.receive(reply)
+
+    def replies_to(self, message: dict) -> list[dict]:
+        if message.get("close_context"):
+            return [{"contextId": message["context_id"], "isFinal": True}]
+        return []
+
+    def receive(self, message: dict):
+        self._incoming.put_nowait(json.dumps(message))
+
+    async def wait_closed(self):
+        pass
+
+    async def close(self):
+        self.state = State.CLOSED
+
+    async def __aiter__(self):
+        while True:
+            yield await self._incoming.get()
+
+
+class _SpeakingWebSocket(_FakeWebSocket):
+    """Answers each text with audio, one message per entry of ``alignments``."""
+
+    def __init__(self, alignments: list[dict]):
+        super().__init__()
+        self._alignments = alignments
+
+    def replies_to(self, message: dict) -> list[dict]:
+        if message.get("text", "").strip():
+            context_id = message["context_id"]
+            return [
+                {"contextId": context_id, "audio": _AUDIO, **alignment}
+                for alignment in self._alignments
+            ]
+        return super().replies_to(message)
+
+
+def _serve(monkeypatch, websocket_factory: Callable[[], _FakeWebSocket]) -> list[str]:
+    """Connect the service to fake websockets; returns the URLs it connects to."""
+    urls = []
+
+    async def connect(uri, **kwargs):
+        urls.append(uri)
+        return websocket_factory()
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    return urls
+
+
+def _make_service(**kwargs) -> ElevenLabsTTSService:
+    return ElevenLabsTTSService(
+        api_key="test-key",
+        settings=ElevenLabsTTSService.Settings(
+            voice="test-voice",
+            stability=0.55,
+            similarity_boost=0.85,
+            use_speaker_boost=True,
+            speed=0.81,
+        ),
+        **kwargs,
+    )
+
+
+def _text_frames(frames: Sequence[Frame]) -> list[TTSTextFrame]:
+    return [f for f in frames if isinstance(f, TTSTextFrame)]
+
+
+def _words(frames: Sequence[Frame]) -> list[str]:
+    return [f.text for f in _text_frames(frames)]
+
+
+def _starts(frames: Sequence[Frame]) -> dict[str, float]:
+    """Each word's start, in seconds from the first word's."""
+    text_frames = _text_frames(frames)
+    first = text_frames[0].pts
+    return {f.text: (f.pts - first) / 1e9 for f in text_frames}
+
+
+async def _speak(
+    monkeypatch,
+    text: str,
+    alignments: list[dict],
+    *,
+    service: ElevenLabsTTSService | None = None,
+) -> list[TTSTextFrame]:
+    """Speak ``text`` to a server that answers with ``alignments``; returns the words.
+
+    Words the alignment doesn't time come last, as one frame of the text left.
+    """
+    _serve(monkeypatch, lambda: _SpeakingWebSocket(alignments))
+    down, _ = await run_test(service or _make_service(), frames_to_send=[TTSSpeakFrame(text)])
+    return _text_frames(down)
+
+
+def _concatenate(frames: list[TTSTextFrame]) -> str:
     return concatenate_aggregated_text(
         [
             TextPartForConcatenation(
-                word,
-                includes_inter_part_spaces=includes_inter_frame_spaces,
+                f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces
             )
-            for word in words
+            for f in frames
         ]
     )
 
 
-def test_elevenlabs_flash_alignment_preserves_inter_word_chunk_space():
-    chunks = [
-        _chunk(" Why did the math book"),
-        _chunk(" look so sad? "),
-        _chunk(" Because it had too m"),
-        _chunk("any problems. "),
-    ]
+@pytest.mark.asyncio
+async def test_elevenlabs_flash_alignment_preserves_inter_word_chunk_space(monkeypatch):
+    frames = await _speak(
+        monkeypatch,
+        "Why did the math book look so sad? Because it had too many problems.",
+        _alignments(
+            " Why did the math book",
+            " look so sad? ",
+            " Because it had too m",
+            "any problems. ",
+        ),
+    )
 
-    assert _words_from_chunks(chunks) == [
+    assert [f.text for f in frames] == [
         "Why",
         "did",
         "the",
@@ -134,161 +228,132 @@ def test_elevenlabs_flash_alignment_preserves_inter_word_chunk_space():
     ]
 
 
-def test_elevenlabs_japanese_timestamp_chunks_reassemble_without_spaces():
-    words = _words_from_chunks(
-        [
-            _chunk("どんなことでも気 "),
-            _chunk("軽に相談してくださいね。 "),
-        ]
-    )
-
-    assert words == ["どんなことでも気", "軽に相談してくださいね。"]
-    assert (
-        _concatenate_words_for_language(words, language="ja")
-        == "どんなことでも気軽に相談してくださいね。"
+def _service_in(language: Language) -> ElevenLabsTTSService:
+    return ElevenLabsTTSService(
+        api_key="test-key",
+        settings=ElevenLabsTTSService.Settings(voice="test-voice", language=language),
     )
 
 
-def test_elevenlabs_chinese_timestamp_chunks_reassemble_without_spaces():
-    words = _words_from_chunks(
-        [
-            _chunk("你好，我是 "),
-            _chunk("你的智能助手。 "),
-        ]
+@pytest.mark.asyncio
+async def test_elevenlabs_japanese_timestamp_chunks_reassemble_without_spaces(monkeypatch):
+    frames = await _speak(
+        monkeypatch,
+        "どんなことでも気軽に相談してくださいね。",
+        _alignments("どんなことでも気 ", "軽に相談してくださいね。 "),
+        service=_service_in(Language.JA),
     )
 
-    assert words == ["你好，我是", "你的智能助手。"]
-    assert _concatenate_words_for_language(words, language="zh-CN") == "你好，我是你的智能助手。"
+    assert [f.text for f in frames] == ["どんなことでも気", "軽に相談してくださいね。"]
+    assert _concatenate(frames) == "どんなことでも気軽に相談してくださいね。"
 
 
-def test_elevenlabs_english_timestamp_chunks_reassemble_with_spaces():
-    words = ["Hello", "world."]
-
-    assert _concatenate_words_for_language(words, language="en") == "Hello world."
-
-
-def test_elevenlabs_timestamp_spacing_languages():
-    assert _word_timestamps_include_inter_frame_spaces("ja") is True
-    assert _word_timestamps_include_inter_frame_spaces("zh-CN") is True
-    assert _word_timestamps_include_inter_frame_spaces("yue") is True
-    assert _word_timestamps_include_inter_frame_spaces("en") is False
-
-
-def test_elevenlabs_alignment_strips_only_utterance_leading_spaces():
-    first = _strip_utterance_leading_spaces(_chunk("  Hello"), _WS_ALIGNMENT_KEYS, True)
-    subsequent = _strip_utterance_leading_spaces(_chunk(" world"), _WS_ALIGNMENT_KEYS, False)
-
-    assert first["chars"] == list("Hello")
-    assert subsequent["chars"] == list(" world")
-
-
-def test_select_alignment_default_prefers_alignment():
-    msg = {
-        "alignment": _chunk("Hello"),
-        "normalizedAlignment": _chunk(" Hello"),
-    }
-    selected = _select_alignment(
-        msg,
-        normalized_key="normalizedAlignment",
-        alignment_key="alignment",
-        prefer_normalized=False,
+@pytest.mark.asyncio
+async def test_elevenlabs_chinese_timestamp_chunks_reassemble_without_spaces(monkeypatch):
+    frames = await _speak(
+        monkeypatch,
+        "你好，我是你的智能助手。",
+        _alignments("你好，我是 ", "你的智能助手。 "),
+        service=_service_in(Language.ZH_CN),
     )
-    assert selected is not None
-    assert selected["chars"] == list("Hello")
+
+    assert [f.text for f in frames] == ["你好，我是", "你的智能助手。"]
+    assert _concatenate(frames) == "你好，我是你的智能助手。"
 
 
-def test_select_alignment_dictionary_mode_prefers_normalized():
-    msg = {
-        "alignment": _chunk("Hello"),
-        "normalizedAlignment": _chunk(" Hello"),
-    }
-    selected = _select_alignment(
-        msg,
-        normalized_key="normalizedAlignment",
-        alignment_key="alignment",
-        prefer_normalized=True,
+@pytest.mark.asyncio
+async def test_elevenlabs_english_timestamp_chunks_reassemble_with_spaces(monkeypatch):
+    frames = await _speak(
+        monkeypatch, "Hello world.", _alignments("Hello world. "), service=_service_in(Language.EN)
     )
-    assert selected is not None
-    assert selected["chars"] == list(" Hello")
+
+    assert _concatenate(frames) == "Hello world."
 
 
-def test_select_alignment_falls_back_when_preferred_missing():
-    msg_default = {"normalizedAlignment": _chunk(" Hello")}
-    selected = _select_alignment(
-        msg_default,
-        normalized_key="normalizedAlignment",
-        alignment_key="alignment",
-        prefer_normalized=False,
-    )
-    assert selected is not None
-    assert selected["chars"] == list(" Hello")
+@pytest.mark.parametrize(
+    "language, includes_spaces",
+    [
+        (Language.JA, True),
+        (Language.ZH_CN, True),
+        (Language.YUE, True),
+        (Language.EN, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_elevenlabs_timestamp_spacing_languages(monkeypatch, language, includes_spaces):
+    frames = await _speak(monkeypatch, "Hi", _alignments("Hi "), service=_service_in(language))
 
-    msg_dict = {"alignment": _chunk("Hello")}
-    selected = _select_alignment(
-        msg_dict,
-        normalized_key="normalizedAlignment",
-        alignment_key="alignment",
-        prefer_normalized=True,
-    )
-    assert selected is not None
-    assert selected["chars"] == list("Hello")
+    assert [f.includes_inter_frame_spaces for f in frames] == [includes_spaces]
 
 
-def test_select_alignment_falls_back_when_preferred_null():
-    msg = {"alignment": None, "normalizedAlignment": _chunk(" Hello")}
-    selected = _select_alignment(
-        msg,
-        normalized_key="normalizedAlignment",
-        alignment_key="alignment",
-        prefer_normalized=False,
-    )
-    assert selected is not None
-    assert selected["chars"] == list(" Hello")
+@pytest.mark.asyncio
+async def test_elevenlabs_alignment_strips_only_utterance_leading_spaces(monkeypatch):
+    # A space leading a later chunk separates the word cut off before it.
+    frames = await _speak(monkeypatch, "Hello world", _alignments("  Hello", " world"))
+
+    assert [f.text for f in frames] == ["Hello", "world"]
 
 
-def test_select_alignment_returns_none_when_both_missing():
-    assert (
-        _select_alignment(
-            {},
-            normalized_key="normalizedAlignment",
-            alignment_key="alignment",
-            prefer_normalized=False,
+# Both alignments time the same words: "there." starts 0.6s in by the original
+# alignment and 1.2s in by the normalized one.
+_ORIGINAL = _chunk("Hello there. ")
+_NORMALIZED = _chunk("Hello there. ", ms=200)
+
+
+async def _there_start(monkeypatch, message: dict, service: ElevenLabsTTSService) -> float | None:
+    """When "there." starts, or None when no alignment timed it."""
+    frames = await _speak(monkeypatch, "Hello there.", [message], service=service)
+    if [f.text for f in frames] == ["Hello there."]:
+        return None
+    return _starts(frames)["there."]
+
+
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        pytest.param(
+            {"alignment": _ORIGINAL, "normalizedAlignment": _NORMALIZED}, 0.6, id="prefers-original"
+        ),
+        pytest.param({"normalizedAlignment": _NORMALIZED}, 1.2, id="missing"),
+        pytest.param({"alignment": None, "normalizedAlignment": _NORMALIZED}, 1.2, id="null"),
+        pytest.param({}, None, id="both-missing"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_alignment_choice_by_default(monkeypatch, message, expected):
+    """The original alignment is used, falling back to the normalized one."""
+    start = await _there_start(monkeypatch, message, _make_service())
+
+    assert start == pytest.approx(expected)
+
+
+def _service_with_dictionary() -> ElevenLabsTTSService:
+    with pytest.warns(DeprecationWarning):
+        return _make_service(
+            pronunciation_dictionary_locators=[
+                PronunciationDictionaryLocator(pronunciation_dictionary_id="dict", version_id="1")
+            ]
         )
-        is None
-    )
-    assert (
-        _select_alignment(
-            {"alignment": None, "normalizedAlignment": None},
-            normalized_key="normalizedAlignment",
-            alignment_key="alignment",
-            prefer_normalized=True,
-        )
-        is None
-    )
 
 
-def test_select_alignment_works_with_http_field_names():
-    msg = {
-        "alignment": {"characters": list("Hi")},
-        "normalized_alignment": {"characters": list(" Hi")},
-    }
-    selected = _select_alignment(
-        msg,
-        normalized_key="normalized_alignment",
-        alignment_key="alignment",
-        prefer_normalized=False,
-    )
-    assert selected is not None
-    assert selected["characters"] == list("Hi")
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        pytest.param(
+            {"alignment": _ORIGINAL, "normalizedAlignment": _NORMALIZED},
+            1.2,
+            id="prefers-normalized",
+        ),
+        pytest.param({"alignment": _ORIGINAL}, 0.6, id="missing"),
+        pytest.param({"alignment": None, "normalizedAlignment": None}, None, id="both-null"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_alignment_choice_with_a_pronunciation_dictionary(monkeypatch, message, expected):
+    """A pronunciation dictionary makes the normalized alignment the one used."""
+    start = await _there_start(monkeypatch, message, _service_with_dictionary())
 
-    selected = _select_alignment(
-        msg,
-        normalized_key="normalized_alignment",
-        alignment_key="alignment",
-        prefer_normalized=True,
-    )
-    assert selected is not None
-    assert selected["characters"] == list(" Hi")
+    assert start == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -301,87 +366,90 @@ def test_select_alignment_works_with_http_field_names():
 # ---------------------------------------------------------------------------
 
 
-class _FakeWebSocket:
-    """Minimal stand-in for the ElevenLabs websocket that records sends."""
+@pytest.fixture
+def fast_keepalive(monkeypatch):
+    """Send the service's 10-second keepalive every 20ms."""
+    sleep = asyncio.sleep
 
-    def __init__(self):
-        self.state = State.OPEN
-        self.sent: list[dict] = []
+    async def fast_sleep(delay, *args, **kwargs):
+        return await sleep(0.02 if delay == 10 else delay, *args, **kwargs)
 
-    async def send(self, data: str):
-        self.sent.append(json.loads(data))
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
 
 
-def _make_service() -> ElevenLabsTTSService:
-    return ElevenLabsTTSService(
-        api_key="test-key",
-        settings=ElevenLabsTTSService.Settings(
-            voice="test-voice",
-            stability=0.55,
-            similarity_boost=0.85,
-            use_speaker_boost=True,
-            speed=0.81,
-        ),
+def _is_keepalive(message: dict) -> bool:
+    return message.get("text") == ""
+
+
+async def _keepalives(monkeypatch, frames: list[Frame]) -> tuple[list[dict], list[dict], str]:
+    """Run ``frames``; returns the keepalives sent before and after the context-init,
+    and the context it opened."""
+    websocket = _SpeakingWebSocket(_alignments("Hello there. "))
+    _serve(monkeypatch, lambda: websocket)
+    await run_test(_make_service(), frames_to_send=frames)
+
+    init = next(
+        (i for i, m in enumerate(websocket.sent) if "voice_settings" in m), len(websocket.sent)
+    )
+    context_id = websocket.sent[init]["context_id"] if init < len(websocket.sent) else ""
+    before = [m for m in websocket.sent[:init] if _is_keepalive(m)]
+    after = [m for m in websocket.sent[init:] if _is_keepalive(m)]
+    return before, after, context_id
+
+
+@pytest.mark.asyncio
+async def test_keepalive_does_not_stamp_context_before_init(monkeypatch, fast_keepalive):
+    """During the pre-init window the keepalive must not stamp the new context_id."""
+    # The turn's context exists from the start of the LLM response, before any
+    # text opens it on the server.
+    before, _, _ = await _keepalives(
+        monkeypatch,
+        [LLMFullResponseStartFrame(), SleepFrame(sleep=0.2), LLMFullResponseEndFrame()],
     )
 
-
-@pytest.mark.asyncio
-async def test_keepalive_does_not_stamp_context_before_init():
-    """During the pre-init window the keepalive must not stamp the new context_id."""
-    service = _make_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
-
-    # Simulate the start of an LLM turn: TTSService sets the turn context id on
-    # LLMFullResponseStartFrame, before run_tts sends the voice_settings init.
-    service._turn_context_id = "ctx-1"
-    service.reset_active_audio_context()
-    assert "ctx-1" not in service._context_init_sent
-
-    await service._send_keepalive()
-
-    # Context-less keepalive: the real context-init stays the context's first
-    # message, so ElevenLabs won't reject it with 1008.
-    assert ws.sent == [{"text": ""}]
+    assert before
+    assert all(m == {"text": ""} for m in before)
 
 
 @pytest.mark.asyncio
-async def test_keepalive_stamps_context_after_init():
+async def test_keepalive_stamps_context_after_init(monkeypatch, fast_keepalive):
     """Once the context-init has been sent, the keepalive targets that context."""
-    service = _make_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
-    service._turn_context_id = "ctx-1"
-    service.reset_active_audio_context()
-    # run_tts records the context once its voice_settings init has gone out.
-    service._context_init_sent.add("ctx-1")
+    _, after, context_id = await _keepalives(
+        monkeypatch,
+        [
+            LLMFullResponseStartFrame(),
+            # The first sentence goes out once the next one starts.
+            LLMTextFrame("Hello there. Bye"),
+            SleepFrame(sleep=0.2),
+            LLMFullResponseEndFrame(),
+        ],
+    )
 
-    await service._send_keepalive()
-
-    assert ws.sent == [{"text": "", "context_id": "ctx-1"}]
+    assert after
+    assert after[0] == {"text": "", "context_id": context_id}
 
 
 @pytest.mark.asyncio
-async def test_keepalive_without_active_context_sends_empty():
+async def test_keepalive_without_active_context_sends_empty(monkeypatch, fast_keepalive):
     """With no active context, the keepalive sends a plain empty message."""
-    service = _make_service()
-    ws = _FakeWebSocket()
-    service._websocket = ws
-    service._turn_context_id = None
-    service.reset_active_audio_context()
+    before, after, _ = await _keepalives(monkeypatch, [SleepFrame(sleep=0.2)])
 
-    await service._send_keepalive()
-
-    assert ws.sent == [{"text": ""}]
+    assert before
+    assert after == []
+    assert all(m == {"text": ""} for m in before)
 
 
 class _FakeHttpResponse:
-    """Minimal aiohttp response stand-in; the 400 makes run_tts bail after posting."""
+    """A 200 response streaming the given JSON lines."""
 
-    status = 400
+    status = 200
 
-    async def text(self):
-        return "rejected"
+    def __init__(self, lines: list[dict]):
+        self.content = self._lines([json.dumps(line).encode() + b"\n" for line in lines])
+
+    async def _lines(self, lines):
+        for line in lines:
+            yield line
 
     async def __aenter__(self):
         return self
@@ -391,81 +459,83 @@ class _FakeHttpResponse:
 
 
 class _FakeHttpSession:
-    """Records the JSON payload of each POST."""
+    """Records each POST and answers it with ``lines``."""
 
-    def __init__(self):
+    def __init__(self, lines: list[dict] | None = None):
         self.payloads: list[dict] = []
+        self.params: list[dict] = []
+        self._lines = lines or []
 
     def post(self, url, json=None, headers=None, params=None):
         self.payloads.append(json)
-        return _FakeHttpResponse()
+        self.params.append(params)
+        return _FakeHttpResponse(self._lines)
 
 
-async def _http_payload_for_model(model: str) -> dict:
-    session = _FakeHttpSession()
+async def _http_payloads_for_model(model: str) -> list[dict]:
+    """The payloads of a two-sentence turn."""
+    session = _FakeHttpSession([{"audio_base64": _AUDIO}])
     service = ElevenLabsHttpTTSService(
         api_key="test-key",
         aiohttp_session=session,
         settings=ElevenLabsHttpTTSService.Settings(voice="test-voice", model=model),
     )
-    service._previous_text = "Hello!"
-    async for _ in service.run_tts("How can I assist you today?", "ctx-1"):
-        pass
-    return session.payloads[0]
+    await run_test(
+        service,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello! "),
+            LLMTextFrame("How can I assist you today?"),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    return session.payloads
 
 
 @pytest.mark.asyncio
 async def test_http_payload_includes_previous_text_when_supported():
-    payload = await _http_payload_for_model("eleven_flash_v2_5")
-    assert payload["previous_text"] == "Hello!"
+    payloads = await _http_payloads_for_model("eleven_flash_v2_5")
+    assert "previous_text" not in payloads[0]
+    assert payloads[1]["previous_text"] == "Hello!"
 
 
 @pytest.mark.parametrize("model", ["eleven_v3", "eleven_v3_conversational"])
 @pytest.mark.asyncio
 async def test_http_payload_omits_previous_text_for_eleven_v3_models(model: str):
-    payload = await _http_payload_for_model(model)
-    assert "previous_text" not in payload
+    payloads = await _http_payloads_for_model(model)
+    assert len(payloads) == 2
+    assert all("previous_text" not in payload for payload in payloads)
 
 
 # ---------------------------------------------------------------------------
 # Disconnect vs server-initiated close race
 #
 # When the server closes the websocket first (normal during teardown), the
-# close-handshake send in _disconnect_websocket raises ConnectionClosed. That
-# must not be reported as a pipeline error: a non-fatal ErrorFrame here can
-# e.g. trigger a spurious ServiceSwitcherStrategyFailover switch on shutdown.
+# close-handshake send on disconnect raises ConnectionClosed. That must not be
+# reported as a pipeline error: a non-fatal ErrorFrame here can e.g. trigger a
+# spurious ServiceSwitcherStrategyFailover switch on shutdown.
 # ---------------------------------------------------------------------------
 
 
-class _ClosedWebSocket:
-    """Websocket stand-in whose sends fail with a normal close."""
-
-    state = State.OPEN
+class _ClosedByServerWebSocket(_FakeWebSocket):
+    """A websocket the server has closed: asking it to close fails with a normal close."""
 
     async def send(self, data: str):
-        raise ConnectionClosedOK(Close(1001, "going away"), Close(1001, "going away"), True)
-
-    async def close(self):
-        pass
+        await super().send(data)
+        if self.sent[-1].get("close_socket"):
+            raise ConnectionClosedOK(Close(1001, "going away"), Close(1001, "going away"), True)
 
 
 @pytest.mark.asyncio
-async def test_disconnect_does_not_push_error_when_server_closed_first():
+async def test_disconnect_does_not_push_error_when_server_closed_first(monkeypatch):
     """A ConnectionClosed during the disconnect handshake is not a pipeline error."""
-    service = _make_service()
-    service._websocket = _ClosedWebSocket()
+    websocket = _ClosedByServerWebSocket()
+    _serve(monkeypatch, lambda: websocket)
 
-    errors = []
+    _, up = await run_test(_make_service(), frames_to_send=[])
 
-    async def push_error(error_msg=None, exception=None):
-        errors.append(error_msg)
-
-    service.push_error = push_error
-
-    await service._disconnect_websocket()
-
-    assert errors == []
-    assert service._websocket is None
+    assert {"close_socket": True} in websocket.sent
+    assert not [f for f in up if isinstance(f, ErrorFrame)]
 
 
 if __name__ == "__main__":
@@ -473,16 +543,22 @@ if __name__ == "__main__":
 
 
 @pytest.mark.asyncio
-async def test_text_normalization_change_reconnects():
+async def test_text_normalization_change_reconnects(monkeypatch):
     """apply_text_normalization is a query parameter of the websocket URL."""
-    service = _make_service()
-    with (
-        unittest.mock.patch.object(service, "_disconnect") as disconnect,
-        unittest.mock.patch.object(service, "_connect") as connect,
-    ):
-        await service._update_settings(ElevenLabsTTSService.Settings(apply_text_normalization="on"))
-    disconnect.assert_awaited_once()
-    connect.assert_awaited_once()
+    urls = _serve(monkeypatch, _FakeWebSocket)
+
+    await run_test(
+        _make_service(),
+        frames_to_send=[
+            TTSUpdateSettingsFrame(
+                delta=ElevenLabsTTSService.Settings(apply_text_normalization="on")
+            )
+        ],
+    )
+
+    assert len(urls) == 2
+    assert "apply_text_normalization" not in urls[0]
+    assert "apply_text_normalization=on" in urls[1]
 
 
 def test_v3_language_set_extends_the_v2_5_set():
@@ -527,7 +603,6 @@ def test_no_language_requested_is_not_a_warning_case():
 
 def test_every_mapped_language_is_accepted_by_some_model():
     """The enum map and the per-model sets can't drift apart."""
-    from pipecat.transcriptions.language import Language
 
     for language in Language:
         code = language_to_elevenlabs_language(language)
@@ -552,7 +627,7 @@ def test_websocket_service_warns_on_v3_v4_models(model):
     finally:
         logger.remove(handler_id)
 
-    assert service._settings.model == model
+    assert service.settings.model == model
     assert any(model in w and "ElevenLabsDialogueTTSService" in w for w in warnings)
 
 
@@ -570,41 +645,14 @@ def test_websocket_service_accepts_flash_models_without_a_warning():
     assert not [w for w in warnings if "v3/v4" in w or "does not serve" in w]
 
 
-class _MessagesWebSocket:
-    """Yields the given server messages, then ends."""
-
-    def __init__(self, messages: list[dict]):
-        self.state = State.OPEN
-        self._messages = [json.dumps(m) for m in messages]
-
-    def __aiter__(self):
-        return self._iterate()
-
-    async def _iterate(self):
-        for message in self._messages:
-            yield message
-
-
 @pytest.mark.asyncio
-async def test_wordless_alignment_still_advances_the_clock():
+async def test_wordless_alignment_still_advances_the_clock(monkeypatch):
     """Trailing punctuation can arrive on its own; its span must not be dropped."""
-    service = _make_service()
-    reported = []
+    frames = await _speak(monkeypatch, "Hi there! Bye", _alignments("Hi there", "!", " Bye "))
 
-    async def _record(word_times, *args, **kwargs):
-        reported.extend(word_times)
-
-    service.add_word_timestamps = _record
-    await service.create_audio_context("ctx-1")
-    service._websocket = _MessagesWebSocket(
-        [{"contextId": "ctx-1", "alignment": _chunk(text)} for text in ("Hi there", "!", " Bye ")]
-    )
-
-    await service._receive_messages()
-
-    assert [word for word, *_ in reported] == ["Hi", "there!", "Bye"]
+    assert [f.text for f in frames] == ["Hi", "there!", "Bye"]
     # "Bye" starts after the 8 characters of the first chunk, the "!", and its space.
-    assert reported[-1][1] == pytest.approx(0.8 + 0.1 + 0.1)
+    assert _starts(frames)["Bye"] == pytest.approx(0.8 + 0.1 + 0.1)
 
 
 def test_word_ends_run_to_the_end_of_the_following_space():
@@ -617,85 +665,144 @@ def test_word_ends_run_to_the_end_of_the_following_space():
     assert second == [("there", pytest.approx(0.3), pytest.approx(0.9))]
 
 
-def test_pause_frame_processing_is_configurable():
+class _SlowFinalWebSocket(_SpeakingWebSocket):
+    """Answers a closed context's isFinal after a while; logs what goes each way."""
+
+    def __init__(self):
+        super().__init__(_alignments("Hi "))
+        self.log: list[tuple[str, dict]] = []
+
+    async def send(self, data: str):
+        self.log.append(("sent", json.loads(data)))
+        await super().send(data)
+
+    def replies_to(self, message: dict) -> list[dict]:
+        if message.get("close_context"):
+            final = {"contextId": message["context_id"], "isFinal": True}
+            asyncio.get_running_loop().call_later(0.2, self.receive, final)
+            return []
+        return super().replies_to(message)
+
+    def receive(self, message: dict):
+        self.log.append(("received", message))
+        super().receive(message)
+
+
+@pytest.mark.parametrize("pause", [False, True])
+@pytest.mark.asyncio
+async def test_pause_frame_processing_is_configurable(monkeypatch, pause):
     """Contexts overlap by default; turning the pause on holds frames per turn."""
-    assert _make_service()._pause_frame_processing is False
-    service = ElevenLabsTTSService(api_key="test-key", pause_frame_processing=True)
-    assert service._pause_frame_processing is True
+    websocket = _SlowFinalWebSocket()
+    _serve(monkeypatch, lambda: websocket)
+
+    await run_test(
+        _make_service(pause_frame_processing=pause),
+        frames_to_send=[TTSSpeakFrame("First."), TTSSpeakFrame("Second.")],
+    )
+
+    first_final = next(
+        i for i, (way, m) in enumerate(websocket.log) if way == "received" and m.get("isFinal")
+    )
+    second_text = next(
+        i
+        for i, (way, m) in enumerate(websocket.log)
+        if way == "sent" and m.get("text") == "Second."
+    )
+    assert (second_text > first_final) is pause
+
+
+class _TwoContextWebSocket(_FakeWebSocket):
+    """Answers once two contexts have sent text, interleaving their alignment.
+
+    Each entry of ``script`` is the index of a context, in the order its text
+    arrived, and an alignment chunk for it.
+    """
+
+    def __init__(self, script: list[tuple[int, str]]):
+        super().__init__()
+        self._script = script
+        self._contexts: list[str] = []
+        self._closed: list[str] = []
+
+    def replies_to(self, message: dict) -> list[dict]:
+        if message.get("close_context"):
+            self._closed.append(message["context_id"])
+        elif message.get("text", "").strip():
+            self._contexts.append(message["context_id"])
+        if len(self._contexts) < 2:
+            return []
+        replies = [
+            {"contextId": self._contexts[index], "audio": _AUDIO, "alignment": _chunk(text)}
+            for index, text in self._script
+        ]
+        replies += [{"contextId": context_id, "isFinal": True} for context_id in self._closed]
+        self._script, self._closed = [], []
+        return replies
 
 
 @pytest.mark.asyncio
-async def test_interleaved_contexts_align_words_independently():
+async def test_interleaved_contexts_align_words_independently(monkeypatch):
     """Alignment for concurrent contexts arrives interleaved on one socket; a word
     split across one context's chunks must not pick up another context's
     characters or clock."""
-    service = _make_service()
-    reported = []
+    websocket = _TwoContextWebSocket([(0, "Hello wor"), (1, "Good mor"), (0, "ld "), (1, "ning ")])
+    _serve(monkeypatch, lambda: websocket)
 
-    async def _record(word_times, context_id, *args, **kwargs):
-        reported.extend((context_id, word, start) for word, start, *_ in word_times)
-
-    service.add_word_timestamps = _record
-    await service.create_audio_context("ctx-1")
-    await service.create_audio_context("ctx-2")
-    service._websocket = _MessagesWebSocket(
-        [
-            {"contextId": context_id, "alignment": _chunk(text)}
-            for context_id, text in (
-                ("ctx-1", "Hello wor"),
-                ("ctx-2", "Good mor"),
-                ("ctx-1", "ld "),
-                ("ctx-2", "ning "),
-            )
-        ]
+    down, _ = await run_test(
+        _make_service(),
+        frames_to_send=[TTSSpeakFrame("Hello world."), TTSSpeakFrame("Good morning.")],
     )
 
-    await service._receive_messages()
+    frames = _text_frames(down)
+    assert [f.text for f in frames] == ["Hello", "world", "Good", "morning"]
+    # "world" starts at "wor" in the first context's first chunk; "morning" at
+    # "mor" in the second's.
+    assert _starts(frames[:2])["world"] == pytest.approx(0.6)
+    assert _starts(frames[2:])["morning"] == pytest.approx(0.5)
 
-    assert [(c, w) for c, w, _ in reported] == [
-        ("ctx-1", "Hello"),
-        ("ctx-2", "Good"),
-        ("ctx-1", "world"),
-        ("ctx-2", "morning"),
-    ]
-    starts = {w: t for _, w, t in reported}
-    # "world" starts at "wor" in ctx-1's first chunk; "morning" at "mor" in ctx-2's.
-    assert starts["world"] == pytest.approx(0.6)
-    assert starts["morning"] == pytest.approx(0.5)
+
+class _LateAlignmentWebSocket(_SpeakingWebSocket):
+    """Keeps sending a context's alignment after the service closes it again."""
+
+    def __init__(self):
+        super().__init__(_alignments("Hello "))
+        self._closes = 0
+
+    def replies_to(self, message: dict) -> list[dict]:
+        if not message.get("close_context"):
+            return super().replies_to(message)
+        self._closes += 1
+        if self._closes < 2:
+            return []
+        context_id = message["context_id"]
+        return [
+            {"contextId": context_id, "alignment": _chunk("there wor")},
+            {"contextId": context_id, "alignment": _chunk("ld ")},
+            {"contextId": context_id, "isFinal": True},
+        ]
 
 
 @pytest.mark.asyncio
-async def test_interrupted_context_late_alignment_is_ignored():
+async def test_interrupted_context_late_alignment_is_ignored(monkeypatch):
     """Alignment the server sends after an interruption must not bring back the
     context's word clock, which nothing would remove again."""
+    websocket = _LateAlignmentWebSocket()
+    _serve(monkeypatch, lambda: websocket)
     service = _make_service()
-    reported = []
 
-    async def _record(word_times, context_id, *args, **kwargs):
-        reported.extend((context_id, word) for word, *_ in word_times)
-
-    service.add_word_timestamps = _record
-    await service.create_audio_context("ctx-1")
-    service._websocket = _MessagesWebSocket([{"contextId": "ctx-1", "alignment": _chunk("Hello ")}])
-    await service._receive_messages()
-    assert "ctx-1" in service._word_clocks
-
-    # The bot is interrupted: the audio context goes away and its clock is dropped.
-    service._websocket = _FakeWebSocket()
-    service._audio_context_manager.remove("ctx-1")
-    await service.on_audio_context_interrupted("ctx-1")
-
-    service._websocket = _MessagesWebSocket(
-        [
-            {"contextId": "ctx-1", "alignment": _chunk("there wor")},
-            {"contextId": "ctx-1", "alignment": _chunk("ld ")},
-            {"contextId": "ctx-1", "isFinal": True},
-        ]
+    down, _ = await run_test(
+        service,
+        frames_to_send=[
+            TTSSpeakFrame("Hello there world."),
+            SleepFrame(sleep=0.2),
+            InterruptionFrame(),
+            SleepFrame(sleep=0.2),
+        ],
     )
-    await service._receive_messages()
 
-    assert "ctx-1" not in service._word_clocks, "late alignment re-created the word clock"
-    assert reported == [("ctx-1", "Hello")]
+    assert _words(down) == ["Hello"]
+    # Word clocks aren't public; a late chunk re-creating one would leak it.
+    assert not service._word_clocks, "late alignment re-created the word clock"
 
 
 @pytest.mark.parametrize(
@@ -739,25 +846,6 @@ async def test_http_model_change_to_one_without_audio_tags_is_broadcast():
     assert metadata[-1].expression is None
 
 
-class _StreamingHttpResponse:
-    """A 200 response streaming the given JSON lines."""
-
-    status = 200
-
-    def __init__(self, lines: list[dict]):
-        self.content = self._lines([json.dumps(line).encode() + b"\n" for line in lines])
-
-    async def _lines(self, lines):
-        for line in lines:
-            yield line
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-
 def _http_chunk(text: str) -> dict:
     return {
         "alignment": {
@@ -768,100 +856,108 @@ def _http_chunk(text: str) -> dict:
     }
 
 
-@pytest.mark.asyncio
-async def test_http_word_timestamps_report_audio_tags_as_words():
-    class _Session:
-        def post(self, url, json=None, headers=None, params=None):
-            chunks = ["It's ", "[excited]", " back [sh", "ort pause] up."]
-            return _StreamingHttpResponse([_http_chunk(c) for c in chunks])
-
-    service = ElevenLabsHttpTTSService(
-        api_key="test-key",
-        aiohttp_session=_Session(),
-        settings=ElevenLabsHttpTTSService.Settings(voice="test-voice", model="eleven_v3"),
-    )
+async def _http_reported_words(
+    service: ElevenLabsHttpTTSService, text: str, *, expressive: bool
+) -> list[str]:
+    """The words run_tts reports for ``text``."""
     reported = []
 
     async def _record(word_times, *args, **kwargs):
         reported.extend(word for word, *_ in word_times)
 
     service.add_word_timestamps = _record
-    service._expression_formatter = ExpressionFormatter(service.get_expression_adapter, service)
-
-    async for _ in service.run_tts("It's [excited] back [short pause] up.", "ctx-1"):
+    await service.setup(
+        FrameProcessorSetup(
+            clock=SystemClock(),
+            task_manager=TaskManager(),
+            pipeline_worker=unittest.mock.MagicMock(),
+            enable_expressive_conversation=expressive,
+        )
+    )
+    async for _ in service.run_tts(text, "ctx-1"):
         pass
+    return reported
+
+
+def _http_service(session: _FakeHttpSession, **kwargs) -> ElevenLabsHttpTTSService:
+    return ElevenLabsHttpTTSService(
+        api_key="test-key",
+        aiohttp_session=session,
+        settings=ElevenLabsHttpTTSService.Settings(voice="test-voice", model="eleven_v3"),
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_http_word_timestamps_report_audio_tags_as_words():
+    chunks = ["It's ", "[excited]", " back [sh", "ort pause] up."]
+    service = _http_service(_FakeHttpSession([_http_chunk(c) for c in chunks]))
+
+    reported = await _http_reported_words(
+        service, "It's [excited] back [short pause] up.", expressive=True
+    )
 
     assert reported[:4] == ["It's", "[excited]", "back", "[short pause]"]
 
 
 @pytest.mark.asyncio
 async def test_http_audio_tag_ending_the_reply_is_reported_whole():
-    class _Session:
-        def post(self, url, json=None, headers=None, params=None):
-            chunks = ["Thanks. [inhales ", "deeply]"]
-            return _StreamingHttpResponse([_http_chunk(c) for c in chunks])
+    chunks = ["Thanks. [inhales ", "deeply]"]
+    service = _http_service(_FakeHttpSession([_http_chunk(c) for c in chunks]))
 
-    service = ElevenLabsHttpTTSService(
-        api_key="test-key",
-        aiohttp_session=_Session(),
-        settings=ElevenLabsHttpTTSService.Settings(voice="test-voice", model="eleven_v3"),
-    )
-    reported = []
-
-    async def _record(word_times, *args, **kwargs):
-        reported.extend(word for word, *_ in word_times)
-
-    service.add_word_timestamps = _record
-    service._expression_formatter = ExpressionFormatter(service.get_expression_adapter, service)
-
-    async for _ in service.run_tts("Thanks. [inhales deeply]", "ctx-1"):
-        pass
+    reported = await _http_reported_words(service, "Thanks. [inhales deeply]", expressive=True)
 
     assert reported == ["Thanks.", "[inhales deeply]"]
 
 
 @pytest.mark.asyncio
 async def test_http_alignment_is_left_as_is_without_expressive_conversation():
-    class _Session:
-        def post(self, url, json=None, headers=None, params=None):
-            return _StreamingHttpResponse([_http_chunk("Press [ to open the menu now.")])
+    service = _http_service(_FakeHttpSession([_http_chunk("Press [ to open the menu now.")]))
 
-    service = ElevenLabsHttpTTSService(
-        api_key="test-key",
-        aiohttp_session=_Session(),
-        settings=ElevenLabsHttpTTSService.Settings(voice="test-voice", model="eleven_v3"),
+    reported = await _http_reported_words(
+        service, "Press [ to open the menu now.", expressive=False
     )
-    reported = []
-
-    async def _record(word_times, *args, **kwargs):
-        reported.extend(word for word, *_ in word_times)
-
-    service.add_word_timestamps = _record
-
-    async for _ in service.run_tts("Press [ to open the menu now.", "ctx-1"):
-        pass
 
     assert reported == ["Press", "[", "to", "open", "the", "menu", "now."]
+
+
+@pytest.mark.parametrize(
+    "dictionary, expected",
+    [(False, ["Hi"]), (True, ["Hola"])],
+)
+@pytest.mark.asyncio
+async def test_http_alignment_choice(dictionary, expected):
+    """The HTTP stream's alignment fields are chosen the same way as the websocket's."""
+    session = _FakeHttpSession(
+        [
+            {
+                **_http_chunk("Hi "),
+                "normalized_alignment": _http_chunk("Hola ")["alignment"],
+            }
+        ]
+    )
+    if dictionary:
+        with pytest.warns(DeprecationWarning):
+            locators = [
+                PronunciationDictionaryLocator(pronunciation_dictionary_id="dict", version_id="1")
+            ]
+            service = _http_service(session, pronunciation_dictionary_locators=locators)
+    else:
+        service = _http_service(session)
+
+    reported = await _http_reported_words(service, "Hi", expressive=False)
+
+    assert reported == expected
 
 
 @pytest.mark.asyncio
 async def test_http_audio_at_unsupported_rate_is_resampled_to_the_pipeline_rate():
     """ElevenLabs has no pcm_12000, so it synthesizes at 24 kHz. That audio must be
     labeled 24 kHz so it gets resampled, not played as 12 kHz (at half speed)."""
-    # 0.1s of 24 kHz audio.
-    audio_24k = b"\x00\x00" * 2400
-    requests = []
-
-    class _Session:
-        def post(self, url, json=None, headers=None, params=None):
-            requests.append(params)
-            return _StreamingHttpResponse(
-                [{"audio_base64": base64.b64encode(audio_24k).decode("ascii")}]
-            )
-
+    session = _FakeHttpSession([{"audio_base64": _AUDIO}])
     service = ElevenLabsHttpTTSService(
         api_key="test-key",
-        aiohttp_session=_Session(),
+        aiohttp_session=session,
         settings=ElevenLabsHttpTTSService.Settings(voice="test-voice"),
     )
 
@@ -871,7 +967,7 @@ async def test_http_audio_at_unsupported_rate_is_resampled_to_the_pipeline_rate(
         pipeline_params=PipelineParams(audio_out_sample_rate=12000),
     )
 
-    assert requests[0]["output_format"] == "pcm_24000"
+    assert session.params[0]["output_format"] == "pcm_24000"
     audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
     assert audio_frames
     assert all(f.sample_rate == 12000 for f in audio_frames)
@@ -881,30 +977,22 @@ async def test_http_audio_at_unsupported_rate_is_resampled_to_the_pipeline_rate(
 
 
 @pytest.mark.asyncio
-async def test_websocket_audio_at_unsupported_rate_carries_the_synthesis_rate():
+async def test_websocket_audio_at_unsupported_rate_is_resampled_to_the_pipeline_rate(
+    monkeypatch,
+):
     """The websocket service must label its audio with the rate it asked ElevenLabs
     for, so the base class resamples it to the pipeline's rate."""
-    service = _make_service()
-    appended = []
+    urls = _serve(monkeypatch, lambda: _SpeakingWebSocket([{}]))
 
-    async def _append(context_id, frame):
-        appended.append(frame)
-
-    service.append_to_audio_context = _append
-    setup = FrameProcessorSetup(
-        clock=SystemClock(),
-        task_manager=TaskManager(),
-        pipeline_worker=unittest.mock.MagicMock(),
-        audio_out_sample_rate=12000,
-    )
-    with unittest.mock.patch.object(service, "_connect", unittest.mock.AsyncMock()):
-        await service.setup(setup)
-    await service.create_audio_context("ctx-1")
-    service._websocket = _MessagesWebSocket(
-        [{"contextId": "ctx-1", "audio": base64.b64encode(b"\x00\x00" * 240).decode("ascii")}]
+    down, _ = await run_test(
+        _make_service(),
+        frames_to_send=[TTSSpeakFrame(text="Hello there.")],
+        pipeline_params=PipelineParams(audio_out_sample_rate=12000),
     )
 
-    await service._receive_messages()
-
-    assert service._output_format == "pcm_24000"
-    assert [f.sample_rate for f in appended if isinstance(f, TTSAudioRawFrame)] == [24000]
+    assert "output_format=pcm_24000" in urls[0]
+    audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
+    assert audio_frames
+    assert all(f.sample_rate == 12000 for f in audio_frames)
+    # 0.1s at 12 kHz is 2400 bytes (plus the resampler's tail).
+    assert sum(len(f.audio) for f in audio_frames) == pytest.approx(2400, rel=0.1)

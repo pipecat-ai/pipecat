@@ -70,7 +70,7 @@ async def test_deepgram_rejected_api_key_makes_the_service_unusable(monkeypatch)
 
     service = DeepgramTTSService(api_key="wrong-key", sample_rate=24000)
 
-    await service._connect_websocket()
+    await run_test(service, frames_to_send=[])
 
     assert not service.is_usable
 
@@ -86,7 +86,7 @@ async def test_deepgram_server_error_leaves_the_service_usable(monkeypatch):
 
     service = DeepgramTTSService(api_key="test-key", sample_rate=24000)
 
-    await service._connect_websocket()
+    await run_test(service, frames_to_send=[])
 
     assert service.is_usable
 
@@ -110,9 +110,7 @@ async def test_deepgram_refusal_reports_deepgram_reason(monkeypatch):
     async def on_connection_error(service, error):
         connection_errors.append(error)
 
-    await service._connect_websocket()
-    # Event handlers run as background tasks; let it finish.
-    await asyncio.sleep(0)
+    await run_test(service, frames_to_send=[])
 
     assert connection_errors == [f"Deepgram refused the connection (HTTP 400): {reason}"]
 
