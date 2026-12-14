@@ -1996,6 +1996,7 @@ async def _wait_for_sip_call_transfers(handle_signals: bool = True):
         await transport.wait_for_call_transfers()
         return
     task = asyncio.current_task()
+    assert task is not None  # A coroutine awaited by a task.
     _sip_call_transfer_waits.add(task)
     try:
         await transport.wait_for_call_transfers(handle_signals=False)
