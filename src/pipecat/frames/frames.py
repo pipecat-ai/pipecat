@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from pipecat.adapters.llm.schemas.direct_function import DirectFunction
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage, NotGiven
+    from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
     from pipecat.processors.frame_processor import FrameProcessor
     from pipecat.turns.user_turn_strategies import UserTurnStrategies
     from pipecat.utils.context.llm_context_summarization import LLMContextSummaryConfig
@@ -374,6 +375,10 @@ class TextFrame(DataFrame):
             included in the text.
         append_to_context: Whether this text should be appended to the LLM context.
             Defaults to True.
+        realtime_provider_item_id: The id of the item of its provider's
+            conversation that this text is from, set by a realtime LLM
+            service on the user transcripts and the reply text it pushes.
+            None from any other source.
     """
 
     text: str
@@ -387,12 +392,14 @@ class TextFrame(DataFrame):
     includes_inter_frame_spaces: bool = field(init=False)
     # Whether this text frame should be appended to the LLM context.
     append_to_context: bool = field(init=False)
+    realtime_provider_item_id: str | None = field(init=False)
 
     def __post_init__(self):
         super().__post_init__()
         self.skip_tts = None
         self.includes_inter_frame_spaces = False
         self.append_to_context = True
+        self.realtime_provider_item_id = None
 
     def __str__(self):
         pts = format_pts(self.pts)
@@ -904,6 +911,54 @@ class LLMContextFrame(Frame):
 
 
 @dataclass
+class LLMContextRealtimePreSeedFrame(SystemFrame):
+    """The context, given to a realtime LLM service before its session is seeded.
+
+    A realtime LLM service seeds its session when its first
+    ``LLMContextFrame`` arrives: it sets up its provider's conversation from
+    the context and asks for a response. A context edit, such as an
+    ``LLMMessagesUpdateFrame``, can reach the service before then, and the
+    service needs the context to work out what the edit changes. This frame
+    gives the service the context ahead of time and leaves its session as it
+    is.
+
+    The LLM user aggregator pushes this frame each time a realtime LLM
+    service announces itself with an ``LLMServiceMetadataFrame``.
+
+    Parameters:
+        context: The LLM context.
+    """
+
+    context: LLMContext
+
+
+@dataclass
+class LLMContextRealtimeMessageWrittenFrame(SystemFrame):
+    """A message written to the context from what a realtime LLM service heard or said.
+
+    A realtime LLM service's provider keeps the conversation as a list of
+    items, each with an id. The LLM aggregators write what the user and the
+    bot said to the context later, from the transcripts and the text the
+    service pushes. This frame tells the service which of its provider's items
+    a message was written from, so the service can find them when an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` removes the
+    message or inserts after it.
+
+    An LLM aggregator pushes this frame towards the service each time it
+    writes a message from text that carries a
+    ``TextFrame.realtime_provider_item_id``.
+
+    Parameters:
+        message: The message, the same object the context holds.
+        provider_item_ids: The ids of the provider's items the message was
+            written from, in the order their text arrived.
+    """
+
+    message: LLMContextMessage
+    provider_item_ids: list[str]
+
+
+@dataclass
 class LLMThoughtStartFrame(ControlFrame):
     """Frame indicating the start of an LLM thought.
 
@@ -993,10 +1048,15 @@ class LLMMessagesAppendFrame(DataFrame):
     Parameters:
         messages: List of context messages to append.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     messages: list[LLMContextMessage]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -1009,10 +1069,15 @@ class LLMMessagesUpdateFrame(DataFrame):
     Parameters:
         messages: List of context messages to replace current context.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     messages: list[LLMContextMessage]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -1026,10 +1091,15 @@ class LLMMessagesTransformFrame(DataFrame):
         transform: A function that takes a list of messages and returns a
             modified list.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     transform: Callable[[list[LLMContextMessage]], list[LLMContextMessage]]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
