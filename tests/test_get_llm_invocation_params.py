@@ -97,7 +97,6 @@ from pipecat.adapters.llm.services.gemini_adapter import (
 )
 from pipecat.adapters.llm.services.gemini_live_adapter import GeminiLiveLLMAdapter
 from pipecat.adapters.llm.services.grok_realtime_adapter import GrokRealtimeLLMAdapter
-from pipecat.adapters.llm.services.inworld_realtime_adapter import InworldRealtimeLLMAdapter
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMAdapter
 from pipecat.adapters.llm.services.open_ai_realtime_adapter import OpenAIRealtimeLLMAdapter
 from pipecat.adapters.llm.services.open_ai_responses_adapter import OpenAIResponsesLLMAdapter
@@ -3766,7 +3765,6 @@ class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
         for cls in (
             OpenAIRealtimeLLMAdapter,
             GrokRealtimeLLMAdapter,
-            InworldRealtimeLLMAdapter,
             AzureVoiceLiveLLMAdapter,
         ):
             with self.subTest(adapter=cls.__name__):
