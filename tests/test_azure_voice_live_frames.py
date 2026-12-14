@@ -19,12 +19,14 @@ import pytest
 
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
+    FunctionCallResultFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
     LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
@@ -37,6 +39,7 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.azure.voice_live import events
 from tests.azure_voice_live_helpers import (
     ITEM_ID,
@@ -78,9 +81,16 @@ def _input_transcription_delta(delta: str) -> dict[str, Any]:
     }
 
 
-def _tool_result(context: LLMContext, call_id: str = "call_1"):
+async def _tool_result(live: VoiceLive, context: LLMContext, call_id: str = "call_1"):
+    """Push a function call's result, and have the assistant aggregator ask for a response to it."""
+    await live.service.push_frame(
+        FunctionCallResultFrame(
+            function_name="get_current_weather", tool_call_id=call_id, arguments={}, result={}
+        )
+    )
+    # The assistant aggregator records the result, then asks for a response.
     context.add_message({"role": "tool", "tool_call_id": call_id, "content": "{}"})
-    return LLMContextFrame(context=context)
+    await live.send(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
 
 
 @pytest.mark.asyncio
@@ -459,7 +469,7 @@ async def test_a_response_asked_for_mid_flight_waits_for_response_done():
         await live.socket.feed(response_created())
 
         # A tool result asks for the follow-up before that response finished.
-        await live.send(_tool_result(context))
+        await _tool_result(live, context)
         assert live.socket.of_type("response.create") == []
 
         # It goes out once the running response reports done.
@@ -486,7 +496,7 @@ async def test_a_deferred_response_survives_a_failed_response():
         await live.start_conversation(context)
 
         await live.socket.feed(response_created())
-        await live.send(_tool_result(context))
+        await _tool_result(live, context)
         assert live.socket.of_type("response.create") == []
 
         await live.socket.feed(response_done(status="failed"))
@@ -516,8 +526,14 @@ class _ResponseRequests:
         self.context = context
 
     async def ask(self):
-        self.context.add_message({"role": "user", "content": "And now?"})
-        await self.live.send(LLMContextFrame(context=self.context))
+        frame = LLMMessagesAppendFrame(
+            messages=[{"role": "user", "content": "And now?"}], run_llm=True
+        )
+        await self.live.send(frame)
+        # The assistant aggregator records the turn, then asks for a response.
+        assert frame.realtime_patch is not None
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        await self.live.send(LLMContextFrame(context=self.context), FrameDirection.UPSTREAM)
 
     def creates(self) -> list[dict[str, Any]]:
         return self.live.socket.of_type("response.create")
@@ -612,7 +628,7 @@ async def test_an_interruption_drops_a_deferred_response():
         context = LLMContext([{"role": "user", "content": "hi"}])
         await live.start_conversation(context)
         await live.socket.feed(response_created())
-        await live.send(_tool_result(context))
+        await _tool_result(live, context)
 
         await live.send(InterruptionFrame())
         await live.socket.feed(response_done(status="cancelled"))

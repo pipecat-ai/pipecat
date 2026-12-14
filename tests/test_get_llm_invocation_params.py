@@ -87,7 +87,6 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
 from pipecat.adapters.llm.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter
-from pipecat.adapters.llm.services.azure_voice_live_adapter import AzureVoiceLiveLLMAdapter
 from pipecat.adapters.llm.services.bedrock_adapter import AWSBedrockLLMAdapter
 from pipecat.adapters.llm.services.deepseek_adapter import DeepSeekLLMAdapter
 from pipecat.adapters.llm.services.gemini_adapter import (
@@ -3767,7 +3766,6 @@ class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
             OpenAIRealtimeLLMAdapter,
             GrokRealtimeLLMAdapter,
             InworldRealtimeLLMAdapter,
-            AzureVoiceLiveLLMAdapter,
         ):
             with self.subTest(adapter=cls.__name__):
                 messages: list[LLMStandardMessage] = [
