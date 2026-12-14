@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for `pipecat init` — initializing a project (AGENTS.md + CLAUDE.md)."""
+"""Tests for `pipecat init` — initializing a project (AGENTS.md)."""
 
 from pathlib import Path
 
@@ -56,7 +56,8 @@ class TestInitAgentReady:
         getting_started = tmp_path / "GETTING_STARTED.md"
         assert agents.read_text(encoding="utf-8").strip()
         assert "pipecat init" in agents.read_text(encoding="utf-8")
-        assert claude.read_text(encoding="utf-8").strip() == "@AGENTS.md"
+        # Claude Code reads AGENTS.md natively, so no CLAUDE.md pointer is written.
+        assert not claude.exists()
         # Developer guidance: prompt-writing help with a copyable example prompt.
         gs_text = getting_started.read_text(encoding="utf-8")
         assert "first prompt" in gs_text
@@ -139,9 +140,9 @@ class TestInitAgentReady:
         (tmp_path / "CLAUDE.md").write_text("# my own claude config", encoding="utf-8")
         result = runner.invoke(app, ["init", str(tmp_path), "--overwrite-guide"])
         assert result.exit_code == 0, result.output
-        # Both are replaced with the current templates.
+        # The guide is replaced with the current template; a CLAUDE.md isn't init's to touch.
         assert "pipecat init" in (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
-        assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
+        assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8") == "# my own claude config"
 
     def test_scaffold_flags_build_in_place(self, tmp_path):
         # Scaffold flags now build the project in-place (no redirect to a separate command).
@@ -219,9 +220,8 @@ class TestInitAgentReady:
         result = runner.invoke(app, ["init", "quickstart"])
         assert result.exit_code == 0, result.output
         project = tmp_path / "pipecat-quickstart"
-        # Coding-agent guide files...
+        # The coding-agent guide...
         assert (project / "AGENTS.md").exists()
-        assert (project / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
         # ...plus a runnable bot in the same directory.
         assert (project / "server" / "bot.py").exists()
 
@@ -278,9 +278,8 @@ class TestBuildMethodRouting:
         # Scaffolding now ends in a built bot, so the from-scratch developer guide is
         # skipped — its place is taken by the scaffold's README (see test_quickstart_*).
         assert not (tmp_path / "GETTING_STARTED.md").exists()
-        # ...but the core coding-agent guide files are still written.
+        # ...but the core coding-agent guide is still written.
         assert (tmp_path / "AGENTS.md").exists()
-        assert (tmp_path / "CLAUDE.md").exists()
 
     def test_agent_branch_does_not_scaffold(self, tmp_path, monkeypatch, _select):
         _select("agent")
@@ -344,7 +343,6 @@ class TestBundledGuide:
 
     def test_bundled_files_exist(self):
         assert (AGENT_TEMPLATES / "AGENTS.md").is_file()
-        assert (AGENT_TEMPLATES / "CLAUDE.md").is_file()
         assert (AGENT_TEMPLATES / "GETTING_STARTED.md").is_file()
 
     def test_agents_content_is_release_clean(self):
@@ -355,9 +353,6 @@ class TestBundledGuide:
         assert "/Users/" not in text
         assert "pipecat create" not in text
         assert "TODO(release)" not in text
-
-    def test_claude_is_agents_import(self):
-        assert (AGENT_TEMPLATES / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
 
     def test_getting_started_is_release_clean(self):
         text = (AGENT_TEMPLATES / "GETTING_STARTED.md").read_text(encoding="utf-8")

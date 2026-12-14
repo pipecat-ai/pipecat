@@ -41,13 +41,13 @@ def test_init_in_place_writes_into_target_dir(tmp_path):
 
 
 def test_init_in_place_also_writes_agent_guide(tmp_path):
-    """Non-interactive `init` still initializes for agent-led dev: AGENTS.md + CLAUDE.md."""
+    """Non-interactive `init` still initializes for agent-led dev: AGENTS.md."""
     result = runner.invoke(app, ["init", str(tmp_path), *SERVICE_FLAGS])
     assert result.exit_code == 0, result.output
 
     assert (tmp_path / "server" / "bot.py").exists()
     assert (tmp_path / "AGENTS.md").exists()
-    assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
+    assert not (tmp_path / "CLAUDE.md").exists()
     # The scaffold path skips GETTING_STARTED.md — the README is the start-here.
     assert not (tmp_path / "GETTING_STARTED.md").exists()
 
@@ -105,7 +105,7 @@ def test_invalid_scaffold_flags_write_nothing(tmp_path):
     """An incomplete scaffold invocation fails before writing — no half-initialized dir.
 
     The config is validated before the guide is written, so a bad invocation leaves the
-    directory untouched rather than dropping AGENTS.md/CLAUDE.md and then erroring.
+    directory untouched rather than dropping AGENTS.md and then erroring.
     """
     # --bot-type with no transport/mode/services is invalid.
     result = runner.invoke(app, ["init", str(tmp_path), "--bot-type", "web"])
