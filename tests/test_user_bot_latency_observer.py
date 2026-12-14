@@ -4,6 +4,7 @@ import unittest
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     ClientConnectedFrame,
+    Frame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     InterruptionFrame,
@@ -11,6 +12,7 @@ from pipecat.frames.frames import (
     LLMMarkerFrame,
     LLMTextFrame,
     MetricsFrame,
+    TextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     UserStoppedSpeakingFrame,
@@ -33,8 +35,9 @@ from pipecat.observers.user_bot_latency_observer import (
     TTFBBreakdownMetrics,
     UserBotLatencyObserver,
 )
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.filters.identity_filter import IdentityFilter
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
 from pipecat.turns.user_turn_completion import (
@@ -1411,6 +1414,20 @@ class TestObserverEdges(_CycleDriver, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("waiting for user", [c.label for c in second.contributions])
 
 
+class TTFBReporter(FrameProcessor):
+    """Reports a half second time to first byte for every text frame."""
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TextFrame):
+            await self.start_ttfb_metrics(start_time=100.0)
+            await self.stop_ttfb_metrics(end_time=100.5)
+        await self.push_frame(frame, direction)
+
+
 class TestFrameContracts(unittest.IsolatedAsyncioTestCase):
     """What the observer assumes about the frames other components push.
 
@@ -1441,7 +1458,14 @@ class TestFrameContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.marker for m in complete], [USER_TURN_COMPLETE_MARKER])
         self.assertFalse(complete[0].append_to_context_immediately)
 
-    def test_a_metric_names_the_processor_that_reported_it(self):
+    async def test_a_metric_names_the_processor_that_reported_it(self):
         """Which is how an inference is matched to the request that opened it."""
-        processor = IdentityFilter(name="LLMService#7")
-        self.assertEqual(processor._metrics._processor_name(), processor.name)
+        processor = TTFBReporter(name="LLMService#7")
+        down, _ = await run_test(
+            processor,
+            frames_to_send=[TextFrame(text="hello")],
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
+        metrics = [d for f in down if isinstance(f, MetricsFrame) for d in f.data]
+        ttfb = [d for d in metrics if isinstance(d, TTFBMetricsData) and d.value == 0.5]
+        self.assertEqual([d.processor for d in ttfb], [processor.name])
