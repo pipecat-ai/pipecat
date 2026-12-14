@@ -50,7 +50,11 @@ class FakePubSub:
 
     def __init__(self):
         self._subscriptions: dict[str, asyncio.Queue] = {}
-        self._closed = False
+        self.closed = False
+
+    @property
+    def channels(self) -> list[str]:
+        return list(self._subscriptions)
 
     async def subscribe(self, channel: str):
         self._subscriptions[channel] = asyncio.Queue()
@@ -59,7 +63,7 @@ class FakePubSub:
         self._subscriptions.pop(channel, None)
 
     async def close(self):
-        self._closed = True
+        self.closed = True
 
     async def listen(self):
         """Yield messages from the subscription queue."""
@@ -82,18 +86,18 @@ class FakeRedis:
     """In-memory fake Redis client for testing."""
 
     def __init__(self):
-        self._pubsubs: list[FakePubSub] = []
+        self.pubsubs: list[FakePubSub] = []
         self._published: list[tuple[str, bytes]] = []
 
     def pubsub(self):
         ps = FakePubSub()
-        self._pubsubs.append(ps)
+        self.pubsubs.append(ps)
         return ps
 
     async def publish(self, channel: str, data: bytes):
         self._published.append((channel, data))
         # Fan out to all pubsub instances
-        for ps in self._pubsubs:
+        for ps in self.pubsubs:
             ps.inject(channel, data)
 
 
@@ -240,12 +244,14 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
     async def test_stop_cleans_up(self):
         """stop() cancels the reader worker and unsubscribes from Redis."""
         await self.bus.start()
-        self.assertIsNotNone(self.bus._pubsub)
-        self.assertIsNotNone(self.bus._reader_task)
+        (pubsub,) = self.redis.pubsubs
+        self.assertEqual(pubsub.channels, ["test:bus"])
+        self.assertTrue(self.bus.task_manager.current_tasks())
 
         await self.bus.stop()
-        self.assertIsNone(self.bus._pubsub)
-        self.assertIsNone(self.bus._reader_task)
+        self.assertEqual(pubsub.channels, [])
+        self.assertTrue(pubsub.closed)
+        self.assertFalse(self.bus.task_manager.current_tasks())
 
 
 if __name__ == "__main__":
