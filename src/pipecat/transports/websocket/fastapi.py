@@ -388,17 +388,15 @@ class FastAPIWebsocketInputTransport(BaseInputTransport):
                 if not self._params.serializer:
                     continue
 
-                frame = await self._params.serializer.deserialize(message)
-
-                if not frame:
-                    continue
-
-                if isinstance(frame, InputAudioRawFrame):
-                    await self.push_audio_frame(frame)
-                elif isinstance(frame, InputTransportMessageFrame):
-                    await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-                else:
-                    await self.push_frame(frame)
+                for frame in await self._params.serializer.deserialize(message):
+                    if isinstance(frame, InputAudioRawFrame):
+                        await self.push_audio_frame(frame)
+                    elif isinstance(frame, InputTransportMessageFrame):
+                        await self.broadcast_frame(
+                            InputTransportMessageFrame, message=frame.message
+                        )
+                    else:
+                        await self.push_frame(frame)
         except Exception as e:
             logger.error(f"{self} exception receiving data: {e.__class__.__name__} ({e})")
 

@@ -94,23 +94,23 @@ class RTVIClientSerializer(FrameSerializer):
             ]
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserialize an incoming RTVI server message, as the raw message it is.
 
         Args:
             data: JSON text (or bytes) sent by the bot.
 
         Returns:
-            The bot's message as an ``InputTransportMessageFrame``, or ``None`` if
-            it is not an RTVI message.
+            The bot's message as an ``InputTransportMessageFrame``, or an empty
+            list if it is not an RTVI message.
         """
         try:
             message = json.loads(data)
         except (json.JSONDecodeError, TypeError) as e:
             logger.warning(f"RTVIClientSerializer: dropping non-JSON message: {e}")
-            return None
+            return []
 
         if not isinstance(message, dict) or message.get("label") != RTVI.MESSAGE_LABEL:
-            return None
+            return []
 
-        return InputTransportMessageFrame(message=message)
+        return [InputTransportMessageFrame(message=message)]

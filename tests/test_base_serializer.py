@@ -23,12 +23,12 @@ class _Serializer(FrameSerializer):
     async def serialize(self, frame: Frame) -> list[str | bytes]:
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        return None
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return []
 
 
 class _SinglePayloadSerializer(FrameSerializer):
-    """A serializer that returns a single payload, or None, instead of a list."""
+    """A serializer that returns a single payload or frame, or None, instead of a list."""
 
     async def serialize(self, frame: Frame) -> str | bytes | None:
         if isinstance(frame, TextFrame):
@@ -36,19 +36,21 @@ class _SinglePayloadSerializer(FrameSerializer):
         return None
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
+        if data:
+            return TextFrame(str(data))
         return None
 
 
 class _ListSerializer(FrameSerializer):
-    """A serializer that returns one payload per word."""
+    """A serializer that returns one payload, or one frame, per word."""
 
     async def serialize(self, frame: Frame) -> list[str | bytes]:
         if isinstance(frame, TextFrame):
             return frame.text.split()
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        return None
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return [TextFrame(word) for word in str(data).split()]
 
 
 class TestSerializeReturnsAList(unittest.IsolatedAsyncioTestCase):
@@ -90,6 +92,47 @@ class TestSerializeReturnsAList(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(deprecations), 1)
         self.assertIn(
             "`_OnceSerializer.serialize() -> str | bytes | None`", str(deprecations[0].message)
+        )
+
+
+class TestDeserializeReturnsAList(unittest.IsolatedAsyncioTestCase):
+    async def test_a_list_is_returned_as_is_without_a_warning(self):
+        serializer = _ListSerializer()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            frames = await serializer.deserialize("hello there")
+            self.assertEqual([f.text for f in frames], ["hello", "there"])
+            self.assertEqual(await serializer.deserialize(""), [])
+
+    async def test_a_single_frame_becomes_a_one_item_list(self):
+        serializer = _SinglePayloadSerializer()
+
+        with warnings.catch_warnings(record=True):
+            frames = await serializer.deserialize("hello")
+        self.assertEqual([f.text for f in frames], ["hello"])
+
+    async def test_none_becomes_an_empty_list(self):
+        serializer = _SinglePayloadSerializer()
+
+        with warnings.catch_warnings(record=True):
+            self.assertEqual(await serializer.deserialize(""), [])
+
+    async def test_a_single_frame_warns_once_per_class(self):
+        class _OnceSerializer(_SinglePayloadSerializer):
+            async def deserialize(self, data: str | bytes) -> Frame | None:
+                return TextFrame("frame")
+
+        serializer = _OnceSerializer()
+
+        with warnings.catch_warnings(record=True) as caught:
+            for _ in range(3):
+                self.assertEqual(len(await serializer.deserialize("data")), 1)
+
+        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        self.assertEqual(len(deprecations), 1)
+        self.assertIn(
+            "`_OnceSerializer.deserialize() -> Frame | None`", str(deprecations[0].message)
         )
 
 
