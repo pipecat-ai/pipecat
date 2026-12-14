@@ -182,8 +182,10 @@ class PipelineParams(BaseModel):
             which offers every tag the TTS service performs, with no guidance.
             Part of expressive conversation (alpha).
         enable_heartbeats: Whether to enable heartbeat monitoring.
-        enable_metrics: Whether to enable metrics collection.
-        enable_usage_metrics: Whether to enable usage metrics.
+        enable_metrics: Whether to enable time-to-first-byte and processing
+            metrics. Defaults to True.
+        enable_usage_metrics: Whether to enable usage metrics, such as LLM
+            tokens and TTS characters. Defaults to True.
         heartbeats_period_secs: Period between heartbeats in seconds.
         heartbeats_monitor_secs: Timeout (in seconds) before warning about
             missed heartbeats. Defaults to 10 seconds.
@@ -199,8 +201,8 @@ class PipelineParams(BaseModel):
     enable_expressive_conversation: bool = False
     expression_policy: ExpressionPolicy | None = None
     enable_heartbeats: bool = False
-    enable_metrics: bool = False
-    enable_usage_metrics: bool = False
+    enable_metrics: bool = True
+    enable_usage_metrics: bool = True
     heartbeats_period_secs: float = HEARTBEAT_SECS
     heartbeats_monitor_secs: float = HEARTBEAT_MONITOR_SECS
     report_only_initial_ttfb: bool = False
@@ -222,7 +224,8 @@ class PipelineWorker(BaseWorker):
     - on_frame_reached_downstream: Called when downstream frames reach the sink
     - on_heartbeat_timeout: Called when a heartbeat frame is not received within the monitor timeout.
           Fires repeatedly every ``heartbeats_monitor_secs`` for as long as the stall persists.
-    - on_idle_timeout: Called when pipeline is idle beyond timeout threshold
+    - on_idle_timeout: Called when pipeline is idle beyond timeout threshold.
+          Not called again while a handler from an earlier call is still running.
     - on_pipeline_started: Called when pipeline starts with StartFrame
     - on_pipeline_finished: Called after the pipeline has reached any terminal state.
           This includes:
@@ -634,7 +637,7 @@ class PipelineWorker(BaseWorker):
         self._register_event_handler("on_frame_reached_upstream")
         self._register_event_handler("on_frame_reached_downstream")
         self._register_event_handler("on_heartbeat_timeout")
-        self._register_event_handler("on_idle_timeout")
+        self._register_event_handler("on_idle_timeout", skip_if_running=True)
         self._register_event_handler("on_pipeline_started")
         self._register_event_handler("on_pipeline_finished")
         self._register_event_handler("on_pipeline_flushed")
@@ -760,6 +763,9 @@ class PipelineWorker(BaseWorker):
 
     def add_observer(self, observer: BaseObserver):
         """Add an observer to monitor pipeline execution.
+
+        An observer added while the pipeline runs is set up before it gets any
+        event. Adding an observer that is already added has no effect.
 
         Args:
             observer: The observer to add to the pipeline monitoring.
@@ -1230,7 +1236,11 @@ class PipelineWorker(BaseWorker):
             # returns.
             if self._pipeline_setup_task and not self._pipeline_setup_task.done():
                 self._pipeline_setup_task.cancel()
-            if self._pipeline_start_task and not self._pipeline_start_task.done():
+            if (
+                self._pipeline_start_task
+                and not self._pipeline_start_task.done()
+                and not self._pipeline_start_event.is_set()
+            ):
                 self._pipeline_start_task.cancel()
 
     async def _create_tasks(self):

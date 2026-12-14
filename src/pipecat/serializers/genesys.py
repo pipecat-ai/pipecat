@@ -32,13 +32,13 @@ from pydantic import model_validator
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -217,7 +217,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
                     "`GenesysAudioHookSerializer.InputParams.genesys_sample_rate` is deprecated "
                     "since 1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
                     "`audio_out_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
                 data.setdefault("audio_in_sample_rate", data["genesys_sample_rate"])
                 data.setdefault("audio_out_sample_rate", data["genesys_sample_rate"])
@@ -226,7 +226,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
                     "`GenesysAudioHookSerializer.InputParams.sample_rate` is deprecated since "
                     "1.16.0 and will be removed in 2.0.0. Use "
                     "`PipelineParams.audio_in_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
@@ -650,11 +650,11 @@ class GenesysAudioHookSerializer(FrameSerializer):
         logger.error(f"AudioHook error: {code} - {message}")
         return msg
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Genesys AudioHook format.
 
         Handles conversion of various frame types to AudioHook messages:
-        - AudioRawFrame -> Binary PCMU audio data
+        - OutputAudioRawFrame -> Binary PCMU audio data
         - EndFrame/CancelFrame -> Disconnect message (JSON)
         - InterruptionFrame -> Barge-in event (JSON)
         - OutputTransportMessageFrame -> Pass-through JSON
@@ -663,48 +663,50 @@ class GenesysAudioHookSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string (JSON) or bytes (audio), or None if
-            the frame type is not handled or session is not open.
+            JSON messages as strings or audio as bytes, or an empty list if the
+            frame type is not handled or the session is not open.
         """
         if isinstance(frame, (EndFrame, CancelFrame)):
-            return json.dumps(
-                self.create_disconnect_message(
-                    output_variables=self.output_variables, reason="completed"
+            return [
+                json.dumps(
+                    self.create_disconnect_message(
+                        output_variables=self.output_variables, reason="completed"
+                    )
                 )
-            )
+            ]
 
-        elif isinstance(frame, AudioRawFrame):
+        elif isinstance(frame, OutputAudioRawFrame):
             if not self._is_open or self._is_paused:
-                return None
+                return []
 
             if self._params.media_format != AudioHookMediaFormat.PCMU:
                 logger.warning("L16 format not yet fully implemented")
-                return None
+                return []
 
             data = await self._resample_audio_out(frame)
             if not data:
-                return None
+                return []
 
-            return g711.pcm_to_ulaw(data)
+            return [g711.pcm_to_ulaw(data)]
 
         elif isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
-            return json.dumps(self.create_barge_in_event())
+            return [json.dumps(self.create_barge_in_event())]
 
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             # Filter out RTVI messages using base class method
             if self.should_ignore_frame(frame):
-                return None
+                return []
             # Only pass through AudioHook protocol messages (those with "version" field)
             # Filter out RTVI and other non-AudioHook messages
             if isinstance(frame.message, dict) and "version" in frame.message:
-                return json.dumps(frame.message)
+                return [json.dumps(frame.message)]
             else:
                 # Not an AudioHook message, ignore
-                return None
+                return []
 
         # Ignore other frames - we don't need to process them here
-        return None
+        return []
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Deserializes Genesys AudioHook data to Pipecat frames.

@@ -139,6 +139,11 @@ class UserTurnStrategies:
         if not self.stop:
             self.stop = default_user_turn_stop_strategies()
 
+    @property
+    def requires_vad(self) -> bool:
+        """Whether any start or stop strategy needs voice activity detection."""
+        return any(s.requires_vad for s in [*(self.start or []), *(self.stop or [])])
+
     def merge_with(
         self, recommended: "UserTurnStrategies | None", params: UserTurnStrategiesParams
     ) -> "UserTurnStrategies":

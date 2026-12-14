@@ -198,40 +198,44 @@ class EvalSerializer(FrameSerializer):
             request=request,
         )
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serialize an outbound frame for the harness; only RTVI server messages go out.
 
         Args:
             frame: The frame to serialize.
 
         Returns:
-            JSON text for an RTVI server message, or ``None`` to drop the frame.
+            JSON text for an RTVI server message, or an empty list to drop the frame.
         """
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             message = frame.message
             if isinstance(message, dict) and message.get("label") == RTVI.MESSAGE_LABEL:
-                return json.dumps(message)
+                return [json.dumps(message)]
         elif self._capture_audio and isinstance(frame, OutputAudioRawFrame):
-            return json.dumps(
-                {
-                    "label": RTVI.MESSAGE_LABEL,
-                    "type": EVAL_BOT_AUDIO_TYPE,
-                    "data": {
-                        "audio": base64.b64encode(frame.audio).decode("ascii"),
-                        "sampleRate": frame.sample_rate,
-                    },
-                }
-            )
+            return [
+                json.dumps(
+                    {
+                        "label": RTVI.MESSAGE_LABEL,
+                        "type": EVAL_BOT_AUDIO_TYPE,
+                        "data": {
+                            "audio": base64.b64encode(frame.audio).decode("ascii"),
+                            "sampleRate": frame.sample_rate,
+                        },
+                    }
+                )
+            ]
         elif self._capture_images and isinstance(frame, OutputImageRawFrame):
             width, height = frame.size
-            return json.dumps(
-                {
-                    "label": RTVI.MESSAGE_LABEL,
-                    "type": EVAL_BOT_IMAGE_TYPE,
-                    "data": {"width": width, "height": height, "format": frame.format},
-                }
-            )
-        return None
+            return [
+                json.dumps(
+                    {
+                        "label": RTVI.MESSAGE_LABEL,
+                        "type": EVAL_BOT_IMAGE_TYPE,
+                        "data": {"width": width, "height": height, "format": frame.format},
+                    }
+                )
+            ]
+        return []
 
     async def deserialize(self, data: str | bytes) -> Frame | None:
         """Deserialize an inbound JSON RTVI message into a frame.

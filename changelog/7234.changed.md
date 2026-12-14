@@ -1,0 +1,1 @@
+- `AWSBedrockLLMService` can select a Bedrock service tier with the new `service_tier` setting, sent as Converse's `serviceTier.type`.

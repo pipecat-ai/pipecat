@@ -7,6 +7,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from google.genai.types import Candidate, Content, FinishReason, GenerateContentResponse, Part
 from openai import NotGiven
 from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
 
@@ -18,7 +19,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.aws.llm import AWSBedrockLLMService
 from pipecat.services.deepseek.llm import DeepSeekLLMService
-from pipecat.services.google.llm import GoogleLLMService
+from pipecat.services.google.llm import GoogleLLMService, GoogleThinkingConfig
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.responses.llm import (
     OpenAIResponsesHttpLLMService,
@@ -247,8 +248,7 @@ async def test_google_run_inference_with_llm_context():
     mock_response = MagicMock()
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content = MagicMock()
-    mock_response.candidates[0].content.parts = [MagicMock()]
-    mock_response.candidates[0].content.parts[0].text = "Hello! How can I help you today?"
+    mock_response.candidates[0].content.parts = [Part(text="Hello! How can I help you today?")]
     service._client.aio = AsyncMock()
     service._client.aio.models = AsyncMock()
     service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
@@ -287,6 +287,74 @@ async def test_google_run_inference_client_exception():
 
     with pytest.raises(Exception, match="Google API Error"):
         await service.run_inference(mock_context)
+
+
+def _google_thinking_service(*parts: Part) -> GoogleLLMService:
+    """A GoogleLLMService with thought summaries on, whose client replies with `parts`."""
+    service = GoogleLLMService(
+        api_key="test-key",
+        settings=GoogleLLMService.Settings(
+            model="gemini-2.5-flash",
+            thinking=GoogleThinkingConfig(thinking_budget=512, include_thoughts=True),
+        ),
+    )
+    service._client = MagicMock()
+    service._client.aio.models.generate_content = AsyncMock(
+        return_value=GenerateContentResponse(
+            candidates=[
+                Candidate(
+                    content=Content(role="model", parts=list(parts)),
+                    finish_reason=FinishReason.STOP,
+                )
+            ]
+        )
+    )
+    return service
+
+
+@pytest.mark.asyncio
+async def test_google_run_inference_skips_thought_parts():
+    """With thought summaries on, the reply is the answer, not the thought summary before it."""
+    service = _google_thinking_service(
+        Part(text="**Summarizing the call**\nI'm weighing what the user asked...", thought=True),
+        Part(text="The caller wants to reschedule to Friday at 3pm."),
+    )
+
+    result = await service.run_inference(
+        LLMContext(messages=[{"role": "user", "content": "Summarize the call."}])
+    )
+
+    config = service._client.aio.models.generate_content.call_args.kwargs["config"]
+    assert config.thinking_config.include_thoughts is True
+    assert result == "The caller wants to reschedule to Friday at 3pm."
+
+
+@pytest.mark.asyncio
+async def test_google_run_inference_joins_answer_parts():
+    """An answer split across several text parts comes back whole, thoughts left out."""
+    service = _google_thinking_service(
+        Part(text="Thinking it over.", thought=True),
+        Part(text="Friday "),
+        Part(text="at 3pm."),
+    )
+
+    result = await service.run_inference(
+        LLMContext(messages=[{"role": "user", "content": "When?"}])
+    )
+
+    assert result == "Friday at 3pm."
+
+
+@pytest.mark.asyncio
+async def test_google_run_inference_only_thought_parts_returns_none():
+    """A reply that holds only a thought summary has no answer text."""
+    service = _google_thinking_service(Part(text="Thinking it over.", thought=True))
+
+    result = await service.run_inference(
+        LLMContext(messages=[{"role": "user", "content": "When?"}])
+    )
+
+    assert result is None
 
 
 @pytest.mark.asyncio
@@ -627,8 +695,7 @@ async def test_google_run_inference_system_instruction_overrides_context():
     mock_response = MagicMock()
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content = MagicMock()
-    mock_response.candidates[0].content.parts = [MagicMock()]
-    mock_response.candidates[0].content.parts[0].text = "Response"
+    mock_response.candidates[0].content.parts = [Part(text="Response")]
     service._client.aio = AsyncMock()
     service._client.aio.models = AsyncMock()
     service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
@@ -661,8 +728,7 @@ async def test_google_run_inference_system_instruction_none_unchanged():
     mock_response = MagicMock()
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content = MagicMock()
-    mock_response.candidates[0].content.parts = [MagicMock()]
-    mock_response.candidates[0].content.parts[0].text = "Response"
+    mock_response.candidates[0].content.parts = [Part(text="Response")]
     service._client.aio = AsyncMock()
     service._client.aio.models = AsyncMock()
     service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
@@ -1204,8 +1270,7 @@ async def test_google_run_inference_response_schema():
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
     mock_response = MagicMock()
     mock_response.candidates = [MagicMock()]
-    mock_response.candidates[0].content.parts = [MagicMock()]
-    mock_response.candidates[0].content.parts[0].text = '{"answer": "yes"}'
+    mock_response.candidates[0].content.parts = [Part(text='{"answer": "yes"}')]
     service._client.aio = AsyncMock()
     service._client.aio.models = AsyncMock()
     service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
@@ -1381,8 +1446,7 @@ async def test_google_run_inference_response_schema_ignored_on_legacy_model():
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
     mock_response = MagicMock()
     mock_response.candidates = [MagicMock()]
-    mock_response.candidates[0].content.parts = [MagicMock()]
-    mock_response.candidates[0].content.parts[0].text = "yes"
+    mock_response.candidates[0].content.parts = [Part(text="yes")]
     service._client.aio = AsyncMock()
     service._client.aio.models = AsyncMock()
     service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)

@@ -1,0 +1,1 @@
+- Added `tee` to `OpenRouterLLMService.ProviderPreferences`, OpenRouter's option to route a request only to TEE endpoints, where the request is encrypted to a key held inside the provider's enclave.

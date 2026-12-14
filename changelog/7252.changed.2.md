@@ -1,0 +1,1 @@
+- `SarvamLLMService` now sends `deepseekv4.1-flash-1017`, `deepseekv4.1-flash-1017-interactive` and `glm5.3-flash` their lowest documented reasoning setting when `reasoning_effort` is unset, so these models reply sooner instead of thinking at Sarvam's `high` default.

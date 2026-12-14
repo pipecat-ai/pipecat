@@ -25,6 +25,8 @@ from camb.types import StreamTtsOutputConfiguration
 from loguru import logger
 from pydantic import BaseModel, Field
 
+from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
+from pipecat.adapters.tts.services.camb_adapter import CambExpressionAdapter
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -302,6 +304,18 @@ class CambTTSService(TTSService):
         self._timeout = timeout
 
         self._client = None
+
+        self._mars_instruct_expression_adapter = CambExpressionAdapter()
+
+    def get_expression_adapter(self) -> BaseExpressionAdapter:
+        """The adapter for the model: mars-instruct performs expression, others none.
+
+        Returns:
+            The expression adapter for the current model.
+        """
+        if self._settings.model == "mars-instruct":
+            return self._mars_instruct_expression_adapter
+        return super().get_expression_adapter()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.

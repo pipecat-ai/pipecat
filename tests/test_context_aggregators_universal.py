@@ -151,7 +151,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         pipeline = Pipeline([LLMUserAggregator(context)])
 
         frames_to_send = [LLMRunFrame()]
-        expected_down_frames = [SpeechControlParamsFrame, LLMContextFrame]
+        expected_down_frames = [SpeechControlParamsFrame, SpeechControlParamsFrame, LLMContextFrame]
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
@@ -174,7 +174,8 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             )
         ]
         expected_down_frames = [
-            SpeechControlParamsFrame  # no LLMContextFrame expected, run_llm defaults to False
+            SpeechControlParamsFrame,
+            SpeechControlParamsFrame,  # no LLMContextFrame expected, run_llm defaults to False
         ]
         await run_test(
             pipeline,
@@ -198,7 +199,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
                 run_llm=True,
             )
         ]
-        expected_down_frames = [SpeechControlParamsFrame, LLMContextFrame]
+        expected_down_frames = [SpeechControlParamsFrame, SpeechControlParamsFrame, LLMContextFrame]
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
@@ -221,7 +222,8 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             )
         ]
         expected_down_frames = [
-            SpeechControlParamsFrame  # no LLMContextFrame expected, run_llm defaults to False
+            SpeechControlParamsFrame,
+            SpeechControlParamsFrame,  # no LLMContextFrame expected, run_llm defaults to False
         ]
         await run_test(
             pipeline,
@@ -292,7 +294,8 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
 
         frames_to_send = [LLMMessagesTransformFrame(transform=keep_user_messages)]
         expected_down_frames = [
-            SpeechControlParamsFrame  # no LLMContextFrame expected, run_llm defaults to False
+            SpeechControlParamsFrame,
+            SpeechControlParamsFrame,  # no LLMContextFrame expected, run_llm defaults to False
         ]
         await run_test(
             pipeline,
@@ -315,7 +318,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             return [{"role": m["role"], "content": m["content"].upper()} for m in messages]
 
         frames_to_send = [LLMMessagesTransformFrame(transform=uppercase_content, run_llm=True)]
-        expected_down_frames = [SpeechControlParamsFrame, LLMContextFrame]
+        expected_down_frames = [SpeechControlParamsFrame, SpeechControlParamsFrame, LLMContextFrame]
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
@@ -362,6 +365,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
         ]
         expected_down_frames = [
+            SpeechControlParamsFrame,
             VADUserStartedSpeakingFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,
@@ -371,6 +375,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             UserStoppedSpeakingFrame,
         ]
         expected_up_frames = [
+            SpeechControlParamsFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,
             LLMContextUserTurnFrame,
@@ -1063,7 +1068,12 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         (down_frames, _) = await run_test(
             pipeline,
             frames_to_send=[],
-            expected_down_frames=[StartFrame, UserMuteStartedFrame, SpeechControlParamsFrame],
+            expected_down_frames=[
+                StartFrame,
+                UserMuteStartedFrame,
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+            ],
             ignore_start=False,
         )
 
@@ -1080,6 +1090,7 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         # TranscriptionUserTurnStartStrategy, so we expect turn-related frames
         # but NOT the InterimTranscriptionFrame itself.
         expected_down_frames = [
+            SpeechControlParamsFrame,
             SpeechControlParamsFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,
@@ -1099,12 +1110,12 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         frames_to_send = [
             TranslationFrame(text="Hola!", user_id="", timestamp="now", language="es"),
         ]
-        # Only the SpeechControlParamsFrame from the default turn strategy on
-        # start is expected — the translation itself is consumed.
+        # Only the SpeechControlParamsFrames from the default VAD and turn
+        # strategy on start are expected — the translation itself is consumed.
         await run_test(
             pipeline,
             frames_to_send=frames_to_send,
-            expected_down_frames=[SpeechControlParamsFrame],
+            expected_down_frames=[SpeechControlParamsFrame, SpeechControlParamsFrame],
         )
 
     async def test_inference_triggered_event_fires_on_default_strategies(self):
@@ -1295,7 +1306,11 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         await run_test(
             aggregator,
             frames_to_send=[UserBackchannelFrame(text="mhm", user_id="user", timestamp="now")],
-            expected_down_frames=[SpeechControlParamsFrame, UserBackchannelFrame],
+            expected_down_frames=[
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+                UserBackchannelFrame,
+            ],
         )
 
         self.assertEqual(
@@ -2395,6 +2410,316 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert not aggregator.has_function_calls_in_progress
 
+    async def test_function_call_result_waits_for_announced_sibling(self):
+        """Issue #4908: a sibling announced but not yet in progress holds inference.
+
+        A handler that answers without yielding delivers its result before its
+        sibling's in-progress frame. The sibling is already known from
+        FunctionCallsStartedFrame, so inference runs once, after both results.
+        """
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        (_, up_frames) = await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        tool_results = [m["content"] for m in up_frames[0].context.messages if m["role"] == "tool"]
+        self.assertNotIn("IN_PROGRESS", tool_results)
+        assert not aggregator.has_function_calls_in_progress
+
+    async def test_function_call_cancel_waits_for_announced_sibling(self):
+        """A cancelled call doesn't run inference while a sibling is only announced."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            # FunctionCallCancelFrame is a SystemFrame: let the in-progress frame land first.
+            SleepFrame(),
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="1", run_llm=True),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert not aggregator.has_function_calls_in_progress
+
+    async def test_function_call_cancel_overtaking_in_progress_settles_when_it_lands(self):
+        """A cancel that overtakes its in-progress frame settles the call when it lands."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            # Call 1 is interrupted, and its cancel overtakes its in-progress frame.
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="1"),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert not aggregator.has_function_calls_in_progress
+        tool_results = {
+            m["tool_call_id"]: m["content"] for m in context.messages if m.get("role") == "tool"
+        }
+        self.assertEqual(tool_results, {"1": "CANCELLED", "2": '{"name": "Pasta Place"}'})
+
+    async def test_cancel_overtaking_in_progress_holds_the_group_until_it_lands(self):
+        """A cancelled call whose in-progress frame hasn't landed still holds its group."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "sunny"},
+            ),
+            # FunctionCallCancelFrame is a SystemFrame: let the result land first.
+            SleepFrame(),
+            # Call 2 times out, and its in-progress frame is still on its way.
+            FunctionCallCancelFrame(function_name="get_restaurant", tool_call_id="2", run_llm=True),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[],
+        )
+        assert aggregator.has_function_calls_in_progress
+
+    async def test_last_sibling_cancelled_before_in_progress_runs_inference(self):
+        """A timeout cancel that overtakes its in-progress frame settles the call.
+
+        Once that frame lands the call is recorded as cancelled and, being the
+        group's last word, runs inference.
+        """
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+                group_id="group-1",
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "sunny"},
+            ),
+            # FunctionCallCancelFrame is a SystemFrame: let the result land first.
+            SleepFrame(),
+            # Call 2 times out, and its cancel overtakes its in-progress frame.
+            FunctionCallCancelFrame(function_name="get_restaurant", tool_call_id="2", run_llm=True),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            ),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert not aggregator.has_function_calls_in_progress
+        tool_results = {
+            m["tool_call_id"]: m["content"] for m in context.messages if m.get("role") == "tool"
+        }
+        self.assertEqual(tool_results, {"1": '{"conditions": "sunny"}', "2": "CANCELLED"})
+
+    async def test_ungrouped_function_call_results_run_inference_each(self):
+        """Without a group, each result runs inference even if others are announced."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallsStartedFrame(
+                function_calls=[
+                    FunctionCallFromLLM(
+                        function_name="get_weather", tool_call_id="1", arguments={}, context=None
+                    ),
+                    FunctionCallFromLLM(
+                        function_name="get_restaurant", tool_call_id="2", arguments={}, context=None
+                    ),
+                ],
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            FunctionCallInProgressFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            FunctionCallResultFrame(
+                function_name="get_restaurant",
+                tool_call_id="2",
+                arguments={},
+                result={"name": "Pasta Place"},
+            ),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame, LLMContextFrame],
+        )
+
     async def test_function_call_on_context_updated(self):
         context_updated = False
 
@@ -3168,7 +3493,11 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         await run_test(
             aggregator,
             frames_to_send=[LLMSetToolsFrame(tools=tools)],
-            expected_down_frames=[SpeechControlParamsFrame, LLMSetToolsFrame],
+            expected_down_frames=[
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+                LLMSetToolsFrame,
+            ],
         )
 
     async def test_default_off_adds_no_message(self):
@@ -3299,7 +3628,7 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         await run_test(
             pipeline,
             frames_to_send=[LLMSetToolsFrame(tools=_tools("a", "b"))],
-            expected_down_frames=[SpeechControlParamsFrame],
+            expected_down_frames=[SpeechControlParamsFrame, SpeechControlParamsFrame],
         )
         msgs = _developer_messages(context)
         self.assertEqual(len(msgs), 1, f"expected exactly one announcement, got {msgs}")

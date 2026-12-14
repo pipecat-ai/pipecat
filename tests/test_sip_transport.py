@@ -10,6 +10,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import numpy as np
 import pytest
 
 # The ``sip`` extra is optional; skip the whole module when baresip-python
@@ -18,14 +19,17 @@ pytest.importorskip("baresip")
 
 from pipecat.frames.frames import (  # noqa: E402
     ClientConnectedFrame,
+    ErrorFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
     KeypadEntry,
     OutputAudioRawFrame,
     OutputDTMFFrame,
+    TTSAudioRawFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection  # noqa: E402
+from pipecat.tests.utils import run_test  # noqa: E402
 from pipecat.transports.base_output import BaseOutputTransport  # noqa: E402
 from pipecat.transports.sip.connection import SIPConnection  # noqa: E402
 from pipecat.transports.sip.transport import (  # noqa: E402
@@ -269,6 +273,12 @@ async def test_auto_answer_disabled_leaves_call_ringing():
     connection.answer.assert_not_awaited()
 
 
+def test_connection_property_returns_the_connection_given():
+    transport, connection = make_transport()
+
+    assert transport.connection is connection
+
+
 @pytest.mark.asyncio
 async def test_video_params_answer_with_video():
     transport, connection = make_transport(video_in_enabled=True)
@@ -292,6 +302,20 @@ async def test_dtmf_event_and_frame_push():
     frame = transport._input.push_frame.await_args.args[0]
     assert isinstance(frame, InputDTMFFrame)
     assert frame.button.value == "5"
+
+
+@pytest.mark.asyncio
+async def test_sip_info_reaches_the_on_sip_info_handler():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=9, incoming=True)
+    recorded = record_events(transport, ["on_sip_info"])
+    data = {"sessionId": "9", "contentType": "application/json", "body": b'{"event":"hold"}'}
+
+    await connection._call_event_handler("info", data)
+    await settle()
+
+    assert recorded == [("on_sip_info", (data,))]
+    transport._input.push_frame.assert_not_awaited()  # an event only, no frame
 
 
 @pytest.mark.asyncio
@@ -348,6 +372,27 @@ async def test_send_dtmf_method_validated_against_connection_mode():
 
 
 @pytest.mark.asyncio
+async def test_set_hangup_headers_reaches_the_connection_and_reports_errors():
+    transport, connection = make_transport()
+
+    # No call yet: the connection refuses, and the transport reports it.
+    assert "no active call" in await transport.set_hangup_headers({"X-RouteType": "queue"})
+
+    set_active_call(connection, handle=7)
+    connection._answered = True
+    call = connection._call
+    call.set_hangup_headers = AsyncMock()
+    assert await transport.set_hangup_headers({"X-RouteType": "queue"}) is None
+    call.set_hangup_headers.assert_awaited_once_with({"X-RouteType": "queue"})
+
+    assert "invalid SIP header name" in await transport.set_hangup_headers({"X Bad": "v"})
+    call.set_hangup_headers.assert_awaited_once()
+
+    assert await transport.set_hangup_headers(None) is None
+    call.set_hangup_headers.assert_awaited_with(None)
+
+
+@pytest.mark.asyncio
 async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
     transport, connection = make_transport()
     set_active_call(connection, handle=7)
@@ -355,7 +400,7 @@ async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
 
     assert await transport.sip_refer({}) == "Can't transfer SIP call if 'toEndPoint' is not set"
     assert await transport.sip_refer({"toEndPoint": "sip:9197@example.com"}) is None
-    connection.transfer.assert_awaited_once_with("sip:9197@example.com")
+    connection.transfer.assert_awaited_once_with("sip:9197@example.com", headers=None)
 
     connection.transfer = AsyncMock(side_effect=RuntimeError("declined"))
     assert "declined" in await transport.sip_refer({"toEndPoint": "sip:9198@x.com"})
@@ -363,6 +408,63 @@ async def test_sip_refer_sends_refer_and_call_transfer_is_rejected():
     error = await transport.sip_call_transfer({"toEndPoint": "sip:9196@example.com"})
     assert "not supported" in error and "sip_refer" in error
     assert connection.transfer.await_count == 1  # the rejection never touched the call
+
+
+@pytest.mark.asyncio
+async def test_sip_refer_passes_sip_headers_to_the_transfer():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    headers = {"User-to-User": "56a390f3;encoding=hex", "X-Case": "1234"}
+
+    assert (
+        await transport.sip_refer({"toEndPoint": "sip:9197@x.com", "sipHeaders": headers}) is None
+    )
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com", headers=headers)
+
+
+@pytest.mark.parametrize(
+    "sip_headers",
+    ["X-Case: 1", ["X-Case"], {"X-Case": None}, {"X Case": "1"}, {"Content-Length": "0"}],
+)
+@pytest.mark.asyncio
+async def test_sip_refer_refuses_malformed_sip_headers(sip_headers):
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+
+    error = await transport.sip_refer({"toEndPoint": "sip:9197@x.com", "sipHeaders": sip_headers})
+
+    assert "SIP header" in error
+    connection.transfer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sip_refer_sends_sip_header_values_as_strings():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+
+    settings = {"toEndPoint": "sip:9197@x.com", "sipHeaders": {"X-Case": 1234}}
+    assert await transport.sip_refer(settings) is None
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com", headers={"X-Case": "1234"})
+
+
+@pytest.mark.asyncio
+async def test_sip_refer_refuses_headers_in_both_places():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+
+    error = await transport.sip_refer(
+        {"toEndPoint": "sip:9197@x.com?X-A=1", "sipHeaders": {"X-B": "2"}}
+    )
+    assert "both toEndPoint and sipHeaders" in error
+    connection.transfer.assert_not_awaited()
+
+    # Headers in the URI alone still go through untouched, as before.
+    assert await transport.sip_refer({"toEndPoint": "sip:9197@x.com?X-A=1"}) is None
+    connection.transfer.assert_awaited_once_with("sip:9197@x.com?X-A=1", headers=None)
 
 
 def _fake_consult():
@@ -400,10 +502,43 @@ async def test_sip_attended_transfer_dials_consult_then_splices():
     # consult leg down.
     assert await transport.sip_attended_transfer({"toEndPoint": "sip:9196@example.com"}) is None
     consult.connect.assert_awaited_once()
-    consult.dial.assert_awaited_once_with("sip:9196@example.com")
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=None)
     consult.wait_established.assert_awaited_once()
     connection.attended_transfer.assert_awaited_once_with(consult)
     consult.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sip_attended_transfer_sends_sip_headers_on_the_consult_call():
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.attended_transfer = AsyncMock()
+    consult = _fake_consult()
+    connection.consult_connection = Mock(return_value=consult)
+
+    headers = {"User-to-User": "56a390f3;encoding=hex", "X-Case": "1234"}
+    settings = {"toEndPoint": "sip:9196@example.com", "sipHeaders": headers}
+    assert await transport.sip_attended_transfer(settings) is None
+
+    consult.dial.assert_awaited_once_with("sip:9196@example.com", headers=headers)
+    connection.attended_transfer.assert_awaited_once_with(consult)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sip_headers", ["X-Case: 1", {"Call-ID": "abc"}])
+async def test_sip_attended_transfer_refuses_malformed_sip_headers(sip_headers):
+    transport, connection = make_transport()
+    set_active_call(connection, handle=7)
+    transport._dial_in_session_id = "7"
+    connection.consult_connection = Mock()
+
+    error = await transport.sip_attended_transfer(
+        {"toEndPoint": "sip:9196@example.com", "sipHeaders": sip_headers}
+    )
+
+    assert "SIP header" in error
+    connection.consult_connection.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -448,7 +583,7 @@ async def test_sip_attended_transfer_setup_failure_leaves_active_call_alone():
 @pytest.mark.asyncio
 async def test_transfer_close_reports_transferred_reason():
     # A completed transfer closes the active call; the connection flags it from the
-    # stack's close reason, so the transport reports reason "transferred" for a bot
+    # call's close cause, so the transport reports reason "transferred" for a bot
     # to tell it apart from a hangup. The internal flag is not leaked downstream.
     transport, connection = make_transport()
     recorded = record_events(transport, ["on_dialin_stopped"])
@@ -465,7 +600,7 @@ async def test_transfer_close_reports_transferred_reason():
 @pytest.mark.asyncio
 async def test_hangup_during_transfer_not_reported_as_transferred():
     # A caller hangup racing an in-flight REFER closes with a normal reason (the
-    # connection flags only the stack's transfer-success reason), so it is reported
+    # connection flags only a transferred close cause), so it is reported
     # as the hangup — the pre-set-flag race that mislabeled it is gone.
     transport, connection = make_transport()
     recorded = record_events(transport, ["on_dialin_stopped"])
@@ -496,11 +631,32 @@ async def test_write_audio_frame_resamples_to_call_rate():
     # the very first chunk (that near-zero priming is the point of QQ).
     for _ in range(10):
         frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=16000, num_channels=1)
-        assert await output.write_audio_frame(frame) is True
+        assert await output.write_frame(frame) is True
 
     written = b"".join(c.args[0] for c in connection.write_audio.call_args_list)
     # 200 ms in at 16 kHz -> ~100 ms (3200 bytes) out at 8 kHz.
     assert 2800 <= len(written) <= 3400
+
+
+@pytest.mark.asyncio
+async def test_write_audio_frame_follows_a_change_of_the_call_rate():
+    # A renegotiation moves the call from an 8 kHz codec to a 48 kHz one.
+    transport, connection = make_transport()
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=8000))
+    connection.write_audio = Mock(side_effect=len)
+    frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=16000, num_channels=1)
+
+    for _ in range(5):
+        assert await output.write_frame(frame) is True
+    connection.write_audio.reset_mock()
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=48000))
+    for _ in range(5):
+        assert await output.write_frame(frame) is True
+
+    written = b"".join(c.args[0] for c in connection.write_audio.call_args_list)
+    # 100 ms in at 16 kHz -> ~100 ms (9600 bytes) out at 48 kHz.
+    assert 8400 <= len(written) <= 10200
 
 
 @pytest.mark.asyncio
@@ -511,9 +667,110 @@ async def test_write_audio_frame_upmixes_mono_to_call_channels():
     connection.write_audio = Mock(side_effect=len)
 
     frame = OutputAudioRawFrame(audio=b"\x02\x00\x04\x00", sample_rate=48000, num_channels=1)
-    await output.write_audio_frame(frame)
+    await output.write_frame(frame)
 
     connection.write_audio.assert_called_once_with(b"\x02\x00\x02\x00\x04\x00\x04\x00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "out_channels, tx_channels, audio, written",
+    [
+        (1, 1, b"\x02\x00\x04\x00", b"\x02\x00\x04\x00"),
+        (1, 2, b"\x02\x00\x04\x00", b"\x02\x00\x02\x00\x04\x00\x04\x00"),
+        (2, 1, b"\x02\x00\x04\x00\x06\x00\x08\x00", b"\x03\x00\x07\x00"),
+        (2, 2, b"\x02\x00\x04\x00\x06\x00\x08\x00", b"\x02\x00\x04\x00\x06\x00\x08\x00"),
+    ],
+)
+async def test_write_audio_frame_converts_pipeline_channels_to_call_channels(
+    out_channels, tx_channels, audio, written
+):
+    transport, connection = make_transport(audio_out_channels=out_channels)
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(
+        return_value=tx_info(tx_sample_rate=48000, tx_channels=tx_channels)
+    )
+    connection.write_audio = Mock(side_effect=len)
+
+    frame = OutputAudioRawFrame(audio=audio, sample_rate=48000, num_channels=out_channels)
+    assert await output.write_frame(frame) is True
+
+    connection.write_audio.assert_called_once_with(written)
+
+
+@pytest.mark.asyncio
+async def test_write_audio_frame_resamples_two_channels_through_mono():
+    transport, connection = make_transport(audio_out_channels=2)
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=48000, tx_channels=2))
+    written = bytearray()
+    connection.write_audio = Mock(side_effect=lambda b: written.extend(b) or len(b))
+
+    # 100 ms of 16 kHz stereo, both channels alike.
+    frame = OutputAudioRawFrame(audio=b"\x10\x00" * 3200, sample_rate=16000, num_channels=2)
+    await output.write_frame(frame)
+    await output.write_frame(frame)
+
+    # 200 ms of 48 kHz stereo is 9600 frames of 4 bytes, less whatever the
+    # resampler still holds; both channels of every frame are equal.
+    assert len(written) % 4 == 0
+    assert 30000 <= len(written) <= 38400
+    samples = np.frombuffer(bytes(written), dtype=np.int16).reshape(-1, 2)
+    assert (samples[:, 0] == samples[:, 1]).all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tx_channels, written",
+    [
+        (2, b"\x02\x00\x02\x00\x04\x00\x04\x00"),
+        (1, b"\x02\x00\x04\x00"),
+    ],
+)
+async def test_write_audio_frame_converts_from_the_frames_own_channel_count(tx_channels, written):
+    # The base output transport labels a chunk with its source frame's
+    # channel count, so mono TTS audio arrives mono at audio_out_channels=2.
+    transport, connection = make_transport(audio_out_channels=2)
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(
+        return_value=tx_info(tx_sample_rate=48000, tx_channels=tx_channels)
+    )
+    connection.write_audio = Mock(side_effect=len)
+
+    mono = OutputAudioRawFrame(audio=b"\x02\x00\x04\x00", sample_rate=48000, num_channels=1)
+    assert await output.write_frame(mono) is True
+
+    connection.write_audio.assert_called_once_with(written)
+
+
+@pytest.mark.asyncio
+async def test_mono_tts_and_end_silence_reach_a_two_channel_call():
+    # Through the base output transport: a mono TTS frame, then the mono
+    # silence the base sends before the pipeline ends.
+    transport, connection = make_transport(audio_out_channels=2, audio_out_sample_rate=48000)
+    output = SIPOutputTransport(transport, connection, transport._params)
+    connection.audio_info = Mock(return_value=tx_info(tx_sample_rate=48000, tx_channels=2))
+    written = bytearray()
+    connection.write_audio = Mock(side_effect=lambda b: written.extend(b) or len(b))
+
+    # 40 ms of mono fills exactly one output chunk at two channels.
+    speech = TTSAudioRawFrame(audio=b"\x02\x00" * 1920, sample_rate=48000, num_channels=1)
+    _, up_frames = await run_test(output, frames_to_send=[speech])
+
+    assert not [f for f in up_frames if isinstance(f, ErrorFrame)]
+    samples = np.frombuffer(bytes(written), dtype=np.int16).reshape(-1, 2)
+    assert (samples[:, 0] == samples[:, 1]).all()
+    assert (samples[:1920, 0] == 2).all()
+    assert (samples[1920:, 0] == 0).all()
+    # The speech, then the base's end-of-call silence, at real-time length.
+    assert len(samples) == 1920 + 48000 * output._params.audio_out_end_silence_secs
+
+
+def test_params_reject_unsupported_channel_counts():
+    with pytest.raises(ValueError, match="audio_in_channels"):
+        make_transport(audio_in_channels=3)
+    with pytest.raises(ValueError, match="audio_out_channels"):
+        make_transport(audio_out_channels=0)
 
 
 @pytest.mark.asyncio
@@ -523,7 +780,7 @@ async def test_write_audio_frame_without_ready_call_returns_false():
     connection.audio_info = Mock(return_value=None)
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=16000, num_channels=1)
-    assert await output.write_audio_frame(frame) is False
+    assert await output.write_frame(frame) is False
 
 
 @pytest.mark.asyncio
@@ -535,7 +792,7 @@ async def test_write_audio_frame_retries_rejected_remainder():
     connection.write_audio = Mock(side_effect=[320, 320])
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 320, sample_rate=8000, num_channels=1)
-    assert await output.write_audio_frame(frame) is True
+    assert await output.write_frame(frame) is True
 
     first, second = connection.write_audio.call_args_list
     assert len(first.args[0]) == 640
@@ -552,7 +809,7 @@ async def test_write_audio_frame_sleeps_off_excess_buffer():
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=8000, num_channels=1)
     with patch("asyncio.sleep", new=AsyncMock()) as sleep:
-        assert await output.write_audio_frame(frame) is True
+        assert await output.write_frame(frame) is True
 
     # (3200 - 1280) bytes of excess at 16000 bytes/s -> 0.12 s.
     sleep.assert_awaited_once()
@@ -568,7 +825,7 @@ async def test_write_audio_frame_bails_when_call_dies_mid_retry():
     connection.write_audio = Mock(return_value=0)
 
     frame = OutputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=8000, num_channels=1)
-    assert await output.write_audio_frame(frame) is False
+    assert await output.write_frame(frame) is False
 
 
 @pytest.mark.asyncio
@@ -668,13 +925,13 @@ async def test_dialout_failure_fires_dialout_error():
 
 
 @pytest.mark.asyncio
-async def test_write_dtmf_native_without_call_does_not_raise():
+async def test_write_dtmf_without_call_does_not_raise():
     # A DTMF frame can arrive with no active call (queued across a
     # hangup); raising would kill the media sender task for the session.
     transport, connection = make_transport()
     output = transport.output()
 
-    await output._write_dtmf_native(OutputDTMFFrame(button=KeypadEntry.ONE))
+    await output.write_frame(OutputDTMFFrame(button=KeypadEntry.ONE))
 
     connection.send_dtmf.assert_not_awaited()
 
@@ -742,6 +999,34 @@ async def test_receive_audio_resamples_to_pipeline_rate():
 
 
 @pytest.mark.asyncio
+async def test_receive_audio_follows_a_change_of_the_call_rate():
+    # A renegotiation moves the call from an 8 kHz mono codec to a 48 kHz
+    # stereo one; the reader keeps delivering audio.
+    from pipecat.transports.sip.transport import SIPInputTransport
+
+    transport, connection = make_transport()
+    input_transport = SIPInputTransport(transport, connection, transport._params)
+    input_transport._streaming = True
+    input_transport._sample_rate = 16000
+    input_transport.push_audio_frame = AsyncMock()
+    input_transport.push_error = AsyncMock()
+    narrow = SimpleNamespace(rx_sample_rate=8000, rx_channels=1)
+    wide = SimpleNamespace(rx_sample_rate=48000, rx_channels=2)
+    connection.audio_info = Mock(side_effect=[narrow, wide, wide])
+    connection.read_audio = Mock(
+        side_effect=[b"\x01\x00" * 160, b"\x01\x00" * 1920, asyncio.CancelledError()]
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+
+    input_transport.push_error.assert_not_awaited()
+    frames = [call.args[0] for call in input_transport.push_audio_frame.await_args_list]
+    assert len(frames) == 2
+    assert all(frame.sample_rate == 16000 and len(frame.audio) > 0 for frame in frames)
+
+
+@pytest.mark.asyncio
 async def test_receive_audio_downmixes_interleaved_channels():
     from pipecat.transports.sip.transport import SIPInputTransport
 
@@ -760,6 +1045,61 @@ async def test_receive_audio_downmixes_interleaved_channels():
     connection.read_audio.assert_called_with(7680)  # 40 ms of 48 kHz stereo
     frame = input_transport.push_audio_frame.await_args.args[0]
     assert frame.audio == b"\x03\x00\x07\x00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "in_channels, rx_channels, pcm, pushed",
+    [
+        (1, 1, b"\x02\x00\x04\x00", b"\x02\x00\x04\x00"),
+        (1, 2, b"\x02\x00\x04\x00\x06\x00\x08\x00", b"\x03\x00\x07\x00"),
+        (2, 1, b"\x02\x00\x04\x00", b"\x02\x00\x02\x00\x04\x00\x04\x00"),
+        (2, 2, b"\x02\x00\x04\x00\x06\x00\x08\x00", b"\x02\x00\x04\x00\x06\x00\x08\x00"),
+    ],
+)
+async def test_receive_audio_converts_call_channels_to_pipeline_channels(
+    in_channels, rx_channels, pcm, pushed
+):
+    from pipecat.transports.sip.transport import SIPInputTransport
+
+    transport, connection = make_transport(audio_in_channels=in_channels)
+    input_transport = SIPInputTransport(transport, connection, transport._params)
+    input_transport._streaming = True
+    input_transport._sample_rate = 48000  # pipeline rate == call rate: no resampling
+    input_transport.push_audio_frame = AsyncMock()
+    connection.audio_info = Mock(
+        return_value=SimpleNamespace(rx_sample_rate=48000, rx_channels=rx_channels)
+    )
+    connection.read_audio = Mock(side_effect=[pcm, asyncio.CancelledError()])
+
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+
+    frame = input_transport.push_audio_frame.await_args.args[0]
+    assert frame.audio == pushed
+    assert frame.num_channels == in_channels
+
+
+@pytest.mark.asyncio
+async def test_receive_audio_resamples_two_channels_through_mono():
+    from pipecat.transports.sip.transport import SIPInputTransport
+
+    transport, connection = make_transport(audio_in_channels=2)
+    input_transport = SIPInputTransport(transport, connection, transport._params)
+    input_transport._streaming = True
+    input_transport._sample_rate = 16000  # call is 48 kHz stereo: downsample
+    input_transport.push_audio_frame = AsyncMock()
+    connection.audio_info = Mock(return_value=SimpleNamespace(rx_sample_rate=48000, rx_channels=2))
+    pcm = b"\x10\x00" * 3840  # 40 ms of 48 kHz stereo
+    connection.read_audio = Mock(side_effect=[pcm, pcm, pcm, asyncio.CancelledError()])
+
+    with pytest.raises(asyncio.CancelledError):
+        await input_transport._receive_audio()
+
+    frames = [c.args[0] for c in input_transport.push_audio_frame.await_args_list]
+    assert frames and all(f.num_channels == 2 and f.sample_rate == 16000 for f in frames)
+    samples = np.frombuffer(b"".join(f.audio for f in frames), dtype=np.int16).reshape(-1, 2)
+    assert (samples[:, 0] == samples[:, 1]).all()
 
 
 @pytest.mark.asyncio
