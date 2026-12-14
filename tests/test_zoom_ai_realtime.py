@@ -854,7 +854,8 @@ async def test_a_failed_item_retrieve_is_passed_on(voice_agent):
 @pytest.mark.asyncio
 async def test_rejected_session_settings_are_a_permanent_invalid_request(voice_agent):
     message = "invalid client event: session.audio.output.voice: Input should be 'alex'"
-    async with _running(_service(speak=events.Speak(voice="nosuchvoice"))) as run:
+    service = _service(speak=events.Speak(voice="nosuchvoice"))
+    async with _recorded_backoff() as delays, _running(service) as run:
         connection = voice_agent.connection
         connection.feed(
             SESSION_CREATED,  # the first update of the connection
@@ -864,8 +865,11 @@ async def test_rejected_session_settings_are_a_permanent_invalid_request(voice_a
         assert run.error_messages == [f"Zoom Voice Agent rejected the session settings: {message}"]
         assert run.errors[-1].category == ErrorCategory.INVALID_REQUEST
         assert not run.service.is_usable
-        # The same settings would be refused again: no new session.
-        assert len(voice_agent.handshakes) == 1
+
+    # The same settings would be refused again: no wait to reconnect, and no
+    # new session, by the time the service has stopped.
+    assert delays == []
+    assert len(voice_agent.handshakes) == 1
 
 
 @pytest.mark.asyncio

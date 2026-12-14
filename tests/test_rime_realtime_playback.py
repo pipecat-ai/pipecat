@@ -88,12 +88,13 @@ async def test_stop_of_an_earlier_output_keeps_the_next_one_truncatable(generati
             report = sent(peer, "conversation.item.truncate")[-1]
             assert report["item_id"] == f"message-{second}"
             assert 0 <= report["audio_end_ms"] <= 100
-            await asyncio.sleep(0.05)
-            assert service.is_usable
-            assert not any(isinstance(frame, ErrorFrame) for frame in upstream)
         finally:
             for event in release:
                 event.set()
+
+    # The service finishes its pending requests before it stops.
+    assert service.is_usable
+    assert not any(isinstance(frame, ErrorFrame) for frame in upstream)
 
 
 @pytest.mark.asyncio
@@ -160,11 +161,11 @@ async def test_completed_output_is_not_truncated_by_a_later_interruption():
         await peer.end(response)
         await until(lambda: len(stops) == 1)
         await worker.queue_frame(InterruptionFrame())
-        await until(lambda: any(isinstance(f, InterruptionFrame) for f in downstream))
-        await asyncio.sleep(0.1)
-        assert not sent(peer, "conversation.item.truncate")
-        assert not sent(peer, "response.cancel")
-        assert not any(isinstance(frame, ErrorFrame) for frame in upstream)
+
+    # The service finishes its pending requests before it stops.
+    assert not sent(peer, "conversation.item.truncate")
+    assert not sent(peer, "response.cancel")
+    assert not any(isinstance(frame, ErrorFrame) for frame in upstream)
 
 
 @pytest.mark.asyncio

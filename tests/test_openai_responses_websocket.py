@@ -323,6 +323,26 @@ class TestIncrementalContext:
         assert request["input"] == later
 
     @pytest.mark.asyncio
+    async def test_key_order_does_not_change_what_was_sent(self):
+        """A provider item kept in the context matches whatever order its keys are in."""
+        adapter = OpenAIResponsesLLMAdapter()
+        sent = adapter.create_llm_specific_message(
+            {"type": "message", "role": "user", "content": "hi"}
+        )
+        reordered = adapter.create_llm_specific_message(
+            {"content": "hi", "role": "user", "type": "message"}
+        )
+        run = await _run(
+            _service(),
+            [_turn(sent), _turn(reordered, _user("more"))],
+            FakeResponsesWebsocket([_completed("resp_1", [])], _answer("resp_2", "ok")),
+        )
+
+        request = run.requests[1]
+        assert request["previous_response_id"] == "resp_1"
+        assert request["input"] == [_user("more")]
+
+    @pytest.mark.asyncio
     async def test_unchanged_context_sends_full_context(self):
         """A context no longer than the previous request's has nothing new to send."""
         run = await _run(
