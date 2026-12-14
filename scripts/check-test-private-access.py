@@ -113,6 +113,11 @@ def private_accesses(tree: ast.Module) -> list[tuple[int, str]]:
                 target = string_argument(node, 0)
                 if target and target.split(".")[0] == "pipecat":
                     found.extend((node.lineno, p) for p in target.split(".") if is_private(p))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = alias.name.split(".")
+                if parts[0] == "pipecat":
+                    found.extend((node.lineno, p) for p in parts if is_private(p))
         elif isinstance(node, ast.ImportFrom) and node.module:
             parts = node.module.split(".")
             if parts[0] == "pipecat":
