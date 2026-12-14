@@ -1,61 +1,12 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 #
-# CodeRabbit is tuned for few, high-signal findings: defects this PR
-# introduces, with a concrete way to trigger them. CI already enforces style
-# (ruff, pyright, pre-commit), and AGENTS.md is read automatically as the
-# project's code guidelines.
+# CodeRabbit settings for this repository, merged over the organization's
+# central config (pipecat-ai/coderabbit). Settings shared across the org,
+# including the review bar and review timing, live there.
 
-language: en-US
-tone_instructions: >-
-  Be brief and plain. Report only real defects, each with the input or event
-  sequence that triggers it. No praise, no restating the change, no style,
-  naming or refactoring suggestions.
+inheritance: true
 
 reviews:
-  # quiet: only the most important findings are posted inline; the rest are
-  # grouped in the review summary.
-  profile: quiet
-
-  # Authors write PR descriptions; keep CodeRabbit's walkthrough short and out
-  # of the description.
-  high_level_summary: false
-  high_level_summary_in_walkthrough: false
-  collapse_walkthrough: true
-  changed_files_summary: false
-  sequence_diagrams: false
-  estimate_code_review_effort: false
-  poem: false
-  in_progress_fortune: false
-  review_status: true
-  assess_linked_issues: false
-  related_issues: false
-  related_prs: false
-  suggested_labels: false
-  suggested_reviewers: false
-  enable_prompt_for_ai_agents: false
-
-  pre_merge_checks:
-    title:
-      mode: "off"
-    description:
-      mode: "off"
-    issue_assessment:
-      mode: "off"
-
-  finishing_touches:
-    unit_tests:
-      enabled: false
-
-  auto_review:
-    enabled: true
-    drafts: false
-    # Review the PR once when it opens. Ask for another pass with
-    # "@coderabbitai review" after significant changes.
-    auto_incremental_review: false
-    ignore_title_keywords:
-      - "WIP"
-      - "DO NOT MERGE"
-
   # Generated or vendored files come from scripts, not hand edits, and
   # changelog fragments are release notes reviewed with the PR description.
   path_filters:
@@ -67,27 +18,6 @@ reviews:
     - "!changelog/**"
 
   path_instructions:
-    - path: "**/*"
-      instructions: |
-        Report a finding only if all of these hold:
-        - This PR introduces it or makes it worse. Do not report problems
-          that exist on the base branch unchanged; if one seems important,
-          mention it once in the summary, not as a finding.
-        - You can state a concrete trigger: the inputs, frames or event
-          sequence that cause it under normal use of the public API. Do not
-          report chains that need unusual application behavior, such as
-          mutating framework-owned objects in place, unless the PR's own
-          docs or examples do that.
-        - You have checked it against the code outside the diff: callers,
-          base classes, and where the value is set. If confirming it would
-          need code you could not read, leave it out.
-        - It is a correctness, concurrency, resource-leak, security or data
-          loss problem, or a clear violation of a rule in AGENTS.md that you
-          can quote.
-        Do not report style, naming, docstring wording, formatting, type-hint
-        completeness, missing tests, or refactoring ideas. CI runs ruff,
-        pyright and the deprecation-marker checks. When unsure, leave it out:
-        a false positive costs more than a missed minor issue.
     - path: "src/pipecat/services/**"
       instructions: |
         Weigh most: frames lost, duplicated or reordered across
@@ -103,15 +33,10 @@ reviews:
         Report only what makes the example crash, hang, or teach a pattern
         that is unsafe (leaking secrets, passing caller input into prompts
         or templates unescaped). Examples are not production code.
-    - path: "{scripts,.github}/**"
+    - path: "scripts/**"
       instructions: |
-        Report only defects that make the script or workflow give a wrong
-        result or fail on the inputs it is run with, and workflow security
-        problems (untrusted input in run steps, overly broad permissions).
-    - path: "**/*.md"
-      instructions: |
-        Report only statements that are wrong about the code. No wording,
-        grammar or formatting comments.
+        Report only defects that make the script give a wrong result or fail
+        on the inputs it is run with.
 
   tools:
     # Ruff in pre-commit and CI covers Python lint and style.
@@ -121,30 +46,3 @@ reviews:
       enabled: false
     pylint:
       enabled: false
-    # Prose and formatting linters produce style comments only.
-    languagetool:
-      enabled: false
-    markdownlint:
-      enabled: false
-    yamllint:
-      enabled: false
-    # Kept on: secrets, GitHub Actions, and shell scripts.
-    gitleaks:
-      enabled: true
-    actionlint:
-      enabled: true
-    zizmor:
-      enabled: true
-    shellcheck:
-      enabled: true
-
-chat:
-  auto_reply: true
-
-knowledge_base:
-  code_guidelines:
-    enabled: true
-  learnings:
-    scope: local
-  web_search:
-    enabled: true
