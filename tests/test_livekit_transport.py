@@ -1165,7 +1165,7 @@ class TestLiveKitVideoOutputPublish(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(LIVEKIT_AVAILABLE, "livekit package not installed")
 class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase):
-    """``LiveKitOutputTransport.write_video_frame`` conversion and dispatch."""
+    """``LiveKitOutputTransport.write_frame`` conversion and dispatch."""
 
     def _create_output_transport(self, **param_overrides) -> LiveKitOutputTransport:
         params = LiveKitParams(
@@ -1186,7 +1186,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         image_bytes = bytes(range(4 * 4 * 3))
         frame = OutputImageRawFrame(image=image_bytes, size=(4, 4), format="RGB")
 
-        result = await output.write_video_frame(frame)
+        result = await output.write_frame(frame)
 
         self.assertTrue(result)
         output._client.publish_video.assert_awaited_once()
@@ -1209,7 +1209,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
                 image_bytes = bytes(range(4 * 4 * 4))
                 frame = OutputImageRawFrame(image=image_bytes, size=(4, 4), format=color_format)
 
-                result = await output.write_video_frame(frame)
+                result = await output.write_frame(frame)
 
                 self.assertTrue(result)
                 (livekit_frame,) = output._client.publish_video.await_args.args
@@ -1221,7 +1221,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         output = self._create_output_transport()
         frame = OutputImageRawFrame(image=b"\x00" * 16, size=(4, 4), format="I420")
 
-        result = await output.write_video_frame(frame)
+        result = await output.write_frame(frame)
 
         self.assertFalse(result)
         output._client.publish_video.assert_not_awaited()
@@ -1232,8 +1232,8 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         frame = OutputImageRawFrame(image=b"\x00" * 16, size=(4, 4), format="I420")
 
         with patch("pipecat.transports.livekit.transport.logger") as mock_logger:
-            await output.write_video_frame(frame)
-            await output.write_video_frame(frame)
+            await output.write_frame(frame)
+            await output.write_frame(frame)
 
         mock_logger.error.assert_called_once()
 
@@ -1242,7 +1242,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         output = self._create_output_transport()
         frame = OutputImageRawFrame(image=b"\x00" * 10, size=(4, 4), format="RGB")
 
-        result = await output.write_video_frame(frame)
+        result = await output.write_frame(frame)
 
         self.assertFalse(result)
         output._client.publish_video.assert_not_awaited()

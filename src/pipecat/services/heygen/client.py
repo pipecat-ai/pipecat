@@ -169,7 +169,7 @@ class HeyGenClient:
         self._audio_task = None
         self._video_frame_callback = None
         self._audio_frame_callback = None
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
