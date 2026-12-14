@@ -28,11 +28,13 @@ from pipecat.flows import (
     NodeEntered,
     flows_tool_options,
 )
+from pipecat.frames.frames import LLMUpdateSettingsFrame
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from tests.flows_test_helpers import (
     get_advertised_tool_handlers,
     get_advertised_tools,
+    get_queued_tts_speak_frames,
     make_mock_worker,
 )
 
@@ -692,11 +694,8 @@ class TestSubflows(unittest.IsolatedAsyncioTestCase):
 
     def test_a_subflow_is_built_under_the_node_that_runs_it(self):
         flow = make_flow(composed())
-        self.assertEqual(
-            set(flow._nodes),
-            {"start", "book", "verify.ask", "verify.check", "goodbye.anything_else"},
-        )
-        self.assertEqual(flow.node("verify.ask")["name"], "verify.ask")
+        for name in ("start", "book", "verify.ask", "verify.check", "goodbye.anything_else"):
+            self.assertEqual(flow.node(name)["name"], name)
         self.assertEqual(flow.node("verify.ask")["metadata"], {"step": "ask"})
         with self.assertRaises(FlowError):
             flow.node("ask")
@@ -719,7 +718,6 @@ class TestSubflows(unittest.IsolatedAsyncioTestCase):
     def test_a_flow_without_subflows_builds_its_own_nodes_only(self):
         cfg = config()
         flow = make_flow(cfg)
-        self.assertEqual(set(flow._nodes), set(cfg.nodes))
         for name in cfg.nodes:
             self.assertEqual(flow.node(name)["name"], name)
 
@@ -826,15 +824,14 @@ class TestShippedExamples(unittest.TestCase):
             with self.subTest(example=example.name):
                 flow = self.build(example)
                 if not flow.config.flows:
-                    self.assertEqual(set(flow._nodes), set(flow.config.nodes))
+                    for name in flow.config.nodes:
+                        self.assertEqual(flow.node(name)["name"], name)
                 self.assertIn("task_messages", flow.initial_node)
 
     def test_clinic_appointments_runs_one_subflow_from_two_nodes(self):
         flow = self.build(self.EXAMPLES / "clinic_appointments")
-        self.assertEqual(
-            set(flow._nodes) - set(flow.config.nodes),
-            {"verify_to_book.ask_birth_date", "verify_to_cancel.ask_birth_date"},
-        )
+        for name in ("verify_to_book.ask_birth_date", "verify_to_cancel.ask_birth_date"):
+            self.assertEqual(flow.node(name)["name"], name)
 
 
 class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
@@ -1009,34 +1006,45 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
             flow.initial_node["task_messages"][0]["content"], "Greet the {{ caller }}."
         )
 
-    async def test_render_node_walks_into_mappings(self):
+    async def test_prompts_render_from_mappings_in_state(self):
         flow_manager = self.make_manager(make_flow(config()))
         flow_manager.state["order"] = {"size": "large", "type": "cheese"}
-        node = {
-            "role_message": "You work for {{ restaurant }}.",
+        node: NodeConfig = {
             "task_messages": [
                 {"role": "developer", "content": "Confirm the {{ order.size }} pizza."}
             ],
+            "role_message": "You work for {{ restaurant }}.",
             "post_actions": [
                 {"type": "tts_say", "text": "One {{order.type}} pizza."},
                 {"type": "function", "handler": check_kitchen_status},
             ],
         }
-        rendered = flow_manager._render_node("n", node)
-        self.assertEqual(rendered["role_message"], "You work for Luigi's.")
-        self.assertEqual(rendered["task_messages"][0]["content"], "Confirm the large pizza.")
-        self.assertEqual(rendered["post_actions"][0]["text"], "One cheese pizza.")
-        self.assertIs(rendered["post_actions"][1]["handler"], check_kitchen_status)
+        await flow_manager.initialize(node)
+
+        settings = [
+            frame
+            for call in self.mock_worker.queue_frames.call_args_list
+            for frame in call.args[0]
+            if isinstance(frame, LLMUpdateSettingsFrame)
+        ]
+        self.assertEqual(settings[-1].delta.system_instruction, "You work for Luigi's.")
+        self.assertIn("Confirm the large pizza.", [m["content"] for m in self.queued_messages()])
+        self.assertEqual(
+            [f.text for f in get_queued_tts_speak_frames(self.mock_worker)], ["One cheese pizza."]
+        )
+        self.assertEqual(len(kitchen_checks), 1)
 
     async def test_backslash_escapes_a_placeholder(self):
         flow_manager = self.make_manager(make_flow(config()))
-        node = {
+        node: NodeConfig = {
             "task_messages": [
                 {"role": "developer", "content": "Write \\{{ caller }} for {{ caller }}."}
             ]
         }
-        rendered = flow_manager._render_node("n", node)
-        self.assertEqual(rendered["task_messages"][0]["content"], "Write {{ caller }} for friend.")
+        await flow_manager.initialize(node)
+        self.assertIn(
+            "Write {{ caller }} for friend.", [m["content"] for m in self.queued_messages()]
+        )
 
     async def test_missing_state_key_fails_on_entry(self):
         flow = make_flow(config())

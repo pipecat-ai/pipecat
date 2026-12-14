@@ -32,15 +32,17 @@ from collections import deque
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import websockets
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
+from pipecat.evals import matcher as matcher_module
 from pipecat.evals.audio import load_user_audio
 from pipecat.evals.client import (
     HARNESS_ERROR_EVENT,
     EvalClient,
+    EvalClientParams,
     _BotFrameSink,
     _BotSegmentTranscribedFrame,
     _BotSegmentTranscriptionFrame,
@@ -51,7 +53,7 @@ from pipecat.evals.client import (
 from pipecat.evals.events import EvalBotEndedError, EvalEventStream, EvalHarnessError
 from pipecat.evals.matcher import ExpectationMatcher
 from pipecat.evals.persona import EvalPersona
-from pipecat.evals.results import EvalTrace
+from pipecat.evals.results import EvalAssertionFailure, EvalScriptResult, EvalTrace
 from pipecat.evals.scenario import (
     EvalExpectation,
     EvalFunctionCall,
@@ -61,11 +63,13 @@ from pipecat.evals.scenario import (
 )
 from pipecat.evals.script_driver import EvalScriptDriver
 from pipecat.evals.script_session import EvalScriptSession
+from pipecat.evals.serializer import EVAL_CANCEL_MESSAGE_TYPE
 from pipecat.evals.tts import CachingTTSService
 from pipecat.expressive.perception import PerceptionSignal
 from pipecat.frames.frames import (
     ErrorFrame,
     FunctionCallInProgressFrame,
+    InputAudioRawFrame,
     InputTransportMessageFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -90,7 +94,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.ai_service import AIService
 from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.services.tts_service import TTSService
 from pipecat.tests.utils import SleepFrame, run_test
@@ -418,17 +421,21 @@ class TestRTVIMessagesToEvents(unittest.TestCase):
         # A new user turn drops the bot's response in progress, and what the
         # bot still says of it is not its reply. The queue is left as it is.
         s = _stream(bot_audio=True)
-        s._text_buffer = ["greeting"]
-        s._queue.put_nowait({"type": "user_transcription", "transcript": "hi"})
+        s.rtvi_message_to_event(_bot_message("bot-llm-started"))
+        s.rtvi_message_to_event(_bot_message("bot-llm-text", {"text": "greeting"}))
         msg = _bot_message("user-started-speaking")
         self.assertEqual(s.rtvi_message_to_event(msg), {"type": "user_started_speaking"})
-        self.assertEqual(s._text_buffer, [])
         self.assertIsNone(
             s.rtvi_message_to_event(_bot_message("bot-llm-text", {"text": " and welcome"}))
         )
         self.assertIsNone(s.rtvi_message_to_event(_bot_message("bot-llm-stopped")))
-        self.assertEqual(s._queue.get_nowait(), {"type": "user_transcription", "transcript": "hi"})
-        self.assertTrue(s._queue.empty())
+        # The bot's next response holds none of the dropped one's text.
+        s.rtvi_message_to_event(_bot_message("bot-llm-started"))
+        s.rtvi_message_to_event(_bot_message("bot-llm-text", {"text": "Hi!"}))
+        self.assertEqual(
+            self._bare(s.rtvi_message_to_event(_bot_message("bot-llm-stopped"))),
+            {"type": "llm_response", "text": "Hi!"},
+        )
 
     def test_function_call(self):
         s = _stream()
@@ -535,16 +542,66 @@ class TestBotSpeaking(unittest.IsolatedAsyncioTestCase):
     async def test_an_interruption_counts_as_the_bot_going_quiet(self):
         stream = _stream()
         stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
-        stream._interrupted()
+        stream.rtvi_message_to_event(_bot_message("bot-interrupted"))
         self.assertFalse(stream.bot_speaking)
+
+
+class _SendsClient:
+    """A client that notes when each user turn went out, and sends nothing anywhere."""
+
+    has_user_tts = False
+
+    def __init__(self):
+        self.sent_at: list[float] = []
+
+    async def send_text(self, text: str):
+        self.sent_at.append(time.monotonic())
+
+
+def _driver(
+    stream: EvalEventStream,
+    turns: list[EvalScriptTurn],
+    *,
+    client=None,
+    progress: list | None = None,
+) -> EvalScriptDriver:
+    """A driver playing ``turns`` over ``stream``, sending through ``client``."""
+
+    async def on_progress(p):
+        if progress is not None:
+            progress.append(p)
+
+    return EvalScriptDriver(
+        scenario=EvalScriptScenario(name="t", turns=turns),
+        default_timeout_ms=5000,
+        client=client,
+        stream=stream,
+        judge=None,
+        trace=EvalTrace(),
+        progress=on_progress,
+    )
 
 
 class TestSendWaitsForTheBot(unittest.IsolatedAsyncioTestCase):
     """A turn is not sent over a speaking bot."""
 
+    async def _send_delay(self, stream: EvalEventStream) -> float:
+        """How long after the run began the driver sent its one turn."""
+        client = _SendsClient()
+        driver = _driver(stream, [EvalScriptTurn(user="hi")], client=client)
+        started = time.monotonic()
+        await driver.run()
+        return client.sent_at[0] - started
+
+    async def _observe_after_reply(self, stream: EvalEventStream, finish) -> None:
+        """Run an observing turn after a first one while ``finish`` ends the bot's previous reply."""
+        driver = _driver(stream, [EvalScriptTurn(user=None), EvalScriptTurn(user=None)])
+        task = asyncio.create_task(finish())
+        await driver.run()
+        await task
+
     async def test_the_send_waits_until_the_bot_stops_speaking(self):
-        session = _session()
-        driver, stream = session._driver, session._stream
+        stream = _stream()
         stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
 
         async def stop_soon():
@@ -552,14 +609,12 @@ class TestSendWaitsForTheBot(unittest.IsolatedAsyncioTestCase):
             stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
 
         task = asyncio.create_task(stop_soon())
-        started = asyncio.get_running_loop().time()
-        await driver._await_bot_quiet()
+        delay = await self._send_delay(stream)
         await task
-        self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 0.15)
+        self.assertGreaterEqual(delay, 0.15)
 
     async def test_the_send_waits_until_the_bot_speech_is_transcribed(self):
-        session = _session(bot_audio=True)
-        driver, stream = session._driver, session._stream
+        stream = _stream(bot_audio=True)
         # The bot is quiet, but the last segment of what it said is still with the STT.
         stream.bot_segment_ended()
 
@@ -568,17 +623,15 @@ class TestSendWaitsForTheBot(unittest.IsolatedAsyncioTestCase):
             stream.bot_segment_transcribed()
 
         task = asyncio.create_task(transcribe_soon())
-        started = asyncio.get_running_loop().time()
-        await driver._await_bot_quiet()
+        delay = await self._send_delay(stream)
         await task
-        self.assertGreaterEqual(asyncio.get_running_loop().time() - started, 0.15)
+        self.assertGreaterEqual(delay, 0.15)
 
     async def test_an_observing_turn_lets_the_previous_reply_end_first(self):
         # The bot is still speaking turn 1's reply when turn 2, which only
         # listens for the bot's next move, begins: the rest of that reply,
         # however late its transcription lands, is not turn 2's response.
-        session = _session(bot_audio=True)
-        driver, stream = session._driver, session._stream
+        stream = _stream(bot_audio=True)
         stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
         await stream.append({"type": "response", "text": "Spring in Japan is gorgeous."})
 
@@ -586,9 +639,7 @@ class TestSendWaitsForTheBot(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
 
-        task = asyncio.create_task(finish_reply())
-        await driver._await_previous_reply()
-        await task
+        await self._observe_after_reply(stream, finish_reply)
         # The queued tail is gone, and one transcribed after the wait is stale.
         with self.assertRaises(TimeoutError):
             await stream.next_event("response", time.monotonic() + 0.05)
@@ -599,17 +650,14 @@ class TestSendWaitsForTheBot(unittest.IsolatedAsyncioTestCase):
     async def test_an_observing_turn_takes_the_bots_next_speech_without_its_llm(self):
         # Once the previous reply is over, what the bot says next is the
         # observing turn's, even when its LLM did not produce it.
-        session = _session(bot_audio=True)
-        driver, stream = session._driver, session._stream
+        stream = _stream(bot_audio=True)
         stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
 
         async def finish_reply():
             await asyncio.sleep(0.1)
             stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
 
-        task = asyncio.create_task(finish_reply())
-        await driver._await_previous_reply()
-        await task
+        await self._observe_after_reply(stream, finish_reply)
         stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
         await stream.bot_turn_stopped("Are you still there?")
         event = await stream.next_event("response", time.monotonic() + 0.05)
@@ -619,8 +667,7 @@ class TestSendWaitsForTheBot(unittest.IsolatedAsyncioTestCase):
         # The bot has finished turn 1's reply when turn 2, which only listens
         # for the bot's next move, begins, but the reply's last sentence is
         # still being transcribed: it is not turn 2's response.
-        session = _session(bot_audio=True)
-        driver, stream = session._driver, session._stream
+        stream = _stream(bot_audio=True)
         stream.bot_turn_started()
         stream.bot_segment_ended()
 
@@ -629,17 +676,12 @@ class TestSendWaitsForTheBot(unittest.IsolatedAsyncioTestCase):
             stream.bot_segment_transcribed()
             await stream.bot_turn_stopped("Spring in Japan is gorgeous.")
 
-        task = asyncio.create_task(transcribe_soon())
-        await driver._await_previous_reply()
-        await task
+        await self._observe_after_reply(stream, transcribe_soon)
         with self.assertRaises(TimeoutError):
             await stream.next_event("response", time.monotonic() + 0.05)
 
     async def test_a_quiet_bot_holds_nothing_up(self):
-        session = _session()
-        started = asyncio.get_running_loop().time()
-        await session._driver._await_bot_quiet()
-        self.assertLess(asyncio.get_running_loop().time() - started, 0.05)
+        self.assertLess(await self._send_delay(_stream()), 0.05)
 
 
 class TestJudgeNoIsProvisional(unittest.IsolatedAsyncioTestCase):
@@ -1143,13 +1185,15 @@ class TestTagBotSegmentsKeepsSpeakers(unittest.IsolatedAsyncioTestCase):
     async def test_two_speaker_runs_keep_their_speakers_and_only_the_last_is_finalized(self):
         stt = _TwoSpeakerSTT()
         _tag_bot_segments(stt, deque([1.0]))
-        pushed: list = []
 
-        async def record(_self, frame, direction=None):
-            pushed.append(frame)
-
-        with patch.object(AIService, "push_frame", record):
-            await stt._push_segment_frames(b"audio")
+        pushed, _ = await run_test(
+            stt,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+            ],
+        )
 
         runs = [f for f in pushed if isinstance(f, TranscriptionFrame)]
         self.assertEqual(
@@ -1252,29 +1296,14 @@ class TestBotEnded(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(EvalBotEndedError):
             await m.match(expectation, time.monotonic(), 5000, 0, 0)
 
-    @staticmethod
-    def _driver(stream: EvalEventStream, turn: EvalScriptTurn, progress: list) -> EvalScriptDriver:
-        async def on_progress(p):
-            progress.append(p)
-
-        return EvalScriptDriver(
-            scenario=EvalScriptScenario(name="t", turns=[turn]),
-            default_timeout_ms=5000,
-            client=None,
-            stream=stream,
-            judge=None,
-            trace=EvalTrace(),
-            progress=on_progress,
-        )
-
     async def test_the_driver_fails_the_turn_as_the_bot_ended_it(self):
         progress = []
         stream = _stream()
         turn = EvalScriptTurn(user="hi", expect=[EvalExpectation(event="llm_response")])
-        driver = self._driver(stream, turn, progress)
+        driver = _driver(stream, [turn], client=_SendsClient(), progress=progress)
         stream.bot_ended()
 
-        failures = await driver._match_expectations(turn, 0)
+        failures = await driver.run()
 
         self.assertEqual([f.kind for f in failures], ["bot_ended"])
         self.assertIn("the bot ended the call", failures[0].reason)
@@ -1285,11 +1314,12 @@ class TestBotEnded(unittest.IsolatedAsyncioTestCase):
         progress = []
         stream = _stream()
         send_after = EvalSendAfter(event="bot_started_speaking", delay_ms=0)
-        driver = self._driver(stream, EvalScriptTurn(user="hi", send_after=send_after), progress)
+        turn = EvalScriptTurn(user="hi", send_after=send_after)
+        driver = _driver(stream, [turn], client=_SendsClient(), progress=progress)
         stream.bot_ended()
 
         started = time.monotonic()
-        failure = await driver._await_send_after(send_after, 0)
+        [failure] = await driver.run()
 
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual(failure.kind, "bot_ended")
@@ -1357,11 +1387,13 @@ class TestHarnessError(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_send_after_wait_fails_at_once_as_an_error(self):
         send_after = EvalSendAfter(event="bot_started_speaking", delay_ms=0)
-        driver = self._driver([EvalScriptTurn(user="hi", send_after=send_after)], {})
-        driver._stream.harness_failed("TTS failed")
+        stream = _stream()
+        turn = EvalScriptTurn(user="hi", send_after=send_after)
+        driver = _driver(stream, [turn], client=_RepliesClient(stream, {}))
+        stream.harness_failed("TTS failed")
 
         started = time.monotonic()
-        failure = await driver._await_send_after(send_after, 0)
+        [failure] = await driver.run()
 
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual((failure.kind, failure.reason), ("error", "TTS failed"))
@@ -1402,13 +1434,16 @@ class TestMatchAbsent(unittest.IsolatedAsyncioTestCase):
     async def test_absent_ignores_the_rest_of_the_matched_reply(self):
         import time
 
-        s = _matcher()
+        stream = _stream()
+        s = ExpectationMatcher(stream=stream, judge=None, trace=EvalTrace())
         # The bot began one reply, and the previous expectation matched its
         # first segment; a later segment of the same reply is not a new response.
-        await s._stream.append({"type": "bot_started_speaking"})
-        s.last_match_text = "first sentence"
-        s._last_match_at = time.monotonic()
-        s._stream._queue.put_nowait({"type": "response", "text": "second sentence"})
+        await stream.append({"type": "bot_started_speaking"})
+        await stream.append({"type": "response", "text": "first sentence"})
+        self.assertIsNone(
+            await s.match(EvalExpectation(event="response"), time.monotonic(), 100, 0, 0)
+        )
+        await stream.append({"type": "response", "text": "second sentence"})
         expectation = EvalExpectation(event="response", absent=True)
         failure = await s.match(expectation, time.monotonic(), 100, 0, 1)
         self.assertIsNone(failure)
@@ -1416,10 +1451,14 @@ class TestMatchAbsent(unittest.IsolatedAsyncioTestCase):
     async def test_absent_fails_on_a_reply_begun_after_the_match(self):
         import time
 
-        s = _matcher()
-        s._last_match_at = time.monotonic()
-        await s._stream.append({"type": "bot_started_speaking"})
-        s._stream._queue.put_nowait({"type": "response", "text": "I repeat myself"})
+        stream = _stream()
+        s = ExpectationMatcher(stream=stream, judge=None, trace=EvalTrace())
+        await stream.append({"type": "response", "text": "first sentence"})
+        self.assertIsNone(
+            await s.match(EvalExpectation(event="response"), time.monotonic(), 100, 0, 0)
+        )
+        await stream.append({"type": "bot_started_speaking"})
+        await stream.append({"type": "response", "text": "I repeat myself"})
         expectation = EvalExpectation(event="response", absent=True)
         failure = await s.match(expectation, time.monotonic(), 100, 0, 1)
         self.assertIsNotNone(failure)
@@ -1531,70 +1570,75 @@ class TestFunctionCallEval(unittest.IsolatedAsyncioTestCase):
 class TestEvaluateAggregate(unittest.IsolatedAsyncioTestCase):
     """The pass/fail/continue decision over accumulated response text."""
 
+    async def _match(
+        self, exp: EvalExpectation, *texts: str, judge=None, budget_ms: int = 100
+    ) -> tuple[EvalAssertionFailure | None, ExpectationMatcher]:
+        """Match ``exp`` against the bot's reply arriving as ``texts``."""
+        stream = _stream()
+        for text in texts:
+            await stream.append({"type": "llm_response", "text": text})
+        matcher = ExpectationMatcher(stream=stream, judge=judge, trace=EvalTrace())
+        return await matcher.match(exp, time.monotonic(), budget_ms, 0, 0), matcher
+
     async def test_text_contains_present_passes(self):
-        s = _matcher(bot_audio=False)
         exp = EvalExpectation(event="llm_response", text_contains="Paris")
-        self.assertEqual(await s._evaluate_aggregate("The capital is Paris.", exp), ("pass", ""))
+        failure, matcher = await self._match(exp, "The capital is Paris.")
+        self.assertIsNone(failure)
+        self.assertEqual(matcher.last_match_text, "The capital is Paris.")
 
     async def test_text_contains_absent_continues(self):
-        s = _matcher()
+        # A reply without the text waits for more, and the rest completes it.
         exp = EvalExpectation(event="llm_response", text_contains="Paris")
-        status, _ = await s._evaluate_aggregate("Let me check on that.", exp)
-        self.assertEqual(status, "continue")
+        failure, _ = await self._match(exp, "Let me check on that.", "It's Paris.")
+        self.assertIsNone(failure)
+        failure, _ = await self._match(exp, "Let me check on that.")
+        assert failure is not None
+        self.assertEqual(failure.kind, "text_mismatch")
 
     async def test_text_excludes_fails_the_reply_as_soon_as_it_appears(self):
-        import time
-
-        s = _matcher(bot_audio=False)
-        s._stream._queue.put_nowait({"type": "llm_response", "text": "Berlin.●"})
-        s._stream._queue.put_nowait({"type": "llm_response", "text": "The capital of Germany."})
         exp = EvalExpectation(event="llm_response", text_contains="Germany", text_excludes="●")
-        failure = await s.match(exp, time.monotonic(), 100, 0, 0)
+        failure, _ = await self._match(exp, "Berlin.●", "The capital of Germany.")
+        assert failure is not None
         self.assertEqual(failure.kind, "text_present")
         self.assertIn("'Berlin.●'", failure.reason)
 
     async def test_text_matches_checks_the_accumulated_reply(self):
-        import time
-
         exp = EvalExpectation(event="llm_response", text_contains="Germany", text_matches=[r"^●"])
         for first, kind in (("● Berlin.", None), ("Berlin. ●", "text_unmatched")):
-            s = _matcher(bot_audio=False)
-            s._stream._queue.put_nowait({"type": "llm_response", "text": first})
-            s._stream._queue.put_nowait({"type": "llm_response", "text": "The capital of Germany."})
-            failure = await s.match(exp, time.monotonic(), 100, 0, 0)
+            failure, _ = await self._match(exp, first, "The capital of Germany.")
             self.assertEqual(failure.kind if failure else None, kind)
 
     async def test_eval_yes_passes(self):
-        s = _matcher()
-        s._judge = _FakeJudge(["yes"])
         exp = EvalExpectation(event="llm_response", eval="describes the weather")
-        status, reason = await s._evaluate_aggregate("It's 75 and sunny.", exp)
-        self.assertEqual(status, "pass")
-        self.assertIn("judge said yes", reason)
+        failure, matcher = await self._match(exp, "It's 75 and sunny.", judge=_FakeJudge(["yes"]))
+        self.assertIsNone(failure)
+        self.assertEqual(matcher.last_match_text, "It's 75 and sunny.")
 
     async def test_eval_no_fails(self):
-        s = _matcher()
-        s._judge = _FakeJudge(["no"])
         exp = EvalExpectation(event="llm_response", eval="describes the weather")
-        status, reason = await s._evaluate_aggregate("I like turtles.", exp)
-        self.assertEqual(status, "fail")
-        self.assertIn("judge said no", reason)
+        with patch.object(matcher_module, "JUDGE_NO_GRACE_S", 0.05):
+            failure, _ = await self._match(exp, "I like turtles.", judge=_FakeJudge(["no"]))
+        assert failure is not None
+        self.assertEqual(failure.kind, "judge_no")
+        self.assertIn("judge said no", failure.reason)
 
     async def test_eval_continue_waits_for_more(self):
-        s = _matcher()
-        s._judge = _FakeJudge(["continue"])
+        judge = _FakeJudge(["continue", "yes"])
         exp = EvalExpectation(event="llm_response", eval="describes the weather")
-        status, _ = await s._evaluate_aggregate("Let me check on that.", exp)
-        self.assertEqual(status, "continue")
+        failure, matcher = await self._match(
+            exp, "Let me check on that.", "It's 75 and sunny.", judge=judge
+        )
+        self.assertIsNone(failure)
+        self.assertEqual(judge.calls, ["describes the weather"] * 2)
+        self.assertEqual(matcher.last_match_text, "Let me check on that. It's 75 and sunny.")
 
     async def test_eval_empty_aggregate_skips_judge(self):
-        s = _matcher()
-        judge = _FakeJudge([])  # would IndexError if the judge were called
-        s._judge = judge
+        judge = _FakeJudge(["yes"])
         exp = EvalExpectation(event="llm_response", eval="describes the weather")
-        status, _ = await s._evaluate_aggregate("   ", exp)
-        self.assertEqual(status, "continue")
-        self.assertEqual(judge.calls, [])
+        failure, matcher = await self._match(exp, "   ", "It's 75 and sunny.", judge=judge)
+        self.assertIsNone(failure)
+        self.assertEqual(judge.calls, ["describes the weather"])
+        self.assertIn("It's 75 and sunny.", matcher.last_match_text)
 
 
 class TestRequiredReportLevel(unittest.TestCase):
@@ -1759,49 +1803,65 @@ class TestNeedsBotImages(unittest.TestCase):
         self.assertTrue(self._needs(EvalExpectation(event="image")))
 
 
-class TestConnectURL(unittest.TestCase):
+async def _run_against_fake_bot(build) -> tuple[EvalScriptResult, "_FakeRTVIServer"]:
+    """Run the session ``build`` makes for a fake bot's URL; return its result and the bot."""
+    server = _FakeRTVIServer(_free_port())
+    await server.start()
+    try:
+        result = await build(server.url).run()
+    finally:
+        await server.stop()
+    return result, server
+
+
+class TestConnectURL(unittest.IsolatedAsyncioTestCase):
     """The harness signals skip-TTS via the connect URL in text mode."""
 
-    def _url(self, bot_audio: bool, base: str = "ws://localhost:7860") -> str:
-        scenario = EvalScriptScenario(name="t", turns=[], bot_audio=bot_audio)
-        return _client(scenario, bot_url=base)._connect_url()
+    async def _path(self, scenario: EvalScriptScenario, query: str = "") -> str:
+        """The path and query the session connected to the bot with."""
+        _, server = await _run_against_fake_bot(
+            lambda url: EvalScriptSession(scenario, url + query)
+        )
+        return server.paths[0]
 
-    def test_text_mode_adds_skip_tts(self):
-        self.assertEqual(self._url(bot_audio=False), "ws://localhost:7860?skip_tts=true")
+    async def _bare_path(self, bot_audio: bool, query: str = "") -> str:
+        return await self._path(EvalScriptScenario(name="t", turns=[], bot_audio=bot_audio), query)
 
-    def test_audio_mode_is_plain(self):
-        self.assertEqual(self._url(bot_audio=True), "ws://localhost:7860")
+    async def test_text_mode_adds_skip_tts(self):
+        self.assertEqual(await self._bare_path(bot_audio=False), "/?skip_tts=true")
 
-    def test_appends_to_existing_query(self):
+    async def test_audio_mode_is_plain(self):
+        self.assertEqual(await self._bare_path(bot_audio=True), "/")
+
+    async def test_appends_to_existing_query(self):
         self.assertEqual(
-            self._url(bot_audio=False, base="ws://localhost:7860?x=1"),
-            "ws://localhost:7860?x=1&skip_tts=true",
+            await self._bare_path(bot_audio=False, query="/?x=1"), "/?x=1&skip_tts=true"
         )
 
-    def test_response_adds_capture_audio(self):
+    async def test_response_adds_capture_audio(self):
         scenario = EvalScriptScenario(
             name="t",
             bot_audio=True,
             turns=[EvalScriptTurn(user="x", expect=[EvalExpectation(event="response", eval="ok")])],
         )
-        url = _client(scenario, bot_url="ws://localhost:7860")._connect_url()
-        self.assertIn("capture_bot_audio=true", url)
-        self.assertNotIn("skip_tts", url)  # audio mode, so no skip
+        path = await self._path(scenario)
+        self.assertIn("capture_bot_audio=true", path)
+        self.assertNotIn("skip_tts", path)  # audio mode, so no skip
 
-    def test_image_expectation_adds_capture_images(self):
+    async def test_image_expectation_adds_capture_images(self):
         scenario = EvalScriptScenario(
-            name="t", turns=[EvalScriptTurn(user=None, expect=[EvalExpectation(event="image")])]
+            name="t",
+            turns=[
+                EvalScriptTurn(user=None, expect=[EvalExpectation(event="image", within_ms=100)])
+            ],
         )
-        url = _client(scenario, bot_url="ws://localhost:7860")._connect_url()
-        self.assertIn("capture_bot_images=true", url)
+        self.assertIn("capture_bot_images=true", await self._path(scenario))
 
-    def test_skip_tts_flag_in_text_mode(self):
+    async def test_skip_tts_flag_in_text_mode(self):
         # Text-mode scenarios silence the bot (skip_tts before any greeting);
         # audio-mode scenarios let it speak.
-        text = EvalScriptScenario(name="t", turns=[], bot_audio=False)
-        self.assertIn("skip_tts=true", _client(text, bot_url="ws://localhost:7860")._connect_url())
-        audio = EvalScriptScenario(name="t", turns=[], bot_audio=True)
-        self.assertNotIn("skip_tts", _client(audio, bot_url="ws://localhost:7860")._connect_url())
+        self.assertIn("skip_tts=true", await self._bare_path(bot_audio=False))
+        self.assertNotIn("skip_tts", await self._bare_path(bot_audio=True))
 
 
 class TestResponseTranscriptionSkip(unittest.IsolatedAsyncioTestCase):
@@ -1831,11 +1891,23 @@ class TestResponseTranscriptionSkip(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(judge.closed)
 
 
+def _match_event(event: dict, exp: EvalExpectation) -> EvalAssertionFailure | None:
+    """Match ``exp`` against the bot sending only ``event``, within 100 ms."""
+
+    async def match():
+        stream = _stream()
+        await stream.append(event)
+        matcher = ExpectationMatcher(stream=stream, judge=None, trace=EvalTrace())
+        return await matcher.match(exp, time.monotonic(), 100, 0, 0)
+
+    return asyncio.run(match())
+
+
 class TestTextContainsResolution(unittest.TestCase):
     """text_contains resolves against whichever event carries the text."""
 
     def _check(self, event: dict, exp: EvalExpectation):
-        return _matcher()._check_payload(event, exp, 0, 0)
+        return _match_event(event, exp)
 
     def test_on_one_event_text(self):
         exp = EvalExpectation(event="llm_response", text_contains="Paris")
@@ -1885,7 +1957,7 @@ class TestMarkerCheck(unittest.TestCase):
 
     def _check(self, kind: str | None, exp: EvalExpectation):
         event = {"type": "llm_marker", "text": "?", "kind": kind}
-        return _matcher()._check_payload(event, exp, 0, 0)
+        return _match_event(event, exp)
 
     def test_exact_kind(self):
         exp = EvalExpectation(event="llm_marker", marker="complete")
@@ -1918,7 +1990,7 @@ class TestMarkerFormatChecks(unittest.TestCase):
             "raw": raw,
             "markers": ["●", "◐", "○"],
         }
-        return _matcher()._check_payload(event, EvalExpectation(event="llm_marker", **fields), 0, 0)
+        return _match_event(event, EvalExpectation(event="llm_marker", **fields))
 
     def test_no_format_fields_means_no_check(self):
         self.assertIsNone(self._check("Hi ● there ○"))
@@ -2336,14 +2408,24 @@ class TestAudioFileSender(unittest.IsolatedAsyncioTestCase):
     async def test_pauses_are_silence_between_the_spoken_parts(self):
         from pipecat.frames.frames import TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame
 
-        class _Voice:
-            sample_rate = 16000
+        class _Voice(CachingTTSService):
+            def __init__(self):
+                super().__init__(_FailingTTS(), cache_key="voice", use_cache=False)
+
+            @property
+            def sample_rate(self) -> int:
+                return 16000
 
             async def synthesize(self, text):
                 return b"\x01\x00" * len(text)
 
-        s = _client(bot_audio=True)
-        s._user_tts = _Voice()
+        s = EvalClient(
+            "ws://localhost:0",
+            params=EvalClientParams(bot_audio=True),
+            stream=_stream(bot_audio=True),
+            trace=EvalTrace(),
+            user_tts=_Voice(),
+        )
         injected = _capture_injected(s)
         await s.say_with_pauses(["Hi", 250, "there"])
 
@@ -2453,6 +2535,8 @@ class _FakeRTVIServer:
     def __init__(self, port: int):
         self.port = port
         self.received: list[dict] = []
+        # The path of each connection, its query string with it.
+        self.paths: list[str] = []
         self.script: dict[str, list[str]] = {}
         # Sent right after bot-ready, like a bot that greets on connect.
         self.greeting: list[str] = []
@@ -2465,6 +2549,7 @@ class _FakeRTVIServer:
         self.script[content] = list(messages)
 
     async def _handler(self, ws):
+        self.paths.append(ws.request.path)
         speaking = False
         async for raw in ws:
             msg = json.loads(raw)
@@ -3545,12 +3630,15 @@ class TestProgressEvent(unittest.IsolatedAsyncioTestCase):
 
 class TestSessionTeardown(unittest.IsolatedAsyncioTestCase):
     async def test_stop_ends_the_bots_session(self):
-        client = _client()
-        client._send_cancel = AsyncMock()
+        scenario = EvalScriptScenario(name="t", turns=[])
+        _, server = await _run_against_fake_bot(lambda url: EvalScriptSession(scenario, url))
 
-        await client.stop()
-
-        client._send_cancel.assert_awaited_once()
+        cancels = [
+            m
+            for m in server.received
+            if m.get("type") == "client-message" and m["data"]["t"] == EVAL_CANCEL_MESSAGE_TYPE
+        ]
+        self.assertEqual(len(cancels), 1)
 
 
 class TestDeprecatedTeardownParams(unittest.TestCase):
@@ -3999,10 +4087,15 @@ class TestSessionFromScenario(unittest.TestCase):
 
     def test_params_reach_the_driver_and_the_client(self):
         with self.assertWarns(DeprecationWarning):
-            params = EvalSessionParams(default_timeout_ms=1234, trigger_disconnect=True)
-        session = EvalSession.from_scenario(self._script(), "ws://localhost:0", params=params)
-        self.assertEqual(session._driver._default_timeout_ms, 1234)
-        self.assertIn("trigger_disconnect=true", session._client._connect_url())
+            params = EvalSessionParams(default_timeout_ms=300, trigger_disconnect=True)
+        result, server = asyncio.run(
+            _run_against_fake_bot(
+                lambda url: EvalSession.from_scenario(self._script(), url, params=params)
+            )
+        )
+        # The bot never answers, so the turn fails once the default timeout is up.
+        self.assertIn("within 300ms", result.failures[0].reason)
+        self.assertIn("trigger_disconnect=true", server.paths[0])
 
     def test_deprecated_knobs_fold_into_params(self):
         # A knob passed by its old name wins over the params field of the same

@@ -34,20 +34,61 @@ from pipecat.flows.types import (
     flows_tool_options,
 )
 from pipecat.frames.frames import (
+    LLMContextFrame,
     LLMMessagesAppendFrame,
     LLMMessagesUpdateFrame,
     LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
 )
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.frames import RTVIFlowNodeEnteredFrame
-from pipecat.services.llm_service import FunctionCallParams
+from pipecat.services.llm_service import (
+    FunctionCallFromLLM,
+    FunctionCallParams,
+    FunctionCallRegistryItem,
+    LLMService,
+)
 from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.flows_test_helpers import (
     assert_tts_speak_frames_queued,
     get_advertised_tool_handlers,
     get_advertised_tools,
     make_mock_worker,
 )
+from tests.frame_processor_helpers import frame_processor_setup
+
+
+class ToolsLLMService(LLMService):
+    """An LLM service that is handed tool sets and shows how it would run a call."""
+
+    async def advertise(self, tools):
+        """Advertise ``tools`` in a context frame, as every inference does."""
+        await self.process_frame(
+            LLMContextFrame(context=LLMContext(tools=tools)), FrameDirection.DOWNSTREAM
+        )
+
+    async def registration(self, function_name: str) -> FunctionCallRegistryItem:
+        """The registry item a call to ``function_name`` runs with.
+
+        Starts the call, reads it from the calls in flight and cancels it
+        before its handler runs.
+        """
+        await self.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name=function_name,
+                    tool_call_id="probe",
+                    arguments={},
+                    context=LLMContext(),
+                )
+            ]
+        )
+        [call] = self.running_function_calls()
+        await self.cancel_function_calls()
+        return call.registry_item
 
 
 class TestFlowManager(unittest.IsolatedAsyncioTestCase):
@@ -98,6 +139,52 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         }
+
+    async def invoke(self, name: str, arguments: dict | None = None):
+        """Call an advertised tool the way the LLM service would.
+
+        Returns the result and the result properties the tool reported.
+        """
+        handler = get_advertised_tool_handlers(self.mock_worker)[name]
+        results = []
+
+        async def result_callback(result, *, properties=None):
+            results.append((result, properties))
+
+        await handler(
+            FunctionCallParams(
+                function_name=name,
+                tool_call_id="id",
+                arguments=arguments or {},
+                llm=None,
+                pipeline_worker=self.mock_worker,
+                context=None,
+                result_callback=result_callback,
+            )
+        )
+        return results[0]
+
+    async def call_function(self, flow_manager, handler, arguments: dict | None = None):
+        """Set a node whose one function runs ``handler``, then call it.
+
+        Returns the result the function reported.
+        """
+        await flow_manager.set_node_from_config(
+            {
+                "task_messages": [],
+                "functions": [
+                    FlowsFunctionSchema(
+                        name="probe",
+                        description="Probe",
+                        properties={},
+                        required=[],
+                        handler=handler,
+                    )
+                ],
+            }
+        )
+        result, _ = await self.invoke("probe", arguments)
+        return result
 
     async def test_worker_and_task_arguments(self):
         """Test the worker argument and the deprecated task argument."""
@@ -170,7 +257,7 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         await flow_manager.set_node_from_config(test_node)
 
         self.assertFalse(mock_function.called)  # Shouldn't be called until function is used
-        self.assertEqual(flow_manager._current_node, "test")
+        self.assertEqual(flow_manager.current_node, "test")
 
     async def test_function_schema_metadata(self):
         """Metadata is the schema's last field and stays out of the LLM's schema."""
@@ -258,8 +345,8 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         valid_config = {"name": "test", "task_messages": []}
         await flow_manager.set_node_from_config(valid_config)
 
-        self.assertEqual(flow_manager._current_node, "test")
-        self.assertEqual(flow_manager._current_functions, set())
+        self.assertEqual(flow_manager.current_node, "test")
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
 
     async def test_function_registration(self):
         """Test that a node's functions are advertised with a handler for auto-registration."""
@@ -328,7 +415,6 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
 
         # Initialize normally
         await flow_manager.initialize()
-        self.assertTrue(flow_manager._initialized)
 
         # Test node setting error
         self.mock_worker.queue_frames.side_effect = Exception("Queue error")
@@ -336,7 +422,9 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
             await flow_manager.set_node_from_config(self.sample_node)
 
         # Verify flow manager remains initialized despite error
-        self.assertTrue(flow_manager._initialized)
+        self.mock_worker.queue_frames.side_effect = None
+        await flow_manager.set_node_from_config({"name": "after_error", "task_messages": []})
+        self.assertEqual(flow_manager.current_node, "after_error")
 
     async def test_state_management(self):
         """Test state management across nodes."""
@@ -384,10 +472,9 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
 
         await flow_manager.set_node_from_config(node_config)
 
-        # Verify all functions were advertised (each carrying a handler) and tracked
+        # Verify all functions were advertised, each carrying a handler
         handlers = get_advertised_tool_handlers(self.mock_worker)
         self.assertEqual(set(handlers), {"func_0", "func_1", "func_2"})
-        self.assertEqual(len(flow_manager._current_functions), 3)
 
     async def test_advertised_handlers_register_with_node_call_options(self):
         """Advertised handlers register with each tool's resolved call options.
@@ -441,23 +528,28 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
             }
         )
 
-        # Register the advertised tools the way the LLM service does on inference.
-        self.mock_llm._sync_registered_tool_handlers(get_advertised_tools(self.mock_worker))
+        # Advertise the tools to an LLM service, which registers their handlers.
+        llm = ToolsLLMService()
+        await llm.setup(frame_processor_setup(TaskManager()))
+        try:
+            await llm.advertise(get_advertised_tools(self.mock_worker))
 
-        # FlowsFunctionSchema default: Flows' False default survives (not the service's True).
-        defaults = self.mock_llm._functions["defaults"]
-        self.assertFalse(defaults.cancel_on_interruption)
-        self.assertIsNone(defaults.timeout_secs)
+            # FlowsFunctionSchema default: Flows' False default survives (not the service's True).
+            defaults = await llm.registration("defaults")
+            self.assertFalse(defaults.cancel_on_interruption)
+            self.assertIsNone(defaults.timeout_secs)
 
-        # FlowsFunctionSchema explicit overrides are honored.
-        overrides = self.mock_llm._functions["overrides"]
-        self.assertTrue(overrides.cancel_on_interruption)
-        self.assertEqual(overrides.timeout_secs, 12.5)
+            # FlowsFunctionSchema explicit overrides are honored.
+            overrides = await llm.registration("overrides")
+            self.assertTrue(overrides.cancel_on_interruption)
+            self.assertEqual(overrides.timeout_secs, 12.5)
 
-        # A direct function's @flows_tool_options values are honored.
-        direct = self.mock_llm._functions["direct_tool"]
-        self.assertTrue(direct.cancel_on_interruption)
-        self.assertEqual(direct.timeout_secs, 7)
+            # A direct function's @flows_tool_options values are honored.
+            direct = await llm.registration("direct_tool")
+            self.assertTrue(direct.cancel_on_interruption)
+            self.assertEqual(direct.timeout_secs, 7)
+        finally:
+            await llm.cleanup()
 
     async def test_redeclared_function_rebinds_new_handler(self):
         """Regression: redeclaring a function in a new node must bind the new handler.
@@ -563,11 +655,17 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
             context_aggregator=self.mock_context_aggregator,
         )
 
-        async def custom_action(action):
-            pass
+        calls = []
+
+        async def custom_action(action, flow_manager):
+            calls.append(action["type"])
 
         flow_manager.register_action("custom", custom_action)
-        self.assertIn("custom", flow_manager._action_manager._action_handlers)
+        await flow_manager.initialize()
+        await flow_manager.set_node_from_config(
+            {"task_messages": [], "pre_actions": [{"type": "custom"}]}
+        )
+        self.assertEqual(calls, ["custom"])
 
     async def test_call_handler_variations(self):
         """Test different handler signature variations."""
@@ -582,14 +680,14 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         async def handler_with_args(args):
             return {"status": "success", "args": args}
 
-        result = await flow_manager._call_handler(handler_with_args, {"test": "value"})
+        result = await self.call_function(flow_manager, handler_with_args, {"test": "value"})
         self.assertEqual(result["args"]["test"], "value")
 
         # Test handler without args
         async def handler_no_args():
             return {"status": "success"}
 
-        result = await flow_manager._call_handler(handler_no_args, {})
+        result = await self.call_function(flow_manager, handler_no_args, {})
         self.assertEqual(result["status"], "success")
 
         # Test handler with FlowManager parameter (2+ parameters)
@@ -601,7 +699,9 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
                 "args": args,
             }
 
-        result = await flow_manager._call_handler(handler_with_flow_manager, {"test": "value"})
+        result = await self.call_function(
+            flow_manager, handler_with_flow_manager, {"test": "value"}
+        )
         self.assertEqual(result["status"], "success")
         self.assertTrue(result["has_flow_manager"])
         self.assertIs(result["flow_manager"], flow_manager)  # Verify it's the same instance
@@ -642,16 +742,16 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         test_instance = TestHandlerClass()
 
         # Test instance method (1 parameter after self)
-        result = await flow_manager._call_handler(
-            test_instance.instance_method_handler, {"test": "value"}
+        result = await self.call_function(
+            flow_manager, test_instance.instance_method_handler, {"test": "value"}
         )
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["instance_data"], "test_instance")
         self.assertEqual(result["args"]["test"], "value")
 
         # Test instance method with FlowManager (2+ parameters after self)
-        result = await flow_manager._call_handler(
-            test_instance.instance_method_with_flow_manager, {"test": "value"}
+        result = await self.call_function(
+            flow_manager, test_instance.instance_method_with_flow_manager, {"test": "value"}
         )
         self.assertEqual(result["status"], "success")
         self.assertTrue(result["has_flow_manager"])
@@ -660,16 +760,16 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["args"]["test"], "value")
 
         # Test classmethod (1 parameter after cls)
-        result = await flow_manager._call_handler(
-            TestHandlerClass.class_method_handler, {"test": "value"}
+        result = await self.call_function(
+            flow_manager, TestHandlerClass.class_method_handler, {"test": "value"}
         )
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["class_data"], "test_class")
         self.assertEqual(result["args"]["test"], "value")
 
         # Test classmethod with FlowManager (2+ parameters after cls)
-        result = await flow_manager._call_handler(
-            TestHandlerClass.class_method_with_flow_manager, {"test": "value"}
+        result = await self.call_function(
+            flow_manager, TestHandlerClass.class_method_with_flow_manager, {"test": "value"}
         )
         self.assertEqual(result["status"], "success")
         self.assertTrue(result["has_flow_manager"])
@@ -686,33 +786,13 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         )
         await flow_manager.initialize()
 
-        async def error_handler(args):
+        async def error_handler(args, flow_manager):
             raise ValueError("Test error")
 
-        transition_func = await flow_manager._create_transition_func("test", error_handler)
-
-        # Mock result callback
-        callback_called = False
-
-        async def result_callback(result):
-            nonlocal callback_called
-            callback_called = True
-            self.assertIn("error", result)
-            self.assertEqual(result["status"], "error")
-            self.assertIn("Test error", result["error"])
-
-        # The transition function should catch the error and pass it to the callback
-        params = FunctionCallParams(
-            function_name="test",
-            tool_call_id="id",
-            arguments={},
-            llm=None,
-            pipeline_worker=self.mock_worker,
-            context=None,
-            result_callback=result_callback,
-        )
-        await transition_func(params)
-        self.assertTrue(callback_called, "Result callback was not called")
+        # The function catches the error and reports it as its result
+        result = await self.call_function(flow_manager, error_handler)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("Test error", result["error"])
 
     async def test_transition_in_yaml_rejected_outside_a_configured_flow(self):
         """A node built in Python has nothing to decide a deferred transition."""
@@ -726,26 +806,10 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         async def defers(args, flow_manager):
             return {"ok": True}, TRANSITION_IN_YAML
 
-        transition_func = await flow_manager._create_transition_func("defers", defers)
-        results = []
-
-        async def result_callback(result, *, properties=None):
-            results.append(result)
-
-        await transition_func(
-            FunctionCallParams(
-                function_name="defers",
-                tool_call_id="id",
-                arguments={},
-                llm=None,
-                pipeline_worker=self.mock_worker,
-                context=None,
-                result_callback=result_callback,
-            )
-        )
-        self.assertEqual(results[0]["status"], "error")
-        self.assertIn("TRANSITION_IN_YAML", results[0]["error"])
-        self.assertIn("not built from a flow config", results[0]["error"])
+        result = await self.call_function(flow_manager, defers)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("TRANSITION_IN_YAML", result["error"])
+        self.assertIn("not built from a flow config", result["error"])
 
     async def test_node_validation_edge_cases(self):
         """Test edge cases in node validation."""
@@ -796,11 +860,12 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
             await flow_manager.set_node_from_config(node_config)
 
         # Verify error handling for pre and post actions separately
-        with self.assertRaises(FlowError):
-            await flow_manager._execute_actions(pre_actions=[{"type": "invalid_action"}])
-
-        with self.assertRaises(FlowError):
-            await flow_manager._execute_actions(post_actions=[{"type": "invalid_action"}])
+        for key in ("pre_actions", "post_actions"):
+            with self.subTest(key=key):
+                with self.assertRaises(FlowError):
+                    await flow_manager.set_node_from_config(
+                        {"task_messages": [], key: [{"type": "invalid_action"}]}
+                    )
 
     async def test_update_llm_context_error_handling(self):
         """Test error handling in LLM context updates."""
@@ -812,15 +877,13 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         await flow_manager.initialize()
 
         # Mock worker to raise error on queue_frames
-        flow_manager._worker.queue_frames.side_effect = Exception("Queue error")
+        self.mock_worker.queue_frames.side_effect = Exception("Queue error")
 
-        with self.assertRaises(FlowError):
-            await flow_manager._update_llm_context(
-                role_message=None,
-                role_messages=None,
-                task_messages=[{"role": "developer", "content": "Test"}],
-                functions=[],
+        with self.assertRaises(FlowError) as context:
+            await flow_manager.set_node_from_config(
+                {"task_messages": [{"role": "developer", "content": "Test"}]}
             )
+        self.assertIn("Context update failed: Queue error", str(context.exception))
 
     async def test_function_declarations_processing(self):
         """Test processing of function declarations format."""
@@ -858,9 +921,8 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         # Set node and verify function registration
         await flow_manager.set_node_from_config(node_config)
 
-        # Verify both functions were registered
-        self.assertIn("test1", flow_manager._current_functions)
-        self.assertIn("test2", flow_manager._current_functions)
+        # Verify both functions were advertised
+        self.assertEqual(set(get_advertised_tool_handlers(self.mock_worker)), {"test1", "test2"})
 
     async def test_role_message_inheritance(self):
         """Test that role_message is sent as LLMUpdateSettingsFrame."""
@@ -1161,9 +1223,8 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(properties)
         self.assertFalse(properties.run_llm)
         self.assertIsNone(properties.on_context_updated)
-        # Unlike an edge function, NO_RESPONSE schedules no transition and
-        # writes nothing to the (possibly shared) context.
-        self.assertIsNone(flow_manager._pending_transition)
+        # Unlike an edge function, NO_RESPONSE writes nothing to the (possibly
+        # shared) context.
         self.mock_worker.queue_frames.assert_not_called()
 
     @patch("pipecat.flows.manager.LLMRunFrame")
@@ -1211,23 +1272,22 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_current_context(self):
         """Test getting current conversation context."""
+        messages = [{"role": "developer", "content": "Test message"}]
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=LLMContextAggregatorPair(LLMContext(messages)),
         )
         await flow_manager.initialize()
 
-        # Mock the context messages
-        mock_messages = [{"role": "developer", "content": "Test message"}]
-        self.mock_context_aggregator.user()._context.get_messages.return_value = mock_messages
-
         # Test getting context
         context = flow_manager.get_current_context()
-        self.assertEqual(context, mock_messages)
+        self.assertEqual(context, messages)
 
         # Test error when context aggregator is not available
-        flow_manager._context_aggregator = None
+        flow_manager = FlowManager(
+            worker=self.mock_worker, llm=self.mock_llm, context_aggregator=None
+        )
         with self.assertRaises(FlowError) as context:
             flow_manager.get_current_context()
         self.assertIn("No context aggregator available", str(context.exception))
@@ -1250,7 +1310,7 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
             correct_flow_manager = flow_mgr is flow_manager
             return {"status": "success", "args_received": args, "has_flow_manager": True}
 
-        result = await flow_manager._call_handler(modern_handler, {"test": "value"})
+        result = await self.call_function(flow_manager, modern_handler, {"test": "value"})
 
         self.assertTrue(handler_called)
         self.assertTrue(correct_flow_manager)
@@ -1274,8 +1334,8 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         # Set node and verify it works without error
         await flow_manager.set_node_from_config(node_config)
 
-        # Verify current_functions is empty set
-        self.assertEqual(flow_manager._current_functions, set())
+        # Verify no functions are advertised
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
 
         # Verify LLM tools were still set (with empty or placeholder functions)
         tools_frames_call = [
@@ -1303,8 +1363,8 @@ class TestFlowManager(unittest.IsolatedAsyncioTestCase):
         # Set node and verify it works without error
         await flow_manager.set_node_from_config(node_config)
 
-        # Verify current_functions is empty set
-        self.assertEqual(flow_manager._current_functions, set())
+        # Verify no functions are advertised
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
 
         # Verify LLM tools were still set (with empty or placeholder functions)
         tools_frames_call = [
