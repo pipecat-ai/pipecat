@@ -19,8 +19,9 @@ flags, in every file under ``tests/``:
   ``"pipecat.services.foo.FooService._connect"``;
 - a private name or module imported from ``pipecat``.
 
-A name the test file defines itself, as a function, class, variable or an
-attribute it sets on ``self`` or ``cls``, belongs to the test and isn't flagged.
+This holds for the test's own fakes too: a member the test reads from outside
+the fake has a public name, since the check can't tell a fake's ``_x`` from a
+Pipecat object's.
 
 Existing accesses are listed in ``scripts/test-private-access-baseline.txt``, as
 a count per file and name. The check fails when a file uses a private name more
@@ -47,24 +48,6 @@ NAMED_ATTRIBUTE_CALLS = {"object", "setattr", "getattr", "hasattr", "delattr"}
 def is_private(name: str) -> bool:
     """Whether a name has a single leading underscore (a dunder name is public)."""
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
-
-
-def local_names(tree: ast.Module) -> set[str]:
-    """The names a test file defines itself."""
-    names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            names.add(node.id)
-        elif (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.ctx, ast.Store)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in ("self", "cls")
-        ):
-            names.add(node.attr)
-    return names
 
 
 def is_own(node: ast.expr) -> bool:
@@ -97,17 +80,16 @@ def call_name(call: ast.Call) -> str | None:
 
 def private_accesses(tree: ast.Module) -> list[tuple[int, str]]:
     """The line and private name of every access the rule flags in a test file."""
-    own = local_names(tree)
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
-            if is_private(node.attr) and not is_own(node.value) and node.attr not in own:
+            if is_private(node.attr) and not is_own(node.value):
                 found.append((node.lineno, node.attr))
         elif isinstance(node, ast.Call):
             name = call_name(node)
             if name in NAMED_ATTRIBUTE_CALLS:
                 attr = string_argument(node, 1)
-                if attr and is_private(attr) and attr not in own:
+                if attr and is_private(attr):
                     found.append((node.lineno, attr))
             elif name == "patch":
                 target = string_argument(node, 0)
