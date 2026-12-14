@@ -7,16 +7,29 @@
 """Tests for the eval suite's manifest parsing, per-run log capture, and run updates."""
 
 import asyncio
+import contextlib
+import dataclasses
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import warnings
 from pathlib import Path
+from unittest.mock import patch
 
 from loguru import logger
 
+from pipecat.evals.results import (
+    EvalExpectationResult,
+    EvalScriptResult,
+    EvalScriptTurnResult,
+    EvalSimulationMetricScore,
+    EvalSimulationResult,
+    EvalSimulationTurnVerdict,
+)
+from pipecat.evals.scenario import EvalKind
 from pipecat.evals.suite import (
     DEFAULT_CONCURRENCY,
     DEFAULT_SPAWN,
@@ -25,6 +38,119 @@ from pipecat.evals.suite import (
     EvalSuite,
     capture_pipeline_logs,
 )
+
+
+class _FakeBot:
+    """A spawned bot that runs until the suite stops it."""
+
+    def __init__(self):
+        self.returncode: int | None = None
+        self._stopped = asyncio.Event()
+
+    def terminate(self):
+        self._stop(-15)
+
+    def kill(self):
+        self._stop(-9)
+
+    async def wait(self) -> int | None:
+        await self._stopped.wait()
+        return self.returncode
+
+    def _stop(self, returncode: int):
+        if self.returncode is None:
+            self.returncode = returncode
+        self._stopped.set()
+
+
+class _FakeWorker:
+    """A harness worker that writes back its run's result after a while."""
+
+    def __init__(self, config: dict, processes: "_SuiteProcesses"):
+        self.returncode: int | None = None
+        self._config = config
+        self._processes = processes
+
+    def kill(self):
+        self.returncode = -9
+
+    async def wait(self) -> int | None:
+        if self.returncode is None:
+            await self._processes.before_result()
+            result = self._processes.results.get(
+                self._config["scenario_name"],
+                dataclasses.asdict(
+                    EvalScriptResult(scenario_name=self._config["scenario_name"], passed=True)
+                ),
+            )
+            Path(self._config["result_path"]).write_text(json.dumps(result), encoding="utf-8")
+            self.returncode = 0
+        return self.returncode
+
+
+class _SuiteProcesses:
+    """Stands in for the processes an :class:`EvalSuite` spawns while :meth:`patched`.
+
+    Each harness worker waits ``hold`` seconds, then writes back the result
+    given for its scenario, or a passing one. A bot is a stand-in that runs
+    until the suite stops it, or with ``real_bots`` the manifest's own spawn
+    command, whose exit the workers wait for when ``wait_for_bots`` is set.
+    """
+
+    def __init__(
+        self,
+        *,
+        hold: float = 0.0,
+        results: dict[str, dict] | None = None,
+        real_bots: bool = False,
+        wait_for_bots: bool = False,
+    ):
+        self.hold = hold
+        self.results = results or {}
+        self.real_bots = real_bots
+        self.wait_for_bots = wait_for_bots
+        self.bots: list = []
+        self._spawn_process = asyncio.create_subprocess_exec
+
+    @contextlib.contextmanager
+    def patched(self):
+        with patch.object(asyncio, "create_subprocess_exec", new=self.spawn):
+            yield self
+
+    async def spawn(self, *argv, **kwargs):
+        # The harness worker runs as a module; a bot runs from its file.
+        if argv[1] == "-m":
+            return _FakeWorker(json.loads(Path(argv[-1]).read_text()), self)
+        bot = await self._spawn_process(*argv, **kwargs) if self.real_bots else _FakeBot()
+        self.bots.append(bot)
+        return bot
+
+    async def before_result(self):
+        await asyncio.sleep(self.hold)
+        if self.wait_for_bots:
+            await asyncio.gather(*(bot.wait() for bot in self.bots))
+
+
+def _manifest(runs: list[EvalRun], *, concurrency: int = 1, repeat: int = 1) -> EvalManifest:
+    return EvalManifest(
+        runs=runs,
+        spawn=DEFAULT_SPAWN,
+        python=sys.executable,
+        concurrency=concurrency,
+        repeat=repeat,
+        base_port=7900,
+        runs_dir=None,
+        record=False,
+        cache_dir=None,
+    )
+
+
+def _restore_logger():
+    # EvalSuite.run() drops every log sink to keep stdout clean for its caller;
+    # put loguru's default back so the rest of the session still logs.
+    logger.remove()
+    logger.add(sys.stderr)
+
 
 MANIFEST = """
 bots_dir: bots
@@ -275,52 +401,51 @@ class TestBotConcurrency(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.logs_dir = Path(self._tmp.name)
+        (self.logs_dir / "s.yaml").write_text("name: s\n")
 
     def tearDown(self):
         self._tmp.cleanup()
-        logger.remove()
-        logger.add(sys.stderr)
+        _restore_logger()
 
     def _suite(self, runs: list[EvalRun], concurrency: int, repeat: int = 1) -> EvalSuite:
-        return EvalSuite(
-            EvalManifest(
-                runs=runs,
-                spawn=DEFAULT_SPAWN,
-                python=sys.executable,
-                concurrency=concurrency,
-                repeat=repeat,
-                base_port=7900,
-                runs_dir=None,
-                record=False,
-                cache_dir=None,
-            )
-        )
+        for run in runs:
+            assert run.bot_path is not None
+            run.bot_path.touch()
+        return EvalSuite(_manifest(runs, concurrency=concurrency, repeat=repeat))
 
-    def _count_overlap(self, suite: EvalSuite, hold: float = 0.05, key=lambda run: run.bot) -> dict:
-        """Stand in for the bot and the harness, recording the most runs held at once per ``key`` (the bot) and in all."""
+    async def _run(self, suite: EvalSuite, hold: float = 0.05):
+        with _SuiteProcesses(hold=hold).patched():
+            await suite.run(self.logs_dir)
+
+    @staticmethod
+    def _count_overlap(suite: EvalSuite, key=lambda run: run.bot) -> dict:
+        """Record the most runs going at once per ``key`` (the bot) and in all."""
         active: dict = {}
         peak: dict = {"total": 0}
 
-        async def spawn(run, port, files):
+        @suite.event_handler("on_update")
+        async def on_update(suite, run):
             k = key(run)
-            active[k] = active.get(k, 0) + 1
-            peak[k] = max(peak.get(k, 0), active[k])
-            peak["total"] = max(peak["total"], sum(active.values()))
-            await asyncio.sleep(hold)
-            active[k] -= 1
-            return None
+            if run.status == "running":
+                active[k] = active.get(k, 0) + 1
+                peak[k] = max(peak.get(k, 0), active[k])
+                peak["total"] = max(peak["total"], sum(active.values()))
+            elif run.status == "done":
+                active[k] -= 1
 
-        async def harness(run, port, files, *, debug, params):
-            return None
-
-        async def finish(run, files, bot, worker, results_path, logs_dir, record_dir):
-            run.status = "done"
-
-        suite._missing_file = lambda run: None
-        suite._spawn_bot = spawn
-        suite._run_harness = harness
-        suite._finish = finish
         return peak
+
+    @staticmethod
+    def _record_starts(suite: EvalSuite, describe) -> list:
+        """Record each run as it starts, as ``describe`` gives it."""
+        started = []
+
+        @suite.event_handler("on_update")
+        async def on_update(suite, run):
+            if run.status == "running":
+                started.append(describe(run))
+
+        return started
 
     def _runs(self, bots: dict[str, int], **kwargs) -> list[EvalRun]:
         return [
@@ -336,12 +461,26 @@ class TestBotConcurrency(unittest.IsolatedAsyncioTestCase):
             for i in range(count)
         ]
 
+    def _entry_run(
+        self, label: str, scenario: str, entry: int, attempt: int = 1, concurrency=None
+    ) -> EvalRun:
+        return EvalRun(
+            bot="bot.py",
+            name=label,
+            scenario=scenario,
+            bot_path=self.logs_dir / "bot.py",
+            scenario_path=self.logs_dir / "s.yaml",
+            entry=entry,
+            attempt=attempt,
+            concurrency=concurrency,
+        )
+
     async def test_one_entry_fills_every_slot(self):
         runs = self._runs({"a.py": 10})
         suite = self._suite(runs, concurrency=4)
         peak = self._count_overlap(suite)
 
-        await suite.run(self.logs_dir)
+        await self._run(suite)
 
         self.assertEqual(peak["a.py"], 4)
         self.assertEqual([r.status for r in runs], ["done"] * 10)
@@ -351,11 +490,24 @@ class TestBotConcurrency(unittest.IsolatedAsyncioTestCase):
         suite = self._suite(runs, concurrency=4)
         peak = self._count_overlap(suite)
 
-        await suite.run(self.logs_dir)
+        await self._run(suite)
 
         self.assertEqual(peak["capped.py"], 1)
         self.assertEqual(peak["total"], 4)
         self.assertEqual([r.status for r in runs], ["done"] * 6)
+
+    async def test_each_entry_has_its_own_cap_and_none_without_one(self):
+        runs = [
+            self._entry_run(label, f"s{i}", entry, concurrency=cap)
+            for entry, (label, cap) in enumerate((("a", 3), ("b", 2), ("c", None)))
+            for i in range(5)
+        ]
+        suite = self._suite(runs, concurrency=15)
+        peak = self._count_overlap(suite, key=lambda run: run.entry)
+
+        await self._run(suite)
+
+        self.assertEqual((peak[0], peak[1], peak[2]), (3, 2, 5))
 
     async def test_an_entry_cap_holds_across_attempts(self):
         runs = [
@@ -374,7 +526,7 @@ class TestBotConcurrency(unittest.IsolatedAsyncioTestCase):
         suite = self._suite(runs, concurrency=2, repeat=3)
         peak = self._count_overlap(suite)
 
-        await suite.run(self.logs_dir)
+        await self._run(suite)
 
         self.assertEqual(peak["capped.py"], 1)
         self.assertEqual(peak["total"], 2)
@@ -396,7 +548,7 @@ class TestBotConcurrency(unittest.IsolatedAsyncioTestCase):
         suite = self._suite(runs, concurrency=4)
         peak = self._count_overlap(suite, key=lambda run: run.entry)
 
-        await suite.run(self.logs_dir)
+        await self._run(suite)
 
         self.assertEqual(peak[0], 1)
         self.assertEqual(peak[1], 3)
@@ -423,24 +575,9 @@ class TestBotConcurrency(unittest.IsolatedAsyncioTestCase):
             )
         ]
         suite = self._suite(runs, concurrency=1)
-        started: list[tuple[str, str]] = []
+        started = self._record_starts(suite, lambda run: (run.bot, run.scenario))
 
-        async def spawn(run, port, files):
-            started.append((run.bot, run.scenario))
-            return None
-
-        async def harness(run, port, files, *, debug, params):
-            return None
-
-        async def finish(run, files, bot, worker, results_path, logs_dir, record_dir):
-            run.status = "done"
-
-        suite._missing_file = lambda run: None
-        suite._spawn_bot = spawn
-        suite._run_harness = harness
-        suite._finish = finish
-
-        await suite.run(self.logs_dir)
+        await self._run(suite, hold=0)
 
         # One at a time, each entry's scenarios run together, in manifest
         # order, and a bot's second entry waits for its place.
@@ -457,30 +594,89 @@ class TestBotConcurrency(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_a_labels_second_entry_keeps_its_manifest_place(self):
+        runs = [
+            self._entry_run("a", "s1", 0),
+            self._entry_run("a", "s2", 0),
+            self._entry_run("b", "s1", 1),
+            self._entry_run("a", "s3", 2),
+            self._entry_run("c", "s1", 3),
+        ]
+        suite = self._suite(runs, concurrency=1)
+        started = self._record_starts(suite, lambda run: (run.label, run.scenario))
 
-class TestRunFiles(unittest.TestCase):
-    def test_prefix_carries_the_bot_and_the_name_when_the_entry_has_one(self):
-        from pipecat.evals.suite import _RunFiles
+        await self._run(suite, hold=0)
 
-        logs = Path("/logs")
-        run = EvalRun(bot="turns/bot.py", scenario="scripted/turn", scenario_path=Path("x"))
-        self.assertEqual(_RunFiles.for_run(run, logs, None).prefix, "turns_bot.py__scripted__turn")
-        named = EvalRun(
-            bot="turns/bot.py", name="groq/llama", scenario="scripted/turn", scenario_path=Path("x")
-        )
+        self.assertEqual(started, [("a", "s1"), ("a", "s2"), ("b", "s1"), ("a", "s3"), ("c", "s1")])
+
+    async def test_attempts_run_attempt_major(self):
+        runs = [
+            self._entry_run("a", "s1", 0, 1),
+            self._entry_run("a", "s2", 0, 1),
+            self._entry_run("b", "s1", 1, 1),
+            self._entry_run("a", "s1", 0, 2),
+            self._entry_run("a", "s2", 0, 2),
+            self._entry_run("b", "s1", 1, 2),
+        ]
+        # Given entry-major, the suite still takes every first attempt first.
+        runs.sort(key=lambda run: run.entry)
+        suite = self._suite(runs, concurrency=1, repeat=2)
+        started = self._record_starts(suite, lambda run: (run.label, run.scenario, run.attempt))
+
+        await self._run(suite, hold=0)
+
         self.assertEqual(
-            _RunFiles.for_run(named, logs, None).prefix, "turns_bot.py__groq_llama__scripted__turn"
+            started,
+            [
+                ("a", "s1", 1),
+                ("a", "s2", 1),
+                ("b", "s1", 1),
+                ("a", "s1", 2),
+                ("a", "s2", 2),
+                ("b", "s1", 2),
+            ],
         )
-        repeated = EvalRun(
-            bot="turns/bot.py",
-            name="groq/llama",
-            scenario="turn",
-            scenario_path=Path("x"),
-            attempts=2,
-            attempt=2,
-        )
+
+
+class TestRunFiles(unittest.IsolatedAsyncioTestCase):
+    async def test_prefix_carries_the_bot_and_the_name_when_the_entry_has_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "bot.py").touch()
+            (base / "s.yaml").touch()
+
+            def run(**kwargs) -> EvalRun:
+                return EvalRun(
+                    bot="turns/bot.py",
+                    bot_path=base / "bot.py",
+                    scenario_path=base / "s.yaml",
+                    **kwargs,
+                )
+
+            suite = EvalSuite(
+                _manifest(
+                    [
+                        run(scenario="scripted/turn"),
+                        run(name="groq/llama", scenario="scripted/turn"),
+                        run(name="groq/llama", scenario="turn", attempts=2, attempt=2),
+                    ]
+                )
+            )
+            try:
+                with _SuiteProcesses().patched():
+                    await suite.run(base / "logs", results_path=base / "results.jsonl")
+            finally:
+                _restore_logger()
+            lines = (base / "results.jsonl").read_text().splitlines()
+            logs = {Path(json.loads(line)["artifacts"]["log"]).name for line in lines}
+
         self.assertEqual(
-            _RunFiles.for_run(repeated, logs, None).prefix, "turns_bot.py__groq_llama__turn__002"
+            logs,
+            {
+                "turns_bot.py__scripted__turn.log",
+                "turns_bot.py__groq_llama__scripted__turn.log",
+                "turns_bot.py__groq_llama__turn__002.log",
+            },
         )
 
 
@@ -491,6 +687,7 @@ class TestSpawnWithRunnerBody(unittest.IsolatedAsyncioTestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name).resolve()
         (self.base / "bodies").mkdir()
+        (self.base / "x.yaml").touch()
         # The "bot" records its argv and working directory, then exits.
         self.bot = self.base / "bot.py"
         self.bot.write_text(
@@ -499,28 +696,16 @@ class TestSpawnWithRunnerBody(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+        _restore_logger()
 
     async def _spawn(self, run: EvalRun) -> dict:
-        from pipecat.evals.suite import _RunFiles
-
-        suite = EvalSuite(
-            EvalManifest(
-                runs=[run],
-                spawn="{python} {bot} --port {port}",
-                python=sys.executable,
-                concurrency=1,
-                repeat=1,
-                base_port=7900,
-                runs_dir=None,
-                record=False,
-                cache_dir=None,
-            )
-        )
-        files = _RunFiles.for_run(run, self.base / "logs", None)
-        files.log.parent.mkdir(parents=True, exist_ok=True)
-        proc = await suite._spawn_bot(run, 7900, files)
-        await proc.wait()
-        return json.loads(files.log.read_text())
+        """What the bot saw when the suite spawned it for ``run``."""
+        suite = EvalSuite(_manifest([run]))
+        results = self.base / "results.jsonl"
+        with _SuiteProcesses(real_bots=True, wait_for_bots=True).patched():
+            await suite.run(self.base / "logs", results_path=results)
+        log = Path(json.loads(results.read_text())["artifacts"]["log"])
+        return json.loads(log.read_text())
 
     async def test_inline_body_is_written_for_the_bot(self):
         run = EvalRun(
@@ -557,50 +742,42 @@ class TestSpawnWithRunnerBody(unittest.IsolatedAsyncioTestCase):
 class TestStopBot(unittest.IsolatedAsyncioTestCase):
     """A run's bot is terminated as soon as the run ends: its dev runner outlives the session."""
 
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        (self.base / "x.yaml").touch()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        _restore_logger()
+
+    async def _run(self, bot_code: str, *, wait_for_bots: bool):
+        """Run a scenario against a bot running ``bot_code``; return the bot's process."""
+        bot = self.base / "bot.py"
+        bot.write_text(bot_code)
+        run = EvalRun(bot="bot.py", scenario="x", scenario_path=self.base / "x.yaml", bot_path=bot)
+        processes = _SuiteProcesses(real_bots=True, wait_for_bots=wait_for_bots)
+        with processes.patched():
+            await EvalSuite(_manifest([run])).run(self.base / "logs")
+        return processes.bots[0]
+
     async def test_running_bot_is_terminated_promptly(self):
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", "import time; time.sleep(60)"
-        )
-        started = asyncio.get_running_loop().time()
+        started = time.monotonic()
 
-        await EvalSuite._stop_bot(proc)
+        bot = await self._run("import time; time.sleep(60)", wait_for_bots=False)
 
-        self.assertIsNotNone(proc.returncode)
-        self.assertLess(asyncio.get_running_loop().time() - started, 5)
+        self.assertIsNotNone(bot.returncode)
+        self.assertLess(time.monotonic() - started, 5)
 
     async def test_exited_bot_is_left_alone(self):
-        proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
-        await proc.wait()
+        bot = await self._run("pass", wait_for_bots=True)
 
-        await EvalSuite._stop_bot(proc)
-
-        self.assertEqual(proc.returncode, 0)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        self.assertEqual(bot.returncode, 0)
 
 
 # ---------------------------------------------------------------------------
 # Simulations in a manifest's scenarios: list, and their results.jsonl records.
 # ---------------------------------------------------------------------------
-
-import dataclasses  # noqa: E402
-
-from pipecat.evals.results import (  # noqa: E402
-    EvalExpectationResult,
-    EvalScriptResult,
-    EvalScriptTurnResult,
-    EvalSimulationMetricScore,
-    EvalSimulationResult,
-    EvalSimulationTurnVerdict,
-)
-from pipecat.evals.scenario import EvalKind  # noqa: E402
-from pipecat.evals.suite import (  # noqa: E402
-    _append_result,
-    _result_from_dict,
-    _simulation_result_from_dict,
-)
 
 SIMULATION = """
 name: {name}
@@ -806,7 +983,26 @@ class TestManifestSimulations(unittest.TestCase):
         self.assertEqual([r.scenario for r in manifest.runs], ["old"])
 
 
-class TestScenarioRecords(unittest.TestCase):
+async def _run_with_results(base: Path, runs: list[EvalRun], results: dict[str, dict]) -> list:
+    """Run ``runs`` with their workers writing back ``results``; return the results.jsonl records."""
+    for run in runs:
+        assert run.bot_path is not None
+        run.bot_path.touch()
+        run.scenario_path.touch()
+    try:
+        with _SuiteProcesses(results=results).patched():
+            await EvalSuite(_manifest(runs)).run(base, results_path=base / "results.jsonl")
+    finally:
+        _restore_logger()
+    return [json.loads(line) for line in (base / "results.jsonl").read_text().splitlines()]
+
+
+def _worker_json(result) -> dict:
+    """A result as the harness worker writes it back."""
+    return json.loads(json.dumps(dataclasses.asdict(result)))
+
+
+class TestScenarioRecords(unittest.IsolatedAsyncioTestCase):
     def _result(self) -> EvalScriptResult:
         return EvalScriptResult(
             scenario_name="greet",
@@ -829,66 +1025,74 @@ class TestScenarioRecords(unittest.TestCase):
             ],
         )
 
-    def test_result_roundtrips_through_the_worker_json(self):
+    def _run(self, base: Path, **kwargs) -> EvalRun:
+        return EvalRun(
+            bot="voice/x.py",
+            scenario="greet",
+            scenario_path=base / "greet.yaml",
+            bot_path=base / "x.py",
+            **kwargs,
+        )
+
+    async def test_result_roundtrips_through_the_worker_json(self):
         result = self._result()
-        rebuilt = _result_from_dict(json.loads(json.dumps(dataclasses.asdict(result))))
-        self.assertEqual(rebuilt, result)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._run(Path(tmp))
+            await _run_with_results(Path(tmp), [run], {"greet": _worker_json(result)})
+        self.assertEqual(run.result, result)
 
-    def test_results_jsonl_record_keeps_what_each_expectation_matched(self):
+    async def test_results_jsonl_record_keeps_what_each_expectation_matched(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = EvalRun(
-                bot="voice/x.py",
-                name="openai/gpt-4o-mini",
-                scenario="greet",
-                scenario_path=base / "greet.yaml",
-                status="done",
-                result=self._result(),
-            )
-            _append_result(base / "results.jsonl", run, "voice_x.py__greet", base, None)
-            record = json.loads((base / "results.jsonl").read_text())
-            self.assertTrue(record["passed"])
-            self.assertEqual((record["bot"], record["name"]), ("voice/x.py", "openai/gpt-4o-mini"))
-            self.assertEqual(
-                record["turns"][0]["expectations"],
-                [
-                    {
-                        "expectation_index": 0,
-                        "event_name": "llm_marker",
-                        "passed": True,
-                        "matched": "◐",
-                    },
-                    {
-                        "expectation_index": 1,
-                        "event_name": "llm_response",
-                        "passed": True,
-                        "matched": "Hi",
-                    },
-                ],
-            )
-            self.assertNotIn("events_seen", record)
+            run = self._run(base, name="openai/gpt-4o-mini")
+            [record] = await _run_with_results(base, [run], {"greet": _worker_json(self._result())})
+        self.assertTrue(record["passed"])
+        self.assertEqual((record["bot"], record["name"]), ("voice/x.py", "openai/gpt-4o-mini"))
+        self.assertEqual(
+            record["turns"][0]["expectations"],
+            [
+                {
+                    "expectation_index": 0,
+                    "event_name": "llm_marker",
+                    "passed": True,
+                    "matched": "◐",
+                },
+                {
+                    "expectation_index": 1,
+                    "event_name": "llm_response",
+                    "passed": True,
+                    "matched": "Hi",
+                },
+            ],
+        )
+        self.assertNotIn("events_seen", record)
 
-    def test_results_jsonl_record_keeps_the_bot_metrics_of_a_passed_run(self):
+    async def test_results_jsonl_record_keeps_the_bot_metrics_of_a_passed_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = EvalRun(
-                bot="voice/x.py",
-                scenario="greet",
-                scenario_path=base / "greet.yaml",
-                status="done",
-                result=self._result(),
+            [record] = await _run_with_results(
+                base, [self._run(base)], {"greet": _worker_json(self._result())}
             )
-            _append_result(base / "results.jsonl", run, "voice_x.py__greet", base, None)
-            record = json.loads((base / "results.jsonl").read_text())
-            self.assertTrue(record["passed"])
-            self.assertEqual(
-                record["bot_metrics"],
-                [{"at": 1.2, "data": {"ttfb": [{"processor": "STT#0", "value": 0.31}]}}],
-            )
+        self.assertTrue(record["passed"])
+        self.assertEqual(
+            record["bot_metrics"],
+            [{"at": 1.2, "data": {"ttfb": [{"processor": "STT#0", "value": 0.31}]}}],
+        )
 
 
-class TestSimulationRecords(unittest.TestCase):
-    def test_result_roundtrips_through_the_worker_json(self):
+class TestSimulationRecords(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _run(base: Path, scenario: str = "book", **kwargs) -> EvalRun:
+        return EvalRun(
+            bot="flows/x.py",
+            scenario=scenario,
+            scenario_path=base / "book.yaml",
+            bot_path=base / "x.py",
+            kind=EvalKind.SIMULATION,
+            **kwargs,
+        )
+
+    async def test_result_roundtrips_through_the_worker_json(self):
         result = EvalSimulationResult(
             simulation_name="book",
             succeeded=True,
@@ -923,10 +1127,12 @@ class TestSimulationRecords(unittest.TestCase):
             success="the bot booked a table",
             bot_metrics=[{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}],
         )
-        rebuilt = _simulation_result_from_dict(json.loads(json.dumps(dataclasses.asdict(result))))
-        self.assertEqual(rebuilt, result)
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._run(Path(tmp))
+            await _run_with_results(Path(tmp), [run], {"book": _worker_json(result)})
+        self.assertEqual(run.result, result)
 
-    def test_a_failed_runs_kind_is_saved_and_read_back(self):
+    async def test_a_failed_runs_kind_is_saved_and_read_back(self):
         result = EvalSimulationResult(
             simulation_name="book",
             succeeded=False,
@@ -934,172 +1140,75 @@ class TestSimulationRecords(unittest.TestCase):
             error="server rejected WebSocket connection: HTTP 403",
             failure_kind="connect_failed",
         )
-        saved = json.loads(json.dumps(dataclasses.asdict(result)))
-        self.assertEqual(_simulation_result_from_dict(saved).failure_kind, "connect_failed")
+        saved = _worker_json(result)
         # A saved result without the field reads back without a kind.
-        del saved["failure_kind"]
-        self.assertIsNone(_simulation_result_from_dict(saved).failure_kind)
+        without_kind = {k: v for k, v in saved.items() if k != "failure_kind"}
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = EvalRun(
-                bot="flows/x.py",
-                scenario="book",
-                scenario_path=base / "book.yaml",
-                kind=EvalKind.SIMULATION,
-                status="done",
-                result=result,
+            run, old_run = self._run(base), self._run(base, scenario="old")
+            records = await _run_with_results(
+                base, [run, old_run], {"book": saved, "old": without_kind}
             )
-            _append_result(base / "results.jsonl", run, "flows_x.py__book", base, None)
-            record = json.loads((base / "results.jsonl").read_text())
-        self.assertEqual(record["failure_kind"], "connect_failed")
+        assert isinstance(run.result, EvalSimulationResult)
+        assert isinstance(old_run.result, EvalSimulationResult)
+        self.assertEqual(run.result.failure_kind, "connect_failed")
+        self.assertIsNone(old_run.result.failure_kind)
+        by_scenario = {record["scenario"]: record for record in records}
+        self.assertEqual(by_scenario["book"]["failure_kind"], "connect_failed")
+        self.assertIsNone(by_scenario["old"]["failure_kind"])
 
-    def test_results_jsonl_record_for_a_simulation_run(self):
+    async def test_results_jsonl_record_for_a_simulation_run(self):
+        result = EvalSimulationResult(
+            simulation_name="book",
+            succeeded=False,
+            reason="no table",
+            turns=3,
+            ended_by="bot",
+            events_seen=[{"type": "llm_started"}],
+            bot_metrics=[{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}],
+            success="the bot booked a table",
+            metrics=[
+                EvalSimulationMetricScore(name="politeness", score=1.0, criterion="stays polite")
+            ],
+        )
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = EvalRun(
-                bot="flows/x.py",
-                scenario="book",
-                scenario_path=base / "book.yaml",
-                kind=EvalKind.SIMULATION,
-                attempts=3,
-                attempt=2,
-                status="done",
-                duration_ms=1234,
-                result=EvalSimulationResult(
-                    simulation_name="book",
-                    succeeded=False,
-                    reason="no table",
-                    turns=3,
-                    ended_by="bot",
-                    events_seen=[{"type": "llm_started"}],
-                    bot_metrics=[{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}],
-                    success="the bot booked a table",
-                    metrics=[
-                        EvalSimulationMetricScore(
-                            name="politeness", score=1.0, criterion="stays polite"
-                        )
-                    ],
-                ),
-            )
-            _append_result(base / "results.jsonl", run, "flows_x.py__book__002", base, None)
-            record = json.loads((base / "results.jsonl").read_text())
-            self.assertEqual(record["scenario"], "book")
-            self.assertEqual(record["name"], "flows/x.py")
-            self.assertEqual(record["kind"], "simulation")
-            self.assertEqual(record["attempt"], 2)
-            self.assertFalse(record["passed"])
-            self.assertFalse(record["succeeded"])
-            self.assertEqual(record["ended_by"], "bot")
-            self.assertEqual(record["reason"], "no table")
-            self.assertEqual(record["success"], "the bot booked a table")
-            self.assertEqual(record["metrics"][0]["criterion"], "stays polite")
-            self.assertEqual(
-                record["bot_metrics"], [{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}]
-            )
-            self.assertEqual(record["events_seen"], [{"type": "llm_started"}])
+            run = self._run(base, attempts=3, attempt=2)
+            [record] = await _run_with_results(base, [run], {"book": _worker_json(result)})
+        self.assertEqual(record["scenario"], "book")
+        self.assertEqual(record["name"], "flows/x.py")
+        self.assertEqual(record["kind"], "simulation")
+        self.assertEqual(record["attempt"], 2)
+        self.assertFalse(record["passed"])
+        self.assertFalse(record["succeeded"])
+        self.assertEqual(record["ended_by"], "bot")
+        self.assertEqual(record["reason"], "no table")
+        self.assertEqual(record["success"], "the bot booked a table")
+        self.assertEqual(record["metrics"][0]["criterion"], "stays polite")
+        self.assertEqual(
+            record["bot_metrics"], [{"at": 0.5, "data": {"tokens": [{"prompt_tokens": 12}]}}]
+        )
+        self.assertEqual(record["events_seen"], [{"type": "llm_started"}])
 
 
 class TestSimulationConversationFile(unittest.IsolatedAsyncioTestCase):
     async def test_a_finished_simulation_writes_its_conversation_and_the_record_points_to_it(self):
-        from pipecat.evals.suite import _RunFiles
-
         conversation = [
             {"role": "user", "content": "A table at six."},
             {"role": "tool_call", "name": "book", "arguments": {"time": "6"}, "cancelled": False},
             {"role": "assistant", "content": "Booked."},
         ]
+        result = EvalSimulationResult(
+            simulation_name="book", succeeded=True, conversation=conversation
+        )
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = EvalRun(
-                bot="flows/x.py",
-                scenario="book",
-                scenario_path=base / "book.yaml",
-                kind=EvalKind.SIMULATION,
-                result=EvalSimulationResult(
-                    simulation_name="book", succeeded=True, conversation=conversation
-                ),
-            )
-            suite = EvalSuite(
-                EvalManifest(
-                    runs=[run],
-                    spawn=DEFAULT_SPAWN,
-                    python=sys.executable,
-                    concurrency=1,
-                    repeat=1,
-                    base_port=7900,
-                    runs_dir=None,
-                    record=False,
-                    cache_dir=None,
-                )
-            )
-            files = _RunFiles.for_run(run, base, None)
-            await suite._finish(run, files, None, None, base / "results.jsonl", base, None)
-            self.assertEqual(json.loads(files.conversation.read_text()), conversation)
-            record = json.loads((base / "results.jsonl").read_text())
-            self.assertEqual(record["artifacts"]["conversation"], str(files.conversation))
+            run = TestSimulationRecords._run(base)
+            [record] = await _run_with_results(base, [run], {"book": _worker_json(result)})
+            path = Path(record["artifacts"]["conversation"])
+            self.assertEqual(path.parent, base)
+            self.assertEqual(json.loads(path.read_text()), conversation)
 
 
-class TestEntryQueues(unittest.TestCase):
-    """Each entry gets its own queue, in manifest order, with its cap."""
-
-    @staticmethod
-    def _run(
-        label: str, scenario: str, entry: int, attempt: int = 1, concurrency: int | None = None
-    ) -> EvalRun:
-        return EvalRun(
-            bot="bot.py",
-            name=label,
-            scenario=scenario,
-            loaded=None,
-            bot_path=Path("bot.py"),
-            scenario_path=Path(f"{scenario}.yaml"),
-            entry=entry,
-            attempt=attempt,
-            concurrency=concurrency,
-        )
-
-    def test_one_queue_per_entry_in_manifest_order(self):
-        runs = [
-            self._run("a", "s1", 0),
-            self._run("a", "s2", 0),
-            self._run("b", "s1", 1),
-            self._run("a", "s3", 2),
-            self._run("c", "s1", 3),
-        ]
-        queues = EvalSuite._entry_queues(runs)
-        # A label's second entry is a queue of its own, in its manifest place.
-        self.assertEqual(
-            [[(r.label, r.scenario) for r in q] for _, _, q in queues],
-            [[("a", "s1"), ("a", "s2")], [("b", "s1")], [("a", "s3")], [("c", "s1")]],
-        )
-        self.assertEqual(
-            [(entry, cap) for entry, cap, _ in queues], [(0, None), (1, None), (2, None), (3, None)]
-        )
-
-    def test_attempts_form_their_own_queues_attempt_major(self):
-        runs = [
-            self._run("a", "s1", 0, 1),
-            self._run("a", "s2", 0, 1),
-            self._run("b", "s1", 1, 1),
-            self._run("a", "s1", 0, 2),
-            self._run("a", "s2", 0, 2),
-            self._run("b", "s1", 1, 2),
-        ]
-        queues = EvalSuite._entry_queues(runs)
-        self.assertEqual(
-            [[(r.label, r.scenario, r.attempt) for r in q] for _, _, q in queues],
-            [
-                [("a", "s1", 1), ("a", "s2", 1)],
-                [("b", "s1", 1)],
-                [("a", "s1", 2), ("a", "s2", 2)],
-                [("b", "s1", 2)],
-            ],
-        )
-
-    def test_each_entry_has_its_own_cap_and_none_without_one(self):
-        runs = [
-            self._run("a", "s1", 0, concurrency=3),
-            self._run("a", "s2", 1, concurrency=2),
-            self._run("b", "s1", 2),
-        ]
-        self.assertEqual([cap for _, cap, _ in EvalSuite._entry_queues(runs)], [3, 2, None])
+if __name__ == "__main__":
+    unittest.main()

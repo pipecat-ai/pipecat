@@ -11,7 +11,7 @@ import io
 import json
 import struct
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import aiohttp
 import pytest
@@ -23,6 +23,7 @@ from websockets.asyncio.server import serve
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     ErrorFrame,
+    InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -35,6 +36,8 @@ from pipecat.frames.frames import (
 from pipecat.services.bland.tts import BlandHttpTTSService, BlandTTSService
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 DEFAULT_VOICE_ID = "29158307-9893-4149-8a75-bc9ce313d64e"
 OTHER_VOICE_ID = "c18a1cd5-91ef-4b06-841a-e58b8b487e8c"
@@ -390,30 +393,35 @@ async def test_bland_tts_unsupported_pipeline_rate_falls_back():
 @pytest.mark.asyncio
 async def test_bland_tts_interruption_cancels_without_reconnecting():
     """Barge-in sends cancel, so the session and its warm voice survive."""
-    tts = BlandTTSService(api_key="test-key", sample_rate=24000)
+    captured: dict = {"messages": []}
 
-    websocket = AsyncMock()
-    tts._websocket = websocket
+    async with serve(_ws_server_handler(captured), "127.0.0.1", 0) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
 
-    await tts.on_audio_context_interrupted("turn-17")
+        tts = BlandTTSService(
+            api_key="test-key",
+            url=f"ws://{host}:{port}/v2/tts/ws",
+            sample_rate=24000,
+        )
 
-    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
-    assert sent == [{"type": "cancel", "context_id": "turn-17"}]
-    assert not websocket.close.called
+        await run_test(
+            tts,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Hello there"),
+                SleepFrame(sleep=0.2),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.2),
+            ],
+        )
 
-
-@pytest.mark.asyncio
-async def test_bland_tts_interruption_cancels_the_turn():
-    """An interrupted turn is cancelled on the server without closing the session."""
-    tts = BlandTTSService(api_key="test-key", sample_rate=24000)
-
-    websocket = AsyncMock()
-    tts._websocket = websocket
-
-    await tts.on_audio_context_interrupted("turn-17")
-
-    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
-    assert sent == [{"type": "cancel", "context_id": "turn-17"}]
+    [speak] = _of_type(captured, "speak")
+    cancels = _of_type(captured, "cancel")
+    assert cancels == [{"type": "cancel", "context_id": speak["context_id"]}]
+    # Only the session teardown at the end closes the socket.
+    assert captured["sessions"] == 1
+    kinds = [m["type"] for m in captured["messages"]]
+    assert kinds.index("cancel") < kinds.index("close")
 
 
 @pytest.mark.asyncio
@@ -547,17 +555,32 @@ async def test_bland_tts_init_timeout_closes_provisional_connection():
 @pytest.mark.asyncio
 async def test_bland_tts_cancelled_init_closes_provisional_connection():
     """Task cancellation during init must not leak the upgraded socket."""
-    tts = BlandTTSService(api_key="test-key")
-    # Connecting reads the rate setup() resolves, and this test has no setup.
-    tts._bland_sample_rate = 48000
-    websocket = AsyncMock()
-    websocket.recv.side_effect = asyncio.CancelledError
-    tts._websocket_connect = AsyncMock(return_value=websocket)
+    init_received = asyncio.Event()
+    closed = asyncio.Event()
 
-    with pytest.raises(asyncio.CancelledError):
-        await tts._connect_websocket()
+    async def handler(ws):
+        # Takes the init and never acknowledges it.
+        try:
+            async for _ in ws:
+                init_received.set()
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            closed.set()
 
-    websocket.close.assert_awaited_once()
+    async with serve(handler, "127.0.0.1", 0) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
+        tts = BlandTTSService(
+            api_key="test-key", url=f"ws://{host}:{port}/v2/tts/ws", sample_rate=24000
+        )
+
+        setup = asyncio.create_task(tts.setup(frame_processor_setup(TaskManager())))
+        await asyncio.wait_for(init_received.wait(), timeout=5)
+        setup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await setup
+
+        await asyncio.wait_for(closed.wait(), timeout=5)
 
 
 @pytest.mark.parametrize("service", [BlandTTSService, BlandHttpTTSService])

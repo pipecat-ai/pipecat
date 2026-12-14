@@ -9,31 +9,62 @@
 import os
 import unittest
 import warnings
+import wave
+from pathlib import Path
 from unittest.mock import patch
 
 from pipecat.classifiers.base_classifier import BaseClassifier
 from pipecat.classifiers.llm.classifier import LLMClassifier
 from pipecat.evals.judge import EvalJudge
 from pipecat.evals.services import (
-    _cartesia_service,
-    _cfg_language,
     classifier_from_config,
     llm_service_from_config,
     stt_service_from_config,
     tts_service_from_config,
 )
-from pipecat.evals.tts import CachingTTSService, tts_cache_key, tts_sample_rate
+from pipecat.evals.tts import (
+    CACHE_SAMPLE_RATE,
+    CachingTTSService,
+    tts_cache_key,
+    tts_sample_rate,
+)
+from pipecat.frames.frames import TTSAudioRawFrame
+from pipecat.services.cartesia.tts import CartesiaHttpTTSService
 from pipecat.services.llm_service import LLMService
 from pipecat.transcriptions.language import Language
-from pipecat.utils.types import NOT_GIVEN
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 def _fake_stt(config):
     return ("FAKE_STT", config)
 
 
+# The audio of the service _fake_tts builds.
+FAKE_TTS_PCM = b"\x01\x00" * 240
+
+
 def _fake_tts(config):
-    return ("FAKE_TTS", config)
+    return _CountingTTS(FAKE_TTS_PCM, CACHE_SAMPLE_RATE)
+
+
+def _cartesia_language(config: dict) -> str | None:
+    """The language of the Cartesia service the deprecated ``service: cartesia`` builds."""
+    built: list[CartesiaHttpTTSService] = []
+
+    def build(*args, **kwargs):
+        built.append(CartesiaHttpTTSService(*args, **kwargs))
+        return built[-1]
+
+    with patch("pipecat.services.cartesia.tts.CartesiaHttpTTSService", side_effect=build) as cls:
+        cls.Settings = CartesiaHttpTTSService.Settings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            tts_service_from_config(
+                {"service": "cartesia", "voice": "v", "api_key": "test-key", **config},
+                use_cache=False,
+            )
+    return built[0].settings.language
 
 
 class _FakeJudgeLLM(LLMService):
@@ -109,24 +140,50 @@ class TestVoiceFromConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             tts_service_from_config({})
 
-    def test_factory_escape_hatch(self):
-        tts = tts_service_from_config({"factory": "tests.test_evals_services._fake_tts"})
-        self.assertEqual(tts._inner[0], "FAKE_TTS")
+
+class TestFactoryTTS(unittest.IsolatedAsyncioTestCase):
+    async def test_factory_escape_hatch(self):
+        tts = tts_service_from_config(
+            {"factory": "tests.test_evals_services._fake_tts"}, use_cache=False
+        )
+        self.assertEqual(await _run_tts_audio(tts, "hi"), (FAKE_TTS_PCM, {CACHE_SAMPLE_RATE}))
+
+
+class TestCartesiaLanguage(unittest.TestCase):
+    """Cartesia is the one builder a unit test can construct: Whisper, Moonshine
+    and Kokoro load their models at construction time."""
 
     def test_language_reaches_cartesia_settings(self):
-        # Cartesia is the one builder a unit test can construct: Whisper, Moonshine
-        # and Kokoro load their models at construction time.
-        service = _cartesia_service(
-            {"service": "cartesia", "voice": "v", "api_key": "test-key", "language": "zh"}
-        )
-        self.assertEqual(service._settings.language, Language.ZH)
+        self.assertEqual(_cartesia_language({"language": "zh"}), Language.ZH)
 
     def test_no_language_leaves_cartesia_default(self):
         # Omitting language must not force a value; the service keeps its own
         # default, which for Cartesia is Language.EN.
-        service = _cartesia_service({"service": "cartesia", "voice": "v", "api_key": "test-key"})
-        self.assertEqual(service._settings.language, Language.EN)
+        self.assertEqual(_cartesia_language({}), Language.EN)
+        self.assertEqual(_cartesia_language({"language": None}), Language.EN)
 
+    def test_blank_leaves_the_default(self):
+        # A key present but empty in the YAML means "unset", not "unknown language".
+        self.assertEqual(_cartesia_language({"language": ""}), Language.EN)
+        self.assertEqual(_cartesia_language({"language": "   "}), Language.EN)
+
+    def test_code_or_language_accepted(self):
+        # Cartesia takes the language without its region.
+        self.assertEqual(_cartesia_language({"language": " zh-TW "}), "zh")
+        self.assertEqual(_cartesia_language({"language": Language.ES}), Language.ES)
+
+    def test_unknown_code_rejected(self):
+        with self.assertRaises(ValueError):
+            _cartesia_language({"language": "notalang"})
+
+    def test_non_string_rejected(self):
+        # YAML 1.1 reads a bare `language: no` as False rather than Norwegian, so
+        # the coercion has to reject non-strings instead of passing them through.
+        with self.assertRaises(ValueError):
+            _cartesia_language({"language": False})
+
+
+class TestCachingTTSService(unittest.TestCase):
     def test_websocket_service_rejected(self):
         # run_tts can't be driven without a pipeline to manage the connection, so a
         # websocket-streaming TTS service must be rejected at construction.
@@ -146,32 +203,6 @@ class TestVoiceFromConfig(unittest.TestCase):
             CachingTTSService(_FakeWS(), cache_key="k")
 
 
-class TestCfgLanguage(unittest.TestCase):
-    def test_absent_leaves_the_field_unset(self):
-        self.assertIs(_cfg_language({}), NOT_GIVEN)
-        self.assertIs(_cfg_language({"language": None}), NOT_GIVEN)
-
-    def test_blank_leaves_the_field_unset(self):
-        # A key present but empty in the YAML means "unset", not "unknown language".
-        self.assertIs(_cfg_language({"language": ""}), NOT_GIVEN)
-        self.assertIs(_cfg_language({"language": "   "}), NOT_GIVEN)
-
-    def test_code_or_language_accepted(self):
-        self.assertEqual(_cfg_language({"language": "zh"}), Language.ZH)
-        self.assertEqual(_cfg_language({"language": " zh-TW "}), Language.ZH_TW)
-        self.assertEqual(_cfg_language({"language": Language.ES}), Language.ES)
-
-    def test_unknown_code_rejected(self):
-        with self.assertRaises(ValueError):
-            _cfg_language({"language": "notalang"})
-
-    def test_non_string_rejected(self):
-        # YAML 1.1 reads a bare `language: no` as False rather than Norwegian, so
-        # the coercion has to reject non-strings instead of passing them through.
-        with self.assertRaises(ValueError):
-            _cfg_language({"language": False})
-
-
 class _CountingTTS:
     """Minimal stand-in for a TTSService: run_tts yields one audio frame."""
 
@@ -180,23 +211,53 @@ class _CountingTTS:
         self.sample_rate = sample_rate
         self.calls = 0
 
-    async def run_tts(self, text, context_id):
-        from pipecat.frames.frames import TTSAudioRawFrame
+    async def setup(self, setup):
+        pass
 
+    async def cleanup(self):
+        pass
+
+    async def run_tts(self, text, context_id):
         self.calls += 1
         yield TTSAudioRawFrame(audio=self.pcm, sample_rate=self.sample_rate, num_channels=1)
 
 
 async def _run_tts_audio(tts: CachingTTSService, text: str) -> tuple[bytes, set[int]]:
     """Drive ``run_tts`` and return the audio it yields and the rates it's at."""
-    from pipecat.frames.frames import TTSAudioRawFrame
-
     pcm, rates = b"", set()
     async for frame in tts.run_tts(text, "ctx"):
         if isinstance(frame, TTSAudioRawFrame):
             pcm += frame.audio
             rates.add(frame.sample_rate)
     return pcm, rates
+
+
+def _cached_wav(directory: str) -> Path:
+    """The one utterance cached in ``directory``."""
+    (path,) = Path(directory).glob("*.wav")
+    return path
+
+
+def _read_cached(directory: str) -> tuple[bytes, int]:
+    """The audio of the one utterance cached in ``directory``, and its rate."""
+    with wave.open(str(_cached_wav(directory)), "rb") as wf:
+        return wf.readframes(wf.getnframes()), wf.getframerate()
+
+
+def _write_cached(directory: str, pcm: bytes, sample_rate: int):
+    """Replace the one utterance cached in ``directory``."""
+    with wave.open(str(_cached_wav(directory)), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+
+
+async def _caching_tts(inner: _CountingTTS, cache_dir: str, sample_rate: int) -> CachingTTSService:
+    """A caching TTS over ``inner``, set up for a pipeline at ``sample_rate``."""
+    tts = CachingTTSService(inner, cache_key="k", cache_dir=cache_dir)  # type: ignore[arg-type]
+    await tts.setup(frame_processor_setup(TaskManager(), audio_out_sample_rate=sample_rate))
+    return tts
 
 
 def _tone(rate: int, samples: int) -> bytes:
@@ -210,17 +271,14 @@ class TestCachingTTSCache(unittest.IsolatedAsyncioTestCase):
     async def test_cache_round_trip_at_the_cache_rate(self):
         import tempfile
 
-        from pipecat.evals.tts import CACHE_SAMPLE_RATE, _read_wav, _write_wav
-
         pcm = _tone(CACHE_SAMPLE_RATE, 2400)
 
         with tempfile.TemporaryDirectory() as tmp:
             inner = _CountingTTS(pcm, CACHE_SAMPLE_RATE)
-            tts = CachingTTSService(inner, cache_key="k", cache_dir=tmp)
-            tts._sample_rate = 16000  # set by start(); skip the FrameProcessor lifecycle
+            tts = await _caching_tts(inner, tmp, 16000)
 
             self.assertEqual(await _run_tts_audio(tts, "hello"), (pcm, {CACHE_SAMPLE_RATE}))
-            self.assertEqual(_read_wav(tts._cache_file("hello")), (pcm, CACHE_SAMPLE_RATE))
+            self.assertEqual(_read_cached(tmp), (pcm, CACHE_SAMPLE_RATE))
 
             # Second call hits the WAV cache; the inner service is not called again.
             self.assertEqual(await _run_tts_audio(tts, "hello"), (pcm, {CACHE_SAMPLE_RATE}))
@@ -228,22 +286,22 @@ class TestCachingTTSCache(unittest.IsolatedAsyncioTestCase):
 
             # Another pipeline rate reuses the cached utterance; it's resampled as it plays.
             inner8 = _CountingTTS(pcm, CACHE_SAMPLE_RATE)
-            tts8 = CachingTTSService(inner8, cache_key="k", cache_dir=tmp)
-            tts8._sample_rate = 8000
+            tts8 = await _caching_tts(inner8, tmp, 8000)
             self.assertEqual(await _run_tts_audio(tts8, "hello"), (pcm, {CACHE_SAMPLE_RATE}))
             self.assertEqual(inner8.calls, 0)
 
             # A file at another rate is regenerated at the cache's rate.
-            _write_wav(tts._cache_file("hello"), _tone(16000, 1600), 16000)
+            _write_cached(tmp, _tone(16000, 1600), 16000)
             self.assertEqual(await _run_tts_audio(tts, "hello"), (pcm, {CACHE_SAMPLE_RATE}))
             self.assertEqual(inner.calls, 2)
-            self.assertEqual(_read_wav(tts._cache_file("hello")), (pcm, CACHE_SAMPLE_RATE))
+            self.assertEqual(_read_cached(tmp), (pcm, CACHE_SAMPLE_RATE))
+            await tts.cleanup()
+            await tts8.cleanup()
 
     async def test_audio_at_another_inner_rate_is_cached_at_the_cache_rate(self):
         import tempfile
 
         from pipecat.audio.utils import create_file_resampler
-        from pipecat.evals.tts import CACHE_SAMPLE_RATE, _read_wav
 
         resampler = create_file_resampler()
         tone = _tone(22050, 2205)
@@ -251,19 +309,19 @@ class TestCachingTTSCache(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             inner = _CountingTTS(tone, 22050)
-            tts = CachingTTSService(inner, cache_key="k", cache_dir=tmp)
-            tts._sample_rate = 16000  # set by start(); skip the FrameProcessor lifecycle
+            tts = await _caching_tts(inner, tmp, 16000)
 
             self.assertEqual(
                 await tts.synthesize("hello"), await resampler.resample(tone, 22050, 16000)
             )
-            self.assertEqual(_read_wav(tts._cache_file("hello")), (cached, CACHE_SAMPLE_RATE))
+            self.assertEqual(_read_cached(tmp), (cached, CACHE_SAMPLE_RATE))
             # synthesize() returns the cached utterance at this service's rate too.
             self.assertEqual(
                 await tts.synthesize("hello"),
                 await resampler.resample(cached, CACHE_SAMPLE_RATE, 16000),
             )
             self.assertEqual(inner.calls, 1)
+            await tts.cleanup()
 
 
 def _fake_classifier(config):

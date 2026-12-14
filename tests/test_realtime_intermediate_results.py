@@ -17,24 +17,37 @@ Results are delivered from the ``FunctionCallResultFrame`` the service
 broadcasts, as it is produced. What runs the model is the context frame the
 assistant aggregator pushes upstream afterwards, which already accounts for
 ``run_llm``, sibling calls, bot speech and user speech.
+
+Each service runs against a fake of its provider's connection: the tests feed
+it the provider's events and check what it sends back.
 """
 
+import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from pipecat.frames.frames import (
+    ErrorFrame,
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
+    InterruptionFrame,
+    LLMContextFrame,
     LLMMessagesAppendFrame,
+    StartFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 WEATHER = {"temperature": 75}
 
@@ -53,71 +66,214 @@ def _result(call_id: str = "call_1", *, is_final: bool, run_llm: bool = True, re
     )
 
 
-class OpenAIProtocolIntermediateResultsTests:
+def _setup():
+    """A setup outside a pipeline, with the worker a function call reads its resources from."""
+    return frame_processor_setup(
+        TaskManager(), pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None)
+    )
+
+
+async def _keeps_running(params: FunctionCallParams):
+    """A tool that keeps running: the tests push its results themselves."""
+    await asyncio.Event().wait()
+
+
+class FakeServer:
+    """Hands a service the events a test feeds, one at a time.
+
+    ``next_event()`` is what the service's receive loop waits on; ``feed()``
+    returns once the service has handled the event and is waiting for the next.
+    """
+
+    def __init__(self):
+        self._events: asyncio.Queue = asyncio.Queue()
+        self._idle = asyncio.Event()
+
+    async def feed(self, event):
+        """Hand the service an event and wait until it has handled it."""
+        self._idle.clear()
+        self._events.put_nowait(event)
+        await self.wait_idle()
+
+    async def wait_idle(self):
+        """Wait until the service is waiting for an event."""
+        await asyncio.wait_for(self._idle.wait(), timeout=5)
+
+    async def next_event(self):
+        if self._events.empty():
+            self._idle.set()
+        return await self._events.get()
+
+
+class FakeRealtimeSocket(FakeServer):
+    """Stands in for an OpenAI-protocol WebSocket and records what is sent on it."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent: list[dict] = []
+
+    async def feed(self, event: dict):
+        await super().feed(json.dumps(event))
+
+    async def send(self, message: str):
+        self.sent.append(json.loads(message))
+
+    async def close(self):
+        self._events.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        message = await self.next_event()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+
+#
+# The OpenAI realtime protocol
+#
+
+SESSION_UPDATED = {"type": "session.updated", "event_id": "ev_session", "session": {}}
+RESPONSE = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+RESPONSE_CREATED = {"type": "response.created", "event_id": "ev_created", "response": RESPONSE}
+RESPONSE_DONE = {"type": "response.done", "event_id": "ev_done", "response": RESPONSE}
+
+
+def _function_call_events(call_id: str) -> list[dict]:
+    """The events the API sends when the model calls ``delegate``."""
+    return [
+        {
+            "type": "conversation.item.added",
+            "event_id": f"ev_added_{call_id}",
+            "item": {
+                "id": f"item_{call_id}",
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "delegate",
+                "arguments": "{}",
+            },
+        },
+        {
+            "type": "response.function_call_arguments.done",
+            "event_id": f"ev_args_{call_id}",
+            "response_id": "resp_1",
+            "item_id": f"item_{call_id}",
+            "output_index": 0,
+            "call_id": call_id,
+            "name": "delegate",
+            "arguments": "{}",
+        },
+    ]
+
+
+class OpenAIProtocolHarness:
+    """Connects a service to a fake socket and gets it a session and a conversation."""
+
+    module: str
+
+    def _build_service(self):
+        raise NotImplementedError
+
+    async def _start(self, *, with_conversation: bool = True):
+        self.service = self._build_service()
+        self.service.register_function("delegate", _keeps_running, cancel_on_interruption=False)
+        self.socket = FakeRealtimeSocket()
+        with patch(f"{self.module}.websocket_connect", AsyncMock(return_value=self.socket)):
+            await self.service.setup(_setup())
+        self.addAsyncCleanup(self.service.cleanup)
+
+        self.errors = []
+
+        @self.service.event_handler("on_before_push_frame")
+        async def on_before_push_frame(service, frame):
+            if isinstance(frame, ErrorFrame):
+                self.errors.append(frame)
+
+        await self.socket.feed(SESSION_UPDATED)
+        self.context = LLMContext()
+        if with_conversation:
+            # The first context sets up the conversation and gets a response.
+            await self.service.process_frame(
+                LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+            )
+            await self.socket.feed(RESPONSE_DONE)
+            # The API is waiting on this call.
+            for event in _function_call_events("call_1"):
+                await self.socket.feed(event)
+        self.socket.sent.clear()
+
+    def _items(self) -> list[dict]:
+        return [e["item"] for e in self.socket.sent if "item" in e]
+
+    def _responses(self) -> list[dict]:
+        return [e for e in self.socket.sent if e["type"] == "response.create"]
+
+    async def _push_context_upstream(self):
+        await self.service.process_frame(
+            LLMContextFrame(context=self.context), FrameDirection.UPSTREAM
+        )
+
+    async def _response_created(self):
+        await self.socket.feed(RESPONSE_CREATED)
+
+    async def _response_done(self):
+        """Feed the service a response.done, which is where a held run fires."""
+        await self.socket.feed(RESPONSE_DONE)
+
+
+class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
     """The checks every service speaking the OpenAI realtime protocol answers.
 
     Each service has its own module and its own event models, so the suite runs
     once per service rather than testing one and assuming the rest.
     """
 
-    def _build_service(self):
-        raise NotImplementedError
+    _append_role: str
 
-    def setUp(self):
-        self.service = self._build_service()
-        self.service.send_client_event = AsyncMock()
-        self.service._api_session_ready = True
-        self.service._llm_needs_conversation_setup = False
-        self.service._context = LLMContext()
-        # The API is waiting on this call.
-        self.service._open_function_calls.add("call_1")
-
-    def _sent(self) -> list:
-        return [c.args[0] for c in self.service.send_client_event.call_args_list]
-
-    def _items(self) -> list:
-        return [e.item for e in self._sent() if hasattr(e, "item")]
-
-    def _responses(self) -> list:
-        return [e for e in self._sent() if e.type == "response.create"]
-
-    async def _push_context_upstream(self):
-        await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
+    async def asyncSetUp(self):
+        await self._start()
 
     async def test_an_intermediate_result_goes_in_beside_the_call(self):
         await self.service.push_frame(_result(is_final=False))
 
         (item,) = self._items()
-        self.assertEqual(item.type, "message")
+        self.assertEqual(item["type"], "message")
         payload = async_tool_messages.parse_message(
-            {"role": "developer", "content": item.content[0].text}
+            {"role": "developer", "content": item["content"][0]["text"]}
         )
         assert payload is not None
         self.assertEqual(payload.kind, "intermediate")
         self.assertEqual(json.loads(payload.result or ""), WEATHER)
+
         # The call stays open for the result that settles it.
-        self.assertIn("call_1", self.service._open_function_calls)
+        await self.service.push_frame(_result(is_final=True))
+        self.assertEqual(self._items()[-1]["type"], "function_call_output")
 
     async def test_a_final_result_answers_the_call(self):
         await self.service.push_frame(_result(is_final=True))
 
         (item,) = self._items()
-        self.assertEqual(item.type, "function_call_output")
-        self.assertEqual(item.call_id, "call_1")
-        self.assertEqual(json.loads(item.output), WEATHER)
-        self.assertNotIn("call_1", self.service._open_function_calls)
+        self.assertEqual(item["type"], "function_call_output")
+        self.assertEqual(item["call_id"], "call_1")
+        self.assertEqual(json.loads(item["output"]), WEATHER)
+
+        # The answer closes the call: there is nothing left to cancel.
+        await self.service.push_frame(
+            FunctionCallCancelFrame(function_name="delegate", tool_call_id="call_1")
+        )
+        self.assertEqual(len(self._items()), 1)
 
     async def test_a_result_for_a_call_the_api_lost_goes_in_as_a_message(self):
         # A reconnect replays the conversation as text, so the API no longer
         # knows the id and would reject an output for it.
-        self.service._open_function_calls.clear()
-
-        await self.service.push_frame(_result(is_final=True))
+        await self.service.push_frame(_result("call_lost", is_final=True))
 
         (item,) = self._items()
-        self.assertEqual(item.type, "message")
+        self.assertEqual(item["type"], "message")
         payload = async_tool_messages.parse_message(
-            {"role": "developer", "content": item.content[0].text}
+            {"role": "developer", "content": item["content"][0]["text"]}
         )
         assert payload is not None
         self.assertEqual(payload.kind, "final")
@@ -132,7 +288,9 @@ class OpenAIProtocolIntermediateResultsTests:
     async def test_a_context_frame_from_downstream_records_rather_than_runs(self):
         await self.service.push_frame(_result(is_final=False))
 
-        await self.service._handle_context(self.service._context, FrameDirection.DOWNSTREAM)
+        await self.service.process_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
 
         self.assertEqual(self._responses(), [])
 
@@ -160,7 +318,7 @@ class OpenAIProtocolIntermediateResultsTests:
         await self.service.push_frame(_result(is_final=True))
         await self._push_context_upstream()
 
-        await self.service._handle_interruption()
+        await self.service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
         await self._response_done()
 
         self.assertEqual(self._responses(), [])
@@ -171,81 +329,73 @@ class OpenAIProtocolIntermediateResultsTests:
         )
 
         (item,) = self._items()
-        self.assertEqual(item.type, "function_call_output")
-        self.assertEqual(item.output, "CANCELLED")
+        self.assertEqual(item["type"], "function_call_output")
+        self.assertEqual(item["output"], "CANCELLED")
 
     async def test_an_appended_message_goes_in_as_an_item_and_runs_when_the_aggregator_asks(self):
-        await self.service._handle_messages_append(_append())
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
 
         (item,) = self._items()
-        self.assertEqual(item.type, "message")
-        self.assertEqual(item.role, self._append_role)
-        self.assertEqual(item.content[0].text, "Backend: On it.")
+        self.assertEqual(item["type"], "message")
+        self.assertEqual(item["role"], self._append_role)
+        self.assertEqual(item["content"][0]["text"], "Backend: On it.")
         self.assertEqual(self._responses(), [])
 
         await self._push_context_upstream()
         self.assertEqual(len(self._responses()), 1)
 
     async def test_an_appended_message_nobody_asks_about_runs_nothing(self):
-        await self.service._handle_messages_append(_append(run_llm=False))
+        await self.service.process_frame(_append(run_llm=False), FrameDirection.DOWNSTREAM)
 
         self.assertEqual(len(self._items()), 1)
         self.assertEqual(self._responses(), [])
 
     async def test_nothing_is_appended_before_the_conversation_is_set_up(self):
-        self.service._llm_needs_conversation_setup = True
+        # A fresh session that hasn't had its first context.
+        await self._start(with_conversation=False)
 
-        await self.service._handle_messages_append(_append())
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
 
         self.assertEqual(self._items(), [])
 
     async def test_the_context_scan_neither_errors_nor_resends(self):
-        self.service.push_error = AsyncMock()
         await self.service.push_frame(_result(is_final=False))
         await self.service.push_frame(_result(is_final=True))
         sent = len(self._items())
 
         # The same results, as the aggregator records them in the context.
-        self.service._context.add_message(
+        self.context.add_message(
             async_tool_messages.build_intermediate_result_message("call_1", json.dumps(WEATHER))
         )
-        self.service._context.add_message(
+        self.context.add_message(
             async_tool_messages.build_final_result_message("call_1", json.dumps(WEATHER))
         )
         await self._push_context_upstream()
 
         self.assertEqual(len(self._items()), sent)
-        complaints = [
-            str(c.kwargs.get("error_msg", "")) for c in self.service.push_error.call_args_list
-        ]
-        self.assertFalse([c for c in complaints if "intermediate" in c])
-
-    async def _response_created(self):
-        await self.service._handle_evt_response_created(_ResponseCreated())
-
-    async def _response_done(self):
-        """Feed the service a response.done, which is where a held run fires."""
-        await self.service._handle_evt_response_done(_ResponseDone())
+        self.assertEqual(self.errors, [])
 
 
 class TestOpenAIRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
+    module = "pipecat.services.openai.realtime.llm"
     _append_role = "system"
 
     def _build_service(self):
         return OpenAIRealtimeLLMService(api_key="test")
 
     async def test_an_appended_user_message_goes_in_as_a_user_item(self):
-        await self.service._handle_messages_append(_append("Hello?", role="user"))
+        await self.service.process_frame(_append("Hello?", role="user"), FrameDirection.DOWNSTREAM)
 
         (item,) = self._items()
-        self.assertEqual(item.role, "user")
+        self.assertEqual(item["role"], "user")
 
 
 class TestGrokRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
+    module = "pipecat.services.xai.realtime.llm"
     _append_role = "user"
 
     def _build_service(self):
@@ -254,25 +404,20 @@ class TestGrokRealtimeIntermediateResults(
         return GrokRealtimeLLMService(api_key="test")
 
 
-class TestInworldRealtimeIntermediateResults(unittest.IsolatedAsyncioTestCase):
+class TestInworldRealtimeIntermediateResults(
+    OpenAIProtocolHarness, unittest.IsolatedAsyncioTestCase
+):
     """Inworld takes none: its model calls the tool again instead of relaying."""
 
-    def setUp(self):
+    module = "pipecat.services.inworld.realtime.llm"
+
+    def _build_service(self):
         from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 
-        self.service = InworldRealtimeLLMService(api_key="test")
-        self.service.send_client_event = AsyncMock()
-        self.service._api_session_ready = True
-        self.service._llm_needs_conversation_setup = False
-        self.service._context = LLMContext()
-        self.service._open_function_calls.add("call_1")
+        return InworldRealtimeLLMService(api_key="test")
 
-    def _items(self) -> list:
-        return [
-            c.args[0].item
-            for c in self.service.send_client_event.call_args_list
-            if hasattr(c.args[0], "item")
-        ]
+    async def asyncSetUp(self):
+        await self._start()
 
     async def test_it_declines_the_frontend_role(self):
         self.assertIn(
@@ -293,172 +438,324 @@ class TestInworldRealtimeIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await self.service.push_frame(_result(is_final=True))
 
         (item,) = self._items()
-        self.assertEqual(item.type, "function_call_output")
+        self.assertEqual(item["type"], "function_call_output")
+
+
+#
+# Gemini Live
+#
+
+
+class FakeLiveSession(FakeServer):
+    """Stands in for a Gemini Live session and records what is sent on it."""
+
+    def __init__(self):
+        super().__init__()
+        self.tool_responses: list = []
+        self.client_content: list[dict] = []
+
+    async def send_tool_response(self, *, function_responses):
+        self.tool_responses.append(function_responses)
+
+    async def send_client_content(self, **kwargs):
+        self.client_content.append(kwargs)
+
+    async def send_realtime_input(self, **kwargs):
+        pass
+
+    async def close(self):
+        pass
+
+    def receive(self):
+        return self._messages()
+
+    async def _messages(self):
+        while True:
+            yield await self.next_event()
 
 
 class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
     """Gemini takes them on the tool-response channel itself, as a generator."""
 
-    def setUp(self):
+    async def asyncSetUp(self):
         pytest.importorskip("google.genai")
+
+    async def _start(self, model: str | None = None, *, with_context: bool = True):
+        from google.genai.types import FunctionCall, LiveServerMessage, LiveServerToolCall
+
         from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
 
-        self.service = GeminiLiveLLMService(api_key="test")
-        self.service._session = AsyncMock()
-        self.service._tool_call_id_to_name["call_1"] = "delegate"
+        self.session = FakeLiveSession()
+
+        @asynccontextmanager
+        async def connect(*, model, config):
+            yield self.session
+
+        client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=connect)))
+        settings = GeminiLiveLLMService.Settings(model=model) if model else None
+        with patch("pipecat.services.google.gemini_live.llm.Client", return_value=client):
+            self.service = GeminiLiveLLMService(api_key="test", settings=settings)
         # The tool the results belong to is an async one, which is what the
         # NON_BLOCKING declaration and the scheduling hints follow.
-        self.service._function_is_async = lambda name: True
+        self.service.register_function("delegate", _keeps_running, cancel_on_interruption=False)
+        await self.service.setup(_setup())
+        self.addAsyncCleanup(self.service.cleanup)
+        await self.session.wait_idle()
 
-    def _responses(self) -> list:
-        return [
-            c.kwargs["function_responses"]
-            for c in self.service._session.send_tool_response.call_args_list
-        ]
+        self.context = LLMContext()
+        if with_context:
+            await self.service.process_frame(
+                LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+            )
+            await self.session.feed(
+                LiveServerMessage(
+                    tool_call=LiveServerToolCall(
+                        function_calls=[FunctionCall(id="call_1", name="delegate", args={})]
+                    )
+                )
+            )
+        self.session.client_content.clear()
+
+    async def _push_context_upstream(self):
+        await self.service.process_frame(
+            LLMContextFrame(context=self.context), FrameDirection.UPSTREAM
+        )
 
     async def test_an_intermediate_result_keeps_the_call_open(self):
+        await self._start()
         await self.service.push_frame(_result(is_final=False))
 
-        (response,) = self._responses()
+        (response,) = self.session.tool_responses
         self.assertTrue(response.will_continue)
         self.assertEqual(response.scheduling, "WHEN_IDLE")
 
     async def test_a_silent_result_asks_the_model_not_to_answer(self):
+        await self._start()
         await self.service.push_frame(_result(is_final=False, run_llm=False))
 
-        (response,) = self._responses()
+        (response,) = self.session.tool_responses
         self.assertEqual(response.scheduling, "SILENT")
         # The guides put scheduling inside the response, the reference beside it.
         self.assertEqual(response.response["scheduling"], "SILENT")
 
     async def test_a_final_result_settles_the_call(self):
+        await self._start()
         await self.service.push_frame(_result(is_final=True))
 
-        (response,) = self._responses()
+        (response,) = self.session.tool_responses
         # The call stays open for good unless the last response closes it.
         self.assertFalse(response.will_continue)
         self.assertEqual(response.scheduling, "WHEN_IDLE")
-        self.assertIn("call_1", self.service._completed_tool_calls)
+
+        # Settled: the result, once the aggregator records it, isn't sent again.
+        self.context.add_message(
+            {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(WEATHER)}
+        )
+        await self._push_context_upstream()
+        self.assertEqual(len(self.session.tool_responses), 1)
 
     async def test_an_appended_message_goes_in_without_completing_the_turn(self):
-        self.service._context = LLMContext()
+        await self._start()
 
-        await self.service._handle_messages_append(_append())
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
 
-        self.service._session.send_client_content.assert_awaited_once_with(
-            turns=[{"role": "user", "parts": [{"text": "Backend: On it."}]}], turn_complete=False
+        self.assertEqual(
+            self.session.client_content,
+            [
+                {
+                    "turns": [{"role": "user", "parts": [{"text": "Backend: On it."}]}],
+                    "turn_complete": False,
+                }
+            ],
         )
 
     async def test_the_aggregator_asking_to_run_completes_the_turn(self):
-        self.service._context = LLMContext()
-        await self.service._handle_messages_append(_append())
+        await self._start()
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
 
-        await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
+        await self._push_context_upstream()
 
-        calls = self.service._session.send_client_content.call_args_list
-        self.assertEqual(calls[-1].kwargs, {"turn_complete": True})
+        self.assertEqual(self.session.client_content[-1], {"turn_complete": True})
         # Answered once: a later push with nothing new completes no turn.
-        await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
-        self.assertEqual(len(self.service._session.send_client_content.call_args_list), 2)
+        await self._push_context_upstream()
+        self.assertEqual(len(self.session.client_content), 2)
 
     async def test_an_interruption_drops_a_reply_owed_for_appended_content(self):
-        self.service._context = LLMContext()
-        await self.service._handle_messages_append(_append())
+        await self._start()
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
 
-        await self.service._handle_interruption()
-        await self.service._handle_context(self.service._context, FrameDirection.UPSTREAM)
+        await self.service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await self._push_context_upstream()
 
-        self.assertEqual(len(self.service._session.send_client_content.call_args_list), 1)
+        self.assertEqual(len(self.session.client_content), 1)
 
     async def test_nothing_is_appended_before_the_first_context(self):
-        await self.service._handle_messages_append(_append())
+        await self._start(with_context=False)
 
-        self.service._session.send_client_content.assert_not_awaited()
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
+
+        self.assertEqual(self.session.client_content, [])
 
     async def test_a_model_without_non_blocking_tools_takes_no_intermediate_results(self):
-        self.service._settings.model = "models/gemini-3.1-flash-live-preview"
+        await self._start("models/gemini-3.1-flash-live-preview")
         self.assertFalse(self.service.accepts_intermediate_function_call_results)
 
         await self.service.push_frame(_result(is_final=False))
 
-        self.assertEqual(self._responses(), [])
+        self.assertEqual(self.session.tool_responses, [])
+
+
+#
+# AWS Nova Sonic
+#
+
+
+class FakeBedrockStream:
+    """Stands in for a Nova Sonic stream and records the events sent on it."""
+
+    def __init__(self):
+        self.events: list[dict] = []
+        self.input_stream = SimpleNamespace(send=self._send)
+
+    async def _send(self, chunk):
+        self.events.append(json.loads(chunk.value.bytes_.decode("utf-8"))["event"])
+
+    async def await_output(self):
+        await asyncio.Event().wait()
+
+    async def close(self):
+        pass
+
+    def texts(self) -> list[tuple[str, bool]]:
+        """Each text sent, with whether it was interactive."""
+        interactive = {}
+        texts = []
+        for event in self.events:
+            if "contentStart" in event and event["contentStart"]["type"] == "TEXT":
+                start = event["contentStart"]
+                interactive[start["contentName"]] = start["interactive"]
+            elif "textInput" in event:
+                text = event["textInput"]
+                texts.append((text["content"], interactive[text["contentName"]]))
+        return texts
+
+    def tool_results(self) -> list[dict]:
+        return [e["toolResult"] for e in self.events if "toolResult" in e]
 
 
 class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
     """Nova Sonic takes them as text beside the call."""
 
-    def setUp(self):
+    async def asyncSetUp(self):
         pytest.importorskip("aws_sdk_bedrock_runtime")
         from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService
 
-        self.service = AWSNovaSonicLLMService(secret_access_key="k", access_key_id="i", region="r")
-        self.service.send_text = AsyncMock()
-        self.service._send_tool_result = AsyncMock()
-        self.service._stream = object()
-        self.service._prompt_name = "prompt"
+        stream = FakeBedrockStream()
+        self.stream = stream
 
-    def _texts(self) -> list[tuple[str, bool]]:
-        # send_text(text, role, prompt_name, stream, interactive)
-        return [(c.args[0], c.args[4]) for c in self.service.send_text.call_args_list]
+        class FakeStreamNovaSonic(AWSNovaSonicLLMService):
+            def create_client(self):
+                return SimpleNamespace(
+                    invoke_model_with_bidirectional_stream=AsyncMock(return_value=stream)
+                )
+
+        self.service = FakeStreamNovaSonic(secret_access_key="k", access_key_id="i", region="r")
+        setup = _setup()
+        await self.service.setup(setup)
+        # Cancel the service's tasks rather than disconnect, which pauses for a
+        # second to let the stream close.
+        self.addAsyncCleanup(self._cancel_tasks, setup.task_manager)
+
+    async def _cancel_tasks(self, task_manager: TaskManager):
+        for task in task_manager.current_tasks():
+            await task_manager.cancel_task(task)
+
+    async def _set_up_session(self):
+        """Hand the service its first context, which sets the session up."""
+        self.context = LLMContext()
+        await self.service.process_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
+        self.stream.events.clear()
 
     async def test_an_intermediate_result_goes_in_as_interactive_text(self):
+        await self._set_up_session()
         await self.service.push_frame(_result(is_final=False))
 
-        ((text, interactive),) = self._texts()
+        ((text, interactive),) = self.stream.texts()
         payload = async_tool_messages.parse_message({"role": "developer", "content": text})
         assert payload is not None
         self.assertEqual(payload.kind, "intermediate")
         self.assertTrue(interactive)
-        self.service._send_tool_result.assert_not_awaited()
+        self.assertEqual(self.stream.tool_results(), [])
 
     async def test_a_silent_result_goes_in_without_asking_for_a_reply(self):
+        await self._set_up_session()
         await self.service.push_frame(_result(is_final=False, run_llm=False))
 
-        ((_, interactive),) = self._texts()
+        ((_, interactive),) = self.stream.texts()
         self.assertFalse(interactive)
 
     async def test_a_final_result_settles_the_call(self):
+        await self._set_up_session()
         await self.service.push_frame(_result(is_final=True))
 
-        self.assertEqual(self._texts(), [])
-        self.service._send_tool_result.assert_awaited_once()
-        self.assertIn("call_1", self.service._completed_tool_calls)
+        self.assertEqual(self.stream.texts(), [])
+        (tool_result,) = self.stream.tool_results()
+        self.assertEqual(json.loads(tool_result["content"]), WEATHER)
+
+        # Settled: the result, once the aggregator records it, isn't sent again.
+        self.context.add_message(
+            {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(WEATHER)}
+        )
+        await self.service.process_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
+        self.assertEqual(len(self.stream.tool_results()), 1)
 
     async def test_an_appended_message_goes_in_as_text_interactive_as_asked(self):
-        self.service._audio_input_started = True
+        await self._set_up_session()
 
-        await self.service._handle_messages_append(_append())
-        await self.service._handle_messages_append(
-            _append("Backend (working): read_file()", run_llm=False)
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
+        await self.service.process_frame(
+            _append("Backend (working): read_file()", run_llm=False), FrameDirection.DOWNSTREAM
         )
 
         self.assertEqual(
-            self._texts(), [("Backend: On it.", True), ("Backend (working): read_file()", False)]
+            self.stream.texts(),
+            [("Backend: On it.", True), ("Backend (working): read_file()", False)],
         )
 
     async def test_nothing_is_appended_before_the_session_is_set_up(self):
-        await self.service._handle_messages_append(_append())
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
 
-        self.assertEqual(self._texts(), [])
+        self.assertEqual(self.stream.texts(), [])
+
+
+#
+# Ultravox
+#
 
 
 class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
     """Ultravox takes them as user-side text, urgent or not."""
 
-    def setUp(self):
-        from pipecat.services.ultravox.llm import (
-            OneShotInputParams,
-            UltravoxRealtimeLLMService,
-        )
+    async def asyncSetUp(self):
+        from pipecat.services.ultravox.llm import JoinUrlInputParams, UltravoxRealtimeLLMService
 
         self.service = UltravoxRealtimeLLMService(
-            params=OneShotInputParams(api_key="test", system_prompt="test")
+            params=JoinUrlInputParams(join_url="wss://ultravox.test/call")
         )
-        self.service._socket = object()
-        self.service._send = AsyncMock()
-
-    def _sent(self) -> list[dict]:
-        return [c.args[0] for c in self.service._send.call_args_list]
+        self.service.register_function("delegate", _keeps_running, cancel_on_interruption=False)
+        self.socket = FakeRealtimeSocket()
+        await self.service.setup(_setup())
+        self.addAsyncCleanup(self.service.cleanup)
+        connect = AsyncMock(return_value=self.socket)
+        with patch(
+            "pipecat.services.ultravox.llm.websocket_client", SimpleNamespace(connect=connect)
+        ):
+            await self.service.start(StartFrame())
+        await self.socket.wait_idle()
 
     async def test_it_declines_the_frontend_role(self):
         self.assertIn(
@@ -469,7 +766,7 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
     async def test_an_intermediate_result_goes_in_as_text_to_speak_about(self):
         await self.service.push_frame(_result(is_final=False))
 
-        (message,) = self._sent()
+        (message,) = self.socket.sent
         self.assertEqual(message["type"], "user_text_message")
         self.assertIn("still running", message["text"])
         self.assertEqual(message["urgency"], "soon")
@@ -477,51 +774,31 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
     async def test_a_silent_result_goes_in_as_context(self):
         await self.service.push_frame(_result(is_final=False, run_llm=False))
 
-        (message,) = self._sent()
+        (message,) = self.socket.sent
         self.assertEqual(message["urgency"], "later")
 
     async def test_a_final_result_settles_the_call(self):
         await self.service.push_frame(_result(is_final=True))
 
-        (message,) = self._sent()
+        (message,) = self.socket.sent
         self.assertEqual(message["type"], "client_tool_result")
         self.assertEqual(message["invocationId"], "call_1")
 
     async def test_a_final_result_for_an_async_call_goes_in_as_text(self):
-        # The placeholder already settled the call, so the result can't.
-        self.service._started_placeholder_sent.add("call_1")
+        # The model calls the async tool, which the placeholder settles at once.
+        await self.socket.feed(
+            {
+                "type": "client_tool_invocation",
+                "toolName": "delegate",
+                "invocationId": "call_1",
+                "parameters": {},
+            }
+        )
+        self.socket.sent.clear()
 
+        # So the result can't settle it.
         await self.service.push_frame(_result(is_final=True))
 
-        (message,) = self._sent()
+        (message,) = self.socket.sent
         self.assertEqual(message["type"], "user_text_message")
         self.assertIn("Async tool result", message["text"])
-
-
-class _Usage:
-    input_tokens = 0
-    output_tokens = 0
-    total_tokens = 0
-    input_token_details = None
-    output_token_details = None
-
-
-class _Response:
-    id = "resp_1"
-    usage = _Usage()
-    status = "completed"
-    status_details = None
-    output: list = []
-
-
-class _ResponseCreated:
-    """The fields a ``response.created`` handler reads."""
-
-    response = _Response()
-
-
-class _ResponseDone:
-    """The fields a ``response.done`` handler reads."""
-
-    response = _Response()
-    usage = _Usage()
