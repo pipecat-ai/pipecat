@@ -569,6 +569,11 @@ class DailyTransportClient(EventHandler):
         self._transcription_status = None
         self._dial_out_session_id: str = ""
         self._dial_in_session_id: str = ""
+        # Set when our dial-in or dial-out session stops or errors, which is
+        # reported when it happens. A DTMF, transfer or REFER that arrives
+        # afterwards (e.g. from an LLM turn that started before the hangup) is
+        # then dropped instead of reported as an error.
+        self._dial_session_ended = False
 
         self._call_state = _CallState.NOT_JOINED
         self._joined_event = asyncio.Event()
@@ -1086,6 +1091,9 @@ class DailyTransportClient(EventHandler):
             settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
         )
         if not session_id:
+            if self._dial_session_ended:
+                logger.debug(f"{self._transport_name}: dial session ended, DTMF not sent")
+                return None
             return "Can't send DTMF if 'sessionId' is not set"
 
         settings = {**settings, "sessionId": session_id}
@@ -1107,6 +1115,11 @@ class DailyTransportClient(EventHandler):
             settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
         )
         if not session_id:
+            if self._dial_session_ended:
+                logger.debug(
+                    f"{self._transport_name}: dial session ended, SIP call transfer not sent"
+                )
+                return None
             return "Can't transfer SIP call if 'sessionId' is not set"
 
         settings = {**settings, "sessionId": session_id}
@@ -1128,6 +1141,9 @@ class DailyTransportClient(EventHandler):
             settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
         )
         if not session_id:
+            if self._dial_session_ended:
+                logger.debug(f"{self._transport_name}: dial session ended, SIP REFER not sent")
+                return None
             return "Can't perform SIP REFER if 'sessionId' is not set"
 
         settings = {**settings, "sessionId": session_id}
@@ -1609,6 +1625,7 @@ class DailyTransportClient(EventHandler):
             data: Dial-in connection data.
         """
         self._dial_in_session_id = data["sessionId"] if "sessionId" in data else ""
+        self._dial_session_ended = False
         self._call_event_callback(self._callbacks.on_dialin_connected, data)
 
     def on_dialin_ready(self, data: Mapping[str, Any] | str):
@@ -1630,6 +1647,7 @@ class DailyTransportClient(EventHandler):
         # Cleanup only if our session stopped.
         if data.get("sessionId") == self._dial_in_session_id:
             self._dial_in_session_id = ""
+            self._dial_session_ended = True
         self._call_event_callback(self._callbacks.on_dialin_stopped, data)
 
     def on_dialin_error(self, data: Any):
@@ -1641,6 +1659,7 @@ class DailyTransportClient(EventHandler):
         # Cleanup only if our session errored out.
         if data.get("sessionId") == self._dial_in_session_id:
             self._dial_in_session_id = ""
+            self._dial_session_ended = True
         self._call_event_callback(self._callbacks.on_dialin_error, data)
 
     def on_dialin_warning(self, data: Any):
@@ -1666,6 +1685,7 @@ class DailyTransportClient(EventHandler):
             data: Dial-out connection data.
         """
         self._dial_out_session_id = data["sessionId"] if "sessionId" in data else ""
+        self._dial_session_ended = False
         self._call_event_callback(self._callbacks.on_dialout_connected, data)
 
     def on_dialout_stopped(self, data: Any):
@@ -1677,6 +1697,7 @@ class DailyTransportClient(EventHandler):
         # Cleanup only if our session stopped.
         if data.get("sessionId") == self._dial_out_session_id:
             self._dial_out_session_id = ""
+            self._dial_session_ended = True
         self._call_event_callback(self._callbacks.on_dialout_stopped, data)
 
     def on_dialout_error(self, data: Any):
@@ -1688,6 +1709,7 @@ class DailyTransportClient(EventHandler):
         # Cleanup only if our session errored out.
         if data.get("sessionId") == self._dial_out_session_id:
             self._dial_out_session_id = ""
+            self._dial_session_ended = True
         self._call_event_callback(self._callbacks.on_dialout_error, data)
 
     def on_dialout_warning(self, data: Any):

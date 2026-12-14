@@ -391,6 +391,51 @@ async def test_reused_settings_follow_the_current_session(method, settings):
     assert second.args[0]["sessionId"] == "second-session"
 
 
+_DIAL_ACTIONS = [
+    ("send_dtmf", {"tones": "1"}),
+    ("sip_refer", {"toEndPoint": "sip:agent@example.com"}),
+    ("sip_call_transfer", {"toEndPoint": "+15551234567"}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, settings", _DIAL_ACTIONS)
+@pytest.mark.parametrize(
+    "connected, ended",
+    [
+        ("on_dialin_connected", "on_dialin_stopped"),
+        ("on_dialin_connected", "on_dialin_error"),
+        ("on_dialout_connected", "on_dialout_stopped"),
+        ("on_dialout_connected", "on_dialout_error"),
+    ],
+)
+async def test_dial_action_after_session_ends_is_dropped(method, settings, connected, ended):
+    client = _make_session_client()
+    client._call_event_callback = MagicMock()
+    getattr(client, connected)({"sessionId": "session"})
+    getattr(client, ended)({"sessionId": "session"})
+
+    error = await getattr(client, method)(settings)
+
+    assert error is None
+    getattr(client._client, method).assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_dtmf_on_a_new_session_after_one_ended_is_sent():
+    client = _make_session_client()
+    client._call_event_callback = MagicMock()
+    client.on_dialin_connected({"sessionId": "first-session"})
+    client.on_dialin_stopped({"sessionId": "first-session"})
+    client.on_dialout_connected({"sessionId": "second-session"})
+
+    error = await client.send_dtmf({"tones": "1"})
+
+    assert error is None
+    settings = client._client.send_dtmf.call_args.args[0]
+    assert settings["sessionId"] == "second-session"
+
+
 @pytest.mark.asyncio
 async def test_dtmf_frame_pushes_error_when_send_fails():
     transport = _make_transport()
