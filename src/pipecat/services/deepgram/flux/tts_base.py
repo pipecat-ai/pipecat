@@ -174,14 +174,19 @@ class DeepgramFluxTTSBase(TTSService):
 
         self._mip_opt_out = mip_opt_out
         self._tag = tag or []
-        self._audio_pushed_s = 0.0
-        self._playout_ends_at = 0.0
-        self._last_interrupt_offset_ms = 0
-        self._played: _PlayedContext | None = None
         self._interrupt_sent = False
         self._pending_interrupts: deque[str | None] = deque()
         self._held_flush_probes: list[PipelineFlushFrame] = []
         self._flush_hold_task: asyncio.Task | None = None
+        self._reset_playback_state()
+
+    def _reset_playback_state(self):
+        """Forget the audio played and the interrupts sent on the connection."""
+        self._audio_pushed_s = 0.0
+        self._playout_ends_at = 0.0
+        self._last_interrupt_offset_ms = 0
+        self._played: _PlayedContext | None = None
+        self._pending_interrupts.clear()
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate metrics.
@@ -568,11 +573,7 @@ class DeepgramFluxTTSBase(TTSService):
         msg_type = msg.get("type")
 
         if msg_type == "Connected":
-            self._audio_pushed_s = 0.0
-            self._playout_ends_at = 0.0
-            self._last_interrupt_offset_ms = 0
-            self._played = None
-            self._pending_interrupts.clear()
+            self._reset_playback_state()
             await self._release_flush_probes()
             logger.debug(
                 f"{self}: connected (request_id: {msg.get('request_id')}, "
