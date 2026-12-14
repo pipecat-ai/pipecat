@@ -52,6 +52,14 @@ class TestPrivateAccesses(unittest.TestCase):
         """
         self.assertEqual(flagged(source), ["_helper", "_sdk"])
 
+    def test_a_private_pipecat_module_imported_whole_is_flagged(self):
+        source = """
+            import pipecat.services._sdk as sdk
+            import pipecat.services.foo
+            import other._module
+        """
+        self.assertEqual(flagged(source), ["_sdk"])
+
     def test_the_test_objects_own_members_are_not_flagged(self):
         source = """
             class _Fake(Base):
