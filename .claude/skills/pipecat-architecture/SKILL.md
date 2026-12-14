@@ -62,7 +62,9 @@ and produce:
    TTS that performs tags, docs and changelog.
 
 Keep the plan to what the new class needs; it is a guide to write from, not a
-survey of the framework. Present it in chat before writing any code. Once the
+survey of the framework. Mark what could not be established, such as provider
+behavior the docs leave open, as open questions rather than settled facts.
+Present it in chat before writing any code. Once the
 class is written, run review mode on it.
 
 ## Method
@@ -75,10 +77,15 @@ written.
    to `AIService`, `FrameProcessor`, `BaseTransport`, `FrameSerializer`, or
    `BaseWorker`. Name the family (websocket TTS, HTTP TTS, streaming STT,
    segmented STT, LLM, avatar video, transport, serializer, processor, worker).
-2. **List what the bases provide.** Read each base class in the chain: its
-   public and protected methods, the hooks a subclass is meant to override, the
-   state it owns, and its docstring. This is the inventory the change is checked
-   against.
+2. **List what the bases provide.** Read each base class in the chain, mixins
+   included: its public and protected methods, the hooks a subclass is meant to
+   override, and the state it owns. This is the inventory the change is checked
+   against. Establish behavior from the code: follow the method calls that
+   matter through the chain, and do not infer behavior from a method's name,
+   docstring, or comments alone. Confirm the behavior is active for this
+   subclass and its configuration: a constructor flag such as
+   `reconnect_on_error` or `reuse_context_id_within_turn`, or an overridden
+   hook, can turn it off.
 3. **Read two or three siblings.** Pick existing classes in the same family,
    ideally recent and maintained ones, and read how they do what the change
    does: connect and reconnect, handle settings updates, interruptions, start /
@@ -91,6 +98,12 @@ written.
    make. Structure earns its place only when the class would be harder to
    follow without it. Siblings set the bar: when they do the same job with
    less, the extra needs a reason this provider gives.
+6. **Trace the async lifecycle.** Before calling a task, lock, flag, or other
+   lifecycle state redundant, or saying the base covers it, trace the paths it
+   sits on: `start` / `stop` / `cancel`, connecting, concurrent calls,
+   interruption, reconnection, and reconnection during shutdown. State that
+   looks redundant is often there for one of those timings, and two operations
+   that look alike can behave differently under cancellation.
 
 The class hierarchy is the authority. The starting points below say where to
 look; always confirm against the current code, since base classes change.
@@ -126,6 +139,32 @@ look; always confirm against the current code, since base classes change.
 - **Every processor** — `create_task` / `cancel_task` (`BaseObject`),
   `push_error` / `push_error_frame`, and `broadcast_interruption`
   (`FrameProcessor`); `start` / `stop` / `cancel` on `AIService`.
+- **Transports** — `BaseInputTransport` (`src/pipecat/transports/base_input.py`)
+  handles VAD, turn analysis, audio filtering, and interruptions;
+  `BaseOutputTransport` (`src/pipecat/transports/base_output.py`) handles
+  buffering, mixing, timing, and interruptions, with hooks such as
+  `write_audio_frame` and `send_message` for the transport to override. The
+  subpackages of `src/pipecat/transports/` (`websocket/`, `daily/`,
+  `livekit/`, `smallwebrtc/`) are the siblings.
+- **Serializers** — `FrameSerializer` (`src/pipecat/serializers/base_serializer.py`)
+  resamples between the wire's rate and the pipeline's
+  (`_resample_audio_in`, `_resample_audio_out`, `_reset_audio_out`). The
+  telephony serializers (`twilio.py`, `telnyx.py`, `plivo.py`, `vonage.py`) are
+  the siblings.
+- **Workers** — `BaseWorker` (`src/pipecat/workers/base_worker.py`) owns
+  activation, end / cancel, bus subscription, and job RPC; `PipelineWorker`
+  (`src/pipecat/pipeline/worker.py`) wraps a pipeline; `LLMWorker` and
+  `LLMContextWorker` (`src/pipecat/workers/llm/`) collect `@tool` methods and
+  keep an `LLMContext`. The examples in `examples/multi-worker/` show the
+  intended use.
+
+### Incomplete context
+
+If the scope cannot be established (no `origin/main`, a shallow clone, a PR
+that cannot be read) or a file the method needs cannot be read, say so in the
+output. Fall back only where the fallback is equivalent, such as `main` for a
+missing `origin/main`, and name it. Never present a partial check as a complete
+one.
 
 ## Review mode
 
@@ -185,8 +224,9 @@ Every finding needs all of these, or it is not reported:
     or the sibling code, that already does the job, as `file:line`, and why it
     fits this case: the changed class can reach it, and using it keeps the
     behavior the change needs;
-  - for unneeded state, every place the attribute is written and read, and
-    what replaces it (nothing, a local variable, a property, existing state);
+  - for unneeded state, every place the attribute is written and read, what
+    replaces it (nothing, a local variable, a property, existing state), and,
+    for lifecycle state, the paths traced in step 6 of the method;
   - for overcomplication, the simpler form that does the same job, ideally a
     sibling that already does it, and confirmation that nothing the change
     needs is lost; and
@@ -203,7 +243,9 @@ Do not report:
 - patterns that existed before the change;
 - naming, style, or other preferences.
 
-If you cannot point at what replaces the code, there is no finding.
+If you cannot point at what replaces the code, there is no finding. A suspicion
+that depends on provider or runtime behavior you could not establish is not a
+finding either: list it under limitations, with what would settle it.
 
 ### Severity
 
@@ -222,6 +264,7 @@ Return each finding with its severity, `file:line`, a description, the proof
 (the base or sibling reference as `file:line`, or where the state is written and
 read), and the suggested fix. A calling skill takes the list from here.
 
-Run on its own, print the findings in chat, grouped by class. If nothing is
-found, say so explicitly and name the families and siblings checked, so the
-reader knows the check ran.
+Run on its own, print the findings in chat, grouped by class, after a short
+summary: the classes checked, the base classes and siblings read, the number
+of findings by severity, and any limitations. If nothing is found, say so
+explicitly; the summary shows the check ran.
