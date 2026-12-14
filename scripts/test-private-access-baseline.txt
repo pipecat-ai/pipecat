@@ -256,11 +256,6 @@ tests/test_base_smart_turn_buffer.py _executor 2
 tests/test_base_smart_turn_buffer.py _process_speech_segment 2
 tests/test_base_smart_turn_buffer.py _speech_start_time 1
 tests/test_base_smart_turn_buffer.py _speech_triggered 1
-tests/test_base_worker.py _active 5
-tests/test_base_worker.py _finished_event 3
-tests/test_base_worker.py _foreign_probes 2
-tests/test_base_worker.py _job_handler_tasks 2
-tests/test_base_worker.py _pending_activation 5
 tests/test_bland_tts.py _READY_TIMEOUT_SECONDS 1
 tests/test_bland_tts.py _bland_sample_rate 1
 tests/test_bland_tts.py _connect_websocket 1
@@ -654,8 +649,6 @@ tests/test_flows_manager.py _pending_transition 1
 tests/test_flows_manager.py _sync_registered_tool_handlers 1
 tests/test_flows_manager.py _update_llm_context 1
 tests/test_flows_manager.py _worker 1
-tests/test_frame_processor.py _FrameProcessor__should_block_frames 1
-tests/test_frame_processor.py _FrameProcessor__should_block_system_frames 1
 tests/test_funasr_stt.py _model 1
 tests/test_funasr_stt.py _settings 6
 tests/test_gemini_live_connection_errors.py _END_FRAME_DEFERRAL_TIMEOUT_SECS 2
@@ -1297,8 +1290,6 @@ tests/test_pipecat_tone_tagger.py _input 1
 tests/test_pipecat_tone_tagger.py _labels 1
 tests/test_pipecat_tone_tagger.py _models 2
 tests/test_pipecat_voice_reader.py _models 1
-tests/test_pipeline.py _finished_event 1
-tests/test_pipeline.py _seen_frames 1
 tests/test_pipeline_worker_ui_bridge.py _call_event_handler 1
 tests/test_pipeline_worker_ui_bridge.py _event_tasks 1
 tests/test_pipeline_worker_ui_bridge.py _rtvi 6
@@ -1429,8 +1420,6 @@ tests/test_run_inference.py _client 109
 tests/test_run_inference.py _create_client 13
 tests/test_run_inference.py _create_converse_stream 1
 tests/test_run_inference.py _process_context 1
-tests/test_runner.py _cancel_spawned_workers 1
-tests/test_runner.py _parent 2
 tests/test_runner_default_transport_params.py _check_transport_overrides 1
 tests/test_runner_default_transport_params.py _get_eval_transport_params 1
 tests/test_runner_default_transport_params.py _get_transport_params 1
@@ -1944,8 +1933,6 @@ tests/test_whisper_stt_language.py _settings 5
 tests/test_whisper_stt_language.py _update_settings 1
 tests/test_word_completion_tracker.py _segment_map 2
 tests/test_word_completion_tracker.py _user_facing_pos 5
-tests/test_worker_observer.py _frames_pushed 2
-tests/test_worker_observer.py _proxies 3
 tests/test_xai_realtime_user_audio.py _api_session_ready 3
 tests/test_xai_realtime_user_audio.py _current_audio_response 2
 tests/test_xai_realtime_user_audio.py _handle_interruption 3
