@@ -465,7 +465,7 @@ def _end_carried_call_transfers():
             transport._carrying.cancel()
 
 
-async def wait_for_call_transfers():
+async def wait_for_call_transfers(handle_signals: bool = True):
     """Wait until no transferred call is left for this process to carry.
 
     A call connected by :meth:`SIPTransport.sip_call_transfer` lives in
@@ -480,10 +480,17 @@ async def wait_for_call_transfers():
     Returns at once when there is no such call. While it waits, SIGINT
     and SIGTERM end the calls, as does cancelling the wait: both parties
     are hung up before it returns or the cancellation is raised.
+
+    Args:
+        handle_signals: Whether SIGINT and SIGTERM end the calls while this
+            waits. Pass False in a process whose signals something else
+            handles, such as a web server that runs bots in the background:
+            the wait then leaves that handler in place, and only cancelling
+            the wait ends the calls.
     """
     loop = asyncio.get_running_loop()
     handled = []
-    if _CARRIED:
+    if _CARRIED and handle_signals:
         for stop in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(stop, _end_carried_call_transfers)

@@ -5,6 +5,7 @@
 #
 
 import argparse
+import asyncio
 import dataclasses
 import json
 import sys
@@ -491,6 +492,41 @@ class TestRunSip(unittest.IsolatedAsyncioTestCase):
                 await _run_sip(argparse.Namespace(runner_body=None))
 
         self.assertEqual(order, ["bot", "wait", "cleanup"])
+
+    async def test_the_servers_shutdown_ends_a_wait_for_transferred_calls(self):
+        from fastapi import FastAPI
+
+        from pipecat.runner.run import (
+            _setup_sip_routes,
+            _sip_call_transfer_waits,
+            _wait_for_sip_call_transfers,
+        )
+
+        waited = []
+
+        async def wait_for_call_transfers(**kwargs):
+            waited.append(kwargs)
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # What the transport does here: hang both parties up.
+                waited.append("ended")
+                raise
+
+        sip_transport = MagicMock(wait_for_call_transfers=wait_for_call_transfers)
+        app = FastAPI()
+        with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
+            _setup_sip_routes(app, argparse.Namespace(transport="sip"))
+
+        with patch.dict("sys.modules", {"pipecat.transports.sip.transport": sip_transport}):
+            async with app.router.lifespan_context(app):
+                waiting = asyncio.ensure_future(_wait_for_sip_call_transfers(handle_signals=False))
+                await asyncio.sleep(0)
+                self.assertIn(waiting, _sip_call_transfer_waits)
+
+        self.assertTrue(waiting.cancelled())
+        self.assertEqual(waited, [{"handle_signals": False}, "ended"])
+        self.assertNotIn(waiting, _sip_call_transfer_waits)
 
     async def test_a_bot_that_never_loaded_the_sip_transport_has_nothing_to_wait_for(self):
         from pipecat.runner.run import _wait_for_sip_call_transfers

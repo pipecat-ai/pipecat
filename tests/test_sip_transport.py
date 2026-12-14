@@ -2435,6 +2435,46 @@ async def test_a_stop_hangs_both_parties_of_a_carried_call_up(no_carried_calls, 
 
 
 @pytest.mark.asyncio
+async def test_a_wait_that_does_not_handle_signals_leaves_them_alone(no_carried_calls):
+    import signal
+
+    from pipecat.transports.sip.transport import wait_for_call_transfers
+
+    def servers_handler(signum, frame):
+        pass
+
+    previous = {
+        stop: signal.signal(stop, servers_handler) for stop in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        transport, connection, target = await _bridged_call_transfer()
+        events = record_events(transport, ["on_call_transfer_completed"])
+        input_transport, output = _processors(transport, connection)
+        await input_transport._teardown()
+        await output._teardown()
+
+        waiting = asyncio.ensure_future(wait_for_call_transfers(handle_signals=False))
+        await settle()
+        assert signal.getsignal(signal.SIGINT) is servers_handler
+        assert signal.getsignal(signal.SIGTERM) is servers_handler
+
+        # The server's shutdown cancels the wait, which still hangs both parties up.
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiting, 1)
+
+        target.disconnect.assert_awaited_once()
+        connection.hangup.assert_awaited_once()
+        await settle()
+        assert events[0][1][0] == {**TRANSFER, "completeStatus": "completed", "endedBy": "shutdown"}
+        assert signal.getsignal(signal.SIGINT) is servers_handler
+        assert signal.getsignal(signal.SIGTERM) is servers_handler
+    finally:
+        for stop, handler in previous.items():
+            signal.signal(stop, handler)
+
+
+@pytest.mark.asyncio
 async def test_a_carried_call_still_ends_at_its_time_limit(no_carried_calls):
     from pipecat.transports.sip.transport import wait_for_call_transfers
 

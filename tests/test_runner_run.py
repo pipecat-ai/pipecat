@@ -5,6 +5,7 @@
 #
 
 import argparse
+import asyncio
 import io
 import os
 import sys
@@ -453,6 +454,33 @@ class TestRunnerRun(unittest.TestCase):
         self.assertEqual(runner_args.body, notification)
         self.assertEqual(runner_args.session_id, "call-abc")
         self.assertFalse(runner_args.handle_sigint)
+
+    def test_sip_server_sessions_wait_for_transferred_calls_leaving_signals_to_uvicorn(self):
+        notification = self._notification()
+        for path, body in (
+            ("/daily-sip-trunk-webhook", notification),
+            ("/start", {"transport": "sip", "body": {"sip_client": self.SIP_CLIENT}}),
+        ):
+            with self.subTest(path=path):
+                app, bot_module, start, get_bot = self._sip_webhook_app()
+                _setup_unified_start_route(
+                    app, argparse.Namespace(transport=None, ice_servers=[]), {}
+                )
+                bot_module.bot = AsyncMock()
+                wait = patch("pipecat.runner.run._wait_for_sip_call_transfers", AsyncMock())
+                with (
+                    start as start_mock,
+                    get_bot,
+                    wait as wait_mock,
+                    patch("pipecat.runner.run._transport_routes_enabled", return_value=True),
+                    patch.dict("os.environ", {}, clear=True),
+                ):
+                    response = TestClient(app).post(path, json=body)
+                    self.assertEqual(response.status_code, 200)
+                    asyncio.run(start_mock.call_args.args[0])
+
+                bot_module.bot.assert_awaited_once()
+                wait_mock.assert_awaited_once_with(handle_signals=False)
 
     def _start_app(self, transport=None):
         app = FastAPI()
