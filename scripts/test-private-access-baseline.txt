@@ -1320,7 +1320,6 @@ tests/test_realtime_service_tool_sync.py _ws_send 2
 tests/test_realtime_tool_result_encoding.py _send_tool_result 5
 tests/test_realtime_tool_sync.py _functions 1
 tests/test_realtime_tool_sync.py _send_session_update 1
-tests/test_redis_bus.py _published 4
 tests/test_resembleai_tts.py _connect_websocket 1
 tests/test_resembleai_tts.py _disconnect_websocket 1
 tests/test_resembleai_tts.py _receive_messages 1
