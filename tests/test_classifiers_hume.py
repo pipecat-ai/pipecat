@@ -125,8 +125,8 @@ async def test_requests_name_pipecat_and_its_version():
     await classifier.ask("A caller.", {"hesitant": HESITANT}, inputs=[_clip()])
 
     [request] = seen
-    assert request.headers["X-Hume-Client-Name"] == "pipecat"
-    assert request.headers["X-Hume-Client-Version"] == pipecat_version()
+    assert request.headers["User-Agent"].startswith(f"pipecat/{pipecat_version()} ")
+    assert "X-Hume-Client-Name" not in request.headers
 
 
 @pytest.mark.asyncio
