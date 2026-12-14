@@ -31,6 +31,7 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMMessagesTransformFrame,
     LLMTextFrame,
+    PipelineFlushFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -605,6 +606,36 @@ async def test_flux_tts_flush_settles_when_flux_ignores_the_interrupt():
     assert result["flushed"]
     assert result["assistant"] == "Hello from Flux. Another sentence."
     assert 0.05 < result["waited"] < 0.4
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_held_while_releasing_stays_held():
+    """A probe held while earlier ones are being released waits for its own release."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    first, second = PipelineFlushFrame(), PipelineFlushFrame()
+    timer = asyncio.get_running_loop().create_future()
+
+    def create_task(coroutine, name=None):
+        coroutine.close()
+        return timer
+
+    async def cancel_task(task, timeout=None):
+        # A second barge-in's flush arrives while the first hold's timer is cancelled.
+        tts_service._hold_flush_probe(second)
+        await asyncio.sleep(0)
+
+    with (
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+        patch.object(tts_service, "create_task", side_effect=create_task),
+        patch.object(tts_service, "cancel_task", side_effect=cancel_task),
+    ):
+        tts_service._hold_flush_probe(first)
+        await tts_service._release_flush_probes()
+
+    assert [call.args[0] for call in push.call_args_list] == [first]
+    assert tts_service._held_flush_probes == [second]
+    assert tts_service._flush_hold_task is timer
+    timer.cancel()
 
 
 @pytest.mark.asyncio

@@ -434,10 +434,11 @@ class DeepgramFluxTTSBase(TTSService):
         await self._release_flush_probes()
 
     async def _release_flush_probes(self):
-        if self._flush_hold_task:
-            await self.cancel_task(self._flush_hold_task)
-            self._flush_hold_task = None
+        # Taken before awaiting, so a probe held meanwhile waits for its own release.
         probes, self._held_flush_probes = self._held_flush_probes, []
+        task, self._flush_hold_task = self._flush_hold_task, None
+        if task:
+            await self.cancel_task(task)
         for probe in probes:
             await super().push_frame(probe)
 
