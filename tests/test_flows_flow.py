@@ -1046,6 +1046,74 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
             await flow_manager.initialize(flow.initial_node)
         self.assertIn("uses '{{ caller }}', which is not in state", str(cm.exception))
 
+    async def test_flow_nodes_render_placeholders(self):
+        flow = make_flow(composed())
+        self.assertTrue(flow.initial_node["render_placeholders"])
+        self.assertTrue(flow.node("verify.ask")["render_placeholders"])
+
+    async def test_python_node_is_sent_as_written(self):
+        flow_manager = self.make_manager(make_flow(config()))
+        node: NodeConfig = {
+            "name": "python",
+            "task_messages": [
+                {"role": "developer", "content": "Greet {{ caller }} at {{ not_in_state }}."}
+            ],
+        }
+        await flow_manager.initialize(node)
+
+        self.assertEqual(flow_manager.current_node, "python")
+        contents = [m["content"] for m in self.queued_messages()]
+        self.assertIn("Greet {{ caller }} at {{ not_in_state }}.", contents)
+
+    async def test_python_node_renders_when_asked(self):
+        flow_manager = self.make_manager(make_flow(config()))
+        node: NodeConfig = {
+            "name": "python",
+            "task_messages": [{"role": "developer", "content": "Greet {{ caller }}."}],
+            "render_placeholders": True,
+        }
+        await flow_manager.initialize(node)
+
+        contents = [m["content"] for m in self.queued_messages()]
+        self.assertIn("Greet friend.", contents)
+
+    async def test_caller_text_in_a_handler_built_node_is_not_rendered(self):
+        async def check_availability(args, flow_manager):
+            unavailable: NodeConfig = {
+                "name": "no_availability",
+                "task_messages": [
+                    {
+                        "role": "developer",
+                        "content": f"Apologize that {args['time']} is not available.",
+                    }
+                ],
+            }
+            return {"available": False}, unavailable
+
+        booking: NodeConfig = {
+            "name": "booking",
+            "task_messages": [{"role": "developer", "content": "Ask for a time."}],
+            "functions": [
+                FlowsFunctionSchema(
+                    name="check_availability",
+                    description="Check a reservation time.",
+                    properties={"time": {"type": "string"}},
+                    required=["time"],
+                    handler=check_availability,
+                )
+            ],
+        }
+        flow_manager = self.make_manager(make_flow(config()))
+        flow_manager.state["booking"] = {"card_last4": "4242"}
+        await flow_manager.initialize(booking)
+
+        await self.invoke("check_availability", {"time": "{{ booking.card_last4 }}"})
+
+        self.assertEqual(flow_manager.current_node, "no_availability")
+        contents = [m["content"] for m in self.queued_messages()]
+        self.assertIn("Apologize that {{ booking.card_last4 }} is not available.", contents)
+        self.assertFalse(any("4242" in c for c in contents if isinstance(c, str)))
+
     async def test_contract_violation_reaches_llm_as_error(self):
         flow = make_flow(single_node({"name": "returns_bare"}))
         flow_manager = self.make_manager(flow)

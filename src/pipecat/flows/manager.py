@@ -116,13 +116,17 @@ class FlowManager(BaseObject):
     The manager coordinates all aspects of a conversation including LLM context
     management, function registration, state transitions, and action execution.
 
-    A node's prompts may refer to ``state`` with ``{{ key }}`` placeholders, in
-    ``role_message``, ``task_messages`` content, and ``tts_say`` text. They are
-    filled in each time the node is entered, so a value a handler stored
-    earlier in the conversation can appear in a later prompt, including after
-    a context reset. ``{{ order.size }}`` walks into a stored mapping, a
-    key that is missing raises :class:`~pipecat.flows.FlowError` on entry,
-    and ``\{{ key }}`` is left as the literal ``{{ key }}``.
+    A node with ``render_placeholders`` set may refer to ``state`` with
+    ``{{ key }}`` placeholders, in ``role_message``, ``task_messages`` content,
+    and ``tts_say`` text. They are filled in each time the node is entered, so
+    a value a handler stored earlier in the conversation can appear in a later
+    prompt, including after a context reset. ``{{ order.size }}`` walks into a
+    stored mapping, a key that is missing raises
+    :class:`~pipecat.flows.FlowError` on entry, and ``\{{ key }}`` is left as
+    the literal ``{{ key }}``. :class:`~pipecat.flows.Flow` sets
+    ``render_placeholders`` on the nodes it builds. Any other node is sent as
+    written, so text a handler builds from caller or LLM input is never read as
+    a placeholder.
 
     Event handlers available:
 
@@ -780,7 +784,8 @@ class FlowManager(BaseObject):
             self._pending_transition = None
 
             self._validate_node_config(node_id, node_config)
-            node_config = self._render_node(node_id, node_config)
+            if node_config.get("render_placeholders"):
+                node_config = self._render_node(node_id, node_config)
             logger.debug(f"Setting node: {node_id}")
 
             # Clear any deferred post-actions from previous node
