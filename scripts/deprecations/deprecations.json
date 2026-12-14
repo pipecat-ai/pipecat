@@ -5492,6 +5492,28 @@
       "location": "pipecat/transports/moq/transport.py"
     },
     {
+      "subject": "SCREEN_VIDEO_JITTER_BUFFER_CAPACITY",
+      "module": "pipecat.transports.smallwebrtc.connection",
+      "kind": "attribute",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. aiortc's video receivers hold 512 packets. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/smallwebrtc/connection.py"
+    },
+    {
+      "subject": "SmallWebRTCTrack.jitter_buffer_capacity",
+      "module": "pipecat.transports.smallwebrtc.connection",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/smallwebrtc/connection.py"
+    },
+    {
       "subject": "SmallWebRTCTransport.capture_participant_video.participant_id",
       "module": "pipecat.transports.smallwebrtc.transport",
       "kind": "parameter",
