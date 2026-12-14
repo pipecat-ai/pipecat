@@ -569,10 +569,6 @@ class DailyTransportClient(EventHandler):
         self._transcription_status = None
         self._dial_out_session_id: str = ""
         self._dial_in_session_id: str = ""
-        # Set when our dial-in or dial-out session stops or errors, which is
-        # reported when it happens. A DTMF, transfer or REFER that arrives
-        # afterwards (e.g. from an LLM turn that started before the hangup) is
-        # then dropped instead of reported as an error.
         self._dial_session_ended = False
 
         self._call_state = _CallState.NOT_JOINED
