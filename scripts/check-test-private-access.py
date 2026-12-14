@@ -21,7 +21,8 @@ flags, in every file under ``tests/``:
 
 This holds for the test's own fakes too: a member the test reads from outside
 the fake has a public name, since the check can't tell a fake's ``_x`` from a
-Pipecat object's.
+Pipecat object's. ``conftest.py`` files are test setup rather than tests, and
+aren't checked.
 
 Existing accesses are listed in ``scripts/test-private-access-baseline.txt``, as
 a count per file and name. The check fails when a file uses a private name more
@@ -112,6 +113,8 @@ def scan() -> dict[str, list[tuple[int, str]]]:
     """Every test file's flagged accesses, keyed by its path from the repo root."""
     result = {}
     for path in sorted(TESTS.rglob("*.py")):
+        if path.name == "conftest.py":
+            continue
         with warnings.catch_warnings():
             # A test's own invalid escape sequence isn't this check's concern.
             warnings.simplefilter("ignore", SyntaxWarning)

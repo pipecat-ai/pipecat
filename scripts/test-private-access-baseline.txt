@@ -27,7 +27,6 @@ tests/cli/test_project_generation.py _generate_env_example 1
 tests/cli/test_project_generation.py _ruff_command 1
 tests/cli/test_service_registry.py _generate_bot_file 1
 tests/cli/test_service_registry.py _generate_env_example 1
-tests/conftest.py _warned_sites 1
 tests/genesys/test_genesys_serializer.py _is_open 8
 tests/genesys/test_genesys_serializer.py _is_paused 1
 tests/genesys/test_genesys_serializer.py _sample_rate 2
