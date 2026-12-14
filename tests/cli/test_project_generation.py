@@ -908,8 +908,10 @@ def test_eval_starter_scenarios(temp_output_dir):
     audio_path = server / "evals" / "starter_audio.yaml"
     (text,) = EvalScenarioFile.load(text_path)
     assert text.name == "starter_text/starter_text"
+    assert text.turns[0].user is None  # the web bot greets, so turn 0 waits for it
     (audio,) = EvalScenarioFile.load(audio_path)
     assert audio.name == "starter_audio/starter_audio"
+    assert audio.turns[0].user is None
     assert audio.user_audio is not None  # audio starter drives real speech in
 
     # The harness comes from the `evals` extra in the dev group, so the deployed
@@ -932,6 +934,33 @@ def test_eval_starter_scenarios(temp_output_dir):
     assert not (server / "evals" / "starter_text.yaml").exists()
     (audio,) = EvalScenarioFile.load(server / "evals" / "starter_audio.yaml")
     assert audio.name == "starter_audio/starter_audio"
+
+
+def test_eval_starter_first_turn_matches_the_bot(temp_output_dir):
+    """A starter waits for a greeting only when the bot greets the eval connection."""
+    from pipecat.evals.scenario import EvalScenarioFile
+
+    cases = [
+        ("tw", {"transports": ["twilio"]}, True),
+        ("sipin", {"transports": ["sip_dialin"], "sip_mode": "dial-in"}, True),
+        ("din", {"transports": ["daily_pstn_dialin"], "daily_pstn_mode": "dial-in"}, False),
+        ("dout", {"transports": ["daily_pstn_dialout"], "daily_pstn_mode": "dial-out"}, False),
+        ("sipout", {"transports": ["sip_dialout"], "sip_mode": "dial-out"}, False),
+        (
+            "webdin",
+            {"transports": ["smallwebrtc", "daily_pstn_dialin"], "daily_pstn_mode": "dial-in"},
+            False,
+        ),
+    ]
+    for name, kwargs, bot_speaks_first in cases:
+        for mode in ("cascade", "realtime"):
+            project = f"{name}-{mode}"
+            _gen_bot(temp_output_dir, project, mode=mode, enable_eval=True, **kwargs)
+            starters = sorted((temp_output_dir / project / "server" / "evals").glob("*.yaml"))
+            assert starters, project
+            for path in starters:
+                (scenario,) = EvalScenarioFile.load(path)
+                assert (scenario.turns[0].user is None) == bot_speaks_first, path
 
 
 def _gen_bot(temp_output_dir, name, *, mode="cascade", **kwargs):
