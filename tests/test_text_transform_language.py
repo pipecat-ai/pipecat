@@ -123,11 +123,49 @@ async def test_leaving_a_language_unchanged_warns_once(warnings):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "text", "expected"),
+    [
+        # Spain writes a decimal comma and a thousands point.
+        (Language.ES, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
+        (Language.ES, "Un 1.000 % más", "Un mil por ciento más"),
+        (Language.ES, "Baja un -3 %", "Baja un menos tres por ciento"),
+        (Language.ES, "Solo ,5 %", "Solo cero coma cinco por ciento"),
+        (Language.ES, "De 5-10 %", "De 5 a diez por ciento"),
+        # A region with no table of its own uses its base language's.
+        (Language.ES_AR, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
+        # Mexico writes a decimal point.
+        (Language.ES_MX, "Sube un 12.5 %", "Sube un doce punto cinco por ciento"),
+    ],
+)
+async def test_percentages_in_spanish(language, text, expected):
+    assert await expand_percentages()(text, "*", language) == expected
+
+
+@pytest.mark.asyncio
+async def test_percentages_in_spanish_read_trailing_zeros():
+    transform = expand_percentages(read_trailing_zeros=True)
+
+    assert await transform("1,10 %", "*", Language.ES) == "uno coma uno cero por ciento"
+
+
+@pytest.mark.asyncio
 async def test_email_in_spanish():
     text = "Escribe a ana_lopez-g+news@mi-empresa.com.mx"
 
     assert await email_to_speech(text, "*", Language.ES_MX) == (
         "Escribe a ana guion bajo lopez guion g más news arroba mi guion empresa punto com punto mx"
+    )
+
+
+@pytest.mark.asyncio
+async def test_voice_formatter_writes_spanish_where_its_transforms_do():
+    formatter = VoiceFormatter()
+
+    # Percentages and email addresses are read in Spanish; the amount, which
+    # expand_currency doesn't support in Spanish, is left as written.
+    assert await formatter("Un 15 % de $40 para ana@empresa.es", "*", Language.ES) == (
+        "Un quince por ciento de $40 para ana arroba empresa punto es"
     )
 
 
