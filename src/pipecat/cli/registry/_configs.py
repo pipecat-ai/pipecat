@@ -776,6 +776,14 @@ SERVICE_CONFIGS = {
         "    ),\n"
         ")\n"
     ),
+    "meta_realtime": (
+        "llm = MetaRealtimeLLMService(\n"
+        '    api_key=os.getenv("META_API_KEY"),\n'
+        "    settings=MetaRealtimeLLMService.Settings(\n"
+        '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "    ),\n"
+        ")\n"
+    ),
     "xai_realtime": (
         "session_properties = SessionProperties(\n"
         '    voice=os.getenv("XAI_VOICE_ID") or "eve",\n'

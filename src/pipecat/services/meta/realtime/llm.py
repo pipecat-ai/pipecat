@@ -357,7 +357,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     Example::
 
         llm = MetaRealtimeLLMService(
-            api_key=os.getenv("MODEL_API_KEY"),
+            api_key=os.getenv("META_API_KEY"),
             settings=MetaRealtimeLLMService.Settings(
                 system_instruction="You are a helpful assistant.",
             ),

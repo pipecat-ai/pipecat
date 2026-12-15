@@ -9,9 +9,8 @@
 Muse Realtime Voice runs the whole voice loop on Meta's side: it detects
 turns, transcribes the user, runs the model and speaks the reply. The
 context's functions go to the server's delegation backend, which calls them,
-and the voice model speaks the answer. Set ``MODEL_API_KEY`` to a Meta Model
-API key (``META_API_KEY``, which Pipecat's other Meta examples use, works
-too).
+and the voice model speaks the answer. Set ``META_API_KEY`` to a Meta Model
+API key.
 
 Requirements:
     uv sync --extra meta --extra daily --extra livekit --extra runner \
@@ -107,7 +106,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
     llm = MetaRealtimeLLMService(
-        api_key=os.getenv("MODEL_API_KEY") or os.environ["META_API_KEY"],
+        api_key=os.environ["META_API_KEY"],
         settings=MetaRealtimeLLMService.Settings(
             system_instruction="""You are a helpful and friendly AI in a voice conversation.
 

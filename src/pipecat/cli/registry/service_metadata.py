@@ -1251,6 +1251,15 @@ class ServiceRegistry:
             manual_config=True,
         ),
         ServiceDefinition(
+            value="meta_realtime",
+            label="Meta Muse Realtime Voice",
+            package="pipecat-ai[meta]",
+            class_name=["MetaRealtimeLLMService"],
+            env_prefix="META",
+            include_params=["api_key"],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="xai_realtime",
             label="Grok Realtime",
             package="pipecat-ai[xai]",
@@ -1437,6 +1446,14 @@ MANUAL_SERVICE_CONFIGS = {
         '    llm_model=os.getenv("INWORLD_MODEL"),\n'
         '    voice=os.getenv("INWORLD_VOICE_ID"),\n'
         "    settings=InworldRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "meta_realtime": (
+        "llm = MetaRealtimeLLMService(\n"
+        '    api_key=os.getenv("META_API_KEY"),\n'
+        "    settings=MetaRealtimeLLMService.Settings(\n"
         f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "    ),\n"
         ")"
