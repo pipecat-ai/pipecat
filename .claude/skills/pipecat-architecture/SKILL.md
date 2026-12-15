@@ -20,8 +20,8 @@ The skill has two modes, which share the method below:
   after, guided by the plan.
 - **Review** (every other argument): check a change that already exists, and
   report where it diverges. It can run on its own or as one reviewer inside a
-  larger review (`pipecat-review` locally, `code-review` on a PR); the caller
-  decides where the findings go.
+  larger review (such as `code-review` on a PR); the caller decides where the
+  findings go.
 
 The skill reads and reports; it does not edit code.
 
