@@ -22,7 +22,7 @@ import threading
 import unittest
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
-from pipecat.flows.exceptions import FlowError, FlowTransitionError
+from pipecat.flows.exceptions import FlowError, FlowInitializationError, FlowTransitionError
 from pipecat.flows.manager import FlowManager, NodeConfig
 from pipecat.flows.types import (
     NO_RESPONSE,
@@ -1918,3 +1918,119 @@ class TestDeferredPostActions(unittest.IsolatedAsyncioTestCase):
 
         await self.bot_stops_speaking()
         self.assertEqual(self.ran, [])
+
+
+class TestDuplicateFunctionNames(unittest.IsolatedAsyncioTestCase):
+    """Function names must be unique across a node's functions and global functions."""
+
+    async def asyncSetUp(self):
+        self.mock_worker = make_mock_worker()
+        self.llm = OpenAILLMService(api_key="test-key")
+        assistant = MagicMock()
+        type(assistant).has_function_calls_in_progress = PropertyMock(return_value=False)
+        self.context_aggregator = MagicMock()
+        self.context_aggregator.user = MagicMock(return_value=MagicMock())
+        self.context_aggregator.assistant = MagicMock(return_value=assistant)
+
+    def make_manager(self, global_functions=None) -> FlowManager:
+        return FlowManager(
+            worker=self.mock_worker,
+            llm=self.llm,
+            context_aggregator=self.context_aggregator,
+            global_functions=global_functions,
+        )
+
+    @staticmethod
+    def schema(name: str) -> FlowsFunctionSchema:
+        async def handler(args, flow_manager):
+            return None, None
+
+        return FlowsFunctionSchema(
+            name=name, description=name, properties={}, required=[], handler=handler
+        )
+
+    @staticmethod
+    def node(name: str, *functions) -> NodeConfig:
+        return {
+            "name": name,
+            "task_messages": [{"role": "developer", "content": name}],
+            "functions": list(functions),
+        }
+
+    async def test_duplicate_schema_names_in_node_fail_initialize(self):
+        flow_manager = self.make_manager()
+
+        with self.assertRaises(FlowInitializationError) as context:
+            await flow_manager.initialize(self.node("n", self.schema("dup"), self.schema("dup")))
+
+        self.assertIn("Duplicate function 'dup'", str(context.exception))
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
+
+    async def test_direct_function_colliding_with_schema_fails_initialize(self):
+        flow_manager = self.make_manager()
+
+        async def lookup(flow_manager, city: str):
+            """Look up a city.
+
+            Args:
+                city: A city.
+            """
+            return None, None
+
+        with self.assertRaises(FlowInitializationError) as context:
+            await flow_manager.initialize(self.node("n", self.schema("lookup"), lookup))
+
+        self.assertIn("Duplicate function 'lookup'", str(context.exception))
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
+
+    async def test_node_function_shadowing_global_fails_initialize(self):
+        flow_manager = self.make_manager(global_functions=[self.schema("help")])
+
+        with self.assertRaises(FlowInitializationError) as context:
+            await flow_manager.initialize(self.node("n", self.schema("help")))
+
+        self.assertIn("Duplicate function 'help'", str(context.exception))
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
+
+    async def test_duplicate_global_functions_fail_initialize(self):
+        flow_manager = self.make_manager(
+            global_functions=[self.schema("help"), self.schema("help")]
+        )
+
+        with self.assertRaises(FlowInitializationError) as context:
+            await flow_manager.initialize(self.node("n"))
+
+        self.assertIn("Duplicate function 'help'", str(context.exception))
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
+
+    async def test_transition_to_duplicate_node_keeps_current_state(self):
+        flow_manager = self.make_manager()
+        await flow_manager.initialize(self.node("a", self.schema("a_fn")))
+        self.mock_worker.queue_frames.reset_mock()
+
+        with self.assertRaises(FlowError):
+            await flow_manager.set_node_from_config(
+                self.node("b", self.schema("dup"), self.schema("dup"))
+            )
+
+        self.assertEqual(flow_manager.current_node, "a")
+        self.assertEqual(flow_manager._current_functions, {"a_fn"})
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})
+
+    async def test_distinct_names_across_globals_and_node_succeed(self):
+        async def lookup(flow_manager, city: str):
+            """Look up a city.
+
+            Args:
+                city: A city.
+            """
+            return None, None
+
+        flow_manager = self.make_manager(global_functions=[self.schema("help"), lookup])
+        await flow_manager.initialize(self.node("n", self.schema("book")))
+
+        self.assertEqual(flow_manager._current_functions, {"help", "lookup", "book"})
+        self.assertEqual(
+            {tool.name for tool in get_advertised_tools(self.mock_worker).standard_tools},
+            {"help", "lookup", "book"},
+        )

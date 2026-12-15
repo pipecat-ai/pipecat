@@ -832,6 +832,12 @@ class FlowManager(BaseObject):
                         f"Invalid function format in node '{node_id}'. "
                         "Use FlowsFunctionSchema or direct functions."
                     )
+                if tool.name in new_functions:
+                    raise InvalidFunctionError(
+                        f"Duplicate function '{tool.name}' in node '{node_id}'. "
+                        "Function names must be unique across the node's functions and "
+                        "global_functions."
+                    )
                 standard_functions.append(await self._create_function_schema(tool))
                 new_functions.add(tool.name)
                 if isinstance(tool, FlowsFunctionSchema) and tool.metadata is not None:
