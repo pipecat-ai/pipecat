@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms.text_transform import transform_language
+from pipecat.utils.text.transforms.text_transform import language_entry, transform_language
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 
@@ -75,5 +75,5 @@ async def email_to_speech(
     language = transform_language("email_to_speech", language, _LANGUAGES)
     if language is None:
         return text
-    words = _LANGUAGES[language]
+    words = language_entry(_LANGUAGES, language)
     return _EMAIL_RE.sub(lambda m: _email_to_spoken(m, words), text)

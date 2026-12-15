@@ -12,68 +12,23 @@ from dataclasses import dataclass
 from functools import cache
 from typing import overload
 
-from num2words import num2words
-
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import missing_zero
-from pipecat.utils.text.transforms.text_transform import TextTransform, transform_language
+from pipecat.utils.text.transforms._numbers_language import NumberLanguage, number_language
+from pipecat.utils.text.transforms.text_transform import (
+    TextTransform,
+    language_entry,
+    transform_language,
+)
 
-
-@dataclass(frozen=True)
-class _PercentLanguage:
-    """How one language writes a percentage, and the words it says it with.
-
-    Parameters:
-        num2words_lang: The language code num2words spells whole numbers in.
-        decimal: The decimal separator written in a number (``"."`` or ``","``).
-        group: The thousands separator written in a number.
-        percent: The word for the percent sign.
-        point: The word read between a number's whole part and its fraction.
-        to: The word a range's dash is read as.
-        minus: The word for a minus sign.
-    """
-
-    num2words_lang: str
-    decimal: str
-    group: str
-    percent: str
-    point: str
-    to: str
-    minus: str
-
-
-# The languages this transform writes; text in any other language is left unchanged.
-# Spain writes a decimal comma ("12,5 %"); Mexico, like English, a decimal point.
-_LANGUAGES: dict[Language, _PercentLanguage] = {
-    Language.EN: _PercentLanguage(
-        num2words_lang="en",
-        decimal=".",
-        group=",",
-        percent="percent",
-        point="point",
-        to="to",
-        minus="minus",
-    ),
-    Language.ES: _PercentLanguage(
-        num2words_lang="es",
-        decimal=",",
-        group=".",
-        percent="por ciento",
-        point="coma",
-        to="a",
-        minus="menos",
-    ),
-    Language.ES_MX: _PercentLanguage(
-        num2words_lang="es",
-        decimal=".",
-        group=",",
-        percent="por ciento",
-        point="punto",
-        to="a",
-        minus="menos",
-    ),
+# The word for the percent sign in each language this transform writes; text in any
+# other language is left unchanged. How a number is written and read comes from the
+# language's number conventions, so Mexican Spanish reads "12.5 %" and Spain "12,5 %".
+_PERCENT: dict[Language, str] = {
+    Language.EN: "percent",
+    Language.ES: "por ciento",
 }
 
 
@@ -172,28 +127,26 @@ def expand_percentages(
 
 
 def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
-    def _percent_to_words(match: re.Match, spec: _PercentLanguage) -> str:
-        whole = num2words(int(match.group(1).replace(spec.group, "")), lang=spec.num2words_lang)
+    def _percent_to_words(match: re.Match, numbers: NumberLanguage, percent: str) -> str:
+        whole = int(match.group(1).replace(numbers.group, ""))
         # By default a decimal is read as a quantity, without its trailing zeros.
-        frac_str = match.group(2) or ""
+        fraction = match.group(2) or ""
         if not read_trailing_zeros:
-            frac_str = frac_str.rstrip("0")
-        if frac_str:
-            digits = " ".join(num2words(int(d), lang=spec.num2words_lang) for d in frac_str)
-            whole = f"{whole} {spec.point} {digits}"
-        return f"{whole} {spec.percent}"
+            fraction = fraction.rstrip("0")
+        return f"{numbers.spell_decimal(whole, fraction)} {percent}"
 
     async def _transform(
         text: str, text_type: str | TextType, language: Language | None = None
     ) -> str:
-        language = transform_language("expand_percentages", language, _LANGUAGES)
+        language = transform_language("expand_percentages", language, _PERCENT)
         if language is None:
             return text
-        spec = _LANGUAGES[language]
-        patterns = _patterns(spec.decimal, spec.group)
+        numbers = number_language(language)
+        percent = language_entry(_PERCENT, language)
+        patterns = _patterns(numbers.decimal, numbers.group)
         text = patterns.missing_zero.sub("0", text)
-        text = patterns.range.sub(lambda m: f"{m.group(1).rstrip()} {spec.to} ", text)
-        text = patterns.negative.sub(f"{spec.minus} ", text)
-        return patterns.percent.sub(lambda m: _percent_to_words(m, spec), text)
+        text = patterns.range.sub(lambda m: f"{m.group(1).rstrip()} {numbers.to} ", text)
+        text = patterns.negative.sub(f"{numbers.minus} ", text)
+        return patterns.percent.sub(lambda m: _percent_to_words(m, numbers, percent), text)
 
     return _transform

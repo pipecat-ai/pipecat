@@ -7,7 +7,8 @@
 """The text transform callable shared by STT and TTS services and the LLM text processor."""
 
 import inspect
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from typing import TypeVar
 
 from loguru import logger
 
@@ -31,6 +32,8 @@ reaches the synthesizer only, and the context keeps the text as the LLM wrote it
 everything downstream: the voice, the context and the client. On an STT service it
 rewrites what the user said before anything else sees it, observers included.
 """
+
+T = TypeVar("T")
 
 
 def _accepts_language(transform: TextTransform) -> bool:
@@ -80,19 +83,44 @@ def to_language(value: Language | str | None) -> Language | None:
         return None
 
 
+def _base_language(language: Language) -> Language | None:
+    return to_language(language.value.split("-")[0])
+
+
+def language_entry(table: Mapping[Language, T], language: Language) -> T | None:
+    """Look a language up in a table kept per language.
+
+    A regional variant with no entry of its own uses its base language's:
+    :attr:`Language.ES_AR` uses the entry for :attr:`Language.ES`.
+
+    Args:
+        table: The entries, by language.
+        language: The language to look up.
+
+    Returns:
+        The entry for the language, or ``None`` when there is none.
+    """
+    if language in table:
+        return table[language]
+    base = _base_language(language)
+    return table.get(base) if base is not None else None
+
+
 _warned: set[tuple[str, Language]] = set()
 
 
 def transform_language(
     name: str, language: Language | None, supported: Collection[Language]
 ) -> Language | None:
-    """Pick which of a transform's languages to write text in.
+    """Pick the language a transform writes text in.
 
-    A language the transform supports is used as it is. A regional variant it has
-    nothing specific for uses its base language: a transform that supports
-    :attr:`Language.ES` writes :attr:`Language.ES_AR` text in Spanish. Text whose
-    language is unknown (``None``) is written in English. The first time a
-    transform is given a language it doesn't support, a warning naming it is logged.
+    A transform supports a language it lists, and a regional variant of one it
+    lists: a transform that supports :attr:`Language.ES` writes
+    :attr:`Language.ES_AR` text in Spanish. The language is returned as given, so
+    a table kept per language can still have an entry for the region (see
+    :func:`language_entry`). Text whose language is unknown (``None``) is written
+    in English. The first time a transform is given a language it doesn't
+    support, a warning naming it is logged.
 
     Args:
         name: The transform's name, for the warning.
@@ -104,11 +132,8 @@ def transform_language(
     """
     if language is None:
         return Language.EN
-    if language in supported:
+    if language in supported or _base_language(language) in supported:
         return language
-    base = to_language(language.value.split("-")[0])
-    if base in supported:
-        return base
     if (name, language) not in _warned:
         _warned.add((name, language))
         logger.warning(f"{name} doesn't support {language.value}; leaving the text unchanged")

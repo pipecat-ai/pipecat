@@ -8,9 +8,27 @@
 
 import re
 
+
+def grouped_digits(group: str = ",", lakh: bool = True) -> str:
+    """Build a pattern for a whole number written with or without grouping.
+
+    Meant to sit inside a capture group.
+
+    Args:
+        group: The thousands separator (``","`` in "1,000,000").
+        lakh: Also accept Indian lakh/crore grouping ("1,00,000").
+
+    Returns:
+        The regex fragment.
+    """
+    g = re.escape(group)
+    plain = rf"\d{{1,3}}(?:{g}\d{{3}})*|\d+"
+    return rf"\d{{1,2}}(?:{g}\d{{2}})+{g}\d{{3}}|{plain}" if lakh else plain
+
+
 # A whole number written with thousands grouping ("1,000,000"), Indian lakh/crore
 # grouping ("1,00,000") or no grouping. Meant to sit inside a capture group.
-GROUPED_DIGITS = r"\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+"
+GROUPED_DIGITS = grouped_digits()
 
 
 def minus_before(amount_start: str) -> re.Pattern[str]:
@@ -29,9 +47,9 @@ def minus_before(amount_start: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w.,])[-−](?={amount_start})")
 
 
-def say_minus(pattern: re.Pattern[str], text: str) -> str:
-    """Replace each sign matched by ``pattern`` with the word "minus "."""
-    return pattern.sub("minus ", text)
+def say_minus(pattern: re.Pattern[str], text: str, minus: str = "minus") -> str:
+    """Replace each sign matched by ``pattern`` with the word for it ("minus ")."""
+    return pattern.sub(f"{minus} ", text)
 
 
 def missing_zero(amount_end: str, decimal: str = ".") -> re.Pattern[str]:

@@ -30,7 +30,11 @@ from pipecat.utils.text.transforms import (
     expand_units,
     normalize_dates,
 )
-from pipecat.utils.text.transforms.text_transform import apply_text_transform, to_language
+from pipecat.utils.text.transforms.text_transform import (
+    apply_text_transform,
+    language_entry,
+    to_language,
+)
 from tests.test_stt_service import _make_capturing_service, pushed_frames  # noqa: F401
 from tests.test_tts_expression import EXPRESSIVE, PushTextTTSService, record_requests
 
@@ -87,6 +91,14 @@ async def test_a_transform_with_an_unrelated_third_argument_is_not_given_the_lan
     assert await apply_text_transform(suffix, "hi", "*", Language.ES) == "hi!"
 
 
+def test_a_region_uses_its_own_entry_or_its_base_languages():
+    table = {Language.ES: "es", Language.ES_MX: "mx"}
+
+    assert language_entry(table, Language.ES_MX) == "mx"
+    assert language_entry(table, Language.ES_AR) == "es"
+    assert language_entry(table, Language.FR) is None
+
+
 def test_a_language_code_is_read_as_a_language():
     assert to_language("es-ES") == Language.ES_ES
     assert to_language(Language.EN) == Language.EN
@@ -132,6 +144,8 @@ async def test_leaving_a_language_unchanged_warns_once(warnings):
         (Language.ES, "Baja un -3 %", "Baja un menos tres por ciento"),
         (Language.ES, "Solo ,5 %", "Solo cero coma cinco por ciento"),
         (Language.ES, "De 5-10 %", "De 5 a diez por ciento"),
+        # Before "mil", "uno" shortens.
+        (Language.ES, "Un 21.000 %", "Un veintiún mil por ciento"),
         # A region with no table of its own uses its base language's.
         (Language.ES_AR, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
         # Mexico writes a decimal point.
