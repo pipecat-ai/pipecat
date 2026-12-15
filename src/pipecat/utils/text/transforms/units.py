@@ -34,6 +34,13 @@ def _degree_tail(scale: str) -> str:
 # range's dash is a word by the time units are read.
 _CONTINUES = re.compile(r"(?:[\w.,/:\-–−]|\d[ \u00a0\u202f])\Z")
 
+
+def _continues(text: str, pos: int) -> bool:
+    """Whether the number at *pos* is part of something longer."""
+    # The pattern spans at most two characters, so only those are searched.
+    return _CONTINUES.search(text, max(0, pos - 2), pos) is not None
+
+
 # Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
 _NOT_ACRONYM_UNIT = r"(?!(?-i:HRS?|MINS?|SECS?)\b)"
 
@@ -160,7 +167,7 @@ async def expand_units(
         # longer number ("1.500 km") or another expression ("05/10/2023 kg").
         number = match.group(1)
         name = unit.singular if number == "1" else unit.plural
-        if not _CONTINUES.search(match.string, 0, match.start(1)):
+        if not _continues(match.string, match.start(1)):
             number = numbers.spell_for_noun(number, unit.feminine)
         return numbers.with_noun(number, name)
 
@@ -190,7 +197,7 @@ async def expand_units(
         # The first number agrees with the unit written after the second.
         first = match.group(2).rstrip()
         unit = _unit_at(match.string, match.end())
-        if unit and not _CONTINUES.search(match.string, 0, match.start()):
+        if unit and not _continues(match.string, match.start()):
             first = numbers.spell_for_noun(first, unit.feminine)
         return f"{first_minus}{first} {numbers.to} {second_minus}"
 
