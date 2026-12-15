@@ -30,7 +30,7 @@ def _replace(say: Callable[[datetime], str], year: str, month: str, day: str) ->
 
 
 async def normalize_dates(
-    text: str, text_type: str | TextType, language: Language | None = None
+    text: str, text_type: str | TextType, language: Language | str | None = None
 ) -> str:
     """Expand date expressions to their spoken form.
 

@@ -86,7 +86,6 @@ from pipecat.utils.text.transforms.pronunciations import (
 from pipecat.utils.text.transforms.text_transform import (
     TextTransform,
     apply_text_transform,
-    to_language,
 )
 from pipecat.utils.text.word_timestamp_utils import merge_punct_tokens
 from pipecat.utils.types import is_given
@@ -323,9 +322,9 @@ class TTSService(AIService):
 
         # The language text transforms are given. The language setting is stored as
         # the provider's code ("spanish", "es-es"), which can't be read back as a
-        # Language, so it is kept here before the conversion below.
-        self._text_transform_language: Language | None = (
-            to_language(self._settings.language) if is_given(self._settings.language) else None
+        # Language, so it is kept here as given, before the conversion below.
+        self._text_transform_language: Language | str | None = (
+            self._settings.language if is_given(self._settings.language) else None
         )
 
         # Runtime updates are converted by _update_settings(), but init-time
@@ -1393,7 +1392,7 @@ class TTSService(AIService):
         if is_given(language):
             self._text_aggregator.set_language(language)
             self._skipped_text_aggregator.set_language(language)
-            self._text_transform_language = to_language(language)
+            self._text_transform_language = language
 
         # A setting such as the model can change what the service performs.
         if self._expression_formatter and self._expression_formatter.capabilities() != capabilities:

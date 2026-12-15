@@ -209,7 +209,7 @@ def _keep_code_apart(match: re.Match, spoken: str) -> str:
 
 
 async def expand_currency(
-    text: str, text_type: str | TextType, language: Language | None = None
+    text: str, text_type: str | TextType, language: Language | str | None = None
 ) -> str:
     """Expand currency amounts to their spoken form.
 

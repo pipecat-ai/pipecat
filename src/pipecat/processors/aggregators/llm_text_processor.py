@@ -32,7 +32,6 @@ from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 from pipecat.utils.text.transforms.text_transform import (
     TextTransform,
     apply_text_transform,
-    to_language,
 )
 
 
@@ -89,7 +88,7 @@ class LLMTextProcessor(FrameProcessor):
         super().__init__(**kwargs)
         self._text_aggregator: BaseTextAggregator = text_aggregator or SimpleTextAggregator()
         self._text_transforms: list[tuple[TextType | str, TextTransform]] = text_transforms or []
-        self._language = to_language(language)
+        self._language = language
         self._skip_tts: bool | None = None
 
     def add_text_transformer(

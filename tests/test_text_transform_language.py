@@ -135,6 +135,8 @@ def test_a_region_uses_its_own_entry_or_its_base_languages():
 
 def test_a_language_code_is_read_as_a_language():
     assert to_language("es-ES") == Language.ES_ES
+    assert to_language("es-ar") == Language.ES_AR
+    assert to_language("EN_us") == Language.EN_US
     assert to_language(Language.EN) == Language.EN
     assert to_language("not-a-language") is None
     assert to_language(None) is None
@@ -265,3 +267,25 @@ async def test_llm_text_processor_transforms_are_given_its_language():
     )
 
     assert seen and set(seen) == {Language.ES}
+
+
+@pytest.mark.asyncio
+async def test_llm_text_processor_keeps_a_code_that_names_no_language():
+    seen = []
+
+    async def record(text, text_type, language):
+        seen.append(language)
+        return text
+
+    await run_test(
+        LLMTextProcessor(text_transforms=[("*", record)], language="xx-YY"),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hola."),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+
+    # Kept as given, so the built-in transforms leave the text unchanged rather
+    # than reading it as English.
+    assert seen and set(seen) == {"xx-YY"}

@@ -156,7 +156,7 @@ class VoiceFormatter:
             self._transforms.append(replace_text(custom_replacements))
 
     async def __call__(
-        self, text: str, text_type: str | TextType, language: Language | None = None
+        self, text: str, text_type: str | TextType, language: Language | str | None = None
     ) -> str:
         """Apply all configured transforms in order.
 

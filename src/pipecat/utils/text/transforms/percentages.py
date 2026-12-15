@@ -119,7 +119,7 @@ def expand_percentages(
 
 def _percent_transform(
     read_trailing_zeros: bool,
-) -> Callable[[str, str | TextType, Language | None], Awaitable[str]]:
+) -> Callable[[str, str | TextType, Language | str | None], Awaitable[str]]:
     def _percent_to_words(match: re.Match, numbers: NumberLanguage, percent: str) -> str:
         whole = int(match.group(1).replace(numbers.group, ""))
         # By default a decimal is read as a quantity, without its trailing zeros.
@@ -129,7 +129,7 @@ def _percent_transform(
         return f"{numbers.spell_decimal(whole, fraction)} {percent}"
 
     async def _transform(
-        text: str, text_type: str | TextType, language: Language | None = None
+        text: str, text_type: str | TextType, language: Language | str | None = None
     ) -> str:
         found = transform_entry("expand_percentages", language, PERCENT)
         if found is None:

@@ -112,7 +112,7 @@ def _patterns(units: UnitLanguage, numbers: NumberLanguage) -> _UnitPatterns:
 
 
 async def expand_units(
-    text: str, text_type: str | TextType, language: Language | None = None
+    text: str, text_type: str | TextType, language: Language | str | None = None
 ) -> str:
     """Expand unit abbreviations to their full spoken form.
 

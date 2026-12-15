@@ -31,7 +31,7 @@ def _email_to_spoken(match: re.Match, words: EmailWords) -> str:
 
 
 async def email_to_speech(
-    text: str, text_type: str | TextType, language: Language | None = None
+    text: str, text_type: str | TextType, language: Language | str | None = None
 ) -> str:
     """Transform email addresses into their spoken form.
 

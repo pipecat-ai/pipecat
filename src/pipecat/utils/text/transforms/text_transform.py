@@ -18,14 +18,15 @@ from pipecat.utils.text.base_text_aggregator import TextType
 
 TextTransform = (
     Callable[[str, str | TextType], Awaitable[str]]
-    | Callable[[str, str | TextType, Language | None], Awaitable[str]]
+    | Callable[[str, str | TextType, Language | str | None], Awaitable[str]]
 )
 """An async callable that rewrites text of a given type: ``(text, text_type) -> text``.
 
 A transform that also takes a ``language`` argument, ``(text, text_type, language)``,
 is given the language of the text: the TTS service's language, the language of the
 transcript, or the language set on the LLM text processor. It is ``None`` when the
-language is unknown.
+language is unknown, and the code as the source reported it (``"xx-YY"``) when that
+code names no :class:`Language`.
 
 Where a transform is registered decides who sees the rewrite. On a TTS service it
 reaches the synthesizer only, and the context keeps the text as the LLM wrote it. On
@@ -73,7 +74,8 @@ async def apply_text_transform(
         text_type: The type of the text.
         language: The language of the text, or ``None`` when unknown. A language
             code ("es-AR"), as some STT services report it, is given to the
-            transform as a :class:`Language` when it names one.
+            transform as the :class:`Language` it names, and as given when it names
+            none.
 
     Returns:
         The rewritten text.
@@ -87,6 +89,9 @@ async def apply_text_transform(
 def to_language(value: Language | str | None) -> Language | None:
     """Read a language given as a :class:`Language` or a code such as ``"es-ES"``.
 
+    A code is matched whatever its case, with ``-`` or ``_`` between its parts
+    (``"es-ar"`` and ``"es_AR"`` are :attr:`Language.ES_AR`).
+
     Args:
         value: The language, a language code, or ``None``.
 
@@ -95,10 +100,10 @@ def to_language(value: Language | str | None) -> Language | None:
     """
     if value is None or isinstance(value, Language):
         return value
-    try:
-        return Language(value)
-    except ValueError:
-        return None
+    return _LANGUAGES_BY_CODE.get(value.replace("_", "-").lower())
+
+
+_LANGUAGES_BY_CODE = {language.value.lower(): language for language in Language}
 
 
 def _base_language(language: Language) -> Language | None:

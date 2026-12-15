@@ -104,7 +104,7 @@ def expand_numbers(
         return numbers.spell_decimal(whole, frac_str or "")
 
     async def _transform(
-        text: str, text_type: str | TextType, language: Language | None = None
+        text: str, text_type: str | TextType, language: Language | str | None = None
     ) -> str:
         found = transform_entry("expand_numbers", language, NUMBERS)
         if found is None:
