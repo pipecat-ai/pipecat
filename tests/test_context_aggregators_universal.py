@@ -1803,6 +1803,48 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
 
+    async def test_a_response_started_elsewhere_settles_a_held_result(self):
+        """A user turn that doesn't interrupt runs the LLM, and that response answers the result."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+        _, up_frames = await run_test(
+            aggregator,
+            frames_to_send=[
+                BotStartedSpeakingFrame(),
+                LLMFullResponseStartFrame(),
+                TTSTextFrame("Let me check.", text_type=TextType.SENTENCE),
+                FunctionCallInProgressFrame(
+                    function_name="lookup",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="lookup",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"answer": 42},
+                ),
+                SleepFrame(),
+                UserStartedSpeakingFrame(),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+                # The user is speaking, so the held push waits.
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+                # The user's turn runs the LLM from the user aggregator.
+                UserStoppedSpeakingFrame(),
+                BotStartedSpeakingFrame(),
+                LLMFullResponseStartFrame(),
+                TTSTextFrame("The answer is 42.", text_type=TextType.SENTENCE),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+        )
+        self.assertFalse([f for f in up_frames if isinstance(f, LLMContextFrame)])
+
     async def test_a_turn_closing_with_nothing_held_runs_no_llm(self):
         """Closing a turn only keeps a run that was already waiting; it never starts one."""
         aggregator = LLMAssistantAggregator(LLMContext())

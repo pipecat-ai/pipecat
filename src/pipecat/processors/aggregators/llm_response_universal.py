@@ -1905,6 +1905,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # re-invocation until the bot stops speaking. This flag is set to True in that case
         # so that `BotStoppedSpeakingFrame` knows to push a context frame. Multiple results
         # arriving in the same speaking window are bundled into a single deferred push.
+        # A response that starts meanwhile settles it, as it does an owed push.
         self._push_context_on_bot_stopped_speaking: bool = False
 
         # A function call result asked to run inference and the push hasn't happened yet:
@@ -2028,6 +2029,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
+            self._push_context_on_bot_stopped_speaking = False
             await self._handle_llm_start(frame)
         elif isinstance(frame, LLMFullResponseEndFrame):
             await self._handle_llm_end(frame)
