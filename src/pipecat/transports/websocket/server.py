@@ -512,6 +512,8 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
     async def _write_audio_sleep(self):
         """Simulate audio device timing by sleeping between audio chunks."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)
