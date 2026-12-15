@@ -13,6 +13,7 @@ from loguru import logger
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from openai._types import NotGiven as OpenAINotGiven
 
+from pipecat import version as pipecat_version
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
@@ -22,6 +23,8 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 
 # Settings with no ``/v1/think`` request field. The endpoint rejects any field it
 # doesn't accept, so these are left out of the request.
+USER_AGENT = f"pipecat/{pipecat_version()}"
+
 _UNSUPPORTED_SETTINGS = (
     "frequency_penalty",
     "presence_penalty",
@@ -132,7 +135,11 @@ class DeepgramLLMService(OpenAILLMService):
                 ),
                 event_hooks={"request": [_route_to_think]},
             ),
-            default_headers={**(default_headers or {}), "Authorization": f"Token {api_key}"},
+            default_headers={
+                **(default_headers or {}),
+                "Authorization": f"Token {api_key}",
+                "User-Agent": USER_AGENT,
+            },
         )
 
     def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:

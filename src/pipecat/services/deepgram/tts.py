@@ -19,6 +19,7 @@ import aiohttp
 from loguru import logger
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -32,6 +33,8 @@ from pipecat.services.tts_service import TTSService, WebsocketTTSService
 from pipecat.utils.text.phonemes import ipa_phones, normalize_ipa, stress_before_vowels
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import NOT_GIVEN, NotGiven
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 
 @dataclass
@@ -265,7 +268,10 @@ class DeepgramTTSService(WebsocketTTSService):
 
             url = f"{self._base_url}/v1/speak?{'&'.join(params)}"
 
-            headers = {"Authorization": f"Token {self._api_key}"}
+            headers = {
+                "Authorization": f"Token {self._api_key}",
+                "User-Agent": USER_AGENT,
+            }
 
             websocket = await self._websocket_connect(url, additional_headers=headers)
             self._websocket = websocket
@@ -518,7 +524,11 @@ class DeepgramHttpTTSService(TTSService):
         # Build URL with parameters
         url = f"{self._base_url}/v1/speak"
 
-        headers = {"Authorization": f"Token {self._api_key}", "Content-Type": "application/json"}
+        headers = {
+            "Authorization": f"Token {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        }
 
         params = {
             "model": self._settings.voice,
