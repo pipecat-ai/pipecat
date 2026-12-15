@@ -195,6 +195,47 @@ async def test_numbers_in_spanish_above_the_cutoff_are_read_digit_by_digit():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "text", "expected"),
+    [
+        # The symbol is written before or after the amount.
+        (Language.ES, "Cuesta 42,50 €", "Cuesta cuarenta y dos euros con cincuenta céntimos"),
+        (Language.ES, "Cuesta €42,50", "Cuesta cuarenta y dos euros con cincuenta céntimos"),
+        (
+            Language.ES,
+            "Son 1.234,56 €",
+            "Son mil doscientos treinta y cuatro euros con cincuenta y seis céntimos",
+        ),
+        # The number agrees with the currency's gender.
+        (Language.ES, "Son 21 €", "Son veintiún euros"),
+        (Language.ES, "Son 1 €", "Son un euro"),
+        (Language.ES, "Son £21", "Son veintiuna libras"),
+        (Language.ES, "Son £200", "Son doscientas libras"),
+        # A round million takes "de" before the currency.
+        (Language.ES, "Son 1.000.000 €", "Son un millón de euros"),
+        (Language.ES, "Ganó $2,5 millones", "Ganó dos coma cinco millones de dólares"),
+        (Language.ES, "Ganó $3 mil millones", "Ganó tres mil millones de dólares"),
+        (Language.ES, "Ganó £200 mil", "Ganó doscientas mil libras"),
+        (Language.ES, "Ganó $21 millones", "Ganó veintiún millones de dólares"),
+        # Ranges and negative amounts.
+        (Language.ES, "De $10-20", "De diez dólares a veinte dólares"),
+        (Language.ES, "De 10-20 €", "De 10 a veinte euros"),
+        (Language.ES, "Baja -5 €", "Baja menos cinco euros"),
+        (Language.ES, "Son US$5", "Son cinco dólares"),
+        # "$" is the peso in Mexico and much of South America.
+        (Language.ES_MX, "Cuesta $42.50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
+        (Language.ES_MX, "Cuesta US$42.50", "Cuesta cuarenta y dos dólares con cincuenta centavos"),
+        (Language.ES_AR, "Cuesta $42,50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
+        # An amount written in the other convention is left whole.
+        (Language.ES, "Cuesta $42.50", "Cuesta $42.50"),
+        (Language.ES_MX, "Son 42,50 €", "Son 42,50 €"),
+    ],
+)
+async def test_currency_in_spanish(language, text, expected):
+    assert await expand_currency(text, "*", language) == expected
+
+
+@pytest.mark.asyncio
 async def test_email_in_spanish():
     text = "Escribe a ana_lopez-g+news@mi-empresa.com.mx"
 
@@ -204,13 +245,11 @@ async def test_email_in_spanish():
 
 
 @pytest.mark.asyncio
-async def test_voice_formatter_writes_spanish_where_its_transforms_do():
+async def test_voice_formatter_writes_spanish():
     formatter = VoiceFormatter()
 
-    # Percentages and email addresses are read in Spanish; the amount, which
-    # expand_currency doesn't support in Spanish, is left as written.
     assert await formatter("Un 15 % de $40 para ana@empresa.es", "*", Language.ES) == (
-        "Un quince por ciento de $40 para ana arroba empresa punto es"
+        "Un quince por ciento de cuarenta dólares para ana arroba empresa punto es"
     )
 
 
@@ -289,10 +328,18 @@ async def test_expressive_tts_transforms_are_given_the_service_language():
 async def test_stt_transforms_are_given_the_transcript_language(pushed_frames):  # noqa: F811
     service = _make_capturing_service(text_transforms=[("*", expand_currency)])
 
-    for text, language in [("Cuesta $5", Language.ES), ("It costs $5", Language.EN)]:
+    for text, language in [
+        ("Cuesta $5", Language.FR),
+        ("Cuesta $5", Language.ES),
+        ("It costs $5", Language.EN),
+    ]:
         await service.push_frame(TranscriptionFrame(text, "user", "now", language=language))
 
-    assert [f.text for f in pushed_frames] == ["Cuesta $5", "It costs five dollars"]
+    assert [f.text for f in pushed_frames] == [
+        "Cuesta $5",
+        "Cuesta cinco dólares",
+        "It costs five dollars",
+    ]
 
 
 @pytest.mark.asyncio
