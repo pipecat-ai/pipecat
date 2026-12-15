@@ -353,13 +353,14 @@ class InputParams(BaseModel):
             set, the service applies the lowest level the model accepts.
         enable_affective_dialog: Enable affective dialog, which allows Gemini
             to adapt to expression and tone. Defaults to None.
-            Only the 2.5 Flash Live models act on it; the 3.8 Live models
-            dropped the feature and ignore the field.
+            Only the 2.5 Flash Live models act on it; the 3.8 Live and
+            Gemini 4 Live models dropped the feature and ignore the field.
         proactivity: Proactivity settings, which allows Gemini to proactively
             decide how to behave, such as whether to avoid responding to
             content that is not relevant. Defaults to None.
-            The 3.8 Live models have proactive audio on at all times and
-            reject a setup that sets ``proactive_audio`` to False.
+            The 3.8 Live and Gemini 4 Live models have proactive audio on at
+            all times and reject a setup that sets ``proactive_audio`` to
+            False.
         extra: Additional parameters. Defaults to empty dict.
     """
 
@@ -401,11 +402,11 @@ class GeminiLiveLLMSettings(LLMSettings):
             ``thinking_level``; when none is set, the service applies the
             lowest level the model accepts.
         enable_affective_dialog: Whether to enable affective dialog. Only the
-            2.5 Flash Live models act on it; the 3.8 Live models dropped the
-            feature and ignore the field.
-        proactivity: Proactivity configuration. The 3.8 Live models have
-            proactive audio on at all times and reject a setup that sets
-            ``proactive_audio`` to False.
+            2.5 Flash Live models act on it; the 3.8 Live and Gemini 4 Live
+            models dropped the feature and ignore the field.
+        proactivity: Proactivity configuration. The 3.8 Live and Gemini 4
+            Live models have proactive audio on at all times and reject a
+            setup that sets ``proactive_audio`` to False.
     """
 
     voice: str | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -695,7 +696,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="models/gemini-3.8-live",
+            model="models/gemini-4-live",
             system_instruction=system_instruction,
             voice="Charon",
             frequency_penalty=None,
