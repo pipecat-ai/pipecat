@@ -11,7 +11,6 @@ of audio from both user input and bot output sources, with support for various a
 configurations and event-driven processing.
 """
 
-import asyncio
 import time
 from dataclasses import dataclass
 
@@ -46,13 +45,6 @@ from pipecat.utils.errors import ErrorCategory
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 # How often audio is handed to storage when no buffer_size is given.
 _STORAGE_BUFFER_SECS = 30
-
-# How long cleanup waits for recordings still being stored.
-_STORAGE_CLEANUP_TIMEOUT_SECS = 60
-
-# Markers on the storage queue, between chunks of audio.
-_END_OF_RECORDING = object()
-_END_OF_STORAGE = object()
 
 _DEPRECATED_TURN_AUDIO_EVENTS = {
     "on_user_turn_audio_data": "on_user_turn_audio",
@@ -165,8 +157,9 @@ class AudioBufferProcessor(FrameProcessor):
         self._enable_turn_audio = enable_turn_audio
         self._auto_start_recording = auto_start_recording
         self._storage = storage
-        self._storage_queue: asyncio.Queue[object] = asyncio.Queue()
-        self._storage_task: asyncio.Task | None = None
+        if storage:
+            storage.add_event_handler("on_recording_stored", self._on_recording_stored)
+            storage.add_event_handler("on_recording_error", self._on_recording_error)
 
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
@@ -274,6 +267,8 @@ class AudioBufferProcessor(FrameProcessor):
             # Without a buffer size, audio is emitted only when recording
             # stops, so storage would receive the whole call at once.
             self._buffer_size = self._audio_buffer_size_1s * _STORAGE_BUFFER_SECS
+        if self._storage:
+            await self._storage.setup(setup.task_manager)
 
     async def start_recording(self):
         """Start recording audio from both user and bot.
@@ -288,10 +283,8 @@ class AudioBufferProcessor(FrameProcessor):
         self._reset_recording()
         await self._input_resampler.reset()
         await self._output_resampler.reset()
-        if self._storage and not self._storage_task:
-            self._storage_task = self.create_task(
-                self._store_recordings(self._storage), "recording_storage"
-            )
+        if self._storage:
+            await self._storage.start_recording(self._sample_rate, self._num_channels)
         await self._call_event_handler("on_recording_started")
 
     async def stop_recording(self):
@@ -310,28 +303,18 @@ class AudioBufferProcessor(FrameProcessor):
         await self._call_on_audio_data_handler()
         self._reset_recording(clear_turn_audio=False)
         self._recording = False
-        if self._storage_task:
-            self._storage_queue.put_nowait(_END_OF_RECORDING)
+        if self._storage:
+            await self._storage.stop_recording()
         await self._call_event_handler("on_recording_stopped")
 
     async def cleanup(self):
         """Stop recording, wait for recordings still being stored, and clean up.
 
-        Waits up to 60 seconds for storage, then aborts whatever is left.
+        Waits as long as the storage's ``cleanup_timeout_secs``.
         """
         await self.stop_recording()
-        if self._storage_task:
-            self._storage_queue.put_nowait(_END_OF_STORAGE)
-            _, pending = await asyncio.wait(
-                {self._storage_task}, timeout=_STORAGE_CLEANUP_TIMEOUT_SECS
-            )
-            if pending:
-                logger.warning(
-                    f"{self}: recording storage didn't finish within "
-                    f"{_STORAGE_CLEANUP_TIMEOUT_SECS}s, aborting it"
-                )
-                await self.cancel_task(self._storage_task)
-            self._storage_task = None
+        if self._storage:
+            await self._storage.cleanup()
         await super().cleanup()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -611,8 +594,8 @@ class AudioBufferProcessor(FrameProcessor):
 
         # Call original handler with merged audio
         merged_audio = self.merge_audio_buffers()
-        if self._storage_task:
-            self._storage_queue.put_nowait(merged_audio)
+        if self._storage:
+            await self._storage.write_audio(merged_audio)
         await self._call_event_handler(
             "on_audio_data", merged_audio, self._sample_rate, self._num_channels
         )
@@ -626,41 +609,15 @@ class AudioBufferProcessor(FrameProcessor):
             self._num_channels,
         )
 
-    async def _store_recordings(self, storage: BaseRecordingStorage):
-        """Hand each recording's audio to storage, in order, one recording at a time."""
-        # Whether storage has started the current recording, and whether the
-        # current recording failed, in which case the rest of its audio is dropped.
-        recording = False
-        failed = False
-        try:
-            while (item := await self._storage_queue.get()) is not _END_OF_STORAGE:
-                try:
-                    if item is _END_OF_RECORDING:
-                        failed = False
-                        if recording:
-                            location = await storage.finish()
-                            recording = False
-                            await self._call_event_handler("on_recording_stored", location)
-                    elif isinstance(item, bytes) and not failed:
-                        # Started on the first audio, so a recording without
-                        # audio stores nothing.
-                        if not recording:
-                            recording = True
-                            await storage.start(self._sample_rate, self._num_channels)
-                        await storage.write(item)
-                except Exception as e:
-                    failed = item is not _END_OF_RECORDING
-                    recording = False
-                    await storage.abort()
-                    # Only this recording is lost, so the processor stays
-                    # usable whatever category the exception would get.
-                    await self.push_error(
-                        f"Recording storage failed: {e}", e, category=ErrorCategory.UNKNOWN
-                    )
-        except asyncio.CancelledError:
-            if recording:
-                await storage.abort()
-            raise
+    async def _on_recording_stored(self, storage: BaseRecordingStorage, location: str):
+        await self._call_event_handler("on_recording_stored", location)
+
+    async def _on_recording_error(self, storage: BaseRecordingStorage, error: Exception):
+        # Only this recording is lost, so the processor stays usable whatever
+        # category the exception would get.
+        await self.push_error(
+            f"Recording storage failed: {error}", error, category=ErrorCategory.UNKNOWN
+        )
 
     def _buffer_has_audio(self, buffer: bytearray) -> bool:
         """Check if a buffer contains audio data."""

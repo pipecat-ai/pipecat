@@ -87,10 +87,10 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         storage = _make_storage(client)
         audio = _audio(4000)
 
-        await storage.start(16000, 2)
-        await storage.write(audio[:1000])
-        await storage.write(audio[1000:])
-        location = await storage.finish()
+        await storage._start(16000, 2)
+        await storage._write(audio[:1000])
+        await storage._write(audio[1000:])
+        location = await storage._finish()
 
         self.assertEqual(client.calls, ["put_object"])
         self.assertEqual(_read_wav(client.objects[_key(location)]), (16000, 2, audio))
@@ -101,9 +101,9 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         storage = _make_storage(client, part_size=part_size)
         audio = _audio(4500)
 
-        await storage.start(16000, 2)
+        await storage._start(16000, 2)
         for offset in range(0, len(audio), 300):
-            await storage.write(audio[offset : offset + 300])
+            await storage._write(audio[offset : offset + 300])
 
         # Part 1 is held back for the header; full parts after it are already up.
         self.assertIn("upload_part:2", client.calls)
@@ -111,7 +111,7 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         upload = next(iter(client.uploads.values()))
         self.assertTrue(all(len(body) == part_size for body in upload.values()))
 
-        location = await storage.finish()
+        location = await storage._finish()
 
         self.assertEqual(client.calls[-2:], ["upload_part:1", "complete_multipart_upload"])
         self.assertEqual(_read_wav(client.objects[_key(location)]), (16000, 2, audio))
@@ -120,9 +120,9 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         client = FakeS3Client()
         storage = _make_storage(client, part_size=1000)
 
-        await storage.start(16000, 2)
-        await storage.write(_audio(3000))
-        await storage.abort()
+        await storage._start(16000, 2)
+        await storage._write(_audio(3000))
+        await storage._abort()
 
         self.assertEqual(client.calls[-1], "abort_multipart_upload")
         self.assertEqual(client.uploads, {})
@@ -132,9 +132,9 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         client = FakeS3Client(fail_abort=True)
         storage = _make_storage(client, part_size=1000)
 
-        await storage.start(16000, 2)
-        await storage.write(_audio(3000))
-        await storage.abort()
+        await storage._start(16000, 2)
+        await storage._write(_audio(3000))
+        await storage._abort()
 
         self.assertEqual(client.calls[-1], "abort_multipart_upload")
 
@@ -144,37 +144,25 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
 
         keys = []
         for _ in range(2):
-            await storage.start(16000, 2)
-            await storage.write(_audio(100))
-            keys.append(_key(await storage.finish()))
+            await storage._start(16000, 2)
+            await storage._write(_audio(100))
+            keys.append(_key(await storage._finish()))
 
         self.assertNotEqual(keys[0], keys[1])
         for key in keys:
             self.assertTrue(key.startswith("calls/session-1/"))
             self.assertIn(key, client.objects)
 
-    async def test_start_during_a_recording_raises(self):
-        client = FakeS3Client()
-        storage = _make_storage(client)
-
-        await storage.start(16000, 2)
-        await storage.write(_audio(100))
-        with self.assertRaises(RuntimeError):
-            await storage.start(16000, 2)
-
-        location = await storage.finish()
-        self.assertIn(_key(location), client.objects)
-
     async def test_start_after_abort_is_allowed(self):
         client = FakeS3Client()
         storage = _make_storage(client, part_size=1000)
 
-        await storage.start(16000, 2)
-        await storage.write(_audio(3000))
-        await storage.abort()
-        await storage.start(16000, 2)
-        await storage.write(_audio(100))
-        location = await storage.finish()
+        await storage._start(16000, 2)
+        await storage._write(_audio(3000))
+        await storage._abort()
+        await storage._start(16000, 2)
+        await storage._write(_audio(100))
+        location = await storage._finish()
 
         self.assertIn(_key(location), client.objects)
 

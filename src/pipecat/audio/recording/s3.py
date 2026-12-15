@@ -50,8 +50,7 @@ class S3RecordingStorage(BaseRecordingStorage):
     A WAV file holds at most 4 GiB of audio, about 9 hours at 16 kHz stereo;
     a longer recording fails when it finishes.
 
-    Stores one recording at a time, so give each AudioBufferProcessor its own
-    instance.
+    Give each AudioBufferProcessor its own instance.
     """
 
     PART_SIZE = 5 * 1024 * 1024
@@ -67,6 +66,7 @@ class S3RecordingStorage(BaseRecordingStorage):
         aws_secret_access_key: str | None = None,
         aws_session_token: str | None = None,
         endpoint_url: str | None = None,
+        **kwargs,
     ):
         """Initialize the S3 recording storage.
 
@@ -81,7 +81,9 @@ class S3RecordingStorage(BaseRecordingStorage):
             aws_secret_access_key: AWS secret access key.
             aws_session_token: AWS session token for temporary credentials.
             endpoint_url: Endpoint of an S3-compatible service.
+            **kwargs: Additional arguments passed to :class:`BaseRecordingStorage`.
         """
+        super().__init__(**kwargs)
         self._bucket = bucket
         self._key_template = key
         self._endpoint_url = endpoint_url
@@ -94,31 +96,20 @@ class S3RecordingStorage(BaseRecordingStorage):
         self._session = aiobotocore.session.get_session()
 
         self._key: str | None = None
-        self._in_progress = False
         self._sample_rate = 0
         self._num_channels = 0
         self._exit_stack: AsyncExitStack | None = None
         self._client: Any = None
         self._reset()
 
-    async def start(self, sample_rate: int, num_channels: int):
+    async def _start(self, sample_rate: int, num_channels: int):
         """Begin a new recording.
 
         Args:
-            sample_rate: Sample rate in Hz of the audio :meth:`write` will receive.
+            sample_rate: Sample rate in Hz of the audio :meth:`_write` will receive.
             num_channels: Number of channels in that audio, interleaved.
-
-        Raises:
-            RuntimeError: If another recording is still in progress, which
-                happens when processors share this instance.
         """
-        if self._in_progress:
-            raise RuntimeError(
-                f"{self} is already storing a recording; "
-                "give each AudioBufferProcessor its own instance"
-            )
         self._reset()
-        self._in_progress = True
         self._sample_rate = sample_rate
         self._num_channels = num_channels
         self._key = self._key_template.format(
@@ -126,7 +117,7 @@ class S3RecordingStorage(BaseRecordingStorage):
             start_time=datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ"),
         )
 
-    async def write(self, audio: bytes):
+    async def _write(self, audio: bytes):
         """Add audio to the recording, uploading each part as it fills.
 
         Args:
@@ -144,7 +135,7 @@ class S3RecordingStorage(BaseRecordingStorage):
             await self._upload_part(bytes(self._pending[: self.PART_SIZE]))
             del self._pending[: self.PART_SIZE]
 
-    async def finish(self) -> str:
+    async def _finish(self) -> str:
         """Upload what remains and complete the recording's file.
 
         Returns:
@@ -182,10 +173,9 @@ class S3RecordingStorage(BaseRecordingStorage):
         logger.debug(f"{self}: recording stored at {location}")
         await self._close_client()
         self._reset()
-        self._in_progress = False
         return location
 
-    async def abort(self):
+    async def _abort(self):
         """Abort the recording's upload, removing any parts already uploaded."""
         if self._upload_id is not None and self._client is not None:
             try:
@@ -198,7 +188,6 @@ class S3RecordingStorage(BaseRecordingStorage):
                 )
         await self._close_client()
         self._reset()
-        self._in_progress = False
 
     def _reset(self):
         self._first_part = bytearray()

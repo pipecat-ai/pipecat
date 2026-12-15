@@ -7,7 +7,6 @@
 import asyncio
 import struct
 import unittest
-from unittest.mock import patch
 
 from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
 from pipecat.frames.frames import (
@@ -18,6 +17,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
 
 SAMPLE_RATE = 16000
 ONE_SECOND = SAMPLE_RATE * 2
@@ -39,7 +39,9 @@ class FakeStorage(BaseRecordingStorage):
         finish_delay: float = 0,
         fail_on_write: int | None = None,
         error: Exception | None = None,
+        **kwargs,
     ):
+        super().__init__(**kwargs)
         self.calls: list[tuple] = []
         self._write_delay = write_delay
         self._finish_delay = finish_delay
@@ -48,10 +50,10 @@ class FakeStorage(BaseRecordingStorage):
         self._error = error or RuntimeError("upload failed")
         self._writes = 0
 
-    async def start(self, sample_rate: int, num_channels: int):
+    async def _start(self, sample_rate: int, num_channels: int):
         self.calls.append(("start", sample_rate, num_channels))
 
-    async def write(self, audio: bytes):
+    async def _write(self, audio: bytes):
         index = self._writes
         self._writes += 1
         await asyncio.sleep(self._write_delay)
@@ -59,13 +61,13 @@ class FakeStorage(BaseRecordingStorage):
             raise self._error
         self.calls.append(("write", audio))
 
-    async def finish(self) -> str:
+    async def _finish(self) -> str:
         await asyncio.sleep(self._finish_delay)
         self.calls.append(("finish",))
         self._finished += 1
         return f"fake://recording-{self._finished}"
 
-    async def abort(self):
+    async def _abort(self):
         self.calls.append(("abort",))
 
     def names(self) -> list[str]:
@@ -220,7 +222,7 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(storage.calls, [])
 
     async def test_cleanup_aborts_storage_that_does_not_finish_in_time(self):
-        storage = FakeStorage(finish_delay=10)
+        storage = FakeStorage(finish_delay=10, cleanup_timeout_secs=0.2)
         processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
         frames, _ = _user_audio(0.1)
         locations: list[str] = []
@@ -229,13 +231,19 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
         async def on_recording_stored(processor, location):
             locations.append(location)
 
-        with patch(
-            "pipecat.processors.audio.audio_buffer_processor._STORAGE_CLEANUP_TIMEOUT_SECS", 0.2
-        ):
-            await asyncio.wait_for(run_test(processor, frames_to_send=frames), timeout=5)
+        await asyncio.wait_for(run_test(processor, frames_to_send=frames), timeout=5)
 
         self.assertEqual(storage.names()[-1], "abort")
         self.assertEqual(locations, [])
+
+    async def test_sharing_a_storage_between_processors_raises(self):
+        storage = FakeStorage()
+        task_manager = TaskManager()
+
+        await storage.setup(task_manager)
+        with self.assertRaises(RuntimeError):
+            await storage.setup(task_manager)
+        await storage.cleanup()
 
 
 if __name__ == "__main__":
