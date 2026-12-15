@@ -60,7 +60,10 @@ def expand_numbers(
     The transform writes English and Spanish, each read with its own separators:
     ``"1.234,5"`` in Spanish is ``"mil doscientos treinta y cuatro coma cinco"``.
     Text in any other language is left unchanged, and text whose language is
-    unknown is read as English.
+    unknown is read as English. A number is spelled on its own, without knowing the
+    noun after it, so in Spanish it doesn't agree with one (``"21 personas"`` is
+    ``"veintiuno personas"``). The transforms that know the noun (currency, units)
+    spell their own numbers in agreement.
 
     Decimals are read as the whole part followed by their fractional digits, one at a
     time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``). A

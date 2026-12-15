@@ -28,6 +28,11 @@ def _degree_tail(scale: str) -> str:
     return rf"°(?:\s*{scale}(?![a-zA-Z])|(?![a-zA-Z\d]))"
 
 
+# Text before a quantity's number that makes the number part of something longer: a
+# letter or digit ("Q3", "2023100"), or a separator ("1.500", "05/10/2023", ".5").
+# A minus sign or a range's dash is a word by the time units are read.
+_CONTINUES = re.compile(r"[\w.,/:\-–−]$")
+
 # Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
 _NOT_ACRONYM_UNIT = r"(?!(?-i:HRS?|MINS?|SECS?)\b)"
 
@@ -111,7 +116,10 @@ async def expand_units(
 ) -> str:
     """Expand unit abbreviations to their full spoken form.
 
-    A quantity of exactly one takes the singular form of the unit.
+    A quantity of exactly one takes the singular form of the unit. The number is
+    kept as written, except where a language makes a number agree with its noun:
+    there a whole number is spelled in agreement with the unit (``"1 mi"`` is ``"una
+    milla"`` in Spanish), and a decimal is kept.
 
     Args:
         text: Input text possibly containing unit expressions.
@@ -133,6 +141,9 @@ async def expand_units(
 
         result = await expand_units("Faltan 2,5 km", "*", Language.ES)
         # "Faltan 2,5 kilómetros"
+
+        result = await expand_units("Corre 200 mi", "*", Language.ES)
+        # "Corre doscientas millas"
     """
     found = transform_entry("expand_units", language, UNITS)
     if found is None:
@@ -143,9 +154,15 @@ async def expand_units(
 
     def _quantity(match: re.Match, unit: Unit) -> str:
         # Only a bare "1" takes the singular; a decimal such as "1.0" reads as
-        # plural in speech.
+        # plural in speech. Where a number agrees with its noun, a whole number is
+        # spelled in agreement ("una milla", "doscientas millas"), unless it ends a
+        # longer number ("1.500 km") or another expression ("05/10/2023 kg").
         number = match.group(1)
-        return f"{number} {unit.singular if number == '1' else unit.plural}"
+        name = unit.singular if number == "1" else unit.plural
+        before = match.string[: match.start(1)]
+        if numbers.agrees_with_noun and number.isdigit() and not _CONTINUES.search(before):
+            number = numbers.count(int(number), unit.feminine)
+        return f"{number} {name}"
 
     def _replace(match: re.Match) -> str:
         return _quantity(match, words.units[match.group(2).lower()])

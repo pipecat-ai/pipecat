@@ -106,8 +106,9 @@ def _patterns(currency: CurrencyLanguage, numbers: NumberLanguage) -> _CurrencyP
         rf"(?:{d}(\d+))?(?<=\d)(?![.,]\d)\s?({after})"
     )
     # A range of them writes the symbol once, after the second amount ("10-20 €"):
-    # the dash becomes the language's "to".
-    range_after = re.compile(rf"(?<![\w.,\-–])({number})(?:[-–]|\s[-–]\s)(?={number}\s?{after})")
+    # the dash becomes the language's "to". The symbol is captured, so the first
+    # number can agree with the currency.
+    range_after = re.compile(rf"(?<![\w.,\-–])({number})(?:[-–]|\s[-–]\s)(?={number}\s?({after}))")
     negative_after = minus_before(rf"{number}\s?{after}")
     return _CurrencyPatterns(
         amount, range_, shared_symbol_range, negative, amount_after, range_after, negative_after
@@ -164,6 +165,20 @@ def _say_amount(
             return numbers.with_noun(numbers.spell_decimal(whole, fraction), unit.plural)
 
     return result
+
+
+def _range_start(
+    currency: CurrencyLanguage, numbers: NumberLanguage, number: str, written: str
+) -> str:
+    """Say the first number of a range written with its symbol after the second.
+
+    A whole number agrees with the currency where the language makes it ("una a dos
+    libras"); any other number is left for the TTS service, or expand_numbers, to read.
+    """
+    whole = number.replace(numbers.group, "")
+    if not numbers.agrees_with_noun or not whole.isdigit():
+        return number
+    return numbers.count(int(whole), currency.currencies[written].feminine)
 
 
 def _repeat_symbol(match: re.Match, numbers: NumberLanguage) -> str:
@@ -239,7 +254,10 @@ async def expand_currency(
     text = say_minus(patterns.negative, text, numbers.minus)
     text = patterns.amount.sub(say, text)
     if patterns.amount_after and patterns.range_after and patterns.negative_after:
-        text = patterns.range_after.sub(lambda m: f"{m.group(1)} {numbers.to} ", text)
+        text = patterns.range_after.sub(
+            lambda m: f"{_range_start(currency, numbers, m.group(1), m.group(2))} {numbers.to} ",
+            text,
+        )
         text = say_minus(patterns.negative_after, text, numbers.minus)
         text = patterns.amount_after.sub(
             lambda m: _say_amount(currency, numbers, m.group(3), m.group(1), m.group(2)), text

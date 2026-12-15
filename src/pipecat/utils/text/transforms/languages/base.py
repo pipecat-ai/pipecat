@@ -147,10 +147,13 @@ class Unit:
     Parameters:
         singular: The name of one unit ("kilometer").
         plural: The name of several units ("kilometers").
+        feminine: Whether the name is feminine, where the language makes a number
+            agree with it ("una milla").
     """
 
     singular: str
     plural: str
+    feminine: bool = False
 
 
 # Compared by identity, so the patterns built for each table can be cached.

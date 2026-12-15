@@ -70,8 +70,8 @@ CASES = {
         (Language.ES, "Ganó $21 millones", "Ganó veintiún millones de dólares"),
         # Ranges and negative amounts.
         (Language.ES, "De $10-20", "De diez dólares a veinte dólares"),
-        (Language.ES, "De 10-20 €", "De 10 a veinte euros"),
-        (Language.ES, "De 1-2 £", "De 1 a dos libras"),
+        (Language.ES, "De 10-20 €", "De diez a veinte euros"),
+        (Language.ES, "De 1-2 £", "De una a dos libras"),
         (Language.ES, "Baja -5 €", "Baja menos cinco euros"),
         (Language.ES, "Son US$5", "Son cinco dólares"),
         # "$" is the dollar in the United States, and the peso where the peso is
@@ -86,14 +86,17 @@ CASES = {
         (Language.ES_MX, "Son 42,50 €", "Son 42,50 €"),
     ],
     "expand_units": [
-        (Language.ES, "Solo 1 km", "Solo 1 kilómetro"),
+        # A whole number agrees with the unit; a decimal is left as written.
+        (Language.ES, "Solo 1 km", "Solo un kilómetro"),
+        (Language.ES, "Corre 200 mi", "Corre doscientas millas"),
+        (Language.ES, "Son 21 lb", "Son veintiuna libras"),
         (Language.ES, "Faltan 2,5 km", "Faltan 2,5 kilómetros"),
         (Language.ES, "Pesa 1,0 kg", "Pesa 1,0 kilogramos"),
         (Language.ES, "Mide 1.500 km", "Mide 1.500 kilómetros"),
-        (Language.ES, "Corre a 100 km/h", "Corre a 100 kilómetros por hora"),
-        (Language.ES, "Hace 1 °C", "Hace 1 grado Celsius"),
-        (Language.ES, "Bajó a -5 °C", "Bajó a menos 5 grados Celsius"),
-        (Language.ES, "Entre 5-10 km", "Entre 5 a 10 kilómetros"),
+        (Language.ES, "Corre a 100 km/h", "Corre a cien kilómetros por hora"),
+        (Language.ES, "Hace 1 °C", "Hace un grado Celsius"),
+        (Language.ES, "Bajó a -5 °C", "Bajó a menos cinco grados Celsius"),
+        (Language.ES, "Entre 5-10 km", "Entre 5 a diez kilómetros"),
         (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
     ],
     "email_to_speech": [

@@ -175,46 +175,54 @@ CURRENCY = {
 # Units
 
 
-_KILOMETER = Unit("kilómetro", "kilómetros")
-_KILOGRAM = Unit("kilogramo", "kilogramos")
-_POUND = Unit("libra", "libras")
-_KILOMETERS_PER_HOUR = Unit("kilómetro por hora", "kilómetros por hora")
-_HOUR = Unit("hora", "horas")
-_MINUTE = Unit("minuto", "minutos")
-_SECOND = Unit("segundo", "segundos")
+def _masculine(singular: str, plural: str) -> Unit:
+    return Unit(singular, plural)
+
+
+def _feminine(singular: str, plural: str) -> Unit:
+    return Unit(singular, plural, feminine=True)
+
+
+_KILOMETER = _masculine("kilómetro", "kilómetros")
+_KILOGRAM = _masculine("kilogramo", "kilogramos")
+_POUND = _feminine("libra", "libras")
+_KILOMETERS_PER_HOUR = _masculine("kilómetro por hora", "kilómetros por hora")
+_HOUR = _feminine("hora", "horas")
+_MINUTE = _masculine("minuto", "minutos")
+_SECOND = _masculine("segundo", "segundos")
 
 UNITS = {
     Language.ES: UnitLanguage(
         units={
             "km": _KILOMETER,
             "kms": _KILOMETER,
-            "m": Unit("metro", "metros"),
-            "cm": Unit("centímetro", "centímetros"),
-            "mm": Unit("milímetro", "milímetros"),
-            "mi": Unit("milla", "millas"),
-            "ft": Unit("pie", "pies"),
-            "in": Unit("pulgada", "pulgadas"),
-            "yd": Unit("yarda", "yardas"),
+            "m": _masculine("metro", "metros"),
+            "cm": _masculine("centímetro", "centímetros"),
+            "mm": _masculine("milímetro", "milímetros"),
+            "mi": _feminine("milla", "millas"),
+            "ft": _masculine("pie", "pies"),
+            "in": _feminine("pulgada", "pulgadas"),
+            "yd": _feminine("yarda", "yardas"),
             "kg": _KILOGRAM,
             "kgs": _KILOGRAM,
-            "g": Unit("gramo", "gramos"),
-            "mg": Unit("miligramo", "miligramos"),
+            "g": _masculine("gramo", "gramos"),
+            "mg": _masculine("miligramo", "miligramos"),
             "lb": _POUND,
             "lbs": _POUND,
-            "oz": Unit("onza", "onzas"),
-            "l": Unit("litro", "litros"),
-            "ml": Unit("mililitro", "mililitros"),
-            "mph": Unit("milla por hora", "millas por hora"),
+            "oz": _feminine("onza", "onzas"),
+            "l": _masculine("litro", "litros"),
+            "ml": _masculine("mililitro", "mililitros"),
+            "mph": _feminine("milla por hora", "millas por hora"),
             "kph": _KILOMETERS_PER_HOUR,
             "kmh": _KILOMETERS_PER_HOUR,
-            "gb": Unit("gigabyte", "gigabytes"),
-            "mb": Unit("megabyte", "megabytes"),
-            "kb": Unit("kilobyte", "kilobytes"),
-            "tb": Unit("terabyte", "terabytes"),
-            "hz": Unit("hercio", "hercios"),
-            "khz": Unit("kilohercio", "kilohercios"),
-            "mhz": Unit("megahercio", "megahercios"),
-            "ghz": Unit("gigahercio", "gigahercios"),
+            "gb": _masculine("gigabyte", "gigabytes"),
+            "mb": _masculine("megabyte", "megabytes"),
+            "kb": _masculine("kilobyte", "kilobytes"),
+            "tb": _masculine("terabyte", "terabytes"),
+            "hz": _masculine("hercio", "hercios"),
+            "khz": _masculine("kilohercio", "kilohercios"),
+            "mhz": _masculine("megahercio", "megahercios"),
+            "ghz": _masculine("gigahercio", "gigahercios"),
             "hr": _HOUR,
             "hrs": _HOUR,
             "min": _MINUTE,
@@ -233,7 +241,7 @@ UNITS = {
             "minute": "minuto",
         },
         per="por",
-        degree=Unit("grado", "grados"),
+        degree=_masculine("grado", "grados"),
         degree_scales={"C": "Celsius", "F": "Fahrenheit"},
     ),
 }
