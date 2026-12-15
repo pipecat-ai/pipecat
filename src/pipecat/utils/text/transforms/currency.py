@@ -176,9 +176,9 @@ def _range_start(
     libras"); any other number is left for the TTS service, or expand_numbers, to read.
     """
     whole = number.replace(numbers.group, "")
-    if not whole.isdigit():
+    if not numbers.agrees_with_noun or not whole.isdigit():
         return number
-    return numbers.spell_for_noun(whole, currency.currencies[written].feminine)
+    return numbers.spell_range_start(whole, currency.currencies[written].feminine)
 
 
 def _repeat_symbol(match: re.Match, numbers: NumberLanguage) -> str:

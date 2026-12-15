@@ -78,6 +78,19 @@ class NumberLanguage:
             return self.count(int(number), feminine)
         return number
 
+    def spell_range_start(self, number: str, feminine: bool) -> str:
+        """Spell the first number of a range in agreement with the noun after the second.
+
+        Unlike :meth:`spell_for_noun`, the number doesn't come right before its noun
+        ("uno a dos kilómetros", "una a dos millas"), so a masculine number keeps
+        its full form. A number is kept as written where :meth:`spell_for_noun`
+        keeps it.
+        """
+        if self.agrees_with_noun and number.isdigit():
+            n = int(number)
+            return self.count(n, True) if feminine else self.cardinal(n)
+        return number
+
     def spell_decimal(self, whole: int, fraction: str = "") -> str:
         """Spell a whole part and the digits of a fraction, one at a time.
 

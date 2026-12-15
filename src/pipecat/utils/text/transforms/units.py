@@ -198,7 +198,7 @@ async def expand_units(
         first = match.group(2).rstrip()
         unit = _unit_at(match.string, match.end())
         if unit and not _continues(match.string, match.start()):
-            first = numbers.spell_for_noun(first, unit.feminine)
+            first = numbers.spell_range_start(first, unit.feminine)
         return f"{first_minus}{first} {numbers.to} {second_minus}"
 
     text = patterns.missing_zero.sub("0", text)

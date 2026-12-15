@@ -72,6 +72,7 @@ CASES = {
         (Language.ES, "De $10-20", "De diez dólares a veinte dólares"),
         (Language.ES, "De 10-20 €", "De diez a veinte euros"),
         (Language.ES, "De 1-2 £", "De una a dos libras"),
+        (Language.ES, "De 21-31 €", "De veintiuno a treinta y un euros"),
         (Language.ES, "Baja -5 €", "Baja menos cinco euros"),
         (Language.ES, "Son US$5", "Son cinco dólares"),
         # "$" is the dollar in the United States, and the peso where the peso is
@@ -102,6 +103,8 @@ CASES = {
         # The first number of a range agrees with the unit after the second.
         (Language.ES, "Entre 5-10 km", "Entre cinco a diez kilómetros"),
         (Language.ES, "De 1-2 mi", "De una a dos millas"),
+        # Followed by "a", not by its noun, a masculine number keeps its full form.
+        (Language.ES, "De 1-2 km", "De uno a dos kilómetros"),
         (Language.ES, "De 21-31 mi", "De veintiuna a treinta y una millas"),
         # Thousands grouped with a space are left whole.
         (Language.ES, "Son 10 000 km", "Son 10 000 kilómetros"),
