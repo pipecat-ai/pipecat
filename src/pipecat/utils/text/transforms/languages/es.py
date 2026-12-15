@@ -81,10 +81,25 @@ _DECIMAL_POINT = NumberLanguage(
     large_scales=_LARGE_SCALES,
 )
 
-# Spain writes a decimal comma, Mexico a decimal point.
+# Regions not listed write a decimal comma, as Spain does.
+_DECIMAL_POINT_REGIONS = (
+    Language.ES_419,
+    Language.ES_CU,
+    Language.ES_DO,
+    Language.ES_GT,
+    Language.ES_HN,
+    Language.ES_MX,
+    Language.ES_NI,
+    Language.ES_PA,
+    Language.ES_PE,
+    Language.ES_PR,
+    Language.ES_SV,
+    Language.ES_US,
+)
+
 NUMBERS = {
     Language.ES: _DECIMAL_COMMA,
-    Language.ES_MX: _DECIMAL_POINT,
+    **dict.fromkeys(_DECIMAL_POINT_REGIONS, _DECIMAL_POINT),
 }
 
 # Percentages
@@ -146,6 +161,8 @@ _PESO_REGIONS = (
     Language.ES_AR,
     Language.ES_CL,
     Language.ES_CO,
+    Language.ES_CU,
+    Language.ES_DO,
     Language.ES_MX,
     Language.ES_UY,
 )
@@ -257,14 +274,28 @@ def _date(first_day: str) -> DateLanguage:
 _LATIN_AMERICA = (
     Language.ES_419,
     Language.ES_AR,
+    Language.ES_BO,
     Language.ES_CL,
     Language.ES_CO,
+    Language.ES_CR,
+    Language.ES_CU,
+    Language.ES_DO,
+    Language.ES_EC,
+    Language.ES_GT,
+    Language.ES_HN,
     Language.ES_MX,
+    Language.ES_NI,
+    Language.ES_PA,
+    Language.ES_PE,
+    Language.ES_PR,
+    Language.ES_PY,
+    Language.ES_SV,
     Language.ES_US,
     Language.ES_UY,
+    Language.ES_VE,
 )
 
-# Spain says the first of the month "uno"; Latin America mostly "primero".
+# Spain says the first of the month "uno"; Latin America "primero".
 DATES = {
     Language.ES: _date("uno"),
     **dict.fromkeys(_LATIN_AMERICA, _date("primero")),

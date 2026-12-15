@@ -6,8 +6,9 @@
 
 """Spanish: what each transform should say, for a native speaker to review.
 
-Each case is ``(language, written, spoken)``. Spain writes a decimal comma ("1.234,5"),
-Mexico a decimal point ("1,234.5").
+Each case is ``(language, written, spoken)``. Spain and part of Latin America write a
+decimal comma ("1.234,5"); Mexico, Central America, the Caribbean, Peru and the
+United States write a decimal point ("1,234.5").
 """
 
 from pipecat.transcriptions.language import Language
@@ -23,6 +24,7 @@ CASES = {
         (Language.ES, "Versión 1.2.3", "Versión 1.2.3"),
         (Language.ES_AR, "Mide 3,5 metros", "Mide tres coma cinco metros"),
         (Language.ES_MX, "Mide 3.5 metros", "Mide tres punto cinco metros"),
+        (Language.ES_US, "Son 1,000 personas", "Son mil personas"),
         # A number written in the other convention is left whole.
         (Language.ES, "Mide 3.5 metros", "Mide 3.5 metros"),
     ],
@@ -38,6 +40,7 @@ CASES = {
         (Language.ES, "Un 21.000 %", "Un veintiún mil por ciento"),
         (Language.ES_AR, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
         (Language.ES_MX, "Sube un 12.5 %", "Sube un doce punto cinco por ciento"),
+        (Language.ES_US, "Sube un 3.5%", "Sube un tres punto cinco por ciento"),
         # A number written in the other convention is left whole.
         (Language.ES, "Sube un 12.5 %", "Sube un 12.5 %"),
         (Language.ES_MX, "Sube un 12,5 %", "Sube un 12,5 %"),
@@ -71,7 +74,10 @@ CASES = {
         (Language.ES, "De 1-2 £", "De 1 a dos libras"),
         (Language.ES, "Baja -5 €", "Baja menos cinco euros"),
         (Language.ES, "Son US$5", "Son cinco dólares"),
-        # "$" is the peso where the peso is the currency.
+        # "$" is the dollar in the United States, and the peso where the peso is
+        # the currency.
+        (Language.ES_US, "Cuesta $1,234", "Cuesta mil doscientos treinta y cuatro dólares"),
+        (Language.ES_US, "Cuesta $2.99", "Cuesta dos dólares con noventa y nueve centavos"),
         (Language.ES_MX, "Cuesta $42.50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
         (Language.ES_MX, "Cuesta US$42.50", "Cuesta cuarenta y dos dólares con cincuenta centavos"),
         (Language.ES_AR, "Cuesta $42,50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
