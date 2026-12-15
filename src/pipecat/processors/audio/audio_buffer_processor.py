@@ -47,6 +47,9 @@ from pipecat.utils.errors import ErrorCategory
 # How often audio is handed to storage when no buffer_size is given.
 _STORAGE_BUFFER_SECS = 30
 
+# How long cleanup waits for recordings still being stored.
+_STORAGE_CLEANUP_TIMEOUT_SECS = 60
+
 # Markers on the storage queue, between chunks of audio.
 _END_OF_RECORDING = object()
 _END_OF_STORAGE = object()
@@ -114,10 +117,11 @@ class AudioBufferProcessor(FrameProcessor):
     stores each recording while the call runs: from when recording starts
     until it stops, including when the pipeline ends or is cancelled. Audio
     is handed to the storage every ``buffer_size`` bytes, or every 30 seconds
-    when ``buffer_size`` is 0. Uploads run in the background, so stopping doesn't
-    wait for them, and ``on_recording_stored`` fires once each recording is
-    stored. Cleanup waits for the last one. If the storage fails, the
-    recording is discarded and a non-fatal error is pushed upstream.
+    when ``buffer_size`` is 0. Uploads run in the background, so stopping
+    doesn't wait for them, and ``on_recording_stored`` fires once each
+    recording is stored. Cleanup waits up to 60 seconds for the last one, then
+    aborts it. If the storage fails, the recording is discarded and a
+    non-fatal error is pushed upstream.
 
     Audio handling:
 
@@ -311,11 +315,22 @@ class AudioBufferProcessor(FrameProcessor):
         await self._call_event_handler("on_recording_stopped")
 
     async def cleanup(self):
-        """Stop recording, wait for recordings still being stored, and clean up."""
+        """Stop recording, wait for recordings still being stored, and clean up.
+
+        Waits up to 60 seconds for storage, then aborts whatever is left.
+        """
         await self.stop_recording()
         if self._storage_task:
             self._storage_queue.put_nowait(_END_OF_STORAGE)
-            await self._storage_task
+            _, pending = await asyncio.wait(
+                {self._storage_task}, timeout=_STORAGE_CLEANUP_TIMEOUT_SECS
+            )
+            if pending:
+                logger.warning(
+                    f"{self}: recording storage didn't finish within "
+                    f"{_STORAGE_CLEANUP_TIMEOUT_SECS}s, aborting it"
+                )
+                await self.cancel_task(self._storage_task)
             self._storage_task = None
         await super().cleanup()
 

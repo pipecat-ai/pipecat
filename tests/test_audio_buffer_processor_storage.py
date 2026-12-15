@@ -7,6 +7,7 @@
 import asyncio
 import struct
 import unittest
+from unittest.mock import patch
 
 from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
 from pipecat.frames.frames import (
@@ -217,6 +218,24 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
         await run_test(processor, frames_to_send=[])
 
         self.assertEqual(storage.calls, [])
+
+    async def test_cleanup_aborts_storage_that_does_not_finish_in_time(self):
+        storage = FakeStorage(finish_delay=10)
+        processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
+        frames, _ = _user_audio(0.1)
+        locations: list[str] = []
+
+        @processor.event_handler("on_recording_stored")
+        async def on_recording_stored(processor, location):
+            locations.append(location)
+
+        with patch(
+            "pipecat.processors.audio.audio_buffer_processor._STORAGE_CLEANUP_TIMEOUT_SECS", 0.2
+        ):
+            await asyncio.wait_for(run_test(processor, frames_to_send=frames), timeout=5)
+
+        self.assertEqual(storage.names()[-1], "abort")
+        self.assertEqual(locations, [])
 
 
 if __name__ == "__main__":
