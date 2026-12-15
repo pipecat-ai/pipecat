@@ -168,6 +168,33 @@ async def test_percentages_in_spanish_read_trailing_zeros():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "text", "expected"),
+    [
+        (Language.ES, "Tengo 42 manzanas", "Tengo cuarenta y dos manzanas"),
+        (Language.ES, "Son 1.234,5 kilos", "Son mil doscientos treinta y cuatro coma cinco kilos"),
+        (Language.ES, "Unos 21.000 habitantes", "Unos veintiún mil habitantes"),
+        (Language.ES, "Hace -5 grados", "Hace menos cinco grados"),
+        (Language.ES, "Solo ,5", "Solo cero coma cinco"),
+        (Language.ES, "Versión 1.2.3", "Versión 1.2.3"),
+        (Language.ES_AR, "Mide 3,5 metros", "Mide tres coma cinco metros"),
+        (Language.ES_MX, "Mide 3.5 metros", "Mide tres punto cinco metros"),
+        # A number written in the other convention is left whole.
+        (Language.ES, "Mide 3.5 metros", "Mide 3.5 metros"),
+    ],
+)
+async def test_numbers_in_spanish(language, text, expected):
+    assert await expand_numbers(digit_cutoff=None)(text, "*", language) == expected
+
+
+@pytest.mark.asyncio
+async def test_numbers_in_spanish_above_the_cutoff_are_read_digit_by_digit():
+    transform = expand_numbers(digit_cutoff=2025)
+
+    assert await transform("Código 2030,5", "*", Language.ES) == "Código 2 0 3 0 coma 5"
+
+
+@pytest.mark.asyncio
 async def test_email_in_spanish():
     text = "Escribe a ana_lopez-g+news@mi-empresa.com.mx"
 
