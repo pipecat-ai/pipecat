@@ -51,6 +51,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService
+from pipecat.utils.types import NOT_GIVEN
 from pipecat.workers.runner import WorkerRunner
 
 RATE = 24000
@@ -754,11 +755,12 @@ async def running_peer(**options):
         await peer.stop()
 
 
-def service(peer: Peer, **settings) -> MetaRealtimeLLMService:
+def service(peer: Peer, *, delegation: Any = NOT_GIVEN, **settings) -> MetaRealtimeLLMService:
     return MetaRealtimeLLMService(
         api_key="test-key",
         url=peer.url,
         settings=MetaRealtimeLLMService.Settings(**settings) if settings else None,
+        delegation=delegation,
     )
 
 

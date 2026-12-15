@@ -14,10 +14,11 @@ events are described in :mod:`pipecat.services.meta.realtime.events`.
 import asyncio
 import base64
 import json
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from loguru import logger
 from websockets.asyncio.client import ClientConnection
@@ -54,9 +55,13 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
-from pipecat.processors.aggregators.llm_context import LLMContext, standard_message_text
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.llm_service import LLMService
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMStandardMessage,
+    standard_message_text,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.llm_service import LLMService, LLMWithBackendRole
 from pipecat.services.meta.realtime import events
 from pipecat.services.settings import LLMSettings
 from pipecat.services.websocket_service import WS_CLOSE_TIMEOUT
@@ -67,12 +72,18 @@ from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
+from pipecat.workers.llm.backend_llm_worker import (
+    BackendError,
+    BackendIdle,
+    BackendLLMWorker,
+    BackendOutput,
+    BackendToolCall,
+    _BackendSession,
+    _render_transcript_request,
+)
 
 META_REALTIME_WS_URL = "wss://api.meta.ai/v1/voice/realtime"
 META_REALTIME_MODEL = "muse-realtime-voice-1.0"
-
-# The function a CLIENT delegation runs.
-CLIENT_DELEGATE_FUNCTION = "delegate"
 
 # The instructions a session gets when none are set: the server replies, and
 # takes preseeded history, only in a session that has instructions.
@@ -114,8 +125,12 @@ _MAX_APPEND_BYTES = 16384
 _IDLE_SILENCE_AFTER_SECS = 30.0
 _SILENCE_CHUNK_SECS = 0.1
 
-# What a CLIENT delegation's backend can do when the delegate function doesn't say.
-_DEFAULT_CLIENT_CAPABILITY = "Look up information and take actions on the user's behalf."
+#: How long a client delegation waits for the session with the backend to open.
+BACKEND_ATTACH_TIMEOUT_SECS = 5.0
+
+# One conversation item takes 1,024 tokens of text. A backend's output is split
+# into items measured against a lower budget, since what counts them is an estimate.
+_MAX_ITEM_TOKENS = 900
 
 # Settings that shape the session, which a change replaces.
 _SESSION_FIELDS = frozenset(
@@ -126,12 +141,7 @@ _SESSION_FIELDS = frozenset(
         "voice",
         "turn_detection",
         "endpointing_delay_ms",
-        "delegation",
-        "responses_model",
-        "reasoning_effort",
-        "backend_description",
         "delegation_instructions",
-        "web_search",
         "extensions",
     }
 )
@@ -160,31 +170,20 @@ class MetaRealtimeLLMSettings(LLMSettings):
         endpointing_delay_ms: How long the server waits after the user stops
             speaking before it ends the turn: 200, 400, 600, 800, 1000 or
             1500. ``native_vad`` only. ``None`` uses the server's default.
-        delegation: How the context's functions reach the voice model.
-            ``"auto"`` (the default): RESPONSES delegation when the context
-            has functions, or CLIENT delegation when its only function is
-            named ``delegate``. ``"responses"`` or ``"client"`` chooses one,
-            and ``None`` turns delegation off.
-        responses_model: The RESPONSES backend model. ``None`` uses the
-            server's default. The server calls it with the service's key,
-            which needs access to it.
-        reasoning_effort: The backend model's reasoning effort, for example
-            ``"low"``.
-        backend_description: CLIENT delegation only: what the backend can do,
-            one capability per line, for the delegation instructions the
-            session gets. ``None`` uses the ``delegate`` function's
-            description.
-        delegation_instructions: The session's delegation instructions, sent
-            as given when delegating, in either mode. ``None`` sends ones
-            built from ``backend_description`` with CLIENT delegation, and
-            none with RESPONSES delegation, whose server writes them from the
-            functions.
-        web_search: Let the RESPONSES backend answer from the web with the
-            server's built-in ``web_search`` tool, which the Muse model runs
-            itself, so no function of yours is called. With ``"auto"``
-            delegation it turns on RESPONSES delegation even when the context
-            has no functions. It has no effect with CLIENT delegation, or with
-            delegation off.
+        delegation_instructions: What the backend can do, which tells the voice
+            model which requests to hand off and which to answer itself. The
+            API documents this format, one line per capability::
+
+                ## Delegated Backend Capabilities
+
+                The backend can use these tools:
+                - `get_weather`: Get the current weather for a city.
+
+            ``None`` leaves them to the server: with Responses delegation it
+            writes them from the functions' names and descriptions, and with
+            client delegation, which can't show it the backend's tools, it
+            uses a general default that leans toward delegating. Unused when
+            the session has no delegation.
     """
 
     voice: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -192,14 +191,86 @@ class MetaRealtimeLLMSettings(LLMSettings):
         default_factory=lambda: NOT_GIVEN
     )
     endpointing_delay_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    delegation: Literal["auto", "responses", "client"] | None | NotGiven = field(
-        default_factory=lambda: NOT_GIVEN
-    )
-    responses_model: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    reasoning_effort: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    backend_description: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     delegation_instructions: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    web_search: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+
+
+@dataclass
+class ResponsesDelegation:
+    """Responses delegation: Meta hosts the backend model the voice model delegates to.
+
+    The backend calls the functions in the pipeline's ``LLMContext``, which run
+    here with the handlers registered for them, and the voice model speaks its
+    answer. A field left unset leaves the choice to the server.
+
+    Parameters:
+        model: The backend model, for example ``"muse-ember-1.1"``. ``None``
+            uses the server's default, which can change. The server calls it
+            with the service's key, which needs access to it.
+        instructions: The backend model's instructions.
+        reasoning_effort: The backend model's reasoning effort, for example
+            ``"low"``.
+        web_search: Whether the backend may also answer from the web, with the
+            server's built-in web search, which it runs itself.
+        parallel_tool_calls: Whether the backend may call several functions at
+            once.
+        max_tool_calls_per_answer: The most function calls one delegation
+            makes.
+    """
+
+    model: str | None = None
+    instructions: str | None = None
+    reasoning_effort: str | None = None
+    web_search: bool = False
+    parallel_tool_calls: bool | None = None
+    max_tool_calls_per_answer: int | None = None
+
+
+@dataclass
+class ClientDelegation:
+    """Client delegation: a Pipecat worker is the backend the voice model delegates to.
+
+    The server names no task when the voice model hands a request off: each
+    delegation is put to the backend as a message carrying the conversation's
+    transcript since the previous delegation, and the backend works out the
+    request from it. The service attaches to the backend for each session and
+    takes delegations one at a time: the next waits until the backend reports
+    it has nothing left to do, since they share one backend conversation.
+
+    What comes back goes to the voice model according to each output's
+    ``prefers_spoken`` flag: what the backend wants heard is the delegation's
+    result, for the voice model to tell the user, and the rest is a developer
+    instruction, which the voice model keeps in mind without speaking.
+
+    The server can't see the backend's tools, so list what the backend can do
+    in ``Settings.delegation_instructions``.
+
+    Parameters:
+        backend: The worker that runs delegated work — normally a
+            :class:`~pipecat.workers.llm.backend_llm_worker.BackendLLMWorker`
+            wrapping any LLM service, or the name of one registered elsewhere
+            (in the app, or in another process on a shared bus). A worker
+            given here is registered as a child of the pipeline worker at
+            setup, so the pipeline must run under a ``WorkerRunner``.
+        timeout_secs: How long a delegation may take before it is abandoned.
+    """
+
+    backend: BackendLLMWorker | str
+    timeout_secs: float = 120.0
+
+
+@dataclass
+class _DelegationInProgress:
+    """A client delegation the backend is working on.
+
+    Parameters:
+        id: The delegation's id, which its results name.
+        answered: Whether the backend has sent a spoken output for it yet.
+        timeout_task: The task that abandons it if the backend takes too long.
+    """
+
+    id: str
+    answered: bool = False
+    timeout_task: asyncio.Task | None = None
 
 
 def _validate_settings(settings: LLMSettings) -> None:
@@ -218,28 +289,22 @@ def _validate_settings(settings: LLMSettings) -> None:
         raise ValueError(
             f"turn_detection must be 'native_vad' or 'manual_endpointing', not {turn_detection!r}"
         )
-    web_search = getattr(settings, "web_search", NOT_GIVEN)
-    if is_given(web_search) and not isinstance(web_search, bool):
-        raise ValueError(f"web_search must be True or False, not {web_search!r}")
-    delegation = getattr(settings, "delegation", NOT_GIVEN)
-    if is_given(delegation) and delegation not in ("auto", "responses", "client", None):
+    instruction = getattr(settings, "system_instruction", NOT_GIVEN)
+    if is_given(instruction) and instruction and len(instruction) > events.MAX_INSTRUCTIONS_CHARS:
         raise ValueError(
-            f"delegation must be 'auto', 'responses', 'client' or None, not {delegation!r}"
+            f"system_instruction is limited to {events.MAX_INSTRUCTIONS_CHARS} characters, "
+            f"not {len(instruction)}"
         )
-    for name, limit in (
-        ("system_instruction", events.MAX_INSTRUCTIONS_CHARS),
-        ("delegation_instructions", events.MAX_DELEGATION_INSTRUCTIONS_CHARS),
-        ("backend_description", events.MAX_DELEGATION_INSTRUCTIONS_CHARS),
+    instructions = getattr(settings, "delegation_instructions", NOT_GIVEN)
+    if (
+        is_given(instructions)
+        and instructions
+        and len(instructions) > events.MAX_DELEGATION_INSTRUCTIONS_CHARS
     ):
-        value = getattr(settings, name, NOT_GIVEN)
-        if is_given(value) and value and len(value) > limit:
-            raise ValueError(f"{name} is limited to {limit} characters, not {len(value)}")
-
-
-def _delegation_instructions(capabilities: list[str]) -> str:
-    """Delegation instructions in the format the API documents, one capability per line."""
-    lines = "\n".join(capabilities)
-    return f"## Delegated Backend Capabilities\n\nThe backend can use these tools:\n{lines}"
+        raise ValueError(
+            "delegation_instructions is limited to "
+            f"{events.MAX_DELEGATION_INSTRUCTIONS_CHARS} characters, not {len(instructions)}"
+        )
 
 
 def _bare_key(api_key: str) -> str:
@@ -313,23 +378,31 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     developer instruction :data:`CONTINUE_INSTRUCTION`, and a reply into an
     empty conversation by :data:`START_INSTRUCTION`.
 
-    The context's functions run through delegation. By default they go to the
-    server's backend model (RESPONSES delegation), which calls them; their
-    results go back to the backend and the voice model speaks the answer. A
-    context whose only function is named ``delegate`` gets CLIENT delegation
-    instead: when the voice model hands off a request, ``delegate`` is called
-    with the user's last transcript as ``request``, and the voice model
-    answers with its result. A ``delegate`` call that an interruption cancels
-    is settled without a reply.
+    The voice model doesn't call functions itself: it hands requests that
+    need tools or reasoning to a backend, selected with ``delegation``:
+
+    - :class:`ResponsesDelegation` — Meta hosts the backend model. Its
+      function calls run here, with the handlers registered for the
+      pipeline context's functions; their results go back to the backend, and
+      the voice model speaks its answer.
+    - :class:`ClientDelegation` — a
+      :class:`~pipecat.workers.llm.backend_llm_worker.BackendLLMWorker`
+      running any Pipecat LLM service is the backend, with its own context
+      and tools. The voice model doesn't share its conversation with the
+      backend, so the service sends the transcript since the previous
+      delegation with each request. The backend keeps working when the user
+      interrupts.
+    - Not given — Meta's backend on the server's default model, for the
+      context's functions. With no functions, the session has no delegation.
+    - ``None`` — no delegation: the voice model answers everything itself, and
+      the context's functions aren't used.
 
     The voice model receives the system instruction as given, or
-    :data:`DEFAULT_INSTRUCTIONS` when there is none. It delegates only the
-    requests its delegation instructions say the backend handles. With CLIENT
-    delegation the session gets them in the format the API documents, listing
-    what ``backend_description``, or else the ``delegate`` function's
-    description, says the backend can do. With RESPONSES delegation the server
-    writes them from the functions' names and descriptions. Set
-    ``delegation_instructions`` to send your own in either mode.
+    :data:`DEFAULT_INSTRUCTIONS` when there is none. It delegates the requests
+    its delegation instructions say the backend handles: set them with
+    ``Settings.delegation_instructions``, or leave them to the server, which
+    writes them from the functions with Responses delegation and uses a
+    general default with client delegation.
 
     The server drops a session that receives nothing for about two minutes,
     so after 30 seconds with no user audio (input paused, say) the service
@@ -354,6 +427,12 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     backoff, and the service gives up, with a permanent error, after three
     failures in a row.
 
+    Event handlers available:
+
+    - on_delegation_created: Called with the
+      :class:`~pipecat.services.meta.realtime.events.ConversationDelegationCreatedEvent`
+      when the voice model hands a request off, in either delegation mode.
+
     Example::
 
         llm = MetaRealtimeLLMService(
@@ -365,6 +444,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     """
 
     Settings = MetaRealtimeLLMSettings
+    ResponsesDelegation = ResponsesDelegation
+    ClientDelegation = ClientDelegation
     _settings: Settings
 
     adapter_class = MetaRealtimeLLMAdapter
@@ -376,6 +457,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         access_token: str | None = None,
         url: str = META_REALTIME_WS_URL,
         settings: Settings | None = None,
+        delegation: ResponsesDelegation | ClientDelegation | None | NotGiven = NOT_GIVEN,
         start_audio_paused: bool = False,
         **kwargs,
     ):
@@ -391,6 +473,9 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             url: WebSocket endpoint URL. Defaults to
                 ``wss://api.meta.ai/v1/voice/realtime``.
             settings: Runtime-updatable settings overriding the defaults.
+            delegation: Where the voice model's delegated work runs. Not given:
+                Meta's backend on the server's default model, for the
+                context's functions. ``None`` turns delegation off.
             start_audio_paused: Whether to start with the user's audio not sent
                 to the server.
             **kwargs: Additional arguments passed to
@@ -398,8 +483,9 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
 
         Raises:
             ValueError: If neither ``api_key`` nor ``access_token`` is given, or
-                if ``endpointing_delay_ms``, ``turn_detection`` or ``delegation``
-                is out of range.
+                if ``endpointing_delay_ms``, ``turn_detection``,
+                ``system_instruction`` or ``delegation_instructions`` is out of
+                range.
         """
         if not api_key and not access_token:
             raise ValueError("MetaRealtimeLLMService needs an api_key or an access_token")
@@ -418,12 +504,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             voice=None,
             turn_detection="native_vad",
             endpointing_delay_ms=None,
-            delegation="auto",
-            responses_model=None,
-            reasoning_effort=None,
-            backend_description=None,
             delegation_instructions=None,
-            web_search=False,
         )
         if settings is not None:
             default_settings.apply_update(settings)
@@ -434,6 +515,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._api_key = api_key
         self._access_token = access_token
         self._url = url
+        self._delegation = delegation
         self._audio_input_paused = start_audio_paused
         self._resampler = create_stream_resampler()
         self._context: LLMContext | None = None
@@ -484,16 +566,25 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         # The response.cancel events sent, so the error the server answers one
         # with when its reply had already ended can be told apart.
         self._cancel_event_ids: deque[str] = deque(maxlen=8)
-        # The latest user turn's transcript: its deltas so far, then the final
-        # one. The voice model can hand a request off before the final one
-        # arrives.
-        self._last_user_transcript = ""
-        self._transcript_item_id: str | None = None
-        self._transcript_deltas: list[str] = []
+        # Whether the warnings that the context's functions, or the delegation
+        # instructions, go unused without delegation have been logged.
+        self._warned_functions_unused = False
+        self._warned_delegation_instructions_unused = False
 
-        # CLIENT delegations awaiting the delegate function's result.
-        self._client_delegations: set[str] = set()
-        # RESPONSES delegation: each unanswered call's delegation, the
+        # Client delegation: the conversation not yet sent to the backend,
+        # whether the backend has had a delegation before, the session with
+        # it, the delegation it is working on and the ones waiting their turn.
+        self._transcript_fragments: list[dict[str, str]] = []
+        self._delegated_before = False
+        self._backend_session: _BackendSession | None = None
+        self._backend_session_task: asyncio.Task | None = None
+        # Set while the session with the backend is open, so a delegation
+        # that starts just after attaching waits for it.
+        self._backend_attached = asyncio.Event()
+        self._current_delegation: _DelegationInProgress | None = None
+        self._queued_delegations: deque[tuple[str, str]] = deque()
+
+        # Responses delegation: each unanswered call's delegation, the
         # delegations whose step is still announcing calls (until its
         # delegation.response.done), the delegations with results since the
         # last delegation.response.create, and those results with their
@@ -505,6 +596,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._held_results: dict[str, tuple[str, events.FunctionCallOutput]] = {}
         self._call_numbers: dict[str, int] = {}
         self._calls_made = 0
+
+        self._register_event_handler("on_delegation_created")
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate usage metrics.
@@ -522,6 +615,22 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             False.
         """
         return False
+
+    def llm_with_backend_role_objection(self, role: LLMWithBackendRole) -> str | None:
+        """Decline both roles: this service is a frontend with a backend of its own.
+
+        Args:
+            role: The role the service is being asked to take.
+
+        Returns:
+            The reason, naming what to use instead.
+        """
+        return (
+            f"{self.__class__.__name__} cannot be an LLMWithBackend {role}: it is already a "
+            "frontend with a backend of its own. Give it a delegation instead — "
+            "MetaRealtimeLLMService.ClientDelegation for a backend worker, or "
+            "MetaRealtimeLLMService.ResponsesDelegation for Meta's own."
+        )
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; recommends external turn strategies when the server detects turns."""
@@ -557,6 +666,18 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     # lifecycle
     #
 
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and register the client-delegation backend.
+
+        Args:
+            setup: Configuration object containing setup parameters.
+        """
+        await super().setup(setup)
+        if isinstance(self._delegation, ClientDelegation):
+            if isinstance(self._delegation.backend, BackendLLMWorker):
+                # A child of the pipeline worker: ended and cancelled with it.
+                await self.pipeline_worker.add_workers(self._delegation.backend)
+
     async def stop(self, frame: EndFrame):
         """Stop the service and close the session.
 
@@ -582,6 +703,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await super().cleanup()
         self._closing = True
         await self._disconnect()
+        await self._detach_backend()
 
     async def _update_settings(self, delta: Settings) -> dict[str, Any]:
         """Apply a settings delta, opening a new session if the session's settings changed.
@@ -650,8 +772,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             if isinstance(frame, FunctionCallResultFrame):
                 await self._send_function_call_result(frame)
             elif isinstance(frame, FunctionCallCancelFrame):
-                # Only a call that timed out asks for a reply; an interruption doesn't.
-                await self._answer_call(frame.tool_call_id, "CANCELLED", reply=frame.run_llm)
+                await self._answer_call(frame.tool_call_id, "CANCELLED")
         await super().push_frame(frame, direction)
 
     async def _handle_context(self, context: LLMContext, direction: FrameDirection):
@@ -844,34 +965,18 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 f"result for {frame.function_name}"
             )
             return
-        properties = frame.properties
-        run_llm = (
-            properties.run_llm
-            if properties is not None and properties.run_llm is not None
-            else frame.run_llm
-        )
-        await self._answer_call(
-            frame.tool_call_id, _result_text(frame.result), reply=run_llm is not False
-        )
+        await self._answer_call(frame.tool_call_id, _result_text(frame.result))
 
-    async def _answer_call(self, call_id: str, text: str, *, reply: bool = True):
-        """Give the server a delegated call's result.
+    async def _answer_call(self, call_id: str, text: str):
+        """Give the Responses backend a function call's result.
+
+        The backend takes every result of a step and answers once it has them
+        all (see :meth:`_step_delegations`).
 
         Args:
-            call_id: The CLIENT delegation or RESPONSES function call it answers.
+            call_id: The function call it answers.
             text: The result.
-            reply: Whether the voice model speaks a CLIENT delegation's result. A RESPONSES
-                delegation's backend takes every result and answers once it
-                has them all.
         """
-        if call_id in self._client_delegations:
-            self._client_delegations.discard(call_id)
-            item = events.ConversationItem.delegation_output(call_id, self._item_text(text))
-            await self._send_item(item)
-            if reply:
-                # The server takes this one even while a reply is running.
-                await self._send(events.ResponseCreateEvent())
-            return
         delegation_id = self._call_delegations.pop(call_id, None)
         if delegation_id is None:
             # The session or delegation the call came from has ended.
@@ -917,78 +1022,247 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         )
 
     #
+    # client delegation
+    #
+
+    def _remember_fragment(self, role: Literal["user", "assistant"], delta: str):
+        """Keep a transcript fragment for the next client delegation.
+
+        Consecutive fragments from the same speaker are joined as they arrive,
+        giving the backend whole utterances to read. Deltas carry their own
+        leading spaces, so they concatenate into the original text unaltered.
+        """
+        if not isinstance(self._delegation, ClientDelegation):
+            return
+        fragments = self._transcript_fragments
+        if fragments and fragments[-1]["role"] == role:
+            fragments[-1]["content"] += delta
+        elif delta.strip():
+            fragments.append({"role": role, "content": delta.lstrip()})
+
+    def _take_transcript(self) -> list[LLMStandardMessage]:
+        """Take the conversation recorded since the previous delegation."""
+        taken, self._transcript_fragments = self._transcript_fragments, []
+        return [
+            cast(LLMStandardMessage, {"role": f["role"], "content": f["content"].strip()})
+            for f in taken
+            if f["content"].strip()
+        ]
+
+    async def _run_backend_session(self):
+        """Hold the session with the backend, passing what it produces to the voice model."""
+        config = self._delegation
+        assert isinstance(config, ClientDelegation)
+        backend_name = config.backend if isinstance(config.backend, str) else config.backend.name
+        try:
+            async with _BackendSession(
+                self.pipeline_worker, backend_name, timeout_secs=config.timeout_secs
+            ) as session:
+                self._backend_session = session
+                self._backend_attached.set()
+                async for event in session:
+                    await self._on_backend_event(event)
+                if not session.detached:
+                    logger.warning(f"{self}: backend '{backend_name}' went away")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"{self}: the session with backend '{backend_name}' failed: {e}")
+        finally:
+            self._backend_attached.clear()
+            self._backend_session = None
+
+    async def _on_backend_event(
+        self, event: BackendOutput | BackendToolCall | BackendIdle | BackendError
+    ):
+        current = self._current_delegation
+        if isinstance(event, BackendToolCall):
+            # Reported to clients as ExternalFunctionCall frames.
+            await self.push_frame(event.to_frame())
+        elif isinstance(event, BackendOutput):
+            if not event.text:
+                return
+            if current is not None and event.prefers_spoken:
+                current.answered = True
+            await self._send_delegation_output(
+                current.id if current else None, event.text, spoken=event.prefers_spoken
+            )
+        elif isinstance(event, BackendError):
+            if current is not None:
+                logger.warning(f"{self}: delegation {current.id} failed: {event.error}")
+                await self._send_delegation_output(
+                    current.id, "The delegated work could not be completed.", spoken=True
+                )
+                await self.push_error(error_msg=f"Delegation {current.id} failed: {event.error}")
+                await self._finish_delegation()
+        elif isinstance(event, BackendIdle):
+            if current is not None:
+                if not current.answered:
+                    # The voice model has told the user it's on it, so a run
+                    # that produced nothing spoken still gets a word back.
+                    logger.warning(f"{self}: delegation {current.id} produced no spoken output")
+                    await self._send_delegation_output(
+                        current.id, "The delegated work finished without an answer.", spoken=True
+                    )
+                await self._finish_delegation()
+
+    async def _start_delegation(self, delegation_id: str, request: str):
+        config = self._delegation
+        assert isinstance(config, ClientDelegation)
+        current = self._current_delegation = _DelegationInProgress(id=delegation_id)
+        current.timeout_task = self.create_task(
+            self._delegation_timeout(current, config.timeout_secs),
+            f"delegation_timeout:{delegation_id}",
+        )
+        try:
+            async with asyncio.timeout(BACKEND_ATTACH_TIMEOUT_SECS):
+                await self._backend_attached.wait()
+            session = self._backend_session
+            if session is None:
+                raise RuntimeError("the backend is not attached")
+            await session.send(request)
+        except Exception as e:
+            logger.warning(f"{self}: delegation {delegation_id} failed: {e}")
+            await self._send_delegation_output(
+                delegation_id, "The delegated work could not be completed.", spoken=True
+            )
+            await self.push_error(error_msg=f"Delegation {delegation_id} failed: {e}", exception=e)
+            await self._finish_delegation()
+
+    async def _finish_delegation(self):
+        """Close the delegation in progress and start the next one waiting, if any."""
+        current = self._current_delegation
+        self._current_delegation = None
+        if current is not None and current.timeout_task is not None:
+            if current.timeout_task is not asyncio.current_task():
+                await self.cancel_task(current.timeout_task)
+            current.timeout_task = None
+        if self._queued_delegations:
+            delegation_id, request = self._queued_delegations.popleft()
+            await self._start_delegation(delegation_id, request)
+
+    async def _delegation_timeout(self, current: _DelegationInProgress, timeout_secs: float):
+        await asyncio.sleep(timeout_secs)
+        if self._current_delegation is not current:
+            return
+        logger.warning(f"{self}: delegation {current.id} timed out; abandoning it")
+        current.timeout_task = None
+        # The backend may still be at work on it. Detaching stops that work, so
+        # none of it is reported under a later delegation.
+        await self._detach_backend()
+        await self._attach_backend()
+        await self._send_delegation_output(
+            current.id, "The delegated work could not be completed.", spoken=True
+        )
+        await self._finish_delegation()
+
+    async def _abandon_delegations(self):
+        """Drop the delegation in progress and the ones waiting: the session they belong to is over.
+
+        The backend is detached, which stops its work; the next session
+        attaches again.
+        """
+        self._queued_delegations.clear()
+        current = self._current_delegation
+        self._current_delegation = None
+        if current is not None and current.timeout_task is not None:
+            await self.cancel_task(current.timeout_task)
+            current.timeout_task = None
+        await self._detach_backend()
+
+    async def _attach_backend(self):
+        """Open the session with the backend, when client delegation is configured and none is open."""
+        if isinstance(self._delegation, ClientDelegation) and self._backend_session_task is None:
+            self._backend_session_task = self.create_task(
+                self._run_backend_session(), "backend_session"
+            )
+
+    async def _detach_backend(self):
+        """Close the session with the backend, which stops its work."""
+        if self._backend_session_task is not None:
+            await self.cancel_task(self._backend_session_task)
+            self._backend_session_task = None
+
+    async def _send_delegation_output(self, delegation_id: str | None, text: str, *, spoken: bool):
+        """Give the voice model what the backend produced, for it to tell the user or keep in mind.
+
+        What the backend wants heard is the delegation's result, followed by a
+        request for the reply that tells the user; the rest goes as developer
+        instructions, which the voice model keeps in mind without speaking.
+        Text longer than one item takes is split at sentence boundaries.
+        """
+        chunks = _chunk_text(text, _MAX_ITEM_TOKENS)
+        if not chunks:
+            return
+        if spoken and delegation_id is not None:
+            for chunk in chunks:
+                await self._send_item(
+                    events.ConversationItem.delegation_output(delegation_id, chunk)
+                )
+            # The server takes this one even while a reply is running: the
+            # reply with the result follows it.
+            await self._send(events.ResponseCreateEvent())
+            return
+        for chunk in chunks:
+            await self._send_item(events.ConversationItem.instruction(chunk))
+        if spoken:
+            # Output that belongs to no delegation is said as a reply of its own.
+            await self._create_response()
+
+    #
     # the session
     #
 
     def _manual_endpointing(self) -> bool:
         return self._settings.turn_detection == "manual_endpointing"
 
-    def _delegation_type(
+    def _session_delegation(
         self, tools: list[dict[str, Any]]
-    ) -> Literal["CLIENT", "RESPONSES"] | None:
-        mode = assert_given(self._settings.delegation)
-        if mode == "auto":
-            names = [tool.get("name") for tool in tools]
-            if not names:
-                # The built-in web search needs RESPONSES delegation, functions or not.
-                return "RESPONSES" if assert_given(self._settings.web_search) else None
-            return "CLIENT" if names == [CLIENT_DELEGATE_FUNCTION] else "RESPONSES"
-        if mode == "responses":
-            return "RESPONSES"
-        if mode == "client":
-            return "CLIENT"
-        return None
+    ) -> ResponsesDelegation | ClientDelegation | None:
+        """The delegation a session gets, given the context's functions."""
+        if is_given(self._delegation):
+            if self._delegation is None and tools and not self._warned_functions_unused:
+                self._warned_functions_unused = True
+                logger.warning(
+                    f"{self}: delegation is off, so the context's functions are unused: the "
+                    "voice model calls functions only through a delegation backend"
+                )
+            return self._delegation
+        # Not given: Meta's backend, on the server's default model, for the functions.
+        return ResponsesDelegation() if tools else None
 
     def _session_delegation_instructions(
-        self, delegation: Literal["CLIENT", "RESPONSES"] | None, tools: list[dict[str, Any]]
+        self, delegation: ResponsesDelegation | ClientDelegation | None
     ) -> str | None:
-        """The delegation instructions setting, or for CLIENT delegation, built ones."""
-        if delegation is None:
+        """The delegation instructions set, if the session delegates."""
+        instructions = assert_given(self._settings.delegation_instructions)
+        if delegation is None and instructions:
+            if not self._warned_delegation_instructions_unused:
+                self._warned_delegation_instructions_unused = True
+                logger.warning(
+                    f"{self}: the session has no delegation, so delegation_instructions is unused"
+                )
             return None
-        given = assert_given(self._settings.delegation_instructions)
-        if given:
-            return given
-        if delegation == "RESPONSES":
-            # The server writes them from the backend's functions.
-            return None
-        # CLIENT delegation needs them, or the voice model doesn't delegate.
-        description = assert_given(self._settings.backend_description)
-        if description:
-            lines = [line.strip() for line in description.splitlines() if line.strip()]
-            capabilities = [line if line.startswith(("-", "*")) else f"- {line}" for line in lines]
-        else:
-            delegate = next((t for t in tools if t.get("name") == CLIENT_DELEGATE_FUNCTION), {})
-            what = " ".join((delegate.get("description") or "").split())
-            capabilities = [f"- `{CLIENT_DELEGATE_FUNCTION}`: {what or _DEFAULT_CLIENT_CAPABILITY}"]
-        instructions = _delegation_instructions(capabilities)
-        if len(instructions) > events.MAX_DELEGATION_INSTRUCTIONS_CHARS:
-            logger.warning(
-                f"{self}: cutting the delegation instructions to "
-                f"{events.MAX_DELEGATION_INSTRUCTIONS_CHARS} characters"
-            )
-            instructions = instructions[: events.MAX_DELEGATION_INSTRUCTIONS_CHARS]
         return instructions
 
+    @staticmethod
     def _delegation_config(
-        self, delegation: Literal["CLIENT", "RESPONSES"] | None, tools: list[dict[str, Any]]
+        delegation: ResponsesDelegation | ClientDelegation | None, tools: list[dict[str, Any]]
     ) -> events.Delegation | None:
-        web_search = assert_given(self._settings.web_search)
-        if delegation != "RESPONSES" and web_search:
-            logger.warning(
-                f"{self}: web_search needs server-side (RESPONSES) delegation, so it's off "
-                f"for this session"
-            )
         if delegation is None:
             return None
-        if delegation == "CLIENT":
+        if isinstance(delegation, ClientDelegation):
             return events.Delegation(type="CLIENT")
-        effort = assert_given(self._settings.reasoning_effort)
-        backend_tools = [t for t in tools if t.get("name") != CLIENT_DELEGATE_FUNCTION]
-        if web_search:
+        backend_tools = list(tools)
+        if delegation.web_search:
             backend_tools.append({"type": "web_search"})
+        effort = delegation.reasoning_effort
         responses = events.ResponsesDelegation(
-            model=assert_given(self._settings.responses_model),
+            model=delegation.model,
+            instructions=delegation.instructions,
             tools=backend_tools or None,
+            parallel_tool_calls=delegation.parallel_tool_calls,
+            max_tool_calls_per_answer=delegation.max_tool_calls_per_answer,
             reasoning=events.Reasoning(effort=effort) if effort else None,
         )
         if not responses.model_dump(exclude_none=True):
@@ -1003,7 +1277,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             system_instruction=assert_given(s.system_instruction),
         )
         tools = params["tools"]
-        delegation = self._delegation_type(tools)
+        delegation = self._session_delegation(tools)
         manual = self._manual_endpointing()
         vad_settings = events.VadSettings(
             type="manual_endpointing" if manual else "native_vad",
@@ -1025,7 +1299,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 ),
                 # A session needs instructions (see DEFAULT_INSTRUCTIONS).
                 instructions=params["system_instruction"] or DEFAULT_INSTRUCTIONS,
-                delegation_instructions=self._session_delegation_instructions(delegation, tools),
+                delegation_instructions=self._session_delegation_instructions(delegation),
                 max_output_tokens=assert_given(s.max_tokens),
                 delegation=self._delegation_config(delegation, tools),
                 preseeded_history=params["preseeded_history"] or None,
@@ -1216,6 +1490,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         history = handshake.session.preseeded_history or []
         self._last_item_role = history[-1].role if history else None
         self._receive_task = self.create_task(self._receive_task_handler(websocket), "receive")
+        await self._attach_backend()
         self._last_user_audio_at = time.monotonic()
         self._idle_task = self.create_task(self._idle_task_handler(websocket), "idle-silence")
         logger.debug(f"{self}: connected to Muse Realtime Voice")
@@ -1271,6 +1546,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             logger.debug(f"{self}: error while disconnecting: {e}")
         finally:
             self._reset_session_state()
+            await self._abandon_delegations()
             if self._closing:
                 self._pending_audio.clear()
                 self._response_pending = False
@@ -1294,7 +1570,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._cancel_next_response = False
         self._interrupted_response_ids.clear()
         self._cancel_event_ids.clear()
-        self._client_delegations.clear()
         self._call_delegations.clear()
         self._announcing_delegations.clear()
         self._answered_delegations.clear()
@@ -1348,6 +1623,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await self._end_response()
         await self.stop_all_metrics()
         self._reset_session_state()
+        await self._abandon_delegations()
 
         closed = f"{websocket.close_code} {websocket.close_reason}".strip()
         result = self._session_failures.record(time.monotonic() - self._session_opened_at)
@@ -1382,7 +1658,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
         elif isinstance(event, events.InputAudioTranscriptionDeltaEvent):
             if event.delta:
-                self._add_transcript_delta(event)
+                self._remember_fragment("user", event.delta)
                 await self.push_frame(
                     InterimTranscriptionFrame(event.delta, "", time_now_iso8601(), result=event),
                     FrameDirection.UPSTREAM,
@@ -1390,9 +1666,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         elif isinstance(event, events.InputAudioTranscriptionCompletedEvent):
             # The server pads the transcript with spaces.
             transcript = event.transcript.strip()
-            self._transcript_item_id, self._transcript_deltas = None, []
             if transcript:
-                self._last_user_transcript = transcript
                 await self.push_frame(
                     TranscriptionFrame(transcript, "", time_now_iso8601(), result=event),
                     FrameDirection.UPSTREAM,
@@ -1402,7 +1676,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 self._last_item_role = "user"
                 await self._create_response()
         elif isinstance(event, events.InputAudioTranscriptionFailedEvent):
-            self._transcript_item_id, self._transcript_deltas = None, []
             # A reply would answer a turn the server didn't hear.
             self._reply_on_transcript = False
             logger.warning(
@@ -1418,6 +1691,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             await self._handle_audio_delta(event)
         elif isinstance(event, events.ResponseOutputAudioTranscriptDeltaEvent):
             if event.delta and not self._interrupted(event.response_id):
+                self._remember_fragment("assistant", event.delta)
                 await self._push_output_transcript(event.delta)
         elif isinstance(event, events.ResponseDoneEvent):
             await self._handle_response_done(event)
@@ -1508,25 +1782,27 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             self._response_owed = False
             await self._create_response()
 
-    def _add_transcript_delta(self, event: events.InputAudioTranscriptionDeltaEvent):
-        if event.item_id != self._transcript_item_id:
-            self._transcript_item_id, self._transcript_deltas = event.item_id, []
-        self._transcript_deltas.append(event.delta)
-        self._last_user_transcript = "".join(self._transcript_deltas).strip()
-
     async def _handle_delegation_created(self, event: events.ConversationDelegationCreatedEvent):
-        handshake = self._session_handshake
-        delegation = handshake.session.delegation if handshake else None
-        if delegation is None or delegation.type != "CLIENT":
-            # With RESPONSES delegation the event only reports the handoff:
+        logger.debug(f"{self}: delegation {event.delegation_id} created")
+        await self._call_event_handler("on_delegation_created", event)
+        if not isinstance(self._delegation, ClientDelegation):
+            # With Responses delegation the event only reports the handoff:
             # the backend calls the functions it needs itself.
             return
-        self._client_delegations.add(event.delegation_id)
-        await self._run_delegated_call(
-            event.delegation_id,
-            CLIENT_DELEGATE_FUNCTION,
-            {"request": self._last_user_transcript},
+        # The backend is handed the conversation since the last delegation
+        # and works out the request from it. The transcript is taken now, so
+        # a delegation that waits its turn still reads what prompted it.
+        request = _render_transcript_request(
+            self._take_transcript(), first=not self._delegated_before
         )
+        self._delegated_before = True
+        if self._current_delegation is None:
+            await self._start_delegation(event.delegation_id, request)
+        else:
+            logger.debug(
+                f"{self}: delegation {event.delegation_id} waits for the backend to finish"
+            )
+            self._queued_delegations.append((event.delegation_id, request))
 
     async def _handle_delegation_response_done(self, event: events.DelegationResponseDoneEvent):
         delegation_id = event.delegation_id
@@ -1587,3 +1863,82 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await self.push_error(
             error_msg=f"Muse Realtime Voice error ({error.type}): {error.message}"
         )
+
+
+# Chinese and Japanese end sentences with full-width marks and write no space
+# after them, so those are boundaries on their own.
+_CJK_SENTENCE_ENDINGS = "。！？"
+_SENTENCE_BOUNDARY = re.compile(rf"(?<=[.!?])\s+|(?<=[{_CJK_SENTENCE_ENDINGS}])\s*|\n+")
+
+
+def _estimated_tokens(text: str) -> int:
+    """Estimate how many tokens a piece of text costs.
+
+    A byte-pair encoding packs about four characters of ASCII into a token.
+    Other scripts cost more per character — CJK runs close to one token each —
+    so anything outside ASCII is counted whole.
+    """
+    return (_token_quarters(text) + 3) // 4
+
+
+def _token_quarters(text: str) -> int:
+    """Return a text's cost in quarter-tokens: one for an ASCII character, four for any other."""
+    return sum(1 if char.isascii() else 4 for char in text)
+
+
+def _split_at_token_limit(text: str, token_limit: int) -> tuple[str, str]:
+    """Split off the longest prefix of ``text`` that fits ``token_limit``.
+
+    The cut lands on the last space within the limit, so words stay whole.
+    """
+    budget = token_limit * 4
+    end = len(text)
+    cost = 0
+    for index, char in enumerate(text):
+        cost += _token_quarters(char)
+        if cost > budget:
+            end = max(index, 1)
+            break
+    space = text.rfind(" ", 0, end)
+    if space > 0:
+        end = space
+    return text[:end].strip(), text[end:].strip()
+
+
+def _chunk_text(text: str, token_limit: int) -> list[str]:
+    """Split text into chunks of at most ``token_limit`` estimated tokens.
+
+    Chunks break on sentence boundaries; a sentence longer than the limit is
+    split at a space.
+    """
+    text = text.strip()
+    if not text:
+        return []
+    if _estimated_tokens(text) <= token_limit:
+        return [text]
+
+    chunks: list[str] = []
+    current = ""
+
+    def flush():
+        nonlocal current
+        if current:
+            chunks.append(current)
+            current = ""
+
+    for piece in _SENTENCE_BOUNDARY.split(text):
+        piece = piece.strip()
+        while _estimated_tokens(piece) > token_limit:
+            head, piece = _split_at_token_limit(piece, token_limit)
+            flush()
+            chunks.append(head)
+        if not piece:
+            continue
+        # Rejoin with the space a Latin sentence break consumed; CJK sentences
+        # were never separated by one.
+        separator = "" if current.endswith(tuple(_CJK_SENTENCE_ENDINGS)) else " "
+        if current and _estimated_tokens(f"{current}{separator}{piece}") > token_limit:
+            flush()
+        current = f"{current}{separator}{piece}".strip()
+    flush()
+    return chunks

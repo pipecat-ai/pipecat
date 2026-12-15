@@ -3,11 +3,14 @@
     - The server detects turns and handles barge-in itself, so the pipeline
       needs no VAD analyzer. Set `Settings.turn_detection="manual_endpointing"`
       to have Pipecat's turn strategies end turns instead.
-    - The context's functions go to the server's delegation backend, which
-      calls them, and the voice model speaks the answer. A context whose only
-      function is named `delegate` has the voice model hand the user's request
-      to that function instead, with delegation instructions built from its
-      description.
+    - The voice model hands requests that need tools or reasoning to a
+      backend, chosen with the `delegation` argument.
+      `MetaRealtimeLLMService.ResponsesDelegation` has Meta host the backend
+      model, which calls the context's functions, and is the default when
+      the context has functions. `MetaRealtimeLLMService.ClientDelegation`
+      makes a `BackendLLMWorker` the backend, which works out each request
+      from the conversation since the previous delegation; list what it can do
+      in `Settings.delegation_instructions`. `None` turns delegation off.
     - A session keeps the configuration it opens with, so a change to the
       instructions, functions or settings opens a new session with the
       conversation so far preseeded into it.

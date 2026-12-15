@@ -9,6 +9,7 @@
 import asyncio
 import json
 import struct
+from typing import Any
 
 import pytest
 from loguru import logger
@@ -46,10 +47,12 @@ from pipecat.services.meta.realtime.llm import (
     _reply_nudge,
 )
 from pipecat.utils.errors import ErrorCategory
+from pipecat.workers.llm import BackendLLMWorker
+from pipecat.workers.llm.backend_llm_worker import BackendError, BackendIdle, BackendOutput
 from tests.meta_realtime_peer import BRIDGE, Conversation, running_peer, service
+from tests.test_backend_llm_worker import _ScriptedLLM, get_weather
 
 GREETING = f"Following instructions: {START_INSTRUCTION}"
-DELEGATION_HEADER = "## Delegated Backend Capabilities\n\nThe backend can use these tools:\n"
 
 
 def weather_tools(
@@ -220,131 +223,218 @@ async def test_the_next_step_waits_until_muse_has_announced_every_call():
     assert not peer.errors and not c.errors()
 
 
-@pytest.mark.asyncio
-async def test_client_delegation_runs_the_delegate_function():
-    requests = []
+class _FakeBackendSession:
+    """Stands in for the session with the backend: records what is sent, yields what a test feeds."""
 
-    async def delegate(params):
-        requests.append(params.arguments["request"])
-        await params.result_callback("42 degrees")
+    def __init__(self, worker, backend_name, *, timeout_secs=None):
+        self.backend_name = backend_name
+        self.timeout_secs = timeout_secs
+        self.requests: list[str] = []
+        self.closed = False
+        self._events: asyncio.Queue = asyncio.Queue()
 
-    async with running_peer() as peer:
-        llm = service(peer)
-        llm.register_function("delegate", delegate)
-        async with Conversation(llm, LLMContext(tools=weather_tools("delegate"))) as c:
-            await c.send(LLMRunFrame())
-            await c.wait(lambda: c.replies() >= 1)
-            await c.speak()
-            await c.wait(
-                lambda: "The tool returned 42 degrees." in c.bot_text() and c.replies() >= 3
-            )
+    async def __aenter__(self):
+        return self
 
-    session = peer.handshakes[0]["session"]
-    assert session["delegation"] == {"type": "CLIENT"}
-    assert session["instructions"] == DEFAULT_INSTRUCTIONS
-    assert session["delegation_instructions"] == (
-        f"{DELEGATION_HEADER}- `delegate`: Get the weather for a city."
-    )
-    assert requests and requests[0].startswith("user turn 1") and requests[0] == requests[0].strip()
-    item = next(
-        e["item"]
-        for e in peer.events("conversation.item.create")
-        if e["item"]["role"] == "delegation_output"
-    )
-    assert item["type"] == "commentary"
-    assert item["content"] == [{"type": "input_text", "text": "42 degrees"}]
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self.closed = True
+        return False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        event = await self._events.get()
+        if event is None:
+            raise StopAsyncIteration
+        return event
+
+    async def send(self, request: str) -> str:
+        self.requests.append(request)
+        return "idle"
+
+    def feed(self, *backend_events):
+        for event in backend_events:
+            self._events.put_nowait(event)
 
 
-def _delegation_outputs(peer) -> list[str]:
+@pytest.fixture
+def backend_sessions(monkeypatch) -> list[_FakeBackendSession]:
+    """The sessions the service opens with its client-delegation backend, faked."""
+    sessions: list[_FakeBackendSession] = []
+
+    def make_session(worker, backend_name, *, timeout_secs=None):
+        session = _FakeBackendSession(worker, backend_name, timeout_secs=timeout_secs)
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(llm_module, "_BackendSession", make_session)
+    return sessions
+
+
+def _items(peer, role: str) -> list[str]:
     return [
         e["item"]["content"][0]["text"]
         for e in peer.events("conversation.item.create")
-        if e["item"]["role"] == "delegation_output"
+        if e["item"]["role"] == role
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("result", "sent"), [("x" * 4500, "x" * 3500), ("", "COMPLETED")])
-async def test_a_client_delegation_result_is_one_muse_takes(result, sent):
-    # Muse refuses an item over 1,024 tokens (the service cuts at 3,500 characters), or an empty
-    # delegation result.
-    async def delegate(params):
-        await params.result_callback(result)
-
+async def test_client_delegation_hands_the_backend_the_transcript_and_relays_its_answer(
+    backend_sessions,
+):
+    delegated = []
     async with running_peer() as peer:
-        llm = service(peer)
-        llm.register_function("delegate", delegate)
-        async with Conversation(llm, LLMContext(tools=weather_tools("delegate"))) as c:
+        llm = service(peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend"))
+
+        @llm.event_handler("on_delegation_created")
+        async def on_delegation_created(llm, event):
+            delegated.append(event.delegation_id)
+
+        async with Conversation(llm, LLMContext()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
-            await c.wait(lambda: "The tool returned" in c.bot_text() and c.replies() >= 3)
+            await c.wait(lambda: backend_sessions and backend_sessions[0].requests)
+            session = backend_sessions[0]
+            session.feed(
+                BackendOutput(text="Checking the forecast.", prefers_spoken=False),
+                BackendOutput(text="42 degrees and sunny.", prefers_spoken=True),
+                BackendIdle(),
+            )
+            await c.wait(lambda: "The tool returned 42 degrees and sunny." in c.bot_text())
 
-    assert _delegation_outputs(peer) == [sent]
+    assert peer.handshakes[0]["session"]["delegation"] == {"type": "CLIENT"}
+    # With none set, the server's default delegation instructions apply.
+    assert "delegation_instructions" not in peer.handshakes[0]["session"]
+    assert session.backend_name == "backend"
+    (request,) = session.requests
+    assert request.startswith("Voice conversation so far:\n")
+    assert f"ASSISTANT: {GREETING}\n" in request
+    assert "USER: user turn 1 (" in request
+    (delegation_id,) = delegated
+    assert _items(peer, "delegation_output") == ["42 degrees and sunny."]
+    # What the backend doesn't want heard goes as an instruction, with no reply asked for.
+    assert "Checking the forecast." in _items(peer, "developer")
+    assert all(
+        e["item"].get("delegation_id") == delegation_id
+        for e in peer.events("conversation.item.create")
+        if e["item"]["role"] == "delegation_output"
+    )
+    assert not peer.errors and not c.errors()
+
+
+@pytest.mark.asyncio
+async def test_a_backend_worker_runs_the_delegation_end_to_end():
+    backend = BackendLLMWorker(
+        llm=_ScriptedLLM(
+            [
+                [("call", "get_weather", "call_1", {"location": "Seattle"})],
+                [("text", ">> It's 62 and raining in Seattle.")],
+            ]
+        ),
+        name="backend",
+        context=LLMContext(tools=[get_weather]),
+    )
+    async with running_peer() as peer:
+        llm = service(peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend=backend))
+        async with Conversation(llm, LLMContext()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: c.replies() >= 1)
+            await c.speak()
+            await c.wait(
+                lambda: "The tool returned It's 62 and raining in Seattle." in c.bot_text()
+            )
+
+    assert _items(peer, "delegation_output") == ["It's 62 and raining in Seattle."]
+    assert not peer.errors and not c.errors()
+
+
+async def _delegate_once(peer, backend_sessions, **delegation) -> tuple[Conversation, Any]:
+    """Run a conversation up to its first client delegation; the caller feeds the backend."""
+    llm = service(
+        peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend", **delegation)
+    )
+    c = Conversation(llm, LLMContext())
+    await c.__aenter__()
+    await c.send(LLMRunFrame())
+    await c.wait(lambda: c.replies() >= 1)
+    await c.speak()
+    await c.wait(lambda: backend_sessions and backend_sessions[0].requests)
+    return c, backend_sessions[0]
+
+
+@pytest.mark.asyncio
+async def test_a_delegation_that_produced_nothing_spoken_still_answers(backend_sessions):
+    async with running_peer() as peer:
+        c, session = await _delegate_once(peer, backend_sessions)
+        session.feed(BackendOutput(text="Thinking.", prefers_spoken=False), BackendIdle())
+        await c.wait(lambda: "finished without an answer" in c.bot_text())
+        await c.__aexit__(None, None, None)
+
+    assert _items(peer, "delegation_output") == ["The delegated work finished without an answer."]
+
+
+@pytest.mark.asyncio
+async def test_a_backend_error_ends_the_delegation_with_a_spoken_note(backend_sessions):
+    async with running_peer() as peer:
+        c, session = await _delegate_once(peer, backend_sessions)
+        session.feed(BackendError(error="the provider is down"))
+        await c.wait(lambda: "could not be completed" in c.bot_text())
+        await c.__aexit__(None, None, None)
+
+    assert _items(peer, "delegation_output") == ["The delegated work could not be completed."]
+    assert any("the provider is down" in e.error for e in c.errors())
+
+
+@pytest.mark.asyncio
+async def test_a_delegation_the_backend_takes_too_long_on_is_abandoned(backend_sessions):
+    async with running_peer() as peer:
+        c, session = await _delegate_once(peer, backend_sessions, timeout_secs=0.3)
+        await c.wait(lambda: "could not be completed" in c.bot_text())
+        await c.__aexit__(None, None, None)
+
+    assert _items(peer, "delegation_output") == ["The delegated work could not be completed."]
+    # Detaching stops the backend's work on it; the service attaches again for the next one.
+    assert session.closed and len(backend_sessions) >= 2
+
+
+@pytest.mark.asyncio
+async def test_a_long_backend_answer_is_split_into_items_muse_takes(backend_sessions):
+    sentence = "The forecast for the coming week is mild, with rain on and off. "
+    answer = sentence * 80  # about 1,300 tokens
+    async with running_peer() as peer:
+        c, session = await _delegate_once(peer, backend_sessions)
+        session.feed(BackendOutput(text=answer, prefers_spoken=True), BackendIdle())
+        await c.wait(lambda: "The tool returned" in c.bot_text())
+        await c.__aexit__(None, None, None)
+
+    outputs = _items(peer, "delegation_output")
+    assert len(outputs) == 2
+    assert " ".join(outputs) == answer.strip()
     assert not peer.errors
 
 
 @pytest.mark.asyncio
-async def test_an_interrupted_client_delegation_is_settled_without_a_reply():
-    started = asyncio.Event()
+async def test_delegations_take_the_backend_one_at_a_time(backend_sessions):
+    async with running_peer(delegation_turns={1, 2}) as peer:
+        c, session = await _delegate_once(peer, backend_sessions)
+        await c.wait(lambda: c.replies() >= 2)  # the bridge
+        await c.speak()
+        await c.wait(lambda: c.llm._queued_delegations)
+        # The second waits until the backend has nothing left to do.
+        assert len(session.requests) == 1
+        session.feed(BackendOutput(text="62 and raining.", prefers_spoken=True), BackendIdle())
+        await c.wait(lambda: len(session.requests) == 2)
+        session.feed(BackendOutput(text="Boston is 55.", prefers_spoken=True), BackendIdle())
+        await c.wait(lambda: "The tool returned Boston is 55." in c.bot_text())
+        await c.__aexit__(None, None, None)
 
-    async def delegate(params):
-        started.set()
-        await asyncio.sleep(10)
-
-    async with running_peer() as peer:
-        llm = service(peer)
-        llm.register_function("delegate", delegate)
-        async with Conversation(llm, LLMContext(tools=weather_tools("delegate"))) as c:
-            await c.send(LLMRunFrame())
-            await c.wait(lambda: c.replies() >= 1)
-            await c.speak()
-            await asyncio.wait_for(started.wait(), 5)
-            await c.send(InterruptionFrame())
-            await c.wait(lambda: _delegation_outputs(peer))
-            await asyncio.sleep(0.3)
-
-    assert _delegation_outputs(peer) == ["CANCELLED"]
-    assert len(peer.events("response.create")) == 1  # the greeting's only
-    assert not c.errors()
-
-
-@pytest.mark.asyncio
-async def test_a_client_delegation_that_times_out_gets_a_reply():
-    async def delegate(params):
-        await asyncio.sleep(10)
-
-    async with running_peer() as peer:
-        llm = service(peer)
-        llm.register_function("delegate", delegate, timeout_secs=0.3)
-        async with Conversation(llm, LLMContext(tools=weather_tools("delegate"))) as c:
-            await c.send(LLMRunFrame())
-            await c.wait(lambda: c.replies() >= 1)
-            await c.speak()
-            await c.wait(lambda: "The tool returned CANCELLED." in c.bot_text())
-
-    assert _delegation_outputs(peer) == ["CANCELLED"]
-    assert len(peer.events("response.create")) == 2
-
-
-@pytest.mark.asyncio
-async def test_the_delegate_function_gets_a_turn_whose_final_transcript_is_late():
-    requests = []
-
-    async def delegate(params):
-        requests.append(params.arguments["request"])
-        await params.result_callback("42 degrees")
-
-    async with running_peer(final_transcript_delay=0.3) as peer:
-        llm = service(peer)
-        llm.register_function("delegate", delegate)
-        async with Conversation(llm, LLMContext(tools=weather_tools("delegate"))) as c:
-            await c.send(LLMRunFrame())
-            await c.wait(lambda: c.replies() >= 1)
-            await c.speak()
-            await c.wait(lambda: requests)
-
-    assert requests[0].startswith("user turn 1 (")
+    second = session.requests[1]
+    assert second.startswith("Voice conversation since the previous delegation:\n")
+    assert "USER: user turn 2 (" in second and "user turn 1" not in second
+    assert _items(peer, "delegation_output") == ["62 and raining.", "Boston is 55."]
 
 
 @pytest.mark.asyncio
@@ -381,6 +471,28 @@ async def test_changing_the_functions_opens_a_new_session_with_the_history():
 
     session = peer.handshakes[1]["session"]
     assert session["delegation"]["responses"]["tools"][0]["name"] == "get_weather"
+    assert session["preseeded_history"] == [{"role": "assistant", "text": GREETING}]
+
+
+@pytest.mark.asyncio
+async def test_changing_the_delegation_instructions_opens_a_new_session_with_them():
+    async with running_peer() as peer:
+        llm = service(peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend"))
+        async with Conversation(llm, LLMContext()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: ("assistant", GREETING) in c.messages())
+            await c.send(
+                LLMUpdateSettingsFrame(
+                    delta=MetaRealtimeLLMService.Settings(
+                        delegation_instructions="Delegate weather."
+                    )
+                )
+            )
+            await c.wait(lambda: len(peer.handshakes) == 2)
+
+    assert "delegation_instructions" not in peer.handshakes[0]["session"]
+    session = peer.handshakes[1]["session"]
+    assert session["delegation_instructions"] == "Delegate weather."
     assert session["preseeded_history"] == [{"role": "assistant", "text": GREETING}]
 
 
@@ -737,123 +849,112 @@ async def test_a_refused_reply_does_not_leave_the_service_stuck():
 
 
 @pytest.mark.asyncio
-async def test_delegation_instructions_follow_the_delegation_mode():
-    default = "Look up information and take actions on the user's behalf."
-    for tools, settings, expected in (
-        # RESPONSES delegation: the server writes them from the functions.
-        (weather_tools(), {}, None),
-        # CLIENT delegation needs them: built from the delegate function's description,
-        (
-            weather_tools("delegate"),
-            {},
-            f"{DELEGATION_HEADER}- `delegate`: Get the weather for a city.",
-        ),
-        # or a default when it has none,
-        (
-            weather_tools("delegate", description=""),
-            {},
-            f"{DELEGATION_HEADER}- `delegate`: {default}",
-        ),
-        # or from backend_description, one capability per line.
-        (
-            weather_tools("delegate"),
-            {"backend_description": "Weather for any city, live.\n\n- Forecasts"},
-            f"{DELEGATION_HEADER}- Weather for any city, live.\n- Forecasts",
-        ),
-        # Set ones go as given, in either mode.
-        (weather_tools(), {"delegation_instructions": "Delegate weather."}, "Delegate weather."),
-        (
-            weather_tools("delegate"),
-            {"delegation_instructions": "Delegate weather."},
-            "Delegate weather.",
-        ),
-    ):
+async def test_the_session_delegation_follows_the_delegation_given():
+    async def handshake(tools, **kwargs):
         llm = MetaRealtimeLLMService(
             api_key="k",
             settings=MetaRealtimeLLMService.Settings(
-                system_instruction="You are a weather bot.", **settings
+                system_instruction="You are a weather bot.",
+                delegation_instructions="Delegate weather.",
             ),
+            **kwargs,
         )
-        llm._context = LLMContext(tools=tools)
-        session = (await llm._build_handshake()).session
-        # The developer's instructions go as given.
-        assert session.instructions == "You are a weather bot."
-        assert session.delegation_instructions == expected
+        llm._context = LLMContext(tools=tools) if tools is not None else None
+        return (await llm._build_handshake()).session
+
+    # Not given: Meta's backend for the context's functions, and none without functions.
+    session = await handshake(weather_tools())
+    assert session.delegation.type == "RESPONSES" and session.delegation.responses is not None
+    assert session.delegation.responses.model is None
+    assert session.delegation.responses.tools[0]["name"] == "get_weather"
+    assert session.delegation_instructions == "Delegate weather."
+    assert (await handshake(None)).delegation is None
+    # Given, Responses delegation is configured even with no functions, with what's set.
+    session = await handshake(
+        None,
+        delegation=MetaRealtimeLLMService.ResponsesDelegation(
+            model="muse-ember-1.1",
+            instructions="Answer weather questions.",
+            reasoning_effort="low",
+            parallel_tool_calls=False,
+            max_tool_calls_per_answer=3,
+        ),
+    )
+    assert session.delegation.model_dump(exclude_none=True) == {
+        "type": "RESPONSES",
+        "responses": {
+            "model": "muse-ember-1.1",
+            "instructions": "Answer weather questions.",
+            "parallel_tool_calls": False,
+            "max_tool_calls_per_answer": 3,
+            "reasoning": {"effort": "low"},
+        },
+    }
+    assert session.delegation_instructions == "Delegate weather."
+    # Client delegation sends the context's functions nowhere: the backend has its own.
+    session = await handshake(
+        weather_tools(),
+        delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend"),
+    )
+    assert session.delegation.model_dump(exclude_none=True) == {"type": "CLIENT"}
+    assert session.delegation_instructions == "Delegate weather."
+    # The developer's instructions go as given.
+    assert session.instructions == "You are a weather bot."
+
+
+@pytest.mark.asyncio
+async def test_with_delegation_off_the_functions_are_unused_with_a_warning(log_lines):
+    llm = MetaRealtimeLLMService(
+        api_key="k",
+        settings=MetaRealtimeLLMService.Settings(delegation_instructions="Delegate weather."),
+        delegation=None,
+    )
+    llm._context = LLMContext(tools=weather_tools())
+    session = (await llm._build_handshake()).session
+    await llm._build_handshake()
+
+    assert session.delegation is None and session.delegation_instructions is None
+    assert sum("the context's functions are unused" in line for line in log_lines) == 1
+    assert sum("delegation_instructions is unused" in line for line in log_lines) == 1
 
 
 @pytest.mark.asyncio
 async def test_web_search_adds_the_built_in_tool_to_responses_delegation():
-    def handshake_delegation(tools, **settings):
+    async def delegation(tools):
         llm = MetaRealtimeLLMService(
-            api_key="k", settings=MetaRealtimeLLMService.Settings(**settings)
+            api_key="k", delegation=MetaRealtimeLLMService.ResponsesDelegation(web_search=True)
         )
         llm._context = LLMContext(tools=tools) if tools is not None else None
-        return llm
+        return (await llm._build_handshake()).session.delegation
 
-    # Off by default.
-    llm = handshake_delegation(weather_tools())
-    delegation = (await llm._build_handshake()).session.delegation
-    assert [t.get("type") for t in delegation.responses.tools] == ["function"]
     # With functions, the built-in tool goes after them.
-    llm = handshake_delegation(weather_tools(), web_search=True)
-    delegation = (await llm._build_handshake()).session.delegation
-    assert delegation.type == "RESPONSES"
-    assert delegation.responses.tools[-1] == {"type": "web_search"}
-    assert delegation.responses.tools[0]["name"] == "get_weather"
-    # With no functions, "auto" still turns on RESPONSES delegation for it.
-    llm = handshake_delegation(None, web_search=True)
-    delegation = (await llm._build_handshake()).session.delegation
-    assert delegation.type == "RESPONSES"
-    assert delegation.responses.tools == [{"type": "web_search"}]
-    # It has no effect with CLIENT delegation, or with delegation off.
-    llm = handshake_delegation(weather_tools("delegate"), web_search=True)
-    delegation = (await llm._build_handshake()).session.delegation
-    assert delegation.type == "CLIENT" and delegation.responses is None
-    llm = handshake_delegation(weather_tools(), web_search=True, delegation=None)
-    assert (await llm._build_handshake()).session.delegation is None
-
-
-def test_web_search_must_be_a_bool():
-    with pytest.raises(ValueError, match="web_search"):
-        MetaRealtimeLLMService(
-            api_key="k", settings=MetaRealtimeLLMService.Settings(web_search="yes")
-        )
+    tools = (await delegation(weather_tools())).responses.tools
+    assert [t.get("name") for t in tools] == ["get_weather", None]
+    assert tools[-1] == {"type": "web_search"}
+    # With none, it's the backend's only tool.
+    assert (await delegation(None)).responses.tools == [{"type": "web_search"}]
 
 
 @pytest.mark.asyncio
 async def test_default_instructions_are_always_sent():
     llm = MetaRealtimeLLMService(api_key="k")
     assert (await llm._build_handshake()).session.instructions == DEFAULT_INSTRUCTIONS
-    llm._context = LLMContext(tools=weather_tools("delegate"))
-    session = (await llm._build_handshake()).session
-    assert session.instructions == DEFAULT_INSTRUCTIONS
-    assert "Get the weather for a city." in (session.delegation_instructions or "")
-
-
-@pytest.mark.asyncio
-async def test_delegation_instructions_are_sent_only_when_delegating():
-    llm = MetaRealtimeLLMService(
-        api_key="k",
-        settings=MetaRealtimeLLMService.Settings(
-            delegation_instructions="Delegate weather questions."
-        ),
-    )
-    assert (await llm._build_handshake()).session.delegation_instructions is None
     llm._context = LLMContext(tools=weather_tools())
-    handshake = await llm._build_handshake()
-    assert handshake.session.delegation_instructions == "Delegate weather questions."
+    assert (await llm._build_handshake()).session.instructions == DEFAULT_INSTRUCTIONS
 
 
-def test_settings_past_the_server_limits_are_refused():
-    for name, limit in (
-        ("system_instruction", events.MAX_INSTRUCTIONS_CHARS),
-        ("delegation_instructions", events.MAX_DELEGATION_INSTRUCTIONS_CHARS),
-        ("backend_description", events.MAX_DELEGATION_INSTRUCTIONS_CHARS),
-    ):
-        Settings = MetaRealtimeLLMService.Settings
-        MetaRealtimeLLMService(api_key="k", settings=Settings(**{name: "x" * limit}))
-        with pytest.raises(ValueError):
-            MetaRealtimeLLMService(api_key="k", settings=Settings(**{name: "x" * (limit + 1)}))
+def test_values_past_the_server_limits_are_refused():
+    Settings = MetaRealtimeLLMService.Settings
+    limit = events.MAX_INSTRUCTIONS_CHARS
+    MetaRealtimeLLMService(api_key="k", settings=Settings(system_instruction="x" * limit))
+    with pytest.raises(ValueError, match="system_instruction"):
+        MetaRealtimeLLMService(api_key="k", settings=Settings(system_instruction="x" * (limit + 1)))
+    limit = events.MAX_DELEGATION_INSTRUCTIONS_CHARS
+    MetaRealtimeLLMService(api_key="k", settings=Settings(delegation_instructions="x" * limit))
+    with pytest.raises(ValueError, match="delegation_instructions"):
+        MetaRealtimeLLMService(
+            api_key="k", settings=Settings(delegation_instructions="x" * (limit + 1))
+        )
 
 
 @pytest.mark.asyncio
@@ -862,16 +963,23 @@ async def test_a_settings_update_past_a_limit_is_ignored_with_an_error():
         async with Conversation(service(peer), LLMContext()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
-            too_long = "x" * (events.MAX_DELEGATION_INSTRUCTIONS_CHARS + 1)
+            too_long = "x" * (events.MAX_INSTRUCTIONS_CHARS + 1)
             await c.send(
                 LLMUpdateSettingsFrame(
-                    delta=MetaRealtimeLLMService.Settings(delegation_instructions=too_long)
+                    delta=MetaRealtimeLLMService.Settings(system_instruction=too_long)
                 )
             )
             await c.wait(lambda: c.errors())
 
-    assert "delegation_instructions is limited to" in c.errors()[0].error
+    assert "system_instruction is limited to" in c.errors()[0].error
     assert len(peer.handshakes) == 1
+
+
+def test_it_declines_both_llm_with_backend_roles():
+    llm = MetaRealtimeLLMService(api_key="k")
+    for role in ("frontend", "backend"):
+        objection = llm.llm_with_backend_role_objection(role)
+        assert objection and "MetaRealtimeLLMService.ClientDelegation" in objection
 
 
 @pytest.mark.asyncio
@@ -960,7 +1068,6 @@ def test_defaults_and_validation():
     for invalid in (
         {"endpointing_delay_ms": 300},
         {"turn_detection": "server_vad"},
-        {"delegation": "everything"},
     ):
         with pytest.raises(ValueError):
             MetaRealtimeLLMService(api_key="k", settings=MetaRealtimeLLMService.Settings(**invalid))
