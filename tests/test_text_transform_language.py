@@ -119,6 +119,18 @@ async def test_leaving_a_language_unchanged_warns_once(warnings):
     assert sum("expand_currency" in m and "de" in m for m in warnings) == 1
 
 
+# Spanish
+
+
+@pytest.mark.asyncio
+async def test_email_in_spanish():
+    text = "Escribe a ana_lopez-g+news@mi-empresa.com.mx"
+
+    assert await email_to_speech(text, "*", Language.ES_MX) == (
+        "Escribe a ana guion bajo lopez guion g más news arroba mi guion empresa punto com punto mx"
+    )
+
+
 # VoiceFormatter
 
 
