@@ -162,3 +162,18 @@ def test_spell_tag_aggregator_keeps_the_settings_language():
     )
 
     assert service._text_aggregator.language == "fr"
+
+
+@pytest.mark.asyncio
+async def test_http_default_language_is_sent_as_rime_code_and_read_by_text_transforms():
+    session = _CapturingSession()
+    service = RimeHttpTTSService(
+        api_key="test-api-key",
+        aiohttp_session=session,
+        sample_rate=24000,
+    )
+
+    _ = [frame async for frame in service.run_tts("Hello", "context")]
+
+    assert session.payload["lang"] == "eng"
+    assert service._text_transform_language == Language.EN
