@@ -65,6 +65,7 @@ class _FakeServer:
         self.call_errors = []
         self.empty_results = False
         self.non_text_results = False
+        self.structured_results = None
         self.on_connect = None
         self.on_call_once = None
         self.on_exit_once = None
@@ -119,11 +120,15 @@ class _FakeSession:
             raise server.call_errors.pop(0)
         if server.empty_results:
             return CallToolResult(content=[])
+        if server.structured_results is not None:
+            return CallToolResult(content=[], structured_content=server.structured_results)
         if server.non_text_results:
             # A block of another content type, carrying a text field the tool
             # response must still leave alone. No SDK block carries text outside
             # TextContent, so the result stands in for a future one that does.
-            return SimpleNamespace(content=[SimpleNamespace(text=f"{name}-IMAGE")])
+            return SimpleNamespace(
+                content=[SimpleNamespace(text=f"{name}-IMAGE")], structured_content=None
+            )
         return CallToolResult(content=[TextContent(type="text", text=f"{name}-RESULT")])
 
 
@@ -636,6 +641,15 @@ class TestCallErrors(MCPClientTestBase):
         tools_schema = await client.tools()
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with("Sorry, could not call the MCP tool")
+        await client.close()
+
+    async def test_a_structured_only_result_reaches_the_model_as_json(self):
+        # A tool may send its result only as structuredContent, with no text block.
+        client, server = self._make_client([_tool("tool_a")])
+        server.structured_results = {"temp_c": 21.5, "sky": "clear"}
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with('{"temp_c": 21.5, "sky": "clear"}')
         await client.close()
 
     async def test_a_long_error_is_cut_to_size(self):
