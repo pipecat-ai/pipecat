@@ -1645,21 +1645,15 @@ class TestBaseOutputTransportSkipPacing(unittest.IsolatedAsyncioTestCase):
         second.interruptible = False
         return [first, second, TTSStoppedFrame(context_id="ctx")]
 
-    async def test_paced_audio_is_written_in_chunks(self):
-        transport = self._transport(skip_pacing=False)
-        await run_test(transport, frames_to_send=self._turn())
+    async def test_audio_is_written_in_chunks_whether_paced_or_not(self):
+        for skip_pacing in (False, True):
+            transport = self._transport(skip_pacing=skip_pacing)
+            await run_test(transport, frames_to_send=self._turn())
 
-        # 40 ms chunks, the last one padded with silence.
-        self.assertEqual([len(f.audio) for f in transport.written_audio], [1280] * 4)
-
-    async def test_unpaced_audio_is_written_whole(self):
-        transport = self._transport(skip_pacing=True)
-        await run_test(transport, frames_to_send=self._turn())
-
-        written = transport.written_audio
-        self.assertEqual([f.audio for f in written], [b"\x01\x02" * 1600, b"\x03\x04" * 800])
-        self.assertEqual([f.interruptible for f in written], [True, False])
-        self.assertTrue(all(isinstance(f, TTSAudioRawFrame) for f in written))
+            # 40 ms chunks, each with the flag of its audio, the last one padded with silence.
+            written = transport.written_audio
+            self.assertEqual([len(f.audio) for f in written], [1280] * 4, skip_pacing)
+            self.assertEqual([f.interruptible for f in written], [True, True, False, False])
 
     async def test_unpaced_audio_cannot_be_mixed(self):
         with self.assertRaises(ValueError):

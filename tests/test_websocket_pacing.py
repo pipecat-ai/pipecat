@@ -25,6 +25,8 @@ from pipecat.transports.websocket.server import (
     SingleClientWebsocketServerParams,
     SingleClientWebsocketServerTransport,
 )
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 class _Serializer(FrameSerializer):
@@ -38,6 +40,8 @@ class _Serializer(FrameSerializer):
 def _connection() -> MagicMock:
     connection = MagicMock(is_closing=False, is_connected=True)
     connection.send = AsyncMock(return_value=True)
+    connection.setup = AsyncMock()
+    connection.connect = AsyncMock()
     return connection
 
 
@@ -62,13 +66,22 @@ async def _server(skip: bool) -> BaseOutputTransport:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("make_output", [_fastapi, _client, _server])
-@pytest.mark.parametrize("skip, paced", [(False, True), (True, False)])
-async def test_audio_is_paced_unless_pacing_is_skipped(make_output, skip, paced):
+@pytest.mark.parametrize("skip", [False, True])
+async def test_audio_is_paced_unless_pacing_is_skipped(make_output, skip):
     output = await make_output(skip)
-    audio = OutputAudioRawFrame(b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+    # 40 ms chunks, so each chunk takes 40 ms to play.
+    await output.setup(frame_processor_setup(TaskManager(), audio_out_sample_rate=16000))
+    audio = OutputAudioRawFrame(b"\x00\x00" * 640, sample_rate=16000, num_channels=1)
 
-    # Pacing waits for the next send time after each write.
-    with patch("asyncio.sleep") as sleep:
+    # The clock stands still, so the second chunk waits out all of the first one's playback.
+    with (
+        patch(f"{type(output).__module__}.time.monotonic", return_value=100.0),
+        patch("asyncio.sleep") as sleep,
+    ):
+        assert await output.write_frame(audio)
         assert await output.write_frame(audio)
 
-    assert sleep.called == paced
+    if skip:
+        sleep.assert_not_called()
+    else:
+        assert sleep.call_args_list[-1].args[0] == pytest.approx(0.04)

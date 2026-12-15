@@ -851,10 +851,6 @@ class BaseOutputTransport(FrameProcessor):
             self._audio_buffer_cls = cls
             self._audio_buffer_channels = frame.num_channels
             self._buffer_audio(resampled, uninterruptible=not frame.interruptible)
-            # Chunks only set the pace of the output, so unpaced audio goes out whole.
-            if self._params.audio_out_skip_pacing:
-                await self._enqueue_audio_runs()
-                return
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
                 chunk = cls(audio, sample_rate=self._sample_rate, num_channels=frame.num_channels)
@@ -959,10 +955,6 @@ class BaseOutputTransport(FrameProcessor):
             last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
             self._buffer_audio(tail, uninterruptible=last_uninterruptible)
 
-            if self._params.audio_out_skip_pacing:
-                await self._enqueue_audio_runs()
-                return
-
             if not self._audio_runs:
                 return
 
@@ -1020,14 +1012,8 @@ class BaseOutputTransport(FrameProcessor):
         def _clear_audio_buffer(self):
             self._audio_runs.clear()
 
-        async def _enqueue_audio_runs(self):
-            """Queue each run of buffered audio whole, for an output that isn't paced."""
-            while self._audio_runs:
-                audio, uninterruptible = self._audio_runs.popleft()
-                await self._enqueue_audio_chunk(bytes(audio), uninterruptible)
-
         async def _enqueue_audio_chunk(self, audio: bytes, uninterruptible: bool):
-            """Queue output-rate audio for playback as one frame."""
+            """Queue one full chunk of output-rate audio for playback."""
             frame = self._audio_buffer_cls(
                 audio,
                 sample_rate=self._sample_rate,
