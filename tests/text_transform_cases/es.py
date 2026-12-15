@@ -1,0 +1,122 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Spanish: what each transform should say, for a native speaker to review.
+
+Each case is ``(language, written, spoken)``. Spain writes a decimal comma ("1.234,5"),
+Mexico a decimal point ("1,234.5").
+"""
+
+from pipecat.transcriptions.language import Language
+
+CASES = {
+    "expand_numbers": [
+        (Language.ES, "Tengo 42 manzanas", "Tengo cuarenta y dos manzanas"),
+        (Language.ES, "Son 1.234,5 kilos", "Son mil doscientos treinta y cuatro coma cinco kilos"),
+        # Before "mil", "uno" shortens.
+        (Language.ES, "Unos 21.000 habitantes", "Unos veintiún mil habitantes"),
+        (Language.ES, "Hace -5 grados", "Hace menos cinco grados"),
+        (Language.ES, "Solo ,5", "Solo cero coma cinco"),
+        (Language.ES, "Versión 1.2.3", "Versión 1.2.3"),
+        (Language.ES_AR, "Mide 3,5 metros", "Mide tres coma cinco metros"),
+        (Language.ES_MX, "Mide 3.5 metros", "Mide tres punto cinco metros"),
+        # A number written in the other convention is left whole.
+        (Language.ES, "Mide 3.5 metros", "Mide 3.5 metros"),
+    ],
+    "expand_numbers(digit_cutoff=2025)": [
+        (Language.ES, "Código 2030,5", "Código 2 0 3 0 coma 5"),
+    ],
+    "expand_percentages": [
+        (Language.ES, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
+        (Language.ES, "Un 1.000 % más", "Un mil por ciento más"),
+        (Language.ES, "Baja un -3 %", "Baja un menos tres por ciento"),
+        (Language.ES, "Solo ,5 %", "Solo cero coma cinco por ciento"),
+        (Language.ES, "De 5-10 %", "De 5 a diez por ciento"),
+        (Language.ES, "Un 21.000 %", "Un veintiún mil por ciento"),
+        (Language.ES_AR, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
+        (Language.ES_MX, "Sube un 12.5 %", "Sube un doce punto cinco por ciento"),
+        # A number written in the other convention is left whole.
+        (Language.ES, "Sube un 12.5 %", "Sube un 12.5 %"),
+        (Language.ES_MX, "Sube un 12,5 %", "Sube un 12,5 %"),
+    ],
+    "expand_percentages(read_trailing_zeros=True)": [
+        (Language.ES, "Sube un 1,10 %", "Sube un uno coma uno cero por ciento"),
+    ],
+    "expand_currency": [
+        # The symbol is written before or after the amount.
+        (Language.ES, "Cuesta 42,50 €", "Cuesta cuarenta y dos euros con cincuenta céntimos"),
+        (Language.ES, "Cuesta €42,50", "Cuesta cuarenta y dos euros con cincuenta céntimos"),
+        (
+            Language.ES,
+            "Son 1.234,56 €",
+            "Son mil doscientos treinta y cuatro euros con cincuenta y seis céntimos",
+        ),
+        # The number agrees with the currency's gender.
+        (Language.ES, "Son 21 €", "Son veintiún euros"),
+        (Language.ES, "Son 1 €", "Son un euro"),
+        (Language.ES, "Son £21", "Son veintiuna libras"),
+        (Language.ES, "Son £200", "Son doscientas libras"),
+        # A round million takes "de" before the currency.
+        (Language.ES, "Son 1.000.000 €", "Son un millón de euros"),
+        (Language.ES, "Ganó $2,5 millones", "Ganó dos coma cinco millones de dólares"),
+        (Language.ES, "Ganó $3 mil millones", "Ganó tres mil millones de dólares"),
+        (Language.ES, "Ganó £200 mil", "Ganó doscientas mil libras"),
+        (Language.ES, "Ganó $21 millones", "Ganó veintiún millones de dólares"),
+        # Ranges and negative amounts.
+        (Language.ES, "De $10-20", "De diez dólares a veinte dólares"),
+        (Language.ES, "De 10-20 €", "De 10 a veinte euros"),
+        (Language.ES, "De 1-2 £", "De 1 a dos libras"),
+        (Language.ES, "Baja -5 €", "Baja menos cinco euros"),
+        (Language.ES, "Son US$5", "Son cinco dólares"),
+        # "$" is the peso where the peso is the currency.
+        (Language.ES_MX, "Cuesta $42.50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
+        (Language.ES_MX, "Cuesta US$42.50", "Cuesta cuarenta y dos dólares con cincuenta centavos"),
+        (Language.ES_AR, "Cuesta $42,50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
+        # An amount written in the other convention is left whole.
+        (Language.ES, "Cuesta $42.50", "Cuesta $42.50"),
+        (Language.ES_MX, "Son 42,50 €", "Son 42,50 €"),
+    ],
+    "expand_units": [
+        (Language.ES, "Solo 1 km", "Solo 1 kilómetro"),
+        (Language.ES, "Faltan 2,5 km", "Faltan 2,5 kilómetros"),
+        (Language.ES, "Pesa 1,0 kg", "Pesa 1,0 kilogramos"),
+        (Language.ES, "Mide 1.500 km", "Mide 1.500 kilómetros"),
+        (Language.ES, "Corre a 100 km/h", "Corre a 100 kilómetros por hora"),
+        (Language.ES, "Hace 1 °C", "Hace 1 grado Celsius"),
+        (Language.ES, "Bajó a -5 °C", "Bajó a menos 5 grados Celsius"),
+        (Language.ES, "Entre 5-10 km", "Entre 5 a 10 kilómetros"),
+        (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
+    ],
+    "email_to_speech": [
+        (
+            Language.ES_MX,
+            "Escribe a ana_lopez-g+news@mi-empresa.com.mx",
+            "Escribe a ana guion bajo lopez guion g más news arroba mi guion empresa punto com punto mx",
+        ),
+    ],
+    "normalize_dates": [
+        # A numeric date puts the day first.
+        (Language.ES, "El 10/05/2023", "El diez de mayo de dos mil veintitrés"),
+        (Language.ES, "El 2023-05-10", "El diez de mayo de dos mil veintitrés"),
+        (
+            Language.ES,
+            "El 21-12-1999",
+            "El veintiuno de diciembre de mil novecientos noventa y nueve",
+        ),
+        (Language.ES, "El 05/13/2023", "El 05/13/2023"),
+        # Spain says the first of the month "uno", Latin America "primero".
+        (Language.ES, "El 01/01/2000", "El uno de enero de dos mil"),
+        (Language.ES_MX, "El 01/01/2000", "El primero de enero de dos mil"),
+        (Language.ES_AR, "El 01/01/2000", "El primero de enero de dos mil"),
+    ],
+    "VoiceFormatter": [
+        (
+            Language.ES,
+            "Un 15 % de $40 para ana@empresa.es",
+            "Un quince por ciento de cuarenta dólares para ana arroba empresa punto es",
+        ),
+    ],
+}

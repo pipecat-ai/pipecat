@@ -13,11 +13,9 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import minus_before, missing_zero, say_minus
-from pipecat.utils.text.transforms._numbers_language import NumberLanguage, number_language
-from pipecat.utils.text.transforms.text_transform import TextTransform, transform_language
-
-# The languages this transform writes; text in any other language is left unchanged.
-_SUPPORTED_LANGUAGES = {Language.EN, Language.ES}
+from pipecat.utils.text.transforms.languages import NUMBERS
+from pipecat.utils.text.transforms.languages.base import NumberLanguage
+from pipecat.utils.text.transforms.text_transform import TextTransform, transform_entry
 
 _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 
@@ -105,10 +103,10 @@ def expand_numbers(
     async def _transform(
         text: str, text_type: str | TextType, language: Language | None = None
     ) -> str:
-        language = transform_language("expand_numbers", language, _SUPPORTED_LANGUAGES)
-        if language is None:
+        found = transform_entry("expand_numbers", language, NUMBERS)
+        if found is None:
             return text
-        numbers = number_language(language)
+        _, numbers = found
         patterns = _patterns(numbers)
         text = patterns.missing_zero.sub("0", text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, numbers.minus)

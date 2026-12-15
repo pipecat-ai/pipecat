@@ -124,48 +124,30 @@ def language_entry(table: Mapping[Language, T], language: Language) -> T | None:
 _warned: set[tuple[str, Language]] = set()
 
 
-def transform_language(
-    name: str, language: Language | None, supported: Collection[Language]
-) -> Language | None:
-    """Pick the language a transform writes text in.
+def transform_entry(
+    name: str, language: Language | None, table: Mapping[Language, T]
+) -> tuple[Language, T] | None:
+    """Find what a transform needs to write text in a language.
 
-    A transform supports a language it lists, and a regional variant of one it
-    lists: a transform that supports :attr:`Language.ES` writes
-    :attr:`Language.ES_AR` text in Spanish. The language is returned as given, so
-    a table kept per language can still have an entry for the region (see
-    :func:`language_entry`). Text whose language is unknown (``None``) is written
-    in English. The first time a transform is given a language it doesn't
-    support, a warning naming it is logged.
+    The entry is looked up as :func:`language_entry` does, so a region uses its own
+    entry or its base language's. Text whose language is unknown (``None``) is
+    written in English. The first time a transform is given a language with no
+    entry, a warning naming it is logged.
 
     Args:
         name: The transform's name, for the warning.
         language: The language of the text, or ``None`` when unknown.
-        supported: The languages the transform supports.
+        table: The transform's entries, by language.
 
     Returns:
-        The language to write the text in, or ``None`` to leave it unchanged.
+        The language to write the text in and its entry, or ``None`` to leave the
+        text unchanged.
     """
-    if language is None:
-        return Language.EN
-    if language in supported or _base_language(language) in supported:
-        return language
+    language = language or Language.EN
+    entry = language_entry(table, language)
+    if entry is not None:
+        return language, entry
     if (name, language) not in _warned:
         _warned.add((name, language))
         logger.warning(f"{name} doesn't support {language.value}; leaving the text unchanged")
     return None
-
-
-def supports_language(
-    name: str, language: Language | None, supported: Collection[Language]
-) -> bool:
-    """Whether a transform supports the language of the text, as :func:`transform_language` picks it.
-
-    Args:
-        name: The transform's name, for the warning.
-        language: The language of the text, or ``None`` when unknown.
-        supported: The languages the transform supports.
-
-    Returns:
-        True when the transform supports the language.
-    """
-    return transform_language(name, language, supported) is not None

@@ -7,6 +7,12 @@
 """Shared handling of how an amount is written, for the number-like transforms."""
 
 import re
+from collections.abc import Iterable
+
+
+def alternation(words: Iterable[str]) -> str:
+    """Join words into a regex alternation, longest first so prefixes don't win."""
+    return "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
 
 
 def grouped_digits(group: str = ",", lakh: bool = True) -> str:

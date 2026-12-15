@@ -15,21 +15,10 @@ from typing import overload
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
-from pipecat.utils.text.transforms._amount import missing_zero
-from pipecat.utils.text.transforms._numbers_language import NumberLanguage, number_language
-from pipecat.utils.text.transforms.text_transform import (
-    TextTransform,
-    language_entry,
-    transform_language,
-)
-
-# The word for the percent sign in each language this transform writes; text in any
-# other language is left unchanged. How a number is written and read comes from the
-# language's number conventions, so Mexican Spanish reads "12.5 %" and Spain "12,5 %".
-_PERCENT: dict[Language, str] = {
-    Language.EN: "percent",
-    Language.ES: "por ciento",
-}
+from pipecat.utils.text.transforms._amount import grouped_digits, missing_zero
+from pipecat.utils.text.transforms.languages import PERCENT, number_language
+from pipecat.utils.text.transforms.languages.base import NumberLanguage
+from pipecat.utils.text.transforms.text_transform import TextTransform, transform_entry
 
 
 @dataclass(frozen=True)
@@ -50,7 +39,9 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         # number, not follow a digit or a digit and a separator, so a number written
         # with the other language's separators ("12,5%" in English) is left whole
         # rather than read from its last digits.
-        percent=re.compile(rf"(?<!\d)(?<!\d[.,])(\d{{1,3}}(?:{g}\d{{3}})*|\d+)(?:{d}(\d+))?\s*%"),
+        percent=re.compile(
+            rf"(?<!\d)(?<!\d[.,])({grouped_digits(group, lakh=False)})(?:{d}(\d+))?\s*%"
+        ),
         missing_zero=missing_zero(r"\s*%", decimal),
         # A range such as "5-10%" or "5 – 10%": the dash becomes the language's "to".
         # The first number must not be glued to a word or another dash ("Q3-5%",
@@ -140,10 +131,10 @@ def _percent_transform(
     async def _transform(
         text: str, text_type: str | TextType, language: Language | None = None
     ) -> str:
-        language = transform_language("expand_percentages", language, _PERCENT)
-        percent = language_entry(_PERCENT, language) if language else None
-        if language is None or percent is None:
+        found = transform_entry("expand_percentages", language, PERCENT)
+        if found is None:
             return text
+        language, percent = found
         numbers = number_language(language)
         patterns = _patterns(numbers.decimal, numbers.group)
         text = patterns.missing_zero.sub("0", text)

@@ -7,157 +7,15 @@
 """Expand currency amounts into spoken form for TTS."""
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import minus_before, say_minus
-from pipecat.utils.text.transforms._numbers_language import NumberLanguage, number_language
-from pipecat.utils.text.transforms.text_transform import language_entry, transform_language
-
-
-@dataclass(frozen=True)
-class _Currency:
-    """A currency's name and its subunit's, in one language.
-
-    Parameters:
-        singular: The name of one unit ("dollar").
-        plural: The name of several units ("dollars").
-        cent_singular: The name of one subunit ("cent"), or ``None`` when the
-            currency has none spoken.
-        cent_plural: The name of several subunits ("cents").
-        feminine: Whether the name is feminine, where the language makes a number
-            agree with it ("una libra").
-    """
-
-    singular: str
-    plural: str
-    cent_singular: str | None = None
-    cent_plural: str | None = None
-    feminine: bool = False
-
-
-# Compared by identity, so the patterns built for each table can be cached.
-@dataclass(frozen=True, eq=False)
-class _CurrencyLanguage:
-    """How one language writes currency amounts, and the words it says them with.
-
-    Parameters:
-        currencies: Each currency, by the symbol or code it is written with.
-        codes: The keys of *currencies* that are codes rather than symbols. A code
-            starts at a word boundary, is matched case-sensitively and may end
-            with a dot ("Rs. 500").
-        scale_words: Scale words written after an amount ("$2.5 billion"), lowercase,
-            with how each is said.
-        scale_abbreviations: Scale abbreviations written directly after an amount
-            ("$2.5bn"), lowercase, with how each is said.
-        cents_joiner: The word between the units and the subunits ("and").
-        symbol_after: Whether an amount may also be written before its symbol
-            ("42,50 €").
-    """
-
-    currencies: Mapping[str, _Currency]
-    codes: frozenset[str]
-    scale_words: Mapping[str, str]
-    scale_abbreviations: Mapping[str, str] = field(default_factory=dict)
-    cents_joiner: str = "and"
-    symbol_after: bool = False
-
-
-_ENGLISH = _CurrencyLanguage(
-    currencies={
-        "$": _Currency("dollar", "dollars", "cent", "cents"),
-        "€": _Currency("euro", "euros", "cent", "cents"),
-        "£": _Currency("pound", "pounds", "penny", "pence"),
-        "¥": _Currency("yen", "yen"),
-        "₹": _Currency("rupee", "rupees", "paisa", "paise"),
-        # Codes read as the currency they stand for, so "Rs 500" is rupees. "INR" is
-        # left out: it is also the International Normalized Ratio ("Patient INR 3.1
-        # on warfarin"), and an unexpanded "INR 500" still reads fine as letters.
-        "Rs": _Currency("rupee", "rupees", "paisa", "paise"),
-    },
-    codes=frozenset({"Rs"}),
-    # Indian scales are always singular in speech, so "₹5 lakhs" reads "five lakh
-    # rupees".
-    scale_words={
-        "thousand": "thousand",
-        "million": "million",
-        "billion": "billion",
-        "trillion": "trillion",
-        "lakh": "lakh",
-        "lakhs": "lakh",
-        "lac": "lakh",
-        "lacs": "lakh",
-        "crore": "crore",
-        "crores": "crore",
-    },
-    scale_abbreviations={
-        "k": "thousand",
-        "m": "million",
-        "mn": "million",
-        "b": "billion",
-        "bn": "billion",
-        "t": "trillion",
-        "tn": "trillion",
-        "cr": "crore",
-    },
-)
-
-_SPANISH_CURRENCIES = {
-    "$": _Currency("dólar", "dólares", "centavo", "centavos"),
-    "US$": _Currency("dólar", "dólares", "centavo", "centavos"),
-    "MX$": _Currency("peso", "pesos", "centavo", "centavos"),
-    "€": _Currency("euro", "euros", "céntimo", "céntimos"),
-    "£": _Currency("libra", "libras", "penique", "peniques", feminine=True),
-    "¥": _Currency("yen", "yenes"),
-    "₹": _Currency("rupia", "rupias", "paisa", "paisas", feminine=True),
-}
-
-_SPANISH_SCALE_WORDS = {
-    "mil": "mil",
-    "millón": "millón",
-    "millon": "millón",
-    "millones": "millones",
-    "billón": "billón",
-    "billon": "billón",
-    "billones": "billones",
-}
-
-_SPANISH = _CurrencyLanguage(
-    currencies=_SPANISH_CURRENCIES,
-    codes=frozenset({"US$", "MX$"}),
-    scale_words=_SPANISH_SCALE_WORDS,
-    cents_joiner="con",
-    symbol_after=True,
-)
-
-# Where "$" is the peso rather than the dollar, and "US$" is the dollar.
-_SPANISH_PESO = _CurrencyLanguage(
-    currencies={**_SPANISH_CURRENCIES, "$": _SPANISH_CURRENCIES["MX$"]},
-    codes=_SPANISH.codes,
-    scale_words=_SPANISH_SCALE_WORDS,
-    cents_joiner="con",
-    symbol_after=True,
-)
-
-# The languages this transform writes; text in any other language is left unchanged.
-# Spanish writes the symbol before the amount ("$42.50") or after it ("42,50 €").
-_LANGUAGES: dict[Language, _CurrencyLanguage] = {
-    Language.EN: _ENGLISH,
-    Language.ES: _SPANISH,
-    Language.ES_MX: _SPANISH_PESO,
-    Language.ES_AR: _SPANISH_PESO,
-    Language.ES_CL: _SPANISH_PESO,
-    Language.ES_CO: _SPANISH_PESO,
-    Language.ES_UY: _SPANISH_PESO,
-}
-
-
-def _alternation(words) -> str:
-    """Join words into a regex alternation, longest first so prefixes don't win."""
-    return "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+from pipecat.utils.text.transforms._amount import alternation, minus_before, say_minus
+from pipecat.utils.text.transforms.languages import CURRENCY, number_language
+from pipecat.utils.text.transforms.languages.base import CurrencyLanguage, NumberLanguage
+from pipecat.utils.text.transforms.text_transform import transform_entry
 
 
 @dataclass(frozen=True)
@@ -172,15 +30,15 @@ class _CurrencyPatterns:
 
 
 @cache
-def _patterns(currency: _CurrencyLanguage, numbers: NumberLanguage) -> _CurrencyPatterns:
+def _patterns(currency: CurrencyLanguage, numbers: NumberLanguage) -> _CurrencyPatterns:
     """Build the patterns for amounts written the way *currency* and *numbers* write them."""
     d, g = re.escape(numbers.decimal), re.escape(numbers.group)
     # A dot next to an amount continues it in every language, and so does the
     # language's decimal separator.
     joined = re.escape("".join(dict.fromkeys("." + numbers.decimal)))
     symbols = [s for s in currency.currencies if s not in currency.codes]
-    scale_word = rf"(?:{_alternation(currency.scale_words)})"
-    abbreviations = _alternation(currency.scale_abbreviations)
+    scale_word = rf"(?:{alternation(currency.scale_words)})"
+    abbreviations = alternation(currency.scale_abbreviations)
 
     # A currency is written as a symbol ("$5") or as a code ("Rs 5", "Rs. 5"). A code
     # must start at a word boundary so it is not read inside a word ("cars 500"); a
@@ -190,7 +48,7 @@ def _patterns(currency: _CurrencyLanguage, numbers: NumberLanguage) -> _Currency
     # suffix.
     start = rf"(?:[{''.join(re.escape(s) for s in symbols)}]"
     if currency.codes:
-        start += rf"|(?<!\w)(?-i:{_alternation(currency.codes)})\.?"
+        start += rf"|(?<!\w)(?-i:{alternation(currency.codes)})\.?"
     start += ")"
 
     # An amount may be followed by scale words ("$2.5 billion", "₹1.5 lakh crore") or
@@ -257,7 +115,7 @@ def _patterns(currency: _CurrencyLanguage, numbers: NumberLanguage) -> _Currency
 
 
 def _say_amount(
-    currency: _CurrencyLanguage,
+    currency: CurrencyLanguage,
     numbers: NumberLanguage,
     written: str,
     whole_str: str,
@@ -358,10 +216,10 @@ async def expand_currency(
         result = await expand_currency("Cuesta 42,50 €", "*", Language.ES)
         # "Cuesta cuarenta y dos euros con cincuenta céntimos"
     """
-    language = transform_language("expand_currency", language, _LANGUAGES)
-    currency = language_entry(_LANGUAGES, language) if language else None
-    if language is None or currency is None:
+    found = transform_entry("expand_currency", language, CURRENCY)
+    if found is None:
         return text
+    language, currency = found
     numbers = number_language(language)
     patterns = _patterns(currency, numbers)
 

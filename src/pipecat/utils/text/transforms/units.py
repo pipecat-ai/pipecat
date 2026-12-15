@@ -7,157 +7,15 @@
 """Expand unit abbreviations into their spoken form for TTS."""
 
 import re
-from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import missing_zero, say_minus
-from pipecat.utils.text.transforms._numbers_language import NumberLanguage, number_language
-from pipecat.utils.text.transforms.text_transform import language_entry, transform_language
-
-# Maps unit abbreviation to (singular, plural) spoken forms, in English. Every
-# language names the same abbreviations.
-_UNIT_MAP: dict[str, tuple[str, str]] = {
-    "km": ("kilometer", "kilometers"),
-    "kms": ("kilometer", "kilometers"),
-    "m": ("meter", "meters"),
-    "cm": ("centimeter", "centimeters"),
-    "mm": ("millimeter", "millimeters"),
-    "mi": ("mile", "miles"),
-    "ft": ("foot", "feet"),
-    "in": ("inch", "inches"),
-    "yd": ("yard", "yards"),
-    "kg": ("kilogram", "kilograms"),
-    "kgs": ("kilogram", "kilograms"),
-    "g": ("gram", "grams"),
-    "mg": ("milligram", "milligrams"),
-    "lb": ("pound", "pounds"),
-    "lbs": ("pound", "pounds"),
-    "oz": ("ounce", "ounces"),
-    "l": ("liter", "liters"),
-    "ml": ("milliliter", "milliliters"),
-    "mph": ("mile per hour", "miles per hour"),
-    "kph": ("kilometer per hour", "kilometers per hour"),
-    "kmh": ("kilometer per hour", "kilometers per hour"),
-    "gb": ("gigabyte", "gigabytes"),
-    "mb": ("megabyte", "megabytes"),
-    "kb": ("kilobyte", "kilobytes"),
-    "tb": ("terabyte", "terabytes"),
-    "hz": ("hertz", "hertz"),
-    "khz": ("kilohertz", "kilohertz"),
-    "mhz": ("megahertz", "megahertz"),
-    "ghz": ("gigahertz", "gigahertz"),
-    "hr": ("hour", "hours"),
-    "hrs": ("hour", "hours"),
-    "min": ("minute", "minutes"),
-    "mins": ("minute", "minutes"),
-    "sec": ("second", "seconds"),
-    "secs": ("second", "seconds"),
-}
-
-# Maps a time unit written after a slash to its spoken form, making the unit
-# before the slash a rate: "km/h", "m/s", "MB/s".
-_PER_UNIT_MAP: dict[str, str] = {
-    "h": "hour",
-    "hr": "hour",
-    "hour": "hour",
-    "s": "second",
-    "sec": "second",
-    "second": "second",
-    "min": "minute",
-    "minute": "minute",
-}
-
-_SPANISH_UNIT_MAP: dict[str, tuple[str, str]] = {
-    "km": ("kilómetro", "kilómetros"),
-    "kms": ("kilómetro", "kilómetros"),
-    "m": ("metro", "metros"),
-    "cm": ("centímetro", "centímetros"),
-    "mm": ("milímetro", "milímetros"),
-    "mi": ("milla", "millas"),
-    "ft": ("pie", "pies"),
-    "in": ("pulgada", "pulgadas"),
-    "yd": ("yarda", "yardas"),
-    "kg": ("kilogramo", "kilogramos"),
-    "kgs": ("kilogramo", "kilogramos"),
-    "g": ("gramo", "gramos"),
-    "mg": ("miligramo", "miligramos"),
-    "lb": ("libra", "libras"),
-    "lbs": ("libra", "libras"),
-    "oz": ("onza", "onzas"),
-    "l": ("litro", "litros"),
-    "ml": ("mililitro", "mililitros"),
-    "mph": ("milla por hora", "millas por hora"),
-    "kph": ("kilómetro por hora", "kilómetros por hora"),
-    "kmh": ("kilómetro por hora", "kilómetros por hora"),
-    "gb": ("gigabyte", "gigabytes"),
-    "mb": ("megabyte", "megabytes"),
-    "kb": ("kilobyte", "kilobytes"),
-    "tb": ("terabyte", "terabytes"),
-    "hz": ("hercio", "hercios"),
-    "khz": ("kilohercio", "kilohercios"),
-    "mhz": ("megahercio", "megahercios"),
-    "ghz": ("gigahercio", "gigahercios"),
-    "hr": ("hora", "horas"),
-    "hrs": ("hora", "horas"),
-    "min": ("minuto", "minutos"),
-    "mins": ("minuto", "minutos"),
-    "sec": ("segundo", "segundos"),
-    "secs": ("segundo", "segundos"),
-}
-
-_SPANISH_PER_UNIT_MAP: dict[str, str] = {
-    "h": "hora",
-    "hr": "hora",
-    "hour": "hora",
-    "s": "segundo",
-    "sec": "segundo",
-    "second": "segundo",
-    "min": "minuto",
-    "minute": "minuto",
-}
-
-
-# Compared by identity; the tables are module constants.
-@dataclass(frozen=True, eq=False)
-class _UnitLanguage:
-    """The words one language says units with.
-
-    Parameters:
-        units: Each unit abbreviation's (singular, plural) spoken forms.
-        per_units: Each time unit written after a slash, as it is said in a rate.
-        per: The word that joins a rate's units ("per").
-        degree: The (singular, plural) word for a degree.
-        degree_scales: Each temperature scale letter's spoken name, with a leading
-            space.
-    """
-
-    units: Mapping[str, tuple[str, str]]
-    per_units: Mapping[str, str]
-    per: str
-    degree: tuple[str, str]
-    degree_scales: Mapping[str, str]
-
-
-# The languages this transform writes; text in any other language is left unchanged.
-_LANGUAGES: dict[Language, _UnitLanguage] = {
-    Language.EN: _UnitLanguage(
-        units=_UNIT_MAP,
-        per_units=_PER_UNIT_MAP,
-        per="per",
-        degree=("degree", "degrees"),
-        degree_scales={"C": " Celsius", "F": " Fahrenheit"},
-    ),
-    Language.ES: _UnitLanguage(
-        units=_SPANISH_UNIT_MAP,
-        per_units=_SPANISH_PER_UNIT_MAP,
-        per="por",
-        degree=("grado", "grados"),
-        degree_scales={"C": " Celsius", "F": " Fahrenheit"},
-    ),
-}
+from pipecat.utils.text.transforms._amount import alternation, missing_zero, say_minus
+from pipecat.utils.text.transforms.languages import UNITS, number_language
+from pipecat.utils.text.transforms.languages.base import NumberLanguage, Unit, UnitLanguage
+from pipecat.utils.text.transforms.text_transform import transform_entry
 
 # Single-letter units that are also common English words: only expand when
 # they appear immediately after a digit with no intervening space, e.g. "5m"
@@ -165,21 +23,11 @@ _LANGUAGES: dict[Language, _UnitLanguage] = {
 _AMBIGUOUS_UNITS = {"in", "m", "g", "l"}
 
 
-def _alternation(units) -> str:
-    """Join units into a regex alternation, longest first so prefixes don't win."""
-    return "|".join(re.escape(u) for u in sorted(units, key=len, reverse=True))
-
-
 def _degree_tail(scale: str) -> str:
     """Build the regex for a degree sign and its optional scale letter."""
     return rf"°(?:\s*{scale}(?![a-zA-Z])|(?![a-zA-Z\d]))"
 
 
-_ALL_UNITS = _alternation(_UNIT_MAP)
-_PER_UNITS = _alternation(_PER_UNIT_MAP)
-_UNAMBIGUOUS_UNITS = _alternation(u for u in _UNIT_MAP if u not in _AMBIGUOUS_UNITS)
-# Liters are also written with a capital "L".
-_AMBIGUOUS_UNIT_ALT = _alternation(_AMBIGUOUS_UNITS | {"L"})
 # Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
 _NOT_ACRONYM_UNIT = r"(?!(?-i:HRS?|MINS?|SECS?)\b)"
 
@@ -196,9 +44,15 @@ class _UnitPatterns:
 
 
 @cache
-def _patterns(numbers: NumberLanguage) -> _UnitPatterns:
-    """Build the patterns for quantities written the way *numbers* writes them."""
+def _patterns(units: UnitLanguage, numbers: NumberLanguage) -> _UnitPatterns:
+    """Build the patterns for the quantities *units* reads, written the way *numbers* writes them."""
     d, g = re.escape(numbers.decimal), re.escape(numbers.group)
+    all_units = alternation(units.units)
+    per_units = alternation(units.per_units)
+    ambiguous = _AMBIGUOUS_UNITS & set(units.units)
+    unambiguous_units = alternation(u for u in units.units if u not in ambiguous)
+    # Liters are also written with a capital "L".
+    ambiguous_units = alternation(ambiguous | ({"L"} if "l" in ambiguous else set()))
     # A number as it is written before a unit, and as part of a range.
     number = rf"\d+(?:{d}\d+)?"
     grouped = rf"\d[\d{g}]*(?:{d}\d+)?"
@@ -208,9 +62,9 @@ def _patterns(numbers: NumberLanguage) -> _UnitPatterns:
     # against the number.
     attached = (
         rf"(?:\s*{_degree_tail('[CFcf]')}"
-        rf"|\s*(?:{_ALL_UNITS})\s*/\s*(?:{_PER_UNITS})\b"
-        rf"|\s*(?:{_UNAMBIGUOUS_UNITS})\b"
-        rf"|(?:{_AMBIGUOUS_UNIT_ALT})\b)"
+        rf"|\s*(?:{all_units})\s*/\s*(?:{per_units})\b"
+        rf"|\s*(?:{unambiguous_units})\b"
+        rf"|(?:{ambiguous_units})\b)"
     )
     quantity = grouped + attached
 
@@ -220,17 +74,15 @@ def _patterns(numbers: NumberLanguage) -> _UnitPatterns:
         # ("9.8 m/s"). Optional spaces around the slash cover the common written
         # form "km / h".
         rate=re.compile(
-            rf"({number})\s*{_NOT_ACRONYM_UNIT}({_ALL_UNITS})\s*/\s*({_PER_UNITS})\b",
+            rf"({number})\s*{_NOT_ACRONYM_UNIT}({all_units})\s*/\s*({per_units})\b",
             re.IGNORECASE,
         ),
         # Unambiguous units allow optional whitespace between the number and the unit.
-        unit=re.compile(
-            rf"({number})\s*{_NOT_ACRONYM_UNIT}({_UNAMBIGUOUS_UNITS})\b", re.IGNORECASE
-        ),
+        unit=re.compile(rf"({number})\s*{_NOT_ACRONYM_UNIT}({unambiguous_units})\b", re.IGNORECASE),
         # Ambiguous units require the unit to follow the digit with no space, and
         # match case-sensitively: "5M" (million) and "5G" (the network) are not
         # meters or grams.
-        ambiguous_unit=re.compile(rf"({number})({_AMBIGUOUS_UNIT_ALT})\b"),
+        ambiguous_unit=re.compile(rf"({number})({ambiguous_units})\b"),
         # Degrees: "25°C", "25°c", "72 °F", "a 90° turn". The degree sign is not a
         # word, so a TTS engine may skip it or read the scale letter on its own
         # ("twenty-five C").
@@ -282,25 +134,26 @@ async def expand_units(
         result = await expand_units("Faltan 2,5 km", "*", Language.ES)
         # "Faltan 2,5 kilómetros"
     """
-    language = transform_language("expand_units", language, _LANGUAGES)
-    words = language_entry(_LANGUAGES, language) if language else None
-    if language is None or words is None:
+    found = transform_entry("expand_units", language, UNITS)
+    if found is None:
         return text
+    language, words = found
     numbers = number_language(language)
-    patterns = _patterns(numbers)
+    patterns = _patterns(words, numbers)
 
-    def _replace(match: re.Match) -> str:
-        number = match.group(1)
-        singular, plural = words.units[match.group(2).lower()]
+    def _quantity(match: re.Match, unit: Unit) -> str:
         # Only a bare "1" takes the singular; a decimal such as "1.0" reads as
         # plural in speech.
-        return f"{number} {singular if number == '1' else plural}"
+        number = match.group(1)
+        return f"{number} {unit.singular if number == '1' else unit.plural}"
+
+    def _replace(match: re.Match) -> str:
+        return _quantity(match, words.units[match.group(2).lower()])
 
     def _replace_degrees(match: re.Match) -> str:
-        number = match.group(1)
-        degrees = words.degree[0] if number == "1" else words.degree[1]
-        scale = words.degree_scales.get((match.group(2) or "").upper(), "")
-        return f"{number} {degrees}{scale}"
+        scale = words.degree_scales.get((match.group(2) or "").upper())
+        degrees = _quantity(match, words.degree)
+        return f"{degrees} {scale}" if scale else degrees
 
     def _replace_rate(match: re.Match) -> str:
         return f"{_replace(match)} {words.per} {words.per_units[match.group(3).lower()]}"

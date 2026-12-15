@@ -7,36 +7,17 @@
 """Transform email addresses into spoken form for TTS."""
 
 import re
-from dataclasses import dataclass
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms.text_transform import language_entry, transform_language
+from pipecat.utils.text.transforms.languages import EMAIL
+from pipecat.utils.text.transforms.languages.base import EmailWords
+from pipecat.utils.text.transforms.text_transform import transform_entry
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 
 
-@dataclass(frozen=True)
-class _EmailWords:
-    """How one language says the symbols of an email address."""
-
-    at: str
-    dot: str
-    underscore: str
-    dash: str
-    plus: str
-
-
-# The languages this transform writes; text in any other language is left unchanged.
-_LANGUAGES: dict[Language, _EmailWords] = {
-    Language.EN: _EmailWords(at="at", dot="dot", underscore="underscore", dash="dash", plus="plus"),
-    Language.ES: _EmailWords(
-        at="arroba", dot="punto", underscore="guion bajo", dash="guion", plus="más"
-    ),
-}
-
-
-def _email_to_spoken(match: re.Match, words: _EmailWords) -> str:
+def _email_to_spoken(match: re.Match, words: EmailWords) -> str:
     email = match.group(0)
     local, domain = email.split("@", 1)
     local_spoken = (
@@ -72,8 +53,8 @@ async def email_to_speech(
         result = await email_to_speech("Escribe a ana@empresa.es", "*", Language.ES)
         # "Escribe a ana arroba empresa punto es"
     """
-    language = transform_language("email_to_speech", language, _LANGUAGES)
-    words = language_entry(_LANGUAGES, language) if language else None
-    if words is None:
+    found = transform_entry("email_to_speech", language, EMAIL)
+    if found is None:
         return text
+    _, words = found
     return _EMAIL_RE.sub(lambda m: _email_to_spoken(m, words), text)
