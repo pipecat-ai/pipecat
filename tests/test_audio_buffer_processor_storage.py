@@ -20,6 +20,7 @@ from pipecat.tests.utils import SleepFrame, run_test
 
 SAMPLE_RATE = 16000
 ONE_SECOND = SAMPLE_RATE * 2
+THIRTY_SECONDS = ONE_SECOND * 30
 
 
 class _PassthroughResampler:
@@ -94,17 +95,17 @@ def _user_audio(seconds: float) -> tuple[list[InputAudioRawFrame], bytes]:
 
 
 class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
-    async def test_stores_recording_in_one_second_chunks(self):
+    async def test_stores_recording_in_thirty_second_chunks(self):
         storage = FakeStorage()
         processor = _make_processor(storage, auto_start_recording=True)
-        frames, audio = _user_audio(3.5)
+        frames, audio = _user_audio(61)
 
         await run_test(processor, frames_to_send=frames)
 
         self.assertEqual(storage.calls[0], ("start", SAMPLE_RATE, 1))
         self.assertEqual(storage.names()[-1], "finish")
         writes = [call[1] for call in storage.calls if call[0] == "write"]
-        self.assertEqual([len(w) for w in writes], [ONE_SECOND] * 3 + [ONE_SECOND // 2])
+        self.assertEqual([len(w) for w in writes], [THIRTY_SECONDS] * 2 + [ONE_SECOND])
         self.assertEqual(storage.written(), audio)
 
     async def test_slow_storage_keeps_order_and_stop_does_not_wait(self):

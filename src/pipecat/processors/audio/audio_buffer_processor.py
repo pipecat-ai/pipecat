@@ -44,6 +44,9 @@ from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
+# How often audio is handed to storage when no buffer_size is given.
+_STORAGE_BUFFER_SECS = 30
+
 # Markers on the storage queue, between chunks of audio.
 _END_OF_RECORDING = object()
 _END_OF_STORAGE = object()
@@ -110,8 +113,8 @@ class AudioBufferProcessor(FrameProcessor):
     :class:`~pipecat.audio.recording.s3.S3RecordingStorage`, the processor
     stores each recording while the call runs: from when recording starts
     until it stops, including when the pipeline ends or is cancelled. Audio
-    is handed to the storage every ``buffer_size`` bytes, or every second when
-    ``buffer_size`` is 0. Uploads run in the background, so stopping doesn't
+    is handed to the storage every ``buffer_size`` bytes, or every 30 seconds
+    when ``buffer_size`` is 0. Uploads run in the background, so stopping doesn't
     wait for them, and ``on_recording_stored`` fires once each recording is
     stored. Cleanup waits for the last one. If the storage fails, the
     recording is discarded and a non-fatal error is pushed upstream.
@@ -266,7 +269,7 @@ class AudioBufferProcessor(FrameProcessor):
         if self._storage and self._buffer_size == 0:
             # Without a buffer size, audio is emitted only when recording
             # stops, so storage would receive the whole call at once.
-            self._buffer_size = self._audio_buffer_size_1s
+            self._buffer_size = self._audio_buffer_size_1s * _STORAGE_BUFFER_SECS
 
     async def start_recording(self):
         """Start recording audio from both user and bot.
