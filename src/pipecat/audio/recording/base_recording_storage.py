@@ -71,8 +71,12 @@ class BaseRecordingStorage(ABC):
         pass
 
     @abstractmethod
-    async def finish(self):
-        """Complete the recording and make it available."""
+    async def finish(self) -> str:
+        """Complete the recording and make it available.
+
+        Returns:
+            Where the recording was stored, such as a URL.
+        """
         pass
 
     @abstractmethod

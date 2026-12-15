@@ -71,6 +71,12 @@ def _read_wav(data: bytes) -> tuple[int, int, bytes]:
         return wav.getframerate(), wav.getnchannels(), wav.readframes(wav.getnframes())
 
 
+def _key(location: str) -> str:
+    prefix = "s3://recordings/"
+    assert location.startswith(prefix), location
+    return location.removeprefix(prefix)
+
+
 def _audio(size: int) -> bytes:
     return bytes(i % 251 for i in range(size))
 
@@ -84,10 +90,10 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         await storage.start(16000, 2)
         await storage.write(audio[:1000])
         await storage.write(audio[1000:])
-        await storage.finish()
+        location = await storage.finish()
 
         self.assertEqual(client.calls, ["put_object"])
-        self.assertEqual(_read_wav(client.objects[storage.key]), (16000, 2, audio))
+        self.assertEqual(_read_wav(client.objects[_key(location)]), (16000, 2, audio))
 
     async def test_long_recording_uploads_parts_as_it_goes(self):
         client = FakeS3Client()
@@ -105,10 +111,10 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         upload = next(iter(client.uploads.values()))
         self.assertTrue(all(len(body) == part_size for body in upload.values()))
 
-        await storage.finish()
+        location = await storage.finish()
 
         self.assertEqual(client.calls[-2:], ["upload_part:1", "complete_multipart_upload"])
-        self.assertEqual(_read_wav(client.objects[storage.key]), (16000, 2, audio))
+        self.assertEqual(_read_wav(client.objects[_key(location)]), (16000, 2, audio))
 
     async def test_abort_removes_uploaded_parts(self):
         client = FakeS3Client()
@@ -140,8 +146,7 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             await storage.start(16000, 2)
             await storage.write(_audio(100))
-            await storage.finish()
-            keys.append(storage.key)
+            keys.append(_key(await storage.finish()))
 
         self.assertNotEqual(keys[0], keys[1])
         for key in keys:

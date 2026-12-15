@@ -31,9 +31,13 @@ class _PassthroughResampler:
 
 
 class FakeStorage(BaseRecordingStorage):
-    def __init__(self, write_delay: float = 0, fail_on_write: int | None = None):
+    def __init__(
+        self, write_delay: float = 0, finish_delay: float = 0, fail_on_write: int | None = None
+    ):
         self.calls: list[tuple] = []
         self._write_delay = write_delay
+        self._finish_delay = finish_delay
+        self._finished = 0
         self._fail_on_write = fail_on_write
         self._writes = 0
 
@@ -48,8 +52,11 @@ class FakeStorage(BaseRecordingStorage):
             raise RuntimeError("upload failed")
         self.calls.append(("write", audio))
 
-    async def finish(self):
+    async def finish(self) -> str:
+        await asyncio.sleep(self._finish_delay)
         self.calls.append(("finish",))
+        self._finished += 1
+        return f"fake://recording-{self._finished}"
 
     async def abort(self):
         self.calls.append(("abort",))
@@ -95,20 +102,53 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(w) for w in writes], [ONE_SECOND] * 3 + [ONE_SECOND // 2])
         self.assertEqual(storage.written(), audio)
 
-    async def test_slow_storage_keeps_order_and_finishes_before_stop_event(self):
-        storage = FakeStorage(write_delay=0.02)
+    async def test_slow_storage_keeps_order_and_stop_does_not_wait(self):
+        storage = FakeStorage(write_delay=0.02, finish_delay=0.1)
         processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
         frames, audio = _user_audio(0.2)
         names_at_stop: list[str] = []
+        stored: list[tuple[list[str], str]] = []
 
         @processor.event_handler("on_recording_stopped")
         async def on_recording_stopped(processor):
             names_at_stop.extend(storage.names())
 
+        @processor.event_handler("on_recording_stored")
+        async def on_recording_stored(processor, location):
+            stored.append((storage.names(), location))
+
         await run_test(processor, frames_to_send=frames)
 
         self.assertEqual(storage.written(), audio)
-        self.assertEqual(names_at_stop[-1], "finish")
+        self.assertNotIn("finish", names_at_stop)
+        self.assertEqual(len(stored), 1)
+        names_at_stored, location = stored[0]
+        self.assertEqual(names_at_stored[-1], "finish")
+        self.assertEqual(location, "fake://recording-1")
+
+    async def test_recording_stopped_mid_call_is_stored_before_cleanup_ends(self):
+        storage = FakeStorage(finish_delay=0.2)
+        processor = _make_processor(storage, buffer_size=640)
+        frames, _ = _user_audio(0.1)
+        locations: list[str] = []
+
+        @processor.event_handler("on_recording_stored")
+        async def on_recording_stored(processor, location):
+            locations.append(location)
+
+        await run_test(
+            processor,
+            frames_to_send=[
+                AudioBufferStartRecordingFrame(),
+                SleepFrame(sleep=0.05),
+                *frames,
+                SleepFrame(sleep=0.05),
+                AudioBufferStopRecordingFrame(),
+            ],
+        )
+
+        self.assertEqual(storage.names()[-1], "finish")
+        self.assertEqual(locations, ["fake://recording-1"])
 
     async def test_failure_aborts_and_pushes_error(self):
         storage = FakeStorage(fail_on_write=1)

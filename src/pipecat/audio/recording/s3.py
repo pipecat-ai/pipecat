@@ -94,11 +94,6 @@ class S3RecordingStorage(BaseRecordingStorage):
         self._client: Any = None
         self._reset()
 
-    @property
-    def key(self) -> str | None:
-        """Object key of the current recording, or the last one once it finishes."""
-        return self._key
-
     async def start(self, sample_rate: int, num_channels: int):
         """Begin a new recording.
 
@@ -132,8 +127,12 @@ class S3RecordingStorage(BaseRecordingStorage):
             await self._upload_part(bytes(self._pending[: self.PART_SIZE]))
             del self._pending[: self.PART_SIZE]
 
-    async def finish(self):
-        """Upload what remains and complete the recording's file."""
+    async def finish(self) -> str:
+        """Upload what remains and complete the recording's file.
+
+        Returns:
+            The recording's location, as ``s3://<bucket>/<key>``.
+        """
         header = wav_header(self._sample_rate, self._num_channels, self._data_size)
         client = await self._get_client()
 
@@ -162,9 +161,11 @@ class S3RecordingStorage(BaseRecordingStorage):
                 MultipartUpload={"Parts": parts},
             )
 
-        logger.debug(f"{self}: recording stored at s3://{self._bucket}/{self._key}")
+        location = f"s3://{self._bucket}/{self._key}"
+        logger.debug(f"{self}: recording stored at {location}")
         await self._close_client()
         self._reset()
+        return location
 
     async def abort(self):
         """Abort the recording's upload, removing any parts already uploaded."""

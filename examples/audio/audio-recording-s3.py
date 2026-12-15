@@ -74,9 +74,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
     audiobuffer = AudioBufferProcessor(num_channels=2, auto_start_recording=True, storage=storage)
 
-    @audiobuffer.event_handler("on_recording_stopped")
-    async def on_recording_stopped(buffer):
-        logger.info(f"Recording stored at s3://{os.environ['RECORDING_BUCKET']}/{storage.key}")
+    @audiobuffer.event_handler("on_recording_stored")
+    async def on_recording_stored(buffer, location):
+        logger.info(f"Recording stored at {location}")
 
     context = LLMContext()
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
