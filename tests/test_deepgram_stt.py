@@ -205,6 +205,41 @@ def test_extract_deepgram_probability_averages_words_without_alternative_confide
     assert extract_deepgram_probability(TranscriptionFrame("x", "user", "now")) is None
 
 
+@pytest.mark.asyncio
+async def test_gives_up_and_becomes_unusable_when_deepgram_keeps_refusing():
+    """Giving up reaches the pipeline as a permanent error, so a ServiceSwitcher can fail over."""
+    from http import HTTPStatus
+
+    from pipecat.frames.frames import ErrorFrame
+
+    handshakes = 0
+
+    async def refuse(connection, request):
+        nonlocal handshakes
+        handshakes += 1
+        return connection.respond(HTTPStatus.SERVICE_UNAVAILABLE, "unavailable\n")
+
+    frames = []
+    for _ in range(25):
+        frames.append(
+            InputAudioRawFrame(audio=b"\x00\x00" * 320, sample_rate=16000, num_channels=1)
+        )
+        frames.append(SleepFrame(sleep=0.02))
+
+    async with serve(lambda ws: None, "127.0.0.1", 0, process_request=refuse) as s:
+        service = DeepgramSTTService(
+            api_key="test-key",
+            base_url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}",
+            reconnect_backoff_min_wait=0.01,
+            reconnect_backoff_max_wait=0.01,
+        )
+        _, up = await run_test(service, frames_to_send=frames, expected_up_frames=None)
+
+    assert handshakes == 4
+    assert not service.is_usable
+    assert any(isinstance(f, ErrorFrame) and "4 times in a row" in f.error for f in up)
+
+
 def _results_message(
     transcript: str, is_final: bool, words: list | None = None, from_finalize: bool = False
 ) -> dict:
