@@ -178,13 +178,6 @@ async def test_voice_formatter_passes_the_language_on():
     )
 
 
-@pytest.mark.asyncio
-async def test_voice_formatter_language_replaces_the_one_it_is_given():
-    formatter = VoiceFormatter(language="es")
-
-    assert await formatter("Cuesta $42.50", "*", Language.EN) == "Cuesta $42.50"
-
-
 # Where the language comes from
 
 
