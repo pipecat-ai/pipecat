@@ -7,7 +7,7 @@
 """Expand percentage expressions into spoken form for TTS."""
 
 import re
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import cache
 from typing import overload
@@ -122,11 +122,13 @@ def expand_percentages(
             "removed in 2.0.0. Use `expand_percentages()` instead.",
             stacklevel=2,
         )
-        return _percent_transform(read_trailing_zeros=False)(text, text_type or "")
+        return _percent_transform(read_trailing_zeros=False)(text, text_type or "", None)
     return _percent_transform(read_trailing_zeros=read_trailing_zeros)
 
 
-def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
+def _percent_transform(
+    read_trailing_zeros: bool,
+) -> Callable[[str, str | TextType, Language | None], Awaitable[str]]:
     def _percent_to_words(match: re.Match, numbers: NumberLanguage, percent: str) -> str:
         whole = int(match.group(1).replace(numbers.group, ""))
         # By default a decimal is read as a quantity, without its trailing zeros.
@@ -139,10 +141,10 @@ def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
         text: str, text_type: str | TextType, language: Language | None = None
     ) -> str:
         language = transform_language("expand_percentages", language, _PERCENT)
-        if language is None:
+        percent = language_entry(_PERCENT, language) if language else None
+        if language is None or percent is None:
             return text
         numbers = number_language(language)
-        percent = language_entry(_PERCENT, language)
         patterns = _patterns(numbers.decimal, numbers.group)
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: f"{m.group(1).rstrip()} {numbers.to} ", text)

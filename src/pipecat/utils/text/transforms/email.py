@@ -73,7 +73,7 @@ async def email_to_speech(
         # "Escribe a ana arroba empresa punto es"
     """
     language = transform_language("email_to_speech", language, _LANGUAGES)
-    if language is None:
+    words = language_entry(_LANGUAGES, language) if language else None
+    if words is None:
         return text
-    words = language_entry(_LANGUAGES, language)
     return _EMAIL_RE.sub(lambda m: _email_to_spoken(m, words), text)
