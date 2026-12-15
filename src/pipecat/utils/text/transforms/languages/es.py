@@ -139,6 +139,8 @@ _SCALE_WORDS = {
     "billones": "billones",
 }
 
+_SINGULAR_SCALES = {"millones": "millón", "billones": "billón"}
+
 # The symbol is written before the amount ("$42.50") or after it ("42,50 €").
 _DOLLAR_CURRENCY = CurrencyLanguage(
     currencies=_CURRENCIES,
@@ -146,6 +148,8 @@ _DOLLAR_CURRENCY = CurrencyLanguage(
     scale_words=_SCALE_WORDS,
     cents_joiner="con",
     symbol_after=True,
+    singular_scales=_SINGULAR_SCALES,
+    scales_without_one=frozenset({"mil"}),
 )
 
 # Where "$" is the peso rather than the dollar, and "US$" is the dollar.
@@ -155,6 +159,8 @@ _PESO_CURRENCY = CurrencyLanguage(
     scale_words=_SCALE_WORDS,
     cents_joiner="con",
     symbol_after=True,
+    singular_scales=_SINGULAR_SCALES,
+    scales_without_one=frozenset({"mil"}),
 )
 
 _PESO_REGIONS = (

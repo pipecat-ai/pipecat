@@ -161,6 +161,10 @@ class CurrencyLanguage:
         cents_joiner: The word between the units and the subunits ("and").
         symbol_after: Whether an amount may also be written before its symbol
             ("42,50 €").
+        singular_scales: The singular of each plural scale, said after an amount
+            of one ("$1 millones" is "un millón de dólares").
+        scales_without_one: The scales said without a number when the amount is
+            one ("$1 mil" is "mil dólares").
     """
 
     currencies: Mapping[str, Currency]
@@ -169,6 +173,8 @@ class CurrencyLanguage:
     scale_abbreviations: Mapping[str, str] = field(default_factory=dict)
     cents_joiner: str = "and"
     symbol_after: bool = False
+    singular_scales: Mapping[str, str] = field(default_factory=dict)
+    scales_without_one: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

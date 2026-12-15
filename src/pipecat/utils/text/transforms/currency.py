@@ -137,8 +137,15 @@ def _say_amount(
         # IGNORECASE also matches look-alike letters ("thouſand"), which are read as
         # written.
         scales = {**currency.scale_words, **currency.scale_abbreviations}
-        spoken = " ".join(scales.get(word, word) for word in scale.lower().split())
+        words = [scales.get(word, word) for word in scale.lower().split()]
         fraction = (frac_str or "").rstrip("0")
+        if whole == 1 and not fraction:
+            # A range writes its scale once and shares it ("$1-2 millones"), so an
+            # amount of one may carry a plural scale.
+            words[0] = currency.singular_scales.get(words[0], words[0])
+            if words[0] in currency.scales_without_one:
+                return numbers.with_noun(" ".join(words), unit.plural)
+        spoken = " ".join(words)
         if fraction:
             number = numbers.spell_decimal(whole, fraction)
         else:

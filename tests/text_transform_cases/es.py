@@ -68,6 +68,18 @@ CASES = {
         (Language.ES, "Ganó $3 mil millones", "Ganó tres mil millones de dólares"),
         (Language.ES, "Ganó £200 mil", "Ganó doscientas mil libras"),
         (Language.ES, "Ganó $21 millones", "Ganó veintiún millones de dólares"),
+        # An amount of one takes the singular scale, and "mil" alone.
+        (Language.ES, "Ganó $1 mil millones", "Ganó mil millones de dólares"),
+        (
+            Language.ES,
+            "Entre $1-2 millones",
+            "Entre un millón de dólares a dos millones de dólares",
+        ),
+        (
+            Language.ES,
+            "Entre $1-3 mil millones",
+            "Entre mil millones de dólares a tres mil millones de dólares",
+        ),
         # Ranges and negative amounts.
         (Language.ES, "De $10-20", "De diez dólares a veinte dólares"),
         (Language.ES, "De 10-20 €", "De diez a veinte euros"),
