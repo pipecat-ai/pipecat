@@ -99,7 +99,10 @@ CASES = {
         (Language.ES, "Corre a 100 km/h", "Corre a cien kilómetros por hora"),
         (Language.ES, "Hace 1 °C", "Hace un grado Celsius"),
         (Language.ES, "Bajó a -5 °C", "Bajó a menos cinco grados Celsius"),
-        (Language.ES, "Entre 5-10 km", "Entre 5 a diez kilómetros"),
+        # The first number of a range agrees with the unit after the second.
+        (Language.ES, "Entre 5-10 km", "Entre cinco a diez kilómetros"),
+        (Language.ES, "De 1-2 mi", "De una a dos millas"),
+        (Language.ES, "De 21-31 mi", "De veintiuna a treinta y una millas"),
         (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
     ],
     "email_to_speech": [

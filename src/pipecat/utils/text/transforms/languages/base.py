@@ -68,6 +68,16 @@ class NumberLanguage:
             return f"{number} {self.of} {noun}"
         return f"{number} {noun}"
 
+    def spell_for_noun(self, number: str, feminine: bool) -> str:
+        """Spell a whole number in agreement with the noun it counts ("una", "doscientas").
+
+        A number is kept as written in a language where numbers don't agree with
+        their noun, and when it isn't a run of digits.
+        """
+        if self.agrees_with_noun and number.isdigit():
+            return self.count(int(number), feminine)
+        return number
+
     def spell_decimal(self, whole: int, fraction: str = "") -> str:
         """Spell a whole part and the digits of a fraction, one at a time.
 

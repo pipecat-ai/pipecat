@@ -159,10 +159,18 @@ async def expand_units(
         # longer number ("1.500 km") or another expression ("05/10/2023 kg").
         number = match.group(1)
         name = unit.singular if number == "1" else unit.plural
-        before = match.string[: match.start(1)]
-        if numbers.agrees_with_noun and number.isdigit() and not _CONTINUES.search(before):
-            number = numbers.count(int(number), unit.feminine)
+        if not _CONTINUES.search(match.string, 0, match.start(1)):
+            number = numbers.spell_for_noun(number, unit.feminine)
         return numbers.with_noun(number, name)
+
+    def _unit_at(string: str, pos: int) -> Unit | None:
+        """The unit of the quantity written at *pos*, if one is."""
+        if patterns.degree.match(string, pos):
+            return words.degree
+        for pattern in (patterns.rate, patterns.unit, patterns.ambiguous_unit):
+            if match := pattern.match(string, pos):
+                return words.units[match.group(2).lower()]
+        return None
 
     def _replace(match: re.Match) -> str:
         return _quantity(match, words.units[match.group(2).lower()])
@@ -178,7 +186,12 @@ async def expand_units(
     def _replace_range(match: re.Match) -> str:
         first_minus = f"{numbers.minus} " if match.group(1) else ""
         second_minus = f"{numbers.minus} " if match.group(3) else ""
-        return f"{first_minus}{match.group(2).rstrip()} {numbers.to} {second_minus}"
+        # The first number agrees with the unit written after the second.
+        first = match.group(2).rstrip()
+        unit = _unit_at(match.string, match.end())
+        if unit and not _CONTINUES.search(match.string, 0, match.start()):
+            first = numbers.spell_for_noun(first, unit.feminine)
+        return f"{first_minus}{first} {numbers.to} {second_minus}"
 
     text = patterns.missing_zero.sub("0", text)
     text = patterns.range.sub(_replace_range, text)
