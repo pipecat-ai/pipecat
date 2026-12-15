@@ -5525,6 +5525,17 @@
       "location": "pipecat/transports/smallwebrtc/transport.py"
     },
     {
+      "subject": "TavusParams.audio_out_faster_than_realtime",
+      "module": "pipecat.transports.tavus.transport",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "audio_out_skip_pacing",
+      "message": "Use ``audio_out_skip_pacing`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/tavus/transport.py"
+    },
+    {
       "subject": "WebsocketServerCallbacks",
       "module": "pipecat.transports.websocket.server",
       "kind": "class",

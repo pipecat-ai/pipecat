@@ -56,7 +56,14 @@ def _make_output_transport(**params_kwargs) -> tuple[TavusOutputTransport, Magic
 
 
 def test_audio_is_sent_faster_than_realtime_by_default():
-    assert TavusParams().audio_out_faster_than_realtime is True
+    assert TavusParams().audio_out_skip_pacing is True
+
+
+@pytest.mark.parametrize("faster", [True, False])
+def test_deprecated_faster_than_realtime_sets_skip_pacing(faster):
+    with pytest.warns(DeprecationWarning):
+        params = TavusParams(audio_out_faster_than_realtime=faster)
+    assert params.audio_out_skip_pacing is faster
 
 
 @pytest.mark.asyncio
@@ -74,7 +81,7 @@ async def test_default_params_send_audio_through_the_queue():
 @pytest.mark.asyncio
 async def test_opting_out_paces_audio_to_playback_time():
     """With the flag off, each frame is sent immediately and the caller paces itself."""
-    transport, client = _make_output_transport(audio_out_faster_than_realtime=False)
+    transport, client = _make_output_transport(audio_out_skip_pacing=False)
 
     frame = OutputAudioRawFrame(audio=b"\x00" * 960, sample_rate=24000, num_channels=1)
     assert await transport.write_frame(frame) is True
@@ -87,7 +94,7 @@ async def test_opting_out_paces_audio_to_playback_time():
 async def test_opt_out_pacing_counts_every_output_channel():
     """The realtime pacing interval is the duration of a multichannel chunk."""
     transport, client = _make_output_transport(
-        audio_out_faster_than_realtime=False,
+        audio_out_skip_pacing=False,
         audio_out_sample_rate=24000,
         audio_out_channels=2,
         audio_out_10ms_chunks=4,
