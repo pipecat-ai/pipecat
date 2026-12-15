@@ -74,6 +74,7 @@ tests/test_aic_tyto_observer.py _finish 2
 tests/test_aic_tyto_observer.py _on_filter_block 2
 tests/test_aic_tyto_observer.py _summarize 1
 tests/test_aic_tyto_observer.py _windows 3
+tests/test_amazon_connect_serializer.py _sample_rate 1
 tests/test_anthropic_llm_context_conversion.py _create_message_stream 6
 tests/test_anthropic_llm_context_conversion.py _process_context 6
 tests/test_anthropic_sampling_settings.py _client 3
@@ -618,7 +619,7 @@ tests/test_fastapi_websocket.py _client 1
 tests/test_fastapi_websocket.py _close_task 5
 tests/test_fastapi_websocket.py _leave_counter 3
 tests/test_fastapi_websocket.py _params 1
-tests/test_fastapi_websocket.py _receive_messages 1
+tests/test_fastapi_websocket.py _receive_messages 2
 tests/test_fastapi_websocket.py _sample_rate 1
 tests/test_fastapi_websocket.py _write_audio_sleep 4
 tests/test_fastapi_websocket.py _ws_close_timeout 1
@@ -1546,6 +1547,7 @@ tests/test_service_init.py _load 1
 tests/test_service_init.py _settings 3
 tests/test_service_language.py _settings 23
 tests/test_service_language.py _update_settings 10
+tests/test_service_switcher_request_tracker.py _ServiceSwitcherRequestTracker 1
 tests/test_settings.py _aliases 1
 tests/test_settings.py _build_connect_kwargs 11
 tests/test_settings.py _build_query_string 2
