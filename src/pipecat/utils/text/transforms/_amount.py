@@ -15,7 +15,7 @@ def alternation(words: Iterable[str]) -> str:
     return "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
 
 
-def grouped_digits(group: str = ",", lakh: bool = True) -> str:
+def grouped_digits(group: str, lakh: bool) -> str:
     """Build a pattern for a whole number written with or without grouping.
 
     Meant to sit inside a capture group.
@@ -30,11 +30,6 @@ def grouped_digits(group: str = ",", lakh: bool = True) -> str:
     g = re.escape(group)
     plain = rf"\d{{1,3}}(?:{g}\d{{3}})*|\d+"
     return rf"\d{{1,2}}(?:{g}\d{{2}})+{g}\d{{3}}|{plain}" if lakh else plain
-
-
-# A whole number written with thousands grouping ("1,000,000"), Indian lakh/crore
-# grouping ("1,00,000") or no grouping. Meant to sit inside a capture group.
-GROUPED_DIGITS = grouped_digits()
 
 
 def minus_before(amount_start: str) -> re.Pattern[str]:
@@ -53,12 +48,12 @@ def minus_before(amount_start: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w.,])[-−](?={amount_start})")
 
 
-def say_minus(pattern: re.Pattern[str], text: str, minus: str = "minus") -> str:
+def say_minus(pattern: re.Pattern[str], text: str, minus: str) -> str:
     """Replace each sign matched by ``pattern`` with the word for it ("minus ")."""
     return pattern.sub(f"{minus} ", text)
 
 
-def missing_zero(amount_end: str, decimal: str = ".") -> re.Pattern[str]:
+def missing_zero(amount_end: str, decimal: str) -> re.Pattern[str]:
     """Build a pattern for the missing leading zero of a decimal such as ".5".
 
     Substituting ``"0"`` at each match writes the decimal in full (``"0.5"``), so

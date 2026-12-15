@@ -83,7 +83,15 @@ class NumberLanguage:
 
 @dataclass(frozen=True)
 class EmailWords:
-    """How a language says the symbols of an email address."""
+    """How a language says the symbols of an email address.
+
+    Parameters:
+        at: The word for "@" ("at").
+        dot: The word for "." ("dot").
+        underscore: The word for "_" ("underscore").
+        dash: The word for "-" ("dash").
+        plus: The word for "+" ("plus").
+    """
 
     at: str
     dot: str

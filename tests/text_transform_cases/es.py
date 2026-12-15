@@ -93,6 +93,9 @@ CASES = {
         (Language.ES, "Faltan 2,5 km", "Faltan 2,5 kilómetros"),
         (Language.ES, "Pesa 1,0 kg", "Pesa 1,0 kilogramos"),
         (Language.ES, "Mide 1.500 km", "Mide 1.500 kilómetros"),
+        (Language.ES, "Distancia:\n1 mi", "Distancia:\nuna milla"),
+        # A round million takes "de" before the unit.
+        (Language.ES, "Son 1000000 km", "Son un millón de kilómetros"),
         (Language.ES, "Corre a 100 km/h", "Corre a cien kilómetros por hora"),
         (Language.ES, "Hace 1 °C", "Hace un grado Celsius"),
         (Language.ES, "Bajó a -5 °C", "Bajó a menos cinco grados Celsius"),
