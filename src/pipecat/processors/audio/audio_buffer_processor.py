@@ -42,10 +42,10 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, F
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 
-# Events superseded by on_user_turn_audio and on_bot_turn_audio.
 # How often audio is handed to storage when no buffer_size is given.
 _STORAGE_BUFFER_SECS = 30
 
+# Events superseded by on_user_turn_audio and on_bot_turn_audio.
 _DEPRECATED_TURN_AUDIO_EVENTS = {
     "on_user_turn_audio_data": "on_user_turn_audio",
     "on_bot_turn_audio_data": "on_bot_turn_audio",
@@ -109,10 +109,11 @@ class AudioBufferProcessor(FrameProcessor):
     stores each recording while the call runs: from when recording starts
     until it stops, including when the pipeline ends or is cancelled. Audio
     is handed to the storage every ``buffer_size`` bytes, or every 30 seconds
-    when ``buffer_size`` is 0. Uploads run in the background, so stopping
+    when ``buffer_size`` is 0, which is also when ``on_audio_data`` and
+    ``on_track_audio_data`` fire. Uploads run in the background, so stopping
     doesn't wait for them, and ``on_recording_stored`` fires once each
-    recording is stored. Cleanup waits up to 60 seconds for the last one, then
-    aborts it. If the storage fails, the recording is discarded and a
+    recording is stored. Cleanup waits up to the storage's
+    ``cleanup_timeout_secs`` (60 by default) for the last one, then aborts it. If the storage fails, the recording is discarded and a
     non-fatal error is pushed upstream.
 
     Audio handling:
@@ -140,7 +141,8 @@ class AudioBufferProcessor(FrameProcessor):
         Args:
             sample_rate: Desired output sample rate. If None, uses source rate.
             num_channels: Number of channels (1 for mono, 2 for stereo). Defaults to 1.
-            buffer_size: Size of buffer before triggering events. 0 for no buffering.
+            buffer_size: Size of buffer before triggering events. 0 for no buffering,
+                or 30 seconds of audio when ``storage`` is set.
             enable_turn_audio: Whether turn audio event handlers should be triggered.
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to

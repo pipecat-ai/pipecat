@@ -204,7 +204,7 @@ class S3RecordingStorage(BaseRecordingStorage):
             )
             self._upload_id = response["UploadId"]
 
-        # Part 1 is uploaded by finish(), so these start at 2.
+        # Part 1 is uploaded by _finish(), so these start at 2.
         part_number = len(self._parts) + 2
         response = await client.upload_part(
             Bucket=self._bucket,
