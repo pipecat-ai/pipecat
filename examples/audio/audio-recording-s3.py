@@ -70,7 +70,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     storage = S3RecordingStorage(
         bucket=os.environ["RECORDING_BUCKET"],
-        key=f"recordings/{runner_args.session_id or 'local'}/{{start_time}}.wav",
+        key=f"recordings/{runner_args.session_id or 'local'}/{{start_time}}-{{recording_id}}.wav",
     )
     audiobuffer = AudioBufferProcessor(num_channels=2, auto_start_recording=True, storage=storage)
 
