@@ -83,7 +83,11 @@ from pipecat.utils.text.transforms.pronunciations import (
     PronunciationTransform,
     pronunciation_transform,
 )
-from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.text_transform import (
+    TextTransform,
+    apply_text_transform,
+    to_language,
+)
 from pipecat.utils.text.word_timestamp_utils import merge_punct_tokens
 from pipecat.utils.types import is_given
 
@@ -287,7 +291,8 @@ class TTSService(AIService):
 
             text_transforms: A list of TextTransforms to transform text before just before
                 sending it to TTS. Each TextTransform takes the aggregated text and its type,
-                and returns the transformed text. To register, provide a list of tuples of
+                and the service's language if it has a ``language`` argument, and returns the
+                transformed text. To register, provide a list of tuples of
                 (text_type | '*', transform_function).
 
             text_filters: Text filters run before the transforms.
@@ -314,6 +319,13 @@ class TTSService(AIService):
 
         aggregation_language = resolve_sentence_tokenizer_language(
             self._settings.language if is_given(self._settings.language) else None
+        )
+
+        # The language text transforms are given. The language setting is stored as
+        # the provider's code ("spanish", "es-es"), which can't be read back as a
+        # Language, so it is kept here before the conversion below.
+        self._text_transform_language: Language | None = (
+            to_language(self._settings.language) if is_given(self._settings.language) else None
         )
 
         # Runtime updates are converted by _update_settings(), but init-time
@@ -696,7 +708,8 @@ class TTSService(AIService):
 
         Args:
             transform_function: The function to apply for transformation. This function should take
-                the text and its type as input and return the transformed text.
+                the text and its type as input and return the transformed text. A function
+                with a ``language`` argument is also given the service's language.
                 Ex.: async def my_transform(text: str, text_type: str) -> str:
             text_type: The type of text to transform. This value defaults to "*" indicating
                 the function should handle all text before sending to TTS.
@@ -1380,6 +1393,7 @@ class TTSService(AIService):
         if is_given(language):
             self._text_aggregator.set_language(language)
             self._skipped_text_aggregator.set_language(language)
+            self._text_transform_language = to_language(language)
 
         # A setting such as the model can change what the service performs.
         if self._expression_formatter and self._expression_formatter.capabilities() != capabilities:
@@ -1868,7 +1882,9 @@ class TTSService(AIService):
                     not isinstance(transform, PronunciationTransform)
                     or self._can_apply_pronunciations()
                 ):
-                    transformed_text = await transform(transformed_text, text_type)
+                    transformed_text = await apply_text_transform(
+                        transform, transformed_text, text_type, self._text_transform_language
+                    )
         except Exception as e:
             # Pushing the error with category "APPLICATION" since the failure came
             # from the application's text transformer. Speaking the untransformed

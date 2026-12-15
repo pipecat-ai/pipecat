@@ -7,6 +7,8 @@
 """Configurable voice formatting bundle for TTS preprocessing."""
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms.text_transform import apply_text_transform, to_language
 
 
 class VoiceFormatter:
@@ -15,6 +17,10 @@ class VoiceFormatter:
     Each option enables or disables one transform. Transforms are applied in a
     deliberate order: structural cleanup first, language expansions second, user
     replacements last.
+
+    The formatter is given the language of the text by the service it is
+    registered with, and passes it to each transform. Set ``language`` to use one
+    language whatever the service says.
 
     Example::
 
@@ -45,6 +51,7 @@ class VoiceFormatter:
         email_to_speech: bool = True,
         normalize_dates: bool = True,
         custom_replacements: list[tuple[str, str]] | None = None,
+        language: Language | str | None = None,
     ):
         """Initialize the voice formatter.
 
@@ -81,7 +88,10 @@ class VoiceFormatter:
                 ``num2words``.
             custom_replacements: List of ``(regex_pattern, replacement)`` pairs applied
                 after all other transforms.
+            language: The language of the text, used in place of the one the
+                service gives. Defaults to ``None``, which uses the service's.
         """
+        self._language = to_language(language)
         self._transforms = []
 
         if strip_markdown:
@@ -147,16 +157,21 @@ class VoiceFormatter:
 
             self._transforms.append(replace_text(custom_replacements))
 
-    async def __call__(self, text: str, text_type: str | TextType) -> str:
+    async def __call__(
+        self, text: str, text_type: str | TextType, language: Language | None = None
+    ) -> str:
         """Apply all configured transforms in order.
 
         Args:
             text: Input text to transform.
             text_type: Text type passed through to each transform.
+            language: Language of the text, passed through to each transform.
+                The formatter's own ``language``, when set, is used instead.
 
         Returns:
             Transformed text ready for TTS synthesis.
         """
+        language = self._language or language
         for transform in self._transforms:
-            text = await transform(text, text_type)
+            text = await apply_text_transform(transform, text, text_type, language)
         return text

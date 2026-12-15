@@ -48,7 +48,7 @@ from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import deprecated, warn_deprecated
-from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.text_transform import TextTransform, apply_text_transform
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import is_given
 
@@ -174,7 +174,8 @@ class STTService(AIService):
             text_transforms: Transforms to rewrite each transcript with before it is
                 pushed, as ``(text_type, transform)`` pairs: ``TranscriptionType.FINAL``,
                 ``TranscriptionType.INTERIM``, or ``"*"`` for both. They run in
-                order.
+                order. A transform with a ``language`` argument is given the
+                transcript's language.
             settings: The runtime-updatable settings for the STT service.
             **kwargs: Additional arguments passed to the parent AIService.
         """
@@ -855,7 +856,7 @@ class STTService(AIService):
         text = frame.text
         for transform_type, transform in self._text_transforms:
             if transform_type in (text_type, "*"):
-                text = await transform(text, text_type)
+                text = await apply_text_transform(transform, text, text_type, frame.language)
         if text != frame.text:
             frame.text = text
             frame.result = None
