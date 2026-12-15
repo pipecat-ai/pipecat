@@ -56,6 +56,7 @@ from pipecat.frames.frames import (
     VolumeGainFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.tests.utils import run_test
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.asyncio.task_manager import TaskManager
@@ -1607,3 +1608,61 @@ class TestBaseOutputTransportDeprecatedWrites(unittest.IsolatedAsyncioTestCase):
             await transport.write_dtmf(frame)
 
         transport.write_frame.assert_awaited_once_with(frame)
+
+
+class _RecordingOutputTransport(BaseOutputTransport):
+    """An output transport that records the audio it is given to write."""
+
+    def __init__(self, params: TransportParams):
+        super().__init__(params)
+        self.written_audio: list[OutputAudioRawFrame] = []
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        await self.set_transport_ready(frame)
+
+    async def write_frame(self, frame: Frame) -> bool:
+        if isinstance(frame, OutputAudioRawFrame):
+            self.written_audio.append(frame)
+        return True
+
+
+class TestBaseOutputTransportSkipPacing(unittest.IsolatedAsyncioTestCase):
+    def _transport(self, *, skip_pacing: bool) -> _RecordingOutputTransport:
+        return _RecordingOutputTransport(
+            TransportParams(
+                audio_out_enabled=True,
+                audio_out_sample_rate=16000,
+                audio_out_end_silence_secs=0,
+                audio_out_skip_pacing=skip_pacing,
+            )
+        )
+
+    def _turn(self) -> list[Frame]:
+        # 100 ms of audio, then 50 ms the user can't interrupt.
+        first = TTSAudioRawFrame(b"\x01\x02" * 1600, 16000, 1, context_id="ctx")
+        second = TTSAudioRawFrame(b"\x03\x04" * 800, 16000, 1, context_id="ctx")
+        second.interruptible = False
+        return [first, second, TTSStoppedFrame(context_id="ctx")]
+
+    async def test_paced_audio_is_written_in_chunks(self):
+        transport = self._transport(skip_pacing=False)
+        await run_test(transport, frames_to_send=self._turn())
+
+        # 40 ms chunks, the last one padded with silence.
+        self.assertEqual([len(f.audio) for f in transport.written_audio], [1280] * 4)
+
+    async def test_unpaced_audio_is_written_whole(self):
+        transport = self._transport(skip_pacing=True)
+        await run_test(transport, frames_to_send=self._turn())
+
+        written = transport.written_audio
+        self.assertEqual([f.audio for f in written], [b"\x01\x02" * 1600, b"\x03\x04" * 800])
+        self.assertEqual([f.interruptible for f in written], [True, False])
+        self.assertTrue(all(isinstance(f, TTSAudioRawFrame) for f in written))
+
+    async def test_unpaced_audio_cannot_be_mixed(self):
+        with self.assertRaises(ValueError):
+            BaseOutputTransport(
+                TransportParams(audio_out_skip_pacing=True, audio_out_mixer=_PassthroughMixer())
+            )

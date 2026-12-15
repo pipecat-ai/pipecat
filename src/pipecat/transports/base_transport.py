@@ -63,6 +63,13 @@ class TransportParams(BaseModel):
         audio_out_channels: Number of output audio channels.
         audio_out_bitrate: Output audio bitrate in bits per second.
         audio_out_10ms_chunks: Number of 10ms chunks to buffer for output.
+        audio_out_skip_pacing: Send each audio frame whole, as soon as it is produced, instead
+            of in ``audio_out_10ms_chunks`` chunks at the speed it plays. For peers that buffer
+            audio and need to be kept ahead of realtime, such as some WebSocket media
+            endpoints. The peer then sets when the audio plays, so the bot stops speaking
+            once its last audio is sent rather than once it has played. Transports whose SDK
+            plays the audio, such as Daily, still play it in realtime, only in larger frames.
+            Can't be combined with ``audio_out_mixer``, which needs a paced output to mix into.
         audio_out_filter: Audio filter to apply to output audio of the default destination,
             before the mixer. Audio the transport generates itself (mixer audio, end silence,
             DTMF tones) is not filtered.
@@ -122,6 +129,7 @@ class TransportParams(BaseModel):
     audio_out_channels: int = 1
     audio_out_bitrate: int = 96000
     audio_out_10ms_chunks: int = 4
+    audio_out_skip_pacing: bool = False
     audio_out_filter: BaseAudioFilter | None = None
     audio_out_volume: float = 1.0
     audio_out_mixer: BaseAudioMixer | Mapping[str | None, BaseAudioMixer] | None = None
