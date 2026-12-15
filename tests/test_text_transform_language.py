@@ -236,6 +236,24 @@ async def test_currency_in_spanish(language, text, expected):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "text", "expected"),
+    [
+        (Language.ES, "Solo 1 km", "Solo 1 kilómetro"),
+        (Language.ES, "Faltan 2,5 km", "Faltan 2,5 kilómetros"),
+        (Language.ES, "Pesa 1,0 kg", "Pesa 1,0 kilogramos"),
+        (Language.ES, "Corre a 100 km/h", "Corre a 100 kilómetros por hora"),
+        (Language.ES, "Hace 1 °C", "Hace 1 grado Celsius"),
+        (Language.ES, "Bajó a -5 °C", "Bajó a menos 5 grados Celsius"),
+        (Language.ES, "Entre 5-10 km", "Entre 5 a 10 kilómetros"),
+        (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
+    ],
+)
+async def test_units_in_spanish(language, text, expected):
+    assert await expand_units(text, "*", language) == expected
+
+
+@pytest.mark.asyncio
 async def test_email_in_spanish():
     text = "Escribe a ana_lopez-g+news@mi-empresa.com.mx"
 
