@@ -40,8 +40,8 @@ from pipecat.transcriptions.language import Language
 AUDIO_CHUNK = b"\x01\x02" * 1920
 CHUNK_MS = 80
 WORD_MS = 50
-# Audrey, the voice the service sends when no voice is set and the language is English or unset.
-AUDREY_VOICE_ID = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"
+# Montgomery, the voice the service sends when no voice is set and the language is English or unset.
+MONTGOMERY_VOICE_ID = "aai-montgomery"
 
 
 @pytest.mark.asyncio
@@ -977,7 +977,7 @@ def test_language_enum_maps_to_language_name():
 @pytest.mark.asyncio
 async def test_default_voice_is_sent_and_language_is_left_to_the_server():
     query = await _connect_query()
-    assert query["voice_id"] == [AUDREY_VOICE_ID]
+    assert query["voice_id"] == [MONTGOMERY_VOICE_ID]
     assert "language" not in query
 
 
@@ -986,9 +986,9 @@ async def test_default_voice_is_sent_and_language_is_left_to_the_server():
     "language",
     [None, Language.EN, Language.EN_GB, "english"],
 )
-async def test_audrey_speaks_english_without_a_voice(language):
+async def test_montgomery_speaks_english_without_a_voice(language):
     query = await _connect_query(AssemblyAITTSService.Settings(voice=None, language=language))
-    assert query["voice_id"] == [AUDREY_VOICE_ID]
+    assert query["voice_id"] == [MONTGOMERY_VOICE_ID]
 
 
 @pytest.mark.asyncio
