@@ -41,6 +41,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.errors import ErrorCategory
 
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 # Markers on the storage queue, between chunks of audio.
@@ -633,7 +634,11 @@ class AudioBufferProcessor(FrameProcessor):
                     failed = item is not _END_OF_RECORDING
                     recording = False
                     await storage.abort()
-                    await self.push_error(f"Recording storage failed: {e}", e)
+                    # Only this recording is lost, so the processor stays
+                    # usable whatever category the exception would get.
+                    await self.push_error(
+                        f"Recording storage failed: {e}", e, category=ErrorCategory.UNKNOWN
+                    )
         except asyncio.CancelledError:
             if recording:
                 await storage.abort()

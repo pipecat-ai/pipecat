@@ -32,13 +32,18 @@ class _PassthroughResampler:
 
 class FakeStorage(BaseRecordingStorage):
     def __init__(
-        self, write_delay: float = 0, finish_delay: float = 0, fail_on_write: int | None = None
+        self,
+        write_delay: float = 0,
+        finish_delay: float = 0,
+        fail_on_write: int | None = None,
+        error: Exception | None = None,
     ):
         self.calls: list[tuple] = []
         self._write_delay = write_delay
         self._finish_delay = finish_delay
         self._finished = 0
         self._fail_on_write = fail_on_write
+        self._error = error or RuntimeError("upload failed")
         self._writes = 0
 
     async def start(self, sample_rate: int, num_channels: int):
@@ -49,7 +54,7 @@ class FakeStorage(BaseRecordingStorage):
         self._writes += 1
         await asyncio.sleep(self._write_delay)
         if index == self._fail_on_write:
-            raise RuntimeError("upload failed")
+            raise self._error
         self.calls.append(("write", audio))
 
     async def finish(self) -> str:
@@ -158,6 +163,20 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
         await run_test(processor, frames_to_send=frames, expected_up_frames=[ErrorFrame])
 
         self.assertEqual(storage.names(), ["start", "write", "abort"])
+
+    async def test_failure_with_permanent_http_status_keeps_processor_usable(self):
+        error = RuntimeError("forbidden")
+        error.status_code = 403  # type: ignore[attr-defined]
+        storage = FakeStorage(fail_on_write=0, error=error)
+        processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
+        frames, _ = _user_audio(0.1)
+
+        (_, up_frames) = await run_test(
+            processor, frames_to_send=frames, expected_up_frames=[ErrorFrame]
+        )
+
+        self.assertTrue(processor.is_usable)
+        self.assertFalse(up_frames[0].category.is_permanent)
 
     async def test_each_recording_is_stored_separately(self):
         storage = FakeStorage()
