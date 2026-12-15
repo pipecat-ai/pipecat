@@ -91,8 +91,11 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
     d, g = re.escape(decimal), re.escape(group)
     number = rf"\d[\d{g}]*(?:{d}\d+)?"
     return _PercentPatterns(
-        # A whole number, grouped or not, and an optional fraction.
-        percent=re.compile(rf"(\d{{1,3}}(?:{g}\d{{3}})*|\d+)(?:{d}(\d+))?\s*%"),
+        # A whole number, grouped or not, and an optional fraction. It must start a
+        # number, not follow a digit or a digit and a separator, so a number written
+        # with the other language's separators ("12,5%" in English) is left whole
+        # rather than read from its last digits.
+        percent=re.compile(rf"(?<!\d)(?<!\d[.,])(\d{{1,3}}(?:{g}\d{{3}})*|\d+)(?:{d}(\d+))?\s*%"),
         missing_zero=missing_zero(r"\s*%", decimal),
         # A range such as "5-10%" or "5 – 10%": the dash becomes the language's "to".
         # The first number must not be glued to a word or another dash ("Q3-5%",

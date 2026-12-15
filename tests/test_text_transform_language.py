@@ -136,6 +136,10 @@ async def test_leaving_a_language_unchanged_warns_once(warnings):
         (Language.ES_AR, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
         # Mexico writes a decimal point.
         (Language.ES_MX, "Sube un 12.5 %", "Sube un doce punto cinco por ciento"),
+        # A number written in the other convention is left whole.
+        (Language.ES, "Sube un 12.5 %", "Sube un 12.5 %"),
+        (Language.ES_MX, "Sube un 12,5 %", "Sube un 12,5 %"),
+        (Language.EN, "Up 12,5%", "Up 12,5%"),
     ],
 )
 async def test_percentages_in_spanish(language, text, expected):
