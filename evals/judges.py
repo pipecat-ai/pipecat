@@ -18,6 +18,13 @@ from pipecat.classifiers.cloudflare.clef.classifier import ClefClassifier
 from pipecat.classifiers.cloudflare.clef.client import DEFAULT_MODEL as CLEF_DEFAULT_MODEL
 from pipecat.classifiers.google.decisions.classifier import GoogleDecisionsClassifier
 from pipecat.classifiers.google.decisions.client import DEFAULT_MODEL as GOOGLE_DEFAULT_MODEL
+from pipecat.classifiers.nvidia.nemotron_decision.classifier import NemotronDecisionClassifier
+from pipecat.classifiers.nvidia.nemotron_decision.client import (
+    DEFAULT_BASE_URL as NEMOTRON_DEFAULT_BASE_URL,
+)
+from pipecat.classifiers.nvidia.nemotron_decision.client import (
+    DEFAULT_MODEL as NEMOTRON_DEFAULT_MODEL,
+)
 from pipecat.classifiers.openai.decisions.classifier import OpenAIDecisionsClassifier
 from pipecat.classifiers.openai.decisions.client import (
     DEFAULT_BASE_URL as OPENAI_DEFAULT_BASE_URL,
@@ -30,9 +37,9 @@ from pipecat.classifiers.typesafe.jev.client import DEFAULT_BASE_URL, DEFAULT_MO
 from pipecat.classifiers.zoom.decisions.classifier import ZoomDecisionsClassifier
 from pipecat.classifiers.zoom.decisions.client import DEFAULT_MODEL as ZOOM_DEFAULT_MODEL
 
-# Seconds to wait for a classifier to answer a question. Jev, Clef, and OpenAI's,
-# Google's and Zoom's Decisions APIs answer in a few hundred milliseconds, so a
-# question still waiting this long is one to ask again.
+# Seconds to wait for a classifier to answer a question. Jev, Clef, Nemotron
+# Decision, and OpenAI's, Google's and Zoom's Decisions APIs answer in a few
+# hundred milliseconds, so a question still waiting this long is one to ask again.
 TIMEOUT = 2.5
 
 
@@ -161,5 +168,34 @@ def zoom_classifier(config: dict) -> BaseClassifier:
     return ZoomDecisionsClassifier(
         api_key=api_key,
         model=config.get("model") or ZOOM_DEFAULT_MODEL,
+        timeout=TIMEOUT,
+    )
+
+
+def nemotron_classifier(config: dict) -> BaseClassifier:
+    """NVIDIA Nemotron Decision, an open classifier that answers in tens of milliseconds.
+
+    Args:
+        config: The ``judge.eval:`` block, with an optional ``model`` and
+            ``endpoint`` (a self-hosted server's base URL, such as
+            ``http://localhost:8080/v1`` for llama.cpp's ``llama-server``);
+            NVIDIA's API catalog and its model
+            otherwise. The API key comes from ``NVIDIA_API_KEY``.
+
+    Returns:
+        The classifier.
+
+    Raises:
+        ValueError: If NVIDIA's API catalog is asked and there is no
+            ``NVIDIA_API_KEY``.
+    """
+    base_url = str(config.get("endpoint") or NEMOTRON_DEFAULT_BASE_URL).rstrip("/")
+    api_key = os.environ.get("NVIDIA_API_KEY")
+    if not api_key and base_url == NEMOTRON_DEFAULT_BASE_URL:
+        raise ValueError("Judging with Nemotron Decision needs an API key: set NVIDIA_API_KEY.")
+    return NemotronDecisionClassifier(
+        api_key=api_key,
+        model=config.get("model") or NEMOTRON_DEFAULT_MODEL,
+        base_url=base_url,
         timeout=TIMEOUT,
     )
