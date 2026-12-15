@@ -102,7 +102,6 @@ try:
         FunctionResponseScheduling,
         GenerationConfig,
         GroundingMetadata,
-        HistoryConfig,
         HttpOptions,
         LiveConnectConfig,
         LiveServerContent,
@@ -1425,14 +1424,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             self._end_frame_deferral_timeout_task.cancel()
         self._end_frame_deferral_timeout_task = None
 
-    def _get_history_config(self) -> HistoryConfig | None:
-        """Return the history config for the Live API connection.
-
-        Subclasses can override this to disable history config (e.g. Vertex AI
-        does not support it).
-        """
-        return HistoryConfig(initial_history_in_client_content=True)
-
     async def _connect(self, session_resumption_handle: str | None = None):
         """Establish client connection to Gemini Live API."""
         if self._session:
@@ -1478,11 +1469,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 output_audio_transcription=AudioTranscriptionConfig(),
                 session_resumption=SessionResumptionConfig(handle=session_resumption_handle),
             )
-
-            # Add history config, if supported (not supported by Vertex)
-            history_config = self._get_history_config()
-            if history_config:
-                config.history_config = history_config
 
             # Add context window compression to configuration, if enabled.
             # The setting may arrive as a ContextWindowCompressionParams (via the
