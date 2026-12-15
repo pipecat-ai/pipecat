@@ -254,6 +254,29 @@ async def test_units_in_spanish(language, text, expected):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "text", "expected"),
+    [
+        # A numeric date puts the day first.
+        (Language.ES, "El 10/05/2023", "El diez de mayo de dos mil veintitrés"),
+        (Language.ES, "El 2023-05-10", "El diez de mayo de dos mil veintitrés"),
+        (
+            Language.ES,
+            "El 21-12-1999",
+            "El veintiuno de diciembre de mil novecientos noventa y nueve",
+        ),
+        (Language.ES, "El 05/13/2023", "El 05/13/2023"),
+        # Spain says the first of the month "uno", Latin America "primero".
+        (Language.ES, "El 01/01/2000", "El uno de enero de dos mil"),
+        (Language.ES_MX, "El 01/01/2000", "El primero de enero de dos mil"),
+        (Language.ES_AR, "El 01/01/2000", "El primero de enero de dos mil"),
+    ],
+)
+async def test_dates_in_spanish(language, text, expected):
+    assert await normalize_dates(text, "*", language) == expected
+
+
+@pytest.mark.asyncio
 async def test_email_in_spanish():
     text = "Escribe a ana_lopez-g+news@mi-empresa.com.mx"
 
