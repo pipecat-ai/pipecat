@@ -56,7 +56,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from loguru import logger
 from pydantic import field_validator
@@ -71,25 +71,25 @@ from pipecat.frames.frames import (
     FunctionCallsStartedFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
-    InputTransportMessageFrame,
     InterruptionFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
     LLMTextFrame,
     OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    UserTurnResponseCancelFrame,
 )
+from pipecat.processors.aggregators.llm_context import LLMContextMessage
 from pipecat.serializers.base_serializer import FrameSerializer
 
 EXTENSION_URI = "https://docs.aws.amazon.com/connect/a2a/ext/v1"
 """Value of the ``A2A-Extensions`` header; echo it on the WebSocket upgrade."""
 
-TEXT_INPUT_MESSAGE_TYPE = "connect_a2a_text"
-"""``type`` of the ``InputTransportMessageFrame`` message that carries a chat customer message."""
 
 _EVENT_TYPE = f"{EXTENSION_URI}/eventType"
 _SUPPORTED_RATES = (8000, 16000, 24000)
@@ -134,6 +134,41 @@ def error_message(
     return OutputTransportMessageFrame(
         message={_FAIL: {"errorCode": code, "errorReason": reason, "errorCategory": category}}
     )
+
+
+def is_init_session(message: dict[str, Any]) -> bool:
+    """Whether a decoded JSON-RPC message is Connect's ``INIT_SESSION`` request.
+
+    Args:
+        message: The decoded WebSocket frame.
+    """
+    try:
+        params = message["params"]["message"]
+        return (
+            message["method"] == "SendMessage"
+            and params["metadata"][_EVENT_TYPE] == "INIT_SESSION"
+            and isinstance(params["parts"][0]["data"]["initSession"], dict)
+        )
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
+def history_to_messages(history: list[dict[str, Any]]) -> list[LLMContextMessage]:
+    """Convert the conversation history from ``INIT_SESSION`` to LLM context messages.
+
+    Args:
+        history: The serializer's ``history``: A2A messages, oldest first.
+
+    Returns:
+        ``user`` and ``assistant`` messages with the text of each A2A message.
+    """
+    messages = []
+    for item in history:
+        text = "".join(part.get("text", "") for part in item.get("parts", []))
+        if text:
+            role = "user" if item.get("role") == "ROLE_USER" else "assistant"
+            messages.append({"role": role, "content": text})
+    return cast(list[LLMContextMessage], messages)
 
 
 def _attr(key: str, value: str) -> dict:
@@ -239,6 +274,8 @@ class ConnectA2ASerializer(FrameSerializer):
             model: Model name reported in tracing spans, if any.
             preferred_output_rate: Counter-propose this sample rate (8000, 16000 or 24000 Hz)
                 for the audio sent to Connect. ``None`` accepts the rate Connect proposes.
+            silence_message: User message added when Connect reports extended silence on chat,
+                so the agent can re-prompt the customer.
             max_audio_chunk_bytes: Largest audio payload per frame. Audio is not fragmented,
                 so each chunk must fit one WebSocket frame.
         """
@@ -246,6 +283,7 @@ class ConnectA2ASerializer(FrameSerializer):
         agent_name: str = "pipecat-agent"
         model: str | None = None
         preferred_output_rate: int | None = None
+        silence_message: str = "(The customer has been silent. Check whether they are still there.)"
         max_audio_chunk_bytes: int = 8000
 
         @field_validator("max_audio_chunk_bytes")
@@ -279,6 +317,7 @@ class ConnectA2ASerializer(FrameSerializer):
         self._finished = False
         self._traceparent: str | None = None
         self._user_text = ""
+        self._cancelled_through = 0  # Id of the newest withdrawn eager turn's cancel frame.
         self._running_tools: dict[str, dict[str, Any]] = {}
         self._response: _Response | None = None
         self._playback_end = 0.0  # Monotonic time at which the caller finishes hearing the audio.
@@ -470,8 +509,14 @@ class ConnectA2ASerializer(FrameSerializer):
     def _observe(self, frame: Frame) -> None:
         """Record the customer's words and the tool calls that the response's trace reports."""
         if isinstance(frame, LLMContextUserTurnFrame):
-            # A later turn replaces an eager one that was answered speculatively.
-            self._user_text = frame.text
+            # The cancel frame is a system frame and can be written before the eager turn it
+            # withdraws; frame ids grow in creation order, so an older turn is withdrawn.
+            if not (frame.speculation and frame.id < self._cancelled_through):
+                # A later turn replaces an eager one that was answered speculatively.
+                self._user_text = frame.text
+        elif isinstance(frame, UserTurnResponseCancelFrame):
+            self._user_text = ""  # The eager turn it came from was withdrawn.
+            self._cancelled_through = frame.id
         elif isinstance(frame, FunctionCallInProgressFrame):
             self._running_tools[frame.tool_call_id] = {
                 "id": frame.tool_call_id,
@@ -569,12 +614,13 @@ class ConnectA2ASerializer(FrameSerializer):
         """End the response: its last chunk, its trace, then the terminal status."""
         response = self._response
         if response is None or not response.is_open:
-            if finish is None and error is None:
+            if finish is None and error is None and not (response and response.tools):
                 self._response = None  # Nothing was sent for it.
                 return
-            # A finish or a failure needs a task to carry its trace and status.
+            # A finish, a failure, or tool calls without text need a task to carry their trace
+            # and status.
             response = self._response = response or _Response()
-            response.open("finish" if finish else "error")
+            response.open("finish" if finish else "error" if error else "tools")
         if error is None:
             if self._audio_session and response.artifact_started:
                 out.append(
@@ -627,8 +673,9 @@ class ConnectA2ASerializer(FrameSerializer):
         if response is None or not response.is_open:
             return
         # The interrupted artifact is left without a final chunk, as the protocol requires.
-        out.append(self._trace("", "", response.started_ns, response.tools))
+        out.append(self._trace(self._user_text, "", response.started_ns, response.tools))
         out.append(self._status("TASK_STATE_COMPLETED"))
+        self._user_text = ""
         self._response = None
 
     def _finish(self, spec: dict[str, Any], out: list[str | bytes]) -> None:
@@ -654,8 +701,8 @@ class ConnectA2ASerializer(FrameSerializer):
             data: The WebSocket text frame.
 
         Returns:
-            Audio frames for caller audio, an input transport message for a chat customer
-            message, one DTMF frame per key of a keypad entry, an urgent transport message
+            Audio frames for caller audio, an ``LLMMessagesAppendFrame`` that runs the LLM for a
+            chat customer message, one DTMF frame per key of a keypad entry, an urgent transport message
             carrying a protocol reply, or an empty list for events handled internally.
         """
         try:
@@ -719,7 +766,15 @@ class ConnectA2ASerializer(FrameSerializer):
             await self._call_event_handler("on_error", part.get("data"))
             return []
         if "raw" in part and part.get("mediaType", "").startswith("audio/"):
-            audio = await self._resample_audio_in(base64.b64decode(part["raw"]))
+            try:
+                pcm = base64.b64decode(part["raw"])
+            except ValueError:  # Includes binascii.Error and non-ASCII text.
+                return [
+                    self._error_reply(
+                        request.get("id"), -32602, "INVALID_PARAMS", "Audio is not valid base64"
+                    )
+                ]
+            audio = await self._resample_audio_in(pcm)
             if audio:
                 return [
                     InputAudioRawFrame(audio=audio, sample_rate=self._sample_rate, num_channels=1)
@@ -730,13 +785,10 @@ class ConnectA2ASerializer(FrameSerializer):
             silence = part["text"] == _EMPTY_USER_INPUT
             self._user_text = "" if silence else part["text"]
             await self._call_event_handler("on_text", part["text"], silence)
+            content = self._params.silence_message if silence else part["text"]
             return [
-                InputTransportMessageFrame(
-                    message={
-                        "type": TEXT_INPUT_MESSAGE_TYPE,
-                        "text": part["text"],
-                        "silence": silence,
-                    }
+                LLMMessagesAppendFrame(
+                    messages=[{"role": "user", "content": content}], run_llm=True
                 )
             ]
         return []
