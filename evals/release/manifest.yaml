@@ -206,7 +206,7 @@ suite:
     scenarios: [scripted/weather_function_call_audio]
   - bot: realtime/realtime-inworld.py
     scenarios: [scripted/weather_function_call_audio]
-  - bot: realtime/realtime-meta.py
+  - bot: realtime/realtime-meta-responses-delegation.py
     scenarios: [scripted/weather_function_call_audio]
   - bot: realtime/realtime-openai.py
     scenarios: [scripted/weather_function_call_audio]

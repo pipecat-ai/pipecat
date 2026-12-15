@@ -4,20 +4,12 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Talk to Meta's Muse Realtime Voice, with function calling.
+"""Meta Muse Realtime Voice with Responses delegation.
 
-Muse Realtime Voice runs the whole voice loop on Meta's side: it detects
-turns, transcribes the user, runs the model and speaks the reply. The
-context's functions go to the server's delegation backend, which calls them,
-and the voice model speaks the answer. Set ``META_API_KEY`` to a Meta Model
-API key.
-
-Requirements:
-    uv sync --extra meta --extra daily --extra livekit --extra runner \
-        --extra websocket --extra webrtc
-
-Usage:
-    uv run python examples/realtime/realtime-meta.py -t webrtc
+The voice model handles the spoken conversation and hands work that needs
+tools or careful reasoning to a Muse model Meta hosts. The backend's function
+calls run here, with the handlers registered for the tools in the
+``LLMContext``, and it can also search the web, which Meta runs.
 """
 
 import os
@@ -26,10 +18,10 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
+from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
@@ -40,13 +32,38 @@ from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
+
+# The voice model only needs to know how to converse. Which requests it
+# delegates comes from the delegation instructions, which the server writes
+# from the tools' names and descriptions; task knowledge, tools and business
+# rules belong to the backend prompt.
+FRONTEND_INSTRUCTIONS = """## Role and speaking style
+You are a friendly, concise voice assistant. Speak naturally, in one or two
+sentences at a time, and let the user finish before responding.
+
+## Delegation
+While delegated work runs, keep the conversation going and relay the result
+once it arrives; ignore results the conversation has already moved past.
+
+## Interruptions
+Stop speaking when the user interrupts and listen to the new request. If the
+user changes an earlier detail, use their latest correction."""
+
+BACKEND_INSTRUCTIONS = """You are helping an assistant during a live voice
+conversation. The request may contain transcription errors; use the most
+likely intent. Use the available tools to answer questions about the weather
+and restaurants, and search the web for news, current events and facts you
+need to look up. Return the verified result in concise, conversational plain
+text — no Markdown, no raw JSON — and never claim an action completed without
+a tool result confirming it.
+
+The assistant has already acknowledged the request out loud, so don't
+acknowledge it again: start anything meant for the user with its substance,
+the result or the question you need answered."""
 
 
 async def get_current_weather(params: FunctionCallParams, location: str, format: str):
@@ -76,61 +93,40 @@ async def get_restaurant_recommendation(params: FunctionCallParams, location: st
     await params.result_callback({"name": "The Golden Dragon"})
 
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "livekit": lambda: LiveKitParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
     llm = MetaRealtimeLLMService(
         api_key=os.environ["META_API_KEY"],
-        settings=MetaRealtimeLLMService.Settings(
-            system_instruction="""You are a helpful and friendly AI in a voice conversation.
-
-Your voice and personality should be warm and engaging. Keep your responses short: one or two
-sentences, usually. Respond in English.""",
+        settings=MetaRealtimeLLMService.Settings(system_instruction=FRONTEND_INSTRUCTIONS),
+        # Delegation buys the conversation a heavier model than a voice one can
+        # be: the backend thinks and calls tools while the voice model keeps
+        # talking, so its latency is spent off the critical path.
+        delegation=MetaRealtimeLLMService.ResponsesDelegation(
+            model="muse-spark-1.3",
+            instructions=BACKEND_INSTRUCTIONS,
+            reasoning_effort="low",
+            web_search=True,
         ),
     )
 
-    # The context's turns become the session's preseeded history, and its
-    # functions the delegation backend's tools.
+    # The context's tools are the backend model's tools; their handlers run
+    # here. The trailing developer message seeds the session so the model
+    # speaks first.
     context = LLMContext(
-        [{"role": "developer", "content": "Say hello!"}],
+        [{"role": "developer", "content": "Greet the user and ask how you can help."}],
         [get_current_weather, get_restaurant_recommendation],
     )
 
-    # The server detects turns and handles barge-in itself, so the aggregators
-    # need no local VAD.
+    # Muse Realtime Voice detects the user's turns and handles being
+    # interrupted itself, so the pipeline needs no VAD analyzer.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
             transport.input(),  # Transport user input
             user_aggregator,
-            llm,  # Muse Realtime Voice
+            llm,  # LLM
             transport.output(),  # Transport bot output
             assistant_aggregator,
         ]
@@ -138,11 +134,8 @@ sentences, usually. Respond in English.""",
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+        observers=[TranscriptionLogObserver()],
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
 
@@ -153,7 +146,7 @@ sentences, usually. Respond in English.""",
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         logger.info("Client connected")
-        # Kick off the conversation.
+        # Start the session from the context.
         await worker.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_disconnected")
@@ -161,7 +154,10 @@ sentences, usually. Respond in English.""",
         logger.info("Client disconnected")
         await runner.cancel()
 
-    # The server transcribes both sides; log each turn as it lands in the context.
+    @llm.event_handler("on_delegation_created")
+    async def on_delegation_created(llm, delegation):
+        logger.info(f"Delegated to the backend: {delegation.delegation_id}")
+
     @user_aggregator.event_handler("on_user_turn_message_added")
     async def on_user_turn_message_added(aggregator, message: UserTurnMessageAddedMessage):
         logger.info(f"Transcript: user: {message.content}")
@@ -175,7 +171,7 @@ sentences, usually. Respond in English.""",
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 
