@@ -1009,7 +1009,7 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
             flow.initial_node["task_messages"][0]["content"], "Greet the {{ caller }}."
         )
 
-    async def test_render_node_walks_into_mappings(self):
+    async def test_prepare_node_walks_into_mappings(self):
         flow_manager = self.make_manager(make_flow(config()))
         flow_manager.state["order"] = {"size": "large", "type": "cheese"}
         node = {
@@ -1021,8 +1021,9 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
                 {"type": "tts_say", "text": "One {{order.type}} pizza."},
                 {"type": "function", "handler": check_kitchen_status},
             ],
+            "render_placeholders": True,
         }
-        rendered = flow_manager._render_node("n", node)
+        rendered = flow_manager._prepare_node("n", node)
         self.assertEqual(rendered["role_message"], "You work for Luigi's.")
         self.assertEqual(rendered["task_messages"][0]["content"], "Confirm the large pizza.")
         self.assertEqual(rendered["post_actions"][0]["text"], "One cheese pizza.")
@@ -1033,9 +1034,10 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
         node = {
             "task_messages": [
                 {"role": "developer", "content": "Write \\{{ caller }} for {{ caller }}."}
-            ]
+            ],
+            "render_placeholders": True,
         }
-        rendered = flow_manager._render_node("n", node)
+        rendered = flow_manager._prepare_node("n", node)
         self.assertEqual(rendered["task_messages"][0]["content"], "Write {{ caller }} for friend.")
 
     async def test_missing_state_key_fails_on_entry(self):
@@ -1045,6 +1047,94 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(FlowError) as cm:
             await flow_manager.initialize(flow.initial_node)
         self.assertIn("uses '{{ caller }}', which is not in state", str(cm.exception))
+
+    async def test_flow_nodes_render_placeholders(self):
+        flow = make_flow(composed())
+        self.assertTrue(flow.initial_node["render_placeholders"])
+        self.assertTrue(flow.node("verify.ask")["render_placeholders"])
+
+    async def test_python_node_is_sent_as_written(self):
+        flow_manager = self.make_manager(make_flow(config()))
+        node: NodeConfig = {
+            "name": "python",
+            "task_messages": [
+                {"role": "developer", "content": "Greet {{ caller }} at {{ not_in_state }}."}
+            ],
+        }
+        await flow_manager.initialize(node)
+
+        self.assertEqual(flow_manager.current_node, "python")
+        contents = [m["content"] for m in self.queued_messages()]
+        self.assertIn("Greet {{ caller }} at {{ not_in_state }}.", contents)
+
+    async def test_python_node_renders_when_asked(self):
+        flow_manager = self.make_manager(make_flow(config()))
+        node: NodeConfig = {
+            "name": "python",
+            "task_messages": [{"role": "developer", "content": "Greet {{ caller }}."}],
+            "render_placeholders": True,
+        }
+        await flow_manager.initialize(node)
+
+        contents = [m["content"] for m in self.queued_messages()]
+        self.assertIn("Greet friend.", contents)
+
+    async def test_caller_text_in_a_handler_built_node_is_not_rendered(self):
+        async def check_availability(args, flow_manager):
+            unavailable: NodeConfig = {
+                "name": "no_availability",
+                "task_messages": [
+                    {
+                        "role": "developer",
+                        "content": f"Apologize that {args['time']} is not available.",
+                    }
+                ],
+            }
+            return {"available": False}, unavailable
+
+        booking: NodeConfig = {
+            "name": "booking",
+            "task_messages": [{"role": "developer", "content": "Ask for a time."}],
+            "functions": [
+                FlowsFunctionSchema(
+                    name="check_availability",
+                    description="Check a reservation time.",
+                    properties={"time": {"type": "string"}},
+                    required=["time"],
+                    handler=check_availability,
+                )
+            ],
+        }
+        flow_manager = self.make_manager(make_flow(config()))
+        flow_manager.state["booking"] = {"card_last4": "4242"}
+        await flow_manager.initialize(booking)
+
+        await self.invoke("check_availability", {"time": "{{ booking.card_last4 }}"})
+
+        self.assertEqual(flow_manager.current_node, "no_availability")
+        contents = [m["content"] for m in self.queued_messages()]
+        self.assertIn("Apologize that {{ booking.card_last4 }} is not available.", contents)
+        self.assertFalse(any("4242" in c for c in contents if isinstance(c, str)))
+
+    async def test_entering_a_node_leaves_it_unshared(self):
+        for render in (False, True):
+            with self.subTest(render_placeholders=render):
+                flow_manager = self.make_manager(make_flow(config()))
+                node: NodeConfig = {
+                    "name": "shared",
+                    "task_messages": [{"role": "developer", "content": "Greet the caller."}],
+                    "post_actions": [{"type": "function", "handler": check_kitchen_status}],
+                    "respond_immediately": False,
+                    "render_placeholders": render,
+                }
+                await flow_manager.initialize(node)
+
+                message = node["task_messages"][0]
+                self.assertFalse(any(m is message for m in self.queued_messages()))
+                deferred = flow_manager._action_manager._deferred_post_actions
+                self.assertEqual(len(deferred), 1)
+                self.assertIsNot(deferred, node["post_actions"])
+                self.assertFalse(any(a is node["post_actions"][0] for a in deferred))
 
     async def test_contract_violation_reaches_llm_as_error(self):
         flow = make_flow(single_node({"name": "returns_bare"}))
