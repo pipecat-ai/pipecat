@@ -103,6 +103,8 @@ CASES = {
         (Language.ES, "Entre 5-10 km", "Entre cinco a diez kilómetros"),
         (Language.ES, "De 1-2 mi", "De una a dos millas"),
         (Language.ES, "De 21-31 mi", "De veintiuna a treinta y una millas"),
+        # Thousands grouped with a space are left whole.
+        (Language.ES, "Son 10 000 km", "Son 10 000 kilómetros"),
         (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
     ],
     "email_to_speech": [

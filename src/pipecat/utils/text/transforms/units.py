@@ -29,9 +29,10 @@ def _degree_tail(scale: str) -> str:
 
 
 # Text before a quantity's number that makes the number part of something longer: a
-# letter or digit ("Q3", "2023100"), or a separator ("1.500", "05/10/2023", ".5").
-# A minus sign or a range's dash is a word by the time units are read.
-_CONTINUES = re.compile(r"[\w.,/:\-–−]\Z")
+# letter or digit ("Q3", "2023100"), a separator ("1.500", "05/10/2023", ".5"), or a
+# digit and a space, which groups thousands in Spanish ("10 000"). A minus sign or a
+# range's dash is a word by the time units are read.
+_CONTINUES = re.compile(r"(?:[\w.,/:\-–−]|\d[ \u00a0\u202f])\Z")
 
 # Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
 _NOT_ACRONYM_UNIT = r"(?!(?-i:HRS?|MINS?|SECS?)\b)"
