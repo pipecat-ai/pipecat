@@ -102,6 +102,29 @@ async def test_a_transform_that_cant_be_hashed_is_still_called():
     assert await apply_text_transform(Tag(), "hi", "*", Language.ES) == "hi [es]"
 
 
+@pytest.mark.asyncio
+async def test_a_transform_is_given_the_language_a_code_names():
+    async def tag(text, text_type, language):
+        return f"{text} [{language!r}]"
+
+    assert await apply_text_transform(tag, "hi", "*", "es-AR") == f"hi [{Language.ES_AR!r}]"
+    assert await apply_text_transform(tag, "hi", "*", "not-a-language") == "hi ['not-a-language']"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("es-AR", "Tengo veintiún pesos"),
+        ("fr", "Tengo $21"),
+        ("not-a-language", "Tengo $21"),
+    ],
+)
+async def test_the_voice_formatter_reads_a_language_code(code, expected):
+    # Some STT services report the provider's language code instead of a Language.
+    assert await apply_text_transform(VoiceFormatter(), "Tengo $21", "*", code) == expected
+
+
 def test_a_region_uses_its_own_entry_or_its_base_languages():
     table = {Language.ES: "es", Language.ES_MX: "mx"}
 

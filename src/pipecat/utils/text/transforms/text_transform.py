@@ -63,7 +63,7 @@ async def apply_text_transform(
     transform: TextTransform,
     text: str,
     text_type: str | TextType,
-    language: Language | None,
+    language: Language | str | None,
 ) -> str:
     """Run a transform, giving it the language if it takes a ``language`` argument.
 
@@ -71,12 +71,15 @@ async def apply_text_transform(
         transform: The transform to run.
         text: The text to rewrite.
         text_type: The type of the text.
-        language: The language of the text, or ``None`` when unknown.
+        language: The language of the text, or ``None`` when unknown. A language
+            code ("es-AR"), as some STT services report it, is given to the
+            transform as a :class:`Language` when it names one.
 
     Returns:
         The rewritten text.
     """
     if _accepts_language(transform):
+        language = to_language(language) or language
         return await transform(text, text_type, language=language)  # type: ignore[call-arg]
     return await transform(text, text_type)  # type: ignore[call-arg]
 
@@ -121,11 +124,11 @@ def language_entry(table: Mapping[Language, T], language: Language) -> T | None:
     return table.get(base) if base is not None else None
 
 
-_warned: set[tuple[str, Language]] = set()
+_warned: set[tuple[str, str]] = set()
 
 
 def transform_entry(
-    name: str, language: Language | None, table: Mapping[Language, T]
+    name: str, language: Language | str | None, table: Mapping[Language, T]
 ) -> tuple[Language, T] | None:
     """Find what a transform needs to write text in a language.
 
@@ -136,18 +139,21 @@ def transform_entry(
 
     Args:
         name: The transform's name, for the warning.
-        language: The language of the text, or ``None`` when unknown.
+        language: The language of the text, or ``None`` when unknown. A language
+            code is read as the :class:`Language` it names.
         table: The transform's entries, by language.
 
     Returns:
         The language to write the text in and its entry, or ``None`` to leave the
         text unchanged.
     """
-    language = language or Language.EN
-    entry = language_entry(table, language)
-    if entry is not None:
-        return language, entry
-    if (name, language) not in _warned:
-        _warned.add((name, language))
-        logger.warning(f"{name} doesn't support {language.value}; leaving the text unchanged")
+    found = to_language(language) if language is not None else Language.EN
+    if found is not None:
+        entry = language_entry(table, found)
+        if entry is not None:
+            return found, entry
+    code = language.value if isinstance(language, Language) else str(language)
+    if (name, code) not in _warned:
+        _warned.add((name, code))
+        logger.warning(f"{name} doesn't support {code}; leaving the text unchanged")
     return None
