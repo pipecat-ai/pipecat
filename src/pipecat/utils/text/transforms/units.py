@@ -9,7 +9,12 @@
 import re
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import missing_zero, say_minus
+from pipecat.utils.text.transforms.text_transform import supports_language
+
+# The languages this transform writes; text in any other language is left unchanged.
+_SUPPORTED_LANGUAGES = {Language.EN}
 
 # Maps unit abbreviation to (singular, plural) spoken forms.
 _UNIT_MAP: dict[str, tuple[str, str]] = {
@@ -138,7 +143,9 @@ _UNIT_RANGE_RE = re.compile(
 _NEGATIVE_UNIT_RE = re.compile(rf"(?<![\w.,/+])[-−](?={_UNIT_QUANTITY})")
 
 
-async def expand_units(text: str, text_type: str | TextType) -> str:
+async def expand_units(
+    text: str, text_type: str | TextType, language: Language | None = None
+) -> str:
     """Expand unit abbreviations to their full spoken form.
 
     A quantity of exactly one takes the singular form of the unit.
@@ -146,6 +153,8 @@ async def expand_units(text: str, text_type: str | TextType) -> str:
     Args:
         text: Input text possibly containing unit expressions.
         text_type: Text type of the text frame (unused).
+        language: Language of the text. Text in a language other than English is
+            left unchanged; ``None`` (unknown) is treated as English.
 
     Returns:
         Text with unit abbreviations replaced by spoken equivalents.
@@ -179,6 +188,8 @@ async def expand_units(text: str, text_type: str | TextType) -> str:
         second_minus = "minus " if match.group(3) else ""
         return f"{first_minus}{match.group(2).rstrip()} to {second_minus}"
 
+    if not supports_language("expand_units", language, _SUPPORTED_LANGUAGES):
+        return text
     text = _MISSING_ZERO_RE.sub("0", text)
     text = _UNIT_RANGE_RE.sub(_replace_range, text)
     text = say_minus(_NEGATIVE_UNIT_RE, text)

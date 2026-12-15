@@ -11,7 +11,12 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import GROUPED_DIGITS, minus_before, say_minus
+from pipecat.utils.text.transforms.text_transform import supports_language
+
+# The languages this transform writes; text in any other language is left unchanged.
+_SUPPORTED_LANGUAGES = {Language.EN}
 
 # Maps currency symbol to (singular, plural, cents_singular, cents_plural)
 _CURRENCY_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
@@ -179,12 +184,16 @@ def _keep_code_apart(match: re.Match) -> str:
     return spoken
 
 
-async def expand_currency(text: str, text_type: str | TextType) -> str:
+async def expand_currency(
+    text: str, text_type: str | TextType, language: Language | None = None
+) -> str:
     """Expand currency amounts to their spoken form.
 
     Args:
         text: Input text possibly containing currency expressions.
         text_type: Text type of the text frame (unused).
+        language: Language of the text. Text in a language other than English is
+            left unchanged; ``None`` (unknown) is treated as English.
 
     Returns:
         Text with currency amounts replaced by spoken equivalents.
@@ -194,6 +203,8 @@ async def expand_currency(text: str, text_type: str | TextType) -> str:
         result = await expand_currency("Your balance is $42.50", "*")
         # "Your balance is forty-two dollars and fifty cents"
     """
+    if not supports_language("expand_currency", language, _SUPPORTED_LANGUAGES):
+        return text
     text = _SHARED_SYMBOL_RANGE_RE.sub(_repeat_symbol, text)
     text = _CURRENCY_RANGE_RE.sub(lambda m: f"{m.group(1)} to ", text)
     text = say_minus(_NEGATIVE_CURRENCY_RE, text)

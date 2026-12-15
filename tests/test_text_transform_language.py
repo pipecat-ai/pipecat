@@ -7,16 +7,51 @@
 """Tests for how text transforms are given the language of the text."""
 
 import pytest
+from loguru import logger
 
 from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    TranscriptionFrame,
+    TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.processors.aggregators.llm_text_processor import LLMTextProcessor
-from pipecat.tests.utils import run_test
+from pipecat.services.settings import TTSSettings
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms import (
+    VoiceFormatter,
+    email_to_speech,
+    expand_currency,
+    expand_numbers,
+    expand_percentages,
+    expand_units,
+    normalize_dates,
+)
 from pipecat.utils.text.transforms.text_transform import apply_text_transform, to_language
+from tests.test_stt_service import _make_capturing_service, pushed_frames  # noqa: F401
+from tests.test_tts_expression import EXPRESSIVE, PushTextTTSService, record_requests
+
+# Each word-writing transform, with text it rewrites in English.
+WORD_TRANSFORMS = [
+    (expand_currency, "It costs $42.50"),
+    (expand_numbers(digit_cutoff=None), "I have 42 apples"),
+    (expand_percentages(), "50% off"),
+    (expand_units, "Run 5km"),
+    (email_to_speech, "Write to ana@empresa.es"),
+    (normalize_dates, "On 2023-05-10"),
+]
+
+
+@pytest.fixture
+def warnings():
+    messages: list[str] = []
+    handler = logger.add(lambda m: messages.append(m.record["message"]), level="WARNING")
+    yield messages
+    logger.remove(handler)
+
 
 # Calling a transform
 
@@ -59,7 +94,110 @@ def test_a_language_code_is_read_as_a_language():
     assert to_language(None) is None
 
 
+# The built-in transforms
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transform", "text"), WORD_TRANSFORMS)
+@pytest.mark.parametrize("language", [None, Language.EN, Language.EN_GB, Language.EN_IN])
+async def test_word_transforms_rewrite_english_and_unknown_languages(transform, text, language):
+    assert await transform(text, "*", language) == await transform(text, "*")
+    assert await transform(text, "*") != text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transform", "text"), WORD_TRANSFORMS)
+async def test_word_transforms_leave_an_unsupported_language_unchanged(transform, text):
+    assert await transform(text, "*", Language.FR) == text
+
+
+@pytest.mark.asyncio
+async def test_leaving_a_language_unchanged_warns_once(warnings):
+    for _ in range(3):
+        await expand_currency("$5", "*", Language.DE)
+
+    assert sum("expand_currency" in m and "de" in m for m in warnings) == 1
+
+
+# VoiceFormatter
+
+
+@pytest.mark.asyncio
+async def test_voice_formatter_passes_the_language_on():
+    formatter = VoiceFormatter()
+
+    assert await formatter("**Cuesta** $42.50", "*", Language.ES) == "Cuesta $42.50"
+    assert await formatter("**It costs** $42.50", "*", Language.EN) == (
+        "It costs forty-two dollars and fifty cents"
+    )
+
+
+@pytest.mark.asyncio
+async def test_voice_formatter_language_replaces_the_one_it_is_given():
+    formatter = VoiceFormatter(language="es")
+
+    assert await formatter("Cuesta $42.50", "*", Language.EN) == "Cuesta $42.50"
+
+
 # Where the language comes from
+
+
+def _speak(*frames):
+    return [f for frame in frames for f in (frame, SleepFrame(sleep=0.2))]
+
+
+@pytest.mark.asyncio
+async def test_tts_transforms_are_given_the_service_language():
+    tts = PushTextTTSService(
+        settings=TTSSettings(language=Language.ES),
+        text_transforms=[("*", VoiceFormatter())],
+    )
+    requests = record_requests(tts)
+
+    await run_test(
+        tts,
+        frames_to_send=_speak(
+            TTSSpeakFrame("Cuesta $42.50."),
+            TTSUpdateSettingsFrame(delta=TTSSettings(language=Language.EN)),
+            TTSSpeakFrame("It costs $42.50."),
+        ),
+    )
+
+    assert [r.strip() for r in requests] == [
+        "Cuesta $42.50.",
+        "It costs forty-two dollars and fifty cents.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_expressive_tts_transforms_are_given_the_service_language():
+    tts = PushTextTTSService(
+        settings=TTSSettings(language=Language.ES),
+        text_transforms=[("*", VoiceFormatter())],
+    )
+    requests = record_requests(tts)
+
+    await run_test(
+        tts,
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("<<cheerful>> Cuesta $42.50."),
+            LLMFullResponseEndFrame(),
+        ],
+        pipeline_params=EXPRESSIVE,
+    )
+
+    assert requests == ["<cheerful> Cuesta $42.50."]
+
+
+@pytest.mark.asyncio
+async def test_stt_transforms_are_given_the_transcript_language(pushed_frames):  # noqa: F811
+    service = _make_capturing_service(text_transforms=[("*", expand_currency)])
+
+    for text, language in [("Cuesta $5", Language.ES), ("It costs $5", Language.EN)]:
+        await service.push_frame(TranscriptionFrame(text, "user", "now", language=language))
+
+    assert [f.text for f in pushed_frames] == ["Cuesta $5", "It costs five dollars"]
 
 
 @pytest.mark.asyncio

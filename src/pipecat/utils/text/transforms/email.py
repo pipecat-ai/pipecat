@@ -9,6 +9,11 @@
 import re
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms.text_transform import supports_language
+
+# The languages this transform writes; text in any other language is left unchanged.
+_SUPPORTED_LANGUAGES = {Language.EN}
 
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 
@@ -26,12 +31,16 @@ def _email_to_spoken(match: re.Match) -> str:
     return f"{local_spoken} at {domain_spoken}"
 
 
-async def email_to_speech(text: str, text_type: str | TextType) -> str:
+async def email_to_speech(
+    text: str, text_type: str | TextType, language: Language | None = None
+) -> str:
     """Transform email addresses into their spoken form.
 
     Args:
         text: Input text possibly containing email addresses.
         text_type: Text type of the text frame (unused).
+        language: Language of the text. Text in a language other than English is
+            left unchanged; ``None`` (unknown) is treated as English.
 
     Returns:
         Text with email addresses replaced by spoken equivalents.
@@ -41,4 +50,6 @@ async def email_to_speech(text: str, text_type: str | TextType) -> str:
         result = await email_to_speech("Contact user@example.com today", "*")
         # "Contact user at example dot com today"
     """
+    if not supports_language("email_to_speech", language, _SUPPORTED_LANGUAGES):
+        return text
     return _EMAIL_RE.sub(_email_to_spoken, text)

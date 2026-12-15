@@ -19,8 +19,11 @@ class VoiceFormatter:
     replacements last.
 
     The formatter is given the language of the text by the service it is
-    registered with, and passes it to each transform. Set ``language`` to use one
-    language whatever the service says.
+    registered with, and passes it to each transform. Each transform that writes
+    words (currency, numbers, percentages, units, email addresses and dates)
+    supports its own languages, and leaves text in any other language unchanged
+    for the TTS service to read as written. Set ``language`` to use one language
+    whatever the service says.
 
     Example::
 

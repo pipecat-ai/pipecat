@@ -12,6 +12,11 @@ from datetime import datetime
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms.text_transform import supports_language
+
+# The languages this transform writes; text in any other language is left unchanged.
+_SUPPORTED_LANGUAGES = {Language.EN}
 
 # ISO dates: 2023-05-10
 _ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
@@ -69,7 +74,9 @@ def _us_replace(match: re.Match) -> str:
         return match.group(0)
 
 
-async def normalize_dates(text: str, text_type: str | TextType) -> str:
+async def normalize_dates(
+    text: str, text_type: str | TextType, language: Language | None = None
+) -> str:
     """Expand date expressions to their spoken form.
 
     Handles ISO format (``YYYY-MM-DD``) and US format (``MM/DD/YYYY`` or ``MM-DD-YYYY``).
@@ -77,6 +84,8 @@ async def normalize_dates(text: str, text_type: str | TextType) -> str:
     Args:
         text: Input text possibly containing date expressions.
         text_type: Text type of the text frame (unused).
+        language: Language of the text. Text in a language other than English is
+            left unchanged; ``None`` (unknown) is treated as English.
 
     Returns:
         Text with date expressions replaced by spoken equivalents.
@@ -86,6 +95,8 @@ async def normalize_dates(text: str, text_type: str | TextType) -> str:
         result = await normalize_dates("Meeting on 2023-05-10", "*")
         # "Meeting on May 10th, twenty twenty-three"
     """
+    if not supports_language("normalize_dates", language, _SUPPORTED_LANGUAGES):
+        return text
     text = _ISO_DATE_RE.sub(_iso_replace, text)
     text = _US_DATE_RE.sub(_us_replace, text)
     return text

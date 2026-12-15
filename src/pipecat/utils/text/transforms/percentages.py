@@ -13,9 +13,13 @@ from typing import overload
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import missing_zero
-from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.text_transform import TextTransform, supports_language
+
+# The languages this transform writes; text in any other language is left unchanged.
+_SUPPORTED_LANGUAGES = {Language.EN}
 
 # Matches integers and decimals, with optional thousand separators.
 _PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
@@ -53,6 +57,9 @@ def expand_percentages(
     (``"1.0%"`` becomes ``"one percent"``). With *read_trailing_zeros* set, the
     fraction is read one digit at a time, like ``expand_numbers``, so every
     written digit is spoken (``"1.10%"`` becomes ``"one point one zero percent"``).
+
+    The transform rewrites English text, and text whose language is unknown. Text in
+    any other language is left unchanged.
 
     Args:
         text: Text to transform directly, when ``expand_percentages`` itself is
@@ -103,7 +110,11 @@ def _percent_transform(read_trailing_zeros: bool) -> TextTransform:
             number_str = num2words(float(value), lang="en")
         return f"{number_str} percent"
 
-    async def _transform(text: str, text_type: str | TextType) -> str:
+    async def _transform(
+        text: str, text_type: str | TextType, language: Language | None = None
+    ) -> str:
+        if not supports_language("expand_percentages", language, _SUPPORTED_LANGUAGES):
+            return text
         text = _MISSING_ZERO_RE.sub("0", text)
         text = _PERCENT_RANGE_RE.sub(lambda m: f"{m.group(1).rstrip()} to ", text)
         text = _NEGATIVE_PERCENT_RE.sub("minus ", text)

@@ -11,13 +11,17 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import (
     GROUPED_DIGITS,
     minus_before,
     missing_zero,
     say_minus,
 )
-from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.text_transform import TextTransform, supports_language
+
+# The languages this transform writes; text in any other language is left unchanged.
+_SUPPORTED_LANGUAGES = {Language.EN}
 
 # Matches integers and decimals, accepting both thousands grouping ("1,000,000")
 # and Indian lakh/crore grouping ("1,00,000"). A dotted sequence such as a version
@@ -40,6 +44,9 @@ def expand_numbers(
     numbers written with thousand separators (``"5,000"``), are expanded as
     quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None`` to expand all
     numbers as words regardless of magnitude.
+
+    The transform rewrites English text, and text whose language is unknown. Text in
+    any other language is left unchanged.
 
     Decimals are read as the whole part followed by their fractional digits, one at a
     time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``). A
@@ -84,7 +91,11 @@ def expand_numbers(
 
         return num2words(whole, lang="en")
 
-    async def _transform(text: str, text_type: str | TextType) -> str:
+    async def _transform(
+        text: str, text_type: str | TextType, language: Language | None = None
+    ) -> str:
+        if not supports_language("expand_numbers", language, _SUPPORTED_LANGUAGES):
+            return text
         text = _MISSING_ZERO_RE.sub("0", text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text)
         return _NUMBER_RE.sub(_num_to_words, text)

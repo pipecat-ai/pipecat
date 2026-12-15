@@ -7,7 +7,9 @@
 """The text transform callable shared by STT and TTS services and the LLM text processor."""
 
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
+
+from loguru import logger
 
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.base_text_aggregator import TextType
@@ -76,3 +78,54 @@ def to_language(value: Language | str | None) -> Language | None:
         return Language(value)
     except ValueError:
         return None
+
+
+_warned: set[tuple[str, Language]] = set()
+
+
+def transform_language(
+    name: str, language: Language | None, supported: Collection[Language]
+) -> Language | None:
+    """Pick which of a transform's languages to write text in.
+
+    A language the transform supports is used as it is. A regional variant it has
+    nothing specific for uses its base language: a transform that supports
+    :attr:`Language.ES` writes :attr:`Language.ES_AR` text in Spanish. Text whose
+    language is unknown (``None``) is written in English. The first time a
+    transform is given a language it doesn't support, a warning naming it is logged.
+
+    Args:
+        name: The transform's name, for the warning.
+        language: The language of the text, or ``None`` when unknown.
+        supported: The languages the transform supports.
+
+    Returns:
+        The language to write the text in, or ``None`` to leave it unchanged.
+    """
+    if language is None:
+        return Language.EN
+    if language in supported:
+        return language
+    base = to_language(language.value.split("-")[0])
+    if base in supported:
+        return base
+    if (name, language) not in _warned:
+        _warned.add((name, language))
+        logger.warning(f"{name} doesn't support {language.value}; leaving the text unchanged")
+    return None
+
+
+def supports_language(
+    name: str, language: Language | None, supported: Collection[Language]
+) -> bool:
+    """Whether a transform supports the language of the text, as :func:`transform_language` picks it.
+
+    Args:
+        name: The transform's name, for the warning.
+        language: The language of the text, or ``None`` when unknown.
+        supported: The languages the transform supports.
+
+    Returns:
+        True when the transform supports the language.
+    """
+    return transform_language(name, language, supported) is not None
