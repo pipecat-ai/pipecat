@@ -153,6 +153,31 @@ class TestS3RecordingStorage(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(key.startswith("calls/session-1/"))
             self.assertIn(key, client.objects)
 
+    async def test_start_during_a_recording_raises(self):
+        client = FakeS3Client()
+        storage = _make_storage(client)
+
+        await storage.start(16000, 2)
+        await storage.write(_audio(100))
+        with self.assertRaises(RuntimeError):
+            await storage.start(16000, 2)
+
+        location = await storage.finish()
+        self.assertIn(_key(location), client.objects)
+
+    async def test_start_after_abort_is_allowed(self):
+        client = FakeS3Client()
+        storage = _make_storage(client, part_size=1000)
+
+        await storage.start(16000, 2)
+        await storage.write(_audio(3000))
+        await storage.abort()
+        await storage.start(16000, 2)
+        await storage.write(_audio(100))
+        location = await storage.finish()
+
+        self.assertIn(_key(location), client.objects)
+
 
 if __name__ == "__main__":
     unittest.main()

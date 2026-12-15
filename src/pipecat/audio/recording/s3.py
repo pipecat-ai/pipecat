@@ -46,6 +46,12 @@ class S3RecordingStorage(BaseRecordingStorage):
     If the process stops before a recording finishes, its uploaded parts stay
     in the bucket without forming a file. Add a lifecycle rule to the bucket
     that aborts incomplete multipart uploads to remove them.
+
+    A WAV file holds at most 4 GiB of audio, about 9 hours at 16 kHz stereo;
+    a longer recording fails when it finishes.
+
+    Stores one recording at a time, so give each AudioBufferProcessor its own
+    instance.
     """
 
     PART_SIZE = 5 * 1024 * 1024
@@ -88,6 +94,7 @@ class S3RecordingStorage(BaseRecordingStorage):
         self._session = aiobotocore.session.get_session()
 
         self._key: str | None = None
+        self._in_progress = False
         self._sample_rate = 0
         self._num_channels = 0
         self._exit_stack: AsyncExitStack | None = None
@@ -100,8 +107,18 @@ class S3RecordingStorage(BaseRecordingStorage):
         Args:
             sample_rate: Sample rate in Hz of the audio :meth:`write` will receive.
             num_channels: Number of channels in that audio, interleaved.
+
+        Raises:
+            RuntimeError: If another recording is still in progress, which
+                happens when processors share this instance.
         """
+        if self._in_progress:
+            raise RuntimeError(
+                f"{self} is already storing a recording; "
+                "give each AudioBufferProcessor its own instance"
+            )
         self._reset()
+        self._in_progress = True
         self._sample_rate = sample_rate
         self._num_channels = num_channels
         self._key = self._key_template.format(
@@ -165,6 +182,7 @@ class S3RecordingStorage(BaseRecordingStorage):
         logger.debug(f"{self}: recording stored at {location}")
         await self._close_client()
         self._reset()
+        self._in_progress = False
         return location
 
     async def abort(self):
@@ -180,6 +198,7 @@ class S3RecordingStorage(BaseRecordingStorage):
                 )
         await self._close_client()
         self._reset()
+        self._in_progress = False
 
     def _reset(self):
         self._first_part = bytearray()

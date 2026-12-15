@@ -49,6 +49,9 @@ class BaseRecordingStorage(ABC):
     before its first audio, :meth:`write` with each chunk in order, and then
     either :meth:`finish` or :meth:`abort`. It never calls two methods at
     once, and :meth:`start` may begin another recording after one ends.
+
+    A storage holds one recording at a time, so each processor needs its own
+    instance.
     """
 
     @abstractmethod
