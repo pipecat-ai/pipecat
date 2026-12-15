@@ -2034,3 +2034,20 @@ class TestDuplicateFunctionNames(unittest.IsolatedAsyncioTestCase):
             {tool.name for tool in get_advertised_tools(self.mock_worker).standard_tools},
             {"help", "lookup", "book"},
         )
+
+    async def test_duplicate_function_names_do_not_run_pre_actions(self):
+        flow_manager = self.make_manager()
+        pre_action_handler = AsyncMock()
+        node: NodeConfig = {
+            "name": "bad",
+            "task_messages": [{"role": "developer", "content": "bad"}],
+            "pre_actions": [{"type": "function", "handler": pre_action_handler}],
+            "functions": [self.schema("dup"), self.schema("dup")],
+        }
+
+        with self.assertRaises(FlowInitializationError) as context:
+            await flow_manager.initialize(node)
+
+        self.assertIn("Duplicate function 'dup'", str(context.exception))
+        pre_action_handler.assert_not_awaited()
+        self.assertEqual(get_advertised_tool_handlers(self.mock_worker), {})

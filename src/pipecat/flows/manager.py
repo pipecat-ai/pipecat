@@ -798,6 +798,31 @@ class FlowManager(BaseObject):
             node_config = self._prepare_node(node_id, node_config)
             logger.debug(f"Setting node: {node_id}")
 
+            # Validate function formats and unique names before running pre-actions
+            functions_list = self._global_functions + node_config.get("functions", [])
+            resolved_tools: list[FlowsDirectFunctionWrapper | FlowsFunctionSchema] = []
+            seen_functions: set[str] = set()
+            for func_config in functions_list:
+                if callable(func_config):
+                    tool: FlowsDirectFunctionWrapper | FlowsFunctionSchema = (
+                        FlowsDirectFunctionWrapper(function=func_config)
+                    )
+                elif isinstance(func_config, FlowsFunctionSchema):
+                    tool = func_config
+                else:
+                    raise InvalidFunctionError(
+                        f"Invalid function format in node '{node_id}'. "
+                        "Use FlowsFunctionSchema or direct functions."
+                    )
+                if tool.name in seen_functions:
+                    raise InvalidFunctionError(
+                        f"Duplicate function '{tool.name}' in node '{node_id}'. "
+                        "Function names must be unique across the node's functions and "
+                        "global_functions."
+                    )
+                seen_functions.add(tool.name)
+                resolved_tools.append(tool)
+
             # Set aside the previous node's deferred post-actions, so they can't
             # run while this node is set up, and are back if setup fails.
             previous_post_actions = self._action_manager.clear_deferred_post_actions()
@@ -817,27 +842,8 @@ class FlowManager(BaseObject):
             # Build the node's function schemas (carrying handlers)
             new_functions: set[str] = set()
             new_function_metadata: dict[str, dict[str, Any]] = {}
-
-            # Mix in global functions that should be available at every node
-            functions_list = self._global_functions + node_config.get("functions", [])
-
             standard_functions: list[FunctionSchema] = []
-            for func_config in functions_list:
-                if callable(func_config):
-                    tool = FlowsDirectFunctionWrapper(function=func_config)
-                elif isinstance(func_config, FlowsFunctionSchema):
-                    tool = func_config
-                else:
-                    raise InvalidFunctionError(
-                        f"Invalid function format in node '{node_id}'. "
-                        "Use FlowsFunctionSchema or direct functions."
-                    )
-                if tool.name in new_functions:
-                    raise InvalidFunctionError(
-                        f"Duplicate function '{tool.name}' in node '{node_id}'. "
-                        "Function names must be unique across the node's functions and "
-                        "global_functions."
-                    )
+            for tool in resolved_tools:
                 standard_functions.append(await self._create_function_schema(tool))
                 new_functions.add(tool.name)
                 if isinstance(tool, FlowsFunctionSchema) and tool.metadata is not None:
