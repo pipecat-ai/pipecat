@@ -139,7 +139,6 @@ _SESSION_FIELDS = frozenset(
         "system_instruction",
         "max_tokens",
         "voice",
-        "turn_detection",
         "endpointing_delay_ms",
         "delegation_instructions",
         "extensions",
@@ -160,16 +159,10 @@ class MetaRealtimeLLMSettings(LLMSettings):
         voice: Output voice, by its ID in the voice list in the docs, for
             example ``"rain"``. ``None`` uses the server's default voice. The
             server checks the ID and refuses an unknown one.
-        turn_detection: ``"native_vad"`` (the default): the server detects the
-            end of the user's turn and replies on its own, and its speech
-            events drive Pipecat's user-turn frames. ``"manual_endpointing"``:
-            Pipecat's turn strategies end turns; each
-            ``UserStoppedSpeakingFrame`` commits the user's audio and asks for
-            a reply once the server has transcribed the turn. A turn in which
-            the server heard no speech isn't committed, and gets no reply.
         endpointing_delay_ms: How long the server waits after the user stops
             speaking before it ends the turn: 200, 400, 600, 800, 1000 or
-            1500. ``native_vad`` only. ``None`` uses the server's default.
+            1500. ``native_vad`` turn detection only. ``None`` uses the
+            server's default.
         delegation_instructions: What the backend can do, which tells the voice
             model which requests to hand off and which to answer itself. The
             API documents this format, one line per capability::
@@ -187,9 +180,6 @@ class MetaRealtimeLLMSettings(LLMSettings):
     """
 
     voice: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    turn_detection: Literal["native_vad", "manual_endpointing"] | NotGiven = field(
-        default_factory=lambda: NOT_GIVEN
-    )
     endpointing_delay_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     delegation_instructions: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
@@ -283,11 +273,6 @@ def _validate_settings(settings: LLMSettings) -> None:
     if is_given(delay) and delay is not None and delay not in events.ENDPOINTING_DELAYS_MS:
         raise ValueError(
             f"endpointing_delay_ms must be one of {events.ENDPOINTING_DELAYS_MS}, not {delay}"
-        )
-    turn_detection = getattr(settings, "turn_detection", NOT_GIVEN)
-    if is_given(turn_detection) and turn_detection not in ("native_vad", "manual_endpointing"):
-        raise ValueError(
-            f"turn_detection must be 'native_vad' or 'manual_endpointing', not {turn_detection!r}"
         )
     instruction = getattr(settings, "system_instruction", NOT_GIVEN)
     if is_given(instruction) and instruction and len(instruction) > events.MAX_INSTRUCTIONS_CHARS:
@@ -458,6 +443,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         url: str = META_REALTIME_WS_URL,
         settings: Settings | None = None,
         delegation: ResponsesDelegation | ClientDelegation | None | NotGiven = NOT_GIVEN,
+        turn_detection: Literal["native_vad", "manual_endpointing"] = "native_vad",
         start_audio_paused: bool = False,
         **kwargs,
     ):
@@ -476,6 +462,17 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             delegation: Where the voice model's delegated work runs. Not given:
                 Meta's backend on the server's default model, for the
                 context's functions. ``None`` turns delegation off.
+            turn_detection: Who ends the user's turns, fixed for the service's
+                life since it decides how the pipeline is built.
+                ``"native_vad"``: the server detects the end of the user's
+                turn and replies on its own, and its speech events drive
+                Pipecat's user-turn frames, so the pipeline needs no VAD
+                analyzer. ``"manual_endpointing"``: Pipecat's turn strategies
+                end turns, from a VAD analyzer on the user aggregator; each
+                ``UserStoppedSpeakingFrame`` commits the user's audio and asks
+                for a reply once the server has transcribed the turn. A turn in
+                which the server heard no speech isn't committed, and gets no
+                reply.
             start_audio_paused: Whether to start with the user's audio not sent
                 to the server.
             **kwargs: Additional arguments passed to
@@ -502,13 +499,17 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             filter_incomplete_user_turns=False,
             user_turn_completion_config=None,
             voice=None,
-            turn_detection="native_vad",
             endpointing_delay_ms=None,
             delegation_instructions=None,
         )
         if settings is not None:
             default_settings.apply_update(settings)
         _validate_settings(default_settings)
+        if turn_detection not in ("native_vad", "manual_endpointing"):
+            raise ValueError(
+                "turn_detection must be 'native_vad' or 'manual_endpointing', "
+                f"not {turn_detection!r}"
+            )
 
         super().__init__(settings=default_settings, **kwargs)
 
@@ -516,6 +517,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._access_token = access_token
         self._url = url
         self._delegation = delegation
+        self._turn_detection = turn_detection
         self._audio_input_paused = start_audio_paused
         self._resampler = create_stream_resampler()
         self._context: LLMContext | None = None
@@ -1214,7 +1216,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     #
 
     def _manual_endpointing(self) -> bool:
-        return self._settings.turn_detection == "manual_endpointing"
+        return self._turn_detection == "manual_endpointing"
 
     def _session_delegation(
         self, tools: list[dict[str, Any]]

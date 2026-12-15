@@ -1065,12 +1065,12 @@ def test_defaults_and_validation():
     assert llm._settings.model == "muse-realtime-voice-1.0"
     # Muse checks the voice itself.
     MetaRealtimeLLMService(api_key="k", settings=MetaRealtimeLLMService.Settings(voice="anything"))
-    for invalid in (
-        {"endpointing_delay_ms": 300},
-        {"turn_detection": "server_vad"},
-    ):
-        with pytest.raises(ValueError):
-            MetaRealtimeLLMService(api_key="k", settings=MetaRealtimeLLMService.Settings(**invalid))
+    with pytest.raises(ValueError, match="endpointing_delay_ms"):
+        MetaRealtimeLLMService(
+            api_key="k", settings=MetaRealtimeLLMService.Settings(endpointing_delay_ms=300)
+        )
+    with pytest.raises(ValueError, match="turn_detection"):
+        MetaRealtimeLLMService(api_key="k", turn_detection="server_vad")  # type: ignore[arg-type]
 
 
 def test_reply_nudge():

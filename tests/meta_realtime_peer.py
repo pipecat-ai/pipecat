@@ -755,12 +755,15 @@ async def running_peer(**options):
         await peer.stop()
 
 
-def service(peer: Peer, *, delegation: Any = NOT_GIVEN, **settings) -> MetaRealtimeLLMService:
+def service(
+    peer: Peer, *, delegation: Any = NOT_GIVEN, turn_detection: Any = "native_vad", **settings
+) -> MetaRealtimeLLMService:
     return MetaRealtimeLLMService(
         api_key="test-key",
         url=peer.url,
         settings=MetaRealtimeLLMService.Settings(**settings) if settings else None,
         delegation=delegation,
+        turn_detection=turn_detection,
     )
 
 

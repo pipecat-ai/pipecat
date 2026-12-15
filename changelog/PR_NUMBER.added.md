@@ -1,7 +1,7 @@
 - Added `MetaRealtimeLLMService`, speech-to-speech conversation with Meta's Muse
   Realtime Voice. Install it with `pipecat-ai[meta]`.
     - The server detects turns and handles barge-in itself, so the pipeline
-      needs no VAD analyzer. Set `Settings.turn_detection="manual_endpointing"`
+      needs no VAD analyzer. Pass `turn_detection="manual_endpointing"`
       to have Pipecat's turn strategies end turns instead.
     - The voice model hands requests that need tools or reasoning to a
       backend, chosen with the `delegation` argument.
