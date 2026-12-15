@@ -12,6 +12,8 @@ Provides two TTS services:
   Realtime API.
 - ``OpenAITTSService``: HTTP synthesis using the Speech API. Deprecated, since
   OpenAI shuts down its Speech API models on January 6, 2027.
+- ``OpenAICompatibleTTSService``: HTTP synthesis through any server that
+  implements the Speech API, such as a self-hosted TTS server.
 """
 
 import base64
@@ -21,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from loguru import logger
-from openai import AsyncOpenAI, BadRequestError
+from openai import APIError, AsyncOpenAI, BadRequestError
 from pydantic import BaseModel
 from websockets.protocol import State
 
@@ -102,7 +104,9 @@ class OpenAITTSService(TTSService):
         Use :class:`OpenAIRealtimeTTSService` instead. OpenAI shuts down every
         Speech API model (``gpt-4o-mini-tts``, ``tts-1`` and ``tts-1-hd``) on
         January 6, 2027. Will be removed in 2.0.0 or in the first release after
-        January 6, 2027, whichever comes first.
+        January 6, 2027, whichever comes first. For a self-hosted or third-party
+        server that implements the Speech API, use
+        :class:`OpenAICompatibleTTSService`.
     """
 
     Settings = OpenAITTSSettings
@@ -308,6 +312,188 @@ class OpenAITTSService(TTSService):
                         yield frame
         except BadRequestError as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
+
+
+@dataclass
+class OpenAICompatibleTTSSettings(TTSSettings):
+    """Settings for OpenAICompatibleTTSService.
+
+    Fields the server does not know go in ``extra``. They are sent in the
+    request body as they are, for example ``extra={"lang_code": "b"}``.
+
+    Parameters:
+        instructions: Instructions to guide voice synthesis, for servers that
+            accept them. Not sent when ``None``.
+        speed: Speech speed as a multiple of the voice's normal speed. Not sent
+            when ``None``.
+    """
+
+    instructions: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+
+
+class OpenAICompatibleTTSService(TTSService):
+    """Text-to-speech through a server that implements OpenAI's Speech API.
+
+    Self-hosted and third-party TTS servers such as Kokoro-FastAPI, Speaches and
+    LocalAI serve ``POST /v1/audio/speech`` in the same shape as OpenAI. This
+    service sends each sentence to that endpoint and streams back the raw PCM
+    audio it returns (``response_format="pcm"``).
+
+    The server decides which models and voices exist, so any voice name is sent
+    as given. ``OPENAI_API_KEY`` is never read: pass ``api_key`` when the server
+    needs one.
+
+    Example::
+
+        tts = OpenAICompatibleTTSService(
+            base_url="http://localhost:8880/v1",
+            settings=OpenAICompatibleTTSService.Settings(
+                model="kokoro",
+                voice="af_heart",
+            ),
+        )
+    """
+
+    Settings = OpenAICompatibleTTSSettings
+    _settings: Settings
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str | None = None,
+        http_client: AsyncHTTPClient | None = None,
+        audio_sample_rate: int = OPENAI_SAMPLE_RATE,
+        sample_rate: int | None = None,
+        settings: Settings | None = None,
+        **kwargs,
+    ):
+        """Initialize the OpenAI-compatible TTS service.
+
+        Args:
+            base_url: Base URL of the server's OpenAI-compatible API, including
+                the version path, e.g. ``"http://localhost:8880/v1"``.
+            api_key: API key for a server that requires one. If None, no key is
+                sent, and ``OPENAI_API_KEY`` is not read.
+            http_client: Custom async HTTP client for API requests, e.g. one with
+                a longer request timeout. Prefer ``openai.DefaultAsyncHttpxClient``.
+                Defaults to None, which lets the SDK build its own client.
+            audio_sample_rate: Sample rate in Hz of the 16-bit mono PCM the
+                server returns. Defaults to 24000, OpenAI's rate, which most
+                compatible servers use. The audio is resampled to ``sample_rate``.
+            sample_rate: Output audio sample rate in Hz. If None, uses the
+                pipeline's output rate.
+            settings: Runtime-updatable settings. ``model`` and ``voice`` are
+                required.
+            **kwargs: Additional keyword arguments passed to TTSService.
+
+        Raises:
+            ValueError: If ``base_url``, ``settings.model`` or ``settings.voice``
+                is missing, or ``audio_sample_rate`` is not positive.
+        """
+        if not base_url:
+            raise ValueError(f"{type(self).__name__} requires a base_url.")
+        if audio_sample_rate <= 0:
+            raise ValueError("audio_sample_rate must be a positive number of Hz.")
+
+        default_settings = self.Settings(
+            model=None,
+            voice=None,
+            language=None,
+            instructions=None,
+            speed=None,
+        )
+        if settings is not None:
+            default_settings.apply_update(settings)
+
+        if not default_settings.model:
+            raise ValueError(f"{type(self).__name__} requires settings.model.")
+        if not default_settings.voice:
+            raise ValueError(f"{type(self).__name__} requires settings.voice.")
+
+        super().__init__(
+            sample_rate=sample_rate,
+            push_start_frame=True,
+            push_stop_frames=True,
+            settings=default_settings,
+            **kwargs,
+        )
+
+        self._audio_sample_rate = audio_sample_rate
+        # The OpenAI client reads OPENAI_API_KEY when it gets no key, and would
+        # send it to this server. A placeholder keeps it from doing that.
+        self._client = AsyncOpenAI(
+            api_key=api_key or "not-needed", base_url=base_url, http_client=http_client
+        )
+
+    def can_generate_metrics(self) -> bool:
+        """Check if this service can generate processing metrics.
+
+        Returns:
+            True, as this service supports metrics generation.
+        """
+        return True
+
+    def _build_speech_params(self, text: str) -> dict[str, Any]:
+        """Build the keyword arguments for one Speech API request.
+
+        Args:
+            text: The text to synthesize.
+
+        Returns:
+            The arguments for ``audio.speech.with_streaming_response.create``.
+        """
+        params: dict[str, Any] = {
+            "input": text,
+            "model": self._settings.model,
+            "voice": self._settings.voice,
+            "response_format": "pcm",
+        }
+        if self._settings.instructions is not None:
+            params["instructions"] = self._settings.instructions
+        if self._settings.speed is not None:
+            params["speed"] = self._settings.speed
+        extra_body = {k: v for k, v in self._settings.extra.items() if v is not None}
+        if extra_body:
+            params["extra_body"] = extra_body
+        return params
+
+    @traced_tts
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        """Generate speech from text through the server's Speech API.
+
+        Args:
+            text: The text to synthesize into speech.
+            context_id: The context ID for tracking audio frames.
+
+        Yields:
+            Frame: Audio frames containing the synthesized speech data.
+        """
+        try:
+            async with self._client.audio.speech.with_streaming_response.create(
+                **self._build_speech_params(text)
+            ) as r:
+                await self.start_tts_usage_metrics(text)
+
+                ttfb_stopped = False
+                # PCM is 16-bit, so a chunk boundary may split a sample. Carry
+                # the odd byte over to the next chunk.
+                remainder = b""
+                async for chunk in r.iter_bytes(self.chunk_size):
+                    audio = remainder + chunk
+                    usable = len(audio) - len(audio) % 2
+                    remainder = audio[usable:]
+                    if not usable:
+                        continue
+                    if not ttfb_stopped:
+                        await self.stop_ttfb_metrics()
+                        ttfb_stopped = True
+                    yield TTSAudioRawFrame(
+                        audio[:usable], self._audio_sample_rate, 1, context_id=context_id
+                    )
+        except APIError as e:
+            yield ErrorFrame(error=f"{self} error getting audio: {e}")
 
 
 OPENAI_REALTIME_TTS_INSTRUCTIONS = (
