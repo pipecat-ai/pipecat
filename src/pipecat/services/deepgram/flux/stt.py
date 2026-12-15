@@ -29,9 +29,9 @@ from pipecat.services.deepgram.flux.stt_base import (
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.utils.deprecation import deprecated
 
-# Re-export for backward compatibility
 USER_AGENT = f"pipecat/{pipecat_version()}"
 
+# Re-export for backward compatibility
 __all__ = [
     "DeepgramFluxSTTService",
     "DeepgramFluxSTTSettings",
@@ -341,10 +341,8 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             self._user_is_speaking = False
             websocket = await self._websocket_connect(
                 f"{self._url}?{self._build_query_string()}",
-                additional_headers={
-                    "Authorization": f"Token {self._api_key}",
-                    "User-Agent": USER_AGENT,
-                },
+                additional_headers={"Authorization": f"Token {self._api_key}"},
+                user_agent_header=USER_AGENT,
             )
             self._websocket = websocket
 

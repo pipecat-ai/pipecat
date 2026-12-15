@@ -21,10 +21,10 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.utils.http import connection_limits
 from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 
-# Settings with no ``/v1/think`` request field. The endpoint rejects any field it
-# doesn't accept, so these are left out of the request.
 USER_AGENT = f"pipecat/{pipecat_version()}"
 
+# Settings with no ``/v1/think`` request field. The endpoint rejects any field it
+# doesn't accept, so these are left out of the request.
 _UNSUPPORTED_SETTINGS = (
     "frequency_penalty",
     "presence_penalty",
@@ -136,9 +136,9 @@ class DeepgramLLMService(OpenAILLMService):
                 event_hooks={"request": [_route_to_think]},
             ),
             default_headers={
+                "User-Agent": USER_AGENT,
                 **(default_headers or {}),
                 "Authorization": f"Token {api_key}",
-                "User-Agent": USER_AGENT,
             },
         )
 

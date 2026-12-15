@@ -268,12 +268,11 @@ class DeepgramTTSService(WebsocketTTSService):
 
             url = f"{self._base_url}/v1/speak?{'&'.join(params)}"
 
-            headers = {
-                "Authorization": f"Token {self._api_key}",
-                "User-Agent": USER_AGENT,
-            }
+            headers = {"Authorization": f"Token {self._api_key}"}
 
-            websocket = await self._websocket_connect(url, additional_headers=headers)
+            websocket = await self._websocket_connect(
+                url, additional_headers=headers, user_agent_header=USER_AGENT
+            )
             self._websocket = websocket
 
             # `response` is populated after the handshake completes (which it

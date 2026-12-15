@@ -31,10 +31,10 @@ from pipecat.services.tts_service import TextAggregationMode, TTSService
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.utils.tracing.service_decorators import traced_tts
 
-# `DeepgramFluxTTSSettings` is defined with the base but belongs to this
-# service's public API.
 USER_AGENT = f"pipecat/{pipecat_version()}"
 
+# `DeepgramFluxTTSSettings` is defined with the base but belongs to this
+# service's public API.
 __all__ = [
     "DeepgramFluxHttpTTSService",
     "DeepgramFluxTTSService",
@@ -187,12 +187,11 @@ class DeepgramFluxTTSService(DeepgramFluxTTSBase, WebsocketService):
 
             url = f"{self._url}?{self._build_query_string()}"
 
-            headers = {
-                "Authorization": f"Token {self._api_key}",
-                "User-Agent": USER_AGENT,
-            }
+            headers = {"Authorization": f"Token {self._api_key}"}
 
-            websocket = await self._websocket_connect(url, additional_headers=headers)
+            websocket = await self._websocket_connect(
+                url, additional_headers=headers, user_agent_header=USER_AGENT
+            )
             self._websocket = websocket
 
             # `response` is populated after the handshake completes (which it
