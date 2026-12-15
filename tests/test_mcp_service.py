@@ -107,7 +107,7 @@ class _FakeSession:
         server.initializes += 1
 
     async def list_tools(self):
-        return SimpleNamespace(tools=self._server.tools)
+        return SimpleNamespace(tools=self._server.tools, next_cursor=None)
 
     async def call_tool(self, name, arguments=None):
         server = self._server
@@ -225,6 +225,32 @@ class TestTools(MCPClientTestBase):
         for schema in tools_schema.standard_tools:
             self.assertIsNotNone(schema.handler)
         await client.close()
+
+    async def test_tools_follows_pagination_cursors(self):
+        pages = {
+            None: ([_tool("weather")], "next"),
+            "next": ([], "last"),
+            "last": ([_tool("news")], None),
+        }
+
+        async def list_tools(session, *, params=None):
+            tools, cursor = pages[params.cursor if params else None]
+            return SimpleNamespace(tools=tools, next_cursor=cursor)
+
+        client, _ = self._make_client([])
+        with patch.object(_FakeSession, "list_tools", list_tools):
+            async with client:
+                schemas = (await client.tools()).standard_tools
+        self.assertEqual([schema.name for schema in schemas], ["weather", "news"])
+        self.assertIsNotNone(schemas[-1].handler)
+
+    async def test_tools_rejects_repeated_cursor(self):
+        client, _ = self._make_client([])
+        page = SimpleNamespace(tools=[], next_cursor="same")
+        with patch.object(_FakeSession, "list_tools", return_value=page):
+            async with client:
+                with self.assertRaisesRegex(RuntimeError, "repeated tools/list cursor"):
+                    await client.tools()
 
     async def test_tools_reads_the_schema(self):
         client, _ = self._make_client(

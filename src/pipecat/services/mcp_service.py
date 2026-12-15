@@ -32,7 +32,7 @@ try:
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.exceptions import MCPError
-    from mcp.types import CONNECTION_CLOSED, TextContent
+    from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams, TextContent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use an MCP client, you need to `uv add "pipecat-ai[mcp]"`.')
@@ -704,12 +704,22 @@ class MCPClient(BaseObject):
                 await self._close_locked()
 
     async def _list_tools_helper(self, session, attach_handlers: bool = False):
-        available_tools = await session.list_tools()
+        page = await session.list_tools()
+        available_tools = list(page.tools)
+        seen_cursors = set()
+        while page.next_cursor is not None:
+            cursor = page.next_cursor
+            if cursor in seen_cursors:
+                raise RuntimeError("MCP server returned a repeated tools/list cursor")
+            seen_cursors.add(cursor)
+            page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+            available_tools.extend(page.tools)
+
         tool_schemas: list[FunctionSchema] = []
 
-        logger.debug(f"Found {len(available_tools.tools)} available tools")
+        logger.debug(f"Found {len(available_tools)} available tools")
 
-        available_names = {tool.name for tool in available_tools.tools}
+        available_names = {tool.name for tool in available_tools}
         unknown = [name for name in self._tools_arguments if name not in available_names]
         if unknown:
             logger.warning(
@@ -717,7 +727,7 @@ class MCPClient(BaseObject):
                 f"advertise: {', '.join(unknown)}"
             )
 
-        for tool in available_tools.tools:
+        for tool in available_tools:
             tool_name = tool.name
 
             # Apply tools filter if configured
