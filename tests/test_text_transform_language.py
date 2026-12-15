@@ -91,6 +91,17 @@ async def test_a_transform_with_an_unrelated_third_argument_is_not_given_the_lan
     assert await apply_text_transform(suffix, "hi", "*", Language.ES) == "hi!"
 
 
+@pytest.mark.asyncio
+async def test_a_transform_that_cant_be_hashed_is_still_called():
+    class Tag:
+        __hash__ = None  # type: ignore[assignment]
+
+        async def __call__(self, text, text_type, language):
+            return f"{text} [{language}]"
+
+    assert await apply_text_transform(Tag(), "hi", "*", Language.ES) == "hi [es]"
+
+
 def test_a_region_uses_its_own_entry_or_its_base_languages():
     table = {Language.ES: "es", Language.ES_MX: "mx"}
 

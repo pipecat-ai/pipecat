@@ -7,6 +7,7 @@
 """The text transform callable shared by STT and TTS services and the LLM text processor."""
 
 import inspect
+import weakref
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import TypeVar
 
@@ -36,12 +37,26 @@ rewrites what the user said before anything else sees it, observers included.
 T = TypeVar("T")
 
 
+# Whether each transform takes a ``language`` argument, decided once per transform.
+_accepts_language_cache: "weakref.WeakKeyDictionary[Callable, bool]" = weakref.WeakKeyDictionary()
+
+
 def _accepts_language(transform: TextTransform) -> bool:
     try:
+        return _accepts_language_cache[transform]
+    except (KeyError, TypeError):
+        pass
+    try:
         inspect.signature(transform).bind("", "", language=None)
+        accepts = True
     except (TypeError, ValueError):
-        return False
-    return True
+        accepts = False
+    try:
+        _accepts_language_cache[transform] = accepts
+    except TypeError:
+        # A transform that can't be weakly referenced or hashed is checked each time.
+        pass
+    return accepts
 
 
 async def apply_text_transform(
