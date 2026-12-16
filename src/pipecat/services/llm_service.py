@@ -2015,6 +2015,12 @@ class LLMService(AIService, Generic[TAdapter]):
         self._explicitly_unregistered_function_names.add(wrapper.name)
         # Note: no need to remove start callback here, as direct functions don't support start callbacks.
 
+    def validate_function_registration(self, function_name: str, handler: Any) -> None:
+        """Raise if registering a named handler would replace a different handler."""
+        existing = self._functions.get(function_name)
+        if existing is not None and self._advertised_handler_changed(existing, handler):
+            raise ValueError(f"Tool {function_name!r} already has a different registered handler")
+
     def has_function(self, function_name: str):
         """Check if a function handler is registered.
 

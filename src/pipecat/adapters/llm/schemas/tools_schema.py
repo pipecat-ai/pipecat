@@ -58,7 +58,6 @@ class ToolsSchema:
         def _map_standard_tools(tools):
             schemas = []
             direct_functions = []
-            names = set()
             for tool in tools:
                 if isinstance(tool, FunctionSchema):
                     schema = tool
@@ -68,14 +67,20 @@ class ToolsSchema:
                     direct_functions.append(wrapper)
                 else:
                     raise TypeError(f"Unsupported tool type: {type(tool)}")
-                if schema.name in names:
-                    raise ValueError(f"Duplicate standard tool name: {schema.name!r}")
-                names.add(schema.name)
                 schemas.append(schema)
             return schemas, direct_functions
 
         self._standard_tools, self._direct_functions = _map_standard_tools(standard_tools)
         self._custom_tools = custom_tools
+        self.validate_tool_names()
+
+    def validate_tool_names(self) -> None:
+        """Reject duplicate names, including those added to the mutable standard tools list."""
+        names = set()
+        for schema in self._standard_tools:
+            if schema.name in names:
+                raise ValueError(f"Duplicate standard tool name: {schema.name!r}")
+            names.add(schema.name)
 
     @property
     def standard_tools(self) -> list[FunctionSchema]:

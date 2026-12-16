@@ -476,8 +476,10 @@ class MCPClient(BaseObject):
 
             context = LLMContext(messages=[...], tools=await mcp.tools())
 
-        The connection is closed automatically at pipeline teardown; call
-        :meth:`close` only to release it earlier.
+        Discovery closes a connection it opened if listing fails. Once handlers
+        are registered, the LLM service closes the connection at teardown.
+        Use ``async with client:`` around setup and execution to also cover
+        failures between discovery and registration.
 
         Returns:
             A ToolsSchema containing the available tools with handlers attached.
@@ -488,7 +490,22 @@ class MCPClient(BaseObject):
                 10,000 tools, including tools excluded by the filter.
             ValueError: Multiple selected tools have the same name.
         """
-        session = await self._open_session(as_owner=True)
+        # Keep first discovery atomic with respect to start() and close(): a
+        # failed attempt must never close a session another owner has acquired.
+        async with self._lifecycle_lock:
+            if not self._session_requested:
+                try:
+                    await self._start_locked()
+                    tools = await self._list_tools_helper(
+                        self._get_active_session(), attach_handlers=True
+                    )
+                except BaseException:
+                    await self._close_locked()
+                    raise
+                self._session_requested = True
+                return tools
+            await self._start_locked()
+            session = self._get_active_session()
         return await self._list_tools_helper(session, attach_handlers=True)
 
     @deprecated(
@@ -513,8 +530,7 @@ class MCPClient(BaseObject):
         """
         session = self._get_active_session()
         tools_schema = await self._list_tools_helper(session)
-        for function_schema in tools_schema.standard_tools:
-            llm.register_function(function_schema.name, self._tool_wrapper_with_cleanup)
+        self._register_tools_schema(tools_schema, llm)
         return tools_schema
 
     def _get_active_session(self) -> ClientSession:
@@ -561,6 +577,17 @@ class MCPClient(BaseObject):
             tools_schema: The ToolsSchema to register with the LLM service.
             llm: The Pipecat LLM service to register tools with.
         """
+        self._register_tools_schema(tools_schema, llm)
+
+    def _register_tools_schema(self, tools_schema: ToolsSchema, llm: LLMService | LLMSwitcher):
+        """Check all names on every target before registering any part of the set."""
+        tools_schema.validate_tool_names()
+        targets = llm.llms if isinstance(llm, LLMSwitcher) else [llm]
+        for schema in tools_schema.standard_tools:
+            if schema.handler is not None and schema.handler is not self._tool_wrapper_with_cleanup:
+                raise ValueError(f"Tool {schema.name!r} belongs to a different handler")
+            for target in targets:
+                target.validate_function_registration(schema.name, self._tool_wrapper_with_cleanup)
         for function_schema in tools_schema.standard_tools:
             llm.register_function(function_schema.name, self._tool_wrapper_with_cleanup)
 

@@ -668,6 +668,8 @@ class LLMContext:
                 # Already-formatted, provider-native tools; pass through unchanged.
                 return tools
             tools = ToolsSchema(standard_tools=tools)
+        elif isinstance(tools, ToolsSchema):
+            tools.validate_tool_names()
         if isinstance(tools, ToolsSchema):
             if not tools.standard_tools and not tools.custom_tools:
                 return NOT_GIVEN
