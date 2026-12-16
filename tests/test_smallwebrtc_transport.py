@@ -54,6 +54,7 @@ from pipecat.frames.frames import OutputTransportMessageUrgentFrame  # noqa: E40
 from pipecat.transports.base_transport import TransportParams  # noqa: E402
 from pipecat.transports.smallwebrtc.connection import (  # noqa: E402
     SmallWebRTCConnection,
+    SmallWebRTCTrack,
 )
 from pipecat.transports.smallwebrtc.transport import (  # noqa: E402
     CAM_VIDEO_SOURCE,
@@ -410,51 +411,16 @@ class TestScreenShareDelivery(unittest.IsolatedAsyncioTestCase):
             await client.close()
 
 
-class TestVideoJitterBuffer(unittest.IsolatedAsyncioTestCase):
-    """The screen share receiver assembles frames larger than aiortc's default buffer."""
+class TestDeprecatedJitterBufferCapacity(unittest.TestCase):
+    def test_jitter_buffer_capacity_warns(self):
+        with self.assertWarnsRegex(DeprecationWarning, "jitter_buffer_capacity"):
+            SmallWebRTCTrack(MagicMock(), jitter_buffer_capacity=512)
 
-    def _connection(self):
-        receivers = []
-        for kind in ("audio", "video", "video"):
-            receiver = MagicMock()
-            receiver.track.kind = kind
-            receiver._RTCRtpReceiver__jitter_buffer = default_buffer = object()
-            receivers.append((receiver, default_buffer))
-        connection = SmallWebRTCConnection()
-        connection._pc = MagicMock()
-        connection._pc.getTransceivers.return_value = [
-            MagicMock(receiver=receiver) for receiver, _ in receivers
-        ]
-        return connection, receivers
+    def test_screen_video_jitter_buffer_capacity_warns(self):
+        from pipecat.transports.smallwebrtc import connection
 
-    async def test_screen_share_frame_of_many_packets_is_assembled(self):
-        from aiortc.rtp import RtpPacket
-
-        connection, receivers = self._connection()
-        connection.screen_video_input_track()
-        jitter_buffer = receivers[2][0]._RTCRtpReceiver__jitter_buffer
-
-        # A keyframe of 300 packets, then the first packet of the next frame,
-        # which completes it.
-        frame = None
-        for seq in range(301):
-            packet = RtpPacket(
-                payload_type=96, sequence_number=seq, timestamp=0 if seq < 300 else 3000
-            )
-            packet._data = b"x"
-            pli, assembled = jitter_buffer.add(packet)
-            self.assertFalse(pli)
-            frame = assembled or frame
-
-        self.assertIsNotNone(frame)
-        self.assertEqual(len(frame.data), 300)
-
-    async def test_camera_keeps_the_default_buffer(self):
-        connection, receivers = self._connection()
-        connection.video_input_track()
-
-        receiver, default_buffer = receivers[1]
-        self.assertIs(receiver._RTCRtpReceiver__jitter_buffer, default_buffer)
+        with self.assertWarnsRegex(DeprecationWarning, "SCREEN_VIDEO_JITTER_BUFFER_CAPACITY"):
+            self.assertEqual(connection.SCREEN_VIDEO_JITTER_BUFFER_CAPACITY, 512)
 
 
 class TestTrackStatus(unittest.IsolatedAsyncioTestCase):
@@ -515,6 +481,74 @@ class TestDroppedOutputTrack(unittest.IsolatedAsyncioTestCase):
         await self.client._handle_client_closed()
 
         self.assertTrue(self.write.done())
+
+
+class TestRestartPeerConnection(unittest.IsolatedAsyncioTestCase):
+    """A `restart_pc` reconnect moves the media to a new peer connection for the same client."""
+
+    async def test_restart_pc_keeps_the_client_connected(self):
+        from aiortc import RTCSessionDescription
+        from aiortc.mediastreams import AudioStreamTrack
+
+        connected = AsyncMock()
+        disconnected = AsyncMock()
+        connection = SmallWebRTCConnection()
+        client = SmallWebRTCClient(
+            connection,
+            SmallWebRTCCallbacks(
+                on_app_message=_noop,
+                on_client_connected=connected,
+                on_client_disconnected=disconnected,
+                on_track_status=_noop,
+            ),
+        )
+        peers = []
+
+        async def offer(restart_pc=False):
+            peer, _screen = _browser_like_client()
+            peer.getTransceivers()[0].sender.replaceTrack(AudioStreamTrack())
+            peers.append(peer)
+            await peer.setLocalDescription(await peer.createOffer())
+            sdp, sdp_type = peer.localDescription.sdp, peer.localDescription.type
+            if restart_pc:
+                await connection.renegotiate(sdp=sdp, type=sdp_type, restart_pc=True)
+            else:
+                await connection.initialize(sdp=sdp, type=sdp_type)
+            answer = connection.get_answer()
+            await peer.setRemoteDescription(
+                RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
+            )
+
+        async def read_audio_frame():
+            async for frame in client.read_audio_frame():
+                return frame
+
+        try:
+            await offer()
+            params = TransportParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                audio_in_sample_rate=16000,
+                audio_out_sample_rate=16000,
+            )
+            await client.setup(params, MagicMock())
+            await client.connect()
+            self.assertIsNotNone(await asyncio.wait_for(read_audio_frame(), 10))
+
+            await offer(restart_pc=True)
+            await peers[0].close()
+
+            self.assertIsNotNone(await asyncio.wait_for(read_audio_frame(), 10))
+            self.assertIsNotNone(client._audio_output_track)
+            self.assertIs(
+                connection.pc.getTransceivers()[0].sender.track, client._audio_output_track
+            )
+            self.assertEqual(connected.await_count, 1)
+            disconnected.assert_not_awaited()
+        finally:
+            await connection.disconnect()
+            for peer in peers:
+                await peer.close()
 
 
 class TestSmallWebRTCTransportNames(unittest.TestCase):

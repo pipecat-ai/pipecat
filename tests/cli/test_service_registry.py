@@ -91,13 +91,16 @@ class TestServiceLoader:
 
         assert stt_config is not None
         assert tts_config is not None
-        assert 'endpoint_name=os.getenv("NVIDIA_SAGEMAKER_STT_ENDPOINT_NAME")' in stt_config
-        assert 'endpoint_name=os.getenv("NVIDIA_SAGEMAKER_TTS_ENDPOINT_NAME")' in tts_config
+        assert 'endpoint_name=os.environ["NVIDIA_SAGEMAKER_STT_ENDPOINT_NAME"]' in stt_config
+        assert 'endpoint_name=os.environ["NVIDIA_SAGEMAKER_TTS_ENDPOINT_NAME"]' in tts_config
         assert 'region=os.getenv("AWS_REGION")' in stt_config
         assert 'region=os.getenv("AWS_REGION")' in tts_config
         assert "NVIDIA_SAGEMAKER_STT_REGION" not in stt_config
         assert "NVIDIA_SAGEMAKER_TTS_REGION" not in tts_config
-        assert 'voice=os.getenv("NVIDIA_SAGEMAKER_TTS_VOICE_ID")' in tts_config
+        assert (
+            'voice=os.getenv("NVIDIA_SAGEMAKER_TTS_VOICE_ID") or "Magpie-Multilingual.EN-US.Aria"'
+            in tts_config
+        )
 
     def test_get_service_import(self):
         """Test retrieving service imports."""
@@ -119,18 +122,10 @@ class TestServiceLoader:
         assert transport is not None
         assert transport.package == "pipecat-ai[websocket]"
 
-    def test_websocket_transport_imports(self):
-        """WebSocket transport imports the params + Protobuf serializer.
-
-        Bots build the transport via create_transport(), so only the params class
-        (and the serializer the factory sets) are imported — not the transport class
-        or the runner-args type.
-        """
-        imports = ServiceLoader.get_service_import("websocket")
-        assert imports is not None
-        joined = "\n".join(imports)
-        assert "FastAPIWebsocketParams" in joined
-        assert "ProtobufFrameSerializer" in joined
+    def test_create_transport_transports_import_nothing(self):
+        """Transports built by create_transport() need no imports in the bot."""
+        for value in ("daily", "livekit", "smallwebrtc", "websocket", "telnyx", "plivo"):
+            assert not ServiceLoader.get_service_import(value)
 
     @pytest.mark.parametrize(
         "service",
@@ -337,9 +332,9 @@ class TestServiceLoader:
 class TestTransportImportBranching:
     """Test the dial-out / SIP branching in get_imports_for_services.
 
-    Most transports build via create_transport() and queue an LLMRunFrame on
-    connect. Dial-out and Twilio+Daily SIP keep a bespoke hand-built transport,
-    and dial-out additionally waits for the callee instead of kicking off the LLM.
+    Every bot imports create_transport(): Daily PSTN dial-out builds its production
+    transport by hand but uses it for local runs. Dial-out bots also wait for the
+    callee instead of kicking off the LLM.
     """
 
     BASE = {"stt": "deepgram_stt", "llm": "openai_llm", "tts": "cartesia_tts"}
@@ -349,32 +344,26 @@ class TestTransportImportBranching:
         return "\n".join(ServiceLoader.get_imports_for_services(services, {}, "web"))
 
     @pytest.mark.parametrize(
-        "transport,expects_create_transport",
+        "transport",
         [
-            ("daily", True),
-            ("daily_pstn_dialin", True),  # dial-in is collapsed onto create_transport
-            ("daily_pstn_dialout", False),  # bespoke hand-built transport
-            ("twilio_daily_sip_dialin", False),
-            ("twilio_daily_sip_dialout", False),
+            "daily",
+            "daily_pstn_dialin",
+            "daily_pstn_dialout",
+            "sip_dialin",
+            "sip_dialout",
         ],
     )
-    def test_create_transport_import_branch(self, transport, expects_create_transport):
-        imports = self._imports(transport)
-        # create_transport is imported as a bare symbol; check the import line.
-        has_import = any(
-            line.strip().endswith("create_transport") or "import create_transport" in line
-            for line in imports.splitlines()
-        )
-        assert has_import is expects_create_transport
+    def test_create_transport_imported(self, transport):
+        assert "from pipecat.runner.utils import create_transport" in self._imports(transport)
 
     @pytest.mark.parametrize(
         "transport,expects_llm_run_frame",
         [
             ("daily", True),
             ("daily_pstn_dialin", True),
-            ("twilio_daily_sip_dialin", True),  # dial-in still kicks off the LLM
+            ("sip_dialin", True),  # dial-in still kicks off the LLM
             ("daily_pstn_dialout", False),  # dial-out waits for the callee
-            ("twilio_daily_sip_dialout", False),
+            ("sip_dialout", False),
         ],
     )
     def test_llm_run_frame_import_branch(self, transport, expects_llm_run_frame):
@@ -417,3 +406,44 @@ class TestEnvExampleCoverage:
 
         missing = env_vars - present
         assert not missing, f"{service.value} reads {sorted(missing)} but .env.example lacks them"
+
+
+class TestGeneratedServiceCode:
+    """Every offered service's generated bot.py must assign a call to the service's class."""
+
+    _SLOTS = [
+        ("stt_service", "stt", ServiceRegistry.STT_SERVICES),
+        ("llm_service", "llm", ServiceRegistry.LLM_SERVICES),
+        ("tts_service", "tts", ServiceRegistry.TTS_SERVICES),
+        ("realtime_service", "llm", ServiceRegistry.REALTIME_SERVICES),
+        ("video_service", "video", ServiceRegistry.VIDEO_SERVICES),
+    ]
+
+    @pytest.mark.parametrize(
+        "slot,var,service",
+        [(slot, var, service) for slot, var, services in _SLOTS for service in services],
+        ids=lambda x: x if isinstance(x, str) else x.value,
+    )
+    def test_bot_assigns_service_instance(self, slot, var, service, tmp_path):
+        import ast
+
+        from pipecat.cli.generators.project import ProjectGenerator
+        from pipecat.cli.prompts.questions import ProjectConfig
+
+        mode = "realtime" if slot == "realtime_service" else "cascade"
+        config = ProjectConfig(
+            project_name="test", bot_type="web", mode=mode, **{slot: service.value}
+        )
+        ProjectGenerator(config)._generate_bot_file(tmp_path)
+        tree = ast.parse((tmp_path / "bot.py").read_text())
+
+        values = [
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and [ast.unparse(t) for t in node.targets] == [var]
+        ]
+        assert len(values) == 1, f"expected one `{var} = ...`, found {len(values)}"
+        call = values[0]
+        assert isinstance(call, ast.Call) and ast.unparse(call.func) in service.class_name, (
+            f"`{var}` is not assigned a call to {service.class_name}"
+        )

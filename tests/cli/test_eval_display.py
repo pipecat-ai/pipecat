@@ -174,6 +174,18 @@ class TestScenarioRuns(unittest.TestCase):
         self.assertEqual(runs[0].status, "done")
         self.assertIn("failed to load", runs[0].error or "")
 
+    def test_a_file_that_is_not_valid_yaml_is_one_failed_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = Path(tmp) / "broken.yaml"
+            broken.write_text("name: broken\nscenarios: [\n")
+
+            result = CliRunner().invoke(
+                eval_app, ["run", str(broken), "--bot-url", "ws://localhost:0"]
+            )
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("failed to load", result.output)
+
 
 def _simulation_run(
     succeeded: bool | None,

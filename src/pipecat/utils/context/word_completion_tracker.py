@@ -115,8 +115,8 @@ class WordCompletionTracker:
         self._overflow_word: str | None = None  # the next frame's share
         self._llm_consumed: str | None = None  # LLM text the word stands for
 
-        # Set by _force_complete. The map is never advanced there, so its own
-        # is_complete would keep saying False; this flag is the answer instead.
+        # Set by take_remaining_as_spoken. The map is never advanced there, so its
+        # own is_complete would keep saying False; this flag is the answer instead.
         self._force_completed = False
 
         self._segment_map = TextSegmentMap(
@@ -187,6 +187,11 @@ class WordCompletionTracker:
             head = self._segment_map.last_leading_duplicate if self._llm_text is not None else 0
             tail = len(word) - len(overflow) if overflow else len(word)
             self._frame_word = word[head:tail]
+            if not word[:1].isspace():
+                # Kept for callers that put no space before the word themselves
+                # (``strip=False``), so the word brings the one the text has.
+                spacing = spoken[: len(spoken) - len(spoken.lstrip())]
+                self._frame_word = spacing + self._frame_word
         self._overflow_word = overflow
 
         self._user_facing_pos = self._segment_map.user_facing_pos
@@ -220,13 +225,7 @@ class WordCompletionTracker:
             Always True -- the frame is finished.
         """
         self._frame_word = self._tts_text[self._segment_map.raw_pos :]
-        self._user_facing_pos = len(self._user_facing_text)
-        if self._llm_text is not None:
-            # Everything no word has recorded yet is this frame's, tags included.
-            self._llm_consumed = self._llm_text[self._llm_pos :]
-            self._llm_pos = len(self._llm_text)
-            self._llm_spoken_pos = len(self._llm_text)
-        self._force_completed = True
+        self.take_remaining_as_spoken()
         self._overflow_word = word
         return True
 
@@ -234,11 +233,16 @@ class WordCompletionTracker:
         """Move the cursors to the end, for a caller that emits the remainder itself.
 
         The accumulated and remaining views then agree with the text that went out.
+        The frame is force-completed, and :meth:`get_llm_consumed` returns the LLM
+        text from the attributed cursor on, so a mark a word already took is not
+        recorded twice.
         """
         self._user_facing_pos = len(self._user_facing_text)
         if self._llm_text is not None:
+            self._llm_consumed = self._llm_text[self._llm_pos :]
             self._llm_pos = len(self._llm_text)
             self._llm_spoken_pos = len(self._llm_text)
+        self._force_completed = True
 
     def _record_llm_span(self, word: str, llm_pos_before: int, spoken_before: int) -> None:
         """Record which part of ``llm_text`` the word just added stands for.
@@ -311,8 +315,8 @@ class WordCompletionTracker:
 
         - **One step inside a rewritten span.** ``"$42.50"`` is spoken as five
           words, none of which the transcript should contain; the word that
-          finishes the span, or force-completes the frame, carries ``"$42.50"``
-          for all of them.
+          finishes the span carries ``"$42.50"`` for all of them, as does the
+          remainder of a frame force-completed partway through it.
         - **A word with no span of its own.** A provider reporting ``","`` on
           its own, after ``"Yeah"`` took the comma into its span, has nothing
           left to record. The context falls back to the spoken text when a word
@@ -327,7 +331,7 @@ class WordCompletionTracker:
             self._llm_text is not None and not (self._llm_consumed or "").strip()
         )
 
-    def get_word_for_frame(self) -> str | None:
+    def get_word_for_frame(self, strip: bool = True) -> str | None:
         """Return this frame's share of the last word -- the text to emit for it.
 
         Usually the whole word. A word straddling the boundary gives up its tail
@@ -336,8 +340,14 @@ class WordCompletionTracker:
         provider never sent brings along the text it passed over, and after a
         force-complete this is the frame's unspoken remainder instead -- either
         way, nothing is missing from the turn.
+
+        Args:
+            strip: Whether to trim surrounding whitespace. Pass False for words
+                that carry their own spacing (``includes_inter_frame_spaces``):
+                nothing downstream puts a space before them, so the word brings
+                the one the text has (``"ค่ะ"`` then ``" คุณ"``).
         """
-        return self._frame_word.strip() if self._frame_word else self._frame_word
+        return self._word_span(self._frame_word, strip)
 
     def get_overflow_word(self) -> str | None:
         """Return the part of the last word that belongs to the *next* frame.
@@ -348,7 +358,7 @@ class WordCompletionTracker:
         """
         return self._overflow_word.strip() if self._overflow_word else self._overflow_word
 
-    def get_llm_consumed(self) -> str | None:
+    def get_llm_consumed(self, strip: bool = True) -> str | None:
         """Return the LLM's own text that the last word stands for.
 
         This is what the conversation context records, so it keeps the tags and
@@ -358,10 +368,20 @@ class WordCompletionTracker:
         None when there is nothing to attribute: no ``llm_text`` was given, the
         word is mid-rewrite, or ``llm_text`` is already exhausted (a trailing
         emoji it never carried).
+
+        Args:
+            strip: Whether to trim surrounding whitespace. Pass False to keep the
+                leading space, as :meth:`get_word_for_frame` does.
         """
-        if not self._llm_consumed:
+        if not (self._llm_consumed or "").strip():
             return None
-        return self._llm_consumed.strip() or None
+        return self._word_span(self._llm_consumed, strip)
+
+    def _word_span(self, text: str | None, strip: bool) -> str | None:
+        """Return *text* trimmed, or as written when *strip* is False."""
+        if not text or not strip:
+            return text
+        return text.strip()
 
     def get_accumulated_user_facing_text(self) -> str:
         """Return the part of the frame spoken so far, as the user sees it.
@@ -414,29 +434,24 @@ class WordCompletionTracker:
         remaining = self._tts_text[self._segment_map.raw_pos :]
         return remaining.strip() if strip else remaining
 
-    def get_remaining_llm_text(self) -> str | None:
+    def get_remaining_llm_text(self, strip: bool = True) -> str | None:
         """Return what this frame still has left to speak, as the LLM wrote it.
 
         The companion to :meth:`get_remaining_tts_text` when ending a frame
-        early: that supplies the text to emit, this the text it is checked
-        against. None without an ``llm_text``, or when nothing is left.
+        early: that supplies the text to emit, this the text left to say (what
+        is recorded comes from :meth:`take_remaining_as_spoken`). None without
+        an ``llm_text``, or when nothing but whitespace is left.
+
+        Args:
+            strip: Whether to trim surrounding whitespace. Pass False to keep the
+                leading space, as :meth:`get_remaining_tts_text` does.
         """
         if self._llm_text is None:
             return None
-        remaining = self._llm_text[self._llm_spoken_pos :].strip()
-        return remaining if remaining else None
-
-    def get_unattributed_llm_text(self) -> str | None:
-        """Return the LLM text no word has recorded yet.
-
-        The text to record when ending a frame early. Unlike
-        :meth:`get_remaining_llm_text`, it leaves out a mark an earlier word
-        already recorded. None without an ``llm_text``, or when nothing is left.
-        """
-        if self._llm_text is None:
+        remaining = self._llm_text[self._llm_spoken_pos :]
+        if not remaining.strip():
             return None
-        remaining = self._llm_text[self._llm_pos :].strip()
-        return remaining if remaining else None
+        return remaining.strip() if strip else remaining
 
     @property
     def is_complete(self) -> bool:

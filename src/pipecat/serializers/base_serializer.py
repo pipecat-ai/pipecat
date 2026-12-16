@@ -6,6 +6,7 @@
 
 """Frame serialization interfaces for Pipecat."""
 
+import functools
 from abc import abstractmethod
 from typing import Any
 
@@ -70,7 +71,7 @@ class FrameSerializer(BaseObject):
                 warn_deprecated(
                     "`FrameSerializer.InputParams.resampler_clear_after_secs` is deprecated "
                     "since 1.16.0 and will be removed in 2.0.0. No replacement.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
@@ -89,6 +90,11 @@ class FrameSerializer(BaseObject):
         self._input_resampler = create_stream_resampler()
         self._output_resampler = create_stream_resampler()
         self._output_resampler_rate = 0
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls._return_lists("serialize", "str | bytes | None", "list[str | bytes]")
+        cls._return_lists("deserialize", "Frame | None", "list[Frame]")
 
     @property
     def audio_in_sample_rate(self) -> int | None:
@@ -130,28 +136,41 @@ class FrameSerializer(BaseObject):
         self._sample_rate = setup.audio_in_sample_rate
 
     @abstractmethod
-    async def serialize(self, frame: Frame) -> str | bytes | None:
-        """Convert a frame to its serialized representation.
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
+        """Convert a frame to the payloads to send for it.
+
+        The output transport hands over every frame it writes, and the
+        ``EndFrame``, ``CancelFrame`` and ``InterruptionFrame`` it acts on, so
+        most frames have nothing to send.
+
+        A single string or bytes, or None, is still taken as a one-item or
+        empty list, with a deprecation warning, until 2.0.0.
 
         Args:
             frame: The frame to serialize.
 
         Returns:
-            Serialized frame data as string or bytes, or None when there is
-            nothing to send for this frame: it isn't handled, or the serializer
-            is buffering it and will emit it on a later call.
+            The payloads to send, in order: empty when there is nothing to send
+            for this frame (it isn't handled, or the serializer is buffering it
+            and will emit it on a later call), several when the frame becomes
+            several messages.
         """
         pass
 
     @abstractmethod
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        """Convert serialized data back to a frame object.
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        """Convert a received message to the frames it carries.
+
+        A single frame, or None, is still taken as a one-item or empty list,
+        with a deprecation warning, until 2.0.0.
 
         Args:
-            data: Serialized frame data as string or bytes.
+            data: The message, as string or bytes.
 
         Returns:
-            Reconstructed Frame object, or None if deserialization fails.
+            The frames to push, in order: empty when the message carries none
+            (it isn't handled, can't be parsed, or the serializer is waiting
+            for more of it), several when it carries several.
         """
         pass
 
@@ -177,3 +196,29 @@ class FrameSerializer(BaseObject):
     async def _reset_audio_out(self):
         """Discard the outgoing audio still in the resampler, such as after an interruption."""
         await self._output_resampler.reset()
+
+    @classmethod
+    def _return_lists(cls, name: str, single: str, many: str):
+        """Wrap the class's own `name` method so a single result or None becomes a list."""
+        method = cls.__dict__.get(name)
+        if method is None:
+            return
+
+        warned = False
+
+        @functools.wraps(method)
+        async def method_returning_list(self, arg):
+            nonlocal warned
+            result = await method(self, arg)
+            if isinstance(result, list):
+                return result
+            if not warned:
+                warned = True
+                warn_deprecated(
+                    f"`{cls.__name__}.{name}() -> {single}` is deprecated since 1.19.0 and will "
+                    f"be removed in 2.0.0. Use `{name}() -> {many}` instead.",
+                    stacklevel=2,
+                )
+            return [result] if result else []
+
+        setattr(cls, name, method_returning_list)

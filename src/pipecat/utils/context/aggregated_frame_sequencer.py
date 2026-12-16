@@ -21,7 +21,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
 from pipecat.utils.string import match_endofsentence
-from pipecat.utils.text.markup_utils import strip_complete_markup
+from pipecat.utils.text.alnum_utils import alnum_only
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 
 
@@ -564,8 +564,11 @@ class AggregatedFrameSequencer:
             active.includes_inter_frame_spaces if active else False
         )
 
-        frame_text = active.tracker.get_word_for_frame() if (active and active.tracker) else word
-        raw_text = active.tracker.get_llm_consumed() if (active and active.tracker) else None
+        strip = not slot_ifs
+        frame_text = (
+            active.tracker.get_word_for_frame(strip) if (active and active.tracker) else word
+        )
+        raw_text = active.tracker.get_llm_consumed(strip) if (active and active.tracker) else None
         suppress = active.tracker.suppress_in_context() if (active and active.tracker) else False
         emit_context_id = active.context_id if active else context_id
 
@@ -685,32 +688,30 @@ class AggregatedFrameSequencer:
         for slot in self._slots:
             if slot.spoken and not slot.complete and slot.context_id == context_id:
                 if slot.tracker:
-                    remaining_text = slot.tracker.get_remaining_tts_text()
-                    raw_remaining = slot.tracker.get_remaining_llm_text()
-                    # The words left, not the markup the service was sent for its
-                    # tags, are what the LLM's text has to hold, read without its
-                    # own tags.
-                    remaining_words = " ".join(strip_complete_markup(remaining_text).split())
-                    llm_words = raw_remaining or ""
+                    # Words that carry their own spacing get no space put before
+                    # them, so the rest of the text brings the one it starts with.
+                    strip = not slot.includes_inter_frame_spaces
+                    remaining_text = slot.tracker.get_remaining_tts_text(strip=strip).rstrip()
+                    shown_text = slot.tracker.get_remaining_user_facing_text(strip=strip).rstrip()
+                    llm_words = slot.tracker.get_remaining_llm_text() or ""
+                    slot.tracker.take_remaining_as_spoken()
+                    raw_remaining = slot.tracker.get_llm_consumed(strip)
+                    if raw_remaining is not None:
+                        raw_remaining = raw_remaining.rstrip()
+                    if not remaining_text.strip():
+                        remaining_text = ""
+                    # The shown text has no TTS markup or rewrites, so the LLM's must
+                    # hold it, compared by letters and digits to ignore spacing and tags.
                     if self.llm_markup:
                         llm_words = self.llm_markup.sub("", llm_words)
-                    llm_words = " ".join(llm_words.split())
-                    # A text transform may have rewritten those words, so the words
-                    # left in the user-facing text count as well.
-                    user_facing_words = " ".join(
-                        strip_complete_markup(slot.tracker.get_remaining_user_facing_text()).split()
-                    )
-                    if (
-                        raw_remaining
-                        and remaining_words
-                        and remaining_words not in llm_words
-                        and user_facing_words not in llm_words
-                    ):
+                    if raw_remaining and alnum_only(shown_text) not in alnum_only(llm_words):
                         logger.warning(
-                            f"{self._name} force-complete: raw_remaining {repr(raw_remaining)} "
-                            f"does not contain remaining_text {repr(remaining_text)}, discarding"
+                            f"{self._name} force-complete: LLM text {repr(llm_words)} "
+                            f"does not contain shown text {repr(shown_text)}, "
+                            "recording the shown text"
                         )
-                        raw_remaining = None
+                        # The frame's own text can hold the TTS's markup.
+                        raw_remaining = shown_text if shown_text != remaining_text else None
                     if remaining_text and not emit_remaining:
                         logger.warning(
                             f"{self._name} context {context_id} produced no audio, "
@@ -729,15 +730,11 @@ class AggregatedFrameSequencer:
                                 last_word_pts,
                                 slot.context_id,
                                 segment_id=slot.frame.id,
-                                raw_text=slot.tracker.get_unattributed_llm_text()
-                                if raw_remaining
-                                else None,
+                                suppress_in_context=slot.tracker.suppress_in_context(),
+                                raw_text=raw_remaining,
                                 includes_inter_frame_spaces=slot.includes_inter_frame_spaces,
                             )
                         )
-                        # That frame carries the rest of the text, so the progress view
-                        # has to reach the end alongside it.
-                        slot.tracker.take_remaining_as_spoken()
                         frames.append(self._build_progress_frame(slot, last_word_pts))
                 slot.complete = True
         frames.extend(self.flush(last_word_pts=last_word_pts))

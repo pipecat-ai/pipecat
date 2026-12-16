@@ -6,17 +6,30 @@
 
 """Unit tests for LLMSwitcher."""
 
+import asyncio
 import unittest
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
-from pipecat.frames.frames import Frame, LLMUpdateSettingsFrame
+from pipecat.frames.frames import (
+    Frame,
+    InterruptionFrame,
+    LLMContextFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    LLMUpdateSettingsFrame,
+    ManuallySwitchServiceFrame,
+    TextFrame,
+)
 from pipecat.pipeline.llm_switcher import LLMSwitcher
+from pipecat.pipeline.service_switcher import ServiceSwitcherStrategyFailover
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 from pipecat.services.settings import LLMSettings
-from pipecat.tests.utils import run_test
-from pipecat.turns.user_turn_completion_mixin import UserTurnCompletionConfig
+from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
+from pipecat.turns.user_turn_completion import UserTurnCompletionConfig
 
 
 class _MockLLMService(LLMService):
@@ -112,12 +125,13 @@ class TestLLMSwitcherSettings(unittest.IsolatedAsyncioTestCase):
     """An LLMSwitcher must apply settings updates on every member LLM."""
 
     async def test_turn_completion_setting_applied_to_all_member_llms(self):
-        """Enabling filter_incomplete_user_turns reaches inactive members too.
+        """Installing the turn-completion extension reaches inactive members too.
 
-        LLMTurnCompletionUserTurnStopStrategy enables the setting with a single
-        frame on StartFrame. A member LLM that missed it would emit none of the
-        completion markers the strategy waits on, so user turns would stop being
-        finalized as soon as it became the active LLM.
+        LLMTurnCompletionUserTurnStopStrategy installs it with a single frame on
+        StartFrame, as a callable that builds one per member. A member LLM that
+        missed it would emit none of the completion markers the strategy waits
+        on, so user turns would stop being finalized as soon as it became the
+        active LLM.
         """
         llm1 = _MockLLMService()
         llm2 = _MockLLMService()
@@ -127,14 +141,14 @@ class TestLLMSwitcherSettings(unittest.IsolatedAsyncioTestCase):
             switcher,
             frames_to_send=[
                 LLMUpdateSettingsFrame(
-                    delta=LLMSettings(filter_incomplete_user_turns=True),
+                    delta=LLMSettings(extensions=[LLMTurnCompletionLLMExtension]),
                     reach_inactive_services=True,
                 )
             ],
         )
 
         for llm in (llm1, llm2):
-            self.assertTrue(llm._filter_incomplete_user_turns)
+            self.assertIsInstance(llm._extensions[0], LLMTurnCompletionLLMExtension)
             self.assertEqual(
                 llm._settings.system_instruction,
                 UserTurnCompletionConfig().completion_instructions,
@@ -189,6 +203,170 @@ class TestLLMSwitcherRegisterFunctionOptionPrecedence(unittest.TestCase):
             item = llm._functions["end_call"]
             self.assertTrue(item.cancel_on_interruption)  # explicit wins
             self.assertEqual(item.timeout_secs, 60)  # decorator still applies
+
+
+class _AnsweringLLM(_MockLLMService):
+    """An LLM that answers each context with its name, or fails on it.
+
+    ``fail`` is how it fails: ``"before"`` the response, ``"after_text"`` once
+    part of it is out, or ``None`` not at all. Like a real service, it ends its
+    response even when it fails, ``end_delay`` seconds after the error. It
+    passes other frames on ``pass_delay`` seconds after they arrive.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        fail: str | None = None,
+        end_delay: float = 0,
+        pass_delay: float = 0,
+        **kwargs,
+    ):
+        super().__init__(name=name, **kwargs)
+        self._fail = fail
+        self._end_delay = end_delay
+        self._pass_delay = pass_delay
+        self.contexts: list[LLMContext] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await LLMService.process_frame(self, frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            await asyncio.sleep(self._pass_delay)
+            await self.push_frame(frame, direction)
+            return
+        self.contexts.append(frame.context)
+        await self.push_frame(LLMFullResponseStartFrame())
+        if self._fail == "after_text":
+            await self.push_frame(LLMTextFrame(text="Hel"))
+        if self._fail:
+            await self.push_error("connection lost", force_treat_as_permanent=True)
+            await asyncio.sleep(self._end_delay)
+        else:
+            await self.push_frame(LLMTextFrame(text=self.name))
+        await self.push_frame(LLMFullResponseEndFrame())
+
+
+class TestLLMSwitcherRetryOnFailover(unittest.IsolatedAsyncioTestCase):
+    async def _run(self, primary, backup, retry_on_failover=True, frames=None):
+        switcher = LLMSwitcher(
+            llms=[primary, backup],
+            strategy_type=ServiceSwitcherStrategyFailover,
+            retry_on_failover=retry_on_failover,
+        )
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        down, _ = await run_test(
+            switcher,
+            frames_to_send=frames or [LLMContextFrame(context=context), SleepFrame(sleep=0.1)],
+        )
+        return switcher, context, down
+
+    async def test_the_backup_answers_the_request_that_failed(self):
+        # The failed LLM ends its response a while after the error, so the
+        # retry has to wait for it.
+        primary = _AnsweringLLM("primary", fail="before", end_delay=0.1)
+        backup = _AnsweringLLM("backup")
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        frames = [LLMContextFrame(context=context), SleepFrame(sleep=0.3)]
+        switcher, _, down = await self._run(primary, backup, frames=frames)
+        self.assertIs(switcher.active_llm, backup)
+        self.assertEqual(backup.contexts, [context])
+        texts = [f.text for f in down if isinstance(f, LLMTextFrame)]
+        self.assertEqual(texts, ["backup"])
+        # The failed response ends before the backup's starts.
+        kinds = [
+            type(f)
+            for f in down
+            if isinstance(f, (LLMFullResponseStartFrame, LLMFullResponseEndFrame))
+        ]
+        self.assertEqual(
+            kinds,
+            [
+                LLMFullResponseStartFrame,
+                LLMFullResponseEndFrame,
+                LLMFullResponseStartFrame,
+                LLMFullResponseEndFrame,
+            ],
+        )
+
+    async def test_a_request_already_answered_is_not_sent_again(self):
+        primary, backup = _AnsweringLLM("primary", fail="after_text"), _AnsweringLLM("backup")
+        switcher, _, _ = await self._run(primary, backup)
+        self.assertIs(switcher.active_llm, backup)
+        self.assertEqual(backup.contexts, [])
+
+    async def test_off_by_default(self):
+        primary, backup = _AnsweringLLM("primary", fail="before"), _AnsweringLLM("backup")
+        switcher, _, _ = await self._run(primary, backup, retry_on_failover=False)
+        self.assertIs(switcher.active_llm, backup)
+        self.assertEqual(backup.contexts, [])
+
+    async def test_an_interruption_drops_the_retry(self):
+        # The interruption arrives after the failure, while the failed LLM is
+        # still finishing its response.
+        primary = _AnsweringLLM("primary", fail="before", end_delay=0.1)
+        backup = _AnsweringLLM("backup")
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        frames = [
+            LLMContextFrame(context=context),
+            SleepFrame(sleep=0.05),
+            InterruptionFrame(),
+            SleepFrame(sleep=0.2),
+        ]
+        switcher, _, _ = await self._run(primary, backup, frames=frames)
+        self.assertIs(switcher.active_llm, backup)
+        self.assertEqual(backup.contexts, [])
+
+    async def test_a_switch_before_the_retry_drops_it(self):
+        primary = _AnsweringLLM("primary", fail="before", end_delay=0.1)
+        backup, third = _AnsweringLLM("backup"), _AnsweringLLM("third")
+        switcher = LLMSwitcher(
+            llms=[primary, backup, third],
+            strategy_type=ServiceSwitcherStrategyFailover,
+            retry_on_failover=True,
+        )
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        await run_test(
+            switcher,
+            frames_to_send=[
+                LLMContextFrame(context=context),
+                SleepFrame(sleep=0.05),
+                ManuallySwitchServiceFrame(service=third),
+                SleepFrame(sleep=0.2),
+            ],
+        )
+        self.assertIs(switcher.active_llm, third)
+        self.assertEqual(backup.contexts, [])
+        self.assertEqual(third.contexts, [])
+
+    async def test_the_request_chains_on_when_the_backup_fails_too(self):
+        primary = _AnsweringLLM("primary", fail="before")
+        backup = _AnsweringLLM("backup", fail="before")
+        third = _AnsweringLLM("third")
+        switcher = LLMSwitcher(
+            llms=[primary, backup, third],
+            strategy_type=ServiceSwitcherStrategyFailover,
+            retry_on_failover=True,
+        )
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        # Two failovers in a row, each waiting for the failed response to end,
+        # so a busy machine needs more time than a single failover.
+        down, _ = await run_test(
+            switcher, frames_to_send=[LLMContextFrame(context=context), SleepFrame(sleep=0.5)]
+        )
+        self.assertIs(switcher.active_llm, third)
+        self.assertEqual(backup.contexts, [context])
+        self.assertEqual(third.contexts, [context])
+        self.assertEqual([f.text for f in down if isinstance(f, LLMTextFrame)], ["third"])
+
+    async def test_text_the_llm_only_passed_along_does_not_stop_the_retry(self):
+        # The text leaves the LLM after the switcher has started tracking the
+        # request, and before the LLM fails it.
+        primary = _AnsweringLLM("primary", fail="before", pass_delay=0.05)
+        backup = _AnsweringLLM("backup")
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        frames = [TextFrame(text="hello"), LLMContextFrame(context=context), SleepFrame(sleep=0.2)]
+        switcher, _, _ = await self._run(primary, backup, frames=frames)
+        self.assertEqual(backup.contexts, [context])
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
 
 import asyncio
 import json
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
@@ -23,11 +24,14 @@ from websockets.protocol import State
 
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
+    EndFrame,
     ErrorFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesTransformFrame,
     LLMTextFrame,
+    PipelineFlushFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -36,9 +40,16 @@ from pipecat.frames.frames import (
     TTSUpdateSettingsFrame,
     VADUserStartedSpeakingFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.deepgram.flux import tts_base
 from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService
-from pipecat.services.tts_service import TextAggregationMode, TTSService
+from pipecat.services.tts_service import TextAggregationMode, TTSContext, TTSService
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.workers.runner import WorkerRunner
 
 AUDIO_CHUNK_1 = b"\x00\x01" * 512
 AUDIO_CHUNK_2 = b"\x02\x03" * 512
@@ -278,26 +289,362 @@ async def test_flux_tts_sentence_mode_appends_trailing_space():
 
 @pytest.mark.asyncio
 async def test_flux_tts_interruption_sends_interrupt_and_keeps_connection():
-    """On barge-in the service sends Interrupt and keeps the session open."""
+    """Interrupt reports played audio, excluding queued chunks, without reconnecting."""
     tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
 
     websocket = AsyncMock()
     websocket.state = State.OPEN
     tts_service._websocket = websocket
+    audio = TTSAudioRawFrame(b"\0" * 48000, 24000, 1)
 
     with (
-        patch.object(TTSService, "on_audio_context_interrupted", new=AsyncMock()),
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()),
         patch.object(tts_service, "_connect", new=AsyncMock()) as connect_spy,
         patch.object(tts_service, "_disconnect", new=AsyncMock()) as disconnect_spy,
     ):
-        await tts_service.on_audio_context_interrupted("test-context")
+        await tts_service.push_frame(audio)
+        clock.return_value = 10.25
+        await tts_service.push_frame(audio)
+        clock.return_value = 10.5
+        await tts_service.on_audio_context_interrupted("first-context")
+        await tts_service._handle_message({"type": "SpeechInterrupted", "audio_played_ms": 500})
+        await tts_service.on_audio_context_interrupted("silent-context")
+        await tts_service._handle_message({"type": "Warning", "code": "NO_ACTIVE_SPEECH"})
+        clock.return_value = 11.0
+        await tts_service.push_frame(audio)
+        clock.return_value = 11.25
+        await tts_service.on_audio_context_interrupted("next-context")
 
     assert not disconnect_spy.called
     assert not connect_spy.called
-    # Interrupt takes no other fields: the schema rejects unknown ones and
-    # closes the connection.
     sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
-    assert sent == [{"type": "Interrupt"}]
+    assert sent == [
+        {"type": "Interrupt", "playback_offset": {"type": "time_ms", "value": 500}},
+        {"type": "Interrupt"},
+        {"type": "Interrupt", "playback_offset": {"type": "time_ms", "value": 750}},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_interrupts_a_finished_turn_that_is_still_playing():
+    """A barge-in after Flux finished the turn, while its audio plays, still asks what was heard."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    text = TTSTextFrame("Hello from Flux.", text_type="sentence", context_id="turn")
+    audio = TTSAudioRawFrame(b"\0" * 96000, 24000, 1, context_id="turn")
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()),
+        patch.object(TTSService, "_handle_interruption", new=AsyncMock()),
+    ):
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        await tts_service.on_audio_context_completed("turn")
+        clock.return_value = 11.5
+        await tts_service._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
+    assert sent == [{"type": "Interrupt", "playback_offset": {"type": "time_ms", "value": 1500}}]
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_leaves_uninterruptible_speech_playing():
+    """A barge-in while uninterruptible speech plays sends no Interrupt."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    tts_service._tts_contexts["turn"] = TTSContext(interruptible=False)
+    text = TTSTextFrame("Transferring you now.", text_type="sentence", context_id="turn")
+    audio = TTSAudioRawFrame(b"\0" * 96000, 24000, 1, context_id="turn")
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()),
+        patch.object(TTSService, "_handle_interruption", new=AsyncMock()),
+    ):
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        clock.return_value = 10.5
+        await tts_service._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    assert not websocket.send.called
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_interrupted_speech_outside_context_corrects_nothing():
+    """Speech kept out of the context leaves the reply before it uncorrected."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    reply = TTSTextFrame("Reply heard in full.", text_type="sentence", context_id="reply")
+    filler = TTSTextFrame("Let me check.", text_type="sentence", context_id="filler")
+    filler.append_to_context = False
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+        patch.object(TTSService, "_handle_interruption", new=AsyncMock()),
+    ):
+        await tts_service.push_frame(reply)
+        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 4800, 24000, 1, context_id="reply"))
+        clock.return_value = 11.0
+        await tts_service.push_frame(filler)
+        await tts_service.push_frame(TTSAudioRawFrame(b"\0" * 96000, 24000, 1, context_id="filler"))
+        clock.return_value = 11.5
+        await tts_service._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 600, "text_spoken": "Let "}
+        )
+
+    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
+    assert [message["type"] for message in sent] == ["Interrupt"]
+    pushed = [call.args[0] for call in push.call_args_list]
+    assert not any(isinstance(frame, LLMMessagesTransformFrame) for frame in pushed)
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_interruption_without_spoken_words_keeps_the_message():
+    """No whole word reported played leaves the interrupted message as it is."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    text = TTSTextFrame("1,2,3,4,5,6,7,8,9,10", text_type="sentence", context_id="turn")
+    audio = TTSAudioRawFrame(b"\0" * 96000, 24000, 1, context_id="turn")
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+    ):
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        clock.return_value = 11.0
+        await tts_service.on_audio_context_interrupted("turn")
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 1000, "text_spoken": ""}
+        )
+
+    pushed = [call.args[0] for call in push.call_args_list]
+    assert not any(isinstance(frame, LLMMessagesTransformFrame) for frame in pushed)
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_interruption_corrects_assistant_context():
+    """Flux's spoken text replaces only the matching interrupted assistant message."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    text = TTSTextFrame("Hello  from Flux.", text_type="sentence", context_id="turn")
+    other_text = TTSTextFrame("Earlier reply.", text_type="sentence", context_id="earlier")
+    audio = TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="turn")
+    earlier = {"role": "assistant", "content": "Earlier reply."}
+    interrupted = {"role": "assistant", "content": "Hello from Flux. Another sentence."}
+    context = LLMContext([earlier, interrupted])
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+    ):
+        await tts_service.push_frame(other_text)
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        clock.return_value = 10.5
+        await tts_service.on_audio_context_interrupted("turn")
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": " Hello from "}
+        )
+
+    frame = push.call_args.args[0]
+    assert isinstance(frame, LLMMessagesTransformFrame)
+    assert frame.transform([earlier]) == [earlier]
+    context.transform_messages(frame.transform)
+    assert context.messages == [earlier, {"role": "assistant", "content": "Hello from"}]
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_late_speech_interrupted_corrects_only_the_interrupted_turn():
+    """A late SpeechInterrupted still corrects the reply after the user's next message, never a newer reply."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+    tts_service._websocket = websocket
+    text = TTSTextFrame("Hello from Flux.", text_type="sentence", context_id="turn")
+    audio = TTSAudioRawFrame(b"\0" * 48000, 24000, 1, context_id="turn")
+    interrupted = {"role": "assistant", "content": "Hello from Flux. Another sentence."}
+    user = {"role": "user", "content": "Wait, actually"}
+    newer = {"role": "assistant", "content": "Sure, what would you like?"}
+
+    with (
+        patch.object(tts_base, "monotonic", return_value=10.0) as clock,
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+    ):
+        await tts_service.push_frame(text)
+        await tts_service.push_frame(audio)
+        clock.return_value = 10.5
+        await tts_service.on_audio_context_interrupted("turn")
+        await tts_service._handle_message(
+            {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello from "}
+        )
+
+    transform = push.call_args.args[0].transform
+    assert transform([interrupted, user]) == [{**interrupted, "content": "Hello from"}, user]
+    assert transform([interrupted, user, newer]) == [interrupted, user, newer]
+
+
+class _SendText(FrameProcessor):
+    """Interrupts and flushes the way RTVI's ``send-text`` does before running the LLM."""
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+    async def interrupt_and_flush(self) -> bool:
+        await self.broadcast_interruption()
+        return await self.pipeline_worker.flush_pipeline(timeout=2.0)
+
+
+_SPEECH_INTERRUPTED = {"type": "SpeechInterrupted", "audio_played_ms": 500, "text_spoken": "Hello "}
+
+
+async def _flush_after_barge_in(
+    *,
+    flux_answers_after: float | None,
+    flux_answer: dict = _SPEECH_INTERRUPTED,
+    playing: bool = True,
+):
+    """Barge in on a finished Flux turn and flush; return what the flush saw.
+
+    Flux answers the Interrupt with ``flux_answer`` ``flux_answers_after`` seconds
+    later (never when None).
+    """
+    context = LLMContext(
+        [
+            {"role": "user", "content": "Tell me something."},
+            {"role": "assistant", "content": "Hello from Flux. Another sentence."},
+        ]
+    )
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    websocket = AsyncMock()
+    websocket.state = State.OPEN
+
+    async def send(raw: str):
+        if json.loads(raw)["type"] != "Interrupt" or flux_answers_after is None:
+            return
+
+        async def answer():
+            await asyncio.sleep(flux_answers_after)
+            await tts_service._handle_message(flux_answer)
+
+        asyncio.get_running_loop().create_task(answer())
+
+    websocket.send.side_effect = send
+    send_text = _SendText()
+    worker = PipelineWorker(
+        Pipeline([send_text, tts_service, LLMContextAggregatorPair(context).assistant()]),
+        cancel_on_idle_timeout=False,
+    )
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+    started = asyncio.Event()
+    worker.event_handler("on_pipeline_started")(lambda *_: started.set())
+    result = {}
+
+    async def drive():
+        await started.wait()
+        tts_service._websocket = websocket
+        tts_service._played = tts_base._PlayedContext("turn", True, "Hello from Flux.")
+        tts_service._audio_pushed_s = 2.0
+        tts_service._playout_ends_at = time.monotonic() + (1.5 if playing else -1.0)
+        start = time.monotonic()
+        result["flushed"] = await send_text.interrupt_and_flush()
+        result["waited"] = time.monotonic() - start
+        result["assistant"] = context.messages[-1]["content"]
+        await worker.queue_frame(EndFrame())
+
+    with (
+        patch.object(DeepgramFluxTTSService, "_connect", new=AsyncMock()),
+        patch.object(DeepgramFluxTTSService, "_disconnect", new=AsyncMock()),
+    ):
+        await asyncio.wait_for(asyncio.gather(runner.run(), drive()), timeout=10)
+    return result
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_after_barge_in_waits_for_spoken_text():
+    """A flush after a barge-in settles once the context holds only the words played."""
+    result = await _flush_after_barge_in(flux_answers_after=0.2)
+
+    assert result["flushed"]
+    assert result["assistant"] == "Hello"
+    assert 0.15 < result["waited"] < 0.45
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_stops_waiting_when_flux_never_answers():
+    """A flush waits for Flux's answer only so long, once per flush."""
+    result = await _flush_after_barge_in(flux_answers_after=None)
+
+    assert result["flushed"]
+    assert result["assistant"] == "Hello from Flux. Another sentence."
+    assert 0.45 < result["waited"] < 0.8
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_settles_when_flux_ignores_the_interrupt():
+    """An Interrupt Flux ignores, with no words to report, releases the flush at once."""
+    result = await _flush_after_barge_in(
+        flux_answers_after=0.1, flux_answer={"type": "Warning", "code": "NO_ACTIVE_SPEECH"}
+    )
+
+    assert result["flushed"]
+    assert result["assistant"] == "Hello from Flux. Another sentence."
+    assert 0.05 < result["waited"] < 0.4
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_held_while_releasing_stays_held():
+    """A probe held while earlier ones are being released waits for its own release."""
+    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
+    first, second = PipelineFlushFrame(), PipelineFlushFrame()
+    timer = asyncio.get_running_loop().create_future()
+
+    def create_task(coroutine, name=None):
+        coroutine.close()
+        return timer
+
+    async def cancel_task(task, timeout=None):
+        # A second barge-in's flush arrives while the first hold's timer is cancelled.
+        tts_service._hold_flush_probe(second)
+        await asyncio.sleep(0)
+
+    with (
+        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
+        patch.object(tts_service, "create_task", side_effect=create_task),
+        patch.object(tts_service, "cancel_task", side_effect=cancel_task),
+    ):
+        tts_service._hold_flush_probe(first)
+        await tts_service._release_flush_probes()
+
+    assert [call.args[0] for call in push.call_args_list] == [first]
+    assert tts_service._held_flush_probes == [second]
+    assert tts_service._flush_hold_task is timer
+    timer.cancel()
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_flush_without_barge_in_is_not_held():
+    """A flush with nothing playing, so no Interrupt sent, is not held."""
+    result = await _flush_after_barge_in(flux_answers_after=0.2, playing=False)
+
+    assert result["flushed"]
+    assert result["waited"] < 0.1
 
 
 @pytest.mark.asyncio

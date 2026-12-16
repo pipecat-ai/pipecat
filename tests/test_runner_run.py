@@ -616,6 +616,53 @@ class TestRunnerRun(unittest.TestCase):
         self.assertIn("   → Open: http://localhost:7860\n", output)
         self.assertNotIn("/daily in your browser", output)
 
+    def test_startup_message_loopback_host_prints_no_mobile_link(self):
+        args = argparse.Namespace(
+            transport="webrtc", host="127.0.0.1", port=7860, esp32=False, whatsapp=False
+        )
+
+        with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
+            output = self._capture_startup_message(args)
+
+        self.assertNotIn("Mobile", output)
+
+    def test_startup_message_network_host_prints_mobile_link_and_qr(self):
+        args = argparse.Namespace(
+            transport="webrtc", host="192.168.1.20", port=7860, esp32=False, whatsapp=False
+        )
+
+        with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
+            output = self._capture_startup_message(args)
+
+        self.assertIn(
+            "   → Mobile: pipecat://connect?url=http://192.168.1.20:7860\n",
+            output,
+        )
+        self.assertIn("▄", output)
+
+    def test_startup_message_all_interfaces_uses_lan_address(self):
+        args = argparse.Namespace(
+            transport=None, host="0.0.0.0", port=7860, ws_auth="none", allowed_origins=[]
+        )
+
+        with (
+            patch("pipecat.runner.run._transport_routes_enabled", return_value=True),
+            patch("pipecat.runner.run.socket.socket") as socket_factory,
+        ):
+            sock = socket_factory.return_value.__enter__.return_value
+            sock.getsockname.return_value = ("10.0.0.5", 50000)
+            output = self._capture_startup_message(args)
+
+        self.assertIn("   → Mobile: pipecat://connect?url=http://10.0.0.5:7860\n", output)
+
+    def test_startup_message_daily_mobile_link_names_no_transport(self):
+        args = argparse.Namespace(transport="daily", host="192.168.1.20", port=7860, dialin=False)
+
+        with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
+            output = self._capture_startup_message(args)
+
+        self.assertIn("   → Mobile: pipecat://connect?url=http://192.168.1.20:7860\n", output)
+
     def test_startup_message_telephony_keeps_provider_endpoint_details(self):
         args = argparse.Namespace(
             transport="twilio",
@@ -1240,6 +1287,55 @@ class TestDeprecatedEvalTransportOption(unittest.TestCase):
         self.assertIsNone(configure.call_args.args[0].transport)
 
 
+class TestRunnerOutputEncoding(unittest.TestCase):
+    """The runner's startup output survives streams that can't encode it (Windows redirects)."""
+
+    def test_main_prints_startup_output_to_a_cp1252_stdout(self):
+        from pipecat.runner import run
+
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        stderr = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="backslashreplace")
+        with (
+            patch.object(sys, "argv", ["bot.py"]),
+            patch.object(sys, "stdout", stdout),
+            patch.object(sys, "stderr", stderr),
+            patch.object(run, "_configure_server_app"),
+            patch.object(run.uvicorn, "run"),
+        ):
+            run.main()
+
+        stdout.flush()
+        output = stdout.buffer.getvalue().decode("utf-8")
+        self.assertIn("ᓚᘏᗢ PIPECAT DEVELOPMENT RUNNER", output)
+        self.assertIn("🚀 Bot ready!", output)
+        self.assertEqual(stderr.encoding, "utf-8")
+        self.assertEqual(stderr.errors, "backslashreplace")
+
+    def test_utf8_streams_are_left_alone(self):
+        from pipecat.runner import run
+
+        class RecordingWrapper(io.TextIOWrapper):
+            reconfigured = False
+
+            def reconfigure(self, **kwargs):
+                self.reconfigured = True
+                super().reconfigure(**kwargs)
+
+        stdout = RecordingWrapper(io.BytesIO(), encoding="utf-8", errors="replace")
+        stderr = RecordingWrapper(io.BytesIO(), encoding="UTF8")
+        with patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            run._ensure_utf8_output()
+
+        self.assertFalse(stdout.reconfigured)
+        self.assertFalse(stderr.reconfigured)
+
+    def test_streams_that_are_not_text_wrappers_are_skipped(self):
+        from pipecat.runner import run
+
+        with patch.object(sys, "stdout", None), patch.object(sys, "stderr", io.StringIO()):
+            run._ensure_utf8_output()
+
+
 class TestAllowedOriginsUtil(unittest.TestCase):
     """Unit tests for the is_origin_allowed utility."""
 
@@ -1483,6 +1579,40 @@ class TestStartFileUploadUrl(unittest.TestCase):
     def test_telephony_advertises_nothing(self):
         result = self._post_start({"transport": "twilio"}, MagicMock())
         self.assertNotIn("fileUploadUrl", result)
+
+
+class TestStatusTransports(unittest.TestCase):
+    """GET /status reports only the transports /start would accept."""
+
+    def _status_transports(self, transport=None):
+        app = FastAPI()
+        _setup_unified_start_route(app, argparse.Namespace(transport=transport, ice_servers=[]), {})
+        response = TestClient(app).get("/status")
+        self.assertEqual(response.status_code, 200)
+        return response.json()["transports"]
+
+    def test_status_filters_out_disabled_transports(self):
+        with patch(
+            "pipecat.runner.run._transport_routes_enabled",
+            side_effect=lambda transport: transport in ("webrtc", "daily"),
+        ):
+            self.assertEqual(self._status_transports(), ["webrtc", "daily"])
+
+    def test_status_lists_all_transports_when_enabled(self):
+        with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
+            transports = self._status_transports()
+
+        self.assertIn("webrtc", transports)
+        self.assertIn("twilio", transports)
+        self.assertIn("sip", transports)
+
+    def test_status_with_t_reports_only_that_transport(self):
+        with patch("pipecat.runner.run._transport_routes_enabled", return_value=True):
+            self.assertEqual(self._status_transports("daily"), ["daily"])
+
+    def test_status_with_t_reports_nothing_when_its_routes_are_disabled(self):
+        with patch("pipecat.runner.run._transport_routes_enabled", return_value=False):
+            self.assertEqual(self._status_transports("daily"), [])
 
 
 if __name__ == "__main__":

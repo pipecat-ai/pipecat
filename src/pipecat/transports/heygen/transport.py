@@ -265,15 +265,26 @@ class HeyGenOutputTransport(BaseOutputTransport):
             if self._event_id is not None:
                 await self._client.interrupt(self._event_id)
             await self._resampler.reset()
-            await self.push_frame(frame, direction)
-        if isinstance(frame, UserStartedSpeakingFrame):
+        elif isinstance(frame, UserStartedSpeakingFrame):
             await self._client.start_agent_listening()
-            await self.push_frame(frame, direction)
         elif isinstance(frame, UserStoppedSpeakingFrame):
             await self._client.stop_agent_listening()
-            await self.push_frame(frame, direction)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames to HeyGen.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the HeyGen transport.
 
         Resamples audio to 24kHz if needed before sending.

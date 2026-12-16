@@ -3014,9 +3014,8 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
     def test_a_mark_not_yet_reported_stays_in_the_remainder(self):
         """Ending the frame before the mark arrives: it is still unspoken.
 
-        Nothing has reported the mark, so it belongs to the text left to say. This
-        is the case a caller ending a frame early emits, and dropping it there
-        loses the tail from the conversation context.
+        Nothing has reported the mark, so it belongs to the text left to say, even
+        though the context already has it with ``done``.
         """
         text = "It is done. Next sentence here."
         tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
@@ -3072,8 +3071,8 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
     def test_cjk_frame_ended_before_the_mark_is_reported(self):
         """The provider stops reporting mid-turn, one character short of the mark.
 
-        The mark travelled with the character before it, so without it being owed
-        back the tail loses it and force_complete discards the whole tail.
+        The mark travelled with the character before it, so it is owed back to the
+        text left to say.
         """
         text = "確認いたします…ゼロ、いち"
         tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
@@ -3081,6 +3080,55 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
             tracker.add_word_and_check_complete(word)
         self.assertEqual(tracker.get_remaining_tts_text(), "…ゼロ、いち")
         self.assertEqual(tracker.get_remaining_llm_text(), "…ゼロ、いち")
+
+
+class TestEndingAFrameEarly(unittest.TestCase):
+    """The LLM text a frame ended early records: from the attributed cursor on."""
+
+    def _end(self, tracker, how):
+        if how == "taken":
+            tracker.take_remaining_as_spoken()
+        else:
+            self.assertTrue(tracker.add_word_and_check_complete("Thanks"))
+
+    def test_a_mark_the_last_word_took_is_not_recorded_again(self):
+        """The mark is still left to say, but the context already has it."""
+        text = "Yeah, I can help."
+        for how in ("taken", "foreign word"):
+            with self.subTest(how=how):
+                tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
+                tracker.add_word_and_check_complete("Yeah")
+                self.assertEqual(tracker.get_llm_consumed(), "Yeah,")
+                self.assertEqual(tracker.get_remaining_llm_text(), ", I can help.")
+                self._end(tracker, how)
+                self.assertEqual(tracker.get_llm_consumed(), "I can help.")
+                self.assertFalse(tracker.suppress_in_context())
+
+    def test_a_frame_ended_inside_a_rewrite_records_the_whole_span(self):
+        for how in ("taken", "foreign word"):
+            with self.subTest(how=how):
+                tracker = WordCompletionTracker(
+                    "Your total is five dollars",
+                    llm_text="Your total is $5",
+                    user_facing_text="Your total is $5",
+                )
+                for word in ("Your", "total", "is", "five"):
+                    tracker.add_word_and_check_complete(word)
+                self.assertTrue(tracker.suppress_in_context())
+                self._end(tracker, how)
+                self.assertEqual(tracker.get_llm_consumed(), "$5")
+                self.assertFalse(tracker.suppress_in_context())
+
+    def test_nothing_left_to_record(self):
+        for how in ("taken", "foreign word"):
+            with self.subTest(how=how):
+                tracker = WordCompletionTracker(
+                    "Okay. Bye.", llm_text="Okay.", user_facing_text="Okay."
+                )
+                tracker.add_word_and_check_complete("Okay.")
+                self._end(tracker, how)
+                self.assertIsNone(tracker.get_llm_consumed())
+                self.assertTrue(tracker.suppress_in_context())
 
 
 class TestWordCompletionTrackerMarkdownTokens(unittest.TestCase):
@@ -3245,3 +3293,93 @@ class TestTagsOnlyTheLLMTextCarries(unittest.TestCase):
         )
         tracker.add_word_and_check_complete("I'm")
         self.assertEqual(tracker.get_remaining_llm_text(), "so sorry.")
+
+
+class TestWordsCarryingTheirOwnSpacing(unittest.TestCase):
+    """A word that carries its own spacing gets no space put before it downstream,
+    so the space the text has in front of it comes with the word.
+    """
+
+    def test_word_brings_the_space_before_it(self):
+        text = "ค่ะ คุณ"
+        tracker = WordCompletionTracker(text, llm_text=text)
+        tracker.add_word_and_check_complete("ค่ะ")
+        tracker.add_word_and_check_complete("คุ")
+        self.assertEqual(tracker.get_word_for_frame(strip=False), " คุ")
+        self.assertEqual(tracker.get_llm_consumed(strip=False), " คุ")
+
+    def test_word_based_timestamps_are_trimmed(self):
+        text = "Hello world"
+        tracker = WordCompletionTracker(text, llm_text=text)
+        tracker.add_word_and_check_complete("Hello")
+        tracker.add_word_and_check_complete("world")
+        self.assertEqual(tracker.get_word_for_frame(), "world")
+        self.assertEqual(tracker.get_llm_consumed(), "world")
+
+
+class TestComparisonSignsAreSpokenText(unittest.TestCase):
+    """A ``<`` or ``>`` used as a comparison is text, and every cursor walks it as
+    text: nothing reaches past the words reported so far.
+    """
+
+    def _walk(self, text, words):
+        tracker = WordCompletionTracker(text, llm_text=text)
+        steps = []
+        for word in words:
+            tracker.add_word_and_check_complete(word)
+            steps.append(
+                (
+                    tracker.get_word_for_frame(),
+                    tracker.get_accumulated_llm_text(),
+                    tracker.get_accumulated_user_facing_text(),
+                )
+            )
+        return tracker, steps
+
+    def test_signs_reported_as_words(self):
+        tracker, steps = self._walk(
+            "Is 3 < 5 and 7 > 2?", ["Is", "3", "<", "5", "and", "7", ">", "2?"]
+        )
+        self.assertEqual(
+            steps,
+            [
+                ("Is", "Is", "Is"),
+                ("3", "Is 3", "Is 3"),
+                ("<", "Is 3 <", "Is 3 <"),
+                ("5", "Is 3 < 5", "Is 3 < 5"),
+                ("and", "Is 3 < 5 and", "Is 3 < 5 and"),
+                ("7", "Is 3 < 5 and 7", "Is 3 < 5 and 7"),
+                (">", "Is 3 < 5 and 7 >", "Is 3 < 5 and 7 >"),
+                ("2?", "Is 3 < 5 and 7 > 2?", "Is 3 < 5 and 7 > 2?"),
+            ],
+        )
+        self.assertTrue(tracker.is_complete)
+
+    def test_signs_not_reported(self):
+        tracker, steps = self._walk("Is 3 < 5 and 7 > 2?", ["Is", "3", "5", "and", "7", "2?"])
+        self.assertEqual(
+            [llm for _, llm, _ in steps],
+            ["Is", "Is 3", "Is 3 < 5", "Is 3 < 5 and", "Is 3 < 5 and 7", "Is 3 < 5 and 7 > 2?"],
+        )
+        self.assertEqual([word for word, _, _ in steps], ["Is", "3", "5", "and", "7", "2?"])
+        self.assertTrue(tracker.is_complete)
+
+    def test_unspaced_signs(self):
+        tracker, steps = self._walk("Is 3<5 and 7>2?", ["Is", "3<5", "and", "7>2?"])
+        self.assertEqual(
+            steps,
+            [
+                ("Is", "Is", "Is"),
+                ("3<5", "Is 3<5", "Is 3<5"),
+                ("and", "Is 3<5 and", "Is 3<5 and"),
+                ("7>2?", "Is 3<5 and 7>2?", "Is 3<5 and 7>2?"),
+            ],
+        )
+        self.assertTrue(tracker.is_complete)
+
+    def test_minimax_pause_tag_is_not_shown(self):
+        tracker, steps = self._walk("Sure <#0.5#> one moment", ["Sure", "one", "moment"])
+        self.assertEqual([word for word, _, _ in steps], ["Sure", "one", "moment"])
+        self.assertEqual(steps[-1][1], "Sure <#0.5#> one moment")
+        self.assertNotIn("#", steps[-1][2])
+        self.assertTrue(tracker.is_complete)

@@ -291,6 +291,59 @@ class TestLiveKitAudioStreamLeakOnUnsubscribe(unittest.IsolatedAsyncioTestCase):
         first_task.cancel.assert_called_once()
         self.assertIs(client._audio_streams[participant.identity][0], second)
 
+    async def test_late_unsubscribe_of_replaced_audio_track_keeps_new_stream(self):
+        """A republished mic is subscribed before the old track's unsubscribe arrives; the new stream must stay open."""
+        client = self._create_client()
+        old_track, old_pub, participant = self._audio_track(sid="audio-track-old")
+        new_track, new_pub, _ = self._audio_track(sid="audio-track-new")
+
+        old_stream = MagicMock()
+        old_stream.aclose = AsyncMock()
+        new_stream = MagicMock()
+        new_stream.aclose = AsyncMock()
+
+        with patch.object(rtc, "AudioStream", return_value=old_stream):
+            await client._async_on_track_subscribed(old_track, old_pub, participant)
+        with patch.object(rtc, "AudioStream", return_value=new_stream):
+            await client._async_on_track_subscribed(new_track, new_pub, participant)
+        new_task = client._audio_streams[participant.identity][1]
+
+        await client._async_on_track_unsubscribed(old_track, old_pub, participant)
+
+        new_stream.aclose.assert_not_awaited()
+        new_task.cancel.assert_not_called()
+        self.assertIs(client._audio_streams[participant.identity][0], new_stream)
+        client._callbacks.on_audio_track_unsubscribed.assert_not_called()
+
+        await client._async_on_track_unsubscribed(new_track, new_pub, participant)
+
+        new_stream.aclose.assert_awaited_once()
+        self.assertNotIn(participant.identity, client._audio_streams)
+        client._callbacks.on_audio_track_unsubscribed.assert_called_once()
+
+    async def test_late_unsubscribe_of_replaced_video_track_keeps_new_stream(self):
+        """Symmetric behaviour for a republished camera when ``video_in_enabled=True``."""
+        client = self._create_client(video_in_enabled=True)
+        old_track, old_pub, participant = self._video_track(sid="video-track-old")
+        new_track, new_pub, _ = self._video_track(sid="video-track-new")
+
+        old_stream = MagicMock()
+        old_stream.aclose = AsyncMock()
+        new_stream = MagicMock()
+        new_stream.aclose = AsyncMock()
+
+        with patch.object(rtc, "VideoStream", return_value=old_stream):
+            await client._async_on_track_subscribed(old_track, old_pub, participant)
+        with patch.object(rtc, "VideoStream", return_value=new_stream):
+            await client._async_on_track_subscribed(new_track, new_pub, participant)
+
+        await client._async_on_track_unsubscribed(old_track, old_pub, participant)
+
+        new_stream.aclose.assert_not_awaited()
+        self.assertIs(client._video_streams[(participant.identity, "camera")][0], new_stream)
+        self.assertIs(client._video_tracks[(participant.identity, "camera")], new_track)
+        client._callbacks.on_video_track_unsubscribed.assert_not_called()
+
     async def test_unsubscribe_without_subscribe_is_noop(self):
         """Unsubscribe for an unknown sid does not raise."""
         client = self._create_client()
@@ -1112,7 +1165,7 @@ class TestLiveKitVideoOutputPublish(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(LIVEKIT_AVAILABLE, "livekit package not installed")
 class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase):
-    """``LiveKitOutputTransport.write_video_frame`` conversion and dispatch."""
+    """``LiveKitOutputTransport.write_frame`` conversion and dispatch."""
 
     def _create_output_transport(self, **param_overrides) -> LiveKitOutputTransport:
         params = LiveKitParams(
@@ -1133,7 +1186,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         image_bytes = bytes(range(4 * 4 * 3))
         frame = OutputImageRawFrame(image=image_bytes, size=(4, 4), format="RGB")
 
-        result = await output.write_video_frame(frame)
+        result = await output.write_frame(frame)
 
         self.assertTrue(result)
         output._client.publish_video.assert_awaited_once()
@@ -1156,7 +1209,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
                 image_bytes = bytes(range(4 * 4 * 4))
                 frame = OutputImageRawFrame(image=image_bytes, size=(4, 4), format=color_format)
 
-                result = await output.write_video_frame(frame)
+                result = await output.write_frame(frame)
 
                 self.assertTrue(result)
                 (livekit_frame,) = output._client.publish_video.await_args.args
@@ -1168,7 +1221,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         output = self._create_output_transport()
         frame = OutputImageRawFrame(image=b"\x00" * 16, size=(4, 4), format="I420")
 
-        result = await output.write_video_frame(frame)
+        result = await output.write_frame(frame)
 
         self.assertFalse(result)
         output._client.publish_video.assert_not_awaited()
@@ -1179,8 +1232,8 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         frame = OutputImageRawFrame(image=b"\x00" * 16, size=(4, 4), format="I420")
 
         with patch("pipecat.transports.livekit.transport.logger") as mock_logger:
-            await output.write_video_frame(frame)
-            await output.write_video_frame(frame)
+            await output.write_frame(frame)
+            await output.write_frame(frame)
 
         mock_logger.error.assert_called_once()
 
@@ -1189,7 +1242,7 @@ class TestLiveKitOutputTransportWriteVideoFrame(unittest.IsolatedAsyncioTestCase
         output = self._create_output_transport()
         frame = OutputImageRawFrame(image=b"\x00" * 10, size=(4, 4), format="RGB")
 
-        result = await output.write_video_frame(frame)
+        result = await output.write_frame(frame)
 
         self.assertFalse(result)
         output._client.publish_video.assert_not_awaited()
@@ -1561,6 +1614,62 @@ class TestLiveKitAudioOutQueueSize(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(call.args, (16000, 1))
         self.assertEqual(call.kwargs["queue_size_ms"], 200)
+
+
+@unittest.skipUnless(LIVEKIT_AVAILABLE, "livekit package not installed")
+class TestLiveKitRoomOptions(unittest.IsolatedAsyncioTestCase):
+    """``room_options`` is what the room connects with."""
+
+    async def _connect(self, params: LiveKitParams):
+        async def on_event(*args):
+            pass
+
+        callbacks = LiveKitCallbacks(**{name: on_event for name in LiveKitCallbacks.model_fields})
+        client = LiveKitTransportClient(
+            url="wss://test.livekit.cloud",
+            token="test-token",
+            room_name="test-room",
+            params=params,
+            callbacks=callbacks,
+            transport_name="test-transport",
+        )
+        room = MagicMock()
+        room.connect = AsyncMock()
+        room.disconnect = AsyncMock()
+        room.local_participant.identity = "bot"
+        room.local_participant.publish_track = AsyncMock()
+        room.remote_participants = {}
+        client._room = room
+        client._out_sample_rate = 16000
+        source = MagicMock()
+        source.aclose = AsyncMock()
+        with (
+            patch.object(rtc, "AudioSource", return_value=source),
+            patch.object(rtc.LocalAudioTrack, "create_audio_track"),
+        ):
+            try:
+                await client.connect()
+                room.connect.assert_awaited_once()
+                return room.connect.call_args.kwargs["options"]
+            finally:
+                await client.cleanup()
+
+    async def test_room_options_reach_room_connection(self):
+        room_options = rtc.RoomOptions(
+            rtc_config=rtc.RtcConfiguration(
+                ice_transport_type=rtc.IceTransportType.TRANSPORT_RELAY,
+                ice_servers=[rtc.IceServer(urls=["turn:turn.example.com:3478"])],
+            ),
+        )
+
+        options = await self._connect(LiveKitParams(room_options=room_options))
+
+        self.assertIs(options, room_options)
+
+    async def test_default_room_options_subscribe_automatically(self):
+        options = await self._connect(LiveKitParams())
+
+        self.assertEqual(options, rtc.RoomOptions(auto_subscribe=True))
 
 
 def _pcm(value: int, ms: int, sample_rate: int = 48000) -> bytes:

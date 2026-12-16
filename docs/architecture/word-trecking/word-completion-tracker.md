@@ -46,14 +46,14 @@ complete = tracker.add_word_and_check_complete("4111")
 | `word_belongs_here()` | `process_word` | Decide whether the provider dropped an event, and this slot must be force-completed |
 | `add_word_and_check_complete()` | `process_word` | Advance, and learn whether the slot is now done |
 | `get_word_for_frame()` | `process_word` | The **text** of the emitted `TTSTextFrame` |
-| `get_llm_consumed()` | `process_word` | The **`raw_text`** of that frame — what the conversation context records |
-| `suppress_in_context()` | `process_word` | Sets `append_to_context=False` and skips the progress frame — mid-rewrite, or a mark an earlier word already recorded |
+| `get_llm_consumed()` | `process_word`, `force_complete` | The **`raw_text`** of that frame: what the conversation context records |
+| `suppress_in_context()` | `process_word`, `force_complete` | Sets `append_to_context=False` (and, in `process_word`, skips the progress frame): mid-rewrite until the frame ends early, or no LLM text left to record, such as a mark an earlier word already recorded |
 | `get_overflow_word()` | `process_word` | Re-entered as a new word against the *next* slot |
 | `get_accumulated_user_facing_text()` | `_build_progress_frame` | `accumulated_text` → the spoken part of the segment text (what a UI highlights) |
 | `get_remaining_user_facing_text(strip=False)` | `_build_progress_frame` | `remaining_text` → the unspoken part of the segment text (what a UI leaves plain) |
 | `get_remaining_tts_text()` | `force_complete` | Text of the catch-up frame when a provider goes silent |
-| `get_remaining_llm_text()` | `force_complete` | Must hold the words left for that frame to get a `raw_text` |
-| `get_unattributed_llm_text()` | `force_complete` | `raw_text` of that catch-up frame, leaving out a mark an earlier word already recorded |
+| `get_remaining_user_facing_text()` | `force_complete` | What is left to show, which `get_remaining_llm_text()` must hold, or the catch-up frame records it instead |
+| `get_remaining_llm_text()` | `force_complete` | What the LLM has left to say |
 
 So a single `process_word` call reads six of these to build one `TTSTextFrame` plus one
 `AggregatedTextProgressFrame` — see [RTVI integration](./rtvi-integration.md).
@@ -79,8 +79,9 @@ The conversation context is rebuilt from the `raw_text` column, so it stores
 ### Suppressing mid-transform words
 
 For a transformed segment the individual spoken words are meaningless to the context.
-`suppress_in_context()` is True while the map sits mid-segment, and attribution is
-withheld until the completing word carries the whole original span:
+`suppress_in_context()` is True while the map sits mid-segment until the frame is ended
+early, and attribution is withheld until the completing word, or the remainder of a frame
+ended early, carries the whole original span:
 
 | word      | `get_word_for_frame()` | `get_llm_consumed()` | `suppress_in_context()` |
 | --------- | ---------------------- | -------------------- | ----------------------- |
@@ -171,7 +172,7 @@ one removes text from the transcript rather than protecting it.
 | `get_word_for_frame()`                | This frame's share of the last word                 |
 | `get_overflow_word()`                 | The next frame's share                              |
 | `get_llm_consumed()`                  | LLM span for the last word                          |
-| `suppress_in_context()`               | Mid-transform, keep out of the context              |
+| `suppress_in_context()`               | Mid-transform and not ended early, keep out of the context |
 | `get_accumulated_*` / `get_remaining_*` | Spoken and unspoken text, per channel             |
 | `is_complete`                         | Force-completed, or the segment map says done       |
 | `reset()`                             | Rewind cursors, keep the texts                      |
