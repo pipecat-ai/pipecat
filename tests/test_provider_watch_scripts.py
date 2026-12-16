@@ -12,6 +12,8 @@ researcher agents write; ``probe.py`` must refuse to run without credentials
 instead of failing later with a provider error. None of these touch the network.
 """
 
+import argparse
+import asyncio
 import json
 import os
 import re
@@ -34,6 +36,11 @@ def units():
     found = inventory.scan_services()
     inventory.enrich(found)
     return found
+
+
+def _service(units, name: str):
+    """The unit holding the service class ``name``, and that class."""
+    return next((u, c) for u in units for c in u.classes if c.name == name)
 
 
 class TestInventory:
@@ -369,16 +376,28 @@ class TestProbe:
         assert not partial.ok and partial.ttfat_ms == 100
         assert partial.note.startswith("median of 1/2 runs")
 
-    def test_setting_values_parse_json_and_scalars(self):
+    def test_setting_values_parse_json_and_scalars(self, units, monkeypatch):
         import probe
 
-        assert probe._kv_pairs(['extra={"reasoning_effort": "low"}', "speed=1.5", "x=none"]) == {
-            "extra": {"reasoning_effort": "low"},
-            "speed": 1.5,
-            "x": None,
-        }
-        with pytest.raises(SystemExit):
-            probe._kv_pairs(["extra={not json"])
+        seen = []
+
+        def build_kwargs(cls, unit, entry, *, model, settings_overrides, kwarg_overrides):
+            seen.append(settings_overrides)
+            # A missing variable ends the probe before it runs anything.
+            return {}, ["MISSING_API_KEY"]
+
+        monkeypatch.setattr(probe, "build_kwargs", build_kwargs)
+        unit, info = _service(units, "OpenAILLMService")
+
+        def probe_with(*settings: str):
+            args = argparse.Namespace(setting=list(settings), kwarg=None)
+            with pytest.raises(SystemExit) as exit_info:
+                asyncio.run(probe.probe_one(unit, info, None, args))
+            return exit_info.value.code
+
+        probe_with('extra={"reasoning_effort": "low"}', "speed=1.5", "x=none")
+        assert seen == [{"extra": {"reasoning_effort": "low"}, "speed": 1.5, "x": None}]
+        assert str(probe_with("extra={not json")).startswith("expected JSON")
 
     def test_too_many_models_rejected(self):
         result = self._run(
@@ -393,12 +412,13 @@ class TestProbe:
 
         import probe
 
-        unit, info = probe._find_unit("OpenAIResponsesLLMService")
+        unit, info = _service(units, "OpenAIResponsesLLMService")
         cls = getattr(importlib.import_module(info.module), info.name)
+        entry = next((e for e in unit.registry if info.name in e.get("class_names", [])), None)
         kwargs, _ = probe.build_kwargs(
             cls,
             unit,
-            probe._registry_entry(unit, info.name),
+            entry,
             model="gpt-5-mini",
             settings_overrides={"system_instruction": "Be brief."},
             kwarg_overrides={},

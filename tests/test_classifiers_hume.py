@@ -9,9 +9,12 @@
 import io
 import json
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from email.parser import BytesParser
 from email.policy import default
+from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -62,13 +65,32 @@ ANSWERS = {
 }
 
 
+@contextmanager
+def _http_clients(handler: Callable | None = None) -> Iterator[list[Any]]:
+    """Collect the httpx clients built inside, each keeping the arguments it was built with.
+
+    A ``handler`` answers their requests instead of the network.
+    """
+    built = []
+
+    class RecordedClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            self.arguments = kwargs
+            if handler:
+                kwargs = {**kwargs, "transport": httpx.MockTransport(handler)}
+            super().__init__(**kwargs)
+            built.append(self)
+
+    with patch.object(httpx, "AsyncClient", RecordedClient):
+        yield built
+
+
 def _client(
     handler: Callable[[httpx.Request], httpx.Response], **kwargs
 ) -> HumeAudioDecisionsClient:
     """A client whose requests ``handler`` answers instead of Hume."""
-    client = HumeAudioDecisionsClient(api_key="key", **kwargs)
-    client._http._transport = httpx.MockTransport(handler)
-    return client
+    with _http_clients(handler):
+        return HumeAudioDecisionsClient(api_key="key", **kwargs)
 
 
 def _reply(answers: dict, input_tokens: int = 1200) -> httpx.Response:
@@ -429,13 +451,15 @@ async def test_a_connection_that_cant_be_opened_at_setup_is_only_a_warning():
 
 @pytest.mark.asyncio
 async def test_a_client_of_its_own_is_closed_and_a_shared_one_is_not():
-    own = HumeAudioClassifier(api_key="key")
-    shared_client = HumeAudioDecisionsClient(api_key="key")
+    with _http_clients() as built:
+        own = HumeAudioClassifier(api_key="key")
+        shared_client = HumeAudioDecisionsClient(api_key="key")
     shared = HumeAudioClassifier(client=shared_client)
 
     await own.cleanup()
     await shared.cleanup()
 
-    assert own.client._http.is_closed
-    assert not shared_client._http.is_closed
+    own_http, shared_http = built
+    assert own_http.is_closed
+    assert not shared_http.is_closed
     await shared_client.close()
