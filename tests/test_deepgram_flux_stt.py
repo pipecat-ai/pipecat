@@ -152,6 +152,8 @@ class _FakeBidiSession:
 
     def __init__(self, events: list[tuple[str, int]], index: int, confirm: bool):
         self.is_active = False
+        # Every message the service sends, whether or not the session is active.
+        self.attempts: list[dict] = []
         self.received: list[dict] = []
         self.events = events
         self.index = index
@@ -173,6 +175,7 @@ class _FakeBidiSession:
         pass
 
     async def send_json(self, data: dict):
+        self.attempts.append(data)
         if not self.is_active:
             raise RuntimeError("session is closed")
         self.received.append(data)
@@ -846,7 +849,7 @@ async def test_force_end_turn_is_inert_on_a_closed_session():
 
         await session.service.force_end_turn()
 
-        assert bidi.received == []
+        assert bidi.attempts == []
         bidi.end()
 
 

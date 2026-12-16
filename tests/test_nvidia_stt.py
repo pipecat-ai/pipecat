@@ -164,11 +164,11 @@ class Harness:
 
 
 @asynccontextmanager
-async def harness(service, riva, *, user_audio=True):
+async def harness(service, riva, *, user_audio=True, tracing=False):
     """Start ``service`` against the fake NVIDIA client, with a capture after it."""
     riva.loop = asyncio.get_running_loop()
     manager = TaskManager()
-    setup = frame_processor_setup(manager, enable_usage_metrics=True)
+    setup = frame_processor_setup(manager, enable_usage_metrics=True, enable_tracing=tracing)
     before, after = Capture(), Capture()
     before.link(service)
     service.link(after)
@@ -482,6 +482,37 @@ async def test_split_result_reports_usage_once_before_its_frames(riva):
         or (isinstance(f, MetricsFrame) and any(isinstance(d, STTUsageMetricsData) for d in f.data))
     ]
     assert pushed == ["usage", "Hi there", "hello"]
+
+
+@pytest.mark.asyncio
+async def test_split_result_is_traced_as_one_span_with_the_full_transcript(riva):
+    """Tracing sees one STT span per result, holding every run's text."""
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    processor = SimpleSpanProcessor(exporter)
+    provider = trace.get_tracer_provider()
+    if not isinstance(provider, TracerProvider):
+        provider = TracerProvider()
+        trace.set_tracer_provider(provider)
+    provider.add_span_processor(processor)
+    response = _streaming_response(
+        "Hi there hello", words=[_word("Hi", 1), _word("there", 1), _word("hello", 2)]
+    )
+
+    try:
+        async with harness(_diarized_service(), riva, tracing=True) as h:
+            await h.respond(response, count=2)
+    finally:
+        processor.shutdown()
+
+    (span,) = [span for span in exporter.get_finished_spans() if span.name == "stt"]
+    assert span.attributes["transcript"] == "Hi there hello"
+    assert span.attributes["is_final"] is True
 
 
 @pytest.mark.asyncio

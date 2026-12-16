@@ -31,6 +31,7 @@ from speechmatics.agent_stt import (  # noqa: E402
 from speechmatics.agent_stt import TurnDetectionMode as AgentTurnDetectionMode  # noqa: E402
 
 from pipecat.frames.frames import (  # noqa: E402
+    CancelFrame,
     DataFrame,
     ErrorFrame,
     InterimTranscriptionFrame,
@@ -725,6 +726,29 @@ async def test_reconnect_stops_when_the_session_is_rejected(clients, backoffs):
 
         assert len(clients.clients) == 2
         assert not service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_the_reconnect_backoff_stops_reconnecting(clients, monkeypatch):
+    """A cancel that lands while a reconnect waits out its backoff leaves the service
+    closed: no session is opened after it."""
+    backoffs = []
+
+    def slow_backoff(attempt):
+        backoffs.append(attempt)
+        return 0.2
+
+    monkeypatch.setattr("pipecat.services.speechmatics.stt.exponential_backoff_time", slow_backoff)
+    clients.outcomes = [None, ConnectionError("timed out")]
+
+    async with started(_service()) as (before, _):
+        clients.last.emit({"message": "Error", "type": "session_timeout"})
+        await until(lambda: backoffs)
+        await before.process_frame(CancelFrame(), FrameDirection.DOWNSTREAM)
+        # Past the backoff, when the next attempt would have connected.
+        await asyncio.sleep(0.3)
+
+        assert len(clients.clients) == 2
 
 
 @pytest.mark.asyncio
