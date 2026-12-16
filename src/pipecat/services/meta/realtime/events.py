@@ -209,10 +209,10 @@ class SessionConfig(BaseModel):
         instructions: Instructions for the voice model, added to Meta's own
             system prompt.
         delegation_instructions: What the backend can do, so the voice model
-            knows which requests to delegate. CLIENT delegation needs them;
-            with RESPONSES delegation the server writes them from the
-            backend's tools when they're unset. Only meaningful with
-            ``delegation``.
+            knows which requests to delegate. ``None`` leaves them to the
+            server: with RESPONSES delegation it writes them from the
+            backend's tools, and with CLIENT delegation it uses a general
+            default. Only meaningful with ``delegation``.
         max_output_tokens: Output token cap per response.
         delegation: Delegation settings. ``None`` turns delegation off.
         preseeded_history: Earlier conversation, oldest first, at most

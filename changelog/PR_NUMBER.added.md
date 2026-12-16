@@ -1,20 +1,23 @@
-- Added `MetaRealtimeLLMService`, speech-to-speech conversation with Meta's Muse
-  Realtime Voice. Install it with `pipecat-ai[meta]`.
-    - The server detects turns and handles barge-in itself, so the pipeline
-      needs no VAD analyzer. Pass `turn_detection="manual_endpointing"`
-      to have Pipecat's turn strategies end turns instead.
-    - The voice model hands requests that need tools or reasoning to a
-      backend, chosen with the `delegation` argument.
-      `MetaRealtimeLLMService.ResponsesDelegation` has Meta host the backend
-      model, which calls the context's functions, and is the default when
-      the context has functions. `MetaRealtimeLLMService.ClientDelegation`
-      makes a `BackendLLMWorker` the backend, which works out each request
-      from the conversation since the previous delegation; list what it can do
-      in `Settings.delegation_instructions`. `None` turns delegation off.
-    - A session keeps the configuration it opens with, so a change to the
-      instructions, functions or settings opens a new session with the
-      conversation so far preseeded into it.
-    - Muse Realtime Voice takes the user's turns as speech. An appended user or
-      assistant message stays in the context and reaches the server with the
-      next session, and a typed user message that asks for a reply gets a
-      non-fatal error instead of a reply.
+- Added `MetaRealtimeLLMService` for speech-to-speech conversations with Meta's
+  Muse Realtime Voice: a voice model holds the conversation and hands requests
+  that need tools or reasoning to a backend model. Install it with
+  `pipecat-ai[meta]` and set `META_API_KEY`.
+    - Queue an `LLMRunFrame` to start the conversation. The bot speaks first
+      when the context ends with a user turn or a developer message, and
+      otherwise waits for the user.
+    - Meta's server detects when the user stops talking and handles
+      interruptions, so the pipeline needs no VAD. To have Pipecat's turn
+      strategies decide instead, pass `turn_detection="manual_endpointing"` and
+      add a VAD analyzer to the user aggregator.
+    - Choose the backend with the `delegation` argument:
+        - `MetaRealtimeLLMService.ResponsesDelegation()`: Meta runs the backend
+          model, which calls your context's functions.
+        - `MetaRealtimeLLMService.ClientDelegation(...)`: a `BackendLLMWorker`
+          you run is the backend, so you can use any LLM and tools.
+        - `None`: no backend; the voice model answers everything itself.
+        - Left out: `ResponsesDelegation()` when the context has functions, and
+          no backend otherwise.
+    - `Settings.delegation_instructions` tells the voice model which requests to
+      hand off. If unset, Meta's server writes its own.
+    - The user can only talk to the bot by voice: a typed user message that asks
+      for a reply gets a non-fatal error.
