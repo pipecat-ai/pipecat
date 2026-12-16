@@ -16,7 +16,6 @@ from pipecat.bus import (
 from pipecat.pipeline.job_context import (
     JobError,
     JobEvent,
-    JobGroup,
     JobGroupError,
     JobGroupEvent,
     JobGroupParams,
@@ -607,39 +606,41 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
 class TestRequestCancelJobGroup(unittest.IsolatedAsyncioTestCase):
     """External cancellation requests, which ``cancellable`` governs."""
 
-    async def _worker(self):
+    async def _worker_with_group(self, *, cancellable: bool):
+        """A worker with one job group sent to ``w1``, and the group's id."""
         bus, tm, registry = await create_test_env()
         parent = BaseWorker("parent")
         await setup_task(bus, registry, parent)
-        return parent
+        await registry.register(WorkerReadyData(worker_name="w1", runner="test-runner"))
+        job_id = await parent.request_job_group(
+            "w1", params=JobGroupParams(cancellable=cancellable)
+        )
+        return parent, job_id
 
     async def test_cancels_a_cancellable_group(self):
-        parent = await self._worker()
-        parent._job_groups["j1"] = JobGroup(job_id="j1", worker_names=["w1"], cancellable=True)
+        parent, job_id = await self._worker_with_group(cancellable=True)
 
-        self.assertTrue(await parent.request_cancel_job_group("j1", reason="user"))
-        self.assertNotIn("j1", parent._job_groups)
+        self.assertTrue(await parent.request_cancel_job_group(job_id, reason="user"))
+        self.assertNotIn(job_id, parent.job_groups)
 
     async def test_refuses_a_non_cancellable_group(self):
-        parent = await self._worker()
-        parent._job_groups["j1"] = JobGroup(job_id="j1", worker_names=["w1"], cancellable=False)
+        parent, job_id = await self._worker_with_group(cancellable=False)
 
-        self.assertFalse(await parent.request_cancel_job_group("j1"))
-        self.assertIn("j1", parent._job_groups)
+        self.assertFalse(await parent.request_cancel_job_group(job_id))
+        self.assertIn(job_id, parent.job_groups)
 
     async def test_refuses_an_unknown_group(self):
-        parent = await self._worker()
+        parent, _ = await self._worker_with_group(cancellable=True)
 
         self.assertFalse(await parent.request_cancel_job_group("nope"))
 
     async def test_worker_initiated_cancel_ignores_cancellable(self):
         """Shutdown, timeout and cancel_on_error go straight to cancel_job_group."""
-        parent = await self._worker()
-        parent._job_groups["j1"] = JobGroup(job_id="j1", worker_names=["w1"], cancellable=False)
+        parent, job_id = await self._worker_with_group(cancellable=False)
 
-        await parent.cancel_job_group("j1", reason="timeout")
+        await parent.cancel_job_group(job_id, reason="timeout")
 
-        self.assertNotIn("j1", parent._job_groups)
+        self.assertNotIn(job_id, parent.job_groups)
 
 
 class TestJobContext(unittest.IsolatedAsyncioTestCase):
