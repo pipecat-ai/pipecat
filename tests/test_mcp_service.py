@@ -829,6 +829,85 @@ class TestLifecycle(MCPClientTestBase):
         # Nothing is left for close() to do, and it says so quietly.
         await client.close()
 
+    async def test_cancelling_caller_after_ready_releases_session(self):
+        # If the caller is cancelled after _run_session resolves `ready` and
+        # parks on `closing.wait()`, before `await ready` resumes in start(),
+        # start() must still tear down the session task instead of dropping its handle.
+        client, server = self._make_client([_tool("tool_a")])
+        caller = asyncio.create_task(client.start())
+        await asyncio.sleep(0)  # caller starts _run_session and waits on ready
+        await asyncio.sleep(0)  # _run_session resolves ready; caller wakeup is queued next
+        session_task = client._session_task
+        self.assertIsNotNone(session_task)
+        self.assertIsNotNone(client._active_session)
+        self.assertFalse(caller.done())
+
+        try:
+            caller.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+
+            self.assertTrue(session_task.done())
+            self.assertEqual(server.exits, 1)
+            self.assertIs(server.enter_task, server.exit_task)
+            self.assertIsNone(client._active_session)
+            self.assertIsNone(client._session_task)
+
+            await client.close()
+            await client.start()
+            self.assertEqual(server.enters, 2)
+            await client.close()
+            self.assertEqual(server.exits, 2)
+        finally:
+            if not session_task.done():
+                if client._closing is not None:
+                    client._closing.set()
+                else:
+                    session_task.cancel()
+                await asyncio.gather(session_task, return_exceptions=True)
+
+    async def test_cancelling_caller_after_ready_keeps_handle_if_teardown_interrupted(self):
+        # A second cancellation while _start_locked awaits teardown must not
+        # orphan the still-running owner task before close() can drain it.
+        client, server = self._make_client([_tool("tool_a")])
+        teardown_started = asyncio.Event()
+        allow_teardown_finish = asyncio.Event()
+
+        async def slow_exit():
+            teardown_started.set()
+            await allow_teardown_finish.wait()
+
+        server.on_exit_once = slow_exit
+        caller = asyncio.create_task(client.start())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        session_task = client._session_task
+        self.assertIsNotNone(session_task)
+
+        try:
+            caller.cancel()
+            await asyncio.wait_for(teardown_started.wait(), timeout=0.3)
+            caller.cancel()  # interrupt _start_locked while awaiting session teardown
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+
+            self.assertFalse(session_task.done())
+            self.assertIs(client._session_task, session_task)
+            allow_teardown_finish.set()
+            await asyncio.wait_for(client.close(), timeout=1.0)
+            self.assertTrue(session_task.done())
+            self.assertEqual(server.exits, 1)
+            self.assertIsNone(client._active_session)
+            self.assertIsNone(client._session_task)
+        finally:
+            allow_teardown_finish.set()
+            if not session_task.done():
+                if client._closing is not None:
+                    client._closing.set()
+                else:
+                    session_task.cancel()
+                await asyncio.gather(session_task, return_exceptions=True)
+
     async def test_connection_nobody_awaits_is_released(self):
         # The connect can still land in the window between the caller's
         # cancellation and start() reacting to it, leaving a session with no one
