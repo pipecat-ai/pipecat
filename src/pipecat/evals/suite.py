@@ -258,6 +258,7 @@ def _scenario_record(run: "EvalRun", artifacts: dict) -> dict:
                 "event_name": f.event_name,
                 "kind": f.kind,
                 "reason": f.reason,
+                "confidence": f.confidence,
             }
             for f in (result.failures if result else [])
         ],
@@ -272,6 +273,7 @@ def _scenario_record(run: "EvalRun", artifacts: dict) -> dict:
                         "event_name": e.event_name,
                         "passed": e.passed,
                         "matched": e.matched,
+                        "confidence": e.confidence,
                     }
                     for e in t.expectations
                 ],
