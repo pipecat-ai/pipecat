@@ -1492,6 +1492,8 @@ class TTSService(AIService):
 
     async def _handle_tts_speak(self, frame: TTSSpeakFrame):
         """Speak a TTSSpeakFrame as a turn of its own, even in the middle of an LLM turn."""
+        # Before the turn context is saved, which getting ready may replace.
+        await self._prepare_to_speak()
         saved_sent_non_whitespace = self._sent_non_whitespace_in_context
         self._sent_non_whitespace_in_context = False
         # TTSSpeakFrame is independent — temporarily clear the turn context
@@ -1713,10 +1715,23 @@ class TTSService(AIService):
         )
         return AggregatedTextFrame(aggregation.text, aggregation.type, raw_text=raw_text)
 
+    async def _prepare_to_speak(self):
+        """Get the service ready to speak text, before the text's context is chosen.
+
+        Runs for every piece of text to be spoken. Does nothing by default. A
+        service overrides it to wait for, or set up, whatever the text needs;
+        a context it replaces meanwhile is not the one the text is spoken in.
+        """
+        pass
+
     async def _handle_aggregated_text(
         self, src_frame: AggregatedTextFrame, context_id: str | None = None
     ):
         """Speak aggregated text in ``context_id`` or a new context, or push it on if skipped."""
+        if context_id is None and src_frame.text_type not in self._skip_text_types:
+            # Before the context is chosen, which getting ready may replace. A
+            # caller that chose it got ready first.
+            await self._prepare_to_speak()
         context_id = context_id or self.create_context_id()
         if src_frame.text_type in self._skip_text_types:
             await self._push_skipped_text(src_frame, context_id)
@@ -2551,6 +2566,17 @@ class WebsocketTTSService(TTSService, WebsocketService):
         if self._turn_context_id:
             self._turn_context_id = None
             self._turn_context_id = self.create_context_id()
+
+    async def _prepare_to_speak(self):
+        # A dropped connection is the receive loop's to reopen, and reopening
+        # it closes the audio contexts open at the time.
+        await self._wait_for_receive_loop_reconnect()
+
+    async def _connect(self):
+        # run_tts connects on demand. A second connection would replace the
+        # receive loop's, or be replaced by it.
+        await self._wait_for_receive_loop_reconnect()
+        await super()._connect()
 
     async def _disconnect(self):
         # Subclasses call super()._disconnect() first, so this runs before they
