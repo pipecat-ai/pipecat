@@ -3133,8 +3133,8 @@
       "deprecated_in": "1.19.0",
       "removed_in": "2.0.0",
       "relation": "use_existing",
-      "replacement": "\"eu1\"",
-      "message": "Use ``\"eu1\"`` or ``\"us1\"`` instead of ``\"eu-west\"`` or ``\"us-west\"``. Will be removed in 2.0.0.",
+      "replacement": "url",
+      "message": "Use ``url`` instead. Will be removed in 2.0.0.",
       "location": "pipecat/services/gladia/stt.py"
     },
     {

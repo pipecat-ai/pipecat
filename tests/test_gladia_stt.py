@@ -208,30 +208,6 @@ def test_init_body_omits_model_set_to_none():
     assert "model" not in service._prepare_settings()
 
 
-@pytest.mark.parametrize(
-    ("region", "url"),
-    [
-        (None, "https://eu.api.gladia.io/v2/live"),
-        ("eu1", "https://eu.api.gladia.io/v2/live"),
-        ("us1", "https://us.api.gladia.io/v2/live"),
-    ],
-)
-def test_region_picks_the_gladia_connect_address(region, url):
-    service = GladiaSTTService(api_key="test-key", region=region)
-
-    assert service._url == url
-    assert service._region is None
-
-
-def test_url_overrides_region_and_receives_it_as_query_parameter():
-    service = GladiaSTTService(
-        api_key="test-key", region="us-west", url="https://api.gladia.io/v2/live"
-    )
-
-    assert service._url == "https://api.gladia.io/v2/live"
-    assert service._region == "us-west"
-
-
 def test_init_body_sends_configured_model_profile_and_diarization():
     service = GladiaSTTService(
         api_key="test-key",
@@ -246,18 +222,36 @@ def test_init_body_sends_configured_model_profile_and_diarization():
     assert body["diarization"] is True
 
 
+def test_url_defaults_to_gladia_connect_eu_address():
+    service = GladiaSTTService(api_key="test-key")
+
+    assert service._url == "https://eu.api.gladia.io/v2/live"
+    assert service._region is None
+
+
 @pytest.mark.parametrize(
-    ("legacy", "url"),
+    ("region", "url"),
     [
         ("eu-west", "https://eu.api.gladia.io/v2/live"),
         ("us-west", "https://us.api.gladia.io/v2/live"),
     ],
 )
-def test_legacy_region_picks_its_gladia_connect_address(legacy, url):
-    with pytest.warns(DeprecationWarning, match=f'region="{legacy}"'):
-        service = GladiaSTTService(api_key="test-key", region=legacy)
+def test_deprecated_region_picks_its_gladia_connect_address(region, url):
+    with pytest.warns(DeprecationWarning, match="region"):
+        service = GladiaSTTService(api_key="test-key", region=region)
 
     assert service._url == url
+    assert service._region is None
+
+
+def test_deprecated_region_is_sent_as_query_parameter_to_a_set_url():
+    with pytest.warns(DeprecationWarning, match="region"):
+        service = GladiaSTTService(
+            api_key="test-key", region="us-west", url="https://api.gladia.io/v2/live"
+        )
+
+    assert service._url == "https://api.gladia.io/v2/live"
+    assert service._region == "us-west"
 
 
 @pytest.mark.parametrize(
@@ -396,8 +390,9 @@ class _FakeClientSession:
 @pytest.mark.parametrize(
     ("url", "hint"),
     [
-        ("https://api.gladia.io/v2/live", "region='eu1' or 'us1'"),
-        ("https://eu.api.gladia.io/v2/live", "url='https://api.gladia.io/v2/live'"),
+        ("https://api.gladia.io/v2/live", "url='https://eu.api.gladia.io/v2/live'"),
+        ("https://eu.api.gladia.io/v2/live", "url='https://us.api.gladia.io/v2/live'"),
+        ("https://us.api.gladia.io/v2/live", "url='https://eu.api.gladia.io/v2/live'"),
         ("https://gladia.example.com/v2/live", None),
     ],
 )

@@ -172,21 +172,22 @@ def language_to_gladia_language(language: Language) -> str:
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
 
 
-GLADIA_CLASSIC_URL = "https://api.gladia.io/v2/live"
-GLADIA_CONNECT_URLS = {
-    "eu1": "https://eu.api.gladia.io/v2/live",
-    "us1": "https://us.api.gladia.io/v2/live",
-}
+_CONNECT_EU_URL = "https://eu.api.gladia.io/v2/live"
+_CONNECT_US_URL = "https://us.api.gladia.io/v2/live"
+_CLASSIC_URL = "https://api.gladia.io/v2/live"
 
 
 def _unauthorized_hint(url: str) -> str:
     """Return where else a key rejected at ``url`` may belong, or an empty string."""
-    if url == GLADIA_CLASSIC_URL:
-        return " (Gladia Connect keys use their region's address: set region='eu1' or 'us1')"
-    if url in GLADIA_CONNECT_URLS.values():
+    classic = f"a Gladia Classic key needs url='{_CLASSIC_URL}' and model='solaria-1'"
+    if url == _CONNECT_EU_URL:
+        return f" (a US Gladia Connect key needs url='{_CONNECT_US_URL}'; {classic})"
+    if url == _CONNECT_US_URL:
+        return f" (an EU Gladia Connect key needs url='{_CONNECT_EU_URL}'; {classic})"
+    if url == _CLASSIC_URL:
         return (
-            " (a key from the other Gladia Connect region needs that region set; a Gladia "
-            f"Classic key needs url='{GLADIA_CLASSIC_URL}' and model='solaria-1')"
+            f" (a Gladia Connect key needs its region's address: url='{_CONNECT_EU_URL}' "
+            f"or url='{_CONNECT_US_URL}')"
         )
     return ""
 
@@ -249,9 +250,10 @@ class GladiaSTTService(WebsocketSTTService):
     with support for multiple languages, custom vocabulary, and various processing options.
     Provides automatic reconnection, audio buffering, and comprehensive error handling.
 
-    Connects to Gladia Connect at the address of ``region``. Gladia Classic
-    accounts set ``url="https://api.gladia.io/v2/live"`` and a model Classic
-    serves, such as ``"solaria-1"``.
+    Connects to Gladia Connect's EU address by default. US accounts set
+    ``url="https://us.api.gladia.io/v2/live"``; Gladia Classic accounts set
+    ``url="https://api.gladia.io/v2/live"`` and a model Classic serves, such as
+    ``"solaria-1"``.
 
     For complete API documentation, see: https://docs.gladia.io/api-reference/v2/live/init
     """
@@ -263,8 +265,8 @@ class GladiaSTTService(WebsocketSTTService):
         self,
         *,
         api_key: str,
-        region: Literal["eu1", "us1", "eu-west", "us-west"] | None = None,
-        url: str | None = None,
+        region: Literal["us-west", "eu-west"] | None = None,
+        url: str = _CONNECT_EU_URL,
         encoding: str = "wav/pcm",
         bit_depth: int = 16,
         channels: int = 1,
@@ -281,18 +283,18 @@ class GladiaSTTService(WebsocketSTTService):
 
         Args:
             api_key: Gladia API key for authentication.
-            region: Region chosen at Gladia Connect signup, which picks the address:
-                ``"eu1"`` (``https://eu.api.gladia.io``) or ``"us1"``
-                (``https://us.api.gladia.io``). Defaults to ``"eu1"``. A key works
-                only at its own region's address. With ``url`` set, it is sent as
-                the ``region`` query parameter instead.
+            region: Region used to process audio: ``"us-west"`` or ``"eu-west"``.
+                With ``url`` left at its default, picks that region's Gladia
+                Connect address; otherwise sent as the ``region`` query parameter.
 
                 .. deprecated:: 1.19.0
-                    Use ``"eu1"`` or ``"us1"`` instead of ``"eu-west"`` or
-                    ``"us-west"``. Will be removed in 2.0.0.
+                    Use ``url`` instead. Will be removed in 2.0.0.
 
-            url: Gladia live API URL, overriding the address ``region`` picks. Gladia
-                Classic accounts use ``"https://api.gladia.io/v2/live"``.
+            url: Gladia live API URL. Defaults to Gladia Connect's EU address,
+                ``"https://eu.api.gladia.io/v2/live"``. A key works only at the
+                address of the region chosen at signup, so US accounts use
+                ``"https://us.api.gladia.io/v2/live"``. Gladia Classic accounts use
+                ``"https://api.gladia.io/v2/live"``.
             encoding: Audio encoding format. Defaults to ``"wav/pcm"``.
             bit_depth: Audio bit depth. Defaults to 16.
             channels: Number of audio channels. Defaults to 1.
@@ -380,20 +382,21 @@ class GladiaSTTService(WebsocketSTTService):
             **kwargs,
         )
 
-        connect_region = region
-        if region in ("eu-west", "us-west"):
-            connect_region = "eu1" if region == "eu-west" else "us1"
+        if region is not None:
             warn_deprecated(
-                f'`region="{region}"` is deprecated since 1.19.0 and will be removed in '
-                f'2.0.0. Use `region="{connect_region}"` instead.',
+                "`GladiaSTTService(region=...)` is deprecated since 1.19.0 and will be "
+                "removed in 2.0.0. Use `url` instead.",
                 stacklevel=2,
             )
+            # A Gladia Connect address is its region, so the query parameter goes
+            # only to an address set with `url`.
+            if url == _CONNECT_EU_URL:
+                url = _CONNECT_EU_URL if region == "eu-west" else _CONNECT_US_URL
+                region = None
 
         self._api_key = api_key
-        # A Gladia Connect address is its region, so the query parameter goes
-        # only to an address set with `url`, as given.
-        self._region = region if url else None
-        self._url = url or GLADIA_CONNECT_URLS[connect_region or "eu1"]
+        self._region = region
+        self._url = url
         self._receive_task = None
 
         # Init-only connection config

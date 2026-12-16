@@ -40,12 +40,10 @@ class TranscriptionLogger(FrameProcessor):
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    region = os.getenv("GLADIA_REGION", "eu1")
-    assert region in ("us1", "eu1"), f"Invalid GLADIA_REGION: {region}"
-
     stt = GladiaSTTService(
         api_key=os.environ["GLADIA_API_KEY"],
-        region=region,
+        # US accounts use https://us.api.gladia.io/v2/live
+        url=os.getenv("GLADIA_URL", "https://eu.api.gladia.io/v2/live"),
         # settings=GladiaSTTSettings(
         #     language_config=LanguageConfig(
         #         languages=[Language.FR],
