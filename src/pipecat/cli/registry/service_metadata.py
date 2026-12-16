@@ -687,6 +687,15 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="inference_net_llm",
+            label="Inference.net",
+            package="pipecat-ai[inference-net]",
+            class_name=["InferenceNetLLMService"],
+            env_prefix="INFERENCE",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
             value="mistral_llm",
             label="Mistral",
             package="pipecat-ai[mistral]",
