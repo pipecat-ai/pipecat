@@ -389,21 +389,29 @@ async def test_soniox_run_tts_send_failure_yields_error_with_exception(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_soniox_run_tts_connect_failure_yields_error_with_exception(monkeypatch):
-    from pipecat.frames.frames import ErrorFrame
+async def test_soniox_connect_failure_reports_error_with_exception():
+    from websockets.asyncio.server import serve
+    from websockets.exceptions import InvalidStatus
 
-    service = SonioxTTSService(api_key="test-key")
-    service._websocket = None
+    from pipecat.frames.frames import ErrorFrame, TTSSpeakFrame
+    from pipecat.tests.utils import run_test
 
-    async def failing_connect(*args, **kwargs):
-        raise TimeoutError("no answer")
+    async def refuse(connection, request):
+        return connection.respond(503, "unavailable")
 
-    monkeypatch.setattr(service, "_connect", failing_connect)
+    async with serve(lambda websocket: None, "127.0.0.1", 0, process_request=refuse) as server:
+        port = server.sockets[0].getsockname()[1]
+        service = SonioxTTSService(api_key="test-key", url=f"ws://127.0.0.1:{port}")
+        _, up_frames = await run_test(
+            service,
+            frames_to_send=[TTSSpeakFrame("Hello.")],
+            expected_down_frames=None,
+            expected_up_frames=None,
+        )
 
-    frames = [frame async for frame in service.run_tts("Hello.", "stream-1")]
-
-    errors = [frame for frame in frames if isinstance(frame, ErrorFrame)]
-    assert isinstance(errors[-1].exception, TimeoutError)
+    refused = [f for f in up_frames if isinstance(f, ErrorFrame) and "HTTP 503" in f.error]
+    assert refused
+    assert all(isinstance(f.exception, InvalidStatus) for f in refused)
 
 
 @pytest.mark.parametrize("language", [Language.NB, Language.NB_NO])
