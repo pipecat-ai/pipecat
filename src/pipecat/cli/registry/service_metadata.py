@@ -109,6 +109,10 @@ EXCLUDED_SERVICES: dict[str, str] = {
         "Hears the user but replies with text, so it needs a TTS service and no STT; "
         "neither the cascade nor the realtime bot template fits that."
     ),
+    # Self-hosted NIM with no CLI entry
+    "NvidiaTranscribeSTTService": (
+        "HTTP-only NIM that needs a self-hosted base_url; the CLI doesn't offer it."
+    ),
 }
 
 
