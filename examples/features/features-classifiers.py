@@ -44,9 +44,6 @@ from pipecat.classifiers.cloudflare.clef.classifier import ClefClassifier
 from pipecat.classifiers.google.decisions.classifier import GoogleDecisionsClassifier
 from pipecat.classifiers.llm.classifier import LLMClassifier
 from pipecat.classifiers.nvidia.nemotron_decision.classifier import NemotronDecisionClassifier
-from pipecat.classifiers.nvidia.nemotron_decision.client import (
-    DEFAULT_BASE_URL as NEMOTRON_DEFAULT_BASE_URL,
-)
 from pipecat.classifiers.openai.decisions.classifier import OpenAIDecisionsClassifier
 from pipecat.classifiers.typesafe.jev.classifier import JevClassifier
 from pipecat.classifiers.zoom.decisions.classifier import ZoomDecisionsClassifier
@@ -165,7 +162,7 @@ if __name__ == "__main__":
         metavar="MODEL",
         nargs="?",
         const="nvidia/nemotron-3.5-decision-8b",
-        help="use NVIDIA Nemotron Decision instead of Jev (NEMOTRON_DECISION_BASE_URL for your own server)",
+        help="use NVIDIA Nemotron Decision instead of Jev",
     )
     parser.add_argument("--llm", metavar="MODEL", help="use an OpenAI model instead of Jev")
     args = parser.parse_args()
@@ -191,11 +188,14 @@ if __name__ == "__main__":
         classifier = ZoomDecisionsClassifier(api_key=os.environ["ZOOM_AI_API_KEY"], model=args.zoom)
         asyncio.run(main(classifier))
     elif args.nemotron:
-        classifier = NemotronDecisionClassifier(
-            api_key=os.getenv("NVIDIA_API_KEY"),
-            base_url=os.getenv("NEMOTRON_DECISION_BASE_URL", NEMOTRON_DEFAULT_BASE_URL),
-            model=args.nemotron,
-        )
+        if base_url := os.getenv("NEMOTRON_DECISION_BASE_URL"):
+            classifier = NemotronDecisionClassifier(
+                base_url=base_url, api_key=os.getenv("NVIDIA_API_KEY"), model=args.nemotron
+            )
+        else:
+            classifier = NemotronDecisionClassifier(
+                api_key=os.environ["NVIDIA_API_KEY"], model=args.nemotron
+            )
         asyncio.run(main(classifier))
     elif args.llm:
         llm = OpenAILLMService(
