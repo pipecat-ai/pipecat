@@ -59,7 +59,7 @@ SERVICE_CONFIGS = {
     "gladia_stt": (
         "GladiaSTTService(\n"
         '        api_key=os.environ["GLADIA_API_KEY"],\n'
-        '        region=os.getenv("GLADIA_REGION")\n'
+        '        url=os.getenv("GLADIA_URL", "https://eu.api.gladia.io/v2/live")\n'
         "    )\n"
     ),
     "google_stt": 'GoogleSTTService(credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))',
@@ -204,7 +204,7 @@ SERVICE_CONFIGS = {
         "GoogleInteractionsVertexLLMService(\n"
         '        project_id=os.environ["GOOGLE_PROJECT_ID"],\n'
         '        credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),\n'
-        '        location=os.getenv("GOOGLE_LOCATION"),\n'
+        '        location=os.getenv("GOOGLE_LOCATION", "global"),\n'
         "        settings=GoogleInteractionsVertexLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "gemini-3.8-flash",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -214,7 +214,7 @@ SERVICE_CONFIGS = {
     "google_vertex_llm": (
         "GoogleVertexLLMService(\n"
         '        credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),\n'
-        '        location=os.getenv("GOOGLE_LOCATION"),\n'
+        '        location=os.getenv("GOOGLE_LOCATION", "global"),\n'
         '        project_id=os.environ["GOOGLE_PROJECT_ID"],\n'
         "        settings=GoogleVertexLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "gemini-3.8-flash",\n'

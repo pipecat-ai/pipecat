@@ -384,7 +384,7 @@ class ServiceRegistry:
             package="pipecat-ai[gladia]",
             class_name=["GladiaSTTService"],
             env_prefix="GLADIA",
-            include_params=["api_key", "region"],
+            include_params=["api_key", "url"],
         ),
         ServiceDefinition(
             value="google_stt",
