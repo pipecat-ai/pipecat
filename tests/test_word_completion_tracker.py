@@ -3267,3 +3267,71 @@ class TestWordsCarryingTheirOwnSpacing(unittest.TestCase):
         tracker.add_word_and_check_complete("world")
         self.assertEqual(tracker.get_word_for_frame(), "world")
         self.assertEqual(tracker.get_llm_consumed(), "world")
+
+
+class TestComparisonSignsAreSpokenText(unittest.TestCase):
+    """A ``<`` or ``>`` used as a comparison is text, and every cursor walks it as
+    text: nothing reaches past the words reported so far.
+    """
+
+    def _walk(self, text, words):
+        tracker = WordCompletionTracker(text, llm_text=text)
+        steps = []
+        for word in words:
+            tracker.add_word_and_check_complete(word)
+            steps.append(
+                (
+                    tracker.get_word_for_frame(),
+                    tracker.get_accumulated_llm_text(),
+                    tracker.get_accumulated_user_facing_text(),
+                )
+            )
+        return tracker, steps
+
+    def test_signs_reported_as_words(self):
+        tracker, steps = self._walk(
+            "Is 3 < 5 and 7 > 2?", ["Is", "3", "<", "5", "and", "7", ">", "2?"]
+        )
+        self.assertEqual(
+            steps,
+            [
+                ("Is", "Is", "Is"),
+                ("3", "Is 3", "Is 3"),
+                ("<", "Is 3 <", "Is 3 <"),
+                ("5", "Is 3 < 5", "Is 3 < 5"),
+                ("and", "Is 3 < 5 and", "Is 3 < 5 and"),
+                ("7", "Is 3 < 5 and 7", "Is 3 < 5 and 7"),
+                (">", "Is 3 < 5 and 7 >", "Is 3 < 5 and 7 >"),
+                ("2?", "Is 3 < 5 and 7 > 2?", "Is 3 < 5 and 7 > 2?"),
+            ],
+        )
+        self.assertTrue(tracker.is_complete)
+
+    def test_signs_not_reported(self):
+        tracker, steps = self._walk("Is 3 < 5 and 7 > 2?", ["Is", "3", "5", "and", "7", "2?"])
+        self.assertEqual(
+            [llm for _, llm, _ in steps],
+            ["Is", "Is 3", "Is 3 < 5", "Is 3 < 5 and", "Is 3 < 5 and 7", "Is 3 < 5 and 7 > 2?"],
+        )
+        self.assertEqual([word for word, _, _ in steps], ["Is", "3", "5", "and", "7", "2?"])
+        self.assertTrue(tracker.is_complete)
+
+    def test_unspaced_signs(self):
+        tracker, steps = self._walk("Is 3<5 and 7>2?", ["Is", "3<5", "and", "7>2?"])
+        self.assertEqual(
+            steps,
+            [
+                ("Is", "Is", "Is"),
+                ("3<5", "Is 3<5", "Is 3<5"),
+                ("and", "Is 3<5 and", "Is 3<5 and"),
+                ("7>2?", "Is 3<5 and 7>2?", "Is 3<5 and 7>2?"),
+            ],
+        )
+        self.assertTrue(tracker.is_complete)
+
+    def test_minimax_pause_tag_is_not_shown(self):
+        tracker, steps = self._walk("Sure <#0.5#> one moment", ["Sure", "one", "moment"])
+        self.assertEqual([word for word, _, _ in steps], ["Sure", "one", "moment"])
+        self.assertEqual(steps[-1][1], "Sure <#0.5#> one moment")
+        self.assertNotIn("#", steps[-1][2])
+        self.assertTrue(tracker.is_complete)
