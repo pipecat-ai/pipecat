@@ -218,21 +218,23 @@ class SambaNovaLLMService(OpenAILLMService):
                         # the response is done, we package up all the arguments and the function name and
                         # yield a frame containing the function name and the arguments.
 
-                        tool_call = chunk.choices[0].delta.tool_calls[0]
-                        if tool_call.index != func_idx:
-                            functions_list.append(function_name)
-                            arguments_list.append(arguments)
-                            tool_id_list.append(tool_call_id)
-                            function_name = ""
-                            arguments = ""
-                            tool_call_id = ""
-                            func_idx += 1
-                        if tool_call.function and tool_call.function.name:
-                            function_name += tool_call.function.name
-                            tool_call_id = tool_call.id
-                        if tool_call.function and tool_call.function.arguments:
-                            # Keep iterating through the response to collect all the argument fragments
-                            arguments += tool_call.function.arguments
+                        # One delta can carry several calls (Ollama sends parallel calls
+                        # complete in a single chunk), so handle each of them.
+                        for tool_call in chunk.choices[0].delta.tool_calls:
+                            if tool_call.index != func_idx:
+                                functions_list.append(function_name)
+                                arguments_list.append(arguments)
+                                tool_id_list.append(tool_call_id)
+                                function_name = ""
+                                arguments = ""
+                                tool_call_id = ""
+                                func_idx += 1
+                            if tool_call.function and tool_call.function.name:
+                                function_name += tool_call.function.name
+                                tool_call_id = tool_call.id
+                            if tool_call.function and tool_call.function.arguments:
+                                # Keep iterating through the response to collect all the argument fragments
+                                arguments += tool_call.function.arguments
                     elif chunk.choices[0].delta.content:
                         await self._push_llm_text(chunk.choices[0].delta.content)
 
