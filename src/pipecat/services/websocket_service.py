@@ -694,24 +694,6 @@ class WebsocketService(ABC):
             self._receive_loop_active = False
             self._receive_loop_settled.set()
 
-    async def _wait_for_receive_loop_reconnect(self):
-        """Wait while the receive loop still owns a connection that isn't open.
-
-        A connection that dropped under a running receive loop is reopened by
-        that loop. Connecting here as well would open a second connection that
-        replaces the loop's, or is replaced by it.
-        """
-        while (
-            self._receive_loop_active
-            and not self._disconnecting
-            and (
-                self._reconnect_in_progress
-                or (self._websocket is not None and self._websocket.state is not State.OPEN)
-            )
-        ):
-            self._receive_loop_settled.clear()
-            await self._receive_loop_settled.wait()
-
     async def _connect(self):
         """Connect to the service and reset disconnecting flag.
 

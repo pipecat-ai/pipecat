@@ -2580,6 +2580,21 @@ class WebsocketTTSService(TTSService, WebsocketService):
             return
         await self._connect()
 
+    async def _wait_for_receive_loop_reconnect(self):
+        """Wait while the receive loop still owns a connection that isn't open.
+
+        A connection that dropped under a running receive loop is reopened by
+        that loop. Connecting here as well would open a second connection that
+        replaces the loop's, or is replaced by it.
+        """
+        while (
+            self._receive_loop_active
+            and not self._disconnecting
+            and (self._reconnect_in_progress or not self._connection_open())
+        ):
+            self._receive_loop_settled.clear()
+            await self._receive_loop_settled.wait()
+
     def _connection_open(self) -> bool:
         """Whether the connection is open to send text on.
 
