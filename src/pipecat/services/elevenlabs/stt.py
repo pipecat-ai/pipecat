@@ -589,7 +589,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="scribe_v2_realtime",
+            model="scribe_v3_live",
             language=None,
             vad_silence_threshold_secs=None,
             end_of_turn_threshold=None,
