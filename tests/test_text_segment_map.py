@@ -8,7 +8,7 @@ import unittest
 
 from pipecat.utils.context.text_segment_map import TextSegmentMap, _HopKind
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
-from pipecat.utils.text.alnum_utils import fold_for_matching
+from pipecat.utils.text.alnum_utils import alnum_only, fold_for_matching
 
 
 class TestTextSegmentMapBuild(unittest.TestCase):
@@ -571,6 +571,14 @@ class TestFoldPreservesLength(unittest.TestCase):
         """
         for char in ("\ufb01", "\u00bd", "\uff11", "\u4e09", "\u2032", "\u00a0"):
             self.assertEqual(fold_for_matching(char), char)
+
+    def test_greek_sigma_case_variants_fold_together(self):
+        # Greek sigma lowercases to σ mid-word but ς word-finally, and
+        # per-character lower() maps Σ to σ while leaving ς as-is. Case
+        # variants of the same word must still fold to the same string.
+        self.assertEqual(fold_for_matching("ΟΔΟΣ"), fold_for_matching("οδος"))
+        self.assertEqual(fold_for_matching("ΟΔΟΣ"), "οδοσ")
+        self.assertEqual(alnum_only("ΟΔΟΣ"), alnum_only("οδος"))
 
 
 if __name__ == "__main__":

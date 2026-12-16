@@ -69,8 +69,14 @@ def _fold_accented_char(char: str) -> str:
     """
     nfd = unicodedata.normalize("NFD", char)
     if len(nfd) >= 2 and unicodedata.category(nfd[1]) == "Mn":
-        return nfd[0].lower()
-    return char.lower()
+        folded = nfd[0].lower()
+    else:
+        folded = char.lower()
+    # Greek sigma has two lowercase forms, medial σ and word-final ς.
+    # Per-character lower() maps Σ to σ but leaves ς unchanged, so case
+    # variants of the same word ("ΟΔΟΣ" vs "οδος") would not fold together.
+    # Both forms casefold to σ; normalize to it (still 1 char -> 1 char).
+    return "σ" if folded == "ς" else folded
 
 
 def fold_for_matching(text: str) -> str:
