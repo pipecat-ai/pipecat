@@ -1621,7 +1621,7 @@ tests/test_soniox_stt.py _user_turn_open 2
 tests/test_soniox_stt.py _warned_untimed_text 1
 tests/test_soniox_stt.py _websocket 22
 tests/test_soniox_tts.py _aggregated_frame_sequencer 1
-tests/test_soniox_tts.py _connect 2
+tests/test_soniox_tts.py _connect 1
 tests/test_soniox_tts.py _disconnect 1
 tests/test_soniox_tts.py _expression_formatter 1
 tests/test_soniox_tts.py _flushed 3
@@ -1637,7 +1637,7 @@ tests/test_soniox_tts.py _slots 4
 tests/test_soniox_tts.py _to_word_times 15
 tests/test_soniox_tts.py _turn_context_id 3
 tests/test_soniox_tts.py _update_settings 2
-tests/test_soniox_tts.py _websocket 8
+tests/test_soniox_tts.py _websocket 7
 tests/test_soundfile_mixer.py _sounds 4
 tests/test_speechify_tts.py _SpeechMarkAccumulator 1
 tests/test_speechify_tts.py _output_format_from_sample_rate 1

@@ -207,8 +207,8 @@ class ResembleAITTSService(WebsocketTTSService):
         """Connect to the Resemble AI WebSocket."""
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Disconnect from the Resemble AI WebSocket."""
@@ -446,9 +446,6 @@ class ResembleAITTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             if not self.audio_context_available(context_id):
                 await self.create_audio_context(context_id)
                 await self.start_ttfb_metrics()

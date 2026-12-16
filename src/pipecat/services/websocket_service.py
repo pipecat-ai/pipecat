@@ -250,6 +250,11 @@ class WebsocketService(ABC):
         self._ws_close_timeout = ws_close_timeout
         self._ws_send_timeout = ws_send_timeout
         self._reconnect_in_progress: bool = False
+        # True while the receive loop runs. The loop owns the connection then:
+        # a dropped one is the loop's to reopen.
+        self._receive_loop_active: bool = False
+        # Set when the receive loop finishes a reconnect or exits.
+        self._receive_loop_settled = asyncio.Event()
         self._disconnecting: bool = False
         # Rapid failure detection: when a server accepts the WebSocket handshake
         # but immediately closes the connection (e.g. invalid API key, policy
@@ -291,6 +296,10 @@ class WebsocketService(ABC):
             logger.debug(f"{self}: dropping a websocket connection that is still open, aborting it")
             previous.transport.abort()
         self.__websocket_connection = websocket
+        # Text waiting for the receive loop checks the new connection.
+        settled = getattr(self, "_receive_loop_settled", None)
+        if previous is not websocket and settled:
+            settled.set()
 
     @property
     def _is_service_usable(self) -> bool:
@@ -509,6 +518,7 @@ class WebsocketService(ABC):
             return False
         finally:
             self._reconnect_in_progress = False
+            self._receive_loop_settled.set()
 
     @deprecated(
         "`WebsocketService.send_with_retry` is deprecated since 1.14.0 and will be removed in "
@@ -653,35 +663,40 @@ class WebsocketService(ABC):
         Args:
             report_error: Callback function to report connection errors.
         """
-        while True:
-            self._last_connect_time = time.monotonic()
-            try:
-                await self._receive_messages()
-                # _receive_messages() returned normally. This happens when the websocket
-                # closes gracefully (server sent close frame). The async for loop over
-                # the websocket exits without raising an exception in this case.
-                # We must handle this to avoid an infinite loop.
-                message = f"{self} connection closed by server"
-                should_continue = await self._maybe_try_reconnect(message, report_error)
-                if not should_continue:
+        self._receive_loop_active = True
+        try:
+            while True:
+                self._last_connect_time = time.monotonic()
+                try:
+                    await self._receive_messages()
+                    # _receive_messages() returned normally. This happens when the websocket
+                    # closes gracefully (server sent close frame). The async for loop over
+                    # the websocket exits without raising an exception in this case.
+                    # We must handle this to avoid an infinite loop.
+                    message = f"{self} connection closed by server"
+                    should_continue = await self._maybe_try_reconnect(message, report_error)
+                    if not should_continue:
+                        break
+                except ConnectionClosedOK as e:
+                    # Normal closure, don't retry
+                    logger.debug(f"{self} connection closed normally: {e}")
                     break
-            except ConnectionClosedOK as e:
-                # Normal closure, don't retry
-                logger.debug(f"{self} connection closed normally: {e}")
-                break
-            except ConnectionClosedError as e:
-                # Connection closed with error (e.g., no close frame received/sent)
-                # This often indicates network issues, server problems, or abrupt disconnection
-                message = f"{self} connection closed, but with an error: {e}"
-                should_continue = await self._maybe_try_reconnect(message, report_error, e)
-                if not should_continue:
-                    break
-            except Exception as e:
-                # General error during message receiving
-                message = f"{self} error receiving messages: {e}"
-                should_continue = await self._maybe_try_reconnect(message, report_error, e)
-                if not should_continue:
-                    break
+                except ConnectionClosedError as e:
+                    # Connection closed with error (e.g., no close frame received/sent)
+                    # This often indicates network issues, server problems, or abrupt disconnection
+                    message = f"{self} connection closed, but with an error: {e}"
+                    should_continue = await self._maybe_try_reconnect(message, report_error, e)
+                    if not should_continue:
+                        break
+                except Exception as e:
+                    # General error during message receiving
+                    message = f"{self} error receiving messages: {e}"
+                    should_continue = await self._maybe_try_reconnect(message, report_error, e)
+                    if not should_continue:
+                        break
+        finally:
+            self._receive_loop_active = False
+            self._receive_loop_settled.set()
 
     async def _connect(self):
         """Connect to the service and reset disconnecting flag.

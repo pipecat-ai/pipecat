@@ -269,7 +269,8 @@ async def test_a_receive_loop_reconnect_waits_out_a_retry_after():
 
 
 class _OnDemandTTSService(WebsocketTTSService):
-    """Connects the way websocket TTS services do: at start, and again on demand to speak.
+    """Connects the way websocket TTS services do: at start, and again on demand to speak,
+    which the base class does before the text reaches ``run_tts``.
 
     A failed connect reports an error and leaves no websocket.
     """
@@ -299,8 +300,6 @@ class _OnDemandTTSService(WebsocketTTSService):
         pass
 
     async def run_tts(self, text: str, context_id: str):
-        if not self._websocket or self._websocket.state is State.CLOSED:
-            await self._connect()
         yield None
 
 

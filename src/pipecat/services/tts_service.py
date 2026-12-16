@@ -1492,6 +1492,10 @@ class TTSService(AIService):
 
     async def _handle_tts_speak(self, frame: TTSSpeakFrame):
         """Speak a TTSSpeakFrame as a turn of its own, even in the middle of an LLM turn."""
+        # Get ready before saving the turn's context ID below: a reconnect while
+        # getting ready replaces it, and restoring the old one would leave the rest
+        # of the turn in a closed context.
+        await self._prepare_to_speak()
         saved_sent_non_whitespace = self._sent_non_whitespace_in_context
         self._sent_non_whitespace_in_context = False
         # TTSSpeakFrame is independent — temporarily clear the turn context
@@ -1713,10 +1717,23 @@ class TTSService(AIService):
         )
         return AggregatedTextFrame(aggregation.text, aggregation.type, raw_text=raw_text)
 
+    async def _prepare_to_speak(self):
+        """Get the service ready to speak text, before the text's context is chosen.
+
+        Runs for every piece of text to be spoken. Does nothing by default. A
+        service overrides it to wait for, or set up, whatever the text needs;
+        a context it replaces meanwhile is not the one the text is spoken in.
+        """
+        pass
+
     async def _handle_aggregated_text(
         self, src_frame: AggregatedTextFrame, context_id: str | None = None
     ):
         """Speak aggregated text in ``context_id`` or a new context, or push it on if skipped."""
+        if context_id is None and src_frame.text_type not in self._skip_text_types:
+            # Get ready before choosing the context, since a reconnect while getting
+            # ready replaces the turn's. A caller passing a context got ready itself.
+            await self._prepare_to_speak()
         context_id = context_id or self.create_context_id()
         if src_frame.text_type in self._skip_text_types:
             await self._push_skipped_text(src_frame, context_id)
@@ -2495,6 +2512,7 @@ class WebsocketTTSService(TTSService, WebsocketService):
         TTSService.__init__(self, **kwargs)
         WebsocketService.__init__(self, reconnect_on_error=reconnect_on_error, **kwargs)
         self._keepalive_task: asyncio.Task | None = None
+        self._receive_task: asyncio.Task | None = None
 
     @property
     def supports_processing_metrics(self) -> bool:
@@ -2551,6 +2569,49 @@ class WebsocketTTSService(TTSService, WebsocketService):
         if self._turn_context_id:
             self._turn_context_id = None
             self._turn_context_id = self.create_context_id()
+
+    async def _prepare_to_speak(self):
+        # A dropped connection is the receive loop's to reopen, and reopening
+        # it closes the audio contexts open at the time.
+        await self._wait_for_receive_loop_reconnect()
+        # With no receive loop to reopen it, the text connects. While failed
+        # handshakes hold back another, it goes unsent without one.
+        if self._connection_open() or not self.is_usable or self._connect_held_back:
+            return
+        await self._connect()
+
+    async def _wait_for_receive_loop_reconnect(self):
+        """Wait while the receive loop still owns a connection that isn't open.
+
+        A connection that dropped under a running receive loop is reopened by
+        that loop. Connecting here as well would open a second connection that
+        replaces the loop's, or is replaced by it.
+        """
+        while (
+            self._receive_loop_active
+            and not self._disconnecting
+            and (self._reconnect_in_progress or not self._connection_open())
+        ):
+            self._receive_loop_settled.clear()
+            await self._receive_loop_settled.wait()
+
+    def _connection_open(self) -> bool:
+        """Whether the connection is open to send text on.
+
+        Returns:
+            True if the websocket is open. A service that talks to its provider
+            through something else overrides this.
+        """
+        return self._websocket is not None and self._websocket.state is State.OPEN
+
+    def _start_receive_task(self):
+        """Start the receive loop, unless one is already running.
+
+        A loop that ended, after giving up reconnecting or after the server
+        closed the connection, is replaced, so the new connection is read.
+        """
+        if not self._receive_task or self._receive_task.done():
+            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
     async def _disconnect(self):
         # Subclasses call super()._disconnect() first, so this runs before they
