@@ -34,7 +34,12 @@ load_dotenv(override=True)
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    stt = GladiaSTTService(api_key=os.environ["GLADIA_API_KEY"])
+    stt = GladiaSTTService(
+        api_key=os.environ["GLADIA_API_KEY"],
+        # Gladia Connect accounts set GLADIA_URL to their region's address,
+        # e.g. https://us.api.gladia.io/v2/live
+        url=os.getenv("GLADIA_URL", "https://api.gladia.io/v2/live"),
+    )
 
     tts = CartesiaTTSService(
         api_key=os.environ["CARTESIA_API_KEY"],
