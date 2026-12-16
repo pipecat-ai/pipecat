@@ -407,7 +407,7 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await service.push_frame(_result(is_final=True))
         (call,) = service._session.send_tool_response.call_args_list
         response = call.kwargs["function_responses"]
-        self.assertFalse(response.will_continue)
+        self.assertIs(response.will_continue, False)
         self.assertIsNone(response.scheduling)
         self.assertNotIn("scheduling", response.response)
 
@@ -429,7 +429,7 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await service.push_frame(_result(is_final=True, run_llm=False))
         (call,) = service._session.send_tool_response.call_args_list
         response = call.kwargs["function_responses"]
-        self.assertFalse(response.will_continue)
+        self.assertIs(response.will_continue, False)
         self.assertIsNone(response.scheduling)
         self.assertNotIn("scheduling", response.response)
 

@@ -631,6 +631,22 @@ async def test_background_thinking_tool_mode_is_latched_at_connect(monkeypatch):
     assert service.accepts_intermediate_function_call_results is True
 
 
+def test_preexisting_blocking_behavior_is_stripped_in_background_thinking(monkeypatch):
+    """Provider-native or reused sync declarations with BLOCKING are normalized before connect."""
+    service = GeminiLiveLLMService(
+        api_key="test-key",
+        settings=GeminiLiveLLMService.Settings(
+            model="models/gemini-4-live", thinking={"thinking_level": "LOW"}
+        ),
+    )
+    monkeypatch.setattr(service, "_function_is_async", lambda name: False, raising=True)
+    tools = [{"function_declarations": [{"name": "sync_tool", "behavior": "BLOCKING"}]}]
+
+    service._tag_tool_behaviors(tools)
+
+    assert "behavior" not in tools[0]["function_declarations"][0]
+
+
 # ---------------------------------------------------------------------------
 # Context recording across an interruption
 # ---------------------------------------------------------------------------

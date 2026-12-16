@@ -681,14 +681,17 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                         self._warn_no_response_scheduling_once()
                 elif declare_blocking:
                     decl["behavior"] = "BLOCKING"
-                elif self._tools_default_to_non_blocking and not self._sync_tool_warning_logged:
-                    self._sync_tool_warning_logged = True
-                    logger.warning(
-                        f"{self}: {self._settings.model} runs every function call "
-                        f"NON_BLOCKING; synchronous tools like '{name}' won't pause "
-                        f"the conversation while they execute, so the model may keep "
-                        f"talking before the result arrives."
-                    )
+                else:
+                    if not self._supports_blocking_tools and decl.get("behavior") == "BLOCKING":
+                        decl.pop("behavior", None)
+                    if self._tools_default_to_non_blocking and not self._sync_tool_warning_logged:
+                        self._sync_tool_warning_logged = True
+                        logger.warning(
+                            f"{self}: {self._settings.model} runs every function call "
+                            f"NON_BLOCKING; synchronous tools like '{name}' won't pause "
+                            f"the conversation while they execute, so the model may keep "
+                            f"talking before the result arrives."
+                        )
 
     def __init__(
         self,
