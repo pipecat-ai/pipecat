@@ -1096,7 +1096,12 @@ class BaseOutputTransport(FrameProcessor):
             """
             if isinstance(frame, OutputAudioRawFrame):
                 await self._handle_bot_speech(frame)
-            elif isinstance(frame, OutputImageRawFrame) and self._params.video_out_is_live:
+            elif (
+                isinstance(frame, OutputImageRawFrame)
+                and frame.sync_with_audio
+                and self._params.video_out_enabled
+                and self._params.video_out_is_live
+            ):
                 # An image held back for the audio before it (`sync_with_audio`)
                 # joins the live video stream.
                 await self._video_queue.put(frame)
