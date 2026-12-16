@@ -21,7 +21,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.services.aws.stt import AWSTranscribeSTTService
 from pipecat.services.aws.utils import get_presigned_url
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
@@ -45,6 +45,12 @@ class FakeWebsocket:
         self.state = State.OPEN
         self.replies = list(replies)
         self.incoming = asyncio.Queue()
+        self.waiting = False
+
+    @property
+    def answered(self) -> bool:
+        """Whether the service has handled every reply and waits for the next message."""
+        return not self.replies and self.incoming.empty() and self.waiting
 
     async def send(self, message):
         if isinstance(message, bytes):
@@ -57,7 +63,12 @@ class FakeWebsocket:
         self.incoming.put_nowait(None)
 
     async def __aiter__(self):
-        while (message := await self.incoming.get()) is not None:
+        while True:
+            self.waiting = True
+            message = await self.incoming.get()
+            self.waiting = False
+            if message is None:
+                return
             yield message
 
 
@@ -67,6 +78,7 @@ class FakeAWS:
     def __init__(self, monkeypatch, replies=()):
         self.replies = replies
         self.connections = []
+        self.websockets: list[FakeWebsocket] = []
         monkeypatch.setattr("pipecat.services.aws.stt.get_presigned_url", self.presigned_url)
         monkeypatch.setattr(
             "pipecat.services.websocket_service.websocket_connect", self.websocket_connect
@@ -82,7 +94,8 @@ class FakeAWS:
         return get_presigned_url(**kwargs)
 
     async def websocket_connect(self, url, **kwargs):
-        return FakeWebsocket(self.replies)
+        self.websockets.append(FakeWebsocket(self.replies))
+        return self.websockets[-1]
 
 
 def _service(**settings) -> AWSTranscribeSTTService:
@@ -301,10 +314,16 @@ def _result(transcript: str, is_partial: bool, language_code: str | None) -> dic
 
 
 async def _transcription_frames(service, payloads, monkeypatch):
-    FakeAWS(monkeypatch, replies=payloads)
+    aws = FakeAWS(monkeypatch, replies=payloads)
     audio = InputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
 
-    down, _ = await run_test(service, frames_to_send=[audio, SleepFrame(sleep=0.1)])
+    down, _ = await run_test(
+        service,
+        frames_to_send=[
+            audio,
+            WaitUntilFrame(condition=lambda: aws.websockets and aws.websockets[0].answered),
+        ],
+    )
 
     return [
         frame

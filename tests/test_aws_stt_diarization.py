@@ -18,7 +18,7 @@ from pipecat.frames.frames import (
     UserAudioRawFrame,
 )
 from pipecat.services.aws.stt import AWSTranscribeSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 
 
 class FakeWebsocket:
@@ -28,6 +28,12 @@ class FakeWebsocket:
         self.state = State.OPEN
         self.replies = list(replies)
         self.incoming = asyncio.Queue()
+        self.waiting = False
+
+    @property
+    def answered(self) -> bool:
+        """Whether the service has handled every reply and waits for the next message."""
+        return not self.replies and self.incoming.empty() and self.waiting
 
     async def send(self, message):
         if isinstance(message, bytes):
@@ -40,7 +46,12 @@ class FakeWebsocket:
         self.incoming.put_nowait(None)
 
     async def __aiter__(self):
-        while (message := await self.incoming.get()) is not None:
+        while True:
+            self.waiting = True
+            message = await self.incoming.get()
+            self.waiting = False
+            if message is None:
+                return
             yield message
 
 
@@ -92,12 +103,18 @@ def _punctuation(content: str) -> dict:
 
 
 async def _final_frames(service, payload, monkeypatch) -> list[TranscriptionFrame]:
-    _fake_aws(monkeypatch, replies=[payload])
+    connections = _fake_aws(monkeypatch, replies=[payload])
     audio = UserAudioRawFrame(
         audio=b"\x00" * 320, sample_rate=16000, num_channels=1, user_id="session-user"
     )
 
-    down, _ = await run_test(service, frames_to_send=[audio, SleepFrame(sleep=0.1)])
+    down, _ = await run_test(
+        service,
+        frames_to_send=[
+            audio,
+            WaitUntilFrame(condition=lambda: connections and connections[0].answered),
+        ],
+    )
 
     return [frame for frame in down if isinstance(frame, TranscriptionFrame)]
 

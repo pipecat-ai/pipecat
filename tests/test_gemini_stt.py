@@ -30,7 +30,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.services.google.gemini_live.stt import GeminiSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
@@ -44,6 +44,7 @@ class FakeSession:
         self.sent: list[dict] = []
         self.messages: asyncio.Queue = asyncio.Queue()
         self.fail_sends = live.fail_sends
+        self.waiting = False
 
     async def send_realtime_input(self, **kwargs):
         self.sent.append(kwargs)
@@ -58,7 +59,14 @@ class FakeSession:
 
     async def turn(self):
         while True:
-            yield await self.messages.get()
+            self.waiting = True
+            message = await self.messages.get()
+            self.waiting = False
+            yield message
+
+    def answered(self, chunks: int) -> bool:
+        """Whether ``chunks`` audio chunks arrived and the service handled their replies."""
+        return len(self.audio) == chunks and self.messages.empty() and self.waiting
 
     @property
     def audio(self) -> list[bytes]:
@@ -130,11 +138,12 @@ def audio(data: bytes = b"\x01\x02"):
     return InputAudioRawFrame(audio=data, sample_rate=16000, num_channels=1)
 
 
-async def transcribe(replies) -> list:
+async def transcribe(live: FakeLive) -> list:
     """Send one audio chunk per reply and return the transcription frames pushed."""
     frames = []
-    for _ in replies:
-        frames += [audio(), SleepFrame(sleep=0.05)]
+    for chunks in range(1, len(live.replies) + 1):
+        answered = WaitUntilFrame(condition=lambda n=chunks: live.sessions[0].answered(n))
+        frames += [audio(), answered]
     downstream, _ = await run_test(make_service(), frames_to_send=frames)
     return [f for f in downstream if isinstance(f, (InterimTranscriptionFrame, TranscriptionFrame))]
 
@@ -143,7 +152,7 @@ async def transcribe(replies) -> list:
 async def test_interim_transcriptions_emit_interim_frames(live):
     live.replies = [[interim_message(text="hello")], [interim_message(text="hello there")]]
 
-    frames = await transcribe(live.replies)
+    frames = await transcribe(live)
 
     assert all(isinstance(f, InterimTranscriptionFrame) for f in frames)
     assert [f.text for f in frames] == ["hello", "hello there"]
@@ -157,7 +166,7 @@ async def test_input_transcription_emits_finalized_frame(live):
         [final_message(text="again")],
     ]
 
-    frames = await transcribe(live.replies)
+    frames = await transcribe(live)
 
     assert isinstance(frames[0], InterimTranscriptionFrame)
     assert isinstance(frames[1], TranscriptionFrame)
@@ -175,7 +184,7 @@ async def test_empty_and_missing_transcriptions_are_ignored(live):
         [LiveServerMessage(server_content=None)],
     ]
 
-    frames = await transcribe(live.replies)
+    frames = await transcribe(live)
 
     assert frames == []
 
@@ -187,7 +196,7 @@ async def test_language_code_mapping(live):
         [final_message(text="??", language_code="not-a-language")],
     ]
 
-    frames = await transcribe(live.replies)
+    frames = await transcribe(live)
 
     assert frames[0].language == Language.ES_ES
     assert frames[1].language is None

@@ -22,7 +22,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.services.smallest.stt import SmallestSTTModel, SmallestSTTService
 from pipecat.services.stt_service import STTSettings
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 
 
@@ -39,6 +39,12 @@ class FakeWebsocket:
         self.sent: list[str | bytes] = []
         self._replies = replies
         self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self._waiting = False
+
+    @property
+    def answered(self) -> bool:
+        """Whether the service has handled every reply and waits for the next message."""
+        return not self._replies and self._incoming.empty() and self._waiting
 
     async def send(self, message: str | bytes):
         self.sent.append(message)
@@ -58,7 +64,9 @@ class FakeWebsocket:
         return self
 
     async def __anext__(self) -> str:
+        self._waiting = True
         message = await self._incoming.get()
+        self._waiting = False
         if message is None:
             raise StopAsyncIteration
         return message
@@ -218,7 +226,7 @@ async def test_diarize_requests_word_timestamps(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_diarized_final_emits_one_frame_per_speaker_run(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch,
         replies=[
             {
@@ -238,7 +246,11 @@ async def test_diarized_final_emits_one_frame_per_speaker_run(monkeypatch):
     )
 
     down, _ = await run_test(
-        service, frames_to_send=[_audio("session-user"), SleepFrame(sleep=0.2)]
+        service,
+        frames_to_send=[
+            _audio("session-user"),
+            WaitUntilFrame(condition=lambda: connections and connections[0].answered),
+        ],
     )
 
     frames = [f for f in down if isinstance(f, TranscriptionFrame)]

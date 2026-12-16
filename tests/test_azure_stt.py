@@ -13,8 +13,9 @@ from unittest.mock import patch
 from azure.cognitiveservices.speech import ProfanityOption, ResultReason
 
 from pipecat.frames.frames import InputAudioRawFrame, TranscriptionFrame
+from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.services.azure.stt import AzureSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 
 
 class TestAzureSTTProfanitySetting(unittest.TestCase):
@@ -170,6 +171,18 @@ class FakeAudioStream:
         pass
 
 
+class TranscriptionObserver(BaseObserver):
+    """Records the transcription frames pushed in the pipeline."""
+
+    def __init__(self):
+        super().__init__()
+        self.frames: list[TranscriptionFrame] = []
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, TranscriptionFrame):
+            self.frames.append(data.frame)
+
+
 class TestAzureSTTFinalizedFlag(unittest.IsolatedAsyncioTestCase):
     """Azure's ``RecognizedSpeech`` event is the final recognition for an
     utterance, so the emitted ``TranscriptionFrame`` carries ``finalized=True``
@@ -187,6 +200,7 @@ class TestAzureSTTFinalizedFlag(unittest.IsolatedAsyncioTestCase):
             return streams[-1].recognizer
 
         service = AzureSTTService(api_key="fake", region="eastus")
+        transcriptions = TranscriptionObserver()
 
         with (
             patch("pipecat.services.azure.stt.PushAudioInputStream", make_stream),
@@ -197,8 +211,9 @@ class TestAzureSTTFinalizedFlag(unittest.IsolatedAsyncioTestCase):
                 service,
                 frames_to_send=[
                     InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1),
-                    SleepFrame(sleep=0.1),
+                    WaitUntilFrame(condition=lambda: transcriptions.frames),
                 ],
+                observers=[transcriptions],
             )
 
         transcripts = [f for f in received_down if isinstance(f, TranscriptionFrame)]

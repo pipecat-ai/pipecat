@@ -20,7 +20,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
 )
 from pipecat.services.cartesia.turns.stt import CartesiaTurnsSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import (
     EagerUserTurnStrategies,
@@ -43,10 +43,16 @@ class _FakeWebsocket:
         self.replies = replies
         self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
         self.incoming.put_nowait(json.dumps({"type": "connected", "request_id": "test"}))
+        self.waiting = False
 
     @property
     def query(self) -> dict:
         return parse_qs(urlparse(self.url).query)
+
+    @property
+    def answered(self) -> bool:
+        """Whether the service has handled every reply and waits for the next message."""
+        return not self.replies and self.incoming.empty() and self.waiting
 
     @property
     def configs(self) -> list[dict]:
@@ -73,7 +79,9 @@ class _FakeWebsocket:
         return self
 
     async def __anext__(self):
+        self.waiting = True
         message = await self.incoming.get()
+        self.waiting = False
         if message is None:
             raise StopAsyncIteration
         return message
@@ -127,9 +135,15 @@ async def _query(monkeypatch, **settings) -> dict:
 
 async def _server_events(monkeypatch, events: list[dict], **kwargs) -> list:
     """The frames the service pushes for the server events sent after the first audio."""
-    _fake_cartesia(monkeypatch, replies=events)
+    fake = _fake_cartesia(monkeypatch, replies=events)
 
-    down, _ = await run_test(_service(**kwargs), frames_to_send=[_audio(), SleepFrame(sleep=0.1)])
+    down, _ = await run_test(
+        _service(**kwargs),
+        frames_to_send=[
+            _audio(),
+            WaitUntilFrame(condition=lambda: fake.connections and fake.connections[0].answered),
+        ],
+    )
 
     return down
 
@@ -295,7 +309,11 @@ async def test_cartesia_turns_update_language_hints_without_a_connection_waits_f
     service = _service(reconnect_backoff_min_wait=0.5, reconnect_backoff_max_wait=0.5)
 
     _, up = await run_test(
-        service, frames_to_send=[_update(language_hints=[Language.JA]), SleepFrame(sleep=1.0)]
+        service,
+        frames_to_send=[
+            _update(language_hints=[Language.JA]),
+            WaitUntilFrame(condition=lambda: fake.connections),
+        ],
     )
 
     errors = [frame.error for frame in up if isinstance(frame, ErrorFrame)]

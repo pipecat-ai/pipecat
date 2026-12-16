@@ -26,7 +26,7 @@ from pipecat.frames.frames import (
 from pipecat.metrics.metrics import STTUsageMetricsData
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.meta.stt import MetaSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
@@ -47,6 +47,12 @@ class FakeWebsocket:
         self._messages = messages
         self._ack = json.dumps(ack)
         self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self._waiting = False
+
+    @property
+    def answered(self) -> bool:
+        """Whether the service has handled every message and waits for the next."""
+        return not self._messages and self._incoming.empty() and self._waiting
 
     async def send(self, payload: str | bytes):
         self.sent.append(payload)
@@ -70,7 +76,9 @@ class FakeWebsocket:
         return self
 
     async def __anext__(self) -> str:
+        self._waiting = True
         message = await self._incoming.get()
+        self._waiting = False
         if message is None:
             raise StopAsyncIteration
         return message
@@ -120,10 +128,17 @@ async def _run(
     )
 
 
-async def _transcribe(service: MetaSTTService, **kwargs) -> list[Frame]:
+def _answered(connections: list[FakeWebsocket]) -> WaitUntilFrame:
+    """Hold the test until the service has handled the server's messages."""
+    return WaitUntilFrame(condition=lambda: connections and connections[0].answered)
+
+
+async def _transcribe(
+    connections: list[FakeWebsocket], service: MetaSTTService, **kwargs
+) -> list[Frame]:
     """Send audio so the server replies, and return the frames the service pushed."""
     audio = UserAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
-    down, _ = await _run(service, [audio, SleepFrame(sleep=0.2)], **kwargs)
+    down, _ = await _run(service, [audio, _answered(connections)], **kwargs)
     return [f for f in down if not isinstance(f, UserAudioRawFrame)]
 
 
@@ -244,7 +259,7 @@ async def test_rejected_handshake_makes_the_service_unusable(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_endpointing_turn_emits_interims_then_the_completed_transcript(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch,
         [
             json.dumps({"type": "speechStart", "turnId": 1, "audioProcessedMs": 100}),
@@ -262,7 +277,7 @@ async def test_endpointing_turn_emits_interims_then_the_completed_transcript(mon
         ],
     )
 
-    frames = _transcriptions(await _transcribe(MetaSTTService(api_key="test-key")))
+    frames = _transcriptions(await _transcribe(connections, MetaSTTService(api_key="test-key")))
 
     assert [type(frame) for frame in frames] == [
         InterimTranscriptionFrame,
@@ -276,36 +291,36 @@ async def test_endpointing_turn_emits_interims_then_the_completed_transcript(mon
 
 @pytest.mark.asyncio
 async def test_final_transcript_is_interim_until_the_turn_completes(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch, [json.dumps({"type": "transcript", "transcript": "Berlin.", "final": True})]
     )
 
-    frames = _transcriptions(await _transcribe(MetaSTTService(api_key="test-key")))
+    frames = _transcriptions(await _transcribe(connections, MetaSTTService(api_key="test-key")))
 
     assert [type(frame) for frame in frames] == [InterimTranscriptionFrame]
 
 
 @pytest.mark.asyncio
 async def test_final_transcript_ends_the_turn_in_push_to_talk(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch, [json.dumps({"type": "transcript", "transcript": "Berlin.", "final": True})]
     )
     service = MetaSTTService(
         api_key="test-key", settings=MetaSTTService.Settings(mode="PUSH_TO_TALK")
     )
 
-    frames = _transcriptions(await _transcribe(service))
+    frames = _transcriptions(await _transcribe(connections, service))
 
     assert [type(frame) for frame in frames] == [TranscriptionFrame]
 
 
 @pytest.mark.asyncio
 async def test_usage_is_reported_before_the_transcription_frame(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch, [json.dumps({"type": "speechComplete", "turnId": 1, "transcript": "Berlin."})]
     )
 
-    frames = await _transcribe(MetaSTTService(api_key="test-key"), usage_metrics=True)
+    frames = await _transcribe(connections, MetaSTTService(api_key="test-key"), usage_metrics=True)
 
     events = [
         "usage" if isinstance(f, MetricsFrame) else "transcription"
@@ -318,13 +333,13 @@ async def test_usage_is_reported_before_the_transcription_frame(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_error_event_is_reported(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch,
         [json.dumps({"type": "error", "message": "backend failure", "sessionId": "stream-123"})],
     )
     audio = UserAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
 
-    _, up = await _run(MetaSTTService(api_key="test-key"), [audio, SleepFrame(sleep=0.2)])
+    _, up = await _run(MetaSTTService(api_key="test-key"), [audio, _answered(connections)])
 
     errors = [f for f in up if isinstance(f, ErrorFrame)]
     assert len(errors) == 1
@@ -358,7 +373,7 @@ def _diarized_turn(turn_id: int, label: str, transcript: str) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_diarized_turns_carry_their_speaker(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch,
         _diarized_turn(0, "A", "My favorite fruit is the mango.")
         + _diarized_turn(1, "B", "Mine is the banana.")
@@ -371,7 +386,7 @@ async def test_diarized_turns_carry_their_speaker(monkeypatch):
         ),
     )
 
-    frames = _transcriptions(await _transcribe(service))
+    frames = _transcriptions(await _transcribe(connections, service))
 
     finals = [f for f in frames if isinstance(f, TranscriptionFrame)]
     assert [(f.speaker.label, f.speaker.number, f.text) for f in finals] == [
@@ -384,7 +399,7 @@ async def test_diarized_turns_carry_their_speaker(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_speaker_belongs_to_the_turn_open_when_it_arrives(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch,
         [
             json.dumps({"type": "speechStart", "turnId": 0}),
@@ -401,14 +416,14 @@ async def test_speaker_belongs_to_the_turn_open_when_it_arrives(monkeypatch):
         api_key="test-key", settings=MetaSTTService.Settings(mode="DIARIZATION")
     )
 
-    frames = _transcriptions(await _transcribe(service))
+    frames = _transcriptions(await _transcribe(connections, service))
 
     assert [(f.speaker.label, f.text) for f in frames] == [("A", "Hello."), ("B", "Hi.")]
 
 
 @pytest.mark.asyncio
 async def test_turn_with_several_speakers_is_not_labelled(monkeypatch):
-    _patch_server(
+    connections = _patch_server(
         monkeypatch,
         [
             json.dumps({"type": "speechStart", "turnId": 0}),
@@ -421,7 +436,7 @@ async def test_turn_with_several_speakers_is_not_labelled(monkeypatch):
         api_key="test-key", settings=MetaSTTService.Settings(mode="DIARIZATION")
     )
 
-    [frame] = _transcriptions(await _transcribe(service))
+    [frame] = _transcriptions(await _transcribe(connections, service))
 
     assert frame.speaker is None
     assert frame.text == "Hello. Hi."

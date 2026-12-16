@@ -34,7 +34,7 @@ from pipecat.services.elevenlabs.stt import (
     ElevenLabsSTTService,
     language_to_elevenlabs_language,
 )
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 
 COMMITTED_TEXT = "Hello. This is a test of the speech-to-text service."
@@ -68,6 +68,12 @@ class FakeWebsocket:
         self.sent: list[dict] = []
         self._replies = replies
         self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self._waiting = False
+
+    @property
+    def answered(self) -> bool:
+        """Whether the service has handled every reply and waits for the next message."""
+        return not self._replies and self._incoming.empty() and self._waiting
 
     async def send(self, message: str):
         self.sent.append(json.loads(message))
@@ -86,7 +92,9 @@ class FakeWebsocket:
         return self
 
     async def __anext__(self) -> str:
+        self._waiting = True
         message = await self._incoming.get()
+        self._waiting = False
         if message is None:
             raise StopAsyncIteration
         return message
@@ -122,9 +130,10 @@ async def _realtime_transcriptions(
     monkeypatch, service: ElevenLabsRealtimeSTTService, replies: list[dict]
 ) -> list[TranscriptionFrame]:
     """Send audio so the server replies, and return the transcriptions the service pushed."""
-    _patch_server(monkeypatch, replies)
+    connections = _patch_server(monkeypatch, replies)
     audio = UserAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
-    down, _ = await _run_realtime(service, [audio, SleepFrame(sleep=0.2)])
+    answered = WaitUntilFrame(condition=lambda: connections and connections[0].answered)
+    down, _ = await _run_realtime(service, [audio, answered])
     return [f for f in down if isinstance(f, TranscriptionFrame)]
 
 
