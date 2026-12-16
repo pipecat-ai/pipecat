@@ -7,6 +7,7 @@
 """Tests for the Daily transport."""
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -347,6 +348,33 @@ async def test_tone_outside_keypad_keeps_daily_events_flowing():
 
     next_event.assert_awaited_once_with({"id": "caller"})
     task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_daily_callbacks_return_while_event_loop_is_busy():
+    client = _make_transport()._client
+    client._task_manager = MagicMock()
+    client._task_manager.get_event_loop.return_value = asyncio.get_running_loop()
+    client._event_queue = asyncio.Queue()
+
+    def send_messages():
+        client.on_app_message("first", "sender")
+        client.on_app_message("second", "sender")
+
+    # Daily's release waits for its callback thread while the loop may be busy.
+    thread = threading.Thread(target=send_messages)
+    thread.start()
+    thread.join(timeout=2)
+    returned_while_busy = not thread.is_alive()
+    assert client._event_queue.empty()  # Only the event loop may write to the queue.
+
+    # Let a blocked callback finish before reporting a failure.
+    await asyncio.to_thread(thread.join, timeout=2)
+    assert returned_while_busy
+    callback = client._callbacks.on_app_message
+    assert client._event_queue.get_nowait() == (callback, "first", "sender")
+    assert client._event_queue.get_nowait() == (callback, "second", "sender")
+    assert client._event_queue.empty()
 
 
 @pytest.mark.asyncio

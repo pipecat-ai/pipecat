@@ -13,7 +13,6 @@ real-time communication features.
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from concurrent.futures import CancelledError as FuturesCancelledError
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -1846,13 +1845,8 @@ class DailyTransportClient(EventHandler):
 
     def _call_async_callback(self, queue: asyncio.Queue, callback, *args):
         """Queue a callback for async execution on the event loop."""
-        try:
-            future = asyncio.run_coroutine_threadsafe(
-                queue.put((callback, *args)), self._get_event_loop()
-            )
-            future.result()
-        except FuturesCancelledError:
-            pass
+        # Daily waits for callback threads during release, so they must never wait on the loop.
+        self._get_event_loop().call_soon_threadsafe(queue.put_nowait, (callback, *args))
 
     async def _callback_task_handler(self, queue: asyncio.Queue):
         """Handle queued callbacks from the specified queue."""
