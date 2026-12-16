@@ -46,6 +46,8 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    UserMuteStartedFrame,
+    UserMuteStoppedFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMStandardMessage
@@ -74,6 +76,7 @@ from pipecat.workers.llm.backend_llm_worker import (
 from . import events
 
 DEFAULT_MODEL = "gpt-live-1.1"
+SILENCE_INTERVAL_SECS = 0.02
 
 # Quiet time that ends a speaker's turn. The API emits transcript fragments on
 # 200 ms frame boundaries, so this has to clear ordinary gaps within speech.
@@ -361,6 +364,8 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         self._context: LLMContext | None = None
         self._needs_session_config = True
         self._session_started = False
+        self._user_muted = False
+        self._silence_task: asyncio.Task | None = None
         self._session_closed_event = asyncio.Event()
         self._sent_tools_snapshot: str | None = None
         # Whether a session has started on the current connection. Until one
@@ -546,6 +551,12 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
 
         if isinstance(frame, LLMContextFrame):
             await self._handle_context(frame.context)
+        elif isinstance(frame, UserMuteStartedFrame):
+            self._user_muted = True
+            self._start_silence()
+        elif isinstance(frame, UserMuteStoppedFrame):
+            self._user_muted = False
+            await self._stop_silence()
         elif isinstance(frame, InputAudioRawFrame):
             await self._send_user_audio(frame)
         elif isinstance(frame, LLMSetToolsFrame):
@@ -721,6 +732,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             self._disconnecting = True
             self._session_started = False
             self._session_started_on_connection = False
+            await self._stop_silence()
             await self.stop_all_metrics()
             if self._websocket:
                 await self._websocket.close()
@@ -744,6 +756,8 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         if not self._websocket or not self._session_started:
             return
         self._session_closed_event.clear()
+        self._session_started = False
+        await self._stop_silence()
         await self.send_client_event(events.SessionCloseEvent())
         try:
             await asyncio.wait_for(
@@ -786,6 +800,8 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
                     exception=e,
                     force_treat_as_permanent=True,
                 )
+        finally:
+            await self._stop_silence()
 
     async def _handle_server_event(self, evt: events.ServerEvent):
         if isinstance(evt, events.SessionStartedEvent):
@@ -814,6 +830,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
     async def _handle_evt_session_started(self, evt: events.SessionStartedEvent):
         self._session_started = True
         self._session_started_on_connection = True
+        self._start_silence()
         logger.info(
             f"{self}: session {evt.session.id} started. The live model handles being "
             "interrupted by itself; no InterruptionFrame is broadcast, so tools run to "
@@ -834,6 +851,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         if evt.usage:
             await self._report_usage(evt.usage)
         self._session_started = False
+        await self._stop_silence()
         self._session_closed_event.set()
 
     async def _handle_evt_error(self, evt: events.ErrorEvent):
@@ -853,7 +871,31 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
     # audio
     #
 
+    def _start_silence(self):
+        if self._receive_task and self._receive_task.done():
+            return
+        if self._user_muted and self._session_started and self._silence_task is None:
+            self._silence_task = self.create_task(self._send_silence())
+
+    async def _stop_silence(self):
+        if self._silence_task:
+            task, self._silence_task = self._silence_task, None
+            await self.cancel_task(task)
+
+    async def _send_silence(self):
+        # The aggregator drops muted audio, but Live needs input even to speak first.
+        samples = int(OPENAI_SAMPLE_RATE * SILENCE_INTERVAL_SECS)
+        silence = base64.b64encode(bytes(samples * 2)).decode("utf-8")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time()
+        while True:
+            await self.send_client_event(events.InputAudioAppendEvent(audio=silence))
+            deadline = max(deadline + SILENCE_INTERVAL_SECS, loop.time())
+            await asyncio.sleep(deadline - loop.time())
+
     async def _send_user_audio(self, frame: InputAudioRawFrame):
+        if self._user_muted:
+            return
         if not self._session_started:
             if not self._warned_audio_dropped:
                 self._warned_audio_dropped = True
