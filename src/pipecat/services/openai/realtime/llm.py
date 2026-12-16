@@ -16,7 +16,6 @@ from dataclasses import fields as dataclass_fields
 from typing import Any, Self, cast, get_args
 
 from loguru import logger
-from PIL import Image
 from typing_extensions import override
 from websockets.asyncio.client import connect as websocket_connect
 
@@ -1445,6 +1444,9 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to OpenAI Realtime: {frame}")
+
+        # Imported here so audio-only pipelines don't need Pillow.
+        from PIL import Image
 
         # Convert video frame to JPEG format and encode as base64
         buffer = io.BytesIO()
