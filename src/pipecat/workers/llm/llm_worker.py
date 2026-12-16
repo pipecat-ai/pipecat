@@ -58,7 +58,7 @@ class LLMWorkerActivationArgs(WorkerActivationArgs):
 #: their frames are never mistaken for a handler's. It holds the worker rather
 #: than a flag because a handler can reach another worker, and only the worker
 #: running the tool will release what it holds.
-_IN_TOOL_CALL: contextvars.ContextVar["LLMWorker | None"] = contextvars.ContextVar(
+_IN_TOOL_CALL: contextvars.ContextVar["tuple[LLMWorker, object] | None"] = contextvars.ContextVar(
     "pipecat_in_tool_call", default=None
 )
 
@@ -119,6 +119,8 @@ class LLMWorker(PipelineWorker):
         # _register_tools wraps any handlers.
         self._defer_tool_frames = defer_tool_frames
         self._tool_call_inflight: int = 0
+        self._active_tool_calls: set[object] = set()
+        self._flushing: bool = False
         self._deferred_frames: deque[tuple[Frame, FrameDirection]] = deque()
         # A handover or ending a tool asked for, held until its call is done.
         self._pending_handover: Callable[[], Awaitable[None]] | None = None
@@ -184,7 +186,18 @@ class LLMWorker(PipelineWorker):
             direction: Direction the frame should travel. Defaults to
                 ``FrameDirection.DOWNSTREAM``.
         """
-        if self._defer_tool_frames and _IN_TOOL_CALL.get() is self and not self._closing:
+        in_tool = _IN_TOOL_CALL.get()
+        if (
+            self._defer_tool_frames
+            and in_tool is not None
+            and in_tool[0] is self
+            and (
+                in_tool[1] in self._active_tool_calls
+                or self._tool_call_inflight > 0
+                or self._flushing
+            )
+            and not self._closing
+        ):
             self._deferred_frames.append((frame, direction))
         else:
             await super().queue_frame(frame, direction)
@@ -338,12 +351,15 @@ class LLMWorker(PipelineWorker):
     def _track_tool_call(self, method: Callable) -> Callable:
         @functools.wraps(method)
         async def wrapper(params, *args, **kwargs):
+            call_token = object()
+            self._active_tool_calls.add(call_token)
             self._tool_call_inflight += 1
-            token = _IN_TOOL_CALL.set(self)
+            token = _IN_TOOL_CALL.set((self, call_token))
             try:
                 return await method(params, *args, **kwargs)
             finally:
                 _IN_TOOL_CALL.reset(token)
+                self._active_tool_calls.discard(call_token)
                 self._tool_call_inflight = max(0, self._tool_call_inflight - 1)
                 if self._tool_call_inflight == 0:
                     if not self._closing:
@@ -355,17 +371,20 @@ class LLMWorker(PipelineWorker):
         return wrapper
 
     async def _flush_deferred_frames(self) -> None:
-        frames = list(self._deferred_frames)
-        self._deferred_frames.clear()
+        self._flushing = True
+        try:
+            while self._deferred_frames and not self._tool_call_inflight:
+                frames = list(self._deferred_frames)
+                self._deferred_frames.clear()
 
-        # Held frames go back in behind the function call result, so wait for
-        # that to be processed first. With nothing held there is nothing to
-        # order, and the round-trip would buy nothing.
-        if frames:
-            await self.flush_pipeline()
+                # Held frames go back in behind the function call result, so wait for
+                # that to be processed first.
+                await self.flush_pipeline()
 
-        for frame, direction in await self.process_deferred_tool_frames(frames):
-            await self.queue_frame(frame, direction)
+                for frame, direction in await self.process_deferred_tool_frames(frames):
+                    await super().queue_frame(frame, direction)
+        finally:
+            self._flushing = False
 
     async def _finish_function_call(
         self,
