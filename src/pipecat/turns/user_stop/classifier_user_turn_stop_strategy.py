@@ -168,8 +168,12 @@ class ClassifierUserTurnStopStrategy(BaseUserTurnStopStrategy):
 
     @property
     def decision_scheduled(self) -> bool:
-        """Whether a ``short`` or ``long`` wait is running, which decides when it ends."""
-        return self._wait_task is not None
+        """Whether a wait of the strategy's own is running, which decides when it ends.
+
+        The STT wait is bounded too: it ends at the STT deadline, or one more
+        STT latency window later when an interim is pending, and then asks.
+        """
+        return self._wait_task is not None or self._stt_wait_task is not None
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the strategy and its classifier."""
