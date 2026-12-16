@@ -90,6 +90,36 @@ OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA = re.compile(
 )
 
 
+def merge_tool_call_deltas(calls: list[dict[str, Any]], tool_calls) -> None:
+    """Merge the tool-call fragments of one streamed delta into ``calls``.
+
+    A fragment belongs to the call with the same ``index``, so calls can start
+    together and have their arguments interleaved over later chunks. A new
+    ``id`` on an index already in use starts a new call (Gemini's
+    OpenAI-compatible API reuses index 0), and a fragment without an index is a
+    whole call of its own (SambaNova).
+
+    Args:
+        calls: Calls collected so far, in the order they started. Each is a dict
+            with ``index``, ``id``, ``name`` and ``arguments``. Updated in place.
+        tool_calls: The ``tool_calls`` of one streamed delta.
+    """
+    for tool_call in tool_calls:
+        call = None
+        if tool_call.index is not None:
+            call = next((c for c in reversed(calls) if c["index"] == tool_call.index), None)
+            if call and tool_call.id and call["id"] and tool_call.id != call["id"]:
+                call = None
+        if call is None:
+            call = {"index": tool_call.index, "id": "", "name": "", "arguments": ""}
+            calls.append(call)
+        if tool_call.id:
+            call["id"] = tool_call.id
+        if tool_call.function:
+            call["name"] += tool_call.function.name or ""
+            call["arguments"] += tool_call.function.arguments or ""
+
+
 class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
     """Base class for all services that use the AsyncOpenAI client.
 
@@ -553,13 +583,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
 
     @traced_llm
     async def _process_context(self, context: LLMContext):
-        functions_list = []
-        arguments_list = []
-        tool_id_list = []
-        func_idx = 0
-        function_name = ""
-        arguments = ""
-        tool_call_id = ""
+        tool_calls: list[dict[str, Any]] = []
 
         await self.start_ttfb_metrics()
 
@@ -627,22 +651,9 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                         # yield a frame containing the function name and the arguments.
 
                         # One delta can carry several calls (Ollama sends parallel calls
-                        # complete in a single chunk), so handle each of them.
-                        for tool_call in chunk.choices[0].delta.tool_calls:
-                            if tool_call.index != func_idx:
-                                functions_list.append(function_name)
-                                arguments_list.append(arguments or "{}")
-                                tool_id_list.append(tool_call_id)
-                                function_name = ""
-                                arguments = ""
-                                tool_call_id = ""
-                                func_idx += 1
-                            if tool_call.function and tool_call.function.name:
-                                function_name += tool_call.function.name
-                                tool_call_id = tool_call.id
-                            if tool_call.function and tool_call.function.arguments:
-                                # Keep iterating through the response to collect all the argument fragments
-                                arguments += tool_call.function.arguments
+                        # complete in a single chunk), and fragments of different calls
+                        # can interleave, so collect each call separately.
+                        merge_tool_call_deltas(tool_calls, chunk.choices[0].delta.tool_calls)
                     elif chunk.choices[0].delta.content:
                         await self._push_llm_text(chunk.choices[0].delta.content)
 
@@ -665,19 +676,14 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         # a registered handler. If so, run the registered callback, save the result to
         # the context, and re-prompt to get a chat answer. If we don't have a registered
         # handler, raise an exception.
-        if function_name:
-            # added to the list as last function name and arguments not added to the list
-            functions_list.append(function_name)
-            arguments_list.append(arguments or "{}")
-            tool_id_list.append(tool_call_id)
-
+        named_calls = [c for c in tool_calls if c["name"]]
+        if named_calls:
             function_calls = []
 
-            for function_name, arguments, tool_id in zip(
-                functions_list, arguments_list, tool_id_list
-            ):
+            for call in named_calls:
+                function_name, arguments, tool_id = call["name"], call["arguments"], call["id"]
                 try:
-                    arguments = json.loads(arguments)
+                    arguments = json.loads(arguments or "{}")
                 except json.JSONDecodeError:
                     logger.warning(f"{self}: Failed to parse function call arguments: {arguments}")
                     continue
