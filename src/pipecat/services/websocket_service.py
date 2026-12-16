@@ -296,6 +296,10 @@ class WebsocketService(ABC):
             logger.debug(f"{self}: dropping a websocket connection that is still open, aborting it")
             previous.transport.abort()
         self.__websocket_connection = websocket
+        # Text waiting for the receive loop checks the new connection.
+        settled = getattr(self, "_receive_loop_settled", None)
+        if previous is not websocket and settled:
+            settled.set()
 
     @property
     def _is_service_usable(self) -> bool:
