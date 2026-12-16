@@ -489,8 +489,9 @@ class TestDeepgramSTTSettingsExtraSync:
     """Test that settings.extra values are synced to declared fields at init time."""
 
     def _make_service(self, **kwargs):
-        with patch("pipecat.services.deepgram.stt.AsyncDeepgramClient"):
-            return DeepgramSTTService(api_key="test-key", sample_rate=16000, **kwargs)
+        svc = DeepgramSTTService(api_key="test-key", sample_rate=16000, **kwargs)
+        svc._sample_rate = 16000
+        return svc
 
     def test_extra_synced_to_declared_field_at_init(self):
         """LiveOptions params that match declared fields are synced at init."""
@@ -581,8 +582,8 @@ class TestDeepgramSTTSettingsExtraSync:
         # extra entry should still be removed to avoid confusion
         assert "punctuate" not in settings.extra
 
-    def test_build_connect_kwargs_after_sync(self):
-        """After syncing, _build_connect_kwargs should use the right values."""
+    def test_query_params_after_sync(self):
+        """After syncing, _query_params should use the right values."""
         from pipecat.services.deepgram.stt import LiveOptions
 
         live_options = LiveOptions(
@@ -593,31 +594,31 @@ class TestDeepgramSTTSettingsExtraSync:
         )
 
         svc = self._make_service(live_options=live_options)
-        kwargs = svc._build_connect_kwargs()
+        params = dict(svc._query_params())
 
-        # All should appear in connect kwargs
-        assert kwargs["model"] == "nova-2"
-        assert kwargs["language"] == "es"
-        assert kwargs["punctuate"] == "true"
-        assert kwargs["diarize"] == "false"
+        # All should appear in query parameters
+        assert params["model"] == "nova-2"
+        assert params["language"] == "es"
+        assert params["punctuate"] == "true"
+        assert params["diarize"] == "false"
 
-    def test_build_connect_kwargs_serializes_language_enum_to_value(self):
+    def test_query_params_serializes_language_enum_to_value(self):
         """A Language member serializes to its code, not its enum name."""
         svc = self._make_service(settings=DeepgramSTTService.Settings(language=Language.EN))
 
-        assert svc._build_connect_kwargs()["language"] == "en"
+        assert dict(svc._query_params())["language"] == "en"
 
-    def test_build_connect_kwargs_serializes_regional_language_enum(self):
+    def test_query_params_serializes_regional_language_enum(self):
         """Regional members keep the exact code, which differs from the member name."""
         svc = self._make_service(settings=DeepgramSTTService.Settings(language=Language.ES_MX))
 
-        assert svc._build_connect_kwargs()["language"] == "es-MX"
+        assert dict(svc._query_params())["language"] == "es-MX"
 
-    def test_build_connect_kwargs_passes_through_unrecognized_language(self):
+    def test_query_params_passes_through_unrecognized_language(self):
         """A language code with no matching Language member is forwarded as given."""
         svc = self._make_service(settings=DeepgramSTTService.Settings(language="en-XX-custom"))
 
-        assert svc._build_connect_kwargs()["language"] == "en-XX-custom"
+        assert dict(svc._query_params())["language"] == "en-XX-custom"
 
     def test_unknown_params_stay_in_extra_and_appear_in_kwargs(self):
         """Unknown params (not matching fields) stay in extra and get forwarded."""
@@ -634,9 +635,9 @@ class TestDeepgramSTTSettingsExtraSync:
         assert svc._settings.extra["custom_param"] == "test"
 
         # Both forwarded to kwargs
-        kwargs = svc._build_connect_kwargs()
-        assert kwargs["numerals"] == "true"
-        assert kwargs["custom_param"] == "test"
+        params = dict(svc._query_params())
+        assert params["numerals"] == "true"
+        assert params["custom_param"] == "test"
 
 
 # ---------------------------------------------------------------------------
@@ -648,8 +649,9 @@ class TestDeepgramVersionSetting:
     """Test that `version` reaches Deepgram as a request parameter."""
 
     def _make_service(self, **kwargs):
-        with patch("pipecat.services.deepgram.stt.AsyncDeepgramClient"):
-            return DeepgramSTTService(api_key="test-key", sample_rate=16000, **kwargs)
+        svc = DeepgramSTTService(api_key="test-key", sample_rate=16000, **kwargs)
+        svc._sample_rate = 16000
+        return svc
 
     def _make_sagemaker_service(self, **kwargs):
         return DeepgramSageMakerSTTService(
@@ -658,12 +660,12 @@ class TestDeepgramVersionSetting:
 
     def test_version_omitted_by_default(self):
         """Without a version, the parameter is left off so Deepgram picks the default."""
-        assert "version" not in self._make_service()._build_connect_kwargs()
+        assert "version" not in dict(self._make_service()._query_params())
 
     def test_version_forwarded_when_set(self):
         svc = self._make_service(settings=DeepgramSTTService.Settings(version="2021-03-17.0"))
 
-        assert svc._build_connect_kwargs()["version"] == "2021-03-17.0"
+        assert dict(svc._query_params())["version"] == "2021-03-17.0"
 
     def test_version_forwarded_from_extra(self):
         """A version passed through `extra` is promoted to the declared field."""
@@ -672,7 +674,7 @@ class TestDeepgramVersionSetting:
         )
 
         assert svc._settings.version == "2021-03-17.0"
-        assert svc._build_connect_kwargs()["version"] == "2021-03-17.0"
+        assert dict(svc._query_params())["version"] == "2021-03-17.0"
 
     def test_version_updated_by_delta(self):
         """A settings delta repins the version without disturbing other fields."""
@@ -680,8 +682,8 @@ class TestDeepgramVersionSetting:
 
         svc._settings.apply_update(DeepgramSTTSettings(version="2024-01-09.0"))
 
-        assert svc._build_connect_kwargs()["version"] == "2024-01-09.0"
-        assert svc._build_connect_kwargs()["model"] == "nova-3-general"
+        assert dict(svc._query_params())["version"] == "2024-01-09.0"
+        assert dict(svc._query_params())["model"] == "nova-3-general"
 
     def test_version_updated_from_extra_at_runtime(self):
         """A runtime update passing version through `extra` still repins it."""
@@ -693,7 +695,7 @@ class TestDeepgramVersionSetting:
             )
 
         assert svc._settings.version == "2024-01-09.0"
-        assert svc._build_connect_kwargs()["version"] == "2024-01-09.0"
+        assert dict(svc._query_params())["version"] == "2024-01-09.0"
 
     def test_sagemaker_version_omitted_by_default(self):
         assert "version" not in self._make_sagemaker_service()._build_query_string()

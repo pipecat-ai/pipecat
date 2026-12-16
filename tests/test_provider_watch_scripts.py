@@ -791,9 +791,9 @@ class TestSdkVersions:
         return probe
 
     def test_sdk_requirements_come_from_pyproject_extras(self, probe, units):
-        deepgram = [u for u in units if u.provider == "deepgram"]
-        reqs = probe.sdk_requirements("deepgram", deepgram)
-        assert any(r.startswith("deepgram-sdk") for r in reqs)
+        azure = [u for u in units if u.provider == "azure"]
+        reqs = probe.sdk_requirements("azure", azure)
+        assert any(r.startswith("azure-cognitiveservices-speech") for r in reqs)
         assert not any(r.startswith("pipecat-ai") for r in reqs)
 
         google = [u for u in units if u.provider == "google"]
