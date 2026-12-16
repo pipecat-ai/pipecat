@@ -544,6 +544,93 @@ def test_no_warning_when_sync_tools_can_block(monkeypatch):
     assert sink.getvalue() == ""
 
 
+@pytest.mark.parametrize(
+    "model, thinking, sync_behavior, supports_scheduling",
+    [
+        ("models/gemini-4-live", {}, "BLOCKING", True),
+        ("models/gemini-4-live", {"thinking_level": "MINIMAL"}, "BLOCKING", True),
+        ("models/gemini-4-live", {"thinking_level": "LOW"}, None, False),
+        ("models/gemini-4-live", {"thinking_level": "MEDIUM"}, None, False),
+        ("models/gemini-4-live", {"thinking_level": "HIGH"}, None, False),
+        ("models/gemini-3.8-live-extended-thinking", {}, None, False),
+        (
+            "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            {"thinking_level": "LOW"},
+            None,
+            True,
+        ),
+    ],
+)
+def test_gemini_4_live_thinking_level_gates_tool_behavior_and_scheduling(
+    model, thinking, sync_behavior, supports_scheduling, monkeypatch
+):
+    """Gemini 4 Live at thinking levels above MINIMAL rejects BLOCKING and scheduling."""
+    service = GeminiLiveLLMService(
+        api_key="test-key",
+        settings=GeminiLiveLLMService.Settings(model=model, thinking=thinking),
+    )
+
+    declarations = _tagged_declarations(service, monkeypatch)
+
+    assert declarations[0].get("behavior") == sync_behavior
+    assert declarations[1].get("behavior") == "NON_BLOCKING"
+    assert service._supports_response_scheduling is supports_scheduling
+    assert service.accepts_intermediate_function_call_results is supports_scheduling
+
+
+def test_gemini_4_live_low_thinking_warns_once_for_sync_and_async_tools(monkeypatch):
+    """Background thinking warns once for sync tools and once for async scheduling."""
+    service = GeminiLiveLLMService(
+        api_key="test-key",
+        settings=GeminiLiveLLMService.Settings(
+            model="models/gemini-4-live", thinking={"thinking_level": "LOW"}
+        ),
+    )
+    sink = io.StringIO()
+    handler_id = logger.add(sink, level="WARNING", format="{message}")
+
+    try:
+        _tagged_declarations(service, monkeypatch)
+        _tagged_declarations(service, monkeypatch)
+    finally:
+        logger.remove(handler_id)
+
+    output = sink.getvalue()
+    assert output.count("won't pause") == 1
+    assert output.count("WHEN_IDLE or SILENT") == 1
+
+
+@pytest.mark.asyncio
+async def test_background_thinking_tool_mode_is_latched_at_connect(monkeypatch):
+    """Updating thinking settings mid-session does not change tool mode until reconnect."""
+    service = GeminiLiveLLMService(
+        api_key="test-key",
+        settings=GeminiLiveLLMService.Settings(
+            model="models/gemini-4-live", thinking={"thinking_level": "LOW"}
+        ),
+    )
+    service.create_task = lambda coro: (coro.close(), None)[1]  # type: ignore[method-assign]
+
+    await service._connect()
+    assert service._supports_blocking_tools is False
+    assert service._supports_response_scheduling is False
+    assert service.accepts_intermediate_function_call_results is False
+
+    # Settings update mid-session must not alter active session behavior.
+    await service._update_settings(
+        GeminiLiveLLMService.Settings(thinking={"thinking_level": "MINIMAL"})
+    )
+    assert service._supports_blocking_tools is False
+    assert service._supports_response_scheduling is False
+    assert service.accepts_intermediate_function_call_results is False
+
+    # Next connect latches the updated thinking level.
+    await service._connect()
+    assert service._supports_blocking_tools is True
+    assert service._supports_response_scheduling is True
+    assert service.accepts_intermediate_function_call_results is True
+
+
 # ---------------------------------------------------------------------------
 # Context recording across an interruption
 # ---------------------------------------------------------------------------

@@ -383,6 +383,56 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._responses(), [])
 
+    async def test_gemini_4_live_low_thinking_omits_scheduling_and_drops_intermediate(self):
+        from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+
+        service = GeminiLiveLLMService(
+            api_key="test",
+            settings=GeminiLiveLLMService.Settings(
+                model="models/gemini-4-live",
+                thinking={"thinking_level": "LOW"},
+            ),
+        )
+        service._session = AsyncMock()
+        service._tool_call_id_to_name["call_1"] = "delegate"
+        service._function_is_async = lambda name: True
+
+        self.assertFalse(service.accepts_intermediate_function_call_results)
+
+        # Intermediate result is dropped.
+        await service.push_frame(_result(is_final=False))
+        self.assertEqual(service._session.send_tool_response.call_args_list, [])
+
+        # Final result keeps will_continue=False and omits scheduling (both field and payload).
+        await service.push_frame(_result(is_final=True))
+        (call,) = service._session.send_tool_response.call_args_list
+        response = call.kwargs["function_responses"]
+        self.assertFalse(response.will_continue)
+        self.assertIsNone(response.scheduling)
+        self.assertNotIn("scheduling", response.response)
+
+    async def test_live_thinking_model_omits_scheduling_on_final_result(self):
+        from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+
+        service = GeminiLiveLLMService(
+            api_key="test",
+            settings=GeminiLiveLLMService.Settings(
+                model="models/gemini-3.8-live-extended-thinking",
+            ),
+        )
+        service._session = AsyncMock()
+        service._tool_call_id_to_name["call_1"] = "delegate"
+        service._function_is_async = lambda name: True
+
+        self.assertFalse(service.accepts_intermediate_function_call_results)
+
+        await service.push_frame(_result(is_final=True, run_llm=False))
+        (call,) = service._session.send_tool_response.call_args_list
+        response = call.kwargs["function_responses"]
+        self.assertFalse(response.will_continue)
+        self.assertIsNone(response.scheduling)
+        self.assertNotIn("scheduling", response.response)
+
 
 class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
     """Nova Sonic takes them as text beside the call."""
