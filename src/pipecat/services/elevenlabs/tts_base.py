@@ -888,8 +888,8 @@ class ElevenLabsTTSBase(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if self._websocket is None:
-                logger.warning(f"{self}: websocket unavailable after reconnect, skipping TTS")
+            if not self._connection_open():
+                logger.warning(f"{self}: websocket unavailable, skipping TTS")
                 yield ErrorFrame(error="websocket unavailable")
                 return
 
