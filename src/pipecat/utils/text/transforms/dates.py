@@ -8,6 +8,7 @@
 
 import re
 from datetime import datetime
+from functools import partial
 
 from num2words import num2words
 
@@ -61,22 +62,29 @@ def _iso_replace(match: re.Match) -> str:
         return match.group(0)
 
 
-def _us_replace(match: re.Match) -> str:
+def _us_replace(match: re.Match, *, day_first: bool) -> str:
     try:
-        dt = datetime(int(match.group(3)), int(match.group(1)), int(match.group(2)))
+        if day_first:
+            dt = datetime(int(match.group(3)), int(match.group(2)), int(match.group(1)))
+        else:
+            dt = datetime(int(match.group(3)), int(match.group(1)), int(match.group(2)))
         return _date_to_spoken(dt)
     except ValueError:
         return match.group(0)
 
 
-async def normalize_dates(text: str, text_type: str | TextType) -> str:
+async def normalize_dates(text: str, text_type: str | TextType, *, day_first: bool = False) -> str:
     """Expand date expressions to their spoken form.
 
-    Handles ISO format (``YYYY-MM-DD``) and US format (``MM/DD/YYYY`` or ``MM-DD-YYYY``).
+    Handles ISO format (``YYYY-MM-DD``) and numeric dates (``MM/DD/YYYY`` or
+    ``MM-DD-YYYY`` by default, ``DD/MM/YYYY`` or ``DD-MM-YYYY`` when ``day_first``
+    is set).
 
     Args:
         text: Input text possibly containing date expressions.
         text_type: Text type of the text frame (unused).
+        day_first: Read numeric dates as day-first instead of month-first.
+            Defaults to ``False``.
 
     Returns:
         Text with date expressions replaced by spoken equivalents.
@@ -85,7 +93,10 @@ async def normalize_dates(text: str, text_type: str | TextType) -> str:
 
         result = await normalize_dates("Meeting on 2023-05-10", "*")
         # "Meeting on May 10th, twenty twenty-three"
+
+        result = await normalize_dates("Termin am 03/04/2026", "*", day_first=True)
+        # "Termin am April 3rd, twenty twenty-six"
     """
     text = _ISO_DATE_RE.sub(_iso_replace, text)
-    text = _US_DATE_RE.sub(_us_replace, text)
+    text = _US_DATE_RE.sub(partial(_us_replace, day_first=day_first), text)
     return text
