@@ -27,8 +27,9 @@ def _params(verify_token: str) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_verify_webhook_returns_challenge_for_matching_token():
-    result = await _client().handle_verify_webhook_request(_params("s3cret"), "s3cret")
+@pytest.mark.parametrize("token", ["s3cret", "clé"])
+async def test_verify_webhook_returns_challenge_for_matching_token(token):
+    result = await _client().handle_verify_webhook_request(_params(token), token)
     assert result == 1158201444
 
 
@@ -40,6 +41,13 @@ async def test_verify_webhook_rejects_other_tokens(verify_token):
 
 
 @pytest.mark.asyncio
-async def test_verify_webhook_accepts_non_ascii_token():
-    result = await _client().handle_verify_webhook_request(_params("clé"), "clé")
-    assert result == 1158201444
+@pytest.mark.parametrize("key", ["hub.mode", "hub.challenge", "hub.verify_token"])
+@pytest.mark.parametrize("missing", [True, False])
+async def test_verify_webhook_rejects_missing_or_empty_params(key, missing):
+    params = _params("s3cret")
+    if missing:
+        del params[key]
+    else:
+        params[key] = ""
+    with pytest.raises(ValueError, match="Missing required"):
+        await _client().handle_verify_webhook_request(params, "s3cret")
