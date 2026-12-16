@@ -105,6 +105,9 @@ class WorkerActivationArgs:
         }
 
 
+# How many cancels that arrived before their own request are kept around.
+_MAX_PENDING_CANCELS = 256
+
 #: Messages an inactive worker still receives: the ones that change whether it
 #: is active, and the ones that stop it. Gating these would leave it with no
 #: way to be woken or shut down.
@@ -237,6 +240,10 @@ class BaseWorker(BaseObject, BusSubscriber):
         # this worker. Job handlers are collected from @job decorated
         # methods at init.
         self._active_jobs: dict[str, BusJobRequestMessage] = {}
+        # Cancels can arrive before the request they belong to, because a
+        # cancel is a system message and a request is not. Keep them until the
+        # matching request shows up, up to _MAX_PENDING_CANCELS entries.
+        self._pending_cancels: dict[str, BusJobCancelMessage] = {}
         self._job_handler_tasks: dict[str, asyncio.Task] = {}
         self._job_groups: dict[str, JobGroup] = {}
         self._job_handlers = _collect_job_handlers(self)
@@ -1413,8 +1420,19 @@ class BaseWorker(BaseObject, BusSubscriber):
         to on_job_request. The handler always runs in its own asyncio
         worker so the bus message loop is never blocked. When the matched
         handler is marked ``sequential=True``, requests with the same
-        job name are queued and run one at a time in FIFO order.
+        job name are queued and run one at a time in FIFO order. A request
+        whose job was cancelled before the request arrived is cancelled here,
+        so its handler never runs.
         """
+        cancel = self._pending_cancels.pop(message.job_id, None)
+        if cancel is not None:
+            # The cancel overtook the request: register the request so the
+            # cancelled response can be addressed, then cancel it before the
+            # handler starts. The handler never runs.
+            self._active_jobs[message.job_id] = message
+            await self._apply_job_cancel(cancel)
+            return
+
         self._active_jobs[message.job_id] = message
 
         handler = self._job_handlers.get(message.job_name) if message.job_name else None
@@ -1518,13 +1536,25 @@ class BaseWorker(BaseObject, BusSubscriber):
         requester receives ``on_job_response`` with
         ``status="cancelled"``, same path as completed or failed jobs.
         """
-        if message.job_id in self._active_jobs:
-            handler_task = self._job_handler_tasks.get(message.job_id)
-            if handler_task:
-                await self.cancel_task(handler_task)
-            await self.on_job_cancelled(message)
-            await self._call_event_handler("on_job_cancelled", message)
-            await self.send_job_response(message.job_id, status=JobStatus.CANCELLED)
+        if message.job_id not in self._active_jobs:
+            # A cancel is a system message and a request is not, so a cancel sent
+            # right after its request can get here first. Keep it instead of
+            # dropping it, and let the request find it when it arrives.
+            self._pending_cancels[message.job_id] = message
+            while len(self._pending_cancels) > _MAX_PENDING_CANCELS:
+                self._pending_cancels.pop(next(iter(self._pending_cancels)))
+            return
+
+        await self._apply_job_cancel(message)
+
+    async def _apply_job_cancel(self, message: BusJobCancelMessage) -> None:
+        """Cancel a job that is already in flight."""
+        handler_task = self._job_handler_tasks.get(message.job_id)
+        if handler_task:
+            await self.cancel_task(handler_task)
+        await self.on_job_cancelled(message)
+        await self._call_event_handler("on_job_cancelled", message)
+        await self.send_job_response(message.job_id, status=JobStatus.CANCELLED)
 
     async def _handle_job_stream_start(self, message: BusJobStreamStartMessage) -> None:
         """Handle the start of a streaming job response."""
