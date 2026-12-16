@@ -1163,6 +1163,31 @@ class TestUIWorkerScreenJobs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent.command_name, "set_input_value")
         self.assertEqual((sent.payload["ref"], sent.payload["value"]), ("e6", "hi"))
 
+    async def test_a_fill_without_a_value_answers_with_an_error(self):
+        # The voice LLM may leave the optional value out: that must not empty
+        # the field the user already typed into.
+        worker, _ = await self._worker(choice="e6")
+        await worker._screen_job(_job("screen", {"action": "fill", "target": "Taylor"}))
+        response, status = self._response(worker)
+        self.assertEqual(status, JobStatus.ERROR)
+        self.assertIn("value", response["error"])
+        worker.send_bus_message.assert_not_awaited()
+
+    async def test_a_fill_with_an_empty_value_clears_the_field(self):
+        worker, _ = await self._worker(choice="e6")
+        await worker._screen_job(
+            _job("screen", {"action": "fill", "target": "Taylor", "value": ""})
+        )
+        sent = worker.send_bus_message.await_args.args[0]
+        self.assertEqual(sent.command_name, "set_input_value")
+        self.assertEqual(sent.payload["value"], "")
+
+    async def test_a_fill_writes_a_falsy_value_as_text(self):
+        worker, _ = await self._worker(choice="e6")
+        await worker._screen_job(_job("screen", {"action": "fill", "target": "Taylor", "value": 0}))
+        sent = worker.send_bus_message.await_args.args[0]
+        self.assertEqual(sent.payload["value"], "0")
+
     async def test_act_with_an_unknown_action_is_a_value_error(self):
         worker, _ = await self._worker()
         with self.assertRaises(ValueError):
