@@ -200,5 +200,4 @@ class NvidiaTranscribeSTTService(SegmentedSTTService):
                 result=response,
             )
         except Exception as e:
-            logger.error(f"{self} exception: {e}")
-            yield ErrorFrame(error=f"{self} error: {e}")
+            yield ErrorFrame(error=f"{self} error: {e}", exception=e)

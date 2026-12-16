@@ -145,11 +145,15 @@ class TestNvidiaTranscribeSTTService(unittest.IsolatedAsyncioTestCase):
         self.service._handle_transcription.assert_not_awaited()
 
     async def test_exception_yields_error_and_stops_metrics(self):
-        self.client.chat.completions.create.side_effect = RuntimeError("NIM unavailable")
+        error = RuntimeError("NIM unavailable")
+        self.client.chat.completions.create.side_effect = error
         frames = await self.transcribe()
         self.assertEqual(len(frames), 1)
         self.assertIsInstance(frames[0], ErrorFrame)
         self.assertIn("NIM unavailable", frames[0].error)
+        # The exception travels with the frame so Pipecat can classify it, for example
+        # a 401 as rejected credentials, and mark this service unusable.
+        self.assertIs(frames[0].exception, error)
         self.service.stop_processing_metrics.assert_awaited_once()
 
     async def test_cleanup_closes_client(self):
