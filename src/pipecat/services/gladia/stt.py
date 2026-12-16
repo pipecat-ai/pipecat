@@ -281,7 +281,7 @@ class GladiaSTTService(WebsocketSTTService):
 
         Args:
             api_key: Gladia API key for authentication.
-            region: Gladia Connect region of the account, which picks the address:
+            region: Region chosen at Gladia Connect signup, which picks the address:
                 ``"eu1"`` (``https://eu.api.gladia.io``) or ``"us1"``
                 (``https://us.api.gladia.io``). Defaults to ``"eu1"``. A key works
                 only at its own region's address. With ``url`` set, it is sent as
