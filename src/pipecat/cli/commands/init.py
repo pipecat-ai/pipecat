@@ -330,7 +330,8 @@ def _build_context_hub_index() -> bool:
     Returns True if the index was built.
     """
     started = time.monotonic()
-    with tempfile.TemporaryDirectory() as workspace:
+    # A Windows venv launcher can exit just before its interpreter closes the log.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=sys.platform == "win32") as workspace:
         log_path = Path(workspace) / "refresh.log"
         # Both streams into one file, so a failure reads in the order it happened
         # whichever stream carried it. A file rather than a pipe because nothing drains a
@@ -360,8 +361,11 @@ def _build_context_hub_index() -> bool:
                     try:
                         process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
+                        pass
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
 
         elapsed = _format_duration(time.monotonic() - started)
         if process.returncode == 0:
