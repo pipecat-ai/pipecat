@@ -271,6 +271,32 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(processor.cancelled, [True])
 
+    async def test_cancel_frame_in_progress_refuses_a_frame_cancelling_itself(self):
+        class SelfCancellingProcessor(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.errors: list[RuntimeError] = []
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TextFrame):
+                    try:
+                        await self._cancel_frame_in_progress(frame)
+                    except RuntimeError as e:
+                        self.errors.append(e)
+                await self.push_frame(frame, direction)
+
+        processor = SelfCancellingProcessor()
+        down, _ = await run_test(
+            processor,
+            frames_to_send=[TextFrame(text="first"), TextFrame(text="second")],
+            expected_down_frames=[TextFrame, TextFrame],
+        )
+
+        # Each frame is refused and goes on being processed.
+        self.assertEqual(len(processor.errors), 2)
+        self.assertEqual([f.text for f in down], ["first", "second"])
+
     async def test_interruptible_flag_decides_for_a_frame(self):
         """A plain frame marked uninterruptible survives, a marker frame marked interruptible does not."""
 
@@ -589,6 +615,7 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
     async def test_pause_frames_until_holds_then_delivers_in_order(self):
         """Frames arriving before the condition is met are delivered once it is."""
         ready = asyncio.Event()
+        paused = asyncio.Event()
         received = []
 
         class HoldingProcessor(FrameProcessor):
@@ -596,11 +623,13 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
                 await super().process_frame(frame, direction)
                 if isinstance(frame, StartFrame):
                     await self.pause_processing_all_frames_until(ready.wait)
+                    paused.set()
                 elif isinstance(frame, TextFrame):
                     received.append(frame.text)
                 await self.push_frame(frame, direction)
 
         async def release_later():
+            await paused.wait()
             await asyncio.sleep(0.2)
             self.assertEqual(received, [], "frames should be held while not ready")
             ready.set()
@@ -650,13 +679,46 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
         The two queues pause independently, so frames that have already moved
         to the process queue keep draining unless it is held as well.
         """
-        processor = FrameProcessor()
-        processor.create_task = lambda coro, name=None: asyncio.create_task(coro)
+        ready = asyncio.Event()
+        paused = asyncio.Event()
+        received = []
 
-        await processor.pause_processing_all_frames_until(asyncio.Event().wait, timeout=5.0)
+        class HoldingProcessor(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TextFrame):
+                    received.append(frame.text)
+                    if frame.text == "pause":
+                        # Lets the frame sent after this one reach the process queue.
+                        await asyncio.sleep(0.05)
+                        await self.pause_processing_all_frames_until(ready.wait)
+                        paused.set()
+                elif isinstance(frame, OutputTransportMessageUrgentFrame):
+                    received.append("urgent")
+                await self.push_frame(frame, direction)
 
-        self.assertTrue(processor._FrameProcessor__should_block_system_frames)
-        self.assertTrue(processor._FrameProcessor__should_block_frames)
+        async def release_later():
+            await paused.wait()
+            await asyncio.sleep(0.4)
+            self.assertEqual(received, ["pause"], "frames should be held while not ready")
+            ready.set()
+
+        release = asyncio.create_task(release_later())
+        await run_test(
+            HoldingProcessor(),
+            frames_to_send=[
+                TextFrame(text="pause"),
+                TextFrame(text="b"),
+                SleepFrame(sleep=0.2),
+                OutputTransportMessageUrgentFrame(message="urgent"),
+                SleepFrame(sleep=0.4),
+            ],
+            expected_down_frames=[TextFrame, OutputTransportMessageUrgentFrame, TextFrame],
+        )
+        await release
+
+        # System frames are resumed first.
+        self.assertEqual(received, ["pause", "urgent", "b"])
 
     async def test_pause_frames_until_is_a_no_op_in_direct_mode(self):
         """Direct mode bypasses the queues the pause acts on, so the call warns."""
@@ -670,6 +732,36 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
             self.assertIn("direct mode", sink.getvalue())
         finally:
             logger.remove(handler_id)
+
+    async def test_push_frame_trace_logs(self):
+        """Pushing a frame is logged at the TRACE level in both directions."""
+        first = IdentityFilter()
+        second = IdentityFilter()
+        pipeline = Pipeline([first, second])
+        # Braces in the frame description must be logged as is.
+        down_frame = TextFrame(text="{down}")
+        up_frame = TextFrame(text="{up}")
+
+        sink = io.StringIO()
+        handler_id = logger.add(sink, level="TRACE", format="{message}")
+        try:
+            await run_test(
+                pipeline,
+                frames_to_send=[down_frame],
+                expected_down_frames=[TextFrame],
+            )
+            await run_test(
+                pipeline,
+                frames_to_send=[up_frame],
+                frames_to_send_direction=FrameDirection.UPSTREAM,
+                expected_up_frames=[TextFrame],
+            )
+        finally:
+            logger.remove(handler_id)
+
+        logs = sink.getvalue()
+        self.assertIn(f"Pushing {down_frame} downstream from {first} to {second}", logs)
+        self.assertIn(f"Pushing {up_frame} upstream from {second} to {first}", logs)
 
     async def test_start_frame_is_processed_first(self):
         """A processor holds every frame it receives until its StartFrame.

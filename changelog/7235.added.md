@@ -1,0 +1,1 @@
+- `DeepSeekLLMService` now accepts a `safety_check` setting, which asks DeepSeek to review a request's input and the model's output for risky content.

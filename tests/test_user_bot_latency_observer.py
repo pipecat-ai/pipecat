@@ -1,10 +1,10 @@
 import asyncio
 import unittest
-from unittest.mock import AsyncMock
 
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     ClientConnectedFrame,
+    Frame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     InterruptionFrame,
@@ -12,6 +12,7 @@ from pipecat.frames.frames import (
     LLMMarkerFrame,
     LLMTextFrame,
     MetricsFrame,
+    TextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     UserStoppedSpeakingFrame,
@@ -34,24 +35,16 @@ from pipecat.observers.user_bot_latency_observer import (
     TTFBBreakdownMetrics,
     UserBotLatencyObserver,
 )
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.tests.utils import SleepFrame, run_test
-from pipecat.turns.user_turn_completion_mixin import (
+from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
+from pipecat.turns.user_turn_completion import (
     USER_TURN_COMPLETE_MARKER,
     USER_TURN_INCOMPLETE_SHORT_MARKER,
-    UserTurnCompletionLLMServiceMixin,
 )
 from pipecat.utils.asyncio.task_manager import TaskManager
-from tests.frame_processor_helpers import frame_processor_setup
-
-
-class _MarkerProcessor(UserTurnCompletionLLMServiceMixin, FrameProcessor):
-    """The smallest processor that runs the turn completion protocol, as LLMService does."""
-
-    async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
-        await self._track_pushed_frame(frame)
-        await super().push_frame(frame, direction)
 
 
 class TestUserBotLatencyObserver(unittest.IsolatedAsyncioTestCase):
@@ -699,6 +692,70 @@ class _CycleDriver:
         """Let the event handler task deliver the breakdown."""
         await asyncio.sleep(0.01)
 
+    async def _cycle(self, *, filtered=True, holds=0, tools="none", aggregation=0.0):
+        """Drive one turn of the given shape and return its breakdown."""
+        self.silence_at = self.clock - 0.2
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
+        self._wait(0.1)
+        await self._push(
+            TranscriptionFrame(user_id="u", text="hello", timestamp=""), source="STT#0"
+        )
+        self._wait(0.05)
+
+        async def inference():
+            await self._push(LLMFullResponseStartFrame(), source="LLM#0")
+            self._wait(0.3)
+            await self._push(MetricsFrame(data=[TTFBMetricsData(processor="LLM#0", value=0.3)]))
+
+        for _ in range(holds):
+            await inference()
+            self._wait(0.02)
+            await self._push(LLMMarkerFrame("◐"))
+            self._wait(1.0)
+
+        if tools != "none":
+            await inference()
+            self._wait(0.05)
+            names = ["get_weather"] if tools == "one" else ["get_weather", "get_food"]
+            for index, name in enumerate(names):
+                await self._push(
+                    FunctionCallInProgressFrame(
+                        function_name=name,
+                        tool_call_id=str(index),
+                        arguments={},
+                        cancel_on_interruption=False,
+                    )
+                )
+            self._wait(0.2)
+            for index, name in enumerate(names):
+                await self._push(
+                    FunctionCallResultFrame(
+                        function_name=name, tool_call_id=str(index), arguments={}, result={}
+                    )
+                )
+
+        await inference()
+        if filtered:
+            await self._push(LLMMarkerFrame("●", append_to_context_immediately=False))
+            self._wait(0.03)
+        await self._push(LLMTextFrame("Hello there."), source="LLM#0")
+        if aggregation:
+            self._wait(aggregation)
+            await self._push(
+                MetricsFrame(
+                    data=[TextAggregationMetricsData(processor="TTS#0", value=aggregation)]
+                )
+            )
+        self._wait(0.15)
+        await self._push(
+            TTSAudioRawFrame(audio=b"", sample_rate=24000, num_channels=1), source="TTS#0"
+        )
+        self._wait(0.01)
+        await self._push(BotStartedSpeakingFrame(), source="Transport#0")
+        self.spoke_at = self.clock
+        await self._settle()
+        return self.breakdowns[-1]
+
 
 class TestLatencyContributions(_CycleDriver, unittest.IsolatedAsyncioTestCase):
     """Contributions name each part of a cycle and sum to its latency."""
@@ -1137,70 +1194,6 @@ class TestLatencyContributionInvariants(_CycleDriver, unittest.IsolatedAsyncioTe
     moments fails here rather than quietly becoming pipeline time.
     """
 
-    async def _cycle(self, *, filtered=True, holds=0, tools="none", aggregation=0.0):
-        """Drive one turn of the given shape and return its breakdown."""
-        self.silence_at = self.clock - 0.2
-        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
-        self._wait(0.1)
-        await self._push(
-            TranscriptionFrame(user_id="u", text="hello", timestamp=""), source="STT#0"
-        )
-        self._wait(0.05)
-
-        async def inference():
-            await self._push(LLMFullResponseStartFrame(), source="LLM#0")
-            self._wait(0.3)
-            await self._push(MetricsFrame(data=[TTFBMetricsData(processor="LLM#0", value=0.3)]))
-
-        for _ in range(holds):
-            await inference()
-            self._wait(0.02)
-            await self._push(LLMMarkerFrame("◐"))
-            self._wait(1.0)
-
-        if tools != "none":
-            await inference()
-            self._wait(0.05)
-            names = ["get_weather"] if tools == "one" else ["get_weather", "get_food"]
-            for index, name in enumerate(names):
-                await self._push(
-                    FunctionCallInProgressFrame(
-                        function_name=name,
-                        tool_call_id=str(index),
-                        arguments={},
-                        cancel_on_interruption=False,
-                    )
-                )
-            self._wait(0.2)
-            for index, name in enumerate(names):
-                await self._push(
-                    FunctionCallResultFrame(
-                        function_name=name, tool_call_id=str(index), arguments={}, result={}
-                    )
-                )
-
-        await inference()
-        if filtered:
-            await self._push(LLMMarkerFrame("●", append_to_context_immediately=False))
-            self._wait(0.03)
-        await self._push(LLMTextFrame("Hello there."), source="LLM#0")
-        if aggregation:
-            self._wait(aggregation)
-            await self._push(
-                MetricsFrame(
-                    data=[TextAggregationMetricsData(processor="TTS#0", value=aggregation)]
-                )
-            )
-        self._wait(0.15)
-        await self._push(
-            TTSAudioRawFrame(audio=b"", sample_rate=24000, num_channels=1), source="TTS#0"
-        )
-        self._wait(0.01)
-        await self._push(BotStartedSpeakingFrame(), source="Transport#0")
-        self.spoke_at = self.clock
-        await self._settle()
-        return self.breakdowns[-1]
-
     def _assert_invariants(self, breakdown):
         """Check what must hold of any timeline."""
         contributions = breakdown.contributions
@@ -1410,15 +1403,28 @@ class TestObserverEdges(_CycleDriver, unittest.IsolatedAsyncioTestCase):
 
     async def test_one_cycle_does_not_reach_the_next(self):
         """Back to back turns are measured independently."""
-        driver = TestLatencyContributionInvariants._cycle
-        first = await driver(self, holds=1)
+        first = await self._cycle(holds=1)
         first_total = sum(c.duration_secs for c in first.contributions)
-        second = await driver(self)
+        second = await self._cycle()
         second_total = sum(c.duration_secs for c in second.contributions)
 
         self.assertAlmostEqual(second_total, self.spoke_at - self.silence_at, places=6)
         self.assertLess(second_total, first_total)
         self.assertNotIn("waiting for user", [c.label for c in second.contributions])
+
+
+class TTFBReporter(FrameProcessor):
+    """Reports a half second time to first byte for every text frame."""
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TextFrame):
+            await self.start_ttfb_metrics(start_time=100.0)
+            await self.stop_ttfb_metrics(end_time=100.5)
+        await self.push_frame(frame, direction)
 
 
 class TestFrameContracts(unittest.IsolatedAsyncioTestCase):
@@ -1436,14 +1442,9 @@ class TestFrameContracts(unittest.IsolatedAsyncioTestCase):
         )
 
     async def _markers_pushed_for(self, text: str) -> list[LLMMarkerFrame]:
-        """Run one response through the turn completion protocol."""
-        processor = _MarkerProcessor()
-        # An incomplete verdict arms a timeout, which needs somewhere to run.
-        await processor.setup(frame_processor_setup(TaskManager()))
-        pushed = []
-        processor.push_frame = AsyncMock(side_effect=lambda f, *a, **k: pushed.append(f))
-
-        await processor._push_turn_text(text)
+        """Run one response through the turn completion extension."""
+        extension = LLMTurnCompletionLLMExtension()
+        pushed = await extension.filter_push_frame(LLMTextFrame(text), FrameDirection.DOWNSTREAM)
         return [f for f in pushed if isinstance(f, LLMMarkerFrame)]
 
     async def test_turn_completion_pushes_markers_that_way_round(self):
@@ -1456,7 +1457,14 @@ class TestFrameContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.marker for m in complete], [USER_TURN_COMPLETE_MARKER])
         self.assertFalse(complete[0].append_to_context_immediately)
 
-    def test_a_metric_names_the_processor_that_reported_it(self):
+    async def test_a_metric_names_the_processor_that_reported_it(self):
         """Which is how an inference is matched to the request that opened it."""
-        processor = IdentityFilter(name="LLMService#7")
-        self.assertEqual(processor._metrics._processor_name(), processor.name)
+        processor = TTFBReporter(name="LLMService#7")
+        down, _ = await run_test(
+            processor,
+            frames_to_send=[TextFrame(text="hello")],
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
+        metrics = [d for f in down if isinstance(f, MetricsFrame) for d in f.data]
+        ttfb = [d for d in metrics if isinstance(d, TTFBMetricsData) and d.value == 0.5]
+        self.assertEqual([d.processor for d in ttfb], [processor.name])

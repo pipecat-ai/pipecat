@@ -1,6 +1,7 @@
 """Integration tests for project generation with different configurations."""
 
 import ast
+import re
 import shutil
 import subprocess
 import tomllib
@@ -9,6 +10,7 @@ import pytest
 
 from pipecat.cli.generators.project import ProjectGenerator
 from pipecat.cli.prompts.questions import ProjectConfig
+from pipecat.cli.registry import ServiceLoader, ServiceRegistry
 
 
 @pytest.fixture
@@ -523,16 +525,9 @@ def test_project_generation(config_data, temp_output_dir):
                 config.realtime_service, [ServiceRegistry.REALTIME_SERVICES]
             )
 
-    # Verify transport-specific code
-    for transport in config.transports:
-        if transport == "daily":
-            assert "DailyParams" in bot_content or "daily" in bot_content.lower()
-        elif transport == "smallwebrtc":
-            assert "TransportParams" in bot_content or "webrtc" in bot_content.lower()
-        elif transport in ["twilio", "telnyx", "plivo", "exotel"]:
-            assert "FastAPIWebsocketParams" in bot_content, (
-                f"{transport} should use FastAPIWebsocketParams"
-            )
+    # Every transport is built by create_transport; the bot imports no transport params.
+    assert "await create_transport(" in bot_content
+    assert "transport_params" not in bot_content
 
     # Validate pyproject.toml syntax and structure
     pyproject_file = project_path / "server" / "pyproject.toml"
@@ -802,9 +797,9 @@ def test_collapsed_transport_construction(temp_output_dir):
     ).generate(output_dir=temp_output_dir)
     bot = (path / "server" / "bot.py").read_text()
 
-    # Unified path: a transport_params dict + create_transport, no per-transport match/case.
-    assert "transport_params = {" in bot
-    assert "await create_transport(runner_args, transport_params)" in bot
+    # Unified path: create_transport with its defaults, no per-transport match/case.
+    assert "transport = await create_transport(runner_args)" in bot
+    assert "transport_params" not in bot
     assert "match runner_args" not in bot
     assert "parse_telephony_websocket" not in bot
 
@@ -814,8 +809,39 @@ def test_collapsed_transport_construction(temp_output_dir):
     ast.parse(bot)  # raises if the generated bot has a syntax error
 
 
-def test_eval_transport_opt_in(temp_output_dir):
-    """``enable_eval`` adds an inert ``eval`` transport entry; it's absent otherwise."""
+@pytest.mark.parametrize(
+    "video_input,video_output,profile",
+    [
+        (False, False, "agent-1x"),
+        (True, False, "agent-1x"),
+        (False, True, "agent-2x"),
+        (True, True, "agent-3x"),
+    ],
+)
+def test_cloud_agent_profile_follows_video(temp_output_dir, video_input, video_output, profile):
+    """The Pipecat Cloud agent profile scales with the video the bot sends and receives."""
+    name = f"profile-{int(video_input)}{int(video_output)}"
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            bot_type="web",
+            transports=["daily"],
+            mode="cascade",
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            deploy_to_cloud=True,
+            video_input=video_input,
+            video_output=video_output,
+        )
+    ).generate(output_dir=temp_output_dir)
+    toml = (temp_output_dir / name / "server" / "pcc-deploy.toml").read_text()
+    assert f'agent_profile = "{profile}"' in toml
+
+
+def test_eval_transport_needs_no_code(temp_output_dir):
+    """create_transport builds the eval transport by default, so ``enable_eval`` adds
+    nothing to the bot's transport code."""
 
     def gen(name, *, enable_eval):
         path = temp_output_dir / name
@@ -835,16 +861,12 @@ def test_eval_transport_opt_in(temp_output_dir):
         ).generate(output_dir=temp_output_dir)
         return (path / "server" / "bot.py").read_text()
 
-    # Off by default: no eval entry, no EvalTransportParams import.
     without = gen("eval-off", enable_eval=False)
-    assert '"eval":' not in without
-    assert "EvalTransportParams" not in without
-
-    # Opted in: the eval entry and its import are generated, and the bot is valid.
     with_eval = gen("eval-on", enable_eval=True)
-    assert '"eval": lambda: EvalTransportParams(' in with_eval
-    assert "from pipecat.evals.transport import EvalTransportParams" in with_eval
-    ast.parse(with_eval)  # raises if the generated bot has a syntax error
+    for bot in (without, with_eval):
+        assert "transport = await create_transport(runner_args)" in bot
+        assert "EvalTransportParams" not in bot
+        ast.parse(bot)  # raises if the generated bot has a syntax error
 
 
 def test_eval_starter_scenarios(temp_output_dir):
@@ -873,11 +895,11 @@ def test_eval_starter_scenarios(temp_output_dir):
         "tts_service": "cartesia_tts",
     }
 
-    # Off by default: no evals directory, no eval extras.
+    # Off: no evals directory, no eval extra.
     server = gen("starters-off", enable_eval=False, **cascade_services)
     assert not (server / "evals").exists()
     pyproject = (server / "pyproject.toml").read_text()
-    assert "kokoro" not in pyproject and "moonshine" not in pyproject
+    assert "evals" not in pyproject
 
     # Cascade: both starters are generated and parse against the real scenario
     # schema (EvalScenarioFile.load is the loader the harness itself uses).
@@ -890,10 +912,11 @@ def test_eval_starter_scenarios(temp_output_dir):
     assert audio.name == "starter_audio/starter_audio"
     assert audio.user_audio is not None  # audio starter drives real speech in
 
-    # The project env carries what the harness needs via the `evals` extra: the
-    # `pipecat eval` command (cli) and the local speech stack (kokoro + moonshine).
-    pyproject = (server / "pyproject.toml").read_text()
-    assert "evals" in pyproject
+    # The harness comes from the `evals` extra in the dev group, so the deployed
+    # image (uv sync --no-dev) doesn't carry it.
+    project = tomllib.loads((server / "pyproject.toml").read_text())
+    assert any(d.startswith("pipecat-ai[evals]") for d in project["dependency-groups"]["dev"])
+    assert not any("evals" in d for d in project["project"]["dependencies"])
 
     # The README documents the eval loop.
     readme = (server.parent / "README.md").read_text()
@@ -953,9 +976,8 @@ def test_daily_pstn_dialin_uses_create_transport(temp_output_dir):
     )
 
     # Collapsed path
-    assert "transport_params = {" in bot
-    assert '"daily": lambda: DailyParams(' in bot
-    assert "await create_transport(runner_args, transport_params)" in bot
+    assert "transport = await create_transport(runner_args)" in bot
+    assert "DailyParams" not in bot
     assert "await run_bot(transport, runner_args)" in bot
 
     # create_transport builds the transport — no hand-built DailyTransport / settings.
@@ -990,76 +1012,56 @@ def test_twilio_active_personalization_uses_call_info(temp_output_dir):
     ast.parse(bot)
 
 
-def test_dialout_and_sip_keep_bespoke_but_standard_run_bot(temp_output_dir):
-    """Dial-out and SIP stay bespoke (room/token from the body, transport built by
-    hand) but call the SAME standardized run_bot(transport, runner_args) — and the
-    old per-flow run_bot signatures are gone."""
-    scenarios = {
-        "dout": dict(transports=["daily_pstn_dialout"], daily_pstn_mode="dial-out"),
-        "sin": dict(transports=["twilio_daily_sip_dialin"], twilio_daily_sip_mode="dial-in"),
-        "sout": dict(transports=["twilio_daily_sip_dialout"], twilio_daily_sip_mode="dial-out"),
-    }
-    for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, **kwargs)
-
-        # One standardized signature + call site everywhere
-        assert "async def run_bot(transport: BaseTransport, runner_args: RunnerArguments)" in bot
-        assert "await run_bot(transport, runner_args)" in bot
-        # Old run_bot signatures / call sites are gone (DialoutManager still takes
-        # dialout_settings — that's the helper, not run_bot).
-        assert "run_bot(\n        transport: BaseTransport, dialout_settings" not in bot
-        assert "run_bot(transport, request.dialout_settings)" not in bot
-        assert "run_bot(transport, request)" not in bot
-
-        # Still bespoke: transport built by hand from the request body
-        assert "DailyTransport(" in bot
-        assert "AgentRequest.model_validate(runner_args.body)" in bot
-
-        # Production-only project (no local transport, no evals): no fallback.
-        assert "from pipecat.runner.utils import create_transport" not in bot
-        assert "transport_params = {" not in bot
-
-        ast.parse(bot)
-
-
 _BODY_DISCRIMINATOR = 'isinstance(runner_args.body, dict) and "room_url" in runner_args.body'
 
 
-def test_bespoke_scenarios_local_fallback(temp_output_dir):
-    """With a local webrtc transport and evals enabled, the dial-out/SIP bots keep
-    the bespoke production path but fall back to create_transport for local runs.
+def test_dialout_keeps_bespoke_but_standard_run_bot(temp_output_dir):
+    """Daily PSTN dial-out is bespoke (room/token from the body, transport built by
+    hand) but calls the standardized run_bot(transport, runner_args)."""
+    bot = _gen_bot(
+        temp_output_dir,
+        "dout",
+        transports=["daily_pstn_dialout"],
+        daily_pstn_mode="dial-out",
+        enable_eval=False,
+    )
+
+    assert "async def run_bot(transport: BaseTransport, runner_args: RunnerArguments)" in bot
+    assert "await run_bot(transport, runner_args)" in bot
+
+    # Bespoke: transport built by hand from the request body
+    assert "DailyTransport(" in bot
+    assert "AgentRequest.model_validate(runner_args.body)" in bot
+
+    # Every bot can run locally, so requests without a room URL fall back to
+    # create_transport.
+    assert _BODY_DISCRIMINATOR in bot
+    assert "transport = await create_transport(runner_args)" in bot
+
+    ast.parse(bot)
+
+
+def test_dialout_local_fallback(temp_output_dir):
+    """The dial-out bot falls back to create_transport for local runs.
 
     The discriminator is the request-body shape (production requests carry a
     room_url), NOT the runner-args type: the dev runner's /start endpoint passes
     plain RunnerArguments for these flows."""
-    scenarios = {
-        "doutlf": dict(
-            transports=["daily_pstn_dialout", "smallwebrtc"], daily_pstn_mode="dial-out"
-        ),
-        "sinlf": dict(
-            transports=["twilio_daily_sip_dialin", "smallwebrtc"], twilio_daily_sip_mode="dial-in"
-        ),
-        "soutlf": dict(
-            transports=["twilio_daily_sip_dialout", "smallwebrtc"],
-            twilio_daily_sip_mode="dial-out",
-        ),
-    }
-    for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, enable_eval=True, **kwargs)
+    bot = _gen_bot(
+        temp_output_dir,
+        "doutlf",
+        transports=["daily_pstn_dialout", "smallwebrtc"],
+        daily_pstn_mode="dial-out",
+        enable_eval=True,
+    )
 
-        # Production path is still bespoke and guarded by the body shape.
-        assert "DailyTransport(" in bot
-        assert "AgentRequest.model_validate(runner_args.body)" in bot
-        assert _BODY_DISCRIMINATOR in bot
+    assert "DailyTransport(" in bot
+    assert "AgentRequest.model_validate(runner_args.body)" in bot
+    assert _BODY_DISCRIMINATOR in bot
+    assert "transport = await create_transport(runner_args)" in bot
+    assert "from pipecat.runner.utils import create_transport" in bot
 
-        # Local fallback: create_transport with the webrtc and eval entries.
-        assert "transport_params = {" in bot
-        assert '"webrtc": lambda: TransportParams(' in bot
-        assert '"eval": lambda: EvalTransportParams(' in bot
-        assert "transport = await create_transport(runner_args, transport_params)" in bot
-        assert "from pipecat.runner.utils import create_transport" in bot
-
-        ast.parse(bot)
+    ast.parse(bot)
 
 
 def test_dialout_local_run_skips_dialout_machinery(temp_output_dir):
@@ -1067,47 +1069,78 @@ def test_dialout_local_run_skips_dialout_machinery(temp_output_dir):
     DialoutManager and registers the dial-out handlers when the body carried
     them, and the bot stays silent otherwise (no greeting — the user or eval
     harness initiates)."""
-    scenarios = {
-        "doutsk": dict(
-            transports=["daily_pstn_dialout", "smallwebrtc"], daily_pstn_mode="dial-out"
-        ),
-        "soutsk": dict(
-            transports=["twilio_daily_sip_dialout", "smallwebrtc"],
-            twilio_daily_sip_mode="dial-out",
-        ),
-    }
-    for name, kwargs in scenarios.items():
-        bot = _gen_bot(temp_output_dir, name, **kwargs)
-
-        assert "dialout_settings = None" in bot
-        assert "if dialout_settings:" in bot
-        assert "dialout_manager = DialoutManager(transport, dialout_settings)" in bot
-        # Dial-out bots wait for the callee to speak; local runs stay silent too.
-        assert "LLMRunFrame" not in bot
-
-        ast.parse(bot)
-
-
-def test_sip_dialin_local_run_skips_call_forwarding(temp_output_dir):
-    """In a local run there is no Twilio call: the SIP dial-in bot only forwards
-    the call when the body carried the call details."""
     bot = _gen_bot(
         temp_output_dir,
-        "sinsk",
-        transports=["twilio_daily_sip_dialin", "smallwebrtc"],
-        twilio_daily_sip_mode="dial-in",
+        "doutsk",
+        transports=["daily_pstn_dialout", "smallwebrtc"],
+        daily_pstn_mode="dial-out",
     )
 
-    assert "request = None" in bot
-    assert "if request:" in bot
-    assert "on_dialin_ready" in bot
+    assert "dialout_settings = None" in bot
+    assert "if dialout_settings:" in bot
+    assert "dialout_manager = DialoutManager(transport, dialout_settings)" in bot
+    # Dial-out bots wait for the callee to speak; local runs stay silent too.
+    assert "LLMRunFrame" not in bot
+
+    ast.parse(bot)
+
+
+def _gen_sip_project(temp_output_dir, name, mode):
+    _gen_bot(temp_output_dir, name, transports=[f"sip_{mode.replace('-', '')}"], sip_mode=mode)
+    return temp_output_dir / name / "server"
+
+
+def test_sip_dialin_uses_create_transport(temp_output_dir):
+    """A SIP dial-in bot is a standard create_transport bot over the SIP transport:
+    no server.py, no hand-built Daily transport, and it greets the caller."""
+    server = _gen_sip_project(temp_output_dir, "sipin", "dial-in")
+    bot = (server / "bot.py").read_text()
+
+    assert "transport = await create_transport(runner_args)" in bot
+    assert "DailyTransport" not in bot
+    assert "start_dialout" not in bot
+    assert "LLMRunFrame()" in bot
+    assert not (server / "server.py").exists()
+    readme = (server.parent / "README.md").read_text()
+    assert "Daily SIP trunk creates a SIP account for each incoming call" in readme
+    # SIP calls reach the bot through its SIP account, not the runner's /ws.
+    assert "a telephony provider connects to" not in readme
+    assert "Daily PSTN" not in bot
+    assert "dial-out" not in bot
+
+    project = tomllib.loads((server / "pyproject.toml").read_text())
+    assert "sip" in project["project"]["dependencies"][0]
+    assert not any(d.startswith("twilio") for d in project["project"]["dependencies"])
+
+    ast.parse(bot)
+
+
+def test_sip_dialout_places_the_call(temp_output_dir):
+    """A SIP dial-out bot dials the destination from the request body or
+    SIP_DIALOUT_URI once registered, and waits for the callee to speak."""
+    server = _gen_sip_project(temp_output_dir, "sipout", "dial-out")
+    bot = (server / "bot.py").read_text()
+
+    assert "transport = await create_transport(runner_args)" in bot
+    assert 'dialout_settings = runner_args.body["dialout_settings"]' in bot
+    assert 'dialout_settings = {"sipUri": os.getenv("SIP_DIALOUT_URI")}' in bot
+    assert "if dialout_settings:" in bot
+    assert "await transport.start_dialout(dialout_settings)" in bot
+    assert "DialoutManager" not in bot
+    assert "LLMRunFrame" not in bot
+    assert not (server / "server.py").exists()
+    assert "SIP_DIALOUT_URI" in (server / ".env.example").read_text()
+    # On Pipecat Cloud, a dial-out request carries no SIP account: the bot needs its own.
+    readme = (server.parent / "README.md").read_text()
+    assert "set `SIP_USER`, `SIP_PASS` and `SIP_DOMAIN`" in readme
+    assert "for each incoming call" not in readme
+    assert "required on Pipecat Cloud" in (server / ".env.example").read_text()
 
     ast.parse(bot)
 
 
 def test_bespoke_eval_only_fallback(temp_output_dir):
-    """Evals alone (no extra webrtc transport) still produce the fallback, with
-    just the eval entry."""
+    """A dial-out bot with evals and no other transport has the fallback."""
     bot = _gen_bot(
         temp_output_dir,
         "douteval",
@@ -1117,16 +1150,14 @@ def test_bespoke_eval_only_fallback(temp_output_dir):
     )
 
     assert _BODY_DISCRIMINATOR in bot
-    assert '"eval": lambda: EvalTransportParams(' in bot
-    assert '"webrtc":' not in bot
-    assert "transport = await create_transport(runner_args, transport_params)" in bot
+    assert "transport = await create_transport(runner_args)" in bot
 
     ast.parse(bot)
 
 
 def test_bespoke_daily_local_transport(temp_output_dir):
-    """Choosing Daily as the local WebRTC transport emits a "daily" entry in the
-    fallback (used by the dev runner's /daily route)."""
+    """A dial-out bot that also serves Daily has the fallback (used by the dev
+    runner's /daily route)."""
     bot = _gen_bot(
         temp_output_dir,
         "doutdaily",
@@ -1134,8 +1165,8 @@ def test_bespoke_daily_local_transport(temp_output_dir):
         daily_pstn_mode="dial-out",
     )
 
-    assert '"daily": lambda: DailyParams(' in bot
-    assert "transport = await create_transport(runner_args, transport_params)" in bot
+    assert _BODY_DISCRIMINATOR in bot
+    assert "transport = await create_transport(runner_args)" in bot
 
     ast.parse(bot)
 
@@ -1152,8 +1183,7 @@ def test_bespoke_local_fallback_realtime(temp_output_dir):
     )
 
     assert _BODY_DISCRIMINATOR in bot
-    assert '"webrtc": lambda: TransportParams(' in bot
-    assert '"eval": lambda: EvalTransportParams(' in bot
+    assert "transport = await create_transport(runner_args)" in bot
     assert "dialout_settings = None" in bot
     assert "if dialout_settings:" in bot
 
@@ -1205,23 +1235,17 @@ def _gen_websocket_bot(temp_output_dir, name="ws"):
 
 
 def test_websocket_transport_generation(temp_output_dir):
-    """The websocket transport builds via create_transport with the FastAPI websocket
-    params and a Protobuf serializer (set by the factory), on the unified collapsed path."""
+    """The websocket transport builds via create_transport, whose default params carry
+    the Protobuf serializer, on the unified collapsed path."""
     path = _gen_websocket_bot(temp_output_dir)
     assert_server_ruff_clean(path / "server")
     assert_server_ruff_lint_clean(path / "server")
     bot = (path / "server" / "bot.py").read_text()
 
-    # Imports: params class + serializer + create_transport (not the transport class).
-    assert "from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams" in bot
-    assert "from pipecat.serializers.protobuf import ProtobufFrameSerializer" in bot
     assert "from pipecat.runner.utils import create_transport" in bot
-
-    # Collapsed path: a transport_params dict keyed by "websocket" + create_transport.
-    assert "transport_params = {" in bot
-    assert '"websocket": lambda: FastAPIWebsocketParams(' in bot
-    assert "serializer=ProtobufFrameSerializer()" in bot
-    assert "await create_transport(runner_args, transport_params)" in bot
+    assert "FastAPIWebsocketParams" not in bot
+    assert "ProtobufFrameSerializer" not in bot
+    assert "transport = await create_transport(runner_args)" in bot
     assert "match runner_args" not in bot
 
     ast.parse(bot)
@@ -1243,31 +1267,106 @@ def _gen_video_input_bot(temp_output_dir, name, transports):
 
 
 def test_video_input_captures_sources(temp_output_dir):
-    """Video input on Daily and SmallWebRTC lists the camera in video_in_sources, so
-    the transport captures it when the client connects. The screen share is listed
-    commented out, for the developer to enable."""
-    path = _gen_video_input_bot(temp_output_dir, "video-in", ["daily", "smallwebrtc"])
-    assert_server_ruff_clean(path / "server")
-    assert_server_ruff_lint_clean(path / "server")
-    bot = (path / "server" / "bot.py").read_text()
+    """Video input lists the camera in video_in_sources, so each transport that carries
+    video captures it when the client connects. The screen share is listed commented
+    out, for the developer to enable."""
+    for transport in ("daily", "livekit", "smallwebrtc"):
+        path = _gen_video_input_bot(temp_output_dir, f"video-in-{transport}", [transport])
+        assert_server_ruff_clean(path / "server")
+        assert_server_ruff_lint_clean(path / "server")
+        bot = (path / "server" / "bot.py").read_text()
 
-    assert "VideoInSourceParams" in bot.split("transport_params = {")[0]
-    assert bot.count("video_in_sources={") == 2
-    assert bot.count('"camera": VideoInSourceParams(framerate=1)') == 2
-    assert bot.count('# "screenVideo": VideoInSourceParams(framerate=1)') == 2
-    assert bot.count('"screenVideo"') == 2
-    ast.parse(bot)
+        assert "VideoInSourceParams" in bot.split("create_transport(")[0]
+        assert _create_transport_overrides(bot)["video_in_enabled"] is True
+        assert bot.count("video_in_sources={") == 1
+        assert bot.count('"camera": VideoInSourceParams(framerate=1)') == 1
+        assert bot.count('# "screenVideo": VideoInSourceParams(framerate=1)') == 1
 
 
-def test_video_input_without_video_transport(temp_output_dir):
-    """A websocket-only bot has no video sources to list, so it doesn't import
-    VideoInSourceParams."""
-    path = _gen_video_input_bot(temp_output_dir, "video-in-ws", ["websocket"])
-    assert_server_ruff_lint_clean(path / "server")
-    bot = (path / "server" / "bot.py").read_text()
+def _create_transport_overrides(bot):
+    """Return the keyword arguments of the bot's create_transport() call, evaluated."""
+    call = next(
+        node
+        for node in ast.walk(ast.parse(bot))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "create_transport"
+    )
+    return {
+        kw.arg: (ast.literal_eval(kw.value) if isinstance(kw.value, ast.Constant) else kw.value)
+        for kw in call.keywords
+    }
 
-    assert "VideoInSourceParams" not in bot
-    assert "video_in_sources" not in bot
+
+def _video_out_overrides(temp_output_dir, name, transports, video_output):
+    config = ProjectConfig(
+        project_name=name,
+        bot_type="web",
+        transports=transports,
+        mode="cascade",
+        stt_service="deepgram_stt",
+        llm_service="openai_llm",
+        tts_service="cartesia_tts",
+        video_output=video_output,
+        enable_eval=False,
+    )
+    ProjectGenerator(config).generate(output_dir=temp_output_dir)
+    bot = (temp_output_dir / name / "server" / "bot.py").read_text()
+    return {k: v for k, v in _create_transport_overrides(bot).items() if k.startswith("video_out")}
+
+
+def test_video_output_enables_video_out(temp_output_dir):
+    """Video output sets video_out_enabled, so the output transport sends the bot's
+    video instead of dropping it."""
+    video_out = {
+        "video_out_enabled": True,
+        "video_out_is_live": True,
+        "video_out_width": 1024,
+        "video_out_height": 768,
+    }
+    for transport in ("daily", "livekit", "smallwebrtc"):
+        assert (
+            _video_out_overrides(temp_output_dir, f"vo-{transport}", [transport], True) == video_out
+        )
+    assert _video_out_overrides(temp_output_dir, "no-vo", ["daily", "smallwebrtc"], False) == {}
+
+
+def test_krisp_filter_is_an_override(temp_output_dir):
+    """Krisp reaches every transport as the audio_in_filter override."""
+    bot = _gen_bot(temp_output_dir, "krisp-tw", transports=["twilio"], enable_krisp=True)
+    assert "krisp_filter = krisp_viva_filter_if_available()" in bot
+    assert ast.unparse(_create_transport_overrides(bot)["audio_in_filter"]) == "krisp_filter"
+
+
+def _pyproject(temp_output_dir, name, **kwargs):
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            mode="cascade",
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            **kwargs,
+        )
+    ).generate(output_dir=temp_output_dir)
+    return tomllib.loads((temp_output_dir / name / "server" / "pyproject.toml").read_text())
+
+
+def test_smallwebrtc_is_a_dev_dependency(temp_output_dir):
+    """Every bot can be tested locally over SmallWebRTC: it goes in the dev group,
+    so the deployed image (uv sync --no-dev) leaves it out."""
+    for name, bot_type, transports in (
+        ("dev-webrtc-daily", "web", ["daily"]),
+        ("dev-webrtc-twilio", "telephony", ["twilio"]),
+    ):
+        project = _pyproject(temp_output_dir, name, bot_type=bot_type, transports=transports)
+        assert "pipecat-ai[webrtc]>=1.19.0" in project["dependency-groups"]["dev"]
+        assert "webrtc" not in project["project"]["dependencies"][0]
+
+    # As a production transport it is a runtime dependency, not a dev one too.
+    project = _pyproject(
+        temp_output_dir, "runtime-webrtc", bot_type="web", transports=["smallwebrtc"]
+    )
+    assert "webrtc" in project["project"]["dependencies"][0]
+    assert not any("webrtc" in d for d in project["dependency-groups"]["dev"])
 
 
 def test_env_example_lists_selected_service_keys(temp_output_dir):
@@ -1288,3 +1387,90 @@ def test_env_example_lists_selected_service_keys(temp_output_dir):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def _service_configs():
+    """One cascade or realtime config per STT, LLM, TTS and realtime service."""
+    base = dict(stt_service="deepgram_stt", llm_service="openai_llm", tts_service="cartesia_tts")
+    for key, services in (
+        ("stt_service", ServiceRegistry.STT_SERVICES),
+        ("llm_service", ServiceRegistry.LLM_SERVICES),
+        ("tts_service", ServiceRegistry.TTS_SERVICES),
+    ):
+        for service in services:
+            yield service.value, dict(base, **{key: service.value}, mode="cascade")
+    for service in ServiceRegistry.REALTIME_SERVICES:
+        yield service.value, dict(realtime_service=service.value, mode="realtime")
+
+
+@pytest.mark.parametrize(("service", "services"), list(_service_configs()))
+def test_env_example_shows_each_setting_default(tmp_path, service, services):
+    """Every model and voice a service reads appears in .env.example: commented out with
+    the default the bot falls back to, or to be set when the service has none."""
+    generator = ProjectGenerator(
+        ProjectConfig(project_name="env", bot_type="web", transports=["daily"], **services)
+    )
+    generator._generate_env_example(tmp_path)
+    env = (tmp_path / ".env.example").read_text().splitlines()
+
+    for env_var, default in ServiceRegistry.SETTING_DEFAULTS.get(service, {}).items():
+        if default is None:
+            assert env_var + "=" in env
+            assert env[env.index(env_var + "=") - 1] == "# Required: the service has no default."
+        else:
+            assert f"# {env_var}={default}" in env
+
+    # A value the bot requires has its line, ready to fill in.
+    for service_value in filter(None, services.values()):
+        config = ServiceLoader.get_service_config(service_value) or ""
+        for env_var in re.findall(r'os\.environ\["(\w+)"\]', config):
+            assert env_var + "=" in env, f"{service_value} requires {env_var}"
+
+
+def test_bot_falls_back_to_the_service_default():
+    """A model or voice read from the environment falls back to the service's default,
+    also when .env leaves the variable empty."""
+    config = ServiceLoader.get_service_config("anthropic_llm")
+    assert 'model=os.getenv("ANTHROPIC_MODEL") or "claude-sonnet-4-6"' in config
+    assert 'voice=int(os.getenv("CAMB_VOICE_ID") or 147320)' in ServiceLoader.get_service_config(
+        "camb_tts"
+    )
+
+
+def test_required_values_read_with_os_environ():
+    """A value with no fallback is read with os.environ[...], so a missing variable
+    raises a KeyError naming it: a required constructor parameter or model field, or a
+    model or voice the service has no default for. One the service can get elsewhere,
+    such as an SDK reading its own variable, keeps os.getenv()."""
+
+    def config(service):
+        return ServiceLoader.get_service_config(service) or ""
+
+    assert 'api_key=os.environ["ANTHROPIC_API_KEY"]' in config("anthropic_llm")
+    assert 'voice=os.environ["ELEVENLABS_VOICE_ID"]' in config("elevenlabs_tts")
+    # Required fields of the model the value is passed to, not the service's own.
+    assert 'api_key=os.environ["ULTRAVOX_API_KEY"]' in config("ultravox")
+    assert 'avatar_id=os.environ["HEYGEN_AVATAR_ID"]' in config("heygen_video")
+
+    assert 'api_key=os.getenv("OPENAI_API_KEY")' in config("openai_llm")
+    assert 'system_prompt=os.getenv("ULTRAVOX_SYSTEM_PROMPT")' in config("ultravox")
+
+
+@pytest.mark.parametrize("min_agents", [0, 1])
+def test_pcc_deploy_min_agents(temp_output_dir, min_agents):
+    """pcc-deploy.toml carries the chosen warm-agent count."""
+    name = f"warm-{min_agents}"
+    ProjectGenerator(
+        ProjectConfig(
+            project_name=name,
+            bot_type="web",
+            transports=["daily"],
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            deploy_to_cloud=True,
+            min_agents=min_agents,
+        )
+    ).generate(output_dir=temp_output_dir)
+    deploy = tomllib.loads((temp_output_dir / name / "server" / "pcc-deploy.toml").read_text())
+    assert deploy["scaling"]["min_agents"] == min_agents

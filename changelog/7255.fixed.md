@@ -1,0 +1,1 @@
+- Updated `TogetherTTSService`'s docstring example to use `Qwen/Qwen3-TTS-12Hz-1.7B`, since Together removed `canopylabs/orpheus-3b-0.1-ft` from serverless inference on 2026-12-01.

@@ -7,6 +7,8 @@
 """Tests for PiperTTSService."""
 
 import asyncio
+import subprocess
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -166,9 +168,20 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def test_local_piper_imports_piper_tts_not_the_deprecated_piper_alias():
+    """piper-tts 1.9 renamed its package to ``piper_tts``; ``import piper`` warns.
+
+    Checked in a subprocess for a fresh import.
+    """
+    pytest.importorskip("piper_tts")
+    script = "import sys\nimport pipecat.services.piper.tts\nsys.exit('piper' in sys.modules)\n"
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, "pipecat.services.piper.tts imported the `piper` alias"
+
+
 @pytest.mark.parametrize("voice", [None, ""], ids=["none", "blank"])
 def test_local_piper_rejects_a_missing_or_blank_voice_before_downloading(voice):
-    pytest.importorskip("piper")
+    pytest.importorskip("piper_tts")
     from pipecat.services.piper.tts import PiperTTSService
 
     with pytest.raises(ValueError, match="Piper TTS voice must be specified"):
@@ -213,7 +226,7 @@ async def test_http_piper_sends_synthesis_settings_only_when_set(aiohttp_client,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("synthesis", [SYNTHESIS_SETTINGS, {}], ids=["set", "unset"])
 async def test_local_piper_passes_synthesis_settings_to_the_voice(tmp_path, synthesis):
-    pytest.importorskip("piper")
+    pytest.importorskip("piper_tts")
     from pipecat.services.piper.tts import PiperTTSService
 
     (tmp_path / "en_US-ryan-high.onnx").touch()

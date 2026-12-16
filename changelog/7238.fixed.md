@@ -1,0 +1,1 @@
+- Fixed the SDK version `MistralSTTService` names when it cannot send a language hint: the Voxtral realtime session fields arrived in `mistralai` 3.6.0, not 3.7.0.
