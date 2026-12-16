@@ -219,7 +219,7 @@ async def test_elevenlabs_realtime_websocket_url_includes_keyterms(monkeypatch, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "strategy, expected_commits",
-    [(CommitStrategy.MANUAL, 1), (CommitStrategy.TURN_PREDICTION, 0)],
+    [(CommitStrategy.MANUAL, 1), (CommitStrategy.VAD, 0), (CommitStrategy.TURN_PREDICTION, 0)],
 )
 async def test_realtime_commit_strategy_preserves_interruption(
     monkeypatch, strategy, expected_commits
@@ -242,6 +242,112 @@ async def test_realtime_commit_strategy_preserves_interruption(
     assert socket.send.await_count == expected_commits
     if expected_commits:
         assert json.loads(socket.send.await_args.args[0])["commit"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("threshold", [0.7, 0.95, None])
+async def test_realtime_turn_prediction_threshold_and_silence_fallback(monkeypatch, threshold):
+    captured = {}
+
+    async def connect(url, **kwargs):
+        captured.update(parse_qs(urlparse(url).query))
+        return MagicMock(state=State.OPEN)
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    service = ElevenLabsRealtimeSTTService(
+        api_key="test-key",
+        commit_strategy=CommitStrategy.TURN_PREDICTION,
+        settings=ElevenLabsRealtimeSTTService.Settings(
+            model="scribe_v3_live",
+            end_of_turn_threshold=threshold,
+            vad_silence_threshold_secs=1.5,
+        ),
+    )
+
+    await service._connect_websocket()
+
+    assert captured["commit_strategy"] == ["turn_prediction"]
+    assert captured["vad_silence_threshold_secs"] == ["1.5"]
+    if threshold is None:
+        assert "end_of_turn_threshold" not in captured
+    else:
+        assert captured["end_of_turn_threshold"] == [str(threshold)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", [CommitStrategy.MANUAL, CommitStrategy.VAD])
+async def test_realtime_ignores_turn_prediction_threshold_in_other_modes(monkeypatch, strategy):
+    captured = {}
+
+    async def connect(url, **kwargs):
+        captured.update(parse_qs(urlparse(url).query))
+        return MagicMock(state=State.OPEN)
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    service = ElevenLabsRealtimeSTTService(
+        api_key="test-key",
+        commit_strategy=strategy,
+        settings=ElevenLabsRealtimeSTTService.Settings(end_of_turn_threshold=0.7),
+    )
+
+    await service._connect_websocket()
+
+    assert captured["commit_strategy"] == [strategy.value]
+    assert "end_of_turn_threshold" not in captured
+
+
+@pytest.mark.asyncio
+async def test_realtime_turn_prediction_default_threshold_is_omitted(monkeypatch):
+    captured = {}
+
+    async def connect(url, **kwargs):
+        captured.update(parse_qs(urlparse(url).query))
+        return MagicMock(state=State.OPEN)
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    service = ElevenLabsRealtimeSTTService(
+        api_key="test-key",
+        commit_strategy=CommitStrategy.TURN_PREDICTION,
+        settings=ElevenLabsRealtimeSTTService.Settings(model="scribe_v3_live"),
+    )
+
+    await service._connect_websocket()
+
+    assert "end_of_turn_threshold" not in captured
+    assert "vad_silence_threshold_secs" not in captured
+
+
+@pytest.mark.asyncio
+async def test_realtime_threshold_update_reconnects_and_can_restore_provider_default(monkeypatch):
+    queries = []
+
+    async def connect(url, **kwargs):
+        queries.append(parse_qs(urlparse(url).query))
+        return MagicMock(state=State.OPEN, close=AsyncMock())
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    service = ElevenLabsRealtimeSTTService(
+        api_key="test-key",
+        commit_strategy=CommitStrategy.TURN_PREDICTION,
+        settings=ElevenLabsRealtimeSTTService.Settings(
+            model="scribe_v3_live",
+            vad_silence_threshold_secs=1.5,
+        ),
+    )
+    monkeypatch.setattr(service, "_connect", service._connect_websocket)
+    monkeypatch.setattr(service, "_disconnect", service._disconnect_websocket)
+    await service._connect_websocket()
+
+    await service._update_settings(ElevenLabsRealtimeSTTService.Settings(end_of_turn_threshold=0.7))
+    await service._update_settings(
+        ElevenLabsRealtimeSTTService.Settings(end_of_turn_threshold=None)
+    )
+
+    assert len(queries) == 3
+    assert "end_of_turn_threshold" not in queries[0]
+    assert queries[1]["end_of_turn_threshold"] == ["0.7"]
+    assert "end_of_turn_threshold" not in queries[2]
+    assert all(query["vad_silence_threshold_secs"] == ["1.5"] for query in queries)
 
 
 @pytest.mark.parametrize(

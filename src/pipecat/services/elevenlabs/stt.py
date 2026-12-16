@@ -209,6 +209,9 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
         no_verbatim: Whether to drop filler words, false starts and non-speech
             sounds from the transcript.
         vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
+        end_of_turn_threshold: End-of-turn confidence required to commit (0.7-0.95).
+            Only used with ``CommitStrategy.TURN_PREDICTION``. None uses the
+            ElevenLabs default of 0.9. The silence threshold remains a separate fallback.
         vad_threshold: VAD sensitivity (0.1-0.9, lower is more sensitive).
         min_speech_duration_ms: Minimum speech duration for VAD (50-2000ms).
         min_silence_duration_ms: Minimum silence duration for VAD (50-2000ms).
@@ -219,6 +222,7 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
     keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     no_verbatim: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_silence_threshold_secs: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    end_of_turn_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_speech_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_silence_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -588,6 +592,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             model="scribe_v2_realtime",
             language=None,
             vad_silence_threshold_secs=None,
+            end_of_turn_threshold=None,
             vad_threshold=None,
             min_speech_duration_ms=None,
             min_silence_duration_ms=None,
@@ -837,6 +842,11 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                 params.append(
                     f"include_language_detection={str(self._include_language_detection).lower()}"
                 )
+
+            if self._commit_strategy == CommitStrategy.TURN_PREDICTION:
+                threshold = self._settings.end_of_turn_threshold
+                if is_given(threshold) and threshold is not None:
+                    params.append(f"end_of_turn_threshold={threshold}")
 
             if self._commit_strategy in (CommitStrategy.VAD, CommitStrategy.TURN_PREDICTION):
                 if self._settings.vad_silence_threshold_secs is not None:
