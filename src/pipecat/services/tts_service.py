@@ -84,7 +84,11 @@ from pipecat.utils.text.transforms.pronunciations import (
     pronunciation_transform,
 )
 from pipecat.utils.text.transforms.text_transform import TextTransform
-from pipecat.utils.text.word_timestamp_utils import merge_punct_tokens
+from pipecat.utils.text.word_timestamp_utils import (
+    WordTokenBuffer,
+    merge_punct_tokens,
+    merge_word_tokens,
+)
 from pipecat.utils.types import is_given
 
 
@@ -418,6 +422,9 @@ class TTSService(AIService):
         # Turns provider word times into the PTS of word frames, and gives
         # TTSStoppedFrame and LLMFullResponseEndFrame the PTS of the last word.
         self._word_timestamp_tracker = WordTimestampTracker()
+        # Per-context buffers for explicit-whitespace sub-word token streams
+        # (``pre_merge_tokens=True`` with ``includes_inter_frame_spaces=False``).
+        self._word_token_buffers: dict[str, WordTokenBuffer] = {}
         self._reuse_context_id_within_turn: bool = reuse_context_id_within_turn
 
         # Shared by the sentences of the current turn, so they form one audio
@@ -661,12 +668,14 @@ class TTSService(AIService):
         """
         await super().cancel(frame)
         # Prompt stop of audio production. cleanup() repeats this idempotently.
+        self._word_token_buffers.clear()
         await self._stop_audio_context_task()
         await self._report_streamed_text_usage()
 
     async def cleanup(self):
         """Release TTS resources at teardown."""
         await super().cleanup()
+        self._word_token_buffers.clear()
         await self._stop_audio_context_task()
 
     async def set_usable(self, is_usable: bool):
@@ -1020,16 +1029,67 @@ class TTSService(AIService):
                 extra spaces between consecutive frames (e.g. ElevenLabs for CJK languages
                 where word tokens already self-contain their spacing). None leaves the
                 frame's own default unchanged.
-            pre_merge_tokens: When True, punctuation and space-only tokens are merged into
-                the preceding word via ``merge_punct_tokens`` before queuing (e.g. Inworld
-                TTS, which emits spaces and punctuation as separate tokens). After merging
-                the resulting tokens are clean word strings, so ``includes_inter_frame_spaces``
-                should be left False (its default).
+            pre_merge_tokens: When True, normalize sub-word and punctuation tokens
+                before queuing. When ``includes_inter_frame_spaces`` is False (default,
+                e.g. Inworld for spaced languages), adjacent non-whitespace tokens are
+                assembled into whole words across messages via :class:`WordTokenBuffer`
+                using the provider's whitespace as word boundaries, holding any
+                unclosed trailing word until whitespace arrives,
+                :meth:`flush_word_timestamps` is called, or the context ends. When
+                ``includes_inter_frame_spaces`` is True (e.g. per-character CJK/Thai
+                streams), punctuation and combining marks fold onto adjacent tokens
+                via :func:`merge_punct_tokens` without joining across characters or
+                buffering across messages.
         """
-        if pre_merge_tokens:
-            word_times = merge_punct_tokens(word_times)
-
         ifs = bool(includes_inter_frame_spaces)
+        if pre_merge_tokens:
+            if ifs:
+                word_times = merge_punct_tokens(word_times)
+            elif context_id is not None:
+                if not self.audio_context_available(context_id):
+                    logger.trace(
+                        f"Dropping stale words for context {context_id}; word times: {word_times}"
+                    )
+                    return
+                buf = self._word_token_buffers.setdefault(context_id, WordTokenBuffer())
+                word_times = buf.add(word_times)
+            else:
+                word_times = merge_word_tokens(word_times)
+
+        await self._queue_word_timestamps(word_times, context_id, includes_inter_frame_spaces=ifs)
+
+    async def flush_word_timestamps(self, context_id: str | None):
+        """Flush any buffered word-timestamp token for *context_id*.
+
+        Call at a known generation boundary (such as a server flush-complete
+        event or the end of an HTTP response) to release a trailing word held
+        by ``add_word_timestamps(..., pre_merge_tokens=True)`` without waiting
+        for the context to close.
+
+        Args:
+            context_id: The audio context whose buffered token should be flushed.
+        """
+        if not context_id:
+            return
+        buf = self._word_token_buffers.pop(context_id, None)
+        if not buf:
+            return
+        flushed = buf.flush()
+        if flushed:
+            await self._queue_word_timestamps(
+                flushed, context_id, includes_inter_frame_spaces=False
+            )
+
+    async def _queue_word_timestamps(
+        self,
+        word_times: Sequence[WordTime],
+        context_id: str | None,
+        *,
+        includes_inter_frame_spaces: bool,
+    ):
+        """Queue normalized word timestamps into the audio context or process them inline."""
+        if not word_times:
+            return
         if context_id and self.audio_context_available(context_id):
             for word_time in word_times:
                 await self.append_to_audio_context(
@@ -1038,7 +1098,7 @@ class TTSService(AIService):
                         word=word_time[0],
                         timestamp=word_time[1],
                         context_id=context_id,
-                        includes_inter_frame_spaces=ifs,
+                        includes_inter_frame_spaces=includes_inter_frame_spaces,
                         end=word_time_end(word_time),
                     ),
                 )
@@ -1046,7 +1106,9 @@ class TTSService(AIService):
             logger.trace(f"Dropping stale words for context {context_id}; word times: {word_times}")
         else:
             await self._add_word_timestamps(
-                word_times=word_times, context_id=context_id, includes_inter_frame_spaces=ifs
+                word_times=word_times,
+                context_id=context_id,
+                includes_inter_frame_spaces=includes_inter_frame_spaces,
             )
 
     #
@@ -1095,6 +1157,10 @@ class TTSService(AIService):
             await self.create_audio_context(context_id)
 
         if self.audio_context_available(context_id):
+            # Flush any buffered trailing word before closing the context so it
+            # is processed ahead of TTSStoppedFrame and force-completion.
+            if isinstance(frame, TTSStoppedFrame) or frame is None:
+                await self.flush_word_timestamps(context_id)
             logger.trace(f"{self} appending audio {frame} to audio context {context_id}")
             await self._audio_context_manager.append(context_id, frame)
         else:
@@ -1118,6 +1184,7 @@ class TTSService(AIService):
             logger.trace(f"{self} marking audio context {context_id} for deletion")
             await self.append_to_audio_context(context_id, None)
         else:
+            self._word_token_buffers.pop(context_id, None)
             logger.warning(f"{self} unable to remove context {context_id}")
 
     def audio_context_available(self, context_id: str) -> bool:
@@ -1594,6 +1661,9 @@ class TTSService(AIService):
 
         self._audio_context_manager.reset()
         self._aggregated_frame_sequencer.clear(keep_contexts=preserved)
+        for context_id in list(self._word_token_buffers):
+            if context_id not in preserved:
+                self._word_token_buffers.pop(context_id, None)
 
         for context_id in self.get_audio_contexts():
             if context_id in preserved:
@@ -2373,6 +2443,15 @@ class TTSService(AIService):
         await self._push_resampler_tail(context_id, playback)
         # Words the provider never timed come before the stop frame.
         await self._release_held_frames_without_audio(context_id, playback)
+        # Flush any buffered trailing word if the context timed out without a
+        # TTSStoppedFrame or remove_audio_context call.
+        buf = self._word_token_buffers.pop(context_id, None)
+        if buf and playback.received_audio:
+            flushed = buf.flush()
+            if flushed:
+                await self._add_word_timestamps(
+                    flushed, context_id, includes_inter_frame_spaces=False
+                )
         await self._apply_force_complete(context_id, playback.received_audio)
         if playback.stop_frame_due:
             await self.push_frame(TTSStoppedFrame(context_id=context_id))
