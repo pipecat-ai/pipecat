@@ -14,13 +14,18 @@ can reach it by measuring to a transcript from an earlier segment.
 """
 
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from pipecat.frames.frames import InterruptionFrame, MetricsFrame, TextFrame
 from pipecat.metrics.metrics import TTFBMetricsData
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.processors.metrics.frame_processor_metrics import FrameProcessorMetrics
 from pipecat.services.stt_service import STTService
+from pipecat.tests.utils import SleepFrame, run_test
 
 
 def _metrics() -> FrameProcessorMetrics:
@@ -155,3 +160,176 @@ class TestSTTTTFBTimeout:
         await service._ttfb_timeout_handler()
 
         assert service._metrics._start_ttfb_time == 0
+
+
+class TestCancelTTFBMetrics:
+    """cancel_ttfb_metrics discards an open TTFB measurement without reporting it."""
+
+    @staticmethod
+    def _metrics() -> FrameProcessorMetrics:
+        metrics = FrameProcessorMetrics()
+        metrics.set_processor_name("TestProcessor")
+        return metrics
+
+    @pytest.mark.asyncio
+    async def test_cancel_then_stop_reports_nothing(self):
+        """A cancelled measurement is not reported when stopped afterwards."""
+        metrics = self._metrics()
+        await metrics.start_ttfb_metrics(start_time=100.0, report_only_initial_ttfb=False)
+
+        await metrics.cancel_ttfb_metrics()
+        frame = await metrics.stop_ttfb_metrics(end_time=100.5)
+
+        assert frame is None
+
+    @pytest.mark.asyncio
+    async def test_cancel_when_no_measurement_is_running_is_a_noop(self):
+        """Cancelling without a start is a no-op."""
+        metrics = self._metrics()
+        await metrics.cancel_ttfb_metrics()
+
+        # The internal state is still clean.
+        frame = await metrics.stop_ttfb_metrics()
+        assert frame is None
+
+    @pytest.mark.asyncio
+    async def test_cancel_does_not_affect_a_completed_measurement(self):
+        """Cancel after stop is a no-op and does not undo the report."""
+        metrics = self._metrics()
+        await metrics.start_ttfb_metrics(start_time=100.0, report_only_initial_ttfb=False)
+        # The first byte arrives; TTFB is reported.
+        assert await metrics.stop_ttfb_metrics(end_time=100.2) is not None
+
+        await metrics.cancel_ttfb_metrics()
+
+        # A second stop is still a no-op (no lingering measurement).
+        assert await metrics.stop_ttfb_metrics(end_time=100.4) is None
+
+
+class TestInterruptionCancelsTTFB:
+    """An InterruptionFrame cancels an open TTFB measurement through process_frame."""
+
+    @pytest.mark.asyncio
+    async def test_interruption_does_not_report_ttfb_for_an_unanswered_request(self):
+        """TTFB for a request whose first output never arrived is not reported."""
+        metrics_frame = None
+
+        class _Recorder(FrameProcessor):
+            def can_generate_metrics(self):
+                return True
+
+            async def _start_interruption(self):
+                pass  # skip the task machinery
+
+            async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+                nonlocal metrics_frame
+                if isinstance(frame, MetricsFrame):
+                    metrics_frame = frame
+
+        processor = _Recorder()
+        processor._setup = FrameProcessorSetup(
+            clock=MagicMock(),
+            task_manager=MagicMock(),
+            pipeline_worker=MagicMock(),
+            enable_metrics=True,
+        )
+        processor._metrics = FrameProcessorMetrics()
+        processor._metrics.set_processor_name("TestProcessor")
+
+        # Simulate an LLM request that starts TTFB.
+        await processor.start_ttfb_metrics(start_time=100.0)
+        assert processor._metrics._start_ttfb_time == 100.0
+
+        # An interruption arrives before any output chunk.
+        await processor.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+        assert metrics_frame is None, (
+            "TTFB must not be reported when the interruption arrives before the first byte"
+        )
+
+    @pytest.mark.asyncio
+    async def test_interruption_after_first_byte_does_not_re_report_ttfb(self):
+        """An interruption after TTFB was already completed does not re-report it."""
+        ttfb_count = 0
+
+        class _Recorder(FrameProcessor):
+            def can_generate_metrics(self):
+                return True
+
+            async def _start_interruption(self):
+                pass
+
+            async def push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
+                nonlocal ttfb_count
+                if isinstance(frame, MetricsFrame):
+                    for d in frame.data:
+                        if isinstance(d, TTFBMetricsData):
+                            ttfb_count += 1
+
+        processor = _Recorder()
+        processor._setup = FrameProcessorSetup(
+            clock=MagicMock(),
+            task_manager=MagicMock(),
+            pipeline_worker=MagicMock(),
+            enable_metrics=True,
+        )
+        processor._metrics = FrameProcessorMetrics()
+        processor._metrics.set_processor_name("TestProcessor")
+
+        # The first byte arrives, completing TTFB normally.
+        await processor.start_ttfb_metrics(start_time=100.0)
+        await processor.stop_ttfb_metrics(end_time=100.2)
+        assert ttfb_count == 1  # reported once
+
+        # An interruption arrives afterwards.
+        await processor.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+        assert ttfb_count == 1, "TTFB that was already completed must not be reported a second time"
+
+
+class TestBroadcastInterruptionCancelsTTFB:
+    """``broadcast_interruption()`` cancels an open TTFB measurement, like ``process_frame`` does.
+
+    A VAD interruption reaches the LLM service through ``broadcast_interruption``,
+    not ``process_frame(InterruptionFrame)``, so the cancel has to be on both paths.
+    """
+
+    @pytest.mark.asyncio
+    async def test_broadcast_interruption_does_not_report_an_open_ttfb(self):
+        """A request interrupted via ``broadcast_interruption`` before its first byte reports no TTFB."""
+
+        class _Requester(FrameProcessor):
+            """Starts TTFB on ``request`` and broadcasts an interruption on ``interrupt``."""
+
+            def can_generate_metrics(self):
+                return True
+
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TextFrame) and frame.text == "request":
+                    await self.start_ttfb_metrics()
+                elif isinstance(frame, TextFrame) and frame.text == "interrupt":
+                    await self.broadcast_interruption()
+                else:
+                    await self.push_frame(frame, direction)
+
+        down, up = await run_test(
+            Pipeline([_Requester()]),
+            frames_to_send=[
+                TextFrame("request"),
+                SleepFrame(sleep=0.2),
+                TextFrame("interrupt"),
+                SleepFrame(sleep=0.1),
+            ],
+            expected_down_frames=None,
+            expected_up_frames=None,
+            pipeline_params=PipelineParams(enable_metrics=True, send_initial_empty_metrics=False),
+        )
+        ttfb = [
+            d.value
+            for f in down + up
+            if isinstance(f, MetricsFrame)
+            for d in f.data
+            if isinstance(d, TTFBMetricsData)
+        ]
+        assert ttfb == [], "broadcast_interruption must cancel an open TTFB, not report it"
