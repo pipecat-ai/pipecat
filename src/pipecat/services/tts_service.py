@@ -1492,7 +1492,9 @@ class TTSService(AIService):
 
     async def _handle_tts_speak(self, frame: TTSSpeakFrame):
         """Speak a TTSSpeakFrame as a turn of its own, even in the middle of an LLM turn."""
-        # Before the turn context is saved, which getting ready may replace.
+        # Get ready before saving the turn's context ID below: a reconnect while
+        # getting ready replaces it, and restoring the old one would leave the rest
+        # of the turn in a closed context.
         await self._prepare_to_speak()
         saved_sent_non_whitespace = self._sent_non_whitespace_in_context
         self._sent_non_whitespace_in_context = False
@@ -1729,8 +1731,8 @@ class TTSService(AIService):
     ):
         """Speak aggregated text in ``context_id`` or a new context, or push it on if skipped."""
         if context_id is None and src_frame.text_type not in self._skip_text_types:
-            # Before the context is chosen, which getting ready may replace. A
-            # caller that chose it got ready first.
+            # Get ready before choosing the context, since a reconnect while getting
+            # ready replaces the turn's. A caller passing a context got ready itself.
             await self._prepare_to_speak()
         context_id = context_id or self.create_context_id()
         if src_frame.text_type in self._skip_text_types:
