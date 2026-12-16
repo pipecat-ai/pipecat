@@ -41,6 +41,19 @@ class TestCompilePhrasePattern(unittest.TestCase):
         self.assertIsNotNone(pattern.search("hey 小助手今天天气怎么样"))
         self.assertIsNone(pattern.search("they 小助手"))
 
+    def test_korean_phrase_followed_by_particle(self):
+        pattern = compile_phrase_pattern("클로드")
+        self.assertIsNotNone(pattern.search("클로드야 오늘 날씨 어때"))
+        self.assertIsNotNone(pattern.search("클로드님, 불 좀 꺼 줘"))
+        self.assertIsNotNone(pattern.search("헤이 클로드"))
+        self.assertIsNone(pattern.search("클로드x"))
+        self.assertIsNone(pattern.search("에클로드"))
+
+    def test_korean_multi_word_phrase_followed_by_particle(self):
+        pattern = compile_phrase_pattern("헤이 파이프캣")
+        self.assertIsNotNone(pattern.search("헤이 파이프캣아 음악 틀어 줘"))
+        self.assertIsNone(pattern.search("헤이 파이프"))
+
     def test_empty_phrase_keeps_previous_behavior(self):
         self.assertEqual(compile_phrase_pattern("").pattern, r"\b\b")
 
@@ -53,6 +66,19 @@ class TestWakePhraseUnspacedScripts(unittest.IsolatedAsyncioTestCase):
 
         result = await strategy.process_frame(
             TranscriptionFrame(text="小助手，今天天气怎么样？", user_id="user1", timestamp="")
+        )
+        self.assertEqual(result, ProcessFrameResult.STOP)
+        self.assertEqual(strategy.state, _WakeState.AWAKE)
+
+        await strategy.cleanup()
+
+    async def test_korean_wake_phrase_with_vocative_particle(self):
+        strategy = WakePhraseUserTurnStartStrategy(phrases=["클로드"])
+        await strategy.setup(frame_processor_setup(TaskManager()))
+        await asyncio.sleep(0)
+
+        result = await strategy.process_frame(
+            TranscriptionFrame(text="클로드야, 오늘 날씨 어때?", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
         self.assertEqual(strategy.state, _WakeState.AWAKE)
