@@ -250,6 +250,9 @@ class WebsocketService(ABC):
         self._ws_close_timeout = ws_close_timeout
         self._ws_send_timeout = ws_send_timeout
         self._reconnect_in_progress: bool = False
+        # Cleared while a reconnect is in progress.
+        self._reconnect_finished = asyncio.Event()
+        self._reconnect_finished.set()
         self._disconnecting: bool = False
         # Rapid failure detection: when a server accepts the WebSocket handshake
         # but immediately closes the connection (e.g. invalid API key, policy
@@ -469,6 +472,7 @@ class WebsocketService(ABC):
             return False
 
         self._reconnect_in_progress = True
+        self._reconnect_finished.clear()
         last_exception: Exception | None = None
         try:
             for attempt in range(1, max_retries + 1):
@@ -509,6 +513,7 @@ class WebsocketService(ABC):
             return False
         finally:
             self._reconnect_in_progress = False
+            self._reconnect_finished.set()
 
     @deprecated(
         "`WebsocketService.send_with_retry` is deprecated since 1.14.0 and will be removed in "

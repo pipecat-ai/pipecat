@@ -2552,6 +2552,12 @@ class WebsocketTTSService(TTSService, WebsocketService):
             self._turn_context_id = None
             self._turn_context_id = self.create_context_id()
 
+    async def _connect(self):
+        # Text that arrives while the receive loop reconnects goes out on that
+        # connection. A second one would replace it, or be replaced by it.
+        await self._reconnect_finished.wait()
+        await super()._connect()
+
     async def _disconnect(self):
         # Subclasses call super()._disconnect() first, so this runs before they
         # close their socket.
