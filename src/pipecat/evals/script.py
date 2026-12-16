@@ -412,6 +412,41 @@ from pipecat.utils.deprecation import deprecated
 # taking part, and the turn's audio, silence included, is built in memory.
 MAX_TURN_PAUSE_MS = 60_000
 
+# The event types a scenario's ``event:`` may name: what the bot's reports turn
+# into (see ``pipecat.evals.events``) and the events the harness adds to the
+# stream itself (see ``pipecat.evals.client``). A name outside this set is a
+# typo the matcher would otherwise wait out and report as a timeout, or, under
+# ``absent:``, pass without ever having looked for it.
+EVENT_NAMES = frozenset(
+    {
+        "bot_backchannel",
+        "bot_ended",
+        "bot_interrupted",
+        "bot_started_speaking",
+        "bot_stopped_speaking",
+        "expression",
+        "flow_node",
+        "function_call",
+        "function_call_stopped",
+        "harness_error",
+        "image",
+        "llm_marker",
+        "llm_response",
+        "llm_started",
+        "metrics",
+        "persona_turn",
+        "response",
+        "server_message",
+        "tts_response",
+        "user_backchannel",
+        "user_started_speaking",
+        "user_stopped_speaking",
+        "user_transcription",
+        "vad_user_started_speaking",
+        "vad_user_stopped_speaking",
+    }
+)
+
 # Events whose payloads carry bot-generated text the judge can sensibly
 # evaluate, including the expression the bot's TTS performed. Asserting
 # ``eval:`` on anything else but a function call (user transcripts,
@@ -1071,6 +1106,11 @@ def _parse_expectation(e: Any, path: Path, turn_idx: int, exp_idx: int) -> EvalE
     if not event or not isinstance(event, str):
         raise ValueError(
             f"{path}: turn #{turn_idx} expectation #{exp_idx} missing or invalid 'event:'"
+        )
+    if event not in EVENT_NAMES:
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx}: unknown event {event!r} "
+            f"(accepted: {', '.join(sorted(EVENT_NAMES))})"
         )
 
     criterion = e.get("eval")
