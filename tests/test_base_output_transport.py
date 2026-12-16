@@ -1353,6 +1353,41 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_images_synced_with_audio_are_written_after_the_audio(self):
+        for live in (False, True):
+            with self.subTest(video_out_is_live=live):
+                transport = BaseOutputTransport(
+                    TransportParams(
+                        audio_out_enabled=True,
+                        video_out_enabled=True,
+                        video_out_is_live=live,
+                        video_out_width=2,
+                        video_out_height=2,
+                    )
+                )
+                transport.push_frame = AsyncMock()
+                transport.write_frame = AsyncMock(return_value=True)
+                await _start_transport(transport)
+                try:
+                    sender = transport._media_senders[None]
+                    audio = TTSAudioRawFrame(
+                        b"\x01" * sender.audio_chunk_size, sender.sample_rate, 1
+                    )
+                    image = OutputImageRawFrame(image=b"\x00" * 12, size=(2, 2), format="RGB")
+                    image.sync_with_audio = True
+                    await transport.process_frame(audio, FrameDirection.DOWNSTREAM)
+                    await transport.process_frame(image, FrameDirection.DOWNSTREAM)
+                    await asyncio.sleep(0.2)
+
+                    written = [
+                        "image" if frame is image else type(frame).__name__
+                        for frame in self._written(transport)
+                    ]
+                    self.assertIn("image", written)
+                    self.assertLess(written.index("TTSAudioRawFrame"), written.index("image"))
+                finally:
+                    await transport.cancel(CancelFrame())
+
     async def test_mixer_filter_and_volume_frames_are_not_written(self):
         for mixer, audio_filter in ((None, None), (_PassthroughMixer(), _InvertingFilter())):
             with self.subTest(mixer=mixer, audio_filter=audio_filter):
