@@ -193,11 +193,43 @@ async def test_translation_without_error_still_pushes_translation_frame():
     assert pushed_frame.text == "Bonjour"
 
 
-def test_init_body_omits_model_by_default():
-    """With no model, Gladia picks the account's default (solaria-3 on Gladia Connect)."""
+def test_init_body_sends_solaria_3_by_default():
     service = GladiaSTTService(api_key="test-key", sample_rate=16000)
 
+    assert service._prepare_settings()["model"] == "solaria-3"
+
+
+def test_init_body_omits_model_set_to_none():
+    """With no model, Gladia picks the account's default."""
+    service = GladiaSTTService(
+        api_key="test-key", sample_rate=16000, settings=GladiaSTTService.Settings(model=None)
+    )
+
     assert "model" not in service._prepare_settings()
+
+
+@pytest.mark.parametrize(
+    ("region", "url"),
+    [
+        (None, "https://eu.api.gladia.io/v2/live"),
+        ("eu1", "https://eu.api.gladia.io/v2/live"),
+        ("us1", "https://us.api.gladia.io/v2/live"),
+    ],
+)
+def test_region_picks_the_gladia_connect_address(region, url):
+    service = GladiaSTTService(api_key="test-key", region=region)
+
+    assert service._url == url
+    assert service._region is None
+
+
+def test_url_overrides_region_and_receives_it_as_query_parameter():
+    service = GladiaSTTService(
+        api_key="test-key", region="us-west", url="https://api.gladia.io/v2/live"
+    )
+
+    assert service._url == "https://api.gladia.io/v2/live"
+    assert service._region == "us-west"
 
 
 def test_init_body_sends_configured_model_profile_and_diarization():
@@ -214,12 +246,18 @@ def test_init_body_sends_configured_model_profile_and_diarization():
     assert body["diarization"] is True
 
 
-@pytest.mark.parametrize(("legacy", "current"), [("eu-west", "eu1"), ("us-west", "us1")])
-def test_legacy_region_maps_to_current_value(legacy, current):
+@pytest.mark.parametrize(
+    ("legacy", "url"),
+    [
+        ("eu-west", "https://eu.api.gladia.io/v2/live"),
+        ("us-west", "https://us.api.gladia.io/v2/live"),
+    ],
+)
+def test_legacy_region_picks_its_gladia_connect_address(legacy, url):
     with pytest.warns(DeprecationWarning, match=f'region="{legacy}"'):
         service = GladiaSTTService(api_key="test-key", region=legacy)
 
-    assert service._region == current
+    assert service._url == url
 
 
 @pytest.mark.parametrize(
@@ -356,10 +394,14 @@ class _FakeClientSession:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("url", "hinted"),
-    [("https://api.gladia.io/v2/live", True), ("https://us.api.gladia.io/v2/live", False)],
+    ("url", "hint"),
+    [
+        ("https://api.gladia.io/v2/live", "region='eu1' or 'us1'"),
+        ("https://eu.api.gladia.io/v2/live", "url='https://api.gladia.io/v2/live'"),
+        ("https://gladia.example.com/v2/live", None),
+    ],
 )
-async def test_unauthorized_on_classic_address_points_to_connect_address(monkeypatch, url, hinted):
+async def test_unauthorized_names_where_the_key_may_belong(monkeypatch, url, hint):
     response = _FakeResponse(401, "invalid or missing gladia key")
     monkeypatch.setattr(
         "pipecat.services.gladia.stt.aiohttp.ClientSession",
@@ -370,4 +412,7 @@ async def test_unauthorized_on_classic_address_points_to_connect_address(monkeyp
     with pytest.raises(Exception) as error:
         await service._setup_gladia({})
 
-    assert ("us.api.gladia.io" in str(error.value)) == hinted
+    if hint:
+        assert hint in str(error.value)
+    else:
+        assert str(error.value).endswith("invalid or missing gladia key")
