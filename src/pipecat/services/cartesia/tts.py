@@ -822,12 +822,9 @@ class CartesiaTTSService(WebsocketTTSService):
                 await self.push_error(error_msg=f"Error, unknown message type: {msg}")
 
     async def _receive_messages(self):
-        while True:
-            await self._process_messages()
-            # Cartesia times out after 5 minutes of innactivity (no keepalive
-            # mechanism is available). So, we try to reconnect.
-            logger.debug(f"{self} Cartesia connection was disconnected (timeout?), reconnecting")
-            await self._connect_websocket()
+        # Cartesia closes a connection after 5 minutes without activity, and has
+        # no keepalive. The receive loop reconnects when this returns.
+        await self._process_messages()
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:

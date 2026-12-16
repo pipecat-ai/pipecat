@@ -32,6 +32,9 @@ class _FakeCartesia:
     handshakes: int = 0
     # The text each connection received, in the order they opened.
     text_per_connection: list[list[str]] = field(default_factory=list)
+    # Whether the first connection ends with a close frame, as an idle timeout
+    # does, rather than being dropped.
+    close_first: bool = False
 
     async def process_request(self, connection, request):
         delay = self.handshake_delays[self.handshakes]
@@ -47,7 +50,10 @@ class _FakeCartesia:
                 continue
             received.append(request["transcript"])
             if len(self.text_per_connection) == 1:
-                websocket.transport.abort()
+                if self.close_first:
+                    await websocket.close()
+                else:
+                    websocket.transport.abort()
                 return
             context_id = request["context_id"]
             await websocket.send(
@@ -112,6 +118,36 @@ async def test_text_before_the_receive_loop_reconnects_waits_for_it():
                 TTSSpeakFrame("Two."),
                 SleepFrame(sleep=0.6),
             ],
+        )
+
+    assert cartesia.handshakes == 2
+    assert cartesia.text_per_connection == [["One."], ["Two."]]
+    assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)
+
+
+@pytest.mark.asyncio
+async def test_text_while_a_closed_connection_reopens_is_spoken_on_it():
+    cartesia = _FakeCartesia([0, 0.3, 0], close_first=True)
+    async with serve(
+        cartesia.handle, "127.0.0.1", 0, process_request=cartesia.process_request
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        tts = CartesiaTTSService(
+            api_key="test",
+            url=f"ws://127.0.0.1:{port}",
+            settings=CartesiaTTSService.Settings(voice="voice"),
+        )
+        down_frames, _ = await asyncio.wait_for(
+            run_test(
+                tts,
+                frames_to_send=[
+                    TTSSpeakFrame("One."),
+                    SleepFrame(sleep=0.05),
+                    TTSSpeakFrame("Two."),
+                    SleepFrame(sleep=0.6),
+                ],
+            ),
+            timeout=5,
         )
 
     assert cartesia.handshakes == 2
