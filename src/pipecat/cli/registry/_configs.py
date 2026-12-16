@@ -748,7 +748,7 @@ SERVICE_CONFIGS = {
         "llm = GeminiLiveLLMService(\n"
         '    api_key=os.environ["GOOGLE_API_KEY"],\n'
         "    settings=GeminiLiveLLMService.Settings(\n"
-        '        model=os.getenv("GOOGLE_MODEL") or "models/gemini-4-live",\n'
+        '        model=os.getenv("GOOGLE_MODEL") or "models/gemini-live-1",\n'
         '        voice=os.getenv("GOOGLE_VOICE_ID") or "Charon",\n'
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "    ),\n"
@@ -1090,7 +1090,7 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "AWS_VOICE_ID": "matthew",
     },
     "gemini_live_realtime": {
-        "GOOGLE_MODEL": "models/gemini-4-live",
+        "GOOGLE_MODEL": "models/gemini-live-1",
         "GOOGLE_VOICE_ID": "Charon",
     },
     "gemini_vertex_live_realtime": {
