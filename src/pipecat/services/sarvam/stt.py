@@ -843,6 +843,14 @@ class SarvamSTTService(STTService):
                             finalized=True,
                         )
                     )
+
+            elif message.type == "error":
+                # Sarvam sends this when it rejects a request, then closes the
+                # connection. The reason comes in `message`, which the SDK keeps
+                # as an extra field, so fall back to `error` and then the raw data.
+                data = message.data
+                detail = getattr(data, "message", None) or getattr(data, "error", None) or data
+                await self.push_error(error_msg=f"Sarvam STT error: {detail}")
         except Exception as e:
             await self.push_error(error_msg=f"Failed to handle message: {e}", exception=e)
             await self.stop_all_metrics()
