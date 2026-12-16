@@ -19,9 +19,11 @@ tests/cli/test_hub_status.py _warn_about_stale_hub_index 3
 tests/cli/test_init_agent_ready.py _is_interactive 4
 tests/cli/test_init_context_hub.py _build_context_hub_index 3
 tests/cli/test_init_context_hub.py _index_status 2
+tests/cli/test_init_context_hub.py _is_interactive 4
 tests/cli/test_init_context_hub.py _latest_log_line 3
-tests/cli/test_init_context_hub.py _offer_context_hub_index 4
-tests/cli/test_init_context_hub.py _setup_context_hub 3
+tests/cli/test_init_context_hub.py _offer_context_hub_index 5
+tests/cli/test_init_context_hub.py _register_context_hub 2
+tests/cli/test_init_context_hub.py _setup_context_hub 4
 tests/cli/test_init_interactive.py _is_interactive 1
 tests/cli/test_project_generation.py _generate_env_example 1
 tests/cli/test_project_generation.py _ruff_command 1

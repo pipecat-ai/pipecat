@@ -44,6 +44,15 @@ class TestPrivateAccesses(unittest.TestCase):
         """
         self.assertEqual(flagged(source), ["_connect", "_sdk"])
 
+    def test_a_private_monkeypatch_target_under_pipecat_is_flagged(self):
+        source = """
+            monkeypatch.setattr("pipecat.cli.commands.init._is_interactive", lambda: True)
+            monkeypatch.delattr("pipecat.services._sdk.client")
+            monkeypatch.setattr("pipecat.services.foo.websocket_connect", connect)
+            monkeypatch.setattr("pipecat.services.foo.MODEL", "_default")
+        """
+        self.assertEqual(flagged(source), ["_is_interactive", "_sdk"])
+
     def test_a_private_import_from_pipecat_is_flagged(self):
         source = """
             from pipecat.services.foo import _helper, FooService
