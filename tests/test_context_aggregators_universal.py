@@ -3866,6 +3866,36 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         )
         return user, assistant
 
+    async def test_paired_assistant_keeps_newer_tools_over_a_stale_downstream_frame(self):
+        """The assistant aggregator receives a downstream LLMSetToolsFrame after
+        the user aggregator applied it. A newer frame may have landed on the
+        shared context in between; applying the older one again would roll the
+        tools back.
+        """
+        context = LLMContext(tools=_tools("a"))
+        _, assistant = LLMContextAggregatorPair(context)
+        context.set_tools(_tools("a", "b"))
+        await run_test(
+            assistant,
+            frames_to_send=[LLMSetToolsFrame(tools=_tools("a"))],
+        )
+        names = {t.name for t in context.tools.standard_tools}
+        self.assertEqual(names, {"a", "b"})
+
+    async def test_paired_assistant_applies_an_upstream_set_tools(self):
+        """An upstream frame never reaches the user aggregator, so the paired
+        assistant aggregator still applies it.
+        """
+        context = LLMContext(tools=_tools("a"))
+        _, assistant = LLMContextAggregatorPair(context)
+        await run_test(
+            assistant,
+            frames_to_send=[LLMSetToolsFrame(tools=_tools("a", "b"))],
+            frames_to_send_direction=FrameDirection.UPSTREAM,
+        )
+        names = {t.name for t in context.tools.standard_tools}
+        self.assertEqual(names, {"a", "b"})
+
     async def test_pair_propagates_flag_to_both(self):
         context = LLMContext()
         pair = LLMContextAggregatorPair(context, add_tool_change_messages=True)
