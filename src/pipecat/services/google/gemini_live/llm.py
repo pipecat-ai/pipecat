@@ -352,14 +352,14 @@ class InputParams(BaseModel):
             set, the service applies the lowest level the model accepts.
         enable_affective_dialog: Enable affective dialog, which allows Gemini
             to adapt to expression and tone. Defaults to None.
-            Only the 2.5 Flash Live models act on it; the 3.8 Live and
-            Gemini 4 Live models dropped the feature and ignore the field.
+            Only the 2.5 Flash Live models support it; the 3.8 Live, Gemini
+            4 Live and Gemini Live 1 models reject a setup that enables it.
         proactivity: Proactivity settings, which allows Gemini to proactively
             decide how to behave, such as whether to avoid responding to
             content that is not relevant. Defaults to None.
-            The 3.8 Live and Gemini 4 Live models have proactive audio on at
-            all times and reject a setup that sets ``proactive_audio`` to
-            False.
+            The 3.8 Live, Gemini 4 Live and Gemini Live 1 models have
+            proactive audio on at all times and reject a setup that sets
+            ``proactive_audio`` to False.
         extra: Additional parameters. Defaults to empty dict.
     """
 
@@ -401,11 +401,11 @@ class GeminiLiveLLMSettings(LLMSettings):
             ``thinking_level``; when none is set, the service applies the
             lowest level the model accepts.
         enable_affective_dialog: Whether to enable affective dialog. Only the
-            2.5 Flash Live models act on it; the 3.8 Live and Gemini 4 Live
-            models dropped the feature and ignore the field.
-        proactivity: Proactivity configuration. The 3.8 Live and Gemini 4
-            Live models have proactive audio on at all times and reject a
-            setup that sets ``proactive_audio`` to False.
+            2.5 Flash Live models support it; the 3.8 Live, Gemini 4 Live and
+            Gemini Live 1 models reject a setup that enables it.
+        proactivity: Proactivity configuration. The 3.8 Live, Gemini 4 Live
+            and Gemini Live 1 models have proactive audio on at all times and
+            reject a setup that sets ``proactive_audio`` to False.
     """
 
     voice: str | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -478,25 +478,32 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     def _uses_gemini_3_protocol(self) -> bool:
         """Whether the current model speaks the Gemini 3.x-and-newer Live protocol.
 
-        Gemini 3.0 changed how a seeded context is turned into a reply; every
-        later model, the Gemini 4 Live family included, kept that behavior,
-        so the gate is a floor rather than a single major version.
+        Gemini 3.0 changed how a seeded context is turned into a reply, and
+        every later model kept that behavior. Only Gemini 2.x models use the
+        older protocol, so a model id without a Gemini version, such as Gemini
+        Live 1's, is taken to be current.
         """
         version = self._gemini_version
-        return version is not None and version[0] >= 3
+        return version is None or version[0] >= 3
+
+    # A Gemini version right after "gemini-" at the start of the id or after a
+    # "/" (gemini-4-live, models/gemini-3.8-live, gemini-2.0-flash-live-001), or
+    # dotted after "gemini-live-", as Vertex AI names its 2.5 Live models
+    # (gemini-live-2.5-flash-native-audio). Gemini Live 1 and its successors
+    # (gemini-live-1) are numbered apart from Gemini versions and carry none.
+    _VERSION_PATTERN = re.compile(r"(?:^|/)gemini-(?:(\d+)(?:\.(\d+))?|live-(\d+)\.(\d+))(?=-|$)")
 
     @property
     def _gemini_version(self) -> tuple[int, int] | None:
-        """Major/minor version parsed from the model id, or None if absent.
-
-        Handles ids that carry the version with or without a minor part
-        (``gemini-3.8-live``, ``gemini-2.0-flash-live-001``).
-        """
+        """Major/minor Gemini version parsed from the model id, or None if it carries none."""
         model = assert_given(self._settings.model) or ""
-        match = re.search(r"gemini(?:-[a-z]+)*-(\d+)(?:\.(\d+))?", model)
+        match = self._VERSION_PATTERN.search(model)
         if not match:
             return None
-        return (int(match.group(1)), int(match.group(2) or 0))
+        major, minor, live_major, live_minor = match.groups()
+        if major is not None:
+            return (int(major), int(minor or 0))
+        return (int(live_major), int(live_minor))
 
     @property
     def _expects_interaction_status(self) -> bool:
@@ -695,7 +702,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="models/gemini-4-live",
+            model="models/gemini-live-1",
             system_instruction=system_instruction,
             voice="Charon",
             frequency_penalty=None,
