@@ -615,6 +615,7 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
     async def test_pause_frames_until_holds_then_delivers_in_order(self):
         """Frames arriving before the condition is met are delivered once it is."""
         ready = asyncio.Event()
+        paused = asyncio.Event()
         received = []
 
         class HoldingProcessor(FrameProcessor):
@@ -622,11 +623,13 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
                 await super().process_frame(frame, direction)
                 if isinstance(frame, StartFrame):
                     await self.pause_processing_all_frames_until(ready.wait)
+                    paused.set()
                 elif isinstance(frame, TextFrame):
                     received.append(frame.text)
                 await self.push_frame(frame, direction)
 
         async def release_later():
+            await paused.wait()
             await asyncio.sleep(0.2)
             self.assertEqual(received, [], "frames should be held while not ready")
             ready.set()
@@ -677,6 +680,7 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
         to the process queue keep draining unless it is held as well.
         """
         ready = asyncio.Event()
+        paused = asyncio.Event()
         received = []
 
         class HoldingProcessor(FrameProcessor):
@@ -688,11 +692,13 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
                         # Lets the frame sent after this one reach the process queue.
                         await asyncio.sleep(0.05)
                         await self.pause_processing_all_frames_until(ready.wait)
+                        paused.set()
                 elif isinstance(frame, OutputTransportMessageUrgentFrame):
                     received.append("urgent")
                 await self.push_frame(frame, direction)
 
         async def release_later():
+            await paused.wait()
             await asyncio.sleep(0.4)
             self.assertEqual(received, ["pause"], "frames should be held while not ready")
             ready.set()
