@@ -1770,6 +1770,17 @@ class LLMService(AIService, Generic[TAdapter]):
         if not is_given(normalized):
             return
 
+        # An explicit registration takes precedence over an advertised handler.
+        # Reject different resource owners before registering any of the set.
+        for schema in normalized.standard_tools:
+            existing = self._functions.get(schema.name)
+            if existing is None or existing.auto_registered or schema.handler is None:
+                continue
+            owner = getattr(existing.handler, "_pipecat_cleanup", None)
+            advertised_owner = getattr(schema.handler, "_pipecat_cleanup", None)
+            if owner is not None and advertised_owner is not None and owner != advertised_owner:
+                raise ValueError(f"Tool {schema.name!r} already belongs to another resource")
+
         # Register direct functions.
         for wrapper in normalized.direct_functions:
             existing = self._functions.get(wrapper.name)
