@@ -13,7 +13,7 @@ Transformers are async callables with signature::
 They are registered with a TTS service via ``text_transforms``::
 
     tts = CartesiaTTSService(
-        text_transforms=[("*", strip_markdown), ("*", expand_currency)],
+        text_transforms=[("*", strip_markdown), ("*", expand_currency())],
     )
 
 Or use :class:`VoiceFormatter` for a single configurable bundle::

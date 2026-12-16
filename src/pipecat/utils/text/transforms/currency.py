@@ -7,11 +7,15 @@
 """Expand currency amounts into spoken form for TTS."""
 
 import re
+from collections.abc import Awaitable
+from typing import overload
 
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
+from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import GROUPED_DIGITS, minus_before, say_minus
+from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # Maps currency symbol to (singular, plural, cents_singular, cents_plural)
 _CURRENCY_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
@@ -179,21 +183,54 @@ def _keep_code_apart(match: re.Match) -> str:
     return spoken
 
 
-async def expand_currency(text: str, text_type: str | TextType) -> str:
-    """Expand currency amounts to their spoken form.
+@overload
+def expand_currency() -> TextTransform: ...
+
+
+@overload
+def expand_currency(text: str, text_type: str | TextType) -> Awaitable[str]: ...
+
+
+def expand_currency(
+    text: str | None = None,
+    text_type: str | TextType | None = None,
+) -> TextTransform | Awaitable[str]:
+    """Return a transform that expands currency amounts to their spoken form.
 
     Args:
-        text: Input text possibly containing currency expressions.
-        text_type: Text type of the text frame (unused).
+        text: Text to transform directly, when ``expand_currency`` itself is
+            used as the transform.
+
+            .. deprecated:: 1.19.0
+                Use ``expand_currency()`` instead, which returns the transform.
+                Will be removed in 2.0.0.
+
+        text_type: Text type of the text frame, with *text*.
+
+            .. deprecated:: 1.19.0
+                Use ``expand_currency()`` instead, which returns the transform.
+                Will be removed in 2.0.0.
 
     Returns:
-        Text with currency amounts replaced by spoken equivalents.
+        An async transform callable compatible with ``text_transforms``.
 
     Example::
 
-        result = await expand_currency("Your balance is $42.50", "*")
+        transform = expand_currency()
+        result = await transform("Your balance is $42.50", "*")
         # "Your balance is forty-two dollars and fifty cents"
     """
+    if text is not None:
+        warn_deprecated(
+            "`expand_currency(text, text_type)` is deprecated since 1.19.0 and will be "
+            "removed in 2.0.0. Use `expand_currency()` instead.",
+            stacklevel=2,
+        )
+        return _currency_transform(text, text_type or "")
+    return _currency_transform
+
+
+async def _currency_transform(text: str, text_type: str | TextType) -> str:
     text = _SHARED_SYMBOL_RANGE_RE.sub(_repeat_symbol, text)
     text = _CURRENCY_RANGE_RE.sub(lambda m: f"{m.group(1)} to ", text)
     text = say_minus(_NEGATIVE_CURRENCY_RE, text)

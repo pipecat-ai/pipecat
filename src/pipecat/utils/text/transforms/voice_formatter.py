@@ -112,7 +112,7 @@ class VoiceFormatter:
         if expand_currency:
             from pipecat.utils.text.transforms.currency import expand_currency as _expand_currency
 
-            self._transforms.append(_expand_currency)
+            self._transforms.append(_expand_currency())
 
         if expand_percentages:
             from pipecat.utils.text.transforms.percentages import (

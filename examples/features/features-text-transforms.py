@@ -100,7 +100,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ("*", strip_markdown),
         ("*", normalize_acronyms),
         ("*", email_to_speech),
-        ("*", expand_currency),
+        ("*", expand_currency()),
         ("*", expand_percentages()),
         ("*", custom_subs),
     ]
