@@ -2674,8 +2674,11 @@ class BotConnectedFrame(SystemFrame):
 class ClientConnectedFrame(SystemFrame):
     """Frame indicating that a client has connected to the transport.
 
-    Pushed downstream by the input transport when a client (participant)
-    connects. Used by observers to measure transport readiness timing.
+    Every transport with a remote or local user pushes it downstream from
+    its input when that user connects, alongside the transport's
+    ``on_client_connected`` event. A transport with several participants
+    pushes it for each one. Local transports push it when their input
+    starts, since the user is present from the beginning.
     """
 
     pass
@@ -3100,9 +3103,13 @@ class VADParamsUpdateFrame(ControlFrame):
 
 @dataclass
 class FilterControlFrame(ControlFrame):
-    """Base control frame for audio filter operations."""
+    """Base control frame for audio filter operations.
 
-    pass
+    A filter setting holds until the next one changes it, so an interruption
+    doesn't drop the frame.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass
@@ -3143,9 +3150,13 @@ class AudioBufferStopRecordingFrame(ControlFrame):
 
 @dataclass
 class MixerControlFrame(ControlFrame):
-    """Base control frame for audio mixer operations."""
+    """Base control frame for audio mixer operations.
 
-    pass
+    The frame takes effect in order with the audio before it, and an
+    interruption doesn't drop it.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass

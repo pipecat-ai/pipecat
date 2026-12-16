@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from pipecat.evals.serializer import EvalConnectionFlags, eval_connect_message
 from pipecat.runner.types import (
+    AmazonConnectCallData,
     CallData,
     ExotelCallData,
     TelnyxCallData,
@@ -289,6 +290,158 @@ class TestParseEvalConnect(unittest.IsolatedAsyncioTestCase):
         await parse_telephony_websocket(ws)
 
         self.assertEqual(messages.index, 1)
+
+
+def _connect_init_message(audio: bool, mode: str | None = None) -> str:
+    init = {
+        "instanceArn": "arn:instance",
+        "contactArn": "arn:contact",
+        "supportedFinishTypes": ["COMPLETE", "ESCALATE"],
+        "history": [{"messageId": "h", "role": "ROLE_USER", "parts": [{"text": "hi"}]}],
+        "contactContext": {"channel": "VOICE"},
+    }
+    if mode:
+        init["interactionMode"] = mode
+    if audio:
+        config = {"encoding": "LINEAR_PCM", "sampleRateHertz": 8000}
+        init["audioInputConfiguration"] = config
+        init["audioOutputConfiguration"] = config
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "SendMessage",
+            "id": "1",
+            "params": {
+                "message": {
+                    "messageId": "m-1",
+                    "contextId": "ctx-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"initSession": init}, "mediaType": "application/json"}],
+                    "metadata": {
+                        "https://docs.aws.amazon.com/connect/a2a/ext/v1/eventType": "INIT_SESSION"
+                    },
+                }
+            },
+        }
+    )
+
+
+class TestAmazonConnect(unittest.IsolatedAsyncioTestCase):
+    async def test_init_session_detected_from_the_first_message(self):
+        messages = MockAsyncIterator([_connect_init_message(audio=True), "{}"])
+        ws = MagicMock()
+        ws.iter_text.return_value = messages
+
+        transport_type, call_data = await parse_telephony_websocket(ws)
+
+        self.assertEqual(transport_type, "amazon_connect")
+        self.assertIsInstance(call_data, AmazonConnectCallData)
+        self.assertEqual(call_data.context_id, "ctx-1")
+        self.assertEqual(call_data.call_id, "arn:contact")
+        self.assertEqual(call_data.instance_arn, "arn:instance")
+        self.assertTrue(call_data.is_audio)
+        self.assertEqual(call_data.supported_finish_types, ["COMPLETE", "ESCALATE"])
+        self.assertEqual(call_data.history[0]["parts"][0]["text"], "hi")
+        # CHANNEL_STATE follows INIT_SESSION and is left for the serializer.
+        self.assertEqual(messages.index, 1)
+
+    async def test_a_socket_admitted_without_the_connect_token_is_not_a_connect_session(self):
+        ws = MagicMock()
+        ws.state.pipecat_generic_telephony = True
+        ws.iter_text.return_value = MockAsyncIterator([_connect_init_message(audio=True)])
+
+        with self.assertRaises(ValueError):
+            await parse_telephony_websocket(ws)
+
+    async def test_incomplete_init_session_is_not_detected_as_amazon_connect(self):
+        incomplete = json.loads(_connect_init_message(audio=True))
+        del incomplete["params"]["message"]["parts"][0]["data"]["initSession"]
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([json.dumps(incomplete)])
+
+        transport_type, _ = await parse_telephony_websocket(ws)
+
+        self.assertEqual(transport_type, "unknown")
+
+    async def test_chat_session_is_not_audio(self):
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([_connect_init_message(audio=False)])
+
+        _, call_data = await parse_telephony_websocket(ws)
+
+        self.assertFalse(call_data.is_audio)
+
+    async def test_interaction_mode_defaults_to_handoff_and_reads_delegate(self):
+        for mode, delegated in ((None, False), ("HANDOFF", False), ("DELEGATE", True)):
+            ws = MagicMock()
+            ws.iter_text.return_value = MockAsyncIterator(
+                [_connect_init_message(audio=False, mode=mode)]
+            )
+
+            _, call_data = await parse_telephony_websocket(ws)
+
+            self.assertEqual(call_data.interaction_mode, mode or "HANDOFF")
+            self.assertEqual(call_data.is_delegated, delegated)
+
+    async def _create(self, audio: bool):
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([_connect_init_message(audio=audio)])
+        ws.headers = {"traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"}
+        ws.send_text = AsyncMock()
+        args = WebSocketRunnerArguments(websocket=ws)
+
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        transport = await create_transport(
+            args, {"amazon_connect": lambda: FastAPIWebsocketParams()}
+        )
+        return ws, args, transport
+
+    async def test_create_transport_answers_init_and_configures_voice(self):
+        ws, args, transport = await self._create(audio=True)
+
+        reply = json.loads(ws.send_text.await_args.args[0])
+        self.assertEqual(reply["id"], "1")
+        self.assertEqual(args.transport_type, "amazon_connect")
+        self.assertTrue(transport.serializer.is_audio_session)
+        params = transport.input()._params
+        self.assertTrue(params.audio_in_enabled and params.audio_out_enabled)
+        self.assertFalse(params.audio_out_auto_silence)
+        self.assertTrue(params.audio_out_skip_pacing)
+
+    async def test_create_transport_raises_when_the_serializer_has_no_init_reply(self):
+        from pipecat.serializers.amazon_connect import ConnectA2ASerializer
+
+        with patch.object(ConnectA2ASerializer, "take_raw_reply", return_value=None):
+            with self.assertRaises(ValueError):
+                await self._create(audio=True)
+
+    async def test_create_transport_raises_when_init_is_rejected_as_malformed(self):
+        message = json.loads(_connect_init_message(audio=True))
+        init = message["params"]["message"]["parts"][0]["data"]["initSession"]
+        del init["audioOutputConfiguration"]["sampleRateHertz"]
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([json.dumps(message)])
+        ws.headers = {}
+        ws.send_text = AsyncMock()
+
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        with self.assertRaises(ValueError):
+            await create_transport(
+                WebSocketRunnerArguments(websocket=ws),
+                {"amazon_connect": lambda: FastAPIWebsocketParams()},
+            )
+
+        # Connect still gets the error reply.
+        self.assertIn("INVALID_PARAMS", ws.send_text.await_args.args[0])
+
+    async def test_create_transport_disables_audio_for_chat(self):
+        _, _, transport = await self._create(audio=False)
+
+        self.assertFalse(transport.serializer.is_audio_session)
+        params = transport.input()._params
+        self.assertFalse(params.audio_in_enabled or params.audio_out_enabled)
 
 
 class TestCreateTransportExposesCallData(unittest.IsolatedAsyncioTestCase):

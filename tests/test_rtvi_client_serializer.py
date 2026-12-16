@@ -36,13 +36,13 @@ class TestRTVIClientDeserialize(unittest.IsolatedAsyncioTestCase):
             ("bot-llm-marker", {"text": "◐", "kind": "short", "raw": "◐ wait"}),
             ("bot-llm-stopped", None),
         ):
-            frame = await self.s.deserialize(_server(msg_type, data))
+            [frame] = await self.s.deserialize(_server(msg_type, data))
             self.assertIsInstance(frame, InputTransportMessageFrame)
             self.assertEqual(frame.message["type"], msg_type)
             self.assertEqual(frame.message["data"], data)
 
     async def test_tts_text_stays_a_raw_message(self):
-        frame = await self.s.deserialize(_server("bot-tts-text", {"text": "Hello there!"}))
+        [frame] = await self.s.deserialize(_server("bot-tts-text", {"text": "Hello there!"}))
         self.assertIsInstance(frame, InputTransportMessageFrame)
         self.assertEqual(frame.message["data"]["text"], "Hello there!")
 
@@ -50,7 +50,7 @@ class TestRTVIClientDeserialize(unittest.IsolatedAsyncioTestCase):
         # Reports about the bot's own output: this pipeline's speaking frames and
         # interruptions would be about its own.
         for msg_type in ("bot-started-speaking", "bot-stopped-speaking", "bot-interrupted"):
-            frame = await self.s.deserialize(_server(msg_type))
+            [frame] = await self.s.deserialize(_server(msg_type))
             self.assertIsInstance(frame, InputTransportMessageFrame)
             self.assertEqual(frame.message["type"], msg_type)
 
@@ -61,7 +61,7 @@ class TestRTVIClientDeserialize(unittest.IsolatedAsyncioTestCase):
             {"text": "hello", "user_id": "u", "timestamp": "t", "final": True},
             {"text": "hel", "final": False},
         ):
-            frame = await self.s.deserialize(_server("user-transcription", data))
+            [frame] = await self.s.deserialize(_server("user-transcription", data))
             self.assertIsInstance(frame, InputTransportMessageFrame)
             self.assertEqual(frame.message["data"], data)
 
@@ -82,22 +82,22 @@ class TestRTVIClientDeserialize(unittest.IsolatedAsyncioTestCase):
                 {"function_name": "get_weather", "tool_call_id": "c1", "cancelled": True},
             ),
         ):
-            frame = await self.s.deserialize(_server(msg_type, data))
+            [frame] = await self.s.deserialize(_server(msg_type, data))
             self.assertIsInstance(frame, InputTransportMessageFrame)
             self.assertEqual(frame.message["type"], msg_type)
             self.assertEqual(frame.message["data"], data)
 
     async def test_every_rtvi_message_stays_raw(self):
         for msg_type in ("bot-ready", "metrics", "server-message"):
-            frame = await self.s.deserialize(_server(msg_type, {}))
+            [frame] = await self.s.deserialize(_server(msg_type, {}))
             self.assertIsInstance(frame, InputTransportMessageFrame)
             self.assertEqual(frame.message["type"], msg_type)
 
     async def test_non_rtvi_dropped(self):
-        self.assertIsNone(
-            await self.s.deserialize(json.dumps({"type": "bot-llm-text"}))
+        self.assertEqual(
+            await self.s.deserialize(json.dumps({"type": "bot-llm-text"})), []
         )  # no label
-        self.assertIsNone(await self.s.deserialize("not json"))
+        self.assertEqual(await self.s.deserialize("not json"), [])
 
 
 class TestRTVIClientSerialize(unittest.IsolatedAsyncioTestCase):
@@ -106,7 +106,8 @@ class TestRTVIClientSerialize(unittest.IsolatedAsyncioTestCase):
 
     async def test_output_audio_becomes_raw_audio(self):
         frame = OutputAudioRawFrame(audio=b"\x01\x02\x03\x04", sample_rate=16000, num_channels=1)
-        out = json.loads(await self.s.serialize(frame))
+        [payload] = await self.s.serialize(frame)
+        out = json.loads(payload)
         self.assertEqual(out["label"], RTVI.MESSAGE_LABEL)
         self.assertEqual(out["type"], "raw-audio")
         self.assertEqual(out["data"]["sampleRate"], 16000)
@@ -120,12 +121,13 @@ class TestRTVIClientSerialize(unittest.IsolatedAsyncioTestCase):
             "id": "1",
             "data": {"content": "hi", "options": {"run_immediately": True}},
         }
-        out = json.loads(await self.s.serialize(OutputTransportMessageFrame(message=msg)))
+        [payload] = await self.s.serialize(OutputTransportMessageFrame(message=msg))
+        out = json.loads(payload)
         self.assertEqual(out, msg)
 
     async def test_non_rtvi_transport_message_dropped(self):
         out = await self.s.serialize(OutputTransportMessageFrame(message={"foo": "bar"}))
-        self.assertIsNone(out)
+        self.assertEqual(out, [])
 
 
 if __name__ == "__main__":

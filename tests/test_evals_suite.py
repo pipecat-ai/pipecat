@@ -700,6 +700,11 @@ class TestManifestSimulations(unittest.TestCase):
         self.assertEqual(manifest.runs[0].kind, "script")
         self.assertEqual(manifest.runs[0].attempts, 1)
 
+    def test_a_scenario_that_is_not_valid_yaml_still_gets_a_run(self):
+        (self.base / "scenarios" / "broken.yaml").write_text("name: broken\nscenarios: [\n")
+        manifest = self._manifest("suite:\n  - bot: bot.py\n    scenarios: [broken]\n")
+        self.assertEqual([r.scenario for r in manifest.runs], ["broken"])
+
     def test_a_file_contributes_a_run_per_scenario(self):
         """Each scenario runs under its own name and as its own kind."""
         (self.base / "scenarios" / "mixed.yaml").write_text(

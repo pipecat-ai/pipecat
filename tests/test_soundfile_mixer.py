@@ -76,9 +76,10 @@ async def test_mix_adds_sound_scaled_by_volume(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_mix_clips_to_int16_range(tmp_path):
+@pytest.mark.parametrize("volume", [1, 1.0])
+async def test_mix_clips_to_int16_range(tmp_path, volume):
     path = _write_wav(tmp_path / "a.wav", [30000, -30000])
-    mixer = await _started_mixer({"a": path}, "a", volume=1.0)
+    mixer = await _started_mixer({"a": path}, "a", volume=volume)
 
     mixed = await mixer.mix(_pcm([30000, -30000]))
 
