@@ -497,12 +497,13 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
             return
 
         try:
-            if not self._connection_open():
+            client = self._client
+            if not client or not client.is_active:
                 yield ErrorFrame(error=f"{self} is not connected")
                 return
 
-            await self._client.send_json({"type": "input_text.append", "text": text})
-            await self._client.send_json({"type": "input_text.commit"})
+            await client.send_json({"type": "input_text.append", "text": text})
+            await client.send_json({"type": "input_text.commit"})
             await self.start_tts_usage_metrics(text)
             yield None
         except Exception as e:
