@@ -308,7 +308,8 @@ class EvalScriptDriver(BaseEvalDriver[EvalScriptResult]):
 
         A stalled turn then fails within a single ``within_ms`` budget rather than
         one budget per expectation, and a turn whose bot ended the call fails at
-        once.
+        once. An ``absent:`` expectation's quiet window is its own, starting when
+        it begins waiting.
         """
         failures: list[EvalAssertionFailure] = []
         resolved = self.turns[turn_idx].expectations
