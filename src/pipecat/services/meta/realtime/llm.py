@@ -91,16 +91,6 @@ DEFAULT_INSTRUCTIONS = (
     "You are a helpful, friendly voice assistant. Keep replies brief and natural."
 )
 
-# Developer instructions sent ahead of a reply asked for with no new turn: the
-# server takes a reply request only when something is new since its last turn,
-# and a reply into an empty conversation is told that nothing came before.
-CONTINUE_INSTRUCTION = "Respond now, continuing the conversation naturally."
-
-START_INSTRUCTION = (
-    "This is the start of a new conversation, and nothing has been said yet. "
-    "Greet the user briefly. Don't refer to anything earlier."
-)
-
 # How long to wait for session.created once the handshake is sent.
 _HANDSHAKE_TIMEOUT_SECS = 30.0
 
@@ -300,15 +290,6 @@ def _bare_key(api_key: str) -> str:
     return key
 
 
-def _reply_nudge(last_item_role: str | None) -> str | None:
-    """The developer instruction a reply needs first, given the newest item's role, if any."""
-    if last_item_role is None:
-        return START_INSTRUCTION
-    if last_item_role == "assistant":
-        return CONTINUE_INSTRUCTION
-    return None
-
-
 def _result_text(result: Any) -> str:
     """A function's result as text: the server takes no empty result."""
     if result is None or result == "":
@@ -344,8 +325,10 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     user's audio goes to Muse Realtime Voice and the bot's audio comes back,
     with transcripts of both. Use it with
     :class:`~pipecat.processors.aggregators.llm_response_universal.LLMContextAggregatorPair`,
-    and queue an :class:`~pipecat.frames.frames.LLMRunFrame` to have the bot
-    speak first.
+    and queue an :class:`~pipecat.frames.frames.LLMRunFrame` to start the
+    conversation: the first context frame opens the session, and user audio
+    before then is dropped. The bot speaks first when the context ends with a
+    user turn or a developer message, and otherwise waits for the user.
 
     A session keeps the configuration it opens with: the system instruction
     (or :data:`DEFAULT_INSTRUCTIONS`, since a session needs some), the
@@ -353,15 +336,9 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     delegation backend answers only a user turn that is new in the session, so
     when a restored conversation's last turn is the user's, that turn can't be
     delegated: the voice model answers it on its own, or says it couldn't. The
-    service opens the session when the first context frame arrives, or the
-    first user audio if that comes sooner. It opens a new one, with the
-    conversation so far preseeded, when the instructions, functions or
-    settings change, and when the server ends a session.
-
-    The server takes a reply request only when something is new since its
-    last turn, so a reply asked for right after one is preceded by the
-    developer instruction :data:`CONTINUE_INSTRUCTION`, and a reply into an
-    empty conversation by :data:`START_INSTRUCTION`.
+    service opens a new session, with the conversation so far preseeded, when
+    the instructions, functions or settings change, and when the server ends
+    a session.
 
     The voice model doesn't call functions itself: it hands requests that
     need tools or reasoning to a backend, selected with ``delegation``:
@@ -528,10 +505,11 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         # Sends silence while no user audio flows (see _IDLE_SILENCE_AFTER_SECS).
         self._idle_task: asyncio.Task | None = None
         self._last_user_audio_at = 0.0
-        # The handshake the open session was opened with, and whether a
-        # context had arrived by then.
+        # The handshake the open session was opened with.
         self._session_handshake: events.HandshakeRequest | None = None
-        self._session_has_context = False
+        # The next session to open starts the conversation from the context
+        # (see _start_receiving): the first one, or one reset_conversation opens.
+        self._session_opens_conversation = False
         self._session_opened_at = 0.0
         self._session_failures = QuickFailureTracker()
         self._disconnecting = False
@@ -548,8 +526,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         # refuses the reply.
         self._response_requested = False
         self._response_id: str | None = None
-        # The role of the conversation's newest item, None while it is empty.
-        self._last_item_role: str | None = None
         # Whether the server has heard speech since the last push-to-talk
         # commit: a turn to commit.
         self._user_turn_open = False
@@ -572,6 +548,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         # instructions, go unused without delegation have been logged.
         self._warned_functions_unused = False
         self._warned_delegation_instructions_unused = False
+        self._warned_audio_dropped = False
 
         # Client delegation: the conversation not yet sent to the backend,
         # whether the backend has had a delegation before, the session with
@@ -657,11 +634,13 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
 
         The server holds the conversation for the life of a session; the new session
         starts with the context's turns as its history, so clear the context
-        first to start over. It can't be called from the service's receive
-        task.
+        first to start over. The bot speaks first in the new session when the
+        context ends with a user turn or a developer message. It can't be
+        called from the service's receive task.
         """
         logger.debug(f"{self}: resetting the conversation")
         self._session_failures.reset()
+        self._session_opens_conversation = True
         await self._reconnect()
 
     #
@@ -778,19 +757,23 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await super().push_frame(frame, direction)
 
     async def _handle_context(self, context: LLMContext, direction: FrameDirection):
-        first = self._context is None
+        if self._context is None:
+            self._context = context
+            self._session_opens_conversation = True
+            self._start_session()
+            return
         self._context = context
-        # A session that user audio opened before the first context needs the
-        # context's instructions, functions and history.
         await self._update_session()
-        # The first context makes the bot speak first. After that, a context
-        # frame travelling upstream comes from the assistant aggregator, asking
-        # for a reply to what was appended since the last one.
-        if first or (direction == FrameDirection.UPSTREAM and self._messages_awaiting_response):
+        # A context frame travelling upstream comes from the assistant
+        # aggregator, asking for a reply to what was appended since the last one.
+        if direction == FrameDirection.UPSTREAM and self._messages_awaiting_response:
             await self._create_response()
 
     async def _send_user_audio(self, frame: InputAudioRawFrame):
         if not self._start_session():
+            if self._context is None and not self._warned_audio_dropped:
+                self._warned_audio_dropped = True
+                logger.debug(f"{self}: dropping input audio until the first context arrives")
             return
         audio = frame.audio
         if frame.sample_rate != events.SAMPLE_RATE:
@@ -910,7 +893,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         if self._websocket is None:
             return
         await self._send(events.ConversationItemCreateEvent(item=item))
-        self._last_item_role = item.role
 
     def _item_text(self, text: str) -> str:
         """The text, cut to what one conversation item takes (the server allows 1,024 tokens)."""
@@ -930,10 +912,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             # The server refuses a reply asked for while another is running.
             self._response_owed = True
             return
-        # A reply with no new turn since the last one gets a developer instruction first.
-        nudge = _reply_nudge(self._last_item_role)
-        if nudge:
-            await self._send_item(events.ConversationItem.instruction(nudge))
         self._response_active = True
         self._response_requested = True
         await self._send(events.ResponseCreateEvent())
@@ -1312,42 +1290,32 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         )
 
     @staticmethod
-    def _session_key(handshake: events.HandshakeRequest, *, with_history: bool) -> dict[str, Any]:
-        """What a session is opened with, to tell whether a change needs a new one."""
+    def _session_key(handshake: events.HandshakeRequest) -> dict[str, Any]:
+        """What a session is opened with, apart from its history: a change to it needs a new one."""
         key = handshake.model_dump(exclude={"authorization"}, exclude_none=True)
-        if not with_history:
-            key["session"].pop("preseeded_history", None)
+        key["session"].pop("preseeded_history", None)
         return key
 
-    async def _session_outdated(
-        self, handshake: events.HandshakeRequest, *, with_history: bool
-    ) -> bool:
+    async def _session_outdated(self, handshake: events.HandshakeRequest) -> bool:
         """Whether the context or settings now need a session other than ``handshake`` opens."""
         current = await self._build_handshake()
-        return self._session_key(current, with_history=with_history) != self._session_key(
-            handshake, with_history=with_history
-        )
+        return self._session_key(current) != self._session_key(handshake)
 
     async def _update_session(self):
         """Open a new session if the context or settings changed what the open one needs.
 
-        Changes to the conversation alone don't, since the session keeps its
-        own; but a session opened before any context arrived lacks the
-        context's history too.
+        Changes to the conversation alone don't, since the session keeps its own.
         """
         if self._websocket is None or self._session_handshake is None:
             # A session that is opening is checked once it opens.
             return
-        if not await self._session_outdated(
-            self._session_handshake, with_history=not self._session_has_context
-        ):
-            self._session_has_context = self._context is not None
+        if not await self._session_outdated(self._session_handshake):
             return
         logger.info(f"{self}: the session's configuration changed; opening a new session")
         await self._reconnect()
 
     def _start_session(self, delay: float = 0.0) -> bool:
-        """Start opening a session, unless one is open or opening.
+        """Start opening a session, unless one is open or opening, or no context has arrived yet.
 
         Args:
             delay: How long to wait before connecting.
@@ -1357,7 +1325,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         """
         if self._websocket is not None or self._connect_task is not None:
             return True
-        if self._closing or self._disconnecting or not self.is_usable:
+        if self._context is None or self._closing or self._disconnecting or not self.is_usable:
             return False
         self._connect_task = self.create_task(self._connect_task_handler(delay), "connect")
         return True
@@ -1375,7 +1343,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             while True:
                 if delay:
                     await asyncio.sleep(delay)
-                built_with_context = self._context is not None
                 handshake = await self._build_handshake()
                 opened = await self._open_session(handshake)
                 if isinstance(opened, _SessionFailure):
@@ -1384,7 +1351,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                         return
                     delay = retry_delay
                     continue
-                if await self._session_outdated(handshake, with_history=not built_with_context):
+                if await self._session_outdated(handshake):
                     # The context or settings changed while the session opened.
                     await self._close_quietly(opened)
                     delay = 0.0
@@ -1483,14 +1450,18 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         """Make an open session the service's, and send what waited for it."""
         self._websocket = websocket
         self._session_handshake = handshake
-        self._session_has_context = self._context is not None
         self._session_opened_at = time.monotonic()
         # The whole history is preseeded. The delegation backend answers only a
         # user turn that is new in the session, so a preseeded last user turn
         # can't be delegated: the voice model answers it on its own, or says it
         # couldn't.
         history = handshake.session.preseeded_history or []
-        self._last_item_role = history[-1].role if history else None
+        if self._session_opens_conversation:
+            self._session_opens_conversation = False
+            # As with OpenAI Live, the bot opens the conversation when it ends
+            # with something to answer.
+            if history and history[-1].role in ("user", "developer"):
+                self._response_pending = True
         self._receive_task = self.create_task(self._receive_task_handler(websocket), "receive")
         await self._attach_backend()
         self._last_user_audio_at = time.monotonic()
@@ -1675,7 +1646,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 )
             if self._reply_on_transcript:
                 self._reply_on_transcript = False
-                self._last_item_role = "user"
                 await self._create_response()
         elif isinstance(event, events.InputAudioTranscriptionFailedEvent):
             # A reply would answer a turn the server didn't hear.
@@ -1684,9 +1654,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 f"{self}: the server couldn't transcribe the user's turn: "
                 f"{event.error.message or 'no details'}"
             )
-        elif isinstance(event, events.ConversationItemAddedEvent):
-            if event.item.role:
-                self._last_item_role = event.item.role
         elif isinstance(event, events.ResponseCreatedEvent):
             await self._handle_response_created(event)
         elif isinstance(event, events.ResponseOutputAudioDeltaEvent):

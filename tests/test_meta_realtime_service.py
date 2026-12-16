@@ -40,11 +40,8 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.meta.realtime import events
 from pipecat.services.meta.realtime import llm as llm_module
 from pipecat.services.meta.realtime.llm import (
-    CONTINUE_INSTRUCTION,
     DEFAULT_INSTRUCTIONS,
-    START_INSTRUCTION,
     MetaRealtimeLLMService,
-    _reply_nudge,
 )
 from pipecat.utils.errors import ErrorCategory
 from pipecat.workers.llm import BackendLLMWorker
@@ -52,7 +49,16 @@ from pipecat.workers.llm.backend_llm_worker import BackendError, BackendIdle, Ba
 from tests.meta_realtime_peer import BRIDGE, Conversation, running_peer, service
 from tests.test_backend_llm_worker import _ScriptedLLM, get_weather
 
-GREETING = f"Following instructions: {START_INSTRUCTION}"
+# The opening developer message the examples end their context with, and the
+# test server's reply to it.
+OPENING = "Say hello!"
+OPENING_ENTRY = {"role": "developer", "text": OPENING}
+GREETING = f"Following instructions: {OPENING}"
+
+
+def opening_context(**kwargs) -> LLMContext:
+    """A context the bot opens the conversation from."""
+    return LLMContext([{"role": "developer", "content": OPENING}], **kwargs)
 
 
 def weather_tools(
@@ -103,6 +109,7 @@ async def test_greeting_then_a_turn_muse_detects():
         [
             {"role": "user", "content": "Earlier question"},
             {"role": "assistant", "content": "Earlier answer"},
+            {"role": "developer", "content": OPENING},
         ]
     )
     async with running_peer() as peer:
@@ -132,6 +139,7 @@ async def test_greeting_then_a_turn_muse_detects():
     assert handshake["session"]["preseeded_history"] == [
         {"role": "user", "text": "Earlier question"},
         {"role": "assistant", "text": "Earlier answer"},
+        OPENING_ENTRY,
     ]
     assert peer.connections[0]["user_agent"].startswith("Meta/1.0 (integration=Pipecat/")
     assert peer.audio_bytes_received == pytest.approx(0.9 * 24000 * 2, rel=0.1)
@@ -149,7 +157,7 @@ async def test_functions_run_through_responses_delegation():
     async with running_peer() as peer:
         llm = service(peer, system_instruction="You are a weather bot.")
         llm.register_function("get_weather", get_weather)
-        async with Conversation(llm, LLMContext(tools=weather_tools())) as c:
+        async with Conversation(llm, opening_context(tools=weather_tools())) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -188,7 +196,7 @@ async def test_parallel_function_calls_are_all_answered_before_the_next_step():
     async with running_peer(calls_per_step=2) as peer:
         llm = service(peer, system_instruction="You are a weather bot.")
         llm.register_function("get_weather", get_weather)
-        async with Conversation(llm, LLMContext(tools=weather_tools())) as c:
+        async with Conversation(llm, opening_context(tools=weather_tools())) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -211,7 +219,7 @@ async def test_the_next_step_waits_until_muse_has_announced_every_call():
     async with running_peer(calls_per_step=2, call_spacing=0.2) as peer:
         llm = service(peer, system_instruction="You are a weather bot.")
         llm.register_function("get_weather", get_weather)
-        async with Conversation(llm, LLMContext(tools=weather_tools())) as c:
+        async with Conversation(llm, opening_context(tools=weather_tools())) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -292,7 +300,7 @@ async def test_client_delegation_hands_the_backend_the_transcript_and_relays_its
         async def on_delegation_created(llm, event):
             delegated.append(event.delegation_id)
 
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -339,7 +347,7 @@ async def test_a_backend_worker_runs_the_delegation_end_to_end():
     )
     async with running_peer() as peer:
         llm = service(peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend=backend))
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -356,7 +364,7 @@ async def _delegate_once(peer, backend_sessions, **delegation) -> tuple[Conversa
     llm = service(
         peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend", **delegation)
     )
-    c = Conversation(llm, LLMContext())
+    c = Conversation(llm, opening_context())
     await c.__aenter__()
     await c.send(LLMRunFrame())
     await c.wait(lambda: c.replies() >= 1)
@@ -441,7 +449,7 @@ async def test_delegations_take_the_backend_one_at_a_time(backend_sessions):
 async def test_locally_driven_turns_commit_and_ask_for_the_reply():
     async with running_peer() as peer:
         llm = service(peer, turn_detection="manual_endpointing")
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -456,14 +464,14 @@ async def test_locally_driven_turns_commit_and_ask_for_the_reply():
     }
     assert peer.events("input_audio_buffer.commit")
     assert len(peer.events("response.create")) == 2
-    assert peer.instructions_sent() == [START_INSTRUCTION]
+    assert peer.instructions_sent() == []
     assert not peer.errors
 
 
 @pytest.mark.asyncio
 async def test_changing_the_functions_opens_a_new_session_with_the_history():
     async with running_peer() as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: ("assistant", GREETING) in c.messages())
             await c.send(LLMSetToolsFrame(tools=weather_tools()))
@@ -471,14 +479,14 @@ async def test_changing_the_functions_opens_a_new_session_with_the_history():
 
     session = peer.handshakes[1]["session"]
     assert session["delegation"]["responses"]["tools"][0]["name"] == "get_weather"
-    assert session["preseeded_history"] == [{"role": "assistant", "text": GREETING}]
+    assert session["preseeded_history"] == [OPENING_ENTRY, {"role": "assistant", "text": GREETING}]
 
 
 @pytest.mark.asyncio
 async def test_changing_the_delegation_instructions_opens_a_new_session_with_them():
     async with running_peer() as peer:
         llm = service(peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend"))
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: ("assistant", GREETING) in c.messages())
             await c.send(
@@ -493,26 +501,20 @@ async def test_changing_the_delegation_instructions_opens_a_new_session_with_the
     assert "delegation_instructions" not in peer.handshakes[0]["session"]
     session = peer.handshakes[1]["session"]
     assert session["delegation_instructions"] == "Delegate weather."
-    assert session["preseeded_history"] == [{"role": "assistant", "text": GREETING}]
+    assert session["preseeded_history"] == [OPENING_ENTRY, {"role": "assistant", "text": GREETING}]
 
 
 @pytest.mark.asyncio
-async def test_a_session_user_audio_opened_gets_the_first_context():
-    context = LLMContext([{"role": "developer", "content": "Say hello!"}], tools=weather_tools())
+async def test_user_audio_before_the_first_context_is_dropped():
+    # The user speaking with no LLMRunFrame queued opens no session, so the
+    # turn gets no reply.
     async with running_peer() as peer:
-        async with Conversation(service(peer, system_instruction="Be brief."), context) as c:
-            await c.speak(seconds=0.0, silence=0.3)  # user audio before any context
-            await c.wait(lambda: len(peer.handshakes) == 1)
-            await c.send(LLMRunFrame())
-            await c.wait(lambda: len(peer.handshakes) == 2 and c.replies() >= 1)
+        async with Conversation(service(peer), LLMContext()) as c:
+            await c.speak()
+            await asyncio.sleep(0.3)
 
-    first, second = (handshake["session"] for handshake in peer.handshakes)
-    assert "delegation" not in first and "preseeded_history" not in first
-    assert second["delegation"]["responses"]["tools"][0]["name"] == "get_weather"
-    # the context's turns are preseeded, so the reply needs no developer instruction first
-    assert second["preseeded_history"] == [{"role": "developer", "text": "Say hello!"}]
-    assert peer.instructions_sent() == []
-    assert "Following instructions: Say hello!" in c.bot_text()
+    assert not peer.handshakes
+    assert c.replies() == 0 and not c.errors()
 
 
 @pytest.mark.asyncio
@@ -547,7 +549,7 @@ async def test_a_restored_conversation_preseeds_its_pending_user_turn():
 async def test_a_rejected_key_is_a_permanent_error_without_retries():
     async with running_peer(expected_api_key="right-key") as peer:
         llm = MetaRealtimeLLMService(api_key="wrong-key", url=peer.url)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.errors())
             await c.speak(seconds=0.2, silence=0.2)
@@ -564,7 +566,7 @@ async def test_a_rejected_key_is_a_permanent_error_without_retries():
 async def test_failing_sessions_back_off_and_give_up_after_three(fast_retries):
     async with running_peer(reject_sessions=10) as peer:
         llm = service(peer)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.speak(seconds=0.0, silence=1.0)  # audio throughout adds no attempts
             await c.wait(lambda: not llm.is_usable)
@@ -585,7 +587,7 @@ async def test_a_session_that_ends_is_replaced_with_the_history():
         llm = service(peer, system_instruction="You are a storyteller.")
         # A one-second session counts as one that ran.
         llm._session_failures.min_stable_duration = 0.5
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: ("assistant", GREETING) in c.messages())
             peer.options.session_max_seconds = None  # only the first session ends
@@ -595,7 +597,7 @@ async def test_a_session_that_ends_is_replaced_with_the_history():
 
     session = peer.handshakes[1]["session"]
     assert session["instructions"] == "You are a storyteller."
-    assert session["preseeded_history"] == [{"role": "assistant", "text": GREETING}]
+    assert session["preseeded_history"] == [OPENING_ENTRY, {"role": "assistant", "text": GREETING}]
     assert not c.errors()
 
 
@@ -603,7 +605,7 @@ async def test_a_session_that_ends_is_replaced_with_the_history():
 async def test_a_failed_session_is_retried(fast_retries):
     async with running_peer() as peer:
         llm = service(peer)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             peer.options.crash_next_sessions = 1  # the first retry fails too
@@ -622,7 +624,7 @@ async def test_appended_user_and_assistant_messages_reach_the_next_session():
     # session preseeds them.
     async with running_peer() as peer:
         llm = service(peer, voice="first")
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: ("assistant", GREETING) in c.messages())
             await c.send(
@@ -642,10 +644,9 @@ async def test_appended_user_and_assistant_messages_reach_the_next_session():
             )
             await c.wait(lambda: len(peer.handshakes) == 2)
 
-    assert [i["role"] for i in (e["item"] for e in peer.events("conversation.item.create"))] == [
-        "developer"
-    ]
+    assert not peer.events("conversation.item.create")
     assert peer.handshakes[1]["session"]["preseeded_history"] == [
+        OPENING_ENTRY,
         {"role": "assistant", "text": GREETING},
         {"role": "user", "text": "My name is Ada."},
         {"role": "assistant", "text": "Nice to meet you, Ada."},
@@ -656,7 +657,7 @@ async def test_appended_user_and_assistant_messages_reach_the_next_session():
 @pytest.mark.asyncio
 async def test_a_typed_user_message_that_asks_for_a_reply_is_a_non_fatal_error():
     async with running_peer() as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.send(
@@ -684,7 +685,7 @@ async def test_a_typed_user_message_that_asks_for_a_reply_is_a_non_fatal_error()
 @pytest.mark.asyncio
 async def test_appended_developer_messages_go_in_as_instructions():
     async with running_peer() as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.send(
@@ -693,7 +694,7 @@ async def test_appended_developer_messages_go_in_as_instructions():
                     run_llm=False,
                 )
             )
-            await c.wait(lambda: len(peer.events("conversation.item.create")) == 2)
+            await c.wait(lambda: len(peer.events("conversation.item.create")) == 1)
             await asyncio.sleep(0.2)
             assert c.replies() == 1
             await c.send(
@@ -705,7 +706,7 @@ async def test_appended_developer_messages_go_in_as_instructions():
             await c.wait(lambda: c.replies() >= 2)
 
     items = [e["item"] for e in peer.events("conversation.item.create")]
-    assert [(i["role"], i["content"][0]["text"]) for i in items[1:]] == [
+    assert [(i["role"], i["content"][0]["text"]) for i in items] == [
         ("developer", "Mention that it's Friday."),
         ("developer", "Wish the user a good weekend."),
     ]
@@ -716,7 +717,7 @@ async def test_appended_developer_messages_go_in_as_instructions():
 @pytest.mark.asyncio
 async def test_cancelling_a_reply_that_already_ended_is_not_an_error():
     async with running_peer(done_delay=0.6) as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: len(c.down.of(TTSAudioRawFrame)) == 10)
             await asyncio.sleep(0.1)  # the reply has ended; its response.done hasn't arrived
@@ -732,7 +733,7 @@ async def test_cancelling_a_reply_that_already_ended_is_not_an_error():
 @pytest.mark.asyncio
 async def test_an_interruption_before_the_reply_starts_cancels_it():
     async with running_peer(created_delay=0.3) as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: peer.events("response.create"))
             await c.send(InterruptionFrame())  # before response.created
@@ -748,7 +749,7 @@ async def test_an_interruption_before_the_reply_starts_cancels_it():
 @pytest.mark.asyncio
 async def test_audio_still_arriving_from_an_interrupted_reply_is_dropped():
     async with running_peer(reply_chunks=50, chunk_delay=0.02, audio_after_cancel=5) as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: len(c.down.of(TTSAudioRawFrame)) >= 3)
             await c.send(InterruptionFrame())
@@ -764,22 +765,43 @@ async def test_audio_still_arriving_from_an_interrupted_reply_is_dropped():
 async def test_reset_conversation_opens_a_new_session_with_the_history():
     async with running_peer() as peer:
         llm = service(peer)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: ("assistant", GREETING) in c.messages())
             await llm.reset_conversation()
             await c.wait(lambda: len(peer.handshakes) == 2)
+            await asyncio.sleep(0.2)
 
     assert peer.handshakes[1]["session"]["preseeded_history"] == [
-        {"role": "assistant", "text": GREETING}
+        OPENING_ENTRY,
+        {"role": "assistant", "text": GREETING},
     ]
+    assert c.replies() == 1  # the restored context ends with the bot's turn
+
+
+@pytest.mark.asyncio
+async def test_reset_conversation_speaks_first_when_the_context_ends_with_a_developer_message():
+    # How an app restoring a saved conversation has the bot pick it up.
+    async with running_peer() as peer:
+        llm = service(peer)
+        context = opening_context()
+        async with Conversation(llm, context) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: ("assistant", GREETING) in c.messages())
+            context.add_message({"role": "developer", "content": "Say it's restored."})
+            await llm.reset_conversation()
+            await c.wait(lambda: c.replies() >= 2)
+
+    assert len(peer.handshakes) == 2
+    assert "Following instructions: Say it's restored." in c.bot_text()
+    assert peer.instructions_sent() == []
 
 
 @pytest.mark.asyncio
 async def test_a_settings_update_opens_a_new_session():
     async with running_peer() as peer:
         llm = service(peer, voice="first")
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: ("assistant", GREETING) in c.messages())
             await c.send(
@@ -796,36 +818,32 @@ async def test_a_settings_update_opens_a_new_session():
     voices = [h["session"]["audio"]["output"]["voice"] for h in peer.handshakes]
     assert voices == ["first", "second"]
     assert peer.handshakes[1]["session"]["preseeded_history"] == [
-        {"role": "assistant", "text": GREETING}
+        OPENING_ENTRY,
+        {"role": "assistant", "text": GREETING},
     ]
     assert "endpointing_delay_ms" in c.errors()[0].error
     assert llm.is_usable
 
 
 @pytest.mark.asyncio
-async def test_greeting_after_assistant_history_sends_a_continue_instruction():
-    context = LLMContext(
-        [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]
-    )
+@pytest.mark.parametrize(
+    "messages",
+    [[], [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}]],
+    ids=["empty", "ends_with_assistant"],
+)
+async def test_the_bot_waits_for_the_user_when_the_context_has_nothing_to_answer(messages):
     async with running_peer() as peer:
-        async with Conversation(service(peer, system_instruction="Be brief."), context) as c:
+        async with Conversation(service(peer), LLMContext(messages)) as c:
             await c.send(LLMRunFrame())
+            await c.wait(lambda: len(peer.handshakes) == 1)
+            await asyncio.sleep(0.2)
+            assert c.replies() == 0
+            await c.speak()
             await c.wait(lambda: c.replies() >= 1)
 
-    assert peer.instructions_sent() == [CONTINUE_INSTRUCTION]
-    assert f"Following instructions: {CONTINUE_INSTRUCTION}" in c.bot_text()
+    assert len(peer.events("response.create")) == 0  # Muse answered the turn itself
+    assert peer.instructions_sent() == []
     assert not peer.errors
-
-
-@pytest.mark.asyncio
-async def test_greeting_into_an_empty_conversation_sends_a_start_instruction():
-    async with running_peer() as peer:
-        async with Conversation(service(peer, system_instruction="Be brief."), LLMContext()) as c:
-            await c.send(LLMRunFrame())
-            await c.wait(lambda: c.replies() >= 1)
-
-    assert peer.instructions_sent() == [START_INSTRUCTION]
-    assert GREETING in c.bot_text()
 
 
 @pytest.mark.asyncio
@@ -960,7 +978,7 @@ def test_values_past_the_server_limits_are_refused():
 @pytest.mark.asyncio
 async def test_a_settings_update_past_a_limit_is_ignored_with_an_error():
     async with running_peer() as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             too_long = "x" * (events.MAX_INSTRUCTIONS_CHARS + 1)
@@ -1073,13 +1091,6 @@ def test_defaults_and_validation():
         MetaRealtimeLLMService(api_key="k", turn_detection="server_vad")  # type: ignore[arg-type]
 
 
-def test_reply_nudge():
-    assert _reply_nudge(None) == START_INSTRUCTION
-    assert _reply_nudge("assistant") == CONTINUE_INSTRUCTION
-    for role in ("user", "developer", "delegation_output"):
-        assert _reply_nudge(role) is None
-
-
 @pytest.mark.asyncio
 async def test_access_token_is_sent_as_given():
     llm = MetaRealtimeLLMService(access_token="issued-secret")
@@ -1103,7 +1114,7 @@ async def test_a_turn_muse_heard_no_speech_in_is_not_committed():
     # Muse ends the session over a commit with no speech since the last one.
     async with running_peer() as peer:
         llm = service(peer, turn_detection="manual_endpointing")
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak(seconds=0.0, silence=0.5)
@@ -1123,7 +1134,7 @@ async def test_a_turn_muse_heard_no_speech_in_is_not_committed():
 async def test_a_turn_muse_could_not_transcribe_gets_no_reply():
     async with running_peer(fail_transcription=True) as peer:
         llm = service(peer, turn_detection="manual_endpointing")
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -1140,15 +1151,15 @@ async def test_a_turn_muse_could_not_transcribe_gets_no_reply():
 @pytest.mark.asyncio
 async def test_an_appended_message_is_cut_to_what_an_item_takes():
     async with running_peer() as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.send(
                 LLMMessagesAppendFrame(messages=[{"role": "system", "content": "y" * 4500}])
             )
-            await c.wait(lambda: len(peer.events("conversation.item.create")) == 2)
+            await c.wait(lambda: len(peer.events("conversation.item.create")) == 1)
 
-    assert peer.events("conversation.item.create")[1]["item"]["content"][0]["text"] == "y" * 3500
+    assert peer.events("conversation.item.create")[0]["item"]["content"][0]["text"] == "y" * 3500
     assert not peer.errors
 
 
@@ -1167,7 +1178,10 @@ async def test_audio_held_while_the_session_opens_reaches_muse_in_order(monkeypa
         struct.pack("<480h", *(((i * 7 + k) % 251) - 125 for k in range(480))) for i in range(100)
     ]
     async with running_peer(session_created_delay=0.3) as peer:
-        async with Conversation(service(peer), LLMContext()) as c:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            # Audio frames overtake the run frame, so they're sent once the session is opening.
+            await c.wait(lambda: len(peer.handshakes) == 1)
             for frame in frames:
                 await c.send(InputAudioRawFrame(frame, 24000, 1))
                 await asyncio.sleep(0.01)
@@ -1197,7 +1211,7 @@ async def test_silence_keeps_an_idle_session_open_and_starts_no_turn(monkeypatch
     loop = asyncio.get_running_loop()
     async with running_peer() as peer:
         llm = service(peer, turn_detection="manual_endpointing")
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.wait(lambda: peer.audio_bytes_received >= 24000 * 2 * 0.5)
@@ -1227,7 +1241,7 @@ async def test_reply_after_a_commit_waits_for_the_transcript():
     # live: a response.create sent before Muse has transcribed the committed turn is ignored
     async with running_peer(transcription_delay=0.3) as peer:
         llm = service(peer, turn_detection="manual_endpointing")
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
@@ -1235,14 +1249,14 @@ async def test_reply_after_a_commit_waits_for_the_transcript():
             await c.wait(lambda: c.replies() >= 2)
     creates = peer.events("response.create")
     assert len(creates) == 2  # none sent into the transcription window
-    assert peer.instructions_sent() == [START_INSTRUCTION]  # no nudge for the committed turn
+    assert peer.instructions_sent() == []  # no nudge for the committed turn
 
 
 @pytest.mark.asyncio
 async def test_a_handshake_closed_as_a_policy_violation_is_an_authentication_error():
     async with running_peer(close_handshakes_with=1008) as peer:
         llm = service(peer)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.errors())
             await c.speak(seconds=0.2, silence=0.2)
@@ -1259,7 +1273,7 @@ async def test_a_handshake_closed_as_a_policy_violation_is_an_authentication_err
 async def test_a_handshake_closed_otherwise_is_retried(fast_retries):
     async with running_peer(close_handshakes_with=1011) as peer:
         llm = service(peer)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: not llm.is_usable)
 
@@ -1274,7 +1288,7 @@ async def test_a_handshake_with_no_answer_is_retried(fast_retries, monkeypatch):
     monkeypatch.setattr(llm_module, "_HANDSHAKE_TIMEOUT_SECS", 0.1)
     async with running_peer(session_created_delay=0.5) as peer:
         llm = service(peer)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: not llm.is_usable)
 
@@ -1292,7 +1306,7 @@ async def test_a_malformed_event_is_logged_without_its_values(log_lines):
     transcript = "conversation.item.input_audio_transcription.completed"
     async with running_peer() as peer:
         llm = service(peer)
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await peer.send_raw(_server_frame(transcript, transcript=["what the zebra said"]))
@@ -1318,7 +1332,7 @@ async def test_an_error_handling_an_event_is_logged_and_the_session_goes_on(log_
             await handle(event)
 
         llm._handle_server_event = fail_on_safety_violations
-        async with Conversation(llm, LLMContext()) as c:
+        async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await peer.send_raw(_server_frame("safety_violation", violation_type="PROMPT"))
