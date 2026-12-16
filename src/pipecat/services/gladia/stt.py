@@ -11,7 +11,6 @@ supporting multiple languages, custom vocabulary, and various audio processing o
 """
 
 import asyncio
-import base64
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
@@ -33,9 +32,11 @@ from pipecat.frames.frames import (
     STTMetadataFrame,
     TranscriptionFrame,
     TranslationFrame,
+    VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.gladia.config import (
+    DiarizationConfig,
     GladiaInputParams,
     LanguageConfig,
     MessagesConfig,
@@ -47,6 +48,7 @@ from pipecat.services.stt_latency import GLADIA_TTFS_P99
 from pipecat.services.stt_service import WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
@@ -170,12 +172,28 @@ def language_to_gladia_language(language: Language) -> str:
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
 
 
+GLADIA_CLASSIC_URL = "https://api.gladia.io/v2/live"
+
+
+def _error_message(content: dict[str, Any]) -> str:
+    """Return the error text of a Gladia message, whose ``error`` is a string or an object."""
+    error = content.get("error") or content.get("data")
+    if isinstance(error, dict):
+        error = error.get("message")
+    return str(error) if error else "Unknown error"
+
+
 # Deprecation warning for nested InputParams
 @dataclass
 class GladiaSTTSettings(STTSettings):
     """Settings for GladiaSTTService.
 
     Parameters:
+        model: Model to use for transcription, e.g. ``"solaria-3"`` or
+            ``"solaria-1"``. ``None`` sends no model, so Gladia uses the
+            account's default: solaria-3 on Gladia Connect.
+        profile: Latency profile: ``"fast"``, ``"medium"``, ``"balanced"`` or
+            ``"precise"``.
         language_config: Language detection and handling configuration.
         custom_metadata: Additional metadata to include with requests.
         endpointing: Silence duration in seconds to mark end of speech.
@@ -183,8 +201,12 @@ class GladiaSTTSettings(STTSettings):
         pre_processing: Audio pre-processing options.
         realtime_processing: Real-time processing features.
         messages_config: WebSocket message filtering options.
+        diarization: Whether to label each utterance and word with its speaker.
+        diarization_config: Speaker diarization options.
         enable_vad: Enable VAD to trigger end of utterance detection.
     """
+
+    profile: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
     language_config: LanguageConfig | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     custom_metadata: dict[str, Any] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -197,6 +219,10 @@ class GladiaSTTSettings(STTSettings):
         default_factory=lambda: NOT_GIVEN
     )
     messages_config: MessagesConfig | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    diarization: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    diarization_config: DiarizationConfig | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
     enable_vad: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
@@ -206,6 +232,10 @@ class GladiaSTTService(WebsocketSTTService):
     This service connects to Gladia's WebSocket API for real-time transcription
     with support for multiple languages, custom vocabulary, and various processing options.
     Provides automatic reconnection, audio buffering, and comprehensive error handling.
+
+    The default ``url`` is the Gladia Classic address. Gladia Connect accounts
+    pass their region's address as ``url``; solaria-3 is available only on
+    Gladia Connect. With no model set, Gladia uses the account's default model.
 
     For complete API documentation, see: https://docs.gladia.io/api-reference/v2/live/init
     """
@@ -217,8 +247,8 @@ class GladiaSTTService(WebsocketSTTService):
         self,
         *,
         api_key: str,
-        region: Literal["us-west", "eu-west"] | None = None,
-        url: str = "https://api.gladia.io/v2/live",
+        region: Literal["eu1", "us1", "eu-west", "us-west"] | None = None,
+        url: str = GLADIA_CLASSIC_URL,
         encoding: str = "wav/pcm",
         bit_depth: int = 16,
         channels: int = 1,
@@ -235,8 +265,18 @@ class GladiaSTTService(WebsocketSTTService):
 
         Args:
             api_key: Gladia API key for authentication.
-            region: Region used to process audio. eu-west or us-west. Defaults to eu-west.
-            url: Gladia API URL. Defaults to "https://api.gladia.io/v2/live".
+            region: Region used to process audio: ``"eu1"`` or ``"us1"``. Gladia
+                Connect's regional addresses serve only their own region and
+                reject any other.
+
+                .. deprecated:: 1.19.0
+                    Use ``"eu1"`` or ``"us1"`` instead of ``"eu-west"`` or
+                    ``"us-west"``. Will be removed in 2.0.0.
+
+            url: Gladia API URL. Defaults to "https://api.gladia.io/v2/live", the
+                Gladia Classic address. Gladia Connect accounts use their region's
+                address: ``"https://us.api.gladia.io/v2/live"`` or
+                ``"https://eu.api.gladia.io/v2/live"``.
             encoding: Audio encoding format. Defaults to ``"wav/pcm"``.
             bit_depth: Audio bit depth. Defaults to 16.
             channels: Number of audio channels. Defaults to 1.
@@ -268,7 +308,8 @@ class GladiaSTTService(WebsocketSTTService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="solaria-1",
+            model=None,
+            profile=None,
             language=None,
             language_config=None,
             custom_metadata=None,
@@ -277,6 +318,8 @@ class GladiaSTTService(WebsocketSTTService):
             pre_processing=None,
             realtime_processing=None,
             messages_config=None,
+            diarization=None,
+            diarization_config=None,
             enable_vad=False,
         )
 
@@ -320,6 +363,15 @@ class GladiaSTTService(WebsocketSTTService):
             settings=default_settings,
             **kwargs,
         )
+
+        if region in ("eu-west", "us-west"):
+            replacement = "eu1" if region == "eu-west" else "us1"
+            warn_deprecated(
+                f'`region="{region}"` is deprecated since 1.19.0 and will be removed in '
+                f'2.0.0. Use `region="{replacement}"` instead.',
+                stacklevel=2,
+            )
+            region = replacement
 
         self._api_key = api_key
         self._region = region
@@ -392,8 +444,11 @@ class GladiaSTTService(WebsocketSTTService):
             "bit_depth": self._bit_depth or 16,
             "sample_rate": self.sample_rate,
             "channels": self._channels or 1,
-            "model": s.model,
         }
+        if s.model:
+            settings["model"] = s.model
+        if s.profile:
+            settings["profile"] = s.profile
 
         # Add custom_metadata if provided
         settings["custom_metadata"] = dict(assert_given(s.custom_metadata) or {})
@@ -426,6 +481,12 @@ class GladiaSTTService(WebsocketSTTService):
         messages_config = assert_given(s.messages_config)
         if messages_config:
             settings["messages_config"] = messages_config.model_dump(exclude_none=True)
+
+        if s.diarization is not None:
+            settings["diarization"] = s.diarization
+        diarization_config = assert_given(s.diarization_config)
+        if diarization_config:
+            settings["diarization_config"] = diarization_config.model_dump(exclude_none=True)
 
         return settings
 
@@ -487,6 +548,18 @@ class GladiaSTTService(WebsocketSTTService):
         await super().cancel(frame)
         await self._disconnect()
 
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Process frames, finalizing the open utterance when the user stops speaking.
+
+        Args:
+            frame: The frame to process.
+            direction: The direction of frame processing.
+        """
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
+            await self._send_finalize()
+
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Run speech-to-text on audio data.
 
@@ -528,6 +601,10 @@ class GladiaSTTService(WebsocketSTTService):
             self._session_url = response["url"]
             self._session_id = response["id"]
             logger.info(f"{self} Session URL: {self._session_url}")
+            for warning in response.get("warnings") or []:
+                logger.warning(
+                    f"{self} Gladia session warning {warning.get('code')}: {warning.get('message')}"
+                )
 
         await self._connect_websocket()
 
@@ -600,7 +677,7 @@ class GladiaSTTService(WebsocketSTTService):
                 params["region"] = self._region
             async with session.post(
                 self._url,
-                headers={"X-Gladia-Key": self._api_key},
+                headers={"x-gladia-key": self._api_key},
                 json=settings,
                 params=params,
             ) as response:
@@ -608,6 +685,11 @@ class GladiaSTTService(WebsocketSTTService):
                     return await response.json()
                 else:
                     error_text = await response.text()
+                    if response.status == 401 and self._url == GLADIA_CLASSIC_URL:
+                        error_text += (
+                            " (Gladia Connect accounts use their region's address, e.g. "
+                            "url='https://us.api.gladia.io/v2/live')"
+                        )
                     logger.error(
                         f"{self} Gladia error: {response.status}: {error_text or response.reason}"
                     )
@@ -647,11 +729,9 @@ class GladiaSTTService(WebsocketSTTService):
         logger.debug(f"{self} User stopped speaking")
 
     async def _send_audio(self, audio: bytes):
-        """Send audio chunk with proper message format."""
+        """Send an audio chunk as a binary frame."""
         if self._websocket and self._websocket.state is State.OPEN:
-            data = base64.b64encode(audio).decode("utf-8")
-            message = {"type": "audio_chunk", "data": {"chunk": data}}
-            await self._websocket.send(json.dumps(message))
+            await self._websocket.send(audio)
 
     async def _send_buffered_audio(self):
         """Send any buffered audio after reconnection."""
@@ -659,6 +739,17 @@ class GladiaSTTService(WebsocketSTTService):
             if self._audio_buffer:
                 logger.debug(f"{self} Sending {len(self._audio_buffer)} bytes of buffered audio")
                 await self._send_audio(bytes(self._audio_buffer))
+
+    async def _send_finalize(self):
+        """Ask Gladia to close the open utterance and send its final transcript now.
+
+        Gladia answers with the final transcript, marked ``from_finalize``, and then
+        a ``finalize`` acknowledgment; with no utterance open, only the
+        acknowledgment comes, with ``finalized: false``.
+        """
+        if self._websocket and self._websocket.state is State.OPEN:
+            self.request_finalize()
+            await self._websocket.send(json.dumps({"type": "finalize"}))
 
     async def _send_stop_recording(self):
         if self._websocket and self._websocket.state is State.OPEN:
@@ -698,8 +789,20 @@ class GladiaSTTService(WebsocketSTTService):
                             self._bytes_sent = end_byte
 
                 elif content["type"] == "audio_chunk":
-                    error = (content.get("error") or {}).get("message", "Unknown error")
+                    error = _error_message(content)
                     await self.push_error(error_msg=f"Gladia rejected an audio chunk: {error}")
+
+                elif content["type"] == "finalize":
+                    # A final transcript for the open utterance, marked
+                    # from_finalize, already confirmed it. With nothing open
+                    # there is no transcript: finalize the pipeline's
+                    # transcripts on their own.
+                    if not (content.get("data") or {}).get("finalized"):
+                        self.confirm_finalize()
+                        await self._push_transcription_finalized()
+
+                elif content["type"] == "error":
+                    await self.push_error(error_msg=f"Gladia error: {_error_message(content)}")
 
                 elif content["type"] == "transcript":
                     utterance = content["data"]["utterance"]
@@ -707,6 +810,8 @@ class GladiaSTTService(WebsocketSTTService):
                     transcript = utterance["text"]
                     is_final = content["data"]["is_final"]
                     if is_final:
+                        if content["data"].get("from_finalize"):
+                            self.confirm_finalize()
                         # Report usage before the transcription frame so
                         # tracing can attach it to the STT span the frame
                         # closes.
@@ -737,7 +842,7 @@ class GladiaSTTService(WebsocketSTTService):
                         )
                 elif content["type"] == "translation":
                     if content.get("error") or content.get("data") is None:
-                        error = (content.get("error") or {}).get("message", "Unknown error")
+                        error = _error_message(content)
                         await self.push_error(error_msg=f"Gladia translation addon error: {error}")
                         continue
                     translated_utterance = content["data"]["translated_utterance"]
@@ -758,9 +863,10 @@ class GladiaSTTService(WebsocketSTTService):
                 logger.warning(f"{self} Received non-JSON message: {message}")
 
     async def _send_keepalive(self, silence: bytes):
-        """Send an empty audio chunk to keep the Gladia connection alive.
+        """Send a keep_alive message to keep the Gladia connection open.
 
         Args:
-            silence: Silent PCM audio bytes (unused, Gladia accepts empty chunks).
+            silence: Silent PCM audio bytes (unused; Gladia has a keep_alive message).
         """
-        await self._send_audio(b"")
+        if self._websocket and self._websocket.state is State.OPEN:
+            await self._websocket.send(json.dumps({"type": "keep_alive"}))

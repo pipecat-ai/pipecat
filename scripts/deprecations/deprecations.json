@@ -3050,6 +3050,17 @@
       "location": "pipecat/services/fish/tts.py"
     },
     {
+      "subject": "CustomVocabularyItem.language",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
       "subject": "GladiaInputParams",
       "module": "pipecat.services.gladia.config",
       "kind": "class",
@@ -3058,6 +3069,39 @@
       "relation": "use_existing",
       "replacement": "GladiaSTTService.Settings",
       "message": "`GladiaInputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use `GladiaSTTService.Settings` instead.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
+      "subject": "RealtimeProcessingConfig.words_accurate_timestamps",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
+      "subject": "TranslationConfig.lipsync",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
+      "subject": "TranslationConfig.match_original_utterances",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
       "location": "pipecat/services/gladia/config.py"
     },
     {
@@ -3080,6 +3124,17 @@
       "relation": "use_existing",
       "replacement": "settings=GladiaSTTService.Settings(...)",
       "message": "Use ``settings=GladiaSTTService.Settings(...)`` for runtime-updatable fields and direct init parameters for encoding/bit_depth/channels. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/stt.py"
+    },
+    {
+      "subject": "GladiaSTTService.region",
+      "module": "pipecat.services.gladia.stt",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "\"eu1\"",
+      "message": "Use ``\"eu1\"`` or ``\"us1\"`` instead of ``\"eu-west\"`` or ``\"us-west\"``. Will be removed in 2.0.0.",
       "location": "pipecat/services/gladia/stt.py"
     },
     {

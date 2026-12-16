@@ -10,7 +10,19 @@ from unittest.mock import AsyncMock
 import pytest
 from websockets.protocol import State
 
-from pipecat.frames.frames import CancelFrame, EndFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.gladia.config import (
+    CustomVocabularyItem,
+    RealtimeProcessingConfig,
+    TranslationConfig,
+)
 from pipecat.services.gladia.stt import GladiaSTTService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
@@ -24,7 +36,7 @@ class _FakeWebsocket:
         self._incoming = incoming or []
 
     async def send(self, payload):
-        self.sent.append(json.loads(payload))
+        self.sent.append(payload if isinstance(payload, bytes) else json.loads(payload))
 
     async def close(self):
         self.closed = True
@@ -38,9 +50,9 @@ class _FakeWebsocket:
             yield json.dumps(message)
 
 
-def _connected_service(incoming=None):
+def _connected_service(incoming=None, **kwargs):
     """Build a service holding an open fake socket, without touching the network."""
-    service = GladiaSTTService(api_key="test-key")
+    service = GladiaSTTService(api_key="test-key", **kwargs)
     service._setup = frame_processor_setup(TaskManager())
     websocket = _FakeWebsocket(incoming=incoming)
     service._websocket = websocket
@@ -49,7 +61,30 @@ def _connected_service(incoming=None):
 
 
 def _message_types(websocket):
-    return [message["type"] for message in websocket.sent]
+    return [message["type"] for message in websocket.sent if isinstance(message, dict)]
+
+
+def _transcript(text, *, from_finalize=None):
+    data = {
+        "id": "00_00000000",
+        "is_final": True,
+        "utterance": {"text": text, "language": "en", "start": 0.0, "end": 1.0},
+    }
+    if from_finalize is not None:
+        data["from_finalize"] = from_finalize
+    return {"type": "transcript", "data": data}
+
+
+@pytest.fixture
+def pushed_frames(monkeypatch):
+    """Capture frames below STTService.push_frame, so its finalize marking still runs."""
+    frames = []
+
+    async def capture(self, frame, direction=FrameDirection.DOWNSTREAM):
+        frames.append(frame)
+
+    monkeypatch.setattr(FrameProcessor, "push_frame", capture)
+    return frames
 
 
 @pytest.mark.asyncio
@@ -156,3 +191,183 @@ async def test_translation_without_error_still_pushes_translation_frame():
     service.push_frame.assert_awaited_once()
     pushed_frame = service.push_frame.call_args.args[0]
     assert pushed_frame.text == "Bonjour"
+
+
+def test_init_body_omits_model_by_default():
+    """With no model, Gladia picks the account's default (solaria-3 on Gladia Connect)."""
+    service = GladiaSTTService(api_key="test-key", sample_rate=16000)
+
+    assert "model" not in service._prepare_settings()
+
+
+def test_init_body_sends_configured_model_profile_and_diarization():
+    service = GladiaSTTService(
+        api_key="test-key",
+        sample_rate=16000,
+        settings=GladiaSTTService.Settings(model="solaria-3", profile="fast", diarization=True),
+    )
+
+    body = service._prepare_settings()
+
+    assert body["model"] == "solaria-3"
+    assert body["profile"] == "fast"
+    assert body["diarization"] is True
+
+
+@pytest.mark.parametrize(("legacy", "current"), [("eu-west", "eu1"), ("us-west", "us1")])
+def test_legacy_region_maps_to_current_value(legacy, current):
+    with pytest.warns(DeprecationWarning, match=f'region="{legacy}"'):
+        service = GladiaSTTService(api_key="test-key", region=legacy)
+
+    assert service._region == current
+
+
+@pytest.mark.parametrize(
+    ("build", "field"),
+    [
+        (
+            lambda: RealtimeProcessingConfig(words_accurate_timestamps=True),
+            "words_accurate_timestamps",
+        ),
+        (lambda: TranslationConfig(lipsync=True), "lipsync"),
+        (lambda: TranslationConfig(match_original_utterances=True), "match_original_utterances"),
+        (lambda: CustomVocabularyItem(value="Pipecat", intensity=0.5, language="en"), "language"),
+    ],
+)
+def test_fields_gladia_connect_ignores_are_deprecated(build, field):
+    with pytest.warns(DeprecationWarning, match=field):
+        build()
+
+
+@pytest.mark.asyncio
+async def test_audio_is_sent_as_binary_frames():
+    service, websocket = _connected_service()
+
+    await service._send_audio(b"\x01\x02")
+
+    assert websocket.sent == [b"\x01\x02"]
+
+
+@pytest.mark.asyncio
+async def test_keepalive_sends_keep_alive_message():
+    service, websocket = _connected_service()
+
+    await service._send_keepalive(b"\x00\x00")
+
+    assert _message_types(websocket) == ["keep_alive"]
+
+
+@pytest.mark.asyncio
+async def test_user_stopped_speaking_sends_finalize(pushed_frames):
+    service, websocket = _connected_service()
+
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+    assert _message_types(websocket) == ["finalize"]
+
+
+@pytest.mark.asyncio
+async def test_transcript_from_finalize_is_finalized(pushed_frames):
+    service, _ = _connected_service(
+        incoming=[
+            _transcript("Hello there.", from_finalize=True),
+            {"type": "finalize", "data": {"channel": 0, "finalized": True}},
+        ]
+    )
+    service.request_finalize()
+
+    await service._receive_messages()
+
+    transcripts = [f for f in pushed_frames if isinstance(f, TranscriptionFrame)]
+    assert [(t.text, t.finalized) for t in transcripts] == [("Hello there.", True)]
+    assert not any(isinstance(f, TranscriptionFinalizedFrame) for f in pushed_frames)
+
+
+@pytest.mark.asyncio
+async def test_endpointed_transcript_is_not_finalized(pushed_frames):
+    service, _ = _connected_service(incoming=[_transcript("Hello there.")])
+    service.request_finalize()
+
+    await service._receive_messages()
+
+    transcripts = [f for f in pushed_frames if isinstance(f, TranscriptionFrame)]
+    assert [t.finalized for t in transcripts] == [False]
+
+
+@pytest.mark.asyncio
+async def test_finalize_with_nothing_open_finalizes_earlier_transcripts(pushed_frames):
+    """Gladia's endpointing already sent the final, so the ack carries ``finalized: false``."""
+    service, _ = _connected_service(
+        incoming=[{"type": "finalize", "data": {"channel": 0, "finalized": False}}]
+    )
+    service.request_finalize()
+
+    await service._receive_messages()
+
+    assert any(isinstance(f, TranscriptionFinalizedFrame) for f in pushed_frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", ["cannot change during a session: model", {"message": "model_substituted"}]
+)
+async def test_error_message_reports_error(error):
+    """Gladia sends ``error`` as a string or as an object with a ``message``."""
+    service, _ = _connected_service(incoming=[{"type": "error", "error": error}])
+    service.push_error = AsyncMock()
+
+    await service._receive_messages()
+
+    service.push_error.assert_awaited_once()
+    text = error if isinstance(error, str) else error["message"]
+    assert text in service.push_error.call_args.kwargs["error_msg"]
+
+
+class _FakeResponse:
+    def __init__(self, status, text):
+        self.status = status
+        self.ok = status < 400
+        self.reason = ""
+        self._text = text
+
+    async def text(self):
+        return self._text
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeClientSession:
+    def __init__(self, response):
+        self._response = response
+
+    def post(self, *args, **kwargs):
+        return self._response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "hinted"),
+    [("https://api.gladia.io/v2/live", True), ("https://us.api.gladia.io/v2/live", False)],
+)
+async def test_unauthorized_on_classic_address_points_to_connect_address(monkeypatch, url, hinted):
+    response = _FakeResponse(401, "invalid or missing gladia key")
+    monkeypatch.setattr(
+        "pipecat.services.gladia.stt.aiohttp.ClientSession",
+        lambda: _FakeClientSession(response),
+    )
+    service = GladiaSTTService(api_key="test-key", url=url)
+
+    with pytest.raises(Exception) as error:
+        await service._setup_gladia({})
+
+    assert ("us.api.gladia.io" in str(error.value)) == hinted
