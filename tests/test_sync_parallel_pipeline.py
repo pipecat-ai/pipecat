@@ -8,9 +8,17 @@ import asyncio
 import unittest
 from dataclasses import dataclass
 
-from pipecat.frames.frames import CancelFrame, EndFrame, Frame, InputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    TextFrame,
+    TTSAudioRawFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.sync_parallel_pipeline import FrameOrder, SyncParallelPipeline
+from pipecat.pipeline.sync_parallel_pipeline import FrameOrder, SyncFrame, SyncParallelPipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.sentence import SentenceAggregator
 from pipecat.processors.filters.identity_filter import IdentityFilter
@@ -154,6 +162,82 @@ class TestSyncParallelPipeline(unittest.IsolatedAsyncioTestCase):
             down_frames = await end_pipeline(pipeline, [TextFrame(text="Hello")])
 
             assert [type(f) for f in down_frames] == [TextFrame, TextFrame, EndFrame], frame_order
+
+    async def test_interruption_does_not_stall_protected_input(self):
+        for order in FrameOrder:
+            with self.subTest(order=order):
+                await self._assert_protected_input_finishes(order)
+
+    async def _assert_protected_input_finishes(self, order: FrameOrder):
+        processing_protected = asyncio.Event()
+        release_protected = asyncio.Event()
+        protected_audio = b"\x01\x00"
+        next_audio = b"\x02\x00"
+
+        class AudioBranch(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TextFrame):
+                    if frame.text == "protected":
+                        processing_protected.set()
+                        await release_protected.wait()
+                        audio = protected_audio
+                    else:
+                        audio = next_audio
+                    await self.push_frame(TTSAudioRawFrame(audio, 16000, 1), direction)
+                else:
+                    await self.push_frame(frame, direction)
+
+        branch = AudioBranch()
+        parallel = SyncParallelPipeline([branch], [IdentityFilter()], frame_order=order)
+        received = asyncio.Queue()
+        sink = QueuedFrameProcessor(queue=received, queue_direction=FrameDirection.DOWNSTREAM)
+        worker = PipelineWorker(
+            Pipeline([parallel, sink]),
+            params=PipelineParams(enable_metrics=False, enable_usage_metrics=False),
+            enable_rtvi=False,
+        )
+        started = asyncio.Event()
+
+        @worker.event_handler("on_pipeline_started")
+        async def on_started(worker, frame):
+            started.set()
+
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        running = asyncio.create_task(runner.run())
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+                protected = TextFrame("protected")
+                protected.interruptible = False
+                await worker.queue_frame(protected)
+                await processing_protected.wait()
+                while not branch.has_queued_frame(SyncFrame):
+                    await asyncio.sleep(0)
+
+                await worker.queue_frame(InterruptionFrame())
+                assert isinstance(await received.get(), InterruptionFrame)
+                assert branch.has_queued_frame(SyncFrame), (
+                    "Protected input lost its completion frame"
+                )
+
+                await worker.queue_frame(TextFrame("next"))
+                release_protected.set()
+                output_audio = []
+                while len(output_audio) < 2:
+                    frame = await received.get()
+                    if isinstance(frame, TTSAudioRawFrame):
+                        output_audio.append(frame.audio)
+                assert output_audio == [protected_audio, next_audio]
+
+                await worker.queue_frame(EndFrame())
+                await asyncio.shield(running)
+        finally:
+            release_protected.set()
+            if not running.done():
+                await runner.cancel()
+                await running
 
     async def test_system_frame_pushed_once(self):
         """A system frame comes out once, even though every pipeline passes it on."""
