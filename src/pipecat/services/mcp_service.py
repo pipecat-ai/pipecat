@@ -40,6 +40,11 @@ except ModuleNotFoundError as e:
 
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
 
+# Bound discovery even when the server keeps issuing fresh cursors or empty pages.
+_TOOL_DISCOVERY_TIMEOUT = 30.0
+_MAX_TOOL_PAGES = 100
+_MAX_LISTED_TOOLS = 10_000
+
 _MAX_ERROR_DETAIL = 200
 _STOCK_ERROR = "Sorry, could not call the MCP tool"
 
@@ -476,6 +481,12 @@ class MCPClient(BaseObject):
 
         Returns:
             A ToolsSchema containing the available tools with handlers attached.
+
+        Raises:
+            TimeoutError: Listing all pages takes longer than 30 seconds.
+            RuntimeError: A cursor repeats or discovery exceeds 100 pages or
+                10,000 tools, including tools excluded by the filter.
+            ValueError: Multiple selected tools have the same name.
         """
         session = await self._open_session(as_owner=True)
         return await self._list_tools_helper(session, attach_handlers=True)
@@ -704,23 +715,34 @@ class MCPClient(BaseObject):
                 await self._close_locked()
 
     async def _list_tools_helper(self, session, attach_handlers: bool = False):
-        page = await session.list_tools()
-        available_tools = list(page.tools)
+        available_tools = []
+        unknown = dict.fromkeys(self._tools_arguments)
         seen_cursors = set()
-        while page.next_cursor is not None:
-            cursor = page.next_cursor
-            if cursor in seen_cursors:
-                raise RuntimeError("MCP server returned a repeated tools/list cursor")
-            seen_cursors.add(cursor)
-            page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
-            available_tools.extend(page.tools)
+        listed = 0
+        async with asyncio.timeout(_TOOL_DISCOVERY_TIMEOUT):
+            page = await session.list_tools()
+            while True:
+                listed += len(page.tools)
+                if listed > _MAX_LISTED_TOOLS:
+                    raise RuntimeError(f"MCP tools/list exceeded tool limit of {_MAX_LISTED_TOOLS}")
+                for tool in page.tools:
+                    unknown.pop(tool.name, None)
+                    if not self._tools_filter or tool.name in self._tools_filter:
+                        available_tools.append(tool)
+
+                cursor = page.next_cursor
+                if cursor is None:
+                    break
+                if cursor in seen_cursors:
+                    raise RuntimeError("MCP server returned a repeated tools/list cursor")
+                seen_cursors.add(cursor)
+                if len(seen_cursors) >= _MAX_TOOL_PAGES:
+                    raise RuntimeError(f"MCP tools/list exceeded page limit of {_MAX_TOOL_PAGES}")
+                page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
 
         tool_schemas: list[FunctionSchema] = []
+        logger.debug(f"Found {listed} available tools")
 
-        logger.debug(f"Found {len(available_tools)} available tools")
-
-        available_names = {tool.name for tool in available_tools}
-        unknown = [name for name in self._tools_arguments if name not in available_names]
         if unknown:
             logger.warning(
                 f"{self} tools_arguments configured for tool(s) the server does not "
@@ -729,11 +751,6 @@ class MCPClient(BaseObject):
 
         for tool in available_tools:
             tool_name = tool.name
-
-            # Apply tools filter if configured
-            if self._tools_filter and tool_name not in self._tools_filter:
-                logger.debug(f"Skipping tool '{tool_name}' - not in allowed tools list")
-                continue
 
             logger.debug(f"Processing tool: {tool_name}")
             logger.debug(f"Tool description: {tool.description}")

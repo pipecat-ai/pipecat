@@ -115,6 +115,13 @@ def end_call_schema() -> FunctionSchema:
 
 
 class TestToolsSchemaRetainsCallables(unittest.TestCase):
+    def test_direct_function_and_schema_cannot_share_a_name(self):
+        schema = FunctionSchema(
+            name="get_current_weather", description="d", properties={}, required=[]
+        )
+        with self.assertRaisesRegex(ValueError, "Duplicate.*get_current_weather"):
+            ToolsSchema(standard_tools=[get_current_weather, schema])
+
     def test_direct_functions_become_schemas_and_retain_wrappers(self):
         schema = FunctionSchema(name="advertise_only", description="d", properties={}, required=[])
         tools = ToolsSchema(standard_tools=[get_current_weather, schema])

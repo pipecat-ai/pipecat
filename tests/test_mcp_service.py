@@ -32,6 +32,7 @@ from mcp.types import (  # noqa: E402
     TextContent,
 )
 
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema  # noqa: E402
 from pipecat.services import mcp_service  # noqa: E402
 from pipecat.services.llm_service import LLMService  # noqa: E402
 from pipecat.services.mcp_service import MCPClient  # noqa: E402
@@ -251,6 +252,80 @@ class TestTools(MCPClientTestBase):
             async with client:
                 with self.assertRaisesRegex(RuntimeError, "repeated tools/list cursor"):
                     await client.tools()
+
+    async def test_distinct_cursors_stop_at_page_limit(self):
+        client, _ = self._make_client([])
+        pages = [SimpleNamespace(tools=[], next_cursor=str(i)) for i in range(3)]
+        with (
+            patch.object(mcp_service, "_MAX_TOOL_PAGES", 2),
+            patch.object(_FakeSession, "list_tools", side_effect=pages) as listing,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "page limit"):
+                await client.tools()
+            self.assertEqual(listing.await_count, 2)
+
+    async def test_tool_budget_counts_filtered_tools_across_pages(self):
+        client, _ = self._make_client([], tools_filter=["allowed"])
+        pages = [
+            SimpleNamespace(tools=[_tool("allowed"), _tool("hidden")], next_cursor="last"),
+            SimpleNamespace(tools=[_tool("other")], next_cursor=None),
+        ]
+        with (
+            patch.object(mcp_service, "_MAX_LISTED_TOOLS", 2),
+            patch.object(_FakeSession, "list_tools", side_effect=pages),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "tool limit"):
+                await client.tools()
+
+    async def test_discovery_timeout_cancels_stalled_second_page(self):
+        client, _ = self._make_client([])
+
+        async def list_tools(session, *, params=None):
+            if params is None:
+                return SimpleNamespace(tools=[_tool("first")], next_cursor="next")
+            await asyncio.sleep(1)
+            raise AssertionError("Expected discovery to time out")
+
+        with (
+            patch.object(mcp_service, "_TOOL_DISCOVERY_TIMEOUT", 0.05),
+            patch.object(_FakeSession, "list_tools", list_tools),
+        ):
+            with self.assertRaises(TimeoutError):
+                await client.tools()
+
+    async def test_later_page_cannot_shadow_another_servers_tool(self):
+        first, _ = self._make_client([_tool("shared")])
+        first_tools = await first.tools()
+        second, _ = self._make_client([])
+        pages = [
+            SimpleNamespace(tools=[_tool("unique")], next_cursor="next"),
+            SimpleNamespace(tools=[_tool("shared")], next_cursor=None),
+        ]
+        with patch.object(_FakeSession, "list_tools", side_effect=pages):
+            second_tools = await second.tools()
+
+        with self.assertRaisesRegex(ValueError, "Duplicate.*shared"):
+            ToolsSchema(standard_tools=first_tools.standard_tools + second_tools.standard_tools)
+
+    async def test_disjoint_servers_keep_their_handlers_at_budget_boundary(self):
+        first, _ = self._make_client([_tool("first")])
+        first_tools = await first.tools()
+        second, _ = self._make_client([], tools_filter=["second"])
+        pages = [
+            SimpleNamespace(tools=[_tool("first")], next_cursor="next"),
+            SimpleNamespace(tools=[_tool("second")], next_cursor=None),
+        ]
+        with (
+            patch.object(mcp_service, "_MAX_TOOL_PAGES", 2),
+            patch.object(mcp_service, "_MAX_LISTED_TOOLS", 2),
+            patch.object(_FakeSession, "list_tools", side_effect=pages),
+        ):
+            second_tools = await second.tools()
+        combined = ToolsSchema(
+            standard_tools=first_tools.standard_tools + second_tools.standard_tools
+        )
+        self.assertEqual([s.name for s in combined.standard_tools], ["first", "second"])
+        self.assertIsNot(combined.standard_tools[0].handler, combined.standard_tools[1].handler)
 
     async def test_tools_reads_the_schema(self):
         client, _ = self._make_client(

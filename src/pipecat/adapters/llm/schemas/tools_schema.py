@@ -49,20 +49,29 @@ class ToolsSchema:
             standard_tools: List of tools following the standardized FunctionSchema format.
             custom_tools: Dictionary mapping adapter types to their custom tool definitions.
                 These tools may not follow the FunctionSchema format (e.g., search_tool).
+
+        Raises:
+            ValueError: Two standard tools have the same name. Function calls
+                are dispatched by name, so each name must be unique within a set.
         """
 
         def _map_standard_tools(tools):
             schemas = []
             direct_functions = []
+            names = set()
             for tool in tools:
                 if isinstance(tool, FunctionSchema):
-                    schemas.append(tool)
+                    schema = tool
                 elif callable(tool):
                     wrapper = DirectFunctionWrapper(tool)
-                    schemas.append(wrapper.to_function_schema())
+                    schema = wrapper.to_function_schema()
                     direct_functions.append(wrapper)
                 else:
                     raise TypeError(f"Unsupported tool type: {type(tool)}")
+                if schema.name in names:
+                    raise ValueError(f"Duplicate standard tool name: {schema.name!r}")
+                names.add(schema.name)
+                schemas.append(schema)
             return schemas, direct_functions
 
         self._standard_tools, self._direct_functions = _map_standard_tools(standard_tools)
