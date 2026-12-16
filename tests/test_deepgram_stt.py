@@ -21,7 +21,7 @@ from pipecat.frames.frames import (
     TranscriptionSpeaker,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.services.deepgram.stt import DeepgramSTTService, _websocket_base_url
+from pipecat.services.deepgram.stt import USER_AGENT, DeepgramSTTService, _websocket_base_url
 from pipecat.services.whisper.utils import extract_deepgram_probability
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
@@ -185,6 +185,7 @@ async def test_transcribes_against_a_deepgram_websocket():
     assert path.path == "/v1/listen"
     assert dict(parse_qsl(path.query))["model"] == "nova-3-general"
     assert server.headers[0]["Authorization"] == "Token test-key"
+    assert server.headers[0].get_all("User-Agent") == [USER_AGENT]
     assert server.audio_chunks >= 5
     assert {"type": "Finalize"} in server.control
     assert {"type": "CloseStream"} in server.control

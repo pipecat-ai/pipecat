@@ -16,6 +16,7 @@ import aiohttp
 from loguru import logger
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -33,6 +34,8 @@ from pipecat.utils.deprecation import deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 
 @deprecated(
@@ -601,6 +604,7 @@ class DeepgramSTTService(WebsocketSTTService):
             self._websocket = await self._websocket_connect(
                 f"{self._url}?{query}",
                 additional_headers={"Authorization": f"Token {self._api_key}"},
+                user_agent_header=USER_AGENT,
             )
             request_id = None
             if self._websocket.response:
@@ -912,7 +916,11 @@ class DeepgramSegmentedSTTService(SegmentedSTTService):
 
     async def _post_segment(self, audio: bytes) -> dict:
         """Send one request for an audio segment and return the decoded result."""
-        headers = {"Authorization": f"Token {self._api_key}", "Content-Type": "audio/wav"}
+        headers = {
+            "Authorization": f"Token {self._api_key}",
+            "Content-Type": "audio/wav",
+            "User-Agent": USER_AGENT,
+        }
         async with self._session.post(
             f"{self._base_url}/v1/listen",
             params=self._query_params(),
