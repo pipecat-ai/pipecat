@@ -16,7 +16,6 @@ from dataclasses import fields as dataclass_fields
 from typing import Any, Self, cast, get_args
 
 from loguru import logger
-from PIL import Image
 from typing_extensions import override
 from websockets.asyncio.client import connect as websocket_connect
 
@@ -1447,6 +1446,8 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         logger.trace(f"Sending video frame to OpenAI Realtime: {frame}")
 
         # Convert video frame to JPEG format and encode as base64
+        from PIL import Image
+
         buffer = io.BytesIO()
         assert frame.format is not None
         Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")

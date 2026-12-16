@@ -26,7 +26,6 @@ from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, TypeAlias, TypeVar
 
-from PIL import Image
 from pydantic import BaseModel, Field, model_validator
 
 from pipecat.audio.utils import create_file_resampler
@@ -127,6 +126,8 @@ class ClassifierImage(BaseModel):
     @staticmethod
     def _content_type(data: bytes) -> ClassifierImageType:
         """The MIME type of the encoded image, or a ValueError if it is not one classifiers take."""
+        from PIL import Image
+
         try:
             with Image.open(io.BytesIO(data)) as image:
                 content_type = image.get_format_mimetype()
