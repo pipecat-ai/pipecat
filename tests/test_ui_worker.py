@@ -903,8 +903,9 @@ class TestUIWorkerRespondJob(unittest.IsolatedAsyncioTestCase):
         """Start the worker's assistant aggregator, which the LLM's replies go through."""
         aggregator = worker.assistant_aggregator
         await aggregator.setup(frame_processor_setup(TaskManager()))
-        await aggregator.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        await aggregator.queue_frame(StartFrame())
         self.addAsyncCleanup(aggregator.cleanup)
+        await _settle()
 
     async def _reply(self, worker: UIWorker, *frames, end: bool = True):
         """Have the LLM reply with ``frames``, ending its response unless ``end`` is False."""
@@ -912,8 +913,8 @@ class TestUIWorkerRespondJob(unittest.IsolatedAsyncioTestCase):
         if end:
             frames = (*frames, LLMFullResponseEndFrame())
         for frame in frames:
-            await worker.assistant_aggregator.process_frame(frame, FrameDirection.DOWNSTREAM)
-        await _settle()
+            await worker.assistant_aggregator.queue_frame(frame)
+            await _settle()
 
     async def test_the_llm_reply_answers_the_job(self):
         worker = await _make_worker()
@@ -950,15 +951,18 @@ class TestUIWorkerRespondJob(unittest.IsolatedAsyncioTestCase):
         )
 
         await self._start_aggregator(worker)
-        # An interrupted reply, an empty one and a preamble to a tool call.
-        await self._reply(worker, LLMTextFrame("It has"), InterruptionFrame(), end=False)
+        # An empty reply, an interrupted one and a preamble to a tool call.
         await self._reply(worker)
+        worker.send_job_response.assert_not_awaited()
+        await self._reply(worker, LLMTextFrame("It has"), InterruptionFrame(), end=False)
+        worker.send_job_response.assert_not_awaited()
         call = FunctionCallFromLLM(
             function_name="look", tool_call_id="c1", arguments={}, context=LLMContext()
         )
         await self._reply(
             worker, LLMTextFrame("Let me check."), FunctionCallsStartedFrame(function_calls=[call])
         )
+        worker.send_job_response.assert_not_awaited()
         self.assertEqual(worker.current_job.job_id, "t1")
 
         await worker.respond_to_job("done")
