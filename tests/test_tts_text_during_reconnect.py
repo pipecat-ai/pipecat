@@ -82,3 +82,38 @@ async def test_text_during_a_reconnect_uses_the_new_connection(handshake_delays)
     assert cartesia.handshakes == 2
     assert cartesia.text_per_connection == [["One."], ["Two."]]
     assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)
+
+
+class _ReceiveLoopNoticesTheDropLate(CartesiaTTSService):
+    """Leaves the dropped connection unhandled for a while, as a busy loop does."""
+
+    async def _maybe_try_reconnect(self, *args, **kwargs):
+        await asyncio.sleep(0.1)
+        return await super()._maybe_try_reconnect(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_text_before_the_receive_loop_reconnects_waits_for_it():
+    cartesia = _FakeCartesia([0, 0, 0])
+    async with serve(
+        cartesia.handle, "127.0.0.1", 0, process_request=cartesia.process_request
+    ) as server:
+        port = server.sockets[0].getsockname()[1]
+        tts = _ReceiveLoopNoticesTheDropLate(
+            api_key="test",
+            url=f"ws://127.0.0.1:{port}",
+            settings=CartesiaTTSService.Settings(voice="voice"),
+        )
+        down_frames, _ = await run_test(
+            tts,
+            frames_to_send=[
+                TTSSpeakFrame("One."),
+                SleepFrame(sleep=0.05),
+                TTSSpeakFrame("Two."),
+                SleepFrame(sleep=0.6),
+            ],
+        )
+
+    assert cartesia.handshakes == 2
+    assert cartesia.text_per_connection == [["One."], ["Two."]]
+    assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)
