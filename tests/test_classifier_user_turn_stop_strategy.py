@@ -252,6 +252,33 @@ class TestClassifierUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.classifier.asked, [{"user": "book a"}])
         self.assertEqual(len(self.stopped), 1)
 
+    async def test_a_pending_interim_holds_a_stop_reported_after_the_stt_latency(self):
+        """A stop that arrives after the STT latency still waits for the interim's words."""
+        await self._start("complete", stt_latency=0.3)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(_heard("table"))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.4))
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.classifier.asked, [])
+
+        await asyncio.sleep(0.15 + SETTLE)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a"}])
+        self.assertEqual(len(self.stopped), 1)
+
+    async def test_resumed_speech_clears_the_pending_interim(self):
+        """Words the user went past do not hold the next stop."""
+        await self._start("complete", stt_latency=0.3)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(_heard("table"))
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await asyncio.sleep(0.1 + SETTLE)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a"}])
+
     async def test_a_proposed_stop_does_not_wait_for_the_stt_latency(self):
         """A service proposes the stop after pushing the transcription."""
         await self._start("complete", stt_latency=1.0)
