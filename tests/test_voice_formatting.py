@@ -906,36 +906,51 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
 
 
 class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
+    async def test_factory_returns_transform(self):
+        transform = expand_currency()
+        self.assertEqual(
+            await transform("Your balance is $42.50", "*"),
+            "Your balance is forty-two dollars and fifty cents",
+        )
+
+    async def test_deprecated_direct_call_keeps_output(self):
+        from pipecat.utils import deprecation
+
+        deprecation._warned_sites.clear()
+        with self.assertWarnsRegex(DeprecationWarning, r"Use `expand_currency\(\)` instead"):
+            result = await expand_currency("Your balance is $42.50", "*")
+        self.assertEqual(result, "Your balance is forty-two dollars and fifty cents")
+
     async def test_dollars_and_cents(self):
-        result = await expand_currency("Your balance is $42.50", "*")
+        result = await expand_currency()("Your balance is $42.50", "*")
         self.assertIn("forty-two dollars", result)
         self.assertIn("fifty cents", result)
         self.assertNotIn("$", result)
 
     async def test_singular_unit(self):
         # "$1" -> "one dollar" (singular), not "one dollars".
-        self.assertEqual(await expand_currency("$1", "*"), "one dollar")
+        self.assertEqual(await expand_currency()("$1", "*"), "one dollar")
 
     async def test_singular_subunit(self):
         # "£1.01" -> singular pound + singular penny.
-        result = await expand_currency("£1.01", "*")
+        result = await expand_currency()("£1.01", "*")
         self.assertIn("one pound", result)
         self.assertIn("one penny", result)
 
     async def test_zero_cents_omitted(self):
         # A ".00" fraction must not produce "and zero cents".
-        result = await expand_currency("$5.00", "*")
+        result = await expand_currency()("$5.00", "*")
         self.assertIn("five dollars", result)
         self.assertNotIn("cent", result)
 
     async def test_subunit_less_currency_drops_fraction(self):
         # Yen has no subunit, so the fractional part is dropped.
-        result = await expand_currency("¥500.50", "*")
+        result = await expand_currency()("¥500.50", "*")
         self.assertIn("five hundred yen", result)
         self.assertNotIn("cent", result)
 
     async def test_thousands_separator(self):
-        result = await expand_currency("$1,000", "*")
+        result = await expand_currency()("$1,000", "*")
         self.assertIn("one thousand dollars", result)
         self.assertNotIn("1,000", result)
 
@@ -943,71 +958,77 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         # Regression: 4+ digit amounts without commas must capture the full integer.
         # The integer group needs a \b so the regex backtracks onto the \d+ branch
         # instead of matching only the first 3 digits and leaving a stray digit.
-        self.assertEqual(await expand_currency("$1000", "*"), "one thousand dollars")
-        result = await expand_currency("$1000.50", "*")
+        self.assertEqual(await expand_currency()("$1000", "*"), "one thousand dollars")
+        result = await expand_currency()("$1000.50", "*")
         self.assertIn("one thousand dollars", result)
         self.assertIn("fifty cents", result)
 
     async def test_extra_fractional_digits_not_leaked(self):
         # Regression: a fraction with 3+ digits must be fully consumed by the match,
         # read to cent precision, with no stray digit glued onto the subunit word.
-        result = await expand_currency("The item costs $5.500 today", "*")
+        result = await expand_currency()("The item costs $5.500 today", "*")
         self.assertEqual(result, "The item costs five dollars and fifty cents today")
         self.assertNotIn("cents0", result)
         # Sub-cent precision is dropped (read like a 2-digit amount), not spoken.
-        self.assertEqual(await expand_currency("$3.567", "*"), "three dollars and fifty-six cents")
-        self.assertEqual(await expand_currency("£1.999", "*"), "one pound and ninety-nine pence")
+        self.assertEqual(
+            await expand_currency()("$3.567", "*"), "three dollars and fifty-six cents"
+        )
+        self.assertEqual(await expand_currency()("£1.999", "*"), "one pound and ninety-nine pence")
 
     async def test_sub_cent_amount_not_read_as_zero(self):
         # A price under one cent has no whole cents, so it is read digit by digit
         # rather than as "zero dollars". Per-minute and per-token rates look like this.
         self.assertEqual(
-            await expand_currency("Calls are $0.0085 per minute", "*"),
+            await expand_currency()("Calls are $0.0085 per minute", "*"),
             "Calls are zero point zero zero eight five dollars per minute",
         )
-        self.assertEqual(await expand_currency("$0.005", "*"), "zero point zero zero five dollars")
-        self.assertEqual(await expand_currency("€0.001", "*"), "zero point zero zero one euros")
+        self.assertEqual(
+            await expand_currency()("$0.005", "*"), "zero point zero zero five dollars"
+        )
+        self.assertEqual(await expand_currency()("€0.001", "*"), "zero point zero zero one euros")
         # An amount of a cent or more keeps the cent reading, and zero stays zero.
-        self.assertEqual(await expand_currency("$0.015", "*"), "zero dollars and one cent")
-        self.assertEqual(await expand_currency("$0.000", "*"), "zero dollars")
+        self.assertEqual(await expand_currency()("$0.015", "*"), "zero dollars and one cent")
+        self.assertEqual(await expand_currency()("$0.000", "*"), "zero dollars")
         # Longer fractions and trailing zeros follow the scaled-amount reading.
         self.assertEqual(
-            await expand_currency("$0.00849", "*"), "zero point zero zero eight four nine dollars"
+            await expand_currency()("$0.00849", "*"), "zero point zero zero eight four nine dollars"
         )
-        self.assertEqual(await expand_currency("$0.0050", "*"), "zero point zero zero five dollars")
+        self.assertEqual(
+            await expand_currency()("$0.0050", "*"), "zero point zero zero five dollars"
+        )
         # The same holds with a whole part: the sub-cent remainder is not dropped.
-        self.assertEqual(await expand_currency("$1.005", "*"), "one point zero zero five dollars")
+        self.assertEqual(await expand_currency()("$1.005", "*"), "one point zero zero five dollars")
 
     async def test_scaled_amount_drops_trailing_zeros(self):
         # "$2.50 million" is two and a half million, so the zero is not read out.
         self.assertEqual(
-            await expand_currency("We raised $2.50 million", "*"),
+            await expand_currency()("We raised $2.50 million", "*"),
             "We raised two point five million dollars",
         )
         self.assertEqual(
-            await expand_currency("$1.50 billion", "*"), "one point five billion dollars"
+            await expand_currency()("$1.50 billion", "*"), "one point five billion dollars"
         )
-        self.assertEqual(await expand_currency("$1.0 million", "*"), "one million dollars")
+        self.assertEqual(await expand_currency()("$1.0 million", "*"), "one million dollars")
         # A zero inside the fraction is content and stays read.
         self.assertEqual(
-            await expand_currency("$2.05 million", "*"), "two point zero five million dollars"
+            await expand_currency()("$2.05 million", "*"), "two point zero five million dollars"
         )
 
     async def test_abbreviated_scale_after_amount(self):
         # "$2.5m" used to read "two dollars and fifty centsm", and "$5m" was left
         # for expand_units to turn into "$5 meters" in the full formatter.
         self.assertEqual(
-            await expand_currency("They raised $2.5m", "*"),
+            await expand_currency()("They raised $2.5m", "*"),
             "They raised two point five million dollars",
         )
         self.assertEqual(
-            await expand_currency("a $1.5bn deal", "*"), "a one point five billion dollars deal"
+            await expand_currency()("a $1.5bn deal", "*"), "a one point five billion dollars deal"
         )
-        self.assertEqual(await expand_currency("$5m", "*"), "five million dollars")
-        self.assertEqual(await expand_currency("$500k", "*"), "five hundred thousand dollars")
-        self.assertEqual(await expand_currency("$3B", "*"), "three billion dollars")
-        self.assertEqual(await expand_currency("£3.5mn", "*"), "three point five million pounds")
-        self.assertEqual(await expand_currency("$1T", "*"), "one trillion dollars")
+        self.assertEqual(await expand_currency()("$5m", "*"), "five million dollars")
+        self.assertEqual(await expand_currency()("$500k", "*"), "five hundred thousand dollars")
+        self.assertEqual(await expand_currency()("$3B", "*"), "three billion dollars")
+        self.assertEqual(await expand_currency()("£3.5mn", "*"), "three point five million pounds")
+        self.assertEqual(await expand_currency()("$1T", "*"), "one trillion dollars")
         self.assertEqual(
             await VoiceFormatter()("raised $5m last year", "*"),
             "raised five million dollars last year",
@@ -1022,45 +1043,45 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_amount_followed_by_other_letters_is_left_alone(self):
         # An unrecognised suffix is not a scale, and the amount is not read as cents.
-        self.assertEqual(await expand_currency("$1.5x", "*"), "$1.5x")
-        self.assertEqual(await expand_currency("$5mo", "*"), "$5mo")
+        self.assertEqual(await expand_currency()("$1.5x", "*"), "$1.5x")
+        self.assertEqual(await expand_currency()("$5mo", "*"), "$5mo")
 
     async def test_currency_code_stays_apart_from_the_amount(self):
         # "US$5" used to expand to "USfive dollars".
-        self.assertEqual(await expand_currency("US$5", "*"), "US five dollars")
-        self.assertEqual(await expand_currency("CAD$10", "*"), "CAD ten dollars")
+        self.assertEqual(await expand_currency()("US$5", "*"), "US five dollars")
+        self.assertEqual(await expand_currency()("CAD$10", "*"), "CAD ten dollars")
         # A symbol with no code before it is unchanged.
-        self.assertEqual(await expand_currency(" pay $5", "*"), " pay five dollars")
+        self.assertEqual(await expand_currency()(" pay $5", "*"), " pay five dollars")
 
     async def test_scale_word_after_amount(self):
         # "$2.5 billion" is two and a half billion dollars, not two dollars and
         # fifty cents followed by a stray "billion".
         self.assertEqual(
-            await expand_currency("Revenue hit $2.5 billion last year", "*"),
+            await expand_currency()("Revenue hit $2.5 billion last year", "*"),
             "Revenue hit two point five billion dollars last year",
         )
         self.assertEqual(
-            await expand_currency("We raised $5 million", "*"), "We raised five million dollars"
+            await expand_currency()("We raised $5 million", "*"), "We raised five million dollars"
         )
-        self.assertEqual(await expand_currency("$1 million", "*"), "one million dollars")
+        self.assertEqual(await expand_currency()("$1 million", "*"), "one million dollars")
         self.assertEqual(
-            await expand_currency("€3.25 Trillion", "*"), "three point two five trillion euros"
+            await expand_currency()("€3.25 Trillion", "*"), "three point two five trillion euros"
         )
-        self.assertEqual(await expand_currency("¥40 thousand", "*"), "forty thousand yen")
+        self.assertEqual(await expand_currency()("¥40 thousand", "*"), "forty thousand yen")
 
     async def test_leading_minus_is_read_as_minus(self):
         # "-$5" used to expand to "-five dollars", leaving a bare hyphen that
         # TTS often skips or reads as "dash". A Unicode minus is the same.
-        self.assertEqual(await expand_currency("-$5", "*"), "minus five dollars")
+        self.assertEqual(await expand_currency()("-$5", "*"), "minus five dollars")
         self.assertEqual(
-            await expand_currency("Your balance is -$2.50", "*"),
+            await expand_currency()("Your balance is -$2.50", "*"),
             "Your balance is minus two dollars and fifty cents",
         )
-        self.assertEqual(await expand_currency("−€3", "*"), "minus three euros")
-        self.assertEqual(await expand_currency("(-$5)", "*"), "(minus five dollars)")
+        self.assertEqual(await expand_currency()("−€3", "*"), "minus three euros")
+        self.assertEqual(await expand_currency()("(-$5)", "*"), "(minus five dollars)")
         # A spaced hyphen is a dash separator, not a minus sign.
         self.assertEqual(
-            await expand_currency("Latte - $4.50", "*"), "Latte - four dollars and fifty cents"
+            await expand_currency()("Latte - $4.50", "*"), "Latte - four dollars and fifty cents"
         )
         self.assertEqual(
             await VoiceFormatter()("charged -$5 last month", "*"),
@@ -1071,72 +1092,72 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         # Rupee amounts are usually written with lakh/crore grouping (two-digit
         # groups before the last three digits); the whole amount must be read.
         self.assertEqual(
-            await expand_currency("The premium is ₹1,00,000 per year", "*"),
+            await expand_currency()("The premium is ₹1,00,000 per year", "*"),
             "The premium is one hundred thousand rupees per year",
         )
         self.assertEqual(
-            await expand_currency("₹2,50,000.50", "*"),
+            await expand_currency()("₹2,50,000.50", "*"),
             "two hundred and fifty thousand rupees and fifty paise",
         )
         self.assertEqual(
-            await expand_currency("₹1,23,45,678", "*"),
+            await expand_currency()("₹1,23,45,678", "*"),
             "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight rupees",
         )
 
     async def test_thousands_grouping_unchanged(self):
         self.assertEqual(
-            await expand_currency("$1,234,567", "*"),
+            await expand_currency()("$1,234,567", "*"),
             "one million, two hundred and thirty-four thousand, five hundred and sixty-seven dollars",
         )
 
     async def test_indian_digit_grouping_with_scale_word(self):
         self.assertEqual(
-            await expand_currency("₹12,34,567m", "*"),
+            await expand_currency()("₹12,34,567m", "*"),
             "one million, two hundred and thirty-four thousand, five hundred and sixty-seven million rupees",
         )
 
     async def test_indian_scale_words(self):
         # Lakh and crore scale the amount the way thousand/million/billion do;
         # left unread they are glued after the unit ("two rupees crore").
-        self.assertEqual(await expand_currency("₹2 crore", "*"), "two crore rupees")
-        self.assertEqual(await expand_currency("₹1.5 crore", "*"), "one point five crore rupees")
-        self.assertEqual(await expand_currency("₹5 lakh", "*"), "five lakh rupees")
-        self.assertEqual(await expand_currency("₹2.5 lakh", "*"), "two point five lakh rupees")
+        self.assertEqual(await expand_currency()("₹2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency()("₹1.5 crore", "*"), "one point five crore rupees")
+        self.assertEqual(await expand_currency()("₹5 lakh", "*"), "five lakh rupees")
+        self.assertEqual(await expand_currency()("₹2.5 lakh", "*"), "two point five lakh rupees")
 
     async def test_indian_scale_words_are_spoken_singular(self):
         # Indian English says "five lakh rupees", never "five lakhs rupees".
-        self.assertEqual(await expand_currency("₹5 lakhs", "*"), "five lakh rupees")
-        self.assertEqual(await expand_currency("₹2 crores", "*"), "two crore rupees")
-        self.assertEqual(await expand_currency("₹2.5 lac", "*"), "two point five lakh rupees")
+        self.assertEqual(await expand_currency()("₹5 lakhs", "*"), "five lakh rupees")
+        self.assertEqual(await expand_currency()("₹2 crores", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency()("₹2.5 lac", "*"), "two point five lakh rupees")
 
     async def test_indian_scale_abbreviation(self):
-        self.assertEqual(await expand_currency("₹1.5cr", "*"), "one point five crore rupees")
+        self.assertEqual(await expand_currency()("₹1.5cr", "*"), "one point five crore rupees")
 
     async def test_stacked_scale_words(self):
         # Large Indian amounts stack scales: a lakh crore is 10^12.
         self.assertEqual(
-            await expand_currency("₹1.5 lakh crore", "*"), "one point five lakh crore rupees"
+            await expand_currency()("₹1.5 lakh crore", "*"), "one point five lakh crore rupees"
         )
         self.assertEqual(
-            await expand_currency("₹45 lakh crores", "*"), "forty-five lakh crore rupees"
+            await expand_currency()("₹45 lakh crores", "*"), "forty-five lakh crore rupees"
         )
         self.assertEqual(
-            await expand_currency("₹5 lakh crorepati", "*"), "five lakh rupees crorepati"
+            await expand_currency()("₹5 lakh crorepati", "*"), "five lakh rupees crorepati"
         )
 
     async def test_scale_word_with_lookalike_letters(self):
         # IGNORECASE matches "ſ" as "s": the word is a scale the table doesn't name.
-        self.assertEqual(await expand_currency("$5 thouſand", "*"), "five thouſand dollars")
+        self.assertEqual(await expand_currency()("$5 thouſand", "*"), "five thouſand dollars")
 
     async def test_indian_scale_word_in_a_sentence(self):
         self.assertEqual(
-            await expand_currency("The flat costs ₹1.5 crore in Pune.", "*"),
+            await expand_currency()("The flat costs ₹1.5 crore in Pune.", "*"),
             "The flat costs one point five crore rupees in Pune.",
         )
 
     async def test_scale_word_must_be_a_word(self):
         # A word that merely starts with a scale name is not a scale.
-        self.assertEqual(await expand_currency("₹5 lakeside", "*"), "five rupees lakeside")
+        self.assertEqual(await expand_currency()("₹5 lakeside", "*"), "five rupees lakeside")
 
     async def test_amount_without_leading_zero(self):
         # "$.99" is "$0.99": it is read like any other amount, not left as written.
@@ -1151,23 +1172,23 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(await expand_currency(text, "*"), expected)
+                self.assertEqual(await expand_currency()(text, "*"), expected)
 
     async def test_range(self):
-        self.assertEqual(await expand_currency("$10-$20", "*"), "ten dollars to twenty dollars")
-        self.assertEqual(await expand_currency("€5–€8", "*"), "five euros to eight euros")
+        self.assertEqual(await expand_currency()("$10-$20", "*"), "ten dollars to twenty dollars")
+        self.assertEqual(await expand_currency()("€5–€8", "*"), "five euros to eight euros")
         self.assertEqual(
-            await expand_currency("$150 - $200 a night", "*"),
+            await expand_currency()("$150 - $200 a night", "*"),
             "one hundred and fifty dollars to two hundred dollars a night",
         )
-        self.assertEqual(await expand_currency("$10 -$5", "*"), "ten dollars minus five dollars")
-        self.assertEqual(await expand_currency("$10–$20", "*"), "ten dollars to twenty dollars")
+        self.assertEqual(await expand_currency()("$10 -$5", "*"), "ten dollars minus five dollars")
+        self.assertEqual(await expand_currency()("$10–$20", "*"), "ten dollars to twenty dollars")
         self.assertEqual(
-            await expand_currency("$10k-$20k", "*"),
+            await expand_currency()("$10k-$20k", "*"),
             "ten thousand dollars to twenty thousand dollars",
         )
         self.assertEqual(
-            await expand_currency("₹1,00,000-₹2,00,000", "*"),
+            await expand_currency()("₹1,00,000-₹2,00,000", "*"),
             "one hundred thousand rupees to two hundred thousand rupees",
         )
         self.assertEqual(
@@ -1198,7 +1219,7 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
-                self.assertEqual(await expand_currency(text, "*"), expected)
+                self.assertEqual(await expand_currency()(text, "*"), expected)
         self.assertEqual(
             await VoiceFormatter()("It costs $10-20 a month", "*"),
             "It costs ten dollars to twenty dollars a month",
@@ -1206,14 +1227,16 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_currency_codes(self):
         # "Rs" is how Indian amounts are written when no symbol is available.
-        self.assertEqual(await expand_currency("Rs 500", "*"), "five hundred rupees")
-        self.assertEqual(await expand_currency("Rs. 500", "*"), "five hundred rupees")
-        self.assertEqual(await expand_currency("Rs.500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency()("Rs 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency()("Rs. 500", "*"), "five hundred rupees")
+        self.assertEqual(await expand_currency()("Rs.500", "*"), "five hundred rupees")
 
     async def test_currency_code_scales_and_subunits(self):
-        self.assertEqual(await expand_currency("Rs 2 crore", "*"), "two crore rupees")
-        self.assertEqual(await expand_currency("Rs 2.5 lakh", "*"), "two point five lakh rupees")
-        self.assertEqual(await expand_currency("Rs 42.50", "*"), "forty-two rupees and fifty paise")
+        self.assertEqual(await expand_currency()("Rs 2 crore", "*"), "two crore rupees")
+        self.assertEqual(await expand_currency()("Rs 2.5 lakh", "*"), "two point five lakh rupees")
+        self.assertEqual(
+            await expand_currency()("Rs 42.50", "*"), "forty-two rupees and fifty paise"
+        )
 
     async def test_currency_code_must_start_a_word(self):
         # A code is case-sensitive and must not start inside a word: "RS232 port",
@@ -1227,16 +1250,16 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "rs 500",
         ):
             with self.subTest(text=text):
-                self.assertEqual(await expand_currency(text, "*"), text)
+                self.assertEqual(await expand_currency()(text, "*"), text)
 
     async def test_currency_code_range_and_minus(self):
-        self.assertEqual(await expand_currency("Rs 10-Rs 20", "*"), "ten rupees to twenty rupees")
-        self.assertEqual(await expand_currency("-Rs 5", "*"), "minus five rupees")
-        self.assertEqual(await expand_currency("-Rs 500", "*"), "minus five hundred rupees")
+        self.assertEqual(await expand_currency()("Rs 10-Rs 20", "*"), "ten rupees to twenty rupees")
+        self.assertEqual(await expand_currency()("-Rs 5", "*"), "minus five rupees")
+        self.assertEqual(await expand_currency()("-Rs 500", "*"), "minus five hundred rupees")
         # A code that only starts a word ("-Rsvp") or the wrong case ("-RS") is not a
         # negative amount.
-        self.assertEqual(await expand_currency("-Rsvp now", "*"), "-Rsvp now")
-        self.assertEqual(await expand_currency("-RS 500", "*"), "-RS 500")
+        self.assertEqual(await expand_currency()("-Rsvp now", "*"), "-Rsvp now")
+        self.assertEqual(await expand_currency()("-RS 500", "*"), "-RS 500")
 
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
