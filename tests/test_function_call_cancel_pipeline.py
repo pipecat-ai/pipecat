@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     StartFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frame_processor import FrameDirection
@@ -156,7 +157,9 @@ class TestFunctionCallCancelPipeline(unittest.IsolatedAsyncioTestCase):
             aggregator.arrivals, [FunctionCallCancelFrame, FunctionCallInProgressFrame]
         )
         assert not aggregator.has_function_calls_in_progress
-        self.assertEqual(_tool_results(context), {"call_1": "CANCELLED"})
+        self.assertEqual(
+            _tool_results(context), {"call_1": async_tool_messages.CANCELLED_CALL_RESULT}
+        )
 
     async def test_timeout_during_the_speech_before_a_call_is_recorded(self):
         """A call that times out while the speech before it plays is recorded as cancelled.
@@ -182,7 +185,9 @@ class TestFunctionCallCancelPipeline(unittest.IsolatedAsyncioTestCase):
             aggregator.arrivals, [FunctionCallCancelFrame, FunctionCallInProgressFrame]
         )
         assert not aggregator.has_function_calls_in_progress
-        self.assertEqual(_tool_results(context), {"call_1": "CANCELLED"})
+        self.assertEqual(
+            _tool_results(context), {"call_1": async_tool_messages.CANCELLED_CALL_RESULT}
+        )
 
     async def test_interruption_keeps_the_result_of_a_call_still_cleaning_up(self):
         """A call that already replied keeps its result when the user interrupts.

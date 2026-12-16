@@ -1254,7 +1254,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         self, tool: Tool, frame: FunctionCallResultFrame | FunctionCallCancelFrame, *, final: bool
     ) -> str:
         if isinstance(frame, FunctionCallCancelFrame):
-            return "CANCELLED"
+            return async_tool_messages.cancelled_call_result(frame.result)
         result = (
             json.dumps(frame.result, ensure_ascii=False)
             if frame.result is not None
@@ -1271,7 +1271,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         self, tool: Tool, frame: FunctionCallResultFrame | FunctionCallCancelFrame
     ) -> str:
         call_id = tool.event.call.call_id
-        if isinstance(frame, FunctionCallCancelFrame):
+        if isinstance(frame, FunctionCallCancelFrame) and frame.result is None:
             message = async_tool_messages.build_cancelled_message(call_id)
         else:
             output = self._tool_output(tool, frame, final=True)
