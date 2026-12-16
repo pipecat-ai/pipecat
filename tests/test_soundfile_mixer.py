@@ -37,10 +37,11 @@ async def _started_mixer(sound_files, default_sound, **kwargs):
 async def test_start_loads_files_matching_sample_rate(tmp_path):
     path = _write_wav(tmp_path / "a.wav", [1, 2, 3])
 
-    mixer = await _started_mixer({"a": path}, "a")
+    mixer = await _started_mixer({"a": path}, "a", volume=1.0)
 
-    assert list(mixer._sounds) == ["a"]
-    assert mixer._sounds["a"].tolist() == [1, 2, 3]
+    mixed = await mixer.mix(_pcm([0, 0, 0]))
+
+    assert _samples(mixed).tolist() == [1, 2, 3]
 
 
 @pytest.mark.asyncio
@@ -49,7 +50,6 @@ async def test_start_skips_file_with_wrong_sample_rate(tmp_path):
 
     mixer = await _started_mixer({"a": path}, "a")
 
-    assert mixer._sounds == {}
     # With nothing loaded, mixing passes the input through untouched.
     audio = _pcm([10, 20, 30])
     assert await mixer.mix(audio) == audio
@@ -59,7 +59,6 @@ async def test_start_skips_file_with_wrong_sample_rate(tmp_path):
 async def test_start_ignores_missing_file(tmp_path):
     mixer = await _started_mixer({"a": str(tmp_path / "missing.wav")}, "a")
 
-    assert mixer._sounds == {}
     # With nothing loaded, mixing passes the input through untouched.
     audio = _pcm([10, 20, 30])
     assert await mixer.mix(audio) == audio

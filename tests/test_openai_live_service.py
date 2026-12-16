@@ -1356,7 +1356,8 @@ async def test_a_backend_error_ends_the_delegation_and_starts_the_next(monkeypat
     assert append["delegation_id"] == "item_d1"
     assert "could not be completed" in append["content"]
     service.push_error.assert_awaited_once()
-    assert len(session.requests) == 2
+    # Nothing was said, so each request is the instruction alone.
+    assert session.requests == [_REPORT_LINE, _REPORT_LINE]
     assert service._current_delegation is not None
     assert service._current_delegation.id == "item_d2"
 
