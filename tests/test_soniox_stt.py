@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from websockets.exceptions import ConnectionClosedError
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
@@ -53,8 +54,9 @@ from tests.frame_processor_helpers import frame_processor_setup
 
 
 class _FakeWebsocket:
-    def __init__(self, messages, *, state=State.OPEN, send_side_effect=None):
+    def __init__(self, messages, *, state=State.OPEN, send_side_effect=None, close_error=None):
         self._messages = messages
+        self._close_error = close_error
         self.state = state
         self.closed = False
         self.send = AsyncMock(side_effect=send_side_effect)
@@ -70,6 +72,8 @@ class _FakeWebsocket:
     async def _iter_messages(self):
         for message in self._messages:
             yield message
+        if self._close_error:
+            raise self._close_error
 
 
 @pytest.mark.asyncio
@@ -617,6 +621,39 @@ async def test_soniox_turn_detection_error_closes_open_turn(monkeypatch):
         ("broadcast", ProposedUserStoppedSpeakingFrame),
         ("error", None),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_error", [ConnectionClosedError(None, None), None])
+async def test_connection_drop_sends_final_tokens_and_closes_turn(monkeypatch, close_error):
+    """Final tokens waiting for an endpoint are sent when the connection drops."""
+    events = []
+    service = _instrumented_service(monkeypatch, events, vad_force_turn_endpoint=False)
+    transcripts = []
+
+    async def fake_push_frame(frame, direction=None):
+        events.append(("push", type(frame)))
+        if isinstance(frame, TranscriptionFrame):
+            transcripts.append(frame.text)
+
+    monkeypatch.setattr(service, "push_frame", fake_push_frame)
+    monkeypatch.setattr(service, "emit_stt_usage_metrics", AsyncMock())
+
+    messages = [json.dumps({"tokens": [{"text": "Book a table", "is_final": True}]})]
+    service._websocket = _FakeWebsocket(messages, close_error=close_error)
+
+    if close_error:
+        with pytest.raises(ConnectionClosedError):
+            await service._receive_messages()
+    else:
+        await service._receive_messages()
+
+    assert transcripts == ["Book a table"]
+    assert events[-2:] == [
+        ("push", TranscriptionFrame),
+        ("broadcast", ProposedUserStoppedSpeakingFrame),
+    ]
+    assert service._user_turn_open is False
 
 
 @pytest.mark.asyncio
