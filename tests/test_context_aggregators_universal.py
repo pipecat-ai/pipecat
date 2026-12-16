@@ -2615,6 +2615,29 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
 
+    async def test_group_runs_inference_when_reply_closes_before_last_call(self):
+        """Closing the reply that made the calls keeps the run owed to them."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+        _, up_frames = await run_test(
+            aggregator,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Let me check."),
+                *self._parallel_calls("get_weather", "save_lead"),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="get_weather",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                LLMFullResponseEndFrame(),
+                FunctionCallResultFrame(
+                    function_name="save_lead", tool_call_id="save_lead", arguments={}, result=None
+                ),
+            ],
+        )
+        self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
+
     async def test_group_without_results_does_not_run_inference(self):
         aggregator = LLMAssistantAggregator(LLMContext())
         await run_test(
