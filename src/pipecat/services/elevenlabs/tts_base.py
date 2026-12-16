@@ -739,8 +739,8 @@ class ElevenLabsTTSBase(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
         if self._websocket:
             self._create_keepalive_task(interval=10)
@@ -888,9 +888,6 @@ class ElevenLabsTTSBase(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             if self._websocket is None:
                 logger.warning(f"{self}: websocket unavailable after reconnect, skipping TTS")
                 yield ErrorFrame(error="websocket unavailable")

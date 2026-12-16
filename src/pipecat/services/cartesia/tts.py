@@ -652,8 +652,8 @@ class CartesiaTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -841,9 +841,6 @@ class CartesiaTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             msg = self._build_msg(text=text, context_id=context_id)
 
             try:

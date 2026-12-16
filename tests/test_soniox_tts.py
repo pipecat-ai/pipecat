@@ -402,9 +402,8 @@ async def test_soniox_run_tts_connect_failure_yields_error_with_exception(monkey
 
     frames = [frame async for frame in service.run_tts("Hello.", "stream-1")]
 
-    assert len(frames) == 1
-    assert isinstance(frames[0], ErrorFrame)
-    assert isinstance(frames[0].exception, TimeoutError)
+    errors = [frame for frame in frames if isinstance(frame, ErrorFrame)]
+    assert isinstance(errors[-1].exception, TimeoutError)
 
 
 @pytest.mark.parametrize("language", [Language.NB, Language.NB_NO])

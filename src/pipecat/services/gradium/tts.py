@@ -383,10 +383,6 @@ class GradiumTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                self._websocket = None
-                await self._connect()
-
             try:
                 ws = self._get_websocket()
                 if context_id not in self._setup_context_ids:

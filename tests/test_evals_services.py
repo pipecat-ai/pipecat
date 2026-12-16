@@ -180,6 +180,9 @@ class _CountingTTS:
         self.sample_rate = sample_rate
         self.calls = 0
 
+    async def _prepare_to_speak(self):
+        pass
+
     async def run_tts(self, text, context_id):
         from pipecat.frames.frames import TTSAudioRawFrame
 

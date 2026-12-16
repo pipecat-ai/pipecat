@@ -222,10 +222,15 @@ class BlandTTSService(WebsocketTTSService):
     async def _connect(self):
         await super()._connect()
 
+        # Bland ends a session after 60s without a client message, which a
+        # conversational gap reaches easily. The socket it closed is settled
+        # before a new one replaces it.
+        if self._websocket and self._websocket.state is not State.OPEN:
+            await self._close_socket()
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -294,9 +299,9 @@ class BlandTTSService(WebsocketTTSService):
     async def _close_socket(self):
         """Settle and close the socket.
 
-        Split from ``_disconnect_websocket`` so ``run_tts`` can replace a socket
-        Bland closed while idle without stopping the metrics of the turn it is
-        about to send.
+        Split from ``_disconnect_websocket`` so ``_connect`` can replace a socket
+        Bland closed while idle without stopping the metrics of the turn about
+        to be sent.
         """
         websocket = self._websocket
         try:
@@ -452,17 +457,6 @@ class BlandTTSService(WebsocketTTSService):
             Frame: Nothing directly; audio arrives on the receive task.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                # Bland ends a session after 60s without a client message, which a
-                # conversational gap reaches easily. The receive task has finished
-                # but is still set after a server close, so it has to be cleared or
-                # `_connect()` will not restart it.
-                if self._receive_task:
-                    await self.cancel_task(self._receive_task)
-                    self._receive_task = None
-                await self._close_socket()
-                await self._connect()
-
             await self._get_websocket().send(
                 json.dumps({"type": "speak", "context_id": context_id, "text": text})
             )

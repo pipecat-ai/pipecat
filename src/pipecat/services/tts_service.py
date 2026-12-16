@@ -2510,6 +2510,7 @@ class WebsocketTTSService(TTSService, WebsocketService):
         TTSService.__init__(self, **kwargs)
         WebsocketService.__init__(self, reconnect_on_error=reconnect_on_error, **kwargs)
         self._keepalive_task: asyncio.Task | None = None
+        self._receive_task: asyncio.Task | None = None
 
     @property
     def supports_processing_metrics(self) -> bool:
@@ -2571,12 +2572,29 @@ class WebsocketTTSService(TTSService, WebsocketService):
         # A dropped connection is the receive loop's to reopen, and reopening
         # it closes the audio contexts open at the time.
         await self._wait_for_receive_loop_reconnect()
+        # With no receive loop to reopen it, the text connects. While failed
+        # handshakes hold back another, it goes unsent without one.
+        if self._connection_open() or not self.is_usable or self._connect_held_back:
+            return
+        await self._connect()
 
-    async def _connect(self):
-        # run_tts connects on demand. A second connection would replace the
-        # receive loop's, or be replaced by it.
-        await self._wait_for_receive_loop_reconnect()
-        await super()._connect()
+    def _connection_open(self) -> bool:
+        """Whether the connection is open to send text on.
+
+        Returns:
+            True if the websocket is open. A service that talks to its provider
+            through something else overrides this.
+        """
+        return self._websocket is not None and self._websocket.state is State.OPEN
+
+    def _start_receive_task(self):
+        """Start the receive loop, unless one is already running.
+
+        A loop that ended, after giving up reconnecting or after the server
+        closed the connection, is replaced, so the new connection is read.
+        """
+        if not self._receive_task or self._receive_task.done():
+            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
     async def _disconnect(self):
         # Subclasses call super()._disconnect() first, so this runs before they

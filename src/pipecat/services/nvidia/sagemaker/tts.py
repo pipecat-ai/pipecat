@@ -319,11 +319,14 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
 
     # ── Connection management (WebsocketService abstract interface) ────────────
 
+    def _connection_open(self) -> bool:
+        return self._client is not None and self._client.is_active
+
     async def _connect(self):
         await super()._connect()
         await self._connect_websocket()
-        if self._client and self._client.is_active and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._connection_open():
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -494,12 +497,9 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
             return
 
         try:
-            if not self._client or not self._client.is_active:
-                await self._connect()
-
-                if not self._client or not self._client.is_active:
-                    yield ErrorFrame(error=f"{self} is not connected")
-                    return
+            if not self._connection_open():
+                yield ErrorFrame(error=f"{self} is not connected")
+                return
 
             await self._client.send_json({"type": "input_text.append", "text": text})
             await self._client.send_json({"type": "input_text.commit"})
