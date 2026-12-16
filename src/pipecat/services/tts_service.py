@@ -808,7 +808,7 @@ class TTSService(AIService):
             tts = CartesiaTTSService(
                 text_transforms=[
                     ("*", strip_markdown),
-                    ("*", expand_currency),
+                    ("*", expand_currency()),
                     ("*", pronounce),  # last, so nothing rewrites its markup
                 ],
             )
