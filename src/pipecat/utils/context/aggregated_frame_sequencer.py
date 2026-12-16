@@ -674,8 +674,8 @@ class AggregatedFrameSequencer:
             last_word_pts: PTS of the last received word frame, used as the PTS for
                 force-completed frames and forwarded to :meth:`flush`.
             emit_remaining: Whether to emit the remaining unspoken text. False when
-                the context produced no audio, so none of its text was spoken: the
-                slots are completed without emitting their text.
+                the context lacks audio or reports a synthesis error: the slots are
+                completed without emitting their remaining text.
 
         Returns:
             Combined list of TTSTextFrames (for incomplete spoken slots),
@@ -713,7 +713,7 @@ class AggregatedFrameSequencer:
                         raw_remaining = None
                     if remaining_text and not emit_remaining:
                         logger.warning(
-                            f"{self._name} context {context_id} produced no audio, "
+                            f"{self._name} context {context_id} cannot confirm remaining audio, "
                             f"dropping unspoken text {repr(remaining_text)}"
                         )
                     # A slot that is only tags, such as a sound, has LLM text and
