@@ -1002,24 +1002,46 @@ class BaseWorker(BaseObject, BusSubscriber):
     async def cancel_job_group(self, job_id: str, *, reason: str | None = None) -> None:
         """Cancel a running job group.
 
+        If a cancellation message cannot be sent, release the local waiter
+        and attempt the remaining workers before propagating the first send error.
+
         Args:
             job_id: The job identifier to cancel.
             reason: Optional human-readable reason for cancellation.
         """
         group = self._job_groups.pop(job_id, None)
-        if group:
-            # On the timeout path this runs on the timeout task itself, which is
-            # already on its last statement. Cancelling it here would abandon the
-            # rest of this method, leaving the group's waiter blocked forever.
+        if group is None:
+            return
+
+        first_error: Exception | None = None
+        try:
+            # On timeout this is the current task; it must finish sending.
             if group.timeout_task and group.timeout_task is not asyncio.current_task():
                 await self.cancel_task(group.timeout_task)
             for worker_name in group.worker_names:
-                await self.send_bus_message(
-                    BusJobCancelMessage(
-                        source=self.name, target=worker_name, job_id=job_id, reason=reason
+                try:
+                    await self.send_bus_message(
+                        BusJobCancelMessage(
+                            source=self.name, target=worker_name, job_id=job_id, reason=reason
+                        )
                     )
-                )
-            group.fail(reason)
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+                        group.fail(reason or f"could not send cancellation to {worker_name!r}")
+                    else:
+                        logger.warning(
+                            f"{self}: could not send cancellation for job {job_id} to {worker_name!r}: {exc}"
+                        )
+        except (Exception, asyncio.CancelledError):
+            # Cancellation of this task can interrupt timer cleanup or a send.
+            if not group.is_done:
+                group.fail(reason or "job group cancellation interrupted")
+            raise
+
+        if first_error is not None:
+            raise first_error
+        group.fail(reason)
 
     async def request_cancel_job_group(self, job_id: str, *, reason: str | None = None) -> bool:
         """Honor an externally requested cancellation, if the group allows it.
