@@ -6,6 +6,7 @@
 
 import asyncio
 import unittest
+from unittest.mock import patch
 
 from pipecat.bus import (
     AsyncQueueBus,
@@ -889,20 +890,38 @@ class TestJobContext(unittest.IsolatedAsyncioTestCase):
         parent = StubTask("parent")
         await setup_task(self.bus, self.registry, parent)
 
-        async def ready_late():
-            await asyncio.sleep(0.25)
-            await setup_task(self.bus, self.registry, StubTask("worker"))
-
-        readying = asyncio.create_task(ready_late())
+        # The loop's clock moves only when the test moves it, so the wait for the
+        # worker takes exactly as long as the test says.
         loop = asyncio.get_running_loop()
-        started = loop.time()
-        with self.assertRaises(JobError):
-            async with parent.job("worker", params=JobParams(timeout=0.3)):
-                pass
-        elapsed = loop.time() - started
-        await readying
+        now = loop.time()
 
-        self.assertLess(elapsed, 0.45)
+        async def run_pending():
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+        async def ask():
+            async with parent.job("worker", params=JobParams(timeout=1.0)):
+                pass
+
+        with patch.object(loop, "time", lambda: now):
+            asking = asyncio.create_task(ask())
+            await run_pending()
+
+            now += 0.6
+            await setup_task(self.bus, self.registry, StubTask("worker"))
+            await run_pending()
+
+            # 0.4 s of the timeout is left once the worker is ready.
+            now += 0.3
+            await run_pending()
+            self.assertFalse(asking.done())
+
+            now += 0.2
+            await run_pending()
+            self.assertTrue(asking.done())
+
+        with self.assertRaises(JobError):
+            await asking
 
     async def test_job_group_closed_when_its_request_is_cancelled_while_sending(self):
         """A requester cancelled while its request is being sent leaves no group open."""

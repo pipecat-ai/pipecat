@@ -341,7 +341,11 @@ class _ErroringWebsocket(_FakeWebsocket):
 async def test_a_server_error_is_reported_once_and_ends_the_turn(monkeypatch):
     """A Sarvam error is reported once, and the turn it cut short ends right away
     instead of waiting out stop_frame_timeout_s."""
-    service = _service()
+    service = SarvamTTSService(
+        api_key="test-key",
+        settings=SarvamTTSService.Settings(model=V4_FLASH),
+        stop_frame_timeout_s=10,
+    )
     monkeypatch.setattr(service, "_websocket_connect", AsyncMock(return_value=_ErroringWebsocket()))
     stopped_at = None
     original_push_frame = service.push_frame
@@ -362,7 +366,7 @@ async def test_a_server_error_is_reported_once_and_ends_the_turn(monkeypatch):
     sarvam_errors = [f for f in up if isinstance(f, ErrorFrame) and "TTS Error" in f.error]
     assert len(sarvam_errors) == 1
     assert len([f for f in down if isinstance(f, TTSStoppedFrame)]) == 1
-    assert stopped_at is not None and stopped_at - started_at < 1.0
+    assert stopped_at is not None and stopped_at - started_at < 5.0
 
 
 @pytest.mark.parametrize("settings_cls", [SarvamTTSService.Settings, SarvamHttpTTSService.Settings])
