@@ -33,8 +33,6 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
-    OutputTransportMessageFrame,
-    OutputTransportMessageUrgentFrame,
     StartFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -272,17 +270,15 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
                 if not self._params.serializer:
                     continue
 
-                frame = await self._params.serializer.deserialize(message)
-
-                if not frame:
-                    continue
-
-                if isinstance(frame, InputAudioRawFrame):
-                    await self.push_audio_frame(frame)
-                elif isinstance(frame, InputTransportMessageFrame):
-                    await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-                else:
-                    await self.push_frame(frame)
+                for frame in await self._params.serializer.deserialize(message):
+                    if isinstance(frame, InputAudioRawFrame):
+                        await self.push_audio_frame(frame)
+                    elif isinstance(frame, InputTransportMessageFrame):
+                        await self.broadcast_frame(
+                            InputTransportMessageFrame, message=frame.message
+                        )
+                    else:
+                        await self.push_frame(frame)
         except websockets.ConnectionClosed:
             # The client closed the connection (clean or abrupt). Normal end of a
             # session, not an error.
@@ -437,18 +433,11 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
             await self._send_frame(frame)
             self._next_send_time = 0
 
-    async def _send_message(
-        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ):
-        """Send a transport message frame to the client.
-
-        Args:
-            frame: The transport message frame to send.
-        """
-        await self._send_frame(frame)
-
     async def write_frame(self, frame: Frame) -> bool:
-        """Write audio frames and transport messages to the WebSocket client.
+        """Write a frame to the WebSocket client through the serializer.
+
+        Audio is paced as if played by an audio device; any other frame is
+        handed to the serializer as it arrives.
 
         Args:
             frame: The frame to write.
@@ -456,12 +445,10 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         Returns:
             Whether the transport took the frame.
         """
-        written = False
         if isinstance(frame, OutputAudioRawFrame):
             written = await self._write_audio_frame(frame)
-        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
-            await self._send_message(frame)
-            written = True
+        else:
+            written = await self._send_frame(frame)
         return written
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
@@ -509,9 +496,9 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            payload = await self._params.serializer.serialize(frame)
-            if payload and self._websocket:
-                await self._websocket.send(payload)
+            for payload in await self._params.serializer.serialize(frame):
+                if self._websocket:
+                    await self._websocket.send(payload)
         except websockets.ConnectionClosed:
             # The client went away mid-send (a normal race on disconnect, e.g.
             # while still streaming TTS audio). Not an error.
@@ -525,6 +512,8 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
     async def _write_audio_sleep(self):
         """Simulate audio device timing by sleeping between audio chunks."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)

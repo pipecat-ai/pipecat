@@ -910,7 +910,7 @@ name = "build"
 version = "1.4.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "os_name == 'nt' and sys_platform != 'darwin'" },
+    { name = "colorama", marker = "os_name == 'nt'" },
     { name = "packaging" },
     { name = "pyproject-hooks" },
 ]
@@ -1825,22 +1825,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/4e/a2/dc08c667e7e51cb035ffab38ae98d7d0f249092591130db4f67dc26b0021/decorator-5.3.2.tar.gz", hash = "sha256:d9883f1b8259e3bfc42565d0bc6fdc760012008552aa449f75efd2d48319b82b", size = 62733, upload-time = "2026-11-21T05:12:51.05Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c0/bb/03ad4489fe19a410fe0065bbfb5424d28455eac9115e9cee7a56b6b1ec37/decorator-5.3.2-py3-none-any.whl", hash = "sha256:d3fb2a434ac31e231d14175ecbda823d83f26b7e45270cd7cd4d0350264b79e2", size = 11830, upload-time = "2026-11-21T05:12:50.003Z" },
-]
-
-[[package]]
-name = "deepgram-sdk"
-version = "7.21.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "httpx" },
-    { name = "pydantic" },
-    { name = "pydantic-core" },
-    { name = "typing-extensions" },
-    { name = "websockets" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d8/f8/8ceb5c6ed61318ac06c933e0aa3bf9ed7aaaf146c7ba7036e97197685a1d/deepgram_sdk-7.21.0.tar.gz", hash = "sha256:ba28d12c5cc2d7ee88be86815ab28ce351eaa2f116d1fe47b1feb5747f7dbbc7", size = 269507, upload-time = "2026-12-02T10:24:54.906Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/51/64edff0b242c698ee09eb3875f65b0a60235db4fbb202f52b4d088c53a49/deepgram_sdk-7.21.0-py3-none-any.whl", hash = "sha256:3061faba884bc2f3b91d5a0d341d41d3d7fe8ec3f6076dc2faa11ddae4a2e329", size = 691147, upload-time = "2026-12-02T10:24:53.53Z" },
 ]
 
 [[package]]
@@ -6166,9 +6150,6 @@ cloudflare = [
 daily = [
     { name = "daily-python" },
 ]
-deepgram = [
-    { name = "deepgram-sdk" },
-]
 evals = [
     { name = "jinja2" },
     { name = "kokoro-onnx" },
@@ -6271,6 +6252,7 @@ moq = [
     { name = "moq-rs" },
 ]
 nvidia = [
+    { name = "httpx", extra = ["http2"] },
     { name = "nvidia-riva-client" },
     { name = "protobuf" },
 ]
@@ -6418,7 +6400,6 @@ requires-dist = [
     { name = "coremltools", marker = "extra == 'local-smart-turn'", specifier = ">=8.0" },
     { name = "cryptography", marker = "extra == 'moq'", specifier = ">=45.0.0" },
     { name = "daily-python", marker = "extra == 'daily'", specifier = ">=0.36.0,<1" },
-    { name = "deepgram-sdk", marker = "extra == 'deepgram'", specifier = ">=6.1.1,<8" },
     { name = "docstring-parser", specifier = ">=0.16,<1" },
     { name = "einops", marker = "extra == 'moondream'", specifier = ">=0.8.0,<1" },
     { name = "fastapi", marker = "extra == 'runner'", specifier = ">=0.115.6,<1" },
@@ -6432,6 +6413,7 @@ requires-dist = [
     { name = "httpx", extras = ["http2"], marker = "extra == 'cloudflare'", specifier = ">=0.27,<1" },
     { name = "httpx", extras = ["http2"], marker = "extra == 'google'", specifier = ">=0.27,<1" },
     { name = "httpx", extras = ["http2"], marker = "extra == 'hume'", specifier = ">=0.27,<1" },
+    { name = "httpx", extras = ["http2"], marker = "extra == 'nvidia'", specifier = ">=0.27,<1" },
     { name = "httpx", extras = ["http2"], marker = "extra == 'openai'", specifier = ">=0.27,<1" },
     { name = "httpx", extras = ["http2"], marker = "extra == 'typesafe'", specifier = ">=0.27,<1" },
     { name = "httpx", extras = ["http2"], marker = "extra == 'zoom-ai'", specifier = ">=0.27,<1" },

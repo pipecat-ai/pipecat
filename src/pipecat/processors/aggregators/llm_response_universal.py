@@ -173,6 +173,11 @@ class LLMUserAggregatorParams:
             progress (e.g. an asynchronous function call, or a task delegated
             to an `LLMWithBackend` backend), before the aggregator emits an
             `on_user_waiting` event. Set to 0 to disable waiting detection.
+        user_idle_on_client_connected: Whether the wait for the user also
+            starts when a client connects, so a user who stays quiet from the
+            start of a conversation that opens on their turn, such as a call
+            with no greeting, is reported idle. A bot that speaks first cancels
+            it.
         vad_analyzer: Voice Activity Detection analyzer instance. When None, a
             ``SileroVADAnalyzer`` runs while the active user turn strategies
             need VAD (see ``UserTurnStrategies.requires_vad``), as the
@@ -217,6 +222,7 @@ class LLMUserAggregatorParams:
     user_turn_stop_timeout: float = 5.0
     user_idle_timeout: float = 0
     user_waiting_timeout: float = 0
+    user_idle_on_client_connected: bool = False
     vad_analyzer: VADAnalyzer | None = None
     empty_user_turn: EmptyUserTurnConfig | None = field(default_factory=EmptyUserTurnConfig)
     filter_incomplete_user_turns: bool = False
@@ -879,6 +885,7 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_idle_controller = UserIdleController(
             user_idle_timeout=self._params.user_idle_timeout,
             user_waiting_timeout=self._params.user_waiting_timeout,
+            user_idle_on_client_connected=self._params.user_idle_on_client_connected,
         )
         self._user_idle_controller.add_event_handler("on_user_turn_idle", self._on_user_turn_idle)
         self._user_idle_controller.add_event_handler("on_user_waiting", self._on_user_waiting)
@@ -1997,6 +2004,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # re-invocation until the bot stops speaking. This flag is set to True in that case
         # so that `BotStoppedSpeakingFrame` knows to push a context frame. Multiple results
         # arriving in the same speaking window are bundled into a single deferred push.
+        # A response that starts meanwhile settles it, as it does an owed push.
         self._push_context_on_bot_stopped_speaking: bool = False
 
         # A function call result asked to run inference and the push hasn't happened yet:
@@ -2084,8 +2092,6 @@ class LLMAssistantAggregator(LLMContextAggregator):
         """Reset the aggregation state."""
         await super().reset()
         await self._reset_thought_aggregation()  # Just to be safe
-        self._push_context_on_bot_stopped_speaking = False
-        self._context_push_owed = False
 
     async def _reset_thought_aggregation(self):
         """Reset the thought aggregation state."""
@@ -2122,6 +2128,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
+            self._push_context_on_bot_stopped_speaking = False
             await self._handle_llm_start(frame)
         elif isinstance(frame, LLMFullResponseEndFrame):
             await self._handle_llm_end(frame)
@@ -2297,8 +2304,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             The frame pushed.
         """
         frame = await super().push_context_frame(direction)
-        self._push_context_on_bot_stopped_speaking = False
-        self._context_push_owed = False
+        # Only an upstream push runs the LLM. A downstream one, such as the record of a
+        # finished assistant turn, leaves a held or owed run in place.
+        if direction == FrameDirection.UPSTREAM:
+            self._push_context_on_bot_stopped_speaking = False
+            self._context_push_owed = False
         return frame
 
     async def _handle_llm_run(self, frame: LLMRunFrame):
@@ -2333,7 +2343,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # The output transport sends a BotStoppedSpeakingFrame right after the
         # interruption, and it is handled before the turn closes. Drop the
         # context push waiting for it: it belongs to the cancelled response.
+        # An owed push goes with it: the user's new turn brings a run of its own.
         self._push_context_on_bot_stopped_speaking = False
+        self._context_push_owed = False
 
         if not self._assistant_turn_start_timestamp:
             await self.reset()

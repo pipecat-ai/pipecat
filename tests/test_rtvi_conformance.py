@@ -23,7 +23,7 @@ import unittest
 import warnings
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, PropertyMock, patch
+from unittest.mock import AsyncMock
 
 from jsonschema import Draft7Validator
 from loguru import logger
@@ -48,6 +48,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     MetricsFrame,
     OutputTransportMessageUrgentFrame,
+    StartFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -91,7 +92,9 @@ from pipecat.processors.frameworks.rtvi.processor import RTVIProcessor
 from pipecat.processors.frameworks.rtvi.spec import spec_path
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.text.base_text_aggregator import TextType
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 def _versions() -> list[str]:
@@ -234,38 +237,56 @@ class _Spec:
         return problems
 
 
+# The id of the client message that marks the end of the messages before it.
+_SYNC_ID = "sync"
+
+
 class _Session:
     """A real RTVIProcessor and RTVIObserver, with the wire messages they send."""
 
     def __init__(self, params: RTVIObserverParams | None = None):
-        # The worker the processor would run in: bot-ready reports its
-        # capabilities, and send-text flushes its pipeline.
-        worker = SimpleNamespace(
-            capabilities=BotCapabilities(audio_in=True, audio_out=True),
-            flush_pipeline=AsyncMock(),
-        )
-        self._worker_patch = patch.object(
-            RTVIProcessor, "pipeline_worker", new_callable=PropertyMock, return_value=worker
-        )
-        self._worker_patch.start()
         self.processor = RTVIProcessor()
         self.observer = self.processor.create_rtvi_observer(params=params)
         self.sent: list[dict] = []
         self.pushed: list[Any] = []
         self.output = BaseOutputTransport(TransportParams())
         self.source = FrameProcessor()
+        self._synced = asyncio.Event()
+        self.processor.push_frame = self._record
 
-        async def push_frame(frame, direction=FrameDirection.DOWNSTREAM):
-            if isinstance(frame, OutputTransportMessageUrgentFrame):
-                self.sent.append(frame.message)
-            else:
-                self.pushed.append(frame)
-
-        self.processor.push_frame = push_frame
+    @classmethod
+    async def create(cls, params: RTVIObserverParams | None = None) -> "_Session":
+        """A session whose processor has started."""
+        session = cls(params)
+        # The worker the processor would run in: bot-ready reports its
+        # capabilities, and send-text flushes its pipeline.
+        worker = SimpleNamespace(
+            capabilities=BotCapabilities(audio_in=True, audio_out=True),
+            flush_pipeline=AsyncMock(),
+        )
+        await session.processor.setup(frame_processor_setup(TaskManager(), pipeline_worker=worker))
+        await session.processor.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        session.pushed.clear()
+        return session
 
     async def receive(self, type: str, data: Any = None, id: str = "msg_1"):
         """Handle a message from the client."""
-        await self.processor._handle_message(RTVI.Message(type=type, id=id, data=data))
+        message = {"label": RTVI.MESSAGE_LABEL, "type": type, "id": id}
+        if data is not None:
+            message["data"] = data
+        await self.receive_transport_message(message)
+
+    async def receive_transport_message(self, message: Any):
+        """Handle what the transport got from the client, and wait until it's handled."""
+        await self.processor.process_frame(
+            InputTransportMessageFrame(message), FrameDirection.DOWNSTREAM
+        )
+        # Messages are handled in order, so once this one is, so is the one before.
+        self._synced.clear()
+        await self.processor.handle_message(
+            RTVI.Message(type="client-message", id=_SYNC_ID, data={"t": "sync"})
+        )
+        await asyncio.wait_for(self._synced.wait(), timeout=5)
 
     async def push(self, frame, source: FrameProcessor | None = None):
         """Show the observer a frame pushed in the pipeline."""
@@ -287,7 +308,14 @@ class _Session:
     async def cleanup(self):
         await self.observer.cleanup()
         await self.processor.cleanup()
-        self._worker_patch.stop()
+
+    async def _record(self, frame, direction=FrameDirection.DOWNSTREAM):
+        if isinstance(frame, RTVIClientMessageFrame) and frame.msg_id == _SYNC_ID:
+            self._synced.set()
+        elif isinstance(frame, OutputTransportMessageUrgentFrame):
+            self.sent.append(frame.message)
+        else:
+            self.pushed.append(frame)
 
 
 # Every message the observer can send, turned on.
@@ -315,7 +343,7 @@ async def _run_session(client_version: str, params: RTVIObserverParams = _EVERYT
     Returns:
         The messages the server sent, as they went on the wire.
     """
-    session = _Session(params)
+    session = await _Session.create(params)
     try:
         # Session: handshake, errors, and replies to client messages.
         await session.receive(
@@ -482,7 +510,7 @@ class TestRTVIServerReceives(unittest.IsolatedAsyncioTestCase):
     """What the server accepts obeys each protocol version's document."""
 
     async def _receive(self, version: str, type: str, data: Any) -> _Session:
-        session = _Session()
+        session = await _Session.create()
         self.addAsyncCleanup(session.cleanup)
         await session.receive(type, data, id="under-test")
         spec = _Spec(version)
@@ -545,7 +573,7 @@ class TestRTVIBehaviors(unittest.IsolatedAsyncioTestCase):
     """
 
     async def _session(self, params: RTVIObserverParams | None = None) -> _Session:
-        session = _Session(params)
+        session = await _Session.create(params)
         self.addAsyncCleanup(session.cleanup)
         return session
 
@@ -611,12 +639,12 @@ class TestRTVIBehaviors(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_message_gets_error(self):
         session = await self._session()
         no_id = {"label": RTVI.MESSAGE_LABEL, "type": "send-text", "data": {"content": "Hi"}}
-        await session.processor._handle_transport_message(InputTransportMessageFrame(no_id))
+        await session.receive_transport_message(no_id)
         self.assertEqual([m["type"] for m in session.sent], ["error"])
 
         session = await self._session()
         not_rtvi = {"label": "other", "type": "send-text", "id": "1"}
-        await session.processor._handle_transport_message(InputTransportMessageFrame(not_rtvi))
+        await session.receive_transport_message(not_rtvi)
         self.assertEqual(session.sent, [])
 
     async def test_client_message_answer(self):

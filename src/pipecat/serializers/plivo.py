@@ -16,13 +16,13 @@ from pydantic import model_validator
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -136,7 +136,7 @@ class PlivoFrameSerializer(FrameSerializer):
 
         self._hangup_attempted = False
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Plivo WebSocket format.
 
         Handles conversion of various frame types to Plivo WebSocket messages.
@@ -146,7 +146,7 @@ class PlivoFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string or bytes, or None if the frame isn't handled.
+            The payloads to send, or an empty list if the frame isn't handled.
         """
         if (
             self._params.auto_hang_up
@@ -155,15 +155,15 @@ class PlivoFrameSerializer(FrameSerializer):
         ):
             self._hangup_attempted = True
             await self._hang_up_call()
-            return None
+            return []
         elif isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
             answer = {"event": "clearAudio", "streamId": self._stream_id}
-            return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
+            return [json.dumps(answer)]
+        elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
-                return None
+                return []
 
             payload = base64.b64encode(g711.pcm_to_ulaw(data)).decode("utf-8")
             answer = {
@@ -176,14 +176,13 @@ class PlivoFrameSerializer(FrameSerializer):
                 "streamId": self._stream_id,
             }
 
-            return json.dumps(answer)
+            return [json.dumps(answer)]
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
-            return json.dumps(frame.message)
+                return []
+            return [json.dumps(frame.message)]
 
-        # Return None for unhandled frames
-        return None
+        return []
 
     async def _hang_up_call(self):
         """Hang up the Plivo call using Plivo's REST API."""
@@ -220,7 +219,7 @@ class PlivoFrameSerializer(FrameSerializer):
         except Exception as e:
             logger.error(f"Failed to hang up Plivo call: {e}")
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Plivo WebSocket data to Pipecat frames.
 
         Handles conversion of Plivo media events to appropriate Pipecat frames.
@@ -229,37 +228,37 @@ class PlivoFrameSerializer(FrameSerializer):
             data: The raw WebSocket data from Plivo.
 
         Returns:
-            A Pipecat frame corresponding to the Plivo event, or None if unhandled.
+            The Pipecat frame for the Plivo event, or an empty list if unhandled.
         """
         try:
             message = json.loads(data)
         except json.JSONDecodeError:
             logger.warning(f"Failed to parse JSON message: {data}")
-            return None
+            return []
 
         if message.get("event") == "media":
             media = message.get("media", {})
             payload_base64 = media.get("payload")
 
             if not payload_base64:
-                return None
+                return []
 
             payload = base64.b64decode(payload_base64)
 
             audio = await self._resample_audio_in(g711.ulaw_to_pcm(payload))
             if not audio:
-                return None
+                return []
 
-            return InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)
+            return [InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)]
         elif message.get("event") == "dtmf":
             dtmf_data = message.get("dtmf", {})
             digit = dtmf_data.get("digit")
             if digit:
                 try:
-                    return InputDTMFFrame(KeypadEntry(digit))
+                    return [InputDTMFFrame(KeypadEntry(digit))]
                 except ValueError:
                     # Handle case where string doesn't match any enum value
                     logger.warning(f"Invalid DTMF digit received: {digit}")
-                    return None
-        else:
-            return None
+                    return []
+
+        return []
