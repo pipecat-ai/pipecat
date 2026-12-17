@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Context edits, by hand</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f6f4; --panel: #ffffff; --ink: #1c1c1a; --muted: #6b6b66; --line: #dddcd6;
+    --accent: #2f5fd0; --warn: #a45a00; --warn-bg: #fff4e0; --edit-bg: #eaf0ff; --ok: #1d7a43;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9a9993; --line: #33332f;
+      --accent: #7ea2ff; --warn: #f0b45a; --warn-bg: #3a2c12; --edit-bg: #1e2a48; --ok: #6fd094;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 16px; align-items: center;
+           padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; }
+  select { font: inherit; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--panel); color: var(--ink); }
+  .status { color: var(--muted); }
+  .status b { color: var(--ink); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+         background: var(--muted); margin-right: 6px; }
+  .dot.on { background: var(--ok); }
+  a { color: var(--accent); }
+  main { padding: 16px 20px 40px; display: grid; gap: 16px; }
+  .edits { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .edit { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+          padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .edit button { font: inherit; font-weight: 600; text-align: left; padding: 9px 12px;
+                 border-radius: 8px; border: 1px solid var(--accent); background: var(--accent);
+                 color: #fff; cursor: pointer; }
+  @media (prefers-color-scheme: dark) { .edit button { color: #10131c; } }
+  .edit button:disabled { opacity: .45; cursor: default; }
+  .edit .pattern { color: var(--muted); }
+  .edit .frame { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted);
+                 overflow-wrap: anywhere; }
+  .edit .expect { border-top: 1px solid var(--line); padding-top: 8px; }
+  .edit .expect b { display: block; font-size: 11px; letter-spacing: .04em;
+                    text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  .voice { color: var(--muted); }
+  .voice b { color: var(--ink); font-weight: 600; }
+  .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 900px) { .columns { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+            padding: 12px 14px; min-width: 0; }
+  section h2 { font-size: 13px; margin: 0 0 4px; }
+  section p.sub { margin: 0 0 10px; color: var(--muted); font-size: 12px; }
+  ol, ul { margin: 0; padding: 0; list-style: none; }
+  li { padding: 5px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  li:first-child { border-top: 0; }
+  .num, .time { color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace;
+                margin-right: 8px; }
+  .role { display: inline-block; min-width: 74px; font-weight: 600; }
+  .role.user { color: var(--accent); }
+  .role.developer, .role.system, .role.tool { color: var(--warn); }
+  li.edit-line { background: var(--edit-bg); margin: 4px -6px; padding: 5px 6px;
+                 border-radius: 6px; border-top: 0; font-weight: 600; }
+  li.warning { background: var(--warn-bg); color: var(--warn); margin: 4px -6px;
+               padding: 5px 6px; border-radius: 6px; border-top: 0; }
+  li.call { color: var(--muted); }
+  .empty { color: var(--muted); padding: 6px 0; }
+  #error { color: var(--warn); }
+  .outofstep { background: var(--warn-bg); color: var(--warn); margin: 0 0 10px;
+               padding: 8px 10px; border-radius: 6px; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Context edits, by hand</h1>
+  <label>Service for the next connection
+    <select id="service"></select>
+  </label>
+  <span class="status"><span class="dot" id="dot"></span><span id="status">Loading</span></span>
+  <a href="/client" target="pipecat-call">Open the call page</a>
+  <span id="error"></span>
+</header>
+<main>
+  <div class="edits" id="edits"></div>
+  <div class="voice">
+    By voice: <b>"Start over"</b> has a tool replace the context with the summary and makes the
+    bot answer. <b>"Check the weather in Paris"</b> makes a function call (hailstorm, 3 degrees).
+    <b>"Tell me a long story"</b> gets a long reply to press a button during.
+  </div>
+  <div class="columns">
+    <section>
+      <h2>Pipecat's LLMContext</h2>
+      <p class="sub">Pipecat's own record of the conversation. Every edit changes this list.
+        The model doesn't read it: it answers from its provider's copy of the conversation,
+        which the column on the right follows.</p>
+      <p id="outofstep" class="outofstep" hidden><b>Out of step with the provider.</b>
+        An edit changed this list only (see the warning on the right), so the model still
+        holds the conversation as it was before that edit. To tell a real edit from the model
+        playing along, ask something only the new messages say, such as your favorite color.</p>
+      <ol id="messages"></ol>
+    </section>
+    <section>
+      <h2>What reached the provider's copy of the conversation</h2>
+      <p class="sub">One line per RealtimeContextSync event, with warnings from the log.
+        Newest first.</p>
+      <ul id="log"></ul>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let drawnEdits = "";
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+async function post(path) {
+  const response = await fetch(path, {method: "POST"});
+  $("error").textContent = response.ok ? "" : (await response.json()).detail || "Failed";
+  refresh();
+}
+
+function drawEdits(state) {
+  const signature = JSON.stringify([state.edits, state.connected]);
+  if (signature === drawnEdits) return;
+  drawnEdits = signature;
+  $("edits").replaceChildren(...state.edits.map(edit => {
+    const card = el("div", "edit");
+    const button = el("button", "", edit.label);
+    button.disabled = !state.connected;
+    button.onclick = () => post("/edits/apply/" + edit.key);
+    const expect = el("div", "expect");
+    expect.append(el("b", "", "Expect"), document.createTextNode(edit.expect));
+    card.append(button, el("div", "pattern", edit.pattern), el("div", "frame", edit.frame), expect);
+    return card;
+  }));
+}
+
+function draw(state) {
+  const select = $("service");
+  if (!select.options.length) {
+    for (const [key, label] of Object.entries(state.services)) {
+      const missing = state.missing_keys[key];
+      select.add(new Option(missing ? `${label} (set ${missing.join(", ")})` : label, key));
+    }
+    select.onchange = () => post("/edits/service/" + select.value);
+  }
+  if (document.activeElement !== select) select.value = state.next_service;
+
+  $("dot").className = "dot" + (state.connected ? " on" : "");
+  const status = $("status");
+  status.replaceChildren();
+  if (state.connected) {
+    status.append("In a conversation on ", el("b", "", state.services[state.session_service]));
+  } else if (state.session_service) {
+    status.append("Disconnected. Showing the last conversation, on ",
+                  el("b", "", state.services[state.session_service]));
+  } else {
+    status.append("No conversation yet. Connect on the call page.");
+  }
+
+  drawEdits(state);
+
+  const messages = state.messages.map((message, index) => {
+    const item = el("li");
+    item.append(el("span", "num", String(index + 1).padStart(2, " ")),
+                el("span", "role " + message.role, message.role),
+                document.createTextNode(message.text));
+    return item;
+  });
+  $("outofstep").hidden = !state.log.some(entry =>
+    entry.kind === "warning" && entry.text.includes("changes the context only"));
+  $("messages").replaceChildren(...(messages.length ? messages
+    : [el("li", "empty", "No messages.")]));
+
+  const lines = state.log.slice().reverse().map(entry => {
+    const cls = {edit: "edit-line", warning: "warning", call: "call"}[entry.kind] || "";
+    const item = el("li", cls);
+    item.append(el("span", "time", entry.time), document.createTextNode(entry.text));
+    return item;
+  });
+  $("log").replaceChildren(...(lines.length ? lines : [el("li", "empty", "Nothing yet.")]));
+}
+
+async function refresh() {
+  try {
+    draw(await (await fetch("/edits/state")).json());
+  } catch (error) {
+    $("status").textContent = "The bot isn't running.";
+    $("dot").className = "dot";
+  }
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>
