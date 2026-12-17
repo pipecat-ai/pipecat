@@ -19,6 +19,7 @@ from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
     LLMSpecificMessage,
+    standard_message_text,
 )
 
 MAX_HISTORY_ITEMS = 500
@@ -80,7 +81,7 @@ class SonioxOmnioLLMAdapter(BaseLLMAdapter[SonioxOmnioLLMInvocationParams]):
         system_from_context = None
         first = messages[0] if messages else None
         if isinstance(first, dict) and first.get("role") == "system":
-            system_from_context = self._text_content(cast(dict[str, Any], first))
+            system_from_context = standard_message_text(first)
             messages = messages[1:]
         instructions = self._resolve_system_instruction(
             system_from_context, system_instruction, discard_context_system=True
@@ -140,9 +141,9 @@ class SonioxOmnioLLMAdapter(BaseLLMAdapter[SonioxOmnioLLMInvocationParams]):
                 continue
             if async_tool_messages.parse_message(message) is not None:
                 continue
+            text = standard_message_text(message)
             message = cast(dict[str, Any], message)
             role = message.get("role")
-            text = self._text_content(message)
             if role == "user" and text:
                 items.append({"type": "user_input", "text": text})
             elif role == "assistant":
@@ -203,17 +204,3 @@ class SonioxOmnioLLMAdapter(BaseLLMAdapter[SonioxOmnioLLMInvocationParams]):
             return [{**item, "output": "", "status": "cancelled"}]
         output = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
         return [{**item, "output": output, "status": "ok"}]
-
-    @staticmethod
-    def _text_content(message: dict[str, Any]) -> str:
-        """Return a message's text content, joining text parts of list content."""
-        content = message.get("content")
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return " ".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
-            )
-        return ""
