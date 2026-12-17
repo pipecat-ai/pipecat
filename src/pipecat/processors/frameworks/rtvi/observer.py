@@ -570,7 +570,11 @@ class RTVIObserver(BaseObserver):
                 )
         elif isinstance(frame, FunctionCallInProgressFrame):
             await self._report_function_call(
-                "in_progress", frame.function_name, frame.tool_call_id, arguments=frame.arguments
+                "in_progress",
+                frame.function_name,
+                frame.tool_call_id,
+                arguments=frame.arguments,
+                client_function=frame.client_function,
             )
         elif isinstance(frame, FunctionCallCancelFrame):
             await self._report_function_call(
@@ -608,14 +612,25 @@ class RTVIObserver(BaseObserver):
         arguments: Mapping[str, Any] | None = None,
         result: Any = None,
         cancelled: bool = False,
+        client_function: bool = False,
     ):
         """Send the function-call message for a phase, as the report level allows.
 
         The pipeline's own calls and calls reported from elsewhere (the
         ``ExternalFunctionCall*Frame`` family) go through here alike, so both
-        obey the per-function report level.
+        obey the per-function report level. The one exception is the
+        in-progress message for a call the client executes: it is how the
+        client receives the call, so it carries at least the name and
+        arguments.
         """
         report_level = self._get_function_call_report_level(function_name)
+        if (
+            phase == "in_progress"
+            and client_function
+            and report_level
+            not in (RTVIFunctionCallReportLevel.ARGUMENTS, RTVIFunctionCallReportLevel.FULL)
+        ):
+            report_level = RTVIFunctionCallReportLevel.ARGUMENTS
         if report_level == RTVIFunctionCallReportLevel.DISABLED:
             return
         named = report_level in (
