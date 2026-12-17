@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
     StartFrame,
+    TranscriptionFrame,
     TranslationFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -98,7 +99,7 @@ class Capture(FrameProcessor):
 
 
 @asynccontextmanager
-async def connected_service(monkeypatch):
+async def connected_service(monkeypatch, **service_kwargs):
     """A started service connected to a fake Gladia session and socket."""
     websocket = FakeWebsocket()
 
@@ -108,7 +109,7 @@ async def connected_service(monkeypatch):
     monkeypatch.setattr(aiohttp, "ClientSession", FakeClientSession)
     monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", websocket_connect)
 
-    service = GladiaSTTService(api_key="test-key")
+    service = GladiaSTTService(api_key="test-key", **service_kwargs)
     upstream, downstream = Capture(), Capture()
     upstream.link(service)
     service.link(downstream)
@@ -243,3 +244,44 @@ async def test_translation_without_error_still_pushes_translation_frame(monkeypa
 
         assert [frame.text for frame in translations] == ["Bonjour"]
         assert not upstream.of(ErrorFrame)
+
+
+def _final_transcript(words):
+    return {
+        "type": "transcript",
+        "data": {
+            "id": "00_00000000",
+            "is_final": True,
+            "utterance": {
+                "text": "".join(word for word, _ in words).strip(),
+                "language": "en",
+                "words": [{"word": word, "speaker": speaker} for word, speaker in words],
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_diarized_final_transcript_is_pushed_per_speaker_run(monkeypatch):
+    settings = GladiaSTTService.Settings(diarization=True, speaker_format="{speaker}: {text}")
+    async with connected_service(monkeypatch, settings=settings) as (_, websocket, _, downstream):
+        websocket.receive(_final_transcript([("Hello", 0), (" there.", 0), (" Hi.", 1)]))
+
+        frames = await downstream.wait_for(TranscriptionFrame, count=2)
+
+        assert [
+            (frame.text, frame.speaker.label if frame.speaker else None) for frame in frames
+        ] == [
+            ("0: Hello there.", "0"),
+            ("1: Hi.", "1"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_final_transcript_without_diarization_is_one_frame(monkeypatch):
+    async with connected_service(monkeypatch) as (_, websocket, _, downstream):
+        websocket.receive(_final_transcript([("Hello", 0), (" there.", 0), (" Hi.", 1)]))
+
+        frames = await downstream.wait_for(TranscriptionFrame)
+
+        assert [(frame.text, frame.speaker) for frame in frames] == [("Hello there. Hi.", None)]

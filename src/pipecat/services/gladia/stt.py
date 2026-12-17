@@ -14,7 +14,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import aiohttp
 import websockets
@@ -30,7 +30,6 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     STTMetadataFrame,
-    TranscriptionFrame,
     TranslationFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -218,8 +217,16 @@ class GladiaSTTSettings(STTSettings):
         pre_processing: Audio pre-processing options.
         realtime_processing: Real-time processing features.
         messages_config: WebSocket message filtering options.
-        diarization: Whether to label each utterance and word with its speaker.
+        diarization: Enable speaker diarization. Each contiguous speaker run of a
+            final transcript is pushed as its own frame with Gladia's speaker
+            number (``"0"``, ``"1"``, ...) as ``speaker.label``.
         diarization_config: Speaker diarization options.
+        speaker_format: Optional format string for diarized speaker runs. Use
+            ``{speaker}`` for the speaker label, ``{text}`` for the transcript
+            text, and ``{speaker_number}`` for the speaker's order of first
+            appearance in the session (``1``, ``2``, ...), e.g.
+            ``"{speaker}: {text}"``. If ``None``, transcript text is not
+            modified. Applied locally, so it takes effect without a new session.
         enable_vad: Enable VAD to trigger end of utterance detection.
     """
 
@@ -240,6 +247,9 @@ class GladiaSTTSettings(STTSettings):
     diarization_config: DiarizationConfig | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+
+    LOCAL_FIELDS: ClassVar[frozenset[str]] = frozenset({"speaker_format"})
     enable_vad: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
@@ -338,6 +348,7 @@ class GladiaSTTService(WebsocketSTTService):
             messages_config=None,
             diarization=None,
             diarization_config=None,
+            speaker_format=None,
             enable_vad=False,
         )
 
@@ -543,7 +554,7 @@ class GladiaSTTService(WebsocketSTTService):
         # await self._disconnect()
         # await self._connect()
 
-        self._warn_unhandled_updated_settings(changed)
+        self._warn_unhandled_updated_settings(changed.keys() - self.Settings.LOCAL_FIELDS)
 
         return changed
 
@@ -834,15 +845,14 @@ class GladiaSTTService(WebsocketSTTService):
                         # tracing can attach it to the STT span the frame
                         # closes.
                         await self.emit_stt_usage_metrics()
-                        await self.push_frame(
-                            TranscriptionFrame(
-                                transcript,
-                                self._user_id,
-                                time_now_iso8601(),
-                                language,
-                                result=content,
-                            )
-                        )
+                        words = None
+                        if self._settings.diarization:
+                            words = [
+                                (word["word"].strip(), word.get("speaker"))
+                                for word in utterance.get("words") or []
+                            ]
+                        runs = self._diarized_runs(transcript, words)
+                        await self._push_transcription_runs(runs, language=language, result=content)
                         await self._handle_transcription(
                             transcript=transcript,
                             is_final=is_final,
