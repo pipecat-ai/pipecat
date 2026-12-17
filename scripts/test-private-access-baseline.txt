@@ -45,12 +45,6 @@ tests/test_assemblyai_tts.py _KEEPALIVE_INTERVAL_S 1
 tests/test_audio_buffer_processor_storage.py _input_resampler 1
 tests/test_audio_buffer_processor_storage.py _output_resampler 1
 tests/test_audio_buffer_processor_storage.py _write_delay 1
-tests/test_aws_audio_input_rates.py _handle_input_audio_frame 3
-tests/test_aws_audio_input_rates.py _is_assistant_response_trigger_needed 1
-tests/test_aws_audio_input_rates.py _sample_rate 1
-tests/test_aws_audio_input_rates.py _send_user_audio_event 4
-tests/test_aws_audio_input_rates.py _triggering_assistant_response 1
-tests/test_aws_audio_input_rates.py _websocket 1
 tests/test_aws_credentials.py _aws_params 1
 tests/test_aws_credentials.py _aws_session 7
 tests/test_aws_credentials.py _credentials 3
@@ -78,12 +72,6 @@ tests/test_flows_flow.py _action_manager 1
 tests/test_flows_flow.py _deferred_post_actions 1
 tests/test_gemini_live_tracing.py _setup 2
 tests/test_gemini_live_tracing.py _tracing_enabled 1
-tests/test_gradium_server_logs.py _build_setup_msg 1
-tests/test_gradium_server_logs.py _call_event_handler 1
-tests/test_gradium_server_logs.py _connect_websocket 1
-tests/test_gradium_server_logs.py _receive_messages 2
-tests/test_gradium_server_logs.py _websocket 3
-tests/test_gradium_server_logs.py _websocket_connect 1
 tests/test_gradium_tts.py _build_setup_msg 2
 tests/test_gradium_tts.py _update_settings 1
 tests/test_krisp_ip_user_turn_start_strategy.py _audio_buffer 4
@@ -159,7 +147,3 @@ tests/test_universal_names.py _labels 1
 tests/test_voicemail_detector.py _classifier 2
 tests/test_voicemail_detector.py _decision 1
 tests/test_voicemail_detector.py _instructions 1
-tests/test_websocket_proxy.py _receive_loop 4
-tests/test_websocket_proxy.py _sent 9
-tests/test_websocket_proxy.py _ws 1
-tests/test_websocket_send_interval.py _send_interval 3
