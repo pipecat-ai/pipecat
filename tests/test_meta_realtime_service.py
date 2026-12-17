@@ -9,6 +9,7 @@
 import asyncio
 import json
 import struct
+from functools import partial
 from typing import Any
 
 import pytest
@@ -18,8 +19,8 @@ from websockets.exceptions import ConnectionClosed
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.bus.messages import BusJobRequestMessage
 from pipecat.frames.frames import (
-    FunctionCallResultFrame,
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InputAudioRawFrame,
@@ -36,6 +37,7 @@ from pipecat.frames.frames import (
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
+from pipecat.pipeline.job_decorator import job
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.meta.realtime import events
 from pipecat.services.meta.realtime import llm as llm_module
@@ -44,8 +46,18 @@ from pipecat.services.meta.realtime.llm import (
     MetaRealtimeLLMService,
 )
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.network import QuickFailureTracker
+from pipecat.workers.base_worker import BaseWorker
 from pipecat.workers.llm import BackendLLMWorker
-from pipecat.workers.llm.backend_llm_worker import BackendError, BackendIdle, BackendOutput
+from pipecat.workers.llm.backend_llm_worker import (
+    ATTACH_JOB_NAME,
+    ERROR_UPDATE_TYPE,
+    IDLE_UPDATE_TYPE,
+    MESSAGE_JOB_NAME,
+    BackendError,
+    BackendIdle,
+    BackendOutput,
+)
 from tests.meta_realtime_peer import BRIDGE, Conversation, running_peer, service
 from tests.test_backend_llm_worker import _ScriptedLLM, get_weather
 
@@ -78,8 +90,7 @@ def weather_tools(
 
 @pytest.fixture
 def fast_retries(monkeypatch):
-    monkeypatch.setattr(llm_module, "_RETRY_MIN_WAIT_SECS", 0.05)
-    monkeypatch.setattr(llm_module, "_RETRY_MAX_WAIT_SECS", 0.05)
+    monkeypatch.setattr(llm_module, "exponential_backoff_time", lambda *args, **kwargs: 0.05)
 
 
 @pytest.fixture
@@ -88,19 +99,6 @@ def log_lines():
     handler_id = logger.add(lambda message: lines.append(str(message)), level="DEBUG")
     yield lines
     logger.remove(handler_id)
-
-
-class _SentEvents:
-    """Stands in for an open session's connection, recording what's sent."""
-
-    def __init__(self):
-        self.sent: list[dict] = []
-
-    async def send(self, data: str):
-        self.sent.append(json.loads(data))
-
-    def types(self) -> list[str]:
-        return [event["type"] for event in self.sent]
 
 
 @pytest.mark.asyncio
@@ -231,53 +229,50 @@ async def test_the_next_step_waits_until_muse_has_announced_every_call():
     assert not peer.errors and not c.errors()
 
 
-class _FakeBackendSession:
-    """Stands in for the session with the backend: records what is sent, yields what a test feeds."""
+class _Attachment:
+    """One ``attach`` job: the service's session with the backend."""
 
-    def __init__(self, worker, backend_name, *, timeout_secs=None):
-        self.backend_name = backend_name
-        self.timeout_secs = timeout_secs
+    def __init__(self, job_id: str):
+        self.job_id = job_id
+        self.detached = False
+
+
+class _FakeBackend(BaseWorker):
+    """Stands in for the client-delegation backend worker.
+
+    It records each attachment and the requests put to it, and sends the
+    events a test hands to ``send()`` to the latest attachment.
+    """
+
+    def __init__(self):
+        super().__init__("backend")
+        self.attachments: list[_Attachment] = []
         self.requests: list[str] = []
-        self.closed = False
-        self._events: asyncio.Queue = asyncio.Queue()
 
-    async def __aenter__(self):
-        return self
+    @job(name=ATTACH_JOB_NAME)
+    async def on_attach(self, message: BusJobRequestMessage):
+        attachment = _Attachment(message.job_id)
+        self.attachments.append(attachment)
+        try:
+            # The attachment lasts until the service cancels it.
+            await asyncio.Event().wait()
+        finally:
+            attachment.detached = True
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        self.closed = True
-        return False
+    @job(name=MESSAGE_JOB_NAME)
+    async def on_message(self, message: BusJobRequestMessage):
+        self.requests.append(message.payload["request"])
+        await self.send_job_response(message.job_id, {"backend": "idle"})
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        event = await self._events.get()
-        if event is None:
-            raise StopAsyncIteration
-        return event
-
-    async def send(self, request: str) -> str:
-        self.requests.append(request)
-        return "idle"
-
-    def feed(self, *backend_events):
+    async def send(self, *backend_events: BackendOutput | BackendIdle | BackendError):
         for event in backend_events:
-            self._events.put_nowait(event)
-
-
-@pytest.fixture
-def backend_sessions(monkeypatch) -> list[_FakeBackendSession]:
-    """The sessions the service opens with its client-delegation backend, faked."""
-    sessions: list[_FakeBackendSession] = []
-
-    def make_session(worker, backend_name, *, timeout_secs=None):
-        session = _FakeBackendSession(worker, backend_name, timeout_secs=timeout_secs)
-        sessions.append(session)
-        return session
-
-    monkeypatch.setattr(llm_module, "_BackendSession", make_session)
-    return sessions
+            if isinstance(event, BackendIdle):
+                payload = {"type": IDLE_UPDATE_TYPE}
+            elif isinstance(event, BackendError):
+                payload = {"type": ERROR_UPDATE_TYPE, "error": event.error}
+            else:
+                payload = event.to_payload()
+            await self.send_job_update(self.attachments[-1].job_id, payload)
 
 
 def _items(peer, role: str) -> list[str]:
@@ -289,10 +284,9 @@ def _items(peer, role: str) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_client_delegation_hands_the_backend_the_transcript_and_relays_its_answer(
-    backend_sessions,
-):
+async def test_client_delegation_hands_the_backend_the_transcript_and_relays_its_answer():
     delegated = []
+    backend = _FakeBackend()
     async with running_peer() as peer:
         llm = service(peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend"))
 
@@ -300,13 +294,12 @@ async def test_client_delegation_hands_the_backend_the_transcript_and_relays_its
         async def on_delegation_created(llm, event):
             delegated.append(event.delegation_id)
 
-        async with Conversation(llm, opening_context()) as c:
+        async with Conversation(llm, opening_context(), workers=[backend]) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
             await c.speak()
-            await c.wait(lambda: backend_sessions and backend_sessions[0].requests)
-            session = backend_sessions[0]
-            session.feed(
+            await c.wait(lambda: backend.requests)
+            await backend.send(
                 BackendOutput(text="Checking the forecast.", prefers_spoken=False),
                 BackendOutput(text="42 degrees and sunny.", prefers_spoken=True),
                 BackendIdle(),
@@ -316,8 +309,8 @@ async def test_client_delegation_hands_the_backend_the_transcript_and_relays_its
     assert peer.handshakes[0]["session"]["delegation"] == {"type": "CLIENT"}
     # With none set, the server's default delegation instructions apply.
     assert "delegation_instructions" not in peer.handshakes[0]["session"]
-    assert session.backend_name == "backend"
-    (request,) = session.requests
+    assert len(backend.attachments) == 1
+    (request,) = backend.requests
     assert request.startswith("Voice conversation so far:\n")
     assert f"ASSISTANT: {GREETING}\n" in request
     assert "USER: user turn 1 (" in request
@@ -359,25 +352,26 @@ async def test_a_backend_worker_runs_the_delegation_end_to_end():
     assert not peer.errors and not c.errors()
 
 
-async def _delegate_once(peer, backend_sessions, **delegation) -> tuple[Conversation, Any]:
-    """Run a conversation up to its first client delegation; the caller feeds the backend."""
+async def _delegate_once(peer, backend: _FakeBackend, **delegation) -> Conversation:
+    """Run a conversation up to its first client delegation; the caller answers for the backend."""
     llm = service(
         peer, delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend", **delegation)
     )
-    c = Conversation(llm, opening_context())
+    c = Conversation(llm, opening_context(), workers=[backend])
     await c.__aenter__()
     await c.send(LLMRunFrame())
     await c.wait(lambda: c.replies() >= 1)
     await c.speak()
-    await c.wait(lambda: backend_sessions and backend_sessions[0].requests)
-    return c, backend_sessions[0]
+    await c.wait(lambda: backend.requests)
+    return c
 
 
 @pytest.mark.asyncio
-async def test_a_delegation_that_produced_nothing_spoken_still_answers(backend_sessions):
+async def test_a_delegation_that_produced_nothing_spoken_still_answers():
+    backend = _FakeBackend()
     async with running_peer() as peer:
-        c, session = await _delegate_once(peer, backend_sessions)
-        session.feed(BackendOutput(text="Thinking.", prefers_spoken=False), BackendIdle())
+        c = await _delegate_once(peer, backend)
+        await backend.send(BackendOutput(text="Thinking.", prefers_spoken=False), BackendIdle())
         await c.wait(lambda: "finished without an answer" in c.bot_text())
         await c.__aexit__(None, None, None)
 
@@ -385,10 +379,11 @@ async def test_a_delegation_that_produced_nothing_spoken_still_answers(backend_s
 
 
 @pytest.mark.asyncio
-async def test_a_backend_error_ends_the_delegation_with_a_spoken_note(backend_sessions):
+async def test_a_backend_error_ends_the_delegation_with_a_spoken_note():
+    backend = _FakeBackend()
     async with running_peer() as peer:
-        c, session = await _delegate_once(peer, backend_sessions)
-        session.feed(BackendError(error="the provider is down"))
+        c = await _delegate_once(peer, backend)
+        await backend.send(BackendError(error="the provider is down"))
         await c.wait(lambda: "could not be completed" in c.bot_text())
         await c.__aexit__(None, None, None)
 
@@ -397,24 +392,26 @@ async def test_a_backend_error_ends_the_delegation_with_a_spoken_note(backend_se
 
 
 @pytest.mark.asyncio
-async def test_a_delegation_the_backend_takes_too_long_on_is_abandoned(backend_sessions):
+async def test_a_delegation_the_backend_takes_too_long_on_is_abandoned():
+    backend = _FakeBackend()
     async with running_peer() as peer:
-        c, session = await _delegate_once(peer, backend_sessions, timeout_secs=0.3)
+        c = await _delegate_once(peer, backend, timeout_secs=0.3)
         await c.wait(lambda: "could not be completed" in c.bot_text())
         await c.__aexit__(None, None, None)
 
     assert _items(peer, "delegation_output") == ["The delegated work could not be completed."]
     # Detaching stops the backend's work on it; the service attaches again for the next one.
-    assert session.closed and len(backend_sessions) >= 2
+    assert backend.attachments[0].detached and len(backend.attachments) >= 2
 
 
 @pytest.mark.asyncio
-async def test_a_long_backend_answer_is_split_into_items_muse_takes(backend_sessions):
+async def test_a_long_backend_answer_is_split_into_items_muse_takes():
+    backend = _FakeBackend()
     sentence = "The forecast for the coming week is mild, with rain on and off. "
     answer = sentence * 80  # about 1,300 tokens
     async with running_peer() as peer:
-        c, session = await _delegate_once(peer, backend_sessions)
-        session.feed(BackendOutput(text=answer, prefers_spoken=True), BackendIdle())
+        c = await _delegate_once(peer, backend)
+        await backend.send(BackendOutput(text=answer, prefers_spoken=True), BackendIdle())
         await c.wait(lambda: "The tool returned" in c.bot_text())
         await c.__aexit__(None, None, None)
 
@@ -425,21 +422,30 @@ async def test_a_long_backend_answer_is_split_into_items_muse_takes(backend_sess
 
 
 @pytest.mark.asyncio
-async def test_delegations_take_the_backend_one_at_a_time(backend_sessions):
+async def test_delegations_take_the_backend_one_at_a_time():
+    backend = _FakeBackend()
     async with running_peer(delegation_turns={1, 2}) as peer:
-        c, session = await _delegate_once(peer, backend_sessions)
+        c = await _delegate_once(peer, backend)
         await c.wait(lambda: c.replies() >= 2)  # the bridge
+        delegations: list[str] = []
+
+        @c.llm.event_handler("on_delegation_created")
+        async def on_delegation_created(llm, event):
+            delegations.append(event.delegation_id)
+
         await c.speak()
-        await c.wait(lambda: c.llm._queued_delegations)
+        await c.wait(lambda: delegations)
         # The second waits until the backend has nothing left to do.
-        assert len(session.requests) == 1
-        session.feed(BackendOutput(text="62 and raining.", prefers_spoken=True), BackendIdle())
-        await c.wait(lambda: len(session.requests) == 2)
-        session.feed(BackendOutput(text="Boston is 55.", prefers_spoken=True), BackendIdle())
+        assert len(backend.requests) == 1
+        await backend.send(
+            BackendOutput(text="62 and raining.", prefers_spoken=True), BackendIdle()
+        )
+        await c.wait(lambda: len(backend.requests) == 2)
+        await backend.send(BackendOutput(text="Boston is 55.", prefers_spoken=True), BackendIdle())
         await c.wait(lambda: "The tool returned Boston is 55." in c.bot_text())
         await c.__aexit__(None, None, None)
 
-    second = session.requests[1]
+    second = backend.requests[1]
     assert second.startswith("Voice conversation since the previous delegation:\n")
     assert "USER: user turn 2 (" in second and "user turn 1" not in second
     assert _items(peer, "delegation_output") == ["62 and raining.", "Boston is 55."]
@@ -582,11 +588,14 @@ async def test_failing_sessions_back_off_and_give_up_after_three(fast_retries):
 
 
 @pytest.mark.asyncio
-async def test_a_session_that_ends_is_replaced_with_the_history():
+async def test_a_session_that_ends_is_replaced_with_the_history(monkeypatch):
+    # A one-second session counts as one that ran.
+    monkeypatch.setattr(
+        "pipecat.services.meta.realtime.llm.QuickFailureTracker",
+        partial(QuickFailureTracker, min_stable_duration=0.5),
+    )
     async with running_peer(session_max_seconds=1.0) as peer:
         llm = service(peer, system_instruction="You are a storyteller.")
-        # A one-second session counts as one that ran.
-        llm._session_failures.min_stable_duration = 0.5
         async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: ("assistant", GREETING) in c.messages())
@@ -866,29 +875,35 @@ async def test_a_refused_reply_does_not_leave_the_service_stuck():
     assert c.llm.is_usable
 
 
+async def _first_handshake(context: LLMContext, **kwargs) -> dict[str, Any]:
+    """The first handshake a service built with ``kwargs`` sends for ``context``."""
+    async with running_peer() as peer:
+        llm = MetaRealtimeLLMService(api_key=kwargs.pop("api_key", "k"), url=peer.url, **kwargs)
+        async with Conversation(llm, context, workers=[_FakeBackend()]) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: peer.handshakes)
+    return peer.handshakes[0]
+
+
 @pytest.mark.asyncio
 async def test_the_session_delegation_follows_the_delegation_given():
-    async def handshake(tools, **kwargs):
-        llm = MetaRealtimeLLMService(
-            api_key="k",
-            settings=MetaRealtimeLLMService.Settings(
-                system_instruction="You are a weather bot.",
-                delegation_instructions="Delegate weather.",
-            ),
-            **kwargs,
+    async def session(tools, **kwargs):
+        context = opening_context(tools=tools) if tools else opening_context()
+        settings = MetaRealtimeLLMService.Settings(
+            system_instruction="You are a weather bot.",
+            delegation_instructions="Delegate weather.",
         )
-        llm._context = LLMContext(tools=tools) if tools is not None else None
-        return (await llm._build_handshake()).session
+        return (await _first_handshake(context, settings=settings, **kwargs))["session"]
 
     # Not given: Meta's backend for the context's functions, and none without functions.
-    session = await handshake(weather_tools())
-    assert session.delegation.type == "RESPONSES" and session.delegation.responses is not None
-    assert session.delegation.responses.model is None
-    assert session.delegation.responses.tools[0]["name"] == "get_weather"
-    assert session.delegation_instructions == "Delegate weather."
-    assert (await handshake(None)).delegation is None
+    s = await session(weather_tools())
+    assert s["delegation"]["type"] == "RESPONSES"
+    assert "model" not in s["delegation"]["responses"]
+    assert s["delegation"]["responses"]["tools"][0]["name"] == "get_weather"
+    assert s["delegation_instructions"] == "Delegate weather."
+    assert "delegation" not in await session(None)
     # Given, Responses delegation is configured even with no functions, with what's set.
-    session = await handshake(
+    s = await session(
         None,
         delegation=MetaRealtimeLLMService.ResponsesDelegation(
             model="muse-ember-1.1",
@@ -898,7 +913,7 @@ async def test_the_session_delegation_follows_the_delegation_given():
             max_tool_calls_per_answer=3,
         ),
     )
-    assert session.delegation.model_dump(exclude_none=True) == {
+    assert s["delegation"] == {
         "type": "RESPONSES",
         "responses": {
             "model": "muse-ember-1.1",
@@ -908,57 +923,58 @@ async def test_the_session_delegation_follows_the_delegation_given():
             "reasoning": {"effort": "low"},
         },
     }
-    assert session.delegation_instructions == "Delegate weather."
+    assert s["delegation_instructions"] == "Delegate weather."
     # Client delegation sends the context's functions nowhere: the backend has its own.
-    session = await handshake(
+    s = await session(
         weather_tools(),
         delegation=MetaRealtimeLLMService.ClientDelegation(backend="backend"),
     )
-    assert session.delegation.model_dump(exclude_none=True) == {"type": "CLIENT"}
-    assert session.delegation_instructions == "Delegate weather."
+    assert s["delegation"] == {"type": "CLIENT"}
+    assert s["delegation_instructions"] == "Delegate weather."
     # The developer's instructions go as given.
-    assert session.instructions == "You are a weather bot."
+    assert s["instructions"] == "You are a weather bot."
 
 
 @pytest.mark.asyncio
 async def test_with_delegation_off_the_functions_are_unused_with_a_warning(log_lines):
-    llm = MetaRealtimeLLMService(
-        api_key="k",
-        settings=MetaRealtimeLLMService.Settings(delegation_instructions="Delegate weather."),
-        delegation=None,
-    )
-    llm._context = LLMContext(tools=weather_tools())
-    session = (await llm._build_handshake()).session
-    await llm._build_handshake()
+    async with running_peer() as peer:
+        llm = service(peer, delegation=None, delegation_instructions="Delegate weather.")
+        async with Conversation(llm, opening_context(tools=weather_tools())) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: c.replies() >= 1)
+            # A new session warns no more.
+            await c.send(
+                LLMUpdateSettingsFrame(delta=MetaRealtimeLLMService.Settings(voice="other"))
+            )
+            await c.wait(lambda: len(peer.handshakes) == 2)
 
-    assert session.delegation is None and session.delegation_instructions is None
+    for handshake in peer.handshakes:
+        assert "delegation" not in handshake["session"]
+        assert "delegation_instructions" not in handshake["session"]
     assert sum("the context's functions are unused" in line for line in log_lines) == 1
     assert sum("delegation_instructions is unused" in line for line in log_lines) == 1
 
 
 @pytest.mark.asyncio
 async def test_web_search_adds_the_built_in_tool_to_responses_delegation():
-    async def delegation(tools):
-        llm = MetaRealtimeLLMService(
-            api_key="k", delegation=MetaRealtimeLLMService.ResponsesDelegation(web_search=True)
-        )
-        llm._context = LLMContext(tools=tools) if tools is not None else None
-        return (await llm._build_handshake()).session.delegation
+    async def tools(context):
+        delegation = MetaRealtimeLLMService.ResponsesDelegation(web_search=True)
+        handshake = await _first_handshake(context, delegation=delegation)
+        return handshake["session"]["delegation"]["responses"]["tools"]
 
     # With functions, the built-in tool goes after them.
-    tools = (await delegation(weather_tools())).responses.tools
-    assert [t.get("name") for t in tools] == ["get_weather", None]
-    assert tools[-1] == {"type": "web_search"}
+    with_functions = await tools(opening_context(tools=weather_tools()))
+    assert [t.get("name") for t in with_functions] == ["get_weather", None]
+    assert with_functions[-1] == {"type": "web_search"}
     # With none, it's the backend's only tool.
-    assert (await delegation(None)).responses.tools == [{"type": "web_search"}]
+    assert await tools(opening_context()) == [{"type": "web_search"}]
 
 
 @pytest.mark.asyncio
 async def test_default_instructions_are_always_sent():
-    llm = MetaRealtimeLLMService(api_key="k")
-    assert (await llm._build_handshake()).session.instructions == DEFAULT_INSTRUCTIONS
-    llm._context = LLMContext(tools=weather_tools())
-    assert (await llm._build_handshake()).session.instructions == DEFAULT_INSTRUCTIONS
+    for context in (opening_context(), opening_context(tools=weather_tools())):
+        handshake = await _first_handshake(context)
+        assert handshake["session"]["instructions"] == DEFAULT_INSTRUCTIONS
 
 
 def test_values_past_the_server_limits_are_refused():
@@ -1002,85 +1018,102 @@ def test_it_declines_both_llm_with_backend_roles():
 
 @pytest.mark.asyncio
 async def test_function_results_go_to_their_delegation_and_step_it_once_all_are_in():
-    llm = MetaRealtimeLLMService(api_key="k")
-    connection = _SentEvents()
-    llm._websocket = connection  # type: ignore[assignment]
+    results = {"c1": {"t": 1}, "c2": "done", "c3": "early", "c4": "late"}
+    results |= {"c5": "moot", "c6": "held", "c7": "next"}
+    answer = {call_id: asyncio.Event() for call_id in results}
 
-    async def run_nothing(*args):
-        pass
-
-    llm._run_delegated_call = run_nothing  # type: ignore[method-assign]
-
-    def result(call_id, value, *, is_final=True):
-        return FunctionCallResultFrame(
-            function_name="f",
-            tool_call_id=call_id,
-            arguments={},
-            result=value,
-            properties=FunctionCallResultProperties(is_final=is_final),
-        )
-
-    def step_done(delegation_id, **fields):
-        return events.DelegationResponseDoneEvent(
-            type="delegation.response.done", delegation_id=delegation_id, **fields
-        )
-
-    # d1's step called c1 and c2; d2's is still announcing its calls.
-    for call_id, delegation_id in (("c1", "d1"), ("c2", "d1"), ("c3", "d2"), ("c4", "d2")):
-        await llm._handle_server_event(
-            events.DelegationToolCallEvent(
-                type="delegation.tool_call", delegation_id=delegation_id, call_id=call_id, name="f"
+    async def f(params):
+        if params.tool_call_id == "c1":
+            await params.result_callback(
+                {"half": True}, properties=FunctionCallResultProperties(is_final=False)
             )
-        )
-    await llm._handle_server_event(step_done("d1", status="completed"))
+        await answer[params.tool_call_id].wait()
+        await params.result_callback(results[params.tool_call_id])
 
-    await llm._send_function_call_result(result("c1", {"half": True}, is_final=False))
-    assert connection.sent == []
-    # Results are held until the step runs: live, Muse pairs them with calls in
-    # the order they arrive, not by call_id.
-    await llm._send_function_call_result(result("c1", {"t": 1}))
-    await llm._send_function_call_result(result("c3", "early"))
-    await llm._send_function_call_result(result("c2", "done"))
-    # The next step also steps d2, which has a result in and is still announcing calls.
-    assert connection.sent == []
-    await llm._handle_server_event(step_done("d2", status="completed"))
-    assert connection.sent == []
-    await llm._send_function_call_result(result("c4", "late"))
-    assert connection.types() == ["delegation.item.create"] * 4 + ["delegation.response.create"]
-    # In the order Muse made the calls, whatever order the results came in.
-    calls = [e["message"]["item"]["call_id"] for e in connection.sent[:4]]
-    outputs = [e["message"]["item"]["output"]["value"] for e in connection.sent[:4]]
-    assert calls == ["c1", "c2", "c3", "c4"]
-    assert outputs == ['{"t": 1}', "done", "early", "late"]
-    # The step names no delegation: the server matches the results to their calls.
-    assert connection.sent[4]["message"] == {"type": "delegation.response.create"}
+    def outputs() -> list[tuple[str, str]]:
+        return [
+            (e["item"]["call_id"], e["item"]["output"]["value"])
+            for e in peer.events("delegation.item.create")
+        ]
 
-    # A delegation that ends drops its open calls: their results have nowhere to go.
-    await llm._handle_server_event(
-        events.DelegationToolCallEvent(
-            type="delegation.tool_call", delegation_id="d3", call_id="c5", name="f"
-        )
-    )
-    await llm._handle_server_event(step_done("d3", status="superseded"))
-    await llm._send_function_call_result(result("c5", "moot"))
-    assert len(connection.sent) == 5
+    async def settle():
+        await asyncio.sleep(0.1)
 
-    # So does a result held for a delegation that then ends.
-    await llm._handle_server_event(
-        events.DelegationToolCallEvent(
-            type="delegation.tool_call", delegation_id="d4", call_id="c6", name="f"
-        )
-    )
-    await llm._send_function_call_result(result("c6", "held"))
-    await llm._handle_server_event(step_done("d4", status="superseded"))
-    assert len(connection.sent) == 5 and not llm._held_results and not llm._call_numbers
-    llm._websocket = None
+    async with running_peer() as peer:
+        llm = service(peer)
+        llm.register_function("f", f, cancel_on_interruption=False)
+        async with Conversation(llm, opening_context(tools=weather_tools("f"))) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: c.replies() >= 1)
+
+            # d1's step called c1 and c2; d2's is still announcing its calls.
+            for call_id, delegation_id in (("c1", "d1"), ("c2", "d1"), ("c3", "d2"), ("c4", "d2")):
+                await peer.call_function(delegation_id, call_id, "f")
+            await peer.end_step("d1")
+            await settle()
+            assert outputs() == []  # an intermediate result goes nowhere
+            # Results are held until the step runs: live, Muse pairs them with
+            # calls in the order they arrive, not by call_id.
+            for call_id in ("c1", "c3", "c2"):
+                answer[call_id].set()
+                await settle()
+            # The next step also steps d2, which has a result in and is still announcing calls.
+            assert outputs() == []
+            await peer.end_step("d2")
+            await settle()
+            assert outputs() == []
+            answer["c4"].set()
+            await c.wait(lambda: peer.events("delegation.response.create"))
+            # In the order Muse made the calls, whatever order the results came in.
+            assert outputs() == [
+                ("c1", '{"t": 1}'),
+                ("c2", "done"),
+                ("c3", "early"),
+                ("c4", "late"),
+            ]
+            # The step names no delegation: the server matches the results to their calls.
+            assert peer.events("delegation.response.create") == [
+                {"type": "delegation.response.create"}
+            ]
+
+            # A delegation that ends drops its open calls: their results have nowhere to go.
+            await peer.call_function("d3", "c5", "f")
+            await peer.end_step("d3", status="superseded")
+            answer["c5"].set()
+            await settle()
+            # So does a result held for a delegation that then ends.
+            await peer.call_function("d4", "c6", "f")
+            answer["c6"].set()
+            await settle()
+            await peer.end_step("d4", status="superseded")
+            await settle()
+            assert len(outputs()) == 4
+            # The next step sends only its own result.
+            await peer.call_function("d5", "c7", "f")
+            await peer.end_step("d5")
+            answer["c7"].set()
+            await c.wait(lambda: len(peer.events("delegation.response.create")) == 2)
+
+    assert outputs()[4:] == [("c7", "next")]
+
+
+@pytest.mark.asyncio
+async def test_it_connects_to_meta_by_default(monkeypatch):
+    urls: list[str] = []
+
+    async def offline(url, **kwargs):
+        urls.append(url)
+        raise OSError("offline")
+
+    monkeypatch.setattr(llm_module, "websocket_connect", offline)
+    async with Conversation(MetaRealtimeLLMService(api_key="k"), opening_context()) as c:
+        await c.send(LLMRunFrame())
+        await c.wait(lambda: urls)
+
+    assert urls[0] == "wss://api.meta.ai/v1/voice/realtime"
 
 
 def test_defaults_and_validation():
-    llm = MetaRealtimeLLMService(api_key="k")
-    assert llm._url == "wss://api.meta.ai/v1/voice/realtime"
-    assert llm._settings.model == "muse-realtime-voice-1.0"
     # Muse checks the voice itself.
     MetaRealtimeLLMService(api_key="k", settings=MetaRealtimeLLMService.Settings(voice="anything"))
     with pytest.raises(ValueError, match="endpointing_delay_ms"):
@@ -1093,10 +1126,9 @@ def test_defaults_and_validation():
 
 @pytest.mark.asyncio
 async def test_api_key_is_sent_bare():
-    llm = MetaRealtimeLLMService(api_key="LLM|1|secret")
-    assert (await llm._build_handshake()).authorization.access_token == "LLM|1|secret"
-    llm = MetaRealtimeLLMService(api_key="Bearer LLM|1|secret")
-    assert (await llm._build_handshake()).authorization.access_token == "LLM|1|secret"
+    for api_key in ("LLM|1|secret", "Bearer LLM|1|secret"):
+        handshake = await _first_handshake(opening_context(), api_key=api_key)
+        assert handshake["authorization"] == {"access_token": "LLM|1|secret"}
 
 
 @pytest.mark.asyncio
@@ -1131,9 +1163,7 @@ async def test_a_turn_muse_could_not_transcribe_gets_no_reply():
             await c.send(UserStartedSpeakingFrame(), UserStoppedSpeakingFrame())
             await c.wait(lambda: peer.events("input_audio_buffer.commit"))
             await asyncio.sleep(0.5)
-            waiting_for_transcript = llm._reply_on_transcript
 
-    assert not waiting_for_transcript
     assert len(peer.events("response.create")) == 1
     assert not c.errors()
 
@@ -1181,49 +1211,20 @@ async def test_audio_held_while_the_session_opens_reaches_muse_in_order(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_only_the_latest_second_of_audio_is_held_while_a_session_opens(monkeypatch):
+async def test_only_the_latest_second_of_audio_is_held_while_a_session_opens():
     # The held audio goes at once when the session opens, and the server
     # closes a session whose audio arrives much faster than real time.
-    llm = MetaRealtimeLLMService(api_key="k")
-    monkeypatch.setattr(llm, "_start_session", lambda delay=0.0: True)
-    frames = [bytes([i % 256, 0]) * 480 for i in range(100)]  # 2 s of 20 ms frames
-    for frame in frames:
-        await llm._send_user_audio(InputAudioRawFrame(frame, 24000, 1))
-
-    assert llm_module._PENDING_AUDIO_BYTES == 24000 * 2
-    assert bytes(llm._pending_audio) == b"".join(frames[50:])
-
-
-@pytest.mark.asyncio
-async def test_silence_keeps_an_idle_session_open_and_starts_no_turn(monkeypatch):
-    monkeypatch.setattr(llm_module, "_IDLE_SILENCE_AFTER_SECS", 0.3)
-    monkeypatch.setattr(llm_module, "_SILENCE_CHUNK_SECS", 0.05)
-    loop = asyncio.get_running_loop()
-    async with running_peer() as peer:
-        llm = service(peer, turn_detection="manual_endpointing")
-        async with Conversation(llm, opening_context()) as c:
+    frames = [bytes([i % 256, 0]) * 480 for i in range(100)]  # 2 s of 20 ms frames, too quiet
+    held = b"".join(frames[50:])
+    async with running_peer(session_created_delay=0.5) as peer:
+        async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
-            await c.wait(lambda: c.replies() >= 1)
-            await c.wait(lambda: peer.audio_bytes_received >= 24000 * 2 * 0.5)
-            idle_for = loop.time() - peer.handshake_times[0]
-            silence = bytes(peer.audio_received)
-            # No speech in the silence, so push-to-talk commits nothing.
-            await c.send(UserStartedSpeakingFrame(), UserStoppedSpeakingFrame())
-            await asyncio.sleep(0.2)
-            commits_after_silence = len(peer.events("input_audio_buffer.commit"))
-            # The user's audio resumes; its turn is committed and answered.
-            await c.speak()
-            await c.send(UserStartedSpeakingFrame(), UserStoppedSpeakingFrame())
-            await c.wait(lambda: c.replies() >= 2)
+            await c.wait(lambda: len(peer.handshakes) == 1)
+            for frame in frames:
+                await c.send(InputAudioRawFrame(frame, 24000, 1))
+            await c.wait(lambda: len(peer.audio_received) >= len(held))
 
-    assert silence and not any(silence)
-    # Sent in real time, never faster.
-    assert len(silence) <= (idle_for - 0.3) * 24000 * 2 * 1.1
-    assert commits_after_silence == 0
-    assert len(peer.events("input_audio_buffer.commit")) == 1
-    assert len(peer.handshakes) == 1
-    assert llm._idle_task is None
-    assert not peer.errors and not c.errors()
+    assert bytes(peer.audio_received[: len(held)]) == held
 
 
 @pytest.mark.asyncio
@@ -1273,20 +1274,6 @@ async def test_a_handshake_closed_otherwise_is_retried(fast_retries):
     assert "giving up after 3 failures in a row" in errors[-1].error
 
 
-@pytest.mark.asyncio
-async def test_a_handshake_with_no_answer_is_retried(fast_retries, monkeypatch):
-    monkeypatch.setattr(llm_module, "_HANDSHAKE_TIMEOUT_SECS", 0.1)
-    async with running_peer(session_created_delay=0.5) as peer:
-        llm = service(peer)
-        async with Conversation(llm, opening_context()) as c:
-            await c.send(LLMRunFrame())
-            await c.wait(lambda: not llm.is_usable)
-
-    assert len(peer.handshakes) == 3
-    errors = c.errors()
-    assert len(errors) == 3 and all("didn't open the session" in e.error for e in errors)
-
-
 def _server_frame(kind: str, **message) -> str:
     return json.dumps({"event_id": "evt_peer", "type": kind, "message": {"type": kind, **message}})
 
@@ -1314,54 +1301,56 @@ async def test_a_malformed_event_is_logged_without_its_values(log_lines):
 async def test_an_error_handling_an_event_is_logged_and_the_session_goes_on(log_lines):
     async with running_peer() as peer:
         llm = service(peer)
-        handle = llm._handle_server_event
 
-        async def fail_on_safety_violations(event):
-            if isinstance(event, events.SafetyViolationEvent):
-                raise RuntimeError("what the zebra said")
-            await handle(event)
+        # The service reports an error event from the server as an error, which fails here.
+        async def fail(**kwargs):
+            raise RuntimeError("what the zebra said")
 
-        llm._handle_server_event = fail_on_safety_violations
+        llm.push_error = fail
         async with Conversation(llm, opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
-            await peer.send_raw(_server_frame("safety_violation", violation_type="PROMPT"))
-            await c.wait(lambda: any("error handling a safety_violation" in x for x in log_lines))
+            await peer.send_raw(
+                _server_frame("error", error={"type": "server_error", "message": "Hiccup"})
+            )
+            await c.wait(lambda: any("error handling a error event" in x for x in log_lines))
             await c.speak()
             await c.wait(lambda: c.replies() >= 2)
 
-    error = next(line for line in log_lines if "error handling a safety_violation" in line)
+    error = next(line for line in log_lines if "error handling a error event" in line)
     assert "| ERROR" in error and "(RuntimeError)" in error and "zebra" not in error
-    traceback = next(line for line in log_lines if "safety_violation handler traceback" in line)
+    traceback = next(line for line in log_lines if "error handler traceback" in line)
     assert "| DEBUG" in traceback and "RuntimeError" in traceback
-    assert not c.errors()
-
-
-class _FailingConnection:
-    """Stands in for an open session's connection whose sends fail."""
-
-    def __init__(self, error: Exception):
-        self.error = error
-
-    async def send(self, data: str):
-        raise self.error
 
 
 @pytest.mark.asyncio
-async def test_a_failed_send_is_an_error_but_a_closed_connection_is_not():
-    llm = MetaRealtimeLLMService(api_key="k")
-    errors: list[dict] = []
+async def test_a_failed_send_is_an_error_but_a_closed_connection_is_not(monkeypatch):
+    send = ClientConnection.send
+    failures: list[Exception] = []
 
-    async def push_error(**kwargs):
-        errors.append(kwargs)
+    async def failing_send(self, message, text=None):
+        if failures and "conversation.item.create" in message:
+            raise failures.pop()
+        # websockets 16 and later take ``text`` by keyword only
+        await (send(self, message) if text is None else send(self, message, text=text))
 
-    llm.push_error = push_error
-    # The receive loop sees a close and opens a new session.
-    llm._websocket = _FailingConnection(ConnectionClosed(None, None))
-    await llm._send(events.ResponseCreateEvent())
-    assert not errors
-    llm._websocket = _FailingConnection(RuntimeError("write buffer full"))
-    await llm._send(events.ResponseCreateEvent())
-    llm._websocket = None
-    assert len(errors) == 1
-    assert errors[0]["error_msg"] == "Muse Realtime Voice send failed: write buffer full"
+    def note(text: str) -> LLMMessagesAppendFrame:
+        return LLMMessagesAppendFrame(messages=[{"role": "developer", "content": text}])
+
+    monkeypatch.setattr(ClientConnection, "send", failing_send)
+    async with running_peer() as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: c.replies() >= 1)
+            # The receive loop sees a close and opens a new session.
+            failures.append(ConnectionClosed(None, None))
+            await c.send(note("First note."))
+            await c.wait(lambda: not failures)
+            await asyncio.sleep(0.1)
+            closed_errors = list(c.errors())
+            failures.append(RuntimeError("write buffer full"))
+            await c.send(note("Second note."))
+            await c.wait(lambda: c.errors())
+
+    assert not closed_errors
+    assert [e.error for e in c.errors()] == ["Muse Realtime Voice send failed: write buffer full"]

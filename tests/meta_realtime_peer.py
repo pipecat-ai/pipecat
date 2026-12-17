@@ -30,6 +30,7 @@ import json
 import math
 import struct
 import uuid
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -52,6 +53,7 @@ from pipecat.processors.aggregators.llm_response_universal import LLMContextAggr
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService
 from pipecat.utils.types import NOT_GIVEN
+from pipecat.workers.base_worker import BaseWorker
 from pipecat.workers.runner import WorkerRunner
 
 RATE = 24000
@@ -178,6 +180,7 @@ class Peer:
         self.url = ""
         self._server: Server | None = None
         self._live: set[ServerConnection] = set()
+        self._sessions: list[_Session] = []
 
     async def start(self) -> str:
         self._server = await serve(self._handle, "127.0.0.1", 0, max_size=None)
@@ -213,6 +216,34 @@ class Peer:
             if e["item"].get("role") == "developer"
         ]
 
+    async def call_function(self, delegation_id: str, call_id: str, name: str):
+        """Have the latest session's Responses backend call a function in a delegation's step."""
+        sess = self._sessions[-1]
+        delegation = sess.delegations.setdefault(delegation_id, {"mode": "RESPONSES", "calls": {}})
+        delegation["calls"][call_id] = None
+        sess.call_owners[call_id] = delegation_id
+        await self._send(
+            sess,
+            "delegation.tool_call",
+            delegation_id=delegation_id,
+            call_id=call_id,
+            name=name,
+            arguments="{}",
+        )
+
+    async def end_step(self, delegation_id: str, status: str = "completed"):
+        """End a delegation's step in the latest session; any other status ends the delegation."""
+        sess = self._sessions[-1]
+        if status != "completed":
+            sess.delegations.pop(delegation_id, None)
+        await self._send(
+            sess,
+            "delegation.response.done",
+            delegation_id=delegation_id,
+            status=status,
+            usage={"total_tokens": 7},
+        )
+
     # -- connection --------------------------------------------------------
 
     async def _handle(self, ws: ServerConnection):
@@ -238,6 +269,7 @@ class Peer:
             return
 
         sess = _Session(ws=ws, handshake=handshake)
+        self._sessions.append(sess)
         self._live.add(ws)
         for entry in sess.session.get("preseeded_history") or []:
             sess.items.append({"id": _id("item"), "role": entry["role"], "_text": entry["text"]})
@@ -784,12 +816,19 @@ class Recorder(FrameProcessor):
 
 
 class Conversation:
-    """The service between the context aggregators, in a running pipeline."""
+    """The service between the context aggregators, in a running pipeline.
+
+    ``workers`` run beside it under the same runner, such as a backend for
+    client delegation.
+    """
 
     INPUT_RATE = 16000  # a typical transport rate, which the service resamples
 
-    def __init__(self, llm: MetaRealtimeLLMService, context: LLMContext):
+    def __init__(
+        self, llm: MetaRealtimeLLMService, context: LLMContext, workers: Sequence[BaseWorker] = ()
+    ):
         self.llm = llm
+        self._workers = workers
         self.context = context
         user, assistant = LLMContextAggregatorPair(context)
         self.up = Recorder(FrameDirection.UPSTREAM)
@@ -808,13 +847,15 @@ class Conversation:
 
     async def __aenter__(self) -> "Conversation":
         runner = WorkerRunner(handle_sigint=False)
-        await runner.add_workers(self.worker)
+        await runner.add_workers(self.worker, *self._workers)
         self._run = asyncio.create_task(runner.run())
         await asyncio.wait_for(self._started.wait(), 5)
         return self
 
     async def __aexit__(self, *exc):
         await self.worker.queue_frame(EndFrame())
+        for worker in self._workers:
+            await worker.end()
         assert self._run is not None
         await asyncio.wait_for(self._run, 10)
 
