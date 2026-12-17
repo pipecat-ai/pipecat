@@ -147,8 +147,7 @@ class MetaRealtimeLLMSettings(LLMSettings):
 
     Parameters:
         voice: Output voice, by its ID in the voice list in the docs, for
-            example ``"rain"``. ``None`` uses the server's default voice. The
-            server checks the ID and refuses an unknown one.
+            example ``"rain"``. ``None`` uses the server's default voice.
         endpointing_delay_ms: How long the server waits after the user stops
             speaking before it ends the turn: 200, 400, 600, 800, 1000 or
             1500. ``native_vad`` turn detection only. ``None`` uses the
