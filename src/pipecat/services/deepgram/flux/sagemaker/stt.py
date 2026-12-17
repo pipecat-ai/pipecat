@@ -298,6 +298,7 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
         """Disconnect from the SageMaker endpoint."""
         self._disconnecting = True
         self._connection_established_event.clear()
+        self._resolved_model = None
         # Discard any in-flight/pending Configure — the connection is going
         # away, so it can no longer be acked or sent.
         self._reset_configure_state()

@@ -1,0 +1,1 @@
+- Added a `resolved_model` property to the Deepgram Flux STT services. It reports the versioned model Flux says is serving the current connection, so a bot that requests a bare name such as `flux-general-en` can tell which version it got. It is `None` until Flux confirms the connection, or when Flux doesn't report the model.

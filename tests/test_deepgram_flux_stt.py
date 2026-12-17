@@ -6,9 +6,11 @@
 
 import asyncio
 import dataclasses
+import io
 import unittest
 
 import pytest
+from loguru import logger
 from websockets.datastructures import Headers
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
@@ -27,6 +29,8 @@ from pipecat.services.deepgram.flux.stt_base import (
     DeepgramFluxSTTSettings,
     FluxConnectionNotConfirmedError,
     FluxFatalError,
+    _code_to_pipecat_language,
+    language_to_deepgram_flux_language,
 )
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
@@ -703,6 +707,140 @@ async def test_unrecognized_warning_is_not_an_error():
     )
 
     assert service.errors == []
+
+
+def _capture_logs():
+    """Attach a loguru sink and return it with the handler id to remove."""
+    sink = io.StringIO()
+    return sink, logger.add(sink, format="{message}")
+
+
+def _flux_service(model: str, **settings) -> DeepgramFluxSTTService:
+    return DeepgramFluxSTTService(
+        api_key="test-key", settings=DeepgramFluxSTTService.Settings(model=model, **settings)
+    )
+
+
+@pytest.mark.parametrize("model", ["flux-general-multi-v1.5", "flux-general-multi-v1.0"])
+def test_versioned_multilingual_model_sends_language_hints(model):
+    service = _flux_service(model, language_hints=[Language.ES, Language.ZH_CN])
+
+    query = service._build_query_string()
+
+    assert f"model={model}" in query
+    assert "language_hint=es" in query
+    assert "language_hint=zh-CN" in query
+
+
+def test_versioned_english_model_drops_language_hints():
+    service = _flux_service("flux-general-en-v1.5", language_hints=[Language.ES])
+    sink, handler_id = _capture_logs()
+    try:
+        query = service._build_query_string()
+    finally:
+        logger.remove(handler_id)
+
+    assert "language_hint" not in query
+    assert "language_hints only supported" in sink.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_versioned_multilingual_model_configures_language_hints():
+    service = _make_fake_flux_service()
+    service._settings.model = "flux-general-multi-v1.5"
+    service._settings.language_hints = [Language.KO]
+
+    await service._send_configure({"language_hints"})
+
+    assert service.sent_messages == [{"type": "Configure", "language_hints": ["ko"]}]
+
+
+@pytest.mark.asyncio
+async def test_versioned_english_model_reports_english():
+    service = _make_fake_flux_service()
+    service._settings.model = "flux-general-en-v1.5"
+
+    await service._handle_turn_info(_turn_info("EndOfTurn"))
+
+    [frame] = service.pushed_frames
+    assert isinstance(frame, TranscriptionFrame)
+    assert frame.language == Language.EN
+
+
+@pytest.mark.asyncio
+async def test_connected_reports_the_resolved_model():
+    service = DeepgramFluxSTTService(api_key="test-key")
+
+    await service._handle_message(
+        {
+            "type": "Connected",
+            "request_id": "abc",
+            "sequence_id": 0,
+            "model_info": [
+                {"uuid": "6c1e1a52-2f1d-4f5a-9a3e-1b3c5d7e9f00", "name": "flux-general-en-v1.0"}
+            ],
+        }
+    )
+
+    assert service.resolved_model == "flux-general-en-v1.0"
+
+    await service._disconnect_websocket()
+
+    assert service.resolved_model is None
+
+
+@pytest.mark.parametrize("model_info", [None, [], [{"uuid": "x"}], ["flux-general-en-v1.0"]])
+@pytest.mark.asyncio
+async def test_connected_without_usable_model_info_leaves_it_unknown(model_info):
+    service = DeepgramFluxSTTService(api_key="test-key")
+    message = {"type": "Connected", "request_id": "abc", "sequence_id": 0}
+    if model_info is not None:
+        message["model_info"] = model_info
+
+    await service._handle_message(message)
+
+    assert service.resolved_model is None
+    assert service._connection_established_event.is_set()
+
+
+@pytest.mark.parametrize(
+    "language,code",
+    [
+        (Language.ZH_CN, "zh-CN"),
+        (Language.ZH_TW, "zh-TW"),
+        (Language.ZH_HK, "zh-HK"),
+        (Language.ZH, "zh-CN"),
+        (Language.YUE, "zh-HK"),
+        (Language.NB, "no"),
+        (Language.NL_BE, "nl-BE"),
+        (Language.XH, "xh"),
+        (Language.PL, "pl"),
+        (Language.EN_GB, "en"),
+    ],
+)
+def test_flux_language_codes(language, code):
+    assert language_to_deepgram_flux_language(language) == code
+
+
+# The languages flux-general-multi-v1.5 supports, as Deepgram's docs list them.
+_FLUX_V1_5_CODES = (
+    "af ar be bn bs bg ca zh-HK zh-CN hr cs da nl en et fi nl-BE fr gl de el gu he hi hu id it "
+    "ja kn ko lv lt mk ms mr no fa pl pt ro ru sr sk sl es sv tl ta te th tr uk vi xh zu"
+).split()
+
+
+def test_flux_multilingual_languages_are_all_verified():
+    """Every language Flux multilingual supports maps both ways without a fallback."""
+    sink, handler_id = _capture_logs()
+    try:
+        languages = [_code_to_pipecat_language(code) for code in _FLUX_V1_5_CODES]
+        resolved = [language_to_deepgram_flux_language(language) for language in languages]
+    finally:
+        logger.remove(handler_id)
+
+    assert None not in languages
+    assert resolved == _FLUX_V1_5_CODES
+    assert "not verified" not in sink.getvalue()
 
 
 if __name__ == "__main__":

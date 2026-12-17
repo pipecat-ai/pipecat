@@ -54,6 +54,11 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
     detect-then-lock flow). ``TranscriptionFrame.language`` reflects whichever
     language Flux detected for each turn.
 
+    A bare model name (``flux-general-en``, ``flux-general-multi``) gets the
+    version Deepgram currently serves for it; a versioned name such as
+    ``flux-general-multi-v1.5`` pins one. ``resolved_model`` reports the
+    version serving the current connection.
+
     Event handlers available (in addition to base events):
 
     - on_start_of_turn(service, transcript): Deepgram detected start of speech
@@ -361,6 +366,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
         """
         try:
             self._connection_established_event.clear()
+            self._resolved_model = None
             # Discard any in-flight/pending Configure — the connection is going
             # away (including ahead of a reconnect), so it can no longer be
             # acked or sent; a reconnect re-applies settings via the URL.
