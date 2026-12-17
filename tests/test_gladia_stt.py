@@ -7,6 +7,8 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any
 
 import aiohttp
 import pytest
@@ -16,11 +18,19 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     ErrorFrame,
+    InputAudioRawFrame,
     StartFrame,
+    TranscriptionFinalizedFrame,
     TranscriptionFrame,
     TranslationFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.gladia.config import (
+    CustomVocabularyItem,
+    RealtimeProcessingConfig,
+    TranslationConfig,
+)
 from pipecat.services.gladia.stt import GladiaSTTService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
@@ -35,7 +45,7 @@ class FakeWebsocket:
         self.messages = asyncio.Queue()
 
     async def send(self, payload):
-        self.sent.append(json.loads(payload))
+        self.sent.append(payload if isinstance(payload, bytes) else json.loads(payload))
 
     async def close(self):
         self.state = State.CLOSED
@@ -55,7 +65,11 @@ class FakeWebsocket:
 
 
 class FakeSessionResponse:
-    ok = True
+    def __init__(self, status=201, text=""):
+        self.status = status
+        self.ok = status < 400
+        self.reason = ""
+        self.body_text = text
 
     async def __aenter__(self):
         return self
@@ -66,16 +80,33 @@ class FakeSessionResponse:
     async def json(self):
         return {"url": "wss://gladia.test/session", "id": "session-1"}
 
+    async def text(self):
+        return self.body_text
 
+
+@dataclass
+class SessionRequest:
+    url: str
+    body: dict[str, Any]
+    params: dict[str, Any]
+
+
+@dataclass
 class FakeClientSession:
+    """A Gladia HTTP session that records each init request."""
+
+    response: FakeSessionResponse = field(default_factory=FakeSessionResponse)
+    requests: list[SessionRequest] = field(default_factory=list)
+
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *args):
         pass
 
-    def post(self, url, **kwargs):
-        return FakeSessionResponse()
+    def post(self, url, *, json=None, params=None, **kwargs):
+        self.requests.append(SessionRequest(url, json or {}, params or {}))
+        return self.response
 
 
 class Capture(FrameProcessor):
@@ -99,14 +130,15 @@ class Capture(FrameProcessor):
 
 
 @asynccontextmanager
-async def connected_service(monkeypatch, **service_kwargs):
+async def connected_service(monkeypatch, *, session=None, **service_kwargs):
     """A started service connected to a fake Gladia session and socket."""
     websocket = FakeWebsocket()
+    session = session or FakeClientSession()
 
     async def websocket_connect(url, **kwargs):
         return websocket
 
-    monkeypatch.setattr(aiohttp, "ClientSession", FakeClientSession)
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda: session)
     monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", websocket_connect)
 
     service = GladiaSTTService(api_key="test-key", **service_kwargs)
@@ -128,7 +160,14 @@ async def connected_service(monkeypatch, **service_kwargs):
 
 
 def _message_types(websocket):
-    return [message["type"] for message in websocket.sent]
+    return [message["type"] for message in websocket.sent if isinstance(message, dict)]
+
+
+async def _wait_until_sent(websocket, count=1):
+    """Wait for the service, which handles frames on its own task, to send to the socket."""
+    async with asyncio.timeout(2):
+        while len(websocket.sent) < count:
+            await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
@@ -285,3 +324,183 @@ async def test_final_transcript_without_diarization_is_one_frame(monkeypatch):
         frames = await downstream.wait_for(TranscriptionFrame)
 
         assert [(frame.text, frame.speaker) for frame in frames] == [("Hello there. Hi.", None)]
+
+
+async def _init_request(monkeypatch, **service_kwargs):
+    session = FakeClientSession()
+    async with connected_service(monkeypatch, session=session, **service_kwargs):
+        pass
+    return session.requests[0]
+
+
+@pytest.mark.asyncio
+async def test_init_requests_solaria_3_at_gladia_connect_eu_by_default(monkeypatch):
+    request = await _init_request(monkeypatch)
+
+    assert request.url == "https://eu.api.gladia.io/v2/live"
+    assert request.body["model"] == "solaria-3"
+    assert request.params == {}
+
+
+@pytest.mark.asyncio
+async def test_init_omits_model_set_to_none(monkeypatch):
+    """With no model, Gladia uses the account's default model."""
+    request = await _init_request(monkeypatch, settings=GladiaSTTService.Settings(model=None))
+
+    assert "model" not in request.body
+
+
+@pytest.mark.asyncio
+async def test_init_sends_profile_and_diarization(monkeypatch):
+    request = await _init_request(
+        monkeypatch, settings=GladiaSTTService.Settings(profile="fast", diarization=True)
+    )
+
+    assert request.body["profile"] == "fast"
+    assert request.body["diarization"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("region", "url"),
+    [
+        ("eu-west", "https://eu.api.gladia.io/v2/live"),
+        ("us-west", "https://us.api.gladia.io/v2/live"),
+    ],
+)
+async def test_deprecated_region_picks_its_gladia_connect_address(monkeypatch, region, url):
+    with pytest.warns(DeprecationWarning, match="region"):
+        request = await _init_request(monkeypatch, region=region)
+
+    assert request.url == url
+    assert request.params == {}
+
+
+@pytest.mark.asyncio
+async def test_deprecated_region_is_sent_as_query_parameter_to_a_set_url(monkeypatch):
+    with pytest.warns(DeprecationWarning, match="region"):
+        request = await _init_request(
+            monkeypatch, region="us-west", url="https://api.gladia.io/v2/live"
+        )
+
+    assert request.url == "https://api.gladia.io/v2/live"
+    assert request.params == {"region": "us-west"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "hint"),
+    [
+        ("https://eu.api.gladia.io/v2/live", "url='https://us.api.gladia.io/v2/live'"),
+        ("https://us.api.gladia.io/v2/live", "url='https://eu.api.gladia.io/v2/live'"),
+        ("https://api.gladia.io/v2/live", "url='https://eu.api.gladia.io/v2/live'"),
+    ],
+)
+async def test_unauthorized_init_names_where_the_key_may_belong(monkeypatch, url, hint):
+    session = FakeClientSession(FakeSessionResponse(401, "invalid or missing gladia key"))
+
+    with pytest.raises(Exception, match=hint.replace(".", r"\.")):
+        async with connected_service(monkeypatch, session=session, url=url):
+            pass
+
+
+@pytest.mark.parametrize(
+    ("build", "field_name"),
+    [
+        (
+            lambda: RealtimeProcessingConfig(words_accurate_timestamps=True),
+            "words_accurate_timestamps",
+        ),
+        (lambda: TranslationConfig(lipsync=True), "lipsync"),
+        (lambda: TranslationConfig(match_original_utterances=True), "match_original_utterances"),
+        (lambda: CustomVocabularyItem(value="Pipecat", intensity=0.5, language="en"), "language"),
+    ],
+)
+def test_fields_gladia_connect_ignores_are_deprecated(build, field_name):
+    with pytest.warns(DeprecationWarning, match=field_name):
+        build()
+
+
+@pytest.mark.asyncio
+async def test_audio_is_sent_as_binary_frames(monkeypatch):
+    async with connected_service(monkeypatch) as (_, websocket, upstream, _):
+        await upstream.process_frame(
+            InputAudioRawFrame(audio=b"\x01\x02" * 160, sample_rate=16000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
+        await _wait_until_sent(websocket)
+
+        assert websocket.sent == [b"\x01\x02" * 160]
+
+
+def _transcript(text, *, from_finalize=None):
+    message = _final_transcript([(text, None)])
+    if from_finalize is not None:
+        message["data"]["from_finalize"] = from_finalize
+    return message
+
+
+async def _stop_speaking(upstream, websocket):
+    """Signal that the user stopped speaking, and wait for the finalize it sends."""
+    await upstream.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await _wait_until_sent(websocket, count=len(websocket.sent) + 1)
+
+
+@pytest.mark.asyncio
+async def test_user_stopped_speaking_sends_finalize(monkeypatch):
+    async with connected_service(monkeypatch) as (_, websocket, upstream, _):
+        await _stop_speaking(upstream, websocket)
+
+        assert _message_types(websocket) == ["finalize"]
+
+
+@pytest.mark.asyncio
+async def test_transcript_from_finalize_is_finalized(monkeypatch):
+    async with connected_service(monkeypatch) as (_, websocket, upstream, downstream):
+        await _stop_speaking(upstream, websocket)
+        websocket.receive(_transcript("Hello there.", from_finalize=True))
+        websocket.receive({"type": "finalize", "data": {"channel": 0, "finalized": True}})
+
+        frames = await downstream.wait_for(TranscriptionFrame)
+        await asyncio.sleep(0.05)
+
+        assert [(frame.text, frame.finalized) for frame in frames] == [("Hello there.", True)]
+        assert not downstream.of(TranscriptionFinalizedFrame)
+
+
+@pytest.mark.asyncio
+async def test_endpointed_transcript_is_not_finalized(monkeypatch):
+    async with connected_service(monkeypatch) as (_, websocket, upstream, downstream):
+        await _stop_speaking(upstream, websocket)
+        websocket.receive(_transcript("Hello there."))
+
+        frames = await downstream.wait_for(TranscriptionFrame)
+
+        assert [frame.finalized for frame in frames] == [False]
+
+
+@pytest.mark.asyncio
+async def test_finalize_with_nothing_open_finalizes_earlier_transcripts(monkeypatch):
+    """Gladia's endpointing already sent the final, so the ack carries ``finalized: false``."""
+    async with connected_service(monkeypatch) as (_, websocket, upstream, downstream):
+        websocket.receive(_transcript("Hello there."))
+        await downstream.wait_for(TranscriptionFrame)
+        await _stop_speaking(upstream, websocket)
+        websocket.receive({"type": "finalize", "data": {"channel": 0, "finalized": False}})
+
+        assert await downstream.wait_for(TranscriptionFinalizedFrame)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", ["cannot change during a session: model", {"message": "model_substituted"}]
+)
+async def test_error_message_reports_error(monkeypatch, error):
+    """Gladia sends ``error`` as a string or as an object with a ``message``."""
+    async with connected_service(monkeypatch) as (_, websocket, upstream, _):
+        websocket.receive({"type": "error", "error": error})
+
+        errors = await upstream.wait_for(ErrorFrame)
+
+        text = error if isinstance(error, str) else error["message"]
+        assert [text in frame.error for frame in errors] == [True]
