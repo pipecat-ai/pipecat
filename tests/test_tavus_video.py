@@ -62,7 +62,9 @@ async def test_an_interruption_drops_the_emotion_of_words_not_yet_heard():
         service = _make_service()
         run = PipelineRun(service)
         async with run.running():
-            await run.send(_word("Wow", [ExpressionDelivery.SURPRISED], 0.2, service))
+            # Far enough out that a slow runner can't make the word heard before the
+            # interruption; one left waiting would hold back the word after it.
+            await run.send(_word("Wow", [ExpressionDelivery.SURPRISED], 60, service))
             await run.send(InterruptionFrame())
             await run.send(_word("Yes", [ExpressionDelivery.HAPPY], None, service))
             await wait_until(fakes.daily.emotions, "the emotion")
