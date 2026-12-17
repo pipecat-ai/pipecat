@@ -582,6 +582,10 @@ class GeminiLiveInteractionsLLMService(LLMService[GeminiInteractionsLLMAdapter])
         except ConnectionClosed as e:
             if not reconnect_requested and not self._closing:
                 logger.warning(f"{self}: connection closed: {e}")
+        if self._closing:
+            # After interaction.complete the server may close the connection
+            # without sending interaction.completed first; either way it ended.
+            self._completed.set()
         return reconnect_requested, attached
 
     async def _complete_interaction(self, *, wait: bool):
