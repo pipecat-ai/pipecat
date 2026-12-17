@@ -14,18 +14,25 @@ from unittest.mock import AsyncMock
 
 from pipecat.frames.frames import (
     AudioRawFrame,
+    EndWorkerFrame,
+    ErrorFrame,
+    Frame,
     InterruptionFrame,
     LLMContextSummaryRequestFrame,
+    LLMContextSummaryResultFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMSummarizeContextFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
     LLMAssistantAggregatorParams,
 )
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
+from pipecat.services.settings import LLMSettings
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.context.llm_context_summarization import (
     LLMAutoContextSummarizationConfig,
@@ -718,96 +725,80 @@ class TestFunctionCallHandling(unittest.TestCase):
         self.assertEqual(result.last_summarized_index, 4)
 
 
-class TestSummaryGenerationExceptions(unittest.IsolatedAsyncioTestCase):
-    """Tests for summary generation exception handling."""
+class _TestLLMService(LLMService):
+    """An LLM service that can run in a pipeline and pushes every frame onward."""
 
-    async def test_generate_summary_raises_on_no_messages(self):
-        """Test that _generate_summary raises RuntimeError when there are no messages to summarize."""
-        llm_service = LLMService()
+    def __init__(self):
+        super().__init__(
+            settings=LLMSettings(
+                model="test-model",
+                system_instruction=None,
+                temperature=None,
+                max_tokens=None,
+                top_p=None,
+                top_k=None,
+                frequency_penalty=None,
+                presence_penalty=None,
+                seed=None,
+                filter_incomplete_user_turns=None,
+                user_turn_completion_config=None,
+            )
+        )
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+
+def _summary_request(request_id: str = "test", **kwargs) -> LLMContextSummaryRequestFrame:
+    """A summary request for a three-message conversation that keeps the last one."""
+    context = LLMContext()
+    context.add_message({"role": "user", "content": "Message 1"})
+    context.add_message({"role": "assistant", "content": "Response 1"})
+    context.add_message({"role": "user", "content": "Message 2"})
+    return LLMContextSummaryRequestFrame(
+        request_id=request_id,
+        context=context,
+        min_messages_to_keep=1,
+        target_context_tokens=1000,
+        summarization_prompt="Summarize this",
+        **kwargs,
+    )
+
+
+class _EndOnSummaryResult(FrameProcessor):
+    """Ends the pipeline once a summary result has passed."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+        if isinstance(frame, LLMContextSummaryResultFrame):
+            await self.push_frame(EndWorkerFrame(), FrameDirection.UPSTREAM)
+
+
+async def _summarize(
+    llm_service: LLMService, frame: LLMContextSummaryRequestFrame
+) -> tuple[LLMContextSummaryResultFrame, list[ErrorFrame]]:
+    """Send a summary request through the service and return its result and errors."""
+    async with asyncio.timeout(5):
+        down, up = await run_test(
+            Pipeline([llm_service, _EndOnSummaryResult()]),
+            frames_to_send=[frame],
+            send_end_frame=False,
+        )
+    [result] = [f for f in down if isinstance(f, LLMContextSummaryResultFrame)]
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    return result, errors
+
+
+class TestSummaryGeneration(unittest.IsolatedAsyncioTestCase):
+    """Tests for summary generation in the LLM service."""
+
+    async def test_no_messages_to_summarize(self):
+        """A context with nothing to summarize returns an error result."""
         context = LLMContext()
-
-        # Add only one message (system), which isn't enough to summarize
+        # Only a system message, which isn't enough to summarize
         context.add_message({"role": "system", "content": "System prompt"})
-
-        frame = LLMContextSummaryRequestFrame(
-            request_id="test",
-            context=context,
-            min_messages_to_keep=1,
-            target_context_tokens=1000,
-            summarization_prompt="Summarize this",
-        )
-
-        with self.assertRaises(RuntimeError) as cm:
-            await llm_service._generate_summary(frame)
-
-        self.assertEqual(str(cm.exception), "No messages to summarize")
-
-    async def test_generate_summary_raises_on_no_run_inference(self):
-        """Test that _generate_summary raises RuntimeError when run_inference is not implemented."""
-        # Create a minimal LLM service - base class raises NotImplementedError
-        llm_service = LLMService()
-
-        context = LLMContext()
-        context.add_message({"role": "user", "content": "Message 1"})
-        context.add_message({"role": "assistant", "content": "Response 1"})
-        context.add_message({"role": "user", "content": "Message 2"})
-
-        frame = LLMContextSummaryRequestFrame(
-            request_id="test",
-            context=context,
-            min_messages_to_keep=1,
-            target_context_tokens=1000,
-            summarization_prompt="Summarize this",
-        )
-
-        with self.assertRaises(RuntimeError) as cm:
-            await llm_service._generate_summary(frame)
-
-        self.assertIn("does not implement run_inference", str(cm.exception))
-        self.assertIn("LLMService", str(cm.exception))
-
-    async def test_generate_summary_raises_on_empty_response(self):
-        """Test that _generate_summary raises RuntimeError when LLM returns empty summary."""
-        llm_service = LLMService()
-        # Mock run_inference to return None
-        llm_service.run_inference = AsyncMock(return_value=None)
-
-        context = LLMContext()
-        context.add_message({"role": "user", "content": "Message 1"})
-        context.add_message({"role": "assistant", "content": "Response 1"})
-        context.add_message({"role": "user", "content": "Message 2"})
-
-        frame = LLMContextSummaryRequestFrame(
-            request_id="test",
-            context=context,
-            min_messages_to_keep=1,
-            target_context_tokens=1000,
-            summarization_prompt="Summarize this",
-        )
-
-        with self.assertRaises(RuntimeError) as cm:
-            await llm_service._generate_summary(frame)
-
-        self.assertEqual(str(cm.exception), "LLM returned empty summary")
-
-    async def test_generate_summary_task_handles_exceptions(self):
-        """Test that _generate_summary_task properly handles exceptions from _generate_summary."""
-        llm_service = LLMService()
-
-        # Mock broadcast_frame to capture the result
-        broadcast_calls = []
-
-        async def mock_broadcast(frame_class, **kwargs):
-            broadcast_calls.append((frame_class, kwargs))
-
-        llm_service.broadcast_frame = mock_broadcast
-
-        # Mock push_error
-        llm_service.push_error = AsyncMock()
-
-        context = LLMContext()
-        context.add_message({"role": "system", "content": "System prompt"})
-
         frame = LLMContextSummaryRequestFrame(
             request_id="test_123",
             context=context,
@@ -816,96 +807,69 @@ class TestSummaryGenerationExceptions(unittest.IsolatedAsyncioTestCase):
             summarization_prompt="Summarize this",
         )
 
-        # Execute the task
-        await llm_service._generate_summary_task(frame)
+        result, errors = await _summarize(_TestLLMService(), frame)
 
-        # Verify broadcast_frame was called with error
-        self.assertEqual(len(broadcast_calls), 1)
-        frame_class, kwargs = broadcast_calls[0]
-        self.assertEqual(kwargs["request_id"], "test_123")
-        self.assertEqual(kwargs["summary"], "")
-        self.assertEqual(kwargs["last_summarized_index"], -1)
+        self.assertEqual(result.request_id, "test_123")
+        self.assertEqual(result.summary, "")
+        self.assertEqual(result.last_summarized_index, -1)
+        self.assertEqual(result.error, "Error generating context summary: No messages to summarize")
+        self.assertEqual(len(errors), 1)
+
+    async def test_no_run_inference(self):
+        """A service without run_inference returns an error result."""
+        result, errors = await _summarize(_TestLLMService(), _summary_request())
+
+        self.assertIn("does not implement run_inference", result.error)
+        self.assertIn("_TestLLMService", result.error)
+        self.assertEqual(len(errors), 1)
+
+    async def test_empty_response(self):
+        """An empty summary from the LLM returns an error result."""
+        llm_service = _TestLLMService()
+        llm_service.run_inference = AsyncMock(return_value=None)
+
+        result, errors = await _summarize(llm_service, _summary_request())
+
         self.assertEqual(
-            kwargs["error"], "Error generating context summary: No messages to summarize"
+            result.error, "Error generating context summary: LLM returned empty summary"
         )
+        self.assertEqual(len(errors), 1)
 
-        # Verify push_error was called
-        llm_service.push_error.assert_called_once()
-
-    async def test_generate_summary_success(self):
-        """Test that _generate_summary returns successfully with valid input."""
-        llm_service = LLMService()
-        # Mock run_inference to return a summary
+    async def test_success(self):
+        """A summary from the LLM is returned with the last summarized index."""
+        llm_service = _TestLLMService()
         llm_service.run_inference = AsyncMock(return_value="This is a summary of the conversation")
 
-        context = LLMContext()
-        context.add_message({"role": "user", "content": "Message 1"})
-        context.add_message({"role": "assistant", "content": "Response 1"})
-        context.add_message({"role": "user", "content": "Message 2"})
+        result, errors = await _summarize(llm_service, _summary_request())
 
-        frame = LLMContextSummaryRequestFrame(
-            request_id="test",
-            context=context,
-            min_messages_to_keep=1,
-            target_context_tokens=1000,
-            summarization_prompt="Summarize this",
-        )
+        self.assertEqual(result.summary, "This is a summary of the conversation")
+        # The index of the last summarized message
+        self.assertEqual(result.last_summarized_index, 1)
+        self.assertIsNone(result.error)
+        self.assertEqual(errors, [])
 
-        summary, last_index = await llm_service._generate_summary(frame)
+    async def test_timeout(self):
+        """A summary that takes too long returns an empty result and pushes an error."""
+        llm_service = _TestLLMService()
 
-        self.assertEqual(summary, "This is a summary of the conversation")
-        self.assertGreater(last_index, -1)
-        self.assertEqual(last_index, 1)  # Should be the index of the last summarized message
-
-    async def test_generate_summary_task_timeout(self):
-        """Test that _generate_summary_task handles timeout correctly."""
-        llm_service = LLMService()
-
-        # Mock _generate_summary to hang
-        async def slow_summary(frame):
+        async def slow_inference(*args, **kwargs):
             await asyncio.sleep(10)
-            return ("summary", 1)
+            return "summary"
 
-        llm_service._generate_summary = slow_summary
+        llm_service.run_inference = slow_inference
 
-        broadcast_calls = []
-
-        async def mock_broadcast(frame_class, **kwargs):
-            broadcast_calls.append((frame_class, kwargs))
-
-        llm_service.broadcast_frame = mock_broadcast
-        llm_service.push_error = AsyncMock()
-
-        context = LLMContext()
-        context.add_message({"role": "user", "content": "Message 1"})
-        context.add_message({"role": "assistant", "content": "Response 1"})
-        context.add_message({"role": "user", "content": "Message 2"})
-
-        frame = LLMContextSummaryRequestFrame(
-            request_id="timeout_test",
-            context=context,
-            min_messages_to_keep=1,
-            target_context_tokens=1000,
-            summarization_prompt="Summarize this",
-            summarization_timeout=0.1,  # Very short timeout
+        result, errors = await _summarize(
+            llm_service,
+            _summary_request("timeout_test", summarization_timeout=0.1),
         )
 
-        await llm_service._generate_summary_task(frame)
-
-        # Should have broadcast an error result
-        self.assertEqual(len(broadcast_calls), 1)
-        _, kwargs = broadcast_calls[0]
-        self.assertEqual(kwargs["request_id"], "timeout_test")
-        self.assertEqual(kwargs["summary"], "")
-        self.assertEqual(kwargs["last_summarized_index"], -1)
-        # error is None for timeout path (push_error is called instead)
-        self.assertIsNone(kwargs["error"])
-
-        # push_error should have been called with timeout message
-        llm_service.push_error.assert_called_once()
-        call_args = llm_service.push_error.call_args
-        error_msg = call_args.kwargs.get("error_msg") or call_args.args[0]
-        self.assertIn("timed out", error_msg)
+        self.assertEqual(result.request_id, "timeout_test")
+        self.assertEqual(result.summary, "")
+        self.assertEqual(result.last_summarized_index, -1)
+        # The timeout is reported as an error frame, not on the result
+        self.assertIsNone(result.error)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("timed out", errors[0].error)
 
 
 class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
@@ -915,6 +879,10 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.utils.asyncio.task_manager import TaskManager
 
         self.task_manager = TaskManager()
+
+    async def _summaries_done(self):
+        """Wait for the summaries the dedicated LLM is generating."""
+        await asyncio.gather(*self.task_manager.current_tasks())
 
     def _create_context_and_config(self, dedicated_llm):
         """Create a context with enough messages and a config with a dedicated LLM."""
@@ -938,7 +906,7 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.processors.aggregators.llm_context_summarizer import LLMContextSummarizer
 
         dedicated_llm = LLMService()
-        dedicated_llm._generate_summary = AsyncMock(return_value=("Dedicated summary", 5))
+        dedicated_llm.run_inference = AsyncMock(return_value="Dedicated summary")
 
         context, config = self._create_context_and_config(dedicated_llm)
         original_message_count = len(context.messages)
@@ -958,14 +926,13 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
 
-        # Wait for the background task to complete
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
 
         # The event should NOT have fired (dedicated LLM handles it internally)
         self.assertFalse(event_fired)
 
         # Verify the dedicated LLM was called
-        dedicated_llm._generate_summary.assert_called_once()
+        dedicated_llm.run_inference.assert_called_once()
 
         # Verify summary was applied to context (message count should decrease)
         self.assertLess(len(context.messages), original_message_count)
@@ -985,11 +952,15 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         dedicated_llm = LLMService()
 
-        async def slow_summary(frame):
-            await asyncio.sleep(10)
-            return ("summary", 1)
+        calls = 0
 
-        dedicated_llm._generate_summary = slow_summary
+        async def slow_inference(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(10)
+            return "summary"
+
+        dedicated_llm.run_inference = slow_inference
 
         context, config = self._create_context_and_config(dedicated_llm)
         config.summary_config.summarization_timeout = 0.1  # Very short timeout
@@ -1003,14 +974,15 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
 
-        # Wait for the background task to complete (timeout + some buffer)
-        await asyncio.sleep(0.3)
+        await self._summaries_done()
 
         # Context should be unchanged (timeout = error = no summary applied)
         self.assertEqual(len(context.messages), original_message_count)
 
         # Summarization state should be cleared so new requests can be made
-        self.assertFalse(summarizer._summarization_in_progress)
+        await summarizer.process_frame(LLMFullResponseStartFrame())
+        await self._summaries_done()
+        self.assertEqual(calls, 2)
 
         await summarizer.cleanup()
 
@@ -1019,9 +991,7 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.processors.aggregators.llm_context_summarizer import LLMContextSummarizer
 
         dedicated_llm = LLMService()
-        dedicated_llm._generate_summary = AsyncMock(
-            side_effect=RuntimeError("LLM connection failed")
-        )
+        dedicated_llm.run_inference = AsyncMock(side_effect=RuntimeError("LLM connection failed"))
 
         context, config = self._create_context_and_config(dedicated_llm)
         summarizer = LLMContextSummarizer(context=context, config=config)
@@ -1034,14 +1004,15 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
 
-        # Wait for the background task to complete
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
 
         # Context should be unchanged (exception = error = no summary applied)
         self.assertEqual(len(context.messages), original_message_count)
 
-        # Summarization state should be cleared
-        self.assertFalse(summarizer._summarization_in_progress)
+        # Summarization state should be cleared so new requests can be made
+        await summarizer.process_frame(LLMFullResponseStartFrame())
+        await self._summaries_done()
+        self.assertEqual(dedicated_llm.run_inference.call_count, 2)
 
         await summarizer.cleanup()
 
@@ -1050,7 +1021,7 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.processors.aggregators.llm_context_summarizer import LLMContextSummarizer
 
         dedicated_llm = LLMService()
-        dedicated_llm._generate_summary = AsyncMock(return_value=("Summary", 1))
+        dedicated_llm.run_inference = AsyncMock(return_value="Summary")
 
         context, config = self._create_context_and_config(dedicated_llm)
         summarizer = LLMContextSummarizer(context=context, config=config)
@@ -1066,7 +1037,7 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.frames.frames import LLMFullResponseStartFrame
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
 
         self.assertFalse(event_fired)
 
@@ -1114,14 +1085,15 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
     async def test_interruption_keeps_dedicated_llm_summary(self):
         """Test that an interruption does not restart a dedicated LLM summary."""
         dedicated_llm = LLMService()
-        request_ids = []
+        calls = 0
 
-        async def generate_summary(frame):
-            request_ids.append(frame.request_id)
+        async def slow_inference(*args, **kwargs):
+            nonlocal calls
+            calls += 1
             await asyncio.sleep(0.5)
-            return (f"Summary {len(request_ids)}", 5)
+            return f"Summary {calls}"
 
-        dedicated_llm._generate_summary = generate_summary
+        dedicated_llm.run_inference = slow_inference
 
         context, config = self._create_context_and_config(dedicated_llm)
         aggregator = self._create_assistant_aggregator(context, config)
@@ -1137,7 +1109,7 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         ]
         await run_test(aggregator, frames_to_send=frames_to_send)
 
-        self.assertEqual(len(request_ids), 1)
+        self.assertEqual(calls, 1)
         self.assertIn("Summary 1", context.messages[0]["content"])
 
     async def test_end_frame_cancels_dedicated_llm_summary(self):
@@ -1145,16 +1117,16 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         dedicated_llm = LLMService()
         cancelled = False
 
-        async def generate_summary(frame):
+        async def slow_inference(*args, **kwargs):
             nonlocal cancelled
             try:
                 await asyncio.sleep(10)
             except asyncio.CancelledError:
                 cancelled = True
                 raise
-            return ("Summary", 5)
+            return "Summary"
 
-        dedicated_llm._generate_summary = generate_summary
+        dedicated_llm.run_inference = slow_inference
 
         context, config = self._create_context_and_config(dedicated_llm)
         aggregator = self._create_assistant_aggregator(context, config)
@@ -1173,22 +1145,29 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
         from pipecat.processors.aggregators.llm_context_summarizer import LLMContextSummarizer
 
         dedicated_llm = LLMService()
-        dedicated_llm._generate_summary = AsyncMock(return_value=("Dedicated summary", 5))
+        dedicated_llm.run_inference = AsyncMock(return_value="Dedicated summary")
 
         context, _ = self._create_context_and_config(dedicated_llm)
         config = LLMAutoContextSummarizationConfig(max_context_tokens=20)
         summarizer = LLMContextSummarizer(context=context, config=config)
         await summarizer.setup(frame_processor_setup(self.task_manager))
 
+        requests = []
+
+        @summarizer.event_handler("on_request_summarization")
+        async def on_request_summarization(summarizer, frame):
+            requests.append(frame)
+
         await summarizer.process_frame(
             LLMSummarizeContextFrame(config=LLMContextSummaryConfig(llm=dedicated_llm))
         )
-        await asyncio.sleep(0.1)
+        await self._summaries_done()
 
         await summarizer.process_frame(LLMFullResponseStartFrame())
-        self.assertTrue(summarizer._summarization_in_progress)
+        self.assertEqual(len(requests), 1)
         await summarizer.process_frame(InterruptionFrame())
-        self.assertFalse(summarizer._summarization_in_progress)
+        await summarizer.process_frame(LLMFullResponseStartFrame())
+        self.assertEqual(len(requests), 2)
 
         await summarizer.cleanup()
 
@@ -1388,7 +1367,7 @@ class TestLLMSpecificMessageHandling(unittest.TestCase):
         self.assertIn("ASSISTANT: Hi there", transcript)
 
     def test_function_call_tracking_skips_specific_messages(self):
-        """Test that _get_function_calls_in_progress_index skips LLMSpecificMessage."""
+        """Test that function call tracking skips LLMSpecificMessage objects."""
         messages = [
             {"role": "user", "content": "What time is it?"},
             LLMSpecificMessage(llm="google", message={}),
@@ -1405,12 +1384,15 @@ class TestLLMSpecificMessageHandling(unittest.TestCase):
             },
             LLMSpecificMessage(llm="google", message={}),
             {"role": "tool", "tool_call_id": "call_123", "content": '{"time": "10:30 AM"}'},
+            {"role": "user", "content": "Thanks"},
         ]
+        context = LLMContext(messages=messages)
 
-        result = LLMContextSummarizationUtil._get_earliest_function_call_not_resolved_in_range(
-            messages, 0, len(messages)
-        )
-        self.assertEqual(result, -1)
+        result = LLMContextSummarizationUtil.get_messages_to_summarize(context, 1)
+
+        # The resolved call is summarized along with everything before it
+        self.assertEqual(len(result.messages), 5)
+        self.assertEqual(result.last_summarized_index, 4)
 
 
 if __name__ == "__main__":

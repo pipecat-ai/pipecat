@@ -7,29 +7,95 @@
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock
+from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from websockets.protocol import State
 
-from pipecat.frames.frames import ErrorFrame, TTSSpeakFrame, TTSStoppedFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    StartFrame,
+    TTSSpeakFrame,
+    TTSStoppedFrame,
+    TTSUpdateSettingsFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.sarvam.tts import SarvamHttpTTSService, SarvamTTSService
+from pipecat.services.settings import TTSSettings
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 V4_FLASH = "bulbul:v4-flash"
 
 
 class _FakeWebsocket:
-    def __init__(self, *, state=State.OPEN):
-        self.state = state
-        self.sent = []
+    """A Sarvam connection: records what the service sends and answers each
+    text message with ``reply_to_text``, if set."""
 
-    async def send(self, message):
-        self.sent.append(message)
+    def __init__(self, url: str, reply_to_text: str | None):
+        self.url = url
+        self.state = State.OPEN
+        self.sent: list[dict] = []
+        self._reply_to_text = reply_to_text
+        self._replies: asyncio.Queue[str | None] = asyncio.Queue()
+
+    @property
+    def model(self) -> str:
+        return parse_qs(urlparse(self.url).query)["model"][0]
+
+    @property
+    def configs(self) -> list[dict]:
+        return [m["data"] for m in self.sent if m["type"] == "config"]
+
+    async def send(self, message: str):
+        self.sent.append(json.loads(message))
+        if self._reply_to_text and self.sent[-1]["type"] == "text":
+            self._replies.put_nowait(self._reply_to_text)
+
+    async def ping(self):
+        pass
 
     async def close(self):
         self.state = State.CLOSED
+        self._replies.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        reply = await self._replies.get()
+        if reply is None:
+            raise StopAsyncIteration
+        return reply
+
+
+class _FakeSarvam:
+    """Stands in for ``websocket_connect``, opening fake Sarvam connections."""
+
+    def __init__(self, reply_to_text: str | None = None):
+        self.reply_to_text = reply_to_text
+        self.connections: list[_FakeWebsocket] = []
+
+    async def connect(self, url, **kwargs):
+        websocket = _FakeWebsocket(url, self.reply_to_text)
+        self.connections.append(websocket)
+        return websocket
+
+    @property
+    def config(self) -> dict:
+        """The last config the service sent."""
+        configs = self.connections[-1].configs
+        assert configs, "no config message was sent"
+        return configs[-1]
+
+
+@pytest.fixture
+def sarvam(monkeypatch) -> _FakeSarvam:
+    fake = _FakeSarvam()
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", fake.connect)
+    return fake
 
 
 class _FakeResponse:
@@ -56,6 +122,48 @@ class _FakeSession:
         return _FakeResponse()
 
 
+class _Passthrough(FrameProcessor):
+    """Passes frames on, so the service under test has neighbours."""
+
+    def __init__(self):
+        super().__init__(enable_direct_mode=True)
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        await self.push_frame(frame, direction)
+
+
+@asynccontextmanager
+async def _running(service: FrameProcessor):
+    """Set up and start ``service`` in an output at a rate no Sarvam model defaults to."""
+    manager = TaskManager()
+    setup = frame_processor_setup(manager, audio_out_sample_rate=16000)
+    before, after = _Passthrough(), _Passthrough()
+    before.link(service)
+    service.link(after)
+    processors = [before, service, after]
+    for processor in processors:
+        await processor.setup(setup)
+    await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+    try:
+        yield
+    finally:
+        for processor in processors:
+            await processor.cleanup()
+        for task in list(manager.current_tasks()):
+            await manager.cancel_task(task)
+
+
+async def _update(service: FrameProcessor, delta: TTSSettings):
+    await service.process_frame(TTSUpdateSettingsFrame(delta=delta), FrameDirection.DOWNSTREAM)
+
+
+def _settings(service: SarvamHttpTTSService) -> SarvamHttpTTSService.Settings:
+    settings = service.settings
+    assert isinstance(settings, SarvamHttpTTSService.Settings)
+    return settings
+
+
 def _service(**settings_kwargs) -> SarvamTTSService:
     settings_kwargs.setdefault("model", V4_FLASH)
     return SarvamTTSService(
@@ -65,142 +173,248 @@ def _service(**settings_kwargs) -> SarvamTTSService:
 
 def _http_service(session: _FakeSession, **settings_kwargs) -> SarvamHttpTTSService:
     settings_kwargs.setdefault("model", V4_FLASH)
-    service = SarvamHttpTTSService(
+    return SarvamHttpTTSService(
         api_key="test-key",
         aiohttp_session=session,  # type: ignore[arg-type]
         settings=SarvamHttpTTSService.Settings(**settings_kwargs),
     )
-    service._sample_rate = service._init_sample_rate
-    return service
 
 
-def _sent_config(service: SarvamTTSService) -> dict:
-    """Read back the config the service put on the wire."""
-    messages = [json.loads(m) for m in service._websocket.sent]
-    configs = [m["data"] for m in messages if m["type"] == "config"]
-    assert configs, "no config message was sent"
-    return configs[-1]
-
-
-def _url_model(service: SarvamTTSService) -> str:
-    return parse_qs(urlparse(service._websocket_url).query)["model"][0]
-
-
-async def _synthesize(service: SarvamHttpTTSService) -> dict:
+async def _synthesize(service: SarvamHttpTTSService, session: _FakeSession) -> dict:
+    """Synthesize on a set-up service and return the payload it posted."""
     async for _ in service.run_tts("hello", "ctx"):
         pass
-    return service._session.payloads[-1]
+    return session.payloads[-1]
 
 
-def test_v4_flash_defaults():
+@pytest.mark.asyncio
+async def test_websocket_service_defaults_to_v4_flash(sarvam):
+    service = SarvamTTSService(api_key="test-key")
+
+    async with _running(service):
+        pass
+
+    assert _settings(service).model == V4_FLASH
+    assert sarvam.connections[0].model == V4_FLASH
+    assert _settings(service).voice == "shubh_en_narration_gentle"
+
+
+def test_http_service_defaults_to_v4_flash():
+    service = SarvamHttpTTSService(api_key="test-key", aiohttp_session=_FakeSession())  # type: ignore[arg-type]
+
+    assert _settings(service).model == V4_FLASH
+    assert _settings(service).voice == "shubh_en_narration_gentle"
+
+
+def test_bulbul_v3_keeps_its_own_default_voice():
+    service = SarvamTTSService(
+        api_key="test-key", settings=SarvamTTSService.Settings(model="bulbul:v3")
+    )
+
+    assert _settings(service).voice == "shubh"
+
+
+@pytest.fixture
+def warnings():
+    """Collect loguru warnings."""
+    from loguru import logger
+
+    messages = []
+    handler_id = logger.add(messages.append, level="WARNING", format="{message}")
+    yield messages
+    logger.remove(handler_id)
+
+
+def _http(session: _FakeSession, **kwargs) -> SarvamHttpTTSService:
+    return SarvamHttpTTSService(api_key="test-key", aiohttp_session=session, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build",
+    [
+        # As `pipecat init` generates it: `voice=os.getenv("SARVAM_VOICE_ID")`, no model.
+        lambda session: SarvamTTSService(
+            api_key="test-key", settings=SarvamTTSService.Settings(voice="priya")
+        ),
+        lambda session: _http(session, settings=SarvamHttpTTSService.Settings(voice="priya")),
+        lambda session: SarvamTTSService(api_key="test-key", voice_id="priya"),
+        lambda session: _http(session, voice_id="priya"),
+    ],
+    ids=["websocket", "http", "websocket-voice_id", "http-voice_id"],
+)
+async def test_a_v3_voice_without_a_model_stays_on_v3(build, sarvam, warnings):
+    """v4-flash refuses every v3 voice, so the old default model is kept."""
+    session = _FakeSession()
+    service = build(session)
+
+    async with _running(service):
+        if isinstance(service, SarvamTTSService):
+            assert sarvam.connections[0].model == "bulbul:v3"
+            request = sarvam.config
+        else:
+            request = await _synthesize(service, session)
+
+    assert _settings(service).model == "bulbul:v3"
+    assert _settings(service).voice == "priya"
+    assert request["model"] == "bulbul:v3"
+    assert request["speaker"] == "priya"
+    assert service.sample_rate == 24000
+    assert int(request["speech_sample_rate"]) == 24000
+    assert any("'priya'" in m and 'model="bulbul:v3"' in m for m in warnings)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: SarvamTTSService(
+            api_key="test-key", settings=SarvamTTSService.Settings(model=V4_FLASH, voice="priya")
+        ),
+        lambda: _http(
+            _FakeSession(), settings=SarvamHttpTTSService.Settings(model=V4_FLASH, voice="priya")
+        ),
+        lambda: SarvamTTSService(api_key="test-key", model=V4_FLASH, voice_id="priya"),
+    ],
+    ids=["websocket", "http", "websocket-deprecated-model"],
+)
+def test_an_explicit_model_with_a_v3_voice_is_left_alone(build, warnings):
+    service = build()
+
+    assert _settings(service).model == V4_FLASH
+    assert _settings(service).voice == "priya"
+    assert not any("bulbul:v3 voice" in m for m in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_v4_flash_voice_without_a_model_uses_v4_flash(sarvam, warnings):
+    service = SarvamTTSService(
+        api_key="test-key", settings=SarvamTTSService.Settings(voice="ritu_hi_edtech")
+    )
+
+    async with _running(service):
+        pass
+
+    assert _settings(service).model == V4_FLASH
+    assert sarvam.connections[0].model == V4_FLASH
+    assert not any("bulbul:v3 voice" in m for m in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_v3_voice_on_v4_flash_is_left_to_the_api(sarvam, warnings):
+    """Sarvam rejects the voice with a 400 that names it, so Pipecat neither switches nor warns."""
+    service = _service()
+
+    async with _running(service):
+        await _update(service, SarvamTTSService.Settings(voice="priya"))
+
+    assert _settings(service).model == V4_FLASH
+    assert len(sarvam.connections) == 1
+    assert sarvam.config["speaker"] == "priya"
+    assert not any("bulbul:v3 voice" in m for m in warnings)
+
+
+@pytest.mark.asyncio
+async def test_v4_flash_defaults(sarvam):
     """The service has to land on the same speaker and rate the API defaults to."""
     service = _service()
 
-    assert service._settings.voice == "shubh_en_narration_gentle"
-    assert service._init_sample_rate == 24000
-    assert service._settings.enable_preprocessing is True
+    async with _running(service):
+        pass
+
+    assert _settings(service).voice == "shubh_en_narration_gentle"
+    assert service.sample_rate == 24000
+    assert sarvam.config["speech_sample_rate"] == "24000"
+    assert _settings(service).enable_preprocessing is True
 
 
 @pytest.mark.asyncio
-async def test_v4_flash_sends_pitch_and_loudness():
-    """v4-flash applies both; the v3 models ignore them."""
-    service = _service(pitch=0.3, loudness=1.5, pace=1.2)
-    service._websocket = _FakeWebsocket()
+@pytest.mark.parametrize("model", ["bulbul:v3", V4_FLASH])
+async def test_both_models_send_every_voice_control(model, sarvam):
+    """Sarvam takes pace, pitch, loudness and temperature on v3 and v4-flash alike."""
+    service = _service(model=model, voice=None, pitch=0.3, loudness=1.5, pace=1.2, temperature=0.9)
 
-    await service._send_config()
-    config = _sent_config(service)
+    async with _running(service):
+        pass
 
+    config = sarvam.config
     assert config["pitch"] == 0.3
     assert config["loudness"] == 1.5
     assert config["pace"] == 1.2
+    assert config["temperature"] == 0.9
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("temperature", [0.6, 0.9])
-async def test_v4_flash_drops_temperature(temperature):
-    """The API pins it to 0.6, so sending any value would only mislead."""
-    service = _service(temperature=temperature)
-    service._websocket = _FakeWebsocket()
-
-    await service._send_config()
-
-    assert "temperature" not in _sent_config(service)
-
-
-@pytest.mark.asyncio
-async def test_v4_flash_drops_a_runtime_temperature_update():
+async def test_a_runtime_temperature_update_reaches_v4_flash(sarvam):
     service = _service()
-    service._websocket = _FakeWebsocket()
 
-    await service._update_settings(SarvamTTSService.Settings(temperature=0.9))
+    async with _running(service):
+        await _update(service, SarvamTTSService.Settings(temperature=0.9))
 
-    assert "temperature" not in _sent_config(service)
+    assert sarvam.config["temperature"] == 0.9
 
 
 def test_v4_flash_clamps_pace_to_its_own_range():
     service = _service(pace=2.5)
 
-    assert service._settings.pace == 2.0
+    assert _settings(service).pace == 2.0
 
 
 @pytest.mark.asyncio
-async def test_switching_to_v4_flash_reconnects_with_its_capabilities(monkeypatch):
+async def test_switching_to_v4_flash_reconnects_with_its_capabilities(sarvam):
     """The model is pinned on the URL, so the switch needs a new connection."""
     service = _service(model="bulbul:v3", voice=None)
-    disconnect, connect = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(service, "_disconnect", disconnect)
-    monkeypatch.setattr(service, "_connect", connect)
 
-    await service._update_settings(SarvamTTSService.Settings(model=V4_FLASH))
+    async with _running(service):
+        await _update(service, SarvamTTSService.Settings(model=V4_FLASH, pitch=0.3))
 
-    assert _url_model(service) == V4_FLASH
-    assert service._config.supports_pitch is True
+    first, second = sarvam.connections
+    assert first.state is State.CLOSED
+    assert second.model == V4_FLASH
+    assert sarvam.config["model"] == V4_FLASH
+    assert sarvam.config["pitch"] == 0.3
     # bulbul:v4-flash rejects the v3 default, so the voice moves with the model.
-    assert service._settings.voice == "shubh_en_narration_gentle"
-    disconnect.assert_awaited_once()
-    connect.assert_awaited_once()
+    assert _settings(service).voice == "shubh_en_narration_gentle"
+    assert sarvam.config["speaker"] == "shubh_en_narration_gentle"
 
 
 @pytest.mark.asyncio
-async def test_a_voice_switched_with_the_model_is_kept(monkeypatch):
+async def test_a_voice_switched_with_the_model_is_kept(sarvam):
     service = _service(model="bulbul:v3", voice=None)
-    monkeypatch.setattr(service, "_disconnect", AsyncMock())
-    monkeypatch.setattr(service, "_connect", AsyncMock())
 
-    await service._update_settings(
-        SarvamTTSService.Settings(model=V4_FLASH, voice="ritu_hi_edtech")
-    )
+    async with _running(service):
+        await _update(service, SarvamTTSService.Settings(model=V4_FLASH, voice="ritu_hi_edtech"))
 
-    assert service._settings.voice == "ritu_hi_edtech"
+    assert _settings(service).voice == "ritu_hi_edtech"
+    assert sarvam.config["speaker"] == "ritu_hi_edtech"
 
 
 @pytest.mark.asyncio
-async def test_an_unsupported_model_update_is_ignored(monkeypatch):
+async def test_an_unsupported_model_update_is_ignored(sarvam):
     service = _service(model="bulbul:v3", voice=None)
-    service._websocket = _FakeWebsocket()
-    connect = AsyncMock()
-    monkeypatch.setattr(service, "_connect", connect)
 
-    changed = await service._update_settings(SarvamTTSService.Settings(model="bulbul:v9"))
+    async with _running(service):
+        await _update(service, SarvamTTSService.Settings(model="bulbul:v9"))
 
-    assert service._settings.model == "bulbul:v3"
-    assert _url_model(service) == "bulbul:v3"
-    assert "model" not in changed
-    connect.assert_not_awaited()
+    assert _settings(service).model == "bulbul:v3"
+    assert len(sarvam.connections) == 1
+    assert sarvam.connections[0].model == "bulbul:v3"
+    # Nothing changed, so no new config is sent.
+    assert len(sarvam.connections[0].configs) == 1
 
 
 @pytest.mark.asyncio
-async def test_http_payload_carries_only_the_parameters_v4_flash_supports():
+async def test_http_payload_carries_every_voice_control():
     session = _FakeSession()
     service = _http_service(session, pitch=0.3, loudness=1.5, temperature=0.9)
 
-    payload = await _synthesize(service)
+    async with _running(service):
+        payload = await _synthesize(service, session)
 
     assert payload["model"] == V4_FLASH
     assert payload["speaker"] == "shubh_en_narration_gentle"
     assert payload["pitch"] == 0.3
     assert payload["loudness"] == 1.5
-    assert "temperature" not in payload
+    assert payload["temperature"] == 0.9
 
 
 @pytest.mark.asyncio
@@ -209,45 +423,34 @@ async def test_switching_the_http_service_to_v4_flash_takes_its_capabilities():
     session = _FakeSession()
     service = _http_service(session, model="bulbul:v3", voice=None)
 
-    await service._update_settings(
-        SarvamHttpTTSService.Settings(model=V4_FLASH, pitch=0.3, loudness=1.5)
-    )
-    payload = await _synthesize(service)
+    async with _running(service):
+        await _update(
+            service, SarvamHttpTTSService.Settings(model=V4_FLASH, pitch=0.3, loudness=1.5)
+        )
+        payload = await _synthesize(service, session)
 
     assert payload["model"] == V4_FLASH
     assert payload["speaker"] == "shubh_en_narration_gentle"
     assert payload["pitch"] == 0.3
-    assert "temperature" not in payload
 
 
-class _ErroringWebsocket(_FakeWebsocket):
-    """Answers each text message with a Sarvam error message."""
-
-    def __init__(self):
-        super().__init__()
-        self._replies: asyncio.Queue[str | None] = asyncio.Queue()
-
-    async def send(self, message):
-        await super().send(message)
-        if json.loads(message).get("type") == "text":
-            error = {"type": "error", "data": {"message": "Unable to process text"}}
-            self._replies.put_nowait(json.dumps(error))
-
-    async def close(self):
-        await super().close()
-        self._replies.put_nowait(None)
-
-    async def __aiter__(self):
-        while (reply := await self._replies.get()) is not None:
-            yield reply
+def _error_msg(message: str, request_id: str | None) -> str:
+    data = {"message": message}
+    if request_id:
+        data["request_id"] = request_id
+    return json.dumps({"type": "error", "data": data})
 
 
 @pytest.mark.asyncio
-async def test_a_server_error_is_reported_once_and_ends_the_turn(monkeypatch):
+async def test_a_server_error_is_reported_once_and_ends_the_turn(sarvam, monkeypatch):
     """A Sarvam error is reported once, and the turn it cut short ends right away
     instead of waiting out stop_frame_timeout_s."""
-    service = _service()
-    monkeypatch.setattr(service, "_websocket_connect", AsyncMock(return_value=_ErroringWebsocket()))
+    sarvam.reply_to_text = _error_msg("Unable to process text", None)
+    service = SarvamTTSService(
+        api_key="test-key",
+        settings=SarvamTTSService.Settings(model=V4_FLASH),
+        stop_frame_timeout_s=10,
+    )
     stopped_at = None
     original_push_frame = service.push_frame
 
@@ -267,7 +470,7 @@ async def test_a_server_error_is_reported_once_and_ends_the_turn(monkeypatch):
     sarvam_errors = [f for f in up if isinstance(f, ErrorFrame) and "TTS Error" in f.error]
     assert len(sarvam_errors) == 1
     assert len([f for f in down if isinstance(f, TTSStoppedFrame)]) == 1
-    assert stopped_at is not None and stopped_at - started_at < 1.0
+    assert stopped_at is not None and stopped_at - started_at < 5.0
 
 
 @pytest.mark.parametrize("settings_cls", [SarvamTTSService.Settings, SarvamHttpTTSService.Settings])
@@ -289,13 +492,13 @@ def test_settings_dicts_accept_the_sarvam_api_names(settings_cls, key, field, va
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["voice_id", "speaker"])
-async def test_a_voice_from_a_settings_dict_is_sent_as_the_speaker(key):
+async def test_a_voice_from_a_settings_dict_is_sent_as_the_speaker(key, sarvam):
     service = _service(model="bulbul:v3")
-    service._websocket = _FakeWebsocket()
 
-    await service._update_settings(SarvamTTSService.Settings.from_mapping({key: "priya"}))
+    async with _running(service):
+        await _update(service, SarvamTTSService.Settings.from_mapping({key: "priya"}))
 
-    assert _sent_config(service)["speaker"] == "priya"
+    assert sarvam.config["speaker"] == "priya"
 
 
 @pytest.mark.asyncio
@@ -304,34 +507,11 @@ async def test_a_voice_from_a_settings_dict_reaches_the_http_payload(key):
     session = _FakeSession()
     service = _http_service(session, model="bulbul:v3")
 
-    await service._update_settings(SarvamHttpTTSService.Settings.from_mapping({key: "priya"}))
-    payload = await _synthesize(service)
+    async with _running(service):
+        await _update(service, SarvamHttpTTSService.Settings.from_mapping({key: "priya"}))
+        payload = await _synthesize(service, session)
 
     assert payload["speaker"] == "priya"
-
-
-def _error_msg(message: str, request_id: str | None) -> str:
-    data = {"message": message}
-    if request_id:
-        data["request_id"] = request_id
-    return json.dumps({"type": "error", "data": data})
-
-
-async def _receive(service: SarvamTTSService, messages: list[str]):
-    """Run `_receive_messages` over one connection carrying `messages`."""
-
-    async def connection():
-        for message in messages:
-            yield message
-
-    service.append_to_audio_context = AsyncMock()
-    service.remove_audio_context = AsyncMock()
-    service.audio_context_available = lambda context_id: True
-    service.push_error = AsyncMock()
-    service.get_active_audio_context_id = lambda: "ctx"
-    service._get_websocket = connection
-
-    await service._receive_messages()
 
 
 @pytest.mark.asyncio
@@ -339,10 +519,61 @@ async def _receive(service: SarvamTTSService, messages: list[str]):
     "request_id, expected",
     [("req-a", "TTS Error: bad text (request ID: req-a)"), (None, "TTS Error: bad text")],
 )
-async def test_an_error_carries_its_request_id(request_id, expected):
+async def test_an_error_carries_its_request_id(request_id, expected, sarvam):
+    sarvam.reply_to_text = _error_msg("bad text", request_id)
     service = _service()
 
-    await _receive(service, [_error_msg("bad text", request_id)])
+    down, up = await run_test(
+        service, frames_to_send=[TTSSpeakFrame("Hello."), SleepFrame(sleep=0.2)]
+    )
 
-    service.push_error.assert_awaited_once_with(error_msg=expected)
-    service.remove_audio_context.assert_awaited_once_with("ctx")
+    errors = [f.error for f in up if isinstance(f, ErrorFrame) and "TTS Error" in f.error]
+    assert errors == [expected]
+    assert len([f for f in down if isinstance(f, TTSStoppedFrame)]) == 1
+
+
+@pytest.mark.asyncio
+async def test_dict_id_is_sent_in_the_websocket_config(sarvam):
+    service = _service(dict_id="p_5cb7faa6")
+
+    async with _running(service):
+        pass
+
+    assert sarvam.config["dict_id"] == "p_5cb7faa6"
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_dict_id_update_resends_the_config(sarvam):
+    service = _service()
+
+    async with _running(service):
+        await _update(service, SarvamTTSService.Settings(dict_id="p_5cb7faa6"))
+
+    assert len(sarvam.connections[0].configs) == 2
+    assert sarvam.config["dict_id"] == "p_5cb7faa6"
+
+
+@pytest.mark.asyncio
+async def test_dict_id_reaches_the_http_payload():
+    session = _FakeSession()
+    service = _http_service(session, dict_id="p_5cb7faa6")
+
+    async with _running(service):
+        payload = await _synthesize(service, session)
+
+    assert payload["dict_id"] == "p_5cb7faa6"
+
+
+@pytest.mark.asyncio
+async def test_no_dict_id_is_sent_by_default(sarvam):
+    service = _service()
+    session = _FakeSession()
+    http_service = _http_service(session)
+
+    async with _running(service):
+        pass
+    async with _running(http_service):
+        payload = await _synthesize(http_service, session)
+
+    assert "dict_id" not in sarvam.config
+    assert "dict_id" not in payload

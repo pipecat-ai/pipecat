@@ -969,7 +969,6 @@ class _BackendSession:
         self._group = await self._worker.create_job_group_and_request_job(
             [self._backend_name], params=JobGroupParams(name=ATTACH_JOB_NAME)
         )
-        self._group.event_queue = asyncio.Queue()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
@@ -987,7 +986,7 @@ class _BackendSession:
         return self
 
     async def __anext__(self) -> BackendEvent:
-        assert self._group is not None and self._group.event_queue is not None, "not open"
+        assert self._group is not None, "not open"
         while True:
             event = await self._group.event_queue.get()
             if event is None:

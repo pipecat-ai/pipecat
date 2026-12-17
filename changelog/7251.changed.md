@@ -1,0 +1,1 @@
+- `RimeTTSService`, `RimeHttpTTSService` and `RimeV1TTSService` now map `Language.NL` to Rime's Dutch code, so Dutch — one of Coda's ten languages — no longer goes through the unverified-language fallback.

@@ -415,7 +415,7 @@ class ElevenLabsDialogueTTSService(ElevenLabsTTSBase):
 
         if msg.get("audio"):
             audio = base64.b64decode(msg["audio"])
-            frame = TTSAudioRawFrame(audio, self.sample_rate, 1, context_id=received_ctx_id)
+            frame = TTSAudioRawFrame(audio, self._output_sample_rate, 1, context_id=received_ctx_id)
             await self.append_to_audio_context(received_ctx_id, frame)
 
         raw_alignment = _select_alignment(

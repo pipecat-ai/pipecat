@@ -143,6 +143,41 @@ async def test_on_dialin_ready_reports_http_error_and_ready_event():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        "sip:test@example.com",
+        {"provider": "signalwire", "sipEndpoint": "sip:test@example.com"},
+    ],
+)
+async def test_on_dialin_ready_accepts_string_and_mapping(data):
+    transport = _make_dialin_transport()
+    transport._handle_dialin_ready = AsyncMock()
+    transport._call_event_handler = AsyncMock()
+
+    await transport._on_dialin_ready(data)
+
+    transport._handle_dialin_ready.assert_awaited_once_with("sip:test@example.com")
+    transport._call_event_handler.assert_awaited_once_with(
+        "on_dialin_ready", "sip:test@example.com"
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_dialin_ready_reports_missing_sip_endpoint():
+    transport = _make_dialin_transport()
+    transport._handle_dialin_ready = AsyncMock()
+    transport._call_event_handler = AsyncMock()
+    transport._on_error = AsyncMock()
+
+    await transport._on_dialin_ready({"provider": "signalwire"})
+
+    transport._handle_dialin_ready.assert_not_awaited()
+    transport._call_event_handler.assert_not_awaited()
+    transport._on_error.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_on_dialin_ready_reports_timeout():
     transport = _make_dialin_transport()
     transport._on_error = AsyncMock()
@@ -363,7 +398,7 @@ async def test_dtmf_frame_pushes_error_when_send_fails():
     output._client.send_dtmf = AsyncMock(return_value="Can't send DTMF if 'sessionId' is not set")
     output.push_error = AsyncMock()
 
-    await output._write_dtmf_native(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
+    await output.write_frame(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
 
     output.push_error.assert_awaited_once_with(
         "Unable to send DTMF: Can't send DTMF if 'sessionId' is not set"
@@ -377,7 +412,7 @@ async def test_dtmf_frame_pushes_no_error_when_send_succeeds():
     output._client.send_dtmf = AsyncMock(return_value=None)
     output.push_error = AsyncMock()
 
-    await output._write_dtmf_native(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
+    await output.write_frame(DailyOutputDTMFFrame(button=KeypadEntry.ONE))
 
     output._client.send_dtmf.assert_awaited_once()
     output.push_error.assert_not_awaited()
@@ -716,7 +751,7 @@ async def test_output_reports_failed_sends_once_until_one_succeeds():
     )
 
     for n in range(4):
-        await output.send_message(OutputTransportMessageUrgentFrame(message={"n": n}))
+        await output.write_frame(OutputTransportMessageUrgentFrame(message={"n": n}))
 
     assert output.push_error.await_count == 2
 

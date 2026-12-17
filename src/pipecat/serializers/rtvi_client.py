@@ -60,55 +60,57 @@ class RTVIClientSerializer(FrameSerializer):
         self._next_id += 1
         return str(self._next_id)
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serialize an outgoing client frame to an RTVI wire message.
 
         Args:
             frame: The frame to serialize.
 
         Returns:
-            JSON text for an RTVI client message, or ``None`` to drop the frame.
+            JSON text for an RTVI client message, or an empty list to drop the frame.
         """
         # An RTVI client message the caller built directly (client-ready, send-text,
         # dtmf, eval-*): emit its envelope as-is.
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             message = frame.message
             if isinstance(message, dict) and message.get("label") == RTVI.MESSAGE_LABEL:
-                return json.dumps(message)
-            return None
+                return [json.dumps(message)]
+            return []
         # The pipeline's audio output (e.g. the user-side TTS) -> raw-audio to the bot.
         if isinstance(frame, OutputAudioRawFrame):
-            return json.dumps(
-                {
-                    "label": RTVI.MESSAGE_LABEL,
-                    "type": "raw-audio",
-                    "id": self._message_id(),
-                    "data": {
-                        "base64Audio": base64.b64encode(frame.audio).decode("ascii"),
-                        "sampleRate": frame.sample_rate,
-                        "numChannels": frame.num_channels,
-                    },
-                }
-            )
-        return None
+            return [
+                json.dumps(
+                    {
+                        "label": RTVI.MESSAGE_LABEL,
+                        "type": "raw-audio",
+                        "id": self._message_id(),
+                        "data": {
+                            "base64Audio": base64.b64encode(frame.audio).decode("ascii"),
+                            "sampleRate": frame.sample_rate,
+                            "numChannels": frame.num_channels,
+                        },
+                    }
+                )
+            ]
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserialize an incoming RTVI server message, as the raw message it is.
 
         Args:
             data: JSON text (or bytes) sent by the bot.
 
         Returns:
-            The bot's message as an ``InputTransportMessageFrame``, or ``None`` if
-            it is not an RTVI message.
+            The bot's message as an ``InputTransportMessageFrame``, or an empty
+            list if it is not an RTVI message.
         """
         try:
             message = json.loads(data)
         except (json.JSONDecodeError, TypeError) as e:
             logger.warning(f"RTVIClientSerializer: dropping non-JSON message: {e}")
-            return None
+            return []
 
         if not isinstance(message, dict) or message.get("label") != RTVI.MESSAGE_LABEL:
-            return None
+            return []
 
-        return InputTransportMessageFrame(message=message)
+        return [InputTransportMessageFrame(message=message)]
