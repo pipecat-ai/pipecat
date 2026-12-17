@@ -236,7 +236,7 @@ where = ["src"]
 "pipecat.cli" = [
     "templates/**/*",
     "templates/**/.gitignore",
-    # Agent-readiness files written by `pipecat init` (AGENTS.md, GETTING_STARTED.md).
+    # Agent-readiness files written by `pipecat init` (AGENTS.md).
     "agent_templates/**/*",
 ]
 

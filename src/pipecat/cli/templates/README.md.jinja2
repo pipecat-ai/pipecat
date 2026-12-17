@@ -308,15 +308,48 @@ With Whisker you can:
 {% endif %}
 ## Building with an AI coding agent
 
-Extending this bot with Claude Code, Codex, or another AI coding assistant? Give it live, accurate Pipecat context instead of stale training data with the **Pipecat Context Hub** — a local index of Pipecat docs, examples, and API source your agent queries over MCP:
+This project is ready for Claude Code, Codex, or another coding agent: `AGENTS.md` tells the agent how to extend, run, and test this bot.
+
+### The Context Hub
+
+The **Pipecat Context Hub** is a local index of Pipecat docs, examples, and API source that your agent queries over MCP, so it writes current APIs instead of outdated ones from its training data. `pipecat init` registered its MCP server with the coding agents it found. Build the index once, before your first session (a few minutes and about 900 MB):
 
 ```bash
-# The Context Hub ships with the CLI
-uv tool install "pipecat-ai[cli]"
-pipecat context-hub install
+pipecat context-hub refresh
 ```
 
-`install` registers the MCP server with each coding agent it finds and builds the index — a few minutes and about 900 MB the first time. MCP servers load at session start, so do this before opening your coding session, and note the server won't start against an empty index. See the [Pipecat Context Hub docs](https://docs.pipecat.ai/api-reference/context-hub) for the full setup.
+The MCP server won't start against an empty index, and MCP servers load at session start, so restart a session that was already open. Re-run the same command after you upgrade Pipecat to pick up newer content. If your editor wasn't set up automatically, `pipecat context-hub install --print-config` prints the config to paste. See the [Pipecat Context Hub docs](https://docs.pipecat.ai/api-reference/context-hub) for the full setup.
+
+### Your first prompt: write a spec, not a wish
+
+Your transport and services are already in place, so describe what the bot should do. A prompt like this gets a working bot on the first pass. Copy it and edit:
+
+```text
+Make this bot a {{ "phone" if bot_type == "telephony" else "voice" }} assistant for my flower shop, Field & Flower, that
+takes customer orders.
+
+The bot should be able to:
+  - list the available bouquets
+  - check if a specific flower is in stock
+  - add a flower to the order
+  - get a summary of the order
+  - set the delivery details
+  - place the order
+  - end the {{ "call" if bot_type == "telephony" else "conversation" }}
+
+When the {{ "call" if bot_type == "telephony" else "conversation" }} starts, the bot greets the {{ "caller" if bot_type == "telephony" else "user" }} with exactly:
+"This is Field & Flower, your local flower shop. How can I help you today?"
+
+This is a demo: use a mock backend for the flower data, and "place the
+order" only needs to log the order.
+```
+
+- **List the capabilities.** Each line becomes a tool the bot can call; vague verbs become vague tools.
+- **Quote wording that matters.** If a greeting, name, or phrase must be exact, give it verbatim; otherwise the LLM improvises.
+- **Say what's mock and what's real**, so the agent builds the backend you asked for and nothing more.
+- **Change services or transports in plain words** ("use a different TTS"); the agent swaps them in the existing bot.
+
+Once the first version works, iterate one feature at a time.{% if enable_eval %} The agent checks its own work with the eval harness (see [Testing with evals](#testing-with-evals)), so "run the evals" is a fair ask after any change.{% endif %} It stops and asks for API keys rather than inventing them.
 
 ## Learn More
 

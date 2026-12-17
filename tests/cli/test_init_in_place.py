@@ -41,15 +41,13 @@ def test_init_in_place_writes_into_target_dir(tmp_path):
 
 
 def test_init_in_place_also_writes_agent_guide(tmp_path):
-    """Non-interactive `init` still initializes for agent-led dev: AGENTS.md."""
+    """Non-interactive `init` sets the scaffold up for coding agents: AGENTS.md."""
     result = runner.invoke(app, ["init", str(tmp_path), *SERVICE_FLAGS])
     assert result.exit_code == 0, result.output
 
     assert (tmp_path / "server" / "bot.py").exists()
     assert (tmp_path / "AGENTS.md").exists()
     assert not (tmp_path / "CLAUDE.md").exists()
-    # The scaffold path skips GETTING_STARTED.md — the README is the start-here.
-    assert not (tmp_path / "GETTING_STARTED.md").exists()
 
 
 def test_init_in_place_derives_name_from_dir(tmp_path):
@@ -74,22 +72,19 @@ def test_init_in_place_preserves_claude_md(tmp_path):
 
 
 def test_init_in_place_over_agent_guide(tmp_path):
-    """The full agent loop: scaffold in-place into a dir already holding the guide.
+    """Scaffold in place into a dir that already holds an AGENTS.md.
 
-    Mirrors what `pipecat init` leaves behind before the agent re-runs it to scaffold.
-    Preserve-by-default: the existing guide files are all kept as-is, and the bot is
-    scaffolded alongside them (refresh the guide explicitly with --overwrite-guide).
+    Preserve-by-default: the existing guide is kept as-is, and the bot is scaffolded
+    alongside it (refresh the guide explicitly with --overwrite-guide).
     """
     (tmp_path / "AGENTS.md").write_text("# my guide", encoding="utf-8")
-    (tmp_path / "GETTING_STARTED.md").write_text("# dev", encoding="utf-8")
     (tmp_path / "CLAUDE.md").write_text("@AGENTS.md", encoding="utf-8")
     result = runner.invoke(app, ["init", str(tmp_path), "--name", "demo", *SERVICE_FLAGS])
     assert result.exit_code == 0, result.output
 
     assert (tmp_path / "server" / "bot.py").exists()
-    # Existing guide files survive untouched.
+    # Existing files survive untouched.
     assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "# my guide"
-    assert (tmp_path / "GETTING_STARTED.md").read_text(encoding="utf-8") == "# dev"
     assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8") == "@AGENTS.md"
 
 

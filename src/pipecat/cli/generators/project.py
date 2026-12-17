@@ -7,6 +7,7 @@
 """Main project generator that orchestrates file creation."""
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -525,21 +526,20 @@ class ProjectGenerator:
         content = template.render(**context)
         (project_path / "pcc-deploy.toml").write_text(content, encoding="utf-8")
 
-    def print_next_steps(self, project_path: Path, in_place: bool = False) -> None:
+    def print_next_steps(self, project_path: Path) -> None:
         """Print next steps for the user.
 
         Args:
-            project_path: The directory the project was created in.
-            in_place: If True, the project was scaffolded into the current directory,
-                so the "cd into your project" step is omitted.
+            project_path: The directory the project was created in. The "go to your
+                project" step is shown unless it's the current directory.
         """
         console.print("\n[bold green]✨ Project created successfully![/bold green]")
         console.print(f"   [cyan]{project_path}[/cyan]\n")
 
         console.print("[bold]Next steps:[/bold]\n")
-        if not in_place:
+        if project_path.resolve() != Path.cwd():
             console.print(
-                f"  • Go to your project: [bold cyan]cd {self.config.project_name}[/bold cyan]"
+                f"  • Go to your project: [bold cyan]cd {os.path.relpath(project_path)}[/bold cyan]"
             )
 
         # Daily PSTN runs a server.py alongside the bot (special handling)
