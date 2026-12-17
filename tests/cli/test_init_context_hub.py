@@ -69,6 +69,7 @@ def _fake_hub_install(
 def _scaffolded(path):
     """Mark a directory as an already-scaffolded project, so init only refreshes the guide."""
     (path / "server").mkdir(parents=True, exist_ok=True)
+    (path / "server" / "bot.py").write_text("# bot\n", encoding="utf-8")
     return path
 
 

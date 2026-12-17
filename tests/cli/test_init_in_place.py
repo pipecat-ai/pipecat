@@ -88,6 +88,14 @@ def test_init_in_place_over_agent_guide(tmp_path):
     assert (tmp_path / "CLAUDE.md").read_text(encoding="utf-8") == "@AGENTS.md"
 
 
+def test_next_steps_quote_the_project_path(tmp_path, monkeypatch):
+    """The "go to your project" command survives a path with a space when pasted."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["init", "my bot", *SERVICE_FLAGS])
+    assert result.exit_code == 0, result.output
+    assert "cd 'my bot'" in result.output
+
+
 def test_init_in_place_aborts_on_existing_project(tmp_path):
     """Refuses to clobber a directory that already contains a project."""
     (tmp_path / "server").mkdir()

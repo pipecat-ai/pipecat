@@ -208,7 +208,9 @@ def _register_context_hub() -> subprocess.CompletedProcess[str]:
     register here — which is why the exit code has to carry the meaning.
     """
     return subprocess.run(
-        [sys.executable, "-m", "pipecat_context_hub", "install", "--no-refresh"],
+        # -P keeps the working directory off the module path, so a
+        # `pipecat_context_hub` folder there can't stand in for the installed package.
+        [sys.executable, "-P", "-m", "pipecat_context_hub", "install", "--no-refresh"],
         capture_output=True,
         text=True,
     )
@@ -662,6 +664,12 @@ def init_command(
         raise typer.Exit(1)
 
     if (target_dir / "server").exists():
+        if not (target_dir / "server" / "bot.py").exists():
+            console.print(
+                f"[red]Error:[/red] {target_dir / 'server'} exists but has no bot.py, so the "
+                "scaffold looks incomplete. Remove the directory and run `pipecat init` again."
+            )
+            raise typer.Exit(1)
         return _refresh_scaffolded(target_dir, overwrite_guide, context_hub)
 
     if not interactive:

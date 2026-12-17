@@ -81,6 +81,7 @@ class _StubGenerator:
 def _scaffolded(path: Path) -> Path:
     """Mark a directory as an already-scaffolded project, so init only refreshes the guide."""
     (path / "server").mkdir(parents=True, exist_ok=True)
+    (path / "server" / "bot.py").write_text("# bot\n", encoding="utf-8")
     return path
 
 
@@ -148,7 +149,14 @@ class TestRerunInScaffoldedProject:
         result = runner.invoke(app, ["init", str(_scaffolded(tmp_path))])
         assert result.exit_code == 0, result.output
         assert (tmp_path / "AGENTS.md").exists()
-        assert list((tmp_path / "server").iterdir()) == []
+        assert [f.name for f in (tmp_path / "server").iterdir()] == ["bot.py"]
+
+    def test_incomplete_scaffold_is_an_error(self, tmp_path):
+        (tmp_path / "server").mkdir()
+        result = runner.invoke(app, ["init", str(tmp_path)])
+        assert result.exit_code == 1
+        assert "incomplete" in result.output
+        assert not (tmp_path / "AGENTS.md").exists()
 
     def test_preserves_existing_files(self, tmp_path):
         _scaffolded(tmp_path)

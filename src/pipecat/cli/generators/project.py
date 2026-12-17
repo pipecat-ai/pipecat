@@ -8,6 +8,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 import questionary
 from jinja2 import Environment, PackageLoader, select_autoescape
 from rich.console import Console
+from rich.markup import escape
 
 from pipecat.cli.prompts import ProjectConfig
 from pipecat.cli.registry import ServiceLoader, ServiceRegistry
@@ -539,7 +541,8 @@ class ProjectGenerator:
         console.print("[bold]Next steps:[/bold]\n")
         if project_path.resolve() != Path.cwd():
             console.print(
-                f"  • Go to your project: [bold cyan]cd {os.path.relpath(project_path)}[/bold cyan]"
+                "  • Go to your project: "
+                f"[bold cyan]cd {escape(shlex.quote(os.path.relpath(project_path)))}[/bold cyan]"
             )
 
         # Daily PSTN runs a server.py alongside the bot (special handling)
