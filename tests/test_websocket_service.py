@@ -15,7 +15,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.protocol import State
 
-from pipecat.frames.frames import STTUpdateSettingsFrame
+from pipecat.frames.frames import InputAudioRawFrame, STTUpdateSettingsFrame
 from pipecat.services.settings import STTSettings
 from pipecat.services.websocket_service import WS_CLOSE_TIMEOUT, WS_SEND_TIMEOUT
 from tests.websocket_service_helpers import (
@@ -349,6 +349,7 @@ async def test_an_error_handling_a_message_before_the_confirmation_reconnects(lo
     make = lambda uri: EchoSTTService(uri, confirmation="connected")
     async with running(server, make, clock) as run:
         await wait_until(lambda: run.connected == 1, "the confirmation")
+        await run.wait_transcripts(1)
 
         assert logs.matching("rejected") == [f"{run.service} error receiving messages: rejected"]
         assert run.transcripts() == [("interim", "connected")]
@@ -520,17 +521,25 @@ async def test_a_stalled_send_drops_the_connection(
 
 @pytest.mark.asyncio
 async def test_without_a_send_timeout_a_stalled_send_waits(clock, server):
-    """With no send timeout a stalled send waits for the peer, however long."""
+    """With no send timeout a stalled send waits for the peer, however long.
+
+    The audio frame goes on downstream only once its send returns.
+    """
     make = lambda uri: EchoSTTService(uri, ws_send_timeout=None)
     with ConnectRecorder().patching() as connects:
         async with running(server, make, clock) as run:
             connection = await server.connection(0)
             connects.connections[0].pause_writing()
             await run.worker.queue_frame(audio())
+            await connection.wait_received(1)
             clock.advance(3600)
 
+            assert not run.downstream.of_type(InputAudioRawFrame)
+
             connects.connections[0].resume_writing()
-            await connection.wait_received(1)
+            await wait_until(
+                lambda: run.downstream.of_type(InputAudioRawFrame), "the send to return"
+            )
 
             assert connection.received == [audio().audio]
             assert connection.open
