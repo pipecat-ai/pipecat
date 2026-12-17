@@ -225,7 +225,7 @@ class TestRTVIFrameBasedAudio(_ClientTestCase):
         self.assertEqual([f.audio for f in self.client.pushed], [b"\x01\x00", b"\x02\x00"])
 
     async def test_function_call_result_pushes_client_function_call_result_frame(self):
-        pushed = await self._handle(
+        await self.client.receive(
             "llm-function-call-result",
             {
                 "function_name": "get_location",
@@ -234,6 +234,7 @@ class TestRTVIFrameBasedAudio(_ClientTestCase):
                 "result": {"city": "Lisbon"},
             },
         )
+        pushed = self.client.pushed
         self.assertEqual(len(pushed), 1)
         self.assertIsInstance(pushed[0], ClientFunctionCallResultFrame)
         self.assertEqual(pushed[0].tool_call_id, "call_1")
