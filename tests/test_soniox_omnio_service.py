@@ -1509,6 +1509,20 @@ async def test_speech_opens_a_turn_after_typed_text_was_rejected_or_taken(reply)
 
 
 @pytest.mark.asyncio
+async def test_a_rejected_typed_text_keeps_a_context_text_out_of_the_transcripts():
+    context, _, _ = await _run_typed(
+        [_append("Order 12."), SleepFrame(sleep=0.1), InputTextRawFrame(text="Too long.")],
+        after_create=[
+            0.5,
+            {"type": "user_text_rejected", "reason": "too_long", "message": "No."},
+            _input("Order 12.", typed=True),
+        ],
+    )
+
+    assert [m["content"] for m in context.messages[1:]] == ["Order 12."]
+
+
+@pytest.mark.asyncio
 async def test_one_typed_input_can_join_several_texts():
     context, captured, turns = await _run_typed(
         [_append("Order 12."), _append("Ship it.")],

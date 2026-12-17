@@ -17,7 +17,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from loguru import logger
 from websockets.asyncio.client import connect as websocket_connect
@@ -100,12 +100,29 @@ def _prepare_language_hints(language_hints: list[Language] | None) -> list[str] 
     return list(dict.fromkeys(language_to_soniox_language(lang) for lang in language_hints))
 
 
-def _take_texts(text: str, known: list[str]) -> str:
-    """Remove the known texts found in ``text`` from both, and return what is left of it."""
-    for item in list(known):
-        if item in text:
-            known.remove(item)
-            text = text.replace(item, "", 1)
+class _TypedText(NamedTuple):
+    """A ``user_text`` sent to Omnio whose ``user_input`` is still to come.
+
+    Parameters:
+        text: The text sent.
+        in_context: Whether the context already records it.
+    """
+
+    text: str
+    in_context: bool
+
+
+def _take_texts(text: str, typed: list[_TypedText]) -> str:
+    """Remove the typed texts found in ``text`` from ``typed``.
+
+    Returns:
+        ``text`` without the typed texts the context already records.
+    """
+    for item in list(typed):
+        if item.text in text:
+            typed.remove(item)
+            if item.in_context:
+                text = text.replace(item.text, "", 1)
     return text
 
 
@@ -332,8 +349,8 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         # Texts Omnio has that the context may still record: transcripts pushed
         # and messages appended past the user aggregator.
         self._known_texts: list[str] = []
-        # Typed texts the context records itself, whose user_input is still to come.
-        self._context_texts: list[str] = []
+        # User texts sent, in order, whose user_input is still to come.
+        self._typed_texts: list[_TypedText] = []
         # Messages from frames that arrived before the interaction was ready.
         self._pending_events: list[events.ClientEvent] = []
         self._open_function_calls: set[str] = set()
@@ -479,7 +496,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         elif isinstance(frame, InputAudioRawFrame):
             await self._send_user_audio(frame)
         elif isinstance(frame, InputTextRawFrame):
-            await self._send_user_text(frame.text)
+            await self._send_user_text(frame.text, in_context=False)
             # Not pushed on: the assistant aggregator records any text frame
             # but a transcription, so it would record the typed text as the bot's.
             return
@@ -568,8 +585,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
                 continue
             role = message.get("role")
             if role == "user":
-                self._context_texts.append(text)
-                await self._send_user_text(text)
+                await self._send_user_text(text, in_context=True)
             elif role == "developer" or (role == "system" and message is not messages[0]):
                 # A leading system message is the instructions, fixed at create.
                 await self._send_when_ready(events.EventReportEvent(content=text, source="system"))
@@ -624,8 +640,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
             self._known_texts.append(text.strip())
             role = message.get("role") if isinstance(message, dict) else None
             if role == "user":
-                self._context_texts.append(text.strip())
-                await self._send_user_text(text)
+                await self._send_user_text(text, in_context=True)
             else:
                 await self._send_when_ready(events.EventReportEvent(content=text, source="system"))
 
@@ -650,8 +665,9 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
             return
         await self.send_client_event(event)
 
-    async def _send_user_text(self, text: str):
-        """Send a ``user_text`` message."""
+    async def _send_user_text(self, text: str, *, in_context: bool):
+        """Send a ``user_text`` message, remembered until Omnio takes or rejects it."""
+        self._typed_texts.append(_TypedText(text.strip(), in_context))
         await self._send_when_ready(events.UserTextEvent(text=text))
 
     async def _stop_agent_output(self):
@@ -781,7 +797,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
             self._open_function_calls.clear()
             self._user_turn_open = False
             self._known_texts.clear()
-            self._context_texts.clear()
+            self._typed_texts.clear()
         except Exception as e:
             await self.push_error(error_msg=f"Error disconnecting: {e}", exception=e)
         finally:
@@ -914,8 +930,10 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
     async def _handle_evt_rejected(self, evt: events.RejectedEvent):
         """Warn about a message the server refused."""
         logger.warning(f"{self}: {evt.type}: {evt.reason}: {evt.message}")
-        if evt.type == "user_text_rejected" and self._context_texts:
-            self._context_texts.pop()
+        # The rejection doesn't name its text: Omnio rejects a text as it
+        # receives it, so it is the one sent last.
+        if evt.type == "user_text_rejected" and self._typed_texts:
+            self._typed_texts.pop()
 
     #
     # user
@@ -932,7 +950,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
             return
         # Omnio hears typed text too, before its user_input; text sent from the
         # context is already shown and recorded.
-        text = _take_texts(text, list(self._context_texts))
+        text = _take_texts(text, list(self._typed_texts))
         if not text.strip():
             return
         if not self._user_turn_open:
@@ -949,7 +967,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         if evt.typed:
             # One typed input can join several texts, and speech. The context
             # already holds the texts sent from it.
-            text = _take_texts(text, self._context_texts)
+            text = _take_texts(text, self._typed_texts)
         if not text.strip():
             await self._close_user_turn()
             return
