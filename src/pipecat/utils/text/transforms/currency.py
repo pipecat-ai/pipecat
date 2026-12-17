@@ -30,6 +30,7 @@ _SCALES: dict[str, str] = {
     "k": "thousand",
     "million": "million",
     "m": "million",
+    "mm": "million",
     "mn": "million",
     "billion": "billion",
     "b": "billion",
@@ -43,10 +44,15 @@ _SCALES: dict[str, str] = {
     "lacs": "lakh",
     "crore": "crore",
     "crores": "crore",
+    "l": "lakh",
     "cr": "crore",
 }
 
 _SCALE_WORD = r"(?:thousand|million|billion|trillion|lakhs?|lacs?|crores?)"
+
+# Scale abbreviations written straight after an amount ("$2.5bn"). "MM" is finance
+# shorthand for million and "L" for lakh ("₹5L").
+_SCALE_ABBREVIATION = r"(?:k|mm|mn|m|bn|b|tn|t|cr|l)"
 
 # Codes read as the currency they stand for, so "Rs 500" is rupees. "INR" is left out:
 # it is also the International Normalized Ratio ("Patient INR 3.1 on warfarin"), and an
@@ -72,7 +78,7 @@ _CURRENCY_START = rf"(?:[€£¥₹\$]|(?<!\w)(?-i:{'|'.join(_CURRENCY_CODES)})\
 _CURRENCY_RE = re.compile(
     rf"({_CURRENCY_START})\s*({GROUPED_DIGITS}|(?=\.\d))(?!\d)"
     r"(?:\.(\d+))?(?<=\d)(?!\.\d)"
-    rf"(?:\s+({_SCALE_WORD}(?:\s+{_SCALE_WORD})*)\b|(k|mn|m|bn|b|tn|t|cr)\b)?(?!\w)",
+    rf"(?:\s+({_SCALE_WORD}(?:\s+{_SCALE_WORD})*)\b|({_SCALE_ABBREVIATION})\b)?(?!\w)",
     re.IGNORECASE,
 )
 
@@ -91,12 +97,19 @@ _CURRENCY_RANGE_RE = re.compile(
 # to it ("$3-4 million-a-year") rejects the range instead of leaving the scale out.
 _SHARED_SYMBOL_RANGE_RE = re.compile(
     rf"({_CURRENCY_RE.pattern})[-–](\d[\d,]*(?:\.\d+)?)"
-    rf"(\s+{_SCALE_WORD}(?:\s+{_SCALE_WORD})*\b|(?:k|mn|m|bn|b|tn|t|cr)\b)?+"
+    rf"(\s+{_SCALE_WORD}(?:\s+{_SCALE_WORD})*\b|{_SCALE_ABBREVIATION}\b)?+"
     r"(?![\w%]|[.,/:]\d|[-–]\w|\s*%)",
     re.IGNORECASE,
 )
 
 _NEGATIVE_CURRENCY_RE = minus_before(rf"{_CURRENCY_START}\s*\.?\d")
+
+# A currency symbol or code and the number written after it ("$5", "Rs 1,00,000",
+# "$.99"). expand_units leaves these numbers alone, so a suffix the currency step
+# does not read ("$5cm") is not read as a unit either.
+CURRENCY_AMOUNT_RE = re.compile(
+    rf"{_CURRENCY_START}\s*(?:{GROUPED_DIGITS}|(?=\.\d))(?:\.\d+)?", re.IGNORECASE
+)
 
 
 def _amount_to_words(n: float, singular: str, plural: str) -> str:

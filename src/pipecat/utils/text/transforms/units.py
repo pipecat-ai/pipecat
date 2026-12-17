@@ -7,9 +7,11 @@
 """Expand unit abbreviations into their spoken form for TTS."""
 
 import re
+from collections.abc import Callable
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._amount import missing_zero, say_minus
+from pipecat.utils.text.transforms._amount import missing_zero
+from pipecat.utils.text.transforms.currency import CURRENCY_AMOUNT_RE
 
 # Maps unit abbreviation to (singular, plural) spoken forms.
 _UNIT_MAP: dict[str, tuple[str, str]] = {
@@ -138,6 +140,23 @@ _UNIT_RANGE_RE = re.compile(
 _NEGATIVE_UNIT_RE = re.compile(rf"(?<![\w.,/+])[-−](?={_UNIT_QUANTITY})")
 
 
+def _sub_outside_currency(
+    pattern: re.Pattern[str], repl: Callable[[re.Match], str], text: str
+) -> str:
+    """Substitute *pattern* in *text*, except where a match starts inside a price.
+
+    The number of "$5cm" is an amount of money, not a quantity of the unit after it.
+    """
+    prices = [m.span() for m in CURRENCY_AMOUNT_RE.finditer(text)]
+
+    def _replace(match: re.Match) -> str:
+        if any(start <= match.start() < end for start, end in prices):
+            return match.group(0)
+        return repl(match)
+
+    return pattern.sub(_replace, text)
+
+
 async def expand_units(text: str, text_type: str | TextType) -> str:
     """Expand unit abbreviations to their full spoken form.
 
@@ -179,10 +198,10 @@ async def expand_units(text: str, text_type: str | TextType) -> str:
         second_minus = "minus " if match.group(3) else ""
         return f"{first_minus}{match.group(2).rstrip()} to {second_minus}"
 
-    text = _MISSING_ZERO_RE.sub("0", text)
-    text = _UNIT_RANGE_RE.sub(_replace_range, text)
-    text = say_minus(_NEGATIVE_UNIT_RE, text)
-    text = _DEGREE_RE.sub(_replace_degrees, text)
-    text = _RATE_RE.sub(_replace_rate, text)
-    text = _UNIT_RE.sub(_replace, text)
-    return _AMBIGUOUS_UNIT_RE.sub(_replace, text)
+    text = _sub_outside_currency(_MISSING_ZERO_RE, lambda _: "0", text)
+    text = _sub_outside_currency(_UNIT_RANGE_RE, _replace_range, text)
+    text = _sub_outside_currency(_NEGATIVE_UNIT_RE, lambda _: "minus ", text)
+    text = _sub_outside_currency(_DEGREE_RE, _replace_degrees, text)
+    text = _sub_outside_currency(_RATE_RE, _replace_rate, text)
+    text = _sub_outside_currency(_UNIT_RE, _replace, text)
+    return _sub_outside_currency(_AMBIGUOUS_UNIT_RE, _replace, text)
