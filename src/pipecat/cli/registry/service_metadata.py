@@ -1310,6 +1310,15 @@ class ServiceRegistry:
             manual_config=True,
         ),
         ServiceDefinition(
+            value="soniox_omnio_realtime",
+            label="Soniox Omnio",
+            package="pipecat-ai[soniox]",
+            class_name=["SonioxOmnioLLMService"],
+            env_prefix="SONIOX",
+            include_params=[],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="zoom_ai_realtime",
             label="Zoom AI Voice Agent",
             package="pipecat-ai[zoom-ai]",
@@ -1474,6 +1483,14 @@ MANUAL_SERVICE_CONFIGS = {
         "# The Rime SDK reads RIME_API_KEY from the environment.\n"
         "llm = RimeRealtimeLLMService(\n"
         "    settings=RimeRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "soniox_omnio_realtime": (
+        "llm = SonioxOmnioLLMService(\n"
+        '    api_key=os.getenv("SONIOX_API_KEY"),\n'
+        "    settings=SonioxOmnioLLMService.Settings(\n"
         f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "    ),\n"
         ")"
