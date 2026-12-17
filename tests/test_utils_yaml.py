@@ -191,3 +191,62 @@ def _decimal_only() -> type[yaml.SafeLoader]:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestIncludeSearchPath(unittest.TestCase):
+    def test_a_path_not_beside_the_file_is_found_on_the_search_path(self):
+        d = _tmpdir()
+        (d / "doc").mkdir()
+        (d / "first").mkdir()
+        (d / "second").mkdir()
+        (d / "second" / "judge.yaml").write_text("model: shared\n", encoding="utf-8")
+
+        loader = include_loader(d / "doc", search_path=[d / "first", d / "second"])
+        data = yaml.load("judge: !include judge.yaml\n", loader)
+        self.assertEqual(data, {"judge": {"model": "shared"}})
+
+    def test_a_file_beside_the_document_wins_over_the_search_path(self):
+        d = _tmpdir()
+        (d / "doc").mkdir()
+        (d / "shared").mkdir()
+        (d / "doc" / "judge.yaml").write_text("model: local\n", encoding="utf-8")
+        (d / "shared" / "judge.yaml").write_text("model: shared\n", encoding="utf-8")
+
+        loader = include_loader(d / "doc", search_path=[d / "shared"])
+        self.assertEqual(
+            yaml.load("judge: !include judge.yaml\n", loader), {"judge": {"model": "local"}}
+        )
+
+    def test_the_first_search_directory_that_has_the_file_wins(self):
+        d = _tmpdir()
+        for name in ("doc", "a", "b"):
+            (d / name).mkdir()
+        (d / "a" / "x.yaml").write_text("from: a\n", encoding="utf-8")
+        (d / "b" / "x.yaml").write_text("from: b\n", encoding="utf-8")
+
+        loader = include_loader(d / "doc", search_path=[d / "a", d / "b"])
+        self.assertEqual(yaml.load("v: !include x.yaml\n", loader), {"v": {"from": "a"}})
+
+    def test_an_included_file_searches_the_same_path(self):
+        d = _tmpdir()
+        for name in ("doc", "shared", "rubrics"):
+            (d / name).mkdir()
+        (d / "rubrics" / "rubric.yaml").write_text("criterion: polite\n", encoding="utf-8")
+        (d / "shared" / "judge.yaml").write_text("rubric: !include rubric.yaml\n", encoding="utf-8")
+
+        loader = include_loader(d / "doc", search_path=[d / "shared", d / "rubrics"])
+        self.assertEqual(
+            yaml.load("judge: !include judge.yaml\n", loader),
+            {"judge": {"rubric": {"criterion": "polite"}}},
+        )
+
+    def test_a_missing_include_names_every_place_tried(self):
+        d = _tmpdir()
+        (d / "doc").mkdir()
+        (d / "shared").mkdir()
+
+        loader = include_loader(d / "doc", search_path=[d / "shared"])
+        with self.assertRaises(FileNotFoundError) as caught:
+            yaml.load("judge: !include judge.yaml\n", loader)
+        self.assertIn(str(d / "doc" / "judge.yaml"), str(caught.exception))
+        self.assertIn(str(d / "shared" / "judge.yaml"), str(caught.exception))
