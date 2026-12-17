@@ -1172,9 +1172,18 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # Process the function call immediately when arguments are complete
         # This is needed because function calls might not trigger response.done
         try:
-            # Parse the arguments
             args = json.loads(evt.arguments)
+        except json.JSONDecodeError as e:
+            # The API also sends this event when a response is interrupted or
+            # cancelled mid call, with only the arguments streamed so far. Such a
+            # call is incomplete, so it isn't run.
+            self._pending_function_calls.pop(evt.call_id, None)
+            logger.warning(
+                f"{self}: dropping function call {evt.call_id}, arguments incomplete: {e}"
+            )
+            return
 
+        try:
             # Get the function call item we tracked earlier
             function_call_item = self._pending_function_calls.get(evt.call_id)
             if function_call_item:
