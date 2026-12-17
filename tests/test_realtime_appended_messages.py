@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
 from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
@@ -182,3 +183,20 @@ class TestInworldRealtimeAppendedMessages(
 
     def _build_service(self):
         return InworldRealtimeLLMService(api_key="test")
+
+
+class TestAzureVoiceLiveAppendedMessages(
+    OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
+):
+    module = "pipecat.services.azure.voice_live.llm"
+    assistant_content_type = "text"
+
+    def _build_service(self):
+        return AzureVoiceLiveLLMService(
+            api_key="test", endpoint="https://my-resource.services.ai.azure.com"
+        )
+
+    async def _api_reports_item(self, item: dict):
+        await self.socket.receive(
+            {"type": "conversation.item.created", "event_id": "ev_created", "item": item}
+        )
