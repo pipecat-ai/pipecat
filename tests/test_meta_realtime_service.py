@@ -1092,16 +1092,6 @@ def test_defaults_and_validation():
 
 
 @pytest.mark.asyncio
-async def test_access_token_is_sent_as_given():
-    llm = MetaRealtimeLLMService(access_token="issued-secret")
-    assert (await llm._build_handshake()).authorization.access_token == "issued-secret"
-    llm = MetaRealtimeLLMService(api_key="k", access_token="issued-secret")
-    assert (await llm._build_handshake()).authorization.access_token == "issued-secret"
-    with pytest.raises(ValueError):
-        MetaRealtimeLLMService()
-
-
-@pytest.mark.asyncio
 async def test_api_key_is_sent_bare():
     llm = MetaRealtimeLLMService(api_key="LLM|1|secret")
     assert (await llm._build_handshake()).authorization.access_token == "LLM|1|secret"

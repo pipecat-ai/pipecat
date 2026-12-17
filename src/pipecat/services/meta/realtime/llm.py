@@ -415,8 +415,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     def __init__(
         self,
         *,
-        api_key: str | None = None,
-        access_token: str | None = None,
+        api_key: str,
         url: str = META_REALTIME_WS_URL,
         settings: Settings | None = None,
         delegation: ResponsesDelegation | ClientDelegation | None | NotGiven = NOT_GIVEN,
@@ -430,9 +429,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             api_key: Meta Model API key. It goes in the handshake's
                 ``authorization.access_token`` in its bare ``LLM|<app>|<secret>``
                 form, as the API documents it; a leading ``Bearer `` is stripped.
-            access_token: A credential sent exactly as given as the handshake's
-                ``authorization.access_token``, such as a shared secret issued
-                for your account. Takes precedence over ``api_key``.
             url: WebSocket endpoint URL. Defaults to
                 ``wss://api.meta.ai/v1/voice/realtime``.
             settings: Runtime-updatable settings overriding the defaults.
@@ -456,13 +452,10 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 :class:`~pipecat.services.llm_service.LLMService`.
 
         Raises:
-            ValueError: If neither ``api_key`` nor ``access_token`` is given, or
-                if ``endpointing_delay_ms``, ``turn_detection``,
+            ValueError: If ``endpointing_delay_ms``, ``turn_detection``,
                 ``system_instruction`` or ``delegation_instructions`` is out of
                 range.
         """
-        if not api_key and not access_token:
-            raise ValueError("MetaRealtimeLLMService needs an api_key or an access_token")
         default_settings = self.Settings(
             model=META_REALTIME_MODEL,
             system_instruction=None,
@@ -491,7 +484,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         super().__init__(settings=default_settings, **kwargs)
 
         self._api_key = api_key
-        self._access_token = access_token
         self._url = url
         self._delegation = delegation
         self._turn_detection = turn_detection
@@ -1284,9 +1276,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 delegation=self._delegation_config(delegation, tools),
                 preseeded_history=params["preseeded_history"] or None,
             ),
-            authorization=events.Authorization(
-                access_token=self._access_token or _bare_key(self._api_key or "")
-            ),
+            authorization=events.Authorization(access_token=_bare_key(self._api_key)),
         )
 
     @staticmethod
