@@ -49,8 +49,8 @@ That is why the map tracks a *third* text. The two it compares are `tts_text` an
 The LLM side needs two because one position cannot answer both questions. A word
 takes a mark stuck to its end (`Yeah,` not `Yeah`), so the context reassembles without
 a space before it — but until the provider reports that mark, it has not been spoken,
-and a frame ending early still owes it. `llm_pos` answers the first, `llm_spoken_pos`
-the second, and the text between them is attributed but not yet spoken.
+and a frame ending early still has it left to say. `llm_pos` answers the first,
+`llm_spoken_pos` the second, and the text between them is attributed but not yet spoken.
 
 All three are **zero-based character indices**, and each points *just past* what has been
 consumed: `text[:pos]` is everything spoken so far, `text[pos]` is the next character. A
@@ -544,7 +544,7 @@ drop real text.
 | `word_belongs_current_segment(word)` | Non-mutating dry run, plus the symbol check `advance_word` skips |
 | `user_facing_pos` / `llm_pos` / `raw_pos` | The three cursors (`user_facing_pos` indexes the segment text) |
 | `is_complete` | Every letter and digit has been spoken |
-| `in_transformed_segment` | Cursor sits mid-transform (callers suppress context writes) |
+| `in_transformed_segment` | Cursor sits mid-transform (callers suppress context writes unless the frame was ended early) |
 | `last_completed_segment` | Segment finished by the last `advance_word` |
 | `last_overflow` | Raw suffix that ran past the end of the TTS text |
 | `last_leading_duplicate` | Leading chars of the token already carried by the previous word |

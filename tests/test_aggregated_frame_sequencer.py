@@ -28,6 +28,9 @@ Test groups:
 
 import unittest
 
+from loguru import logger
+
+from pipecat.expressive.formatter import EXPRESSION_TAG_PATTERN
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
@@ -658,6 +661,111 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({f.text for f in first if isinstance(f, TTSTextFrame)}, {"hello"})
 
         self.assertEqual(seq.force_complete("ctx1", last_word_pts=10), [])
+
+
+class TestEarlyCompletionRecordsTheLlmText(unittest.IsolatedAsyncioTestCase):
+    """A slot ended before all its words are reported records the LLM text it has left.
+
+    It ends either at the end of the audio context or when a later sentence's word
+    arrives. Either way the context gets that text once: without the TTS's markup
+    or rewrites, and without a mark the last word already took.
+    """
+
+    async def _frames(self, text, tts, words, raw_text=None, next_words=(), llm_markup=None):
+        """The frames built for the slot, ended early either way."""
+        seq = _seq()
+        seq.llm_markup = llm_markup
+        frame = _spoken_frame(text, raw_text=raw_text)
+        await seq.register_spoken(frame, "ctx1", tts, True)
+        if next_words:
+            await seq.register_spoken(_spoken_frame(" Thanks."), "ctx1", " Thanks.", True)
+        frames = []
+        for word in [*words, *next_words]:
+            frames += seq.process_word(word, pts=10, context_id="ctx1")
+        frames += seq.force_complete("ctx1", last_word_pts=20)
+        return [f for f in frames if getattr(f, "segment_id", None) == frame.id]
+
+    async def _context(self, *args, **kwargs):
+        frames = await self._frames(*args, **kwargs)
+        return [
+            f.raw_text or f.text
+            for f in frames
+            if isinstance(f, TTSTextFrame) and f.append_to_context
+        ]
+
+    async def test_a_rewrite_cut_short_records_the_llm_text(self):
+        tts = 'A<break time="300ms"/>B<break time="300ms"/>C.'
+        for words in ([], ["A"], ["A", "X"]):
+            with self.subTest(words=words):
+                self.assertEqual(await self._context("A-B-C.", tts, words), ["A-B-C."])
+
+    async def test_a_rewrite_ended_by_the_next_sentence_records_the_llm_text(self):
+        args = (
+            "Your balance is $5, due on 3/15.",
+            "Your balance is five dollars, due on March fifteenth.",
+            ["Your", "balance", "is", "five"],
+        )
+        result = await self._context(*args, next_words=["Thanks."])
+        self.assertEqual(result, ["Your", "balance", "is", "$5, due on 3/15."])
+        frames = await self._frames(*args, next_words=["Thanks."])
+        progress = [f for f in frames if isinstance(f, AggregatedTextProgressFrame)]
+        self.assertEqual(progress[-1].remaining_text, "")
+
+    async def test_a_mark_the_last_word_took_is_recorded_once(self):
+        text = "Yeah, I can help."
+        self.assertEqual(await self._context(text, text, ["Yeah"]), ["Yeah,", "I can help."])
+
+    async def test_client_text_without_the_llm_tags_records_them(self):
+        cases = [
+            (
+                "Call4111when it is ready.",
+                "Call <card>4111</card> when it is ready.",
+                "Call<spell>4111</spell>when it is ready.",
+                ["Call <card>4111</card> when it is ready."],
+            ),
+            (
+                "Call 4111 when it is ready",
+                "Call <card>4111</card> when it is ready",
+                "Call <spell>4111</spell> when it is ready",
+                ["Call", "<card>4111</card> when it is ready"],
+            ),
+            (
+                "Call $5 now.",
+                "Call <card>$5</card> now.",
+                "Call five dollars now.",
+                ["Call", "<card>$5</card> now."],
+            ),
+            (
+                "Call us now.",
+                "Call us [[laughs]] now.",
+                "Call us now.",
+                ["Call", "us [[laughs]] now."],
+            ),
+        ]
+        warnings = []
+        sink = logger.add(lambda m: warnings.append(m.record["message"]), level="WARNING")
+        try:
+            for text, llm, tts, expected in cases:
+                with self.subTest(text=text):
+                    result = await self._context(
+                        text, tts, ["Call"], raw_text=llm, llm_markup=EXPRESSION_TAG_PATTERN
+                    )
+                    self.assertEqual(result, expected)
+        finally:
+            logger.remove(sink)
+        self.assertEqual(warnings, [])
+
+    async def test_llm_text_left_without_the_client_text_records_the_client_text(self):
+        result = await self._context("abc def", "<spell>abc</spell> def", [], raw_text="xyz")
+        self.assertEqual(result, ["abc def"])
+
+    async def test_text_only_a_transform_added_stays_out_of_the_context(self):
+        for next_words in ((), ("Thanks.",)):
+            with self.subTest(next_words=next_words):
+                result = await self._context(
+                    "Okay.", "Okay. Bye.", ["Okay."], next_words=next_words
+                )
+                self.assertEqual(result, ["Okay."])
 
 
 # ---------------------------------------------------------------------------

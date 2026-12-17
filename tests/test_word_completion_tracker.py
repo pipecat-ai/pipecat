@@ -3018,9 +3018,8 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
     def test_a_mark_not_yet_reported_stays_in_the_remainder(self):
         """Ending the frame before the mark arrives: it is still unspoken.
 
-        Nothing has reported the mark, so it belongs to the text left to say. This
-        is the case a caller ending a frame early emits, and dropping it there
-        loses the tail from the conversation context.
+        Nothing has reported the mark, so it belongs to the text left to say, even
+        though the context already has it with ``done``.
         """
         text = "It is done. Next sentence here."
         tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
@@ -3076,8 +3075,8 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
     def test_cjk_frame_ended_before_the_mark_is_reported(self):
         """The provider stops reporting mid-turn, one character short of the mark.
 
-        The mark travelled with the character before it, so without it being owed
-        back the tail loses it and force_complete discards the whole tail.
+        The mark travelled with the character before it, so it is owed back to the
+        text left to say.
         """
         text = "確認いたします…ゼロ、いち"
         tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
@@ -3085,6 +3084,55 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
             tracker.add_word_and_check_complete(word)
         self.assertEqual(tracker.get_remaining_tts_text(), "…ゼロ、いち")
         self.assertEqual(tracker.get_remaining_llm_text(), "…ゼロ、いち")
+
+
+class TestEndingAFrameEarly(unittest.TestCase):
+    """The LLM text a frame ended early records: from the attributed cursor on."""
+
+    def _end(self, tracker, how):
+        if how == "taken":
+            tracker.take_remaining_as_spoken()
+        else:
+            self.assertTrue(tracker.add_word_and_check_complete("Thanks"))
+
+    def test_a_mark_the_last_word_took_is_not_recorded_again(self):
+        """The mark is still left to say, but the context already has it."""
+        text = "Yeah, I can help."
+        for how in ("taken", "foreign word"):
+            with self.subTest(how=how):
+                tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
+                tracker.add_word_and_check_complete("Yeah")
+                self.assertEqual(tracker.get_llm_consumed(), "Yeah,")
+                self.assertEqual(tracker.get_remaining_llm_text(), ", I can help.")
+                self._end(tracker, how)
+                self.assertEqual(tracker.get_llm_consumed(), "I can help.")
+                self.assertFalse(tracker.suppress_in_context())
+
+    def test_a_frame_ended_inside_a_rewrite_records_the_whole_span(self):
+        for how in ("taken", "foreign word"):
+            with self.subTest(how=how):
+                tracker = WordCompletionTracker(
+                    "Your total is five dollars",
+                    llm_text="Your total is $5",
+                    user_facing_text="Your total is $5",
+                )
+                for word in ("Your", "total", "is", "five"):
+                    tracker.add_word_and_check_complete(word)
+                self.assertTrue(tracker.suppress_in_context())
+                self._end(tracker, how)
+                self.assertEqual(tracker.get_llm_consumed(), "$5")
+                self.assertFalse(tracker.suppress_in_context())
+
+    def test_nothing_left_to_record(self):
+        for how in ("taken", "foreign word"):
+            with self.subTest(how=how):
+                tracker = WordCompletionTracker(
+                    "Okay. Bye.", llm_text="Okay.", user_facing_text="Okay."
+                )
+                tracker.add_word_and_check_complete("Okay.")
+                self._end(tracker, how)
+                self.assertIsNone(tracker.get_llm_consumed())
+                self.assertTrue(tracker.suppress_in_context())
 
 
 class TestWordCompletionTrackerMarkdownTokens(unittest.TestCase):
