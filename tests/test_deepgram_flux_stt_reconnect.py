@@ -7,12 +7,14 @@
 """Connection handling of Deepgram Flux STT against a local fake Flux server.
 
 Most tests run the service in a test pipeline fed with real-time 20 ms audio
-frames; the disconnect tests drive its connection directly. The fake server
-can reject handshakes, drop a connection, never confirm one with
-``Connected``, or stop reading so the client's close goes unanswered.
+frames; the disconnect tests set the service up and stop it directly. The fake
+server can reject handshakes, drop a connection, close one when it receives a
+Configure, never confirm one with ``Connected``, or stop reading so the
+client's close goes unanswered.
 """
 
 import asyncio
+import functools
 import json
 import time
 from dataclasses import dataclass, field
@@ -20,19 +22,25 @@ from http import HTTPStatus
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
+    EndFrame,
     InputAudioRawFrame,
     MetricsFrame,
     ProposedUserStoppedSpeakingFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
 )
 from pipecat.metrics.metrics import STTUsageMetricsData
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.utils.network import QuickFailureTracker
+from tests.frame_processor_helpers import frame_processor_setup
 
 FRAME_SECONDS = 0.02
 
@@ -51,6 +59,8 @@ class _FakeFlux:
     # Stop reading once the connection is confirmed, so the client's close
     # goes unanswered until the test resumes reading.
     stop_reading: bool = False
+    # Close a connection as soon as it receives a Configure.
+    close_on_configure: bool = False
     handshakes: int = 0
     audio_per_connection: list[int] = field(default_factory=list)
     open_connections: int = 0
@@ -84,6 +94,8 @@ class _FakeFlux:
             websocket.transport.pause_reading()
         async for message in websocket:
             if not isinstance(message, bytes):
+                if self.close_on_configure and json.loads(message)["type"] == "Configure":
+                    await websocket.close()
                 continue
             self.audio_per_connection[index] += 1
             if index == 1 and self.resume_turn and self.audio_per_connection[1] == 3:
@@ -110,18 +122,16 @@ def _audio_frames(seconds: float) -> list:
     return frames
 
 
-async def _run(server: _FakeFlux, seconds: float, configure=None, **service_kwargs):
+async def _run(server: _FakeFlux, seconds: float, frames=None, **service_kwargs):
     async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
         service = DeepgramFluxSTTService(
             api_key="test-key",
             url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}",
             **service_kwargs,
         )
-        if configure:
-            configure(service)
         down, _ = await run_test(
             service,
-            frames_to_send=_audio_frames(seconds),
+            frames_to_send=frames or _audio_frames(seconds),
             pipeline_params=PipelineParams(enable_usage_metrics=True),
         )
         # Give a connection still being served time to record what it received.
@@ -152,19 +162,13 @@ async def test_a_dropped_connection_is_replaced_by_one_new_connection():
 
 @pytest.mark.asyncio
 async def test_reconnect_uses_the_updated_end_of_turn_threshold():
-    server = _FakeFlux()
-
-    def configure(service):
-        @service.event_handler("on_connected")
-        async def change_threshold(service):
-            if len(server.connections) == 1:
-                await service._update_settings(service.Settings(eot_threshold=0.9))
-                await server.connections[0].close()
+    server = _FakeFlux(close_on_configure=True)
+    update = STTUpdateSettingsFrame(delta=DeepgramFluxSTTService.Settings(eot_threshold=0.9))
 
     await _run(
         server,
         seconds=0.5,
-        configure=configure,
+        frames=[*_audio_frames(0.2), update, *_audio_frames(0.3)],
         settings=DeepgramFluxSTTService.Settings(eot_threshold=0.7),
     )
 
@@ -240,14 +244,15 @@ async def test_an_unconfirmed_connection_is_retried(monkeypatch):
 @pytest.mark.asyncio
 async def test_connections_that_never_confirm_are_given_up_after_three(monkeypatch):
     monkeypatch.setattr(DeepgramFluxSTTService, "_CONNECTION_TIMEOUT", 0.1)
+    # As in production, the wait for Connected outlasts the time after which a
+    # connection counts as stable rather than a quick failure.
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.QuickFailureTracker",
+        functools.partial(QuickFailureTracker, min_stable_duration=0.05),
+    )
     server = _FakeFlux(unconfirmed=None)
 
-    def stable_before_timeout(service):
-        # As in production, the wait for Connected outlasts the time after
-        # which a connection counts as stable rather than a quick failure.
-        service._quick_failure_tracker.min_stable_duration = 0.05
-
-    service, _ = await _run(server, seconds=1.0, configure=stable_before_timeout)
+    service, _ = await _run(server, seconds=1.0)
 
     assert server.handshakes == 3
     assert not service.is_usable
@@ -287,72 +292,101 @@ async def _wait_for(condition, timeout: float = 2.0) -> bool:
     return condition()
 
 
+@dataclass
+class _ClientConnections:
+    """The connections the service opens, as the client sees them."""
+
+    opened: list = field(default_factory=list)
+
+    async def connect(self, *args, **kwargs):
+        websocket = await connect(*args, **kwargs)
+        self.opened.append(websocket)
+        return websocket
+
+
 async def _connected_service(server: _FakeFlux, url: str) -> DeepgramFluxSTTService:
+    """Set the service up, which connects it, outside a pipeline."""
     service = DeepgramFluxSTTService(api_key="test-key", url=url)
-    await service._connect_websocket()
+    await service.setup(frame_processor_setup(TaskManager()))
     assert await _wait_for(lambda: server.open_connections == 1)
     return service
 
 
+@pytest.fixture
+def client_connections(monkeypatch) -> _ClientConnections:
+    connections = _ClientConnections()
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connections.connect)
+    return connections
+
+
 @pytest.mark.asyncio
-async def test_disconnecting_closes_the_connection_cleanly():
+async def test_stopping_closes_the_connection_cleanly():
     server = _FakeFlux()
     async with serve(server.handle, "127.0.0.1", 0) as s:
         service = await _connected_service(
             server, f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
         )
 
-        await service._disconnect_websocket()
+        await service.stop(EndFrame())
 
         assert await _wait_for(lambda: server.open_connections == 0)
+        await service.cleanup()
     assert server.close_codes == [1000]
 
 
 @pytest.mark.asyncio
-async def test_a_disconnect_cancelled_before_close_stream_still_closes_the_connection():
+async def test_a_stop_cancelled_before_close_stream_still_closes_the_connection(
+    client_connections, monkeypatch
+):
     """A cancelled teardown can't leave the session holding a Flux concurrency slot."""
     server = _FakeFlux()
     async with serve(server.handle, "127.0.0.1", 0) as s:
         service = await _connected_service(
             server, f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
         )
+        websocket = client_connections.opened[0]
+        send = websocket.send
         sending = asyncio.Event()
 
-        async def stalled_close_stream():
-            # A send waiting on a full write buffer.
-            sending.set()
-            await asyncio.Event().wait()
+        async def stalled_close_stream(message):
+            if "CloseStream" in message:
+                # A send waiting on a full write buffer.
+                sending.set()
+                await asyncio.Event().wait()
+            await send(message)
 
-        service._send_close_stream = stalled_close_stream
-        disconnect = asyncio.create_task(service._disconnect_websocket())
+        monkeypatch.setattr(websocket, "send", stalled_close_stream)
+        stop = asyncio.create_task(service.stop(EndFrame()))
         await sending.wait()
 
-        disconnect.cancel()
+        stop.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await disconnect
+            await stop
 
-        assert service._websocket is None
+        assert await _wait_for(lambda: websocket.state is State.CLOSED, timeout=0.2)
         assert await _wait_for(lambda: server.open_connections == 0, timeout=1.0)
+        await service.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_a_disconnect_cancelled_during_the_close_handshake_does_not_wait_for_flux():
+async def test_a_stop_cancelled_during_the_close_handshake_does_not_wait_for_flux(
+    client_connections,
+):
     server = _FakeFlux(stop_reading=True)
     async with serve(server.handle, "127.0.0.1", 0) as s:
         service = await _connected_service(
             server, f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
         )
-        websocket = service._websocket
-        assert websocket is not None
-        disconnect = asyncio.create_task(service._disconnect_websocket())
+        websocket = client_connections.opened[0]
+        stop = asyncio.create_task(service.stop(EndFrame()))
         assert await _wait_for(lambda: websocket.state is State.CLOSING)
 
-        disconnect.cancel()
+        stop.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await disconnect
+            await stop
 
-        assert service._websocket is None
         # Ended at once, without waiting on Flux to answer the close.
         assert await _wait_for(lambda: websocket.state is State.CLOSED, timeout=0.2)
         server.connections[0].transport.resume_reading()
         assert await _wait_for(lambda: server.open_connections == 0)
+        await service.cleanup()

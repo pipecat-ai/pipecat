@@ -7,12 +7,18 @@
 import asyncio
 import base64
 import json
+import platform
+import time
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, fields
+from functools import partial
 from http import HTTPStatus
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from loguru import logger
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
@@ -20,93 +26,355 @@ from websockets.protocol import State
 
 pytest.importorskip("sarvamai")
 
+from sarvamai.core.events import EventType
+
 import pipecat.processors.frameworks.rtvi.models as RTVI
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
+    EndFrame,
     ErrorFrame,
+    Frame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     MetricsFrame,
+    OutputTransportMessageUrgentFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    StartFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.metrics.metrics import STTUsageMetricsData
+from pipecat.metrics.metrics import ProcessingMetricsData, STTUsageMetricsData, TTFBMetricsData
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.processor import RTVIProcessor
-from pipecat.services.sarvam._sdk import sdk_headers
 from pipecat.services.sarvam.stt import (
     MODEL_CONFIGS,
     SarvamHttpSTTService,
     SarvamRealtimeSTTService,
     SarvamRealtimeSTTSettings,
     SarvamSTTService,
-    _error_event_category,
 )
 from pipecat.services.settings import STTSettings
-from pipecat.services.stt_service import WebsocketSTTService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.network import QuickFailureTracker
 from tests.frame_processor_helpers import frame_processor_setup
-
-
-class _FakeWebsocket:
-    def __init__(self, messages=None, *, state=State.OPEN):
-        self._messages = messages or []
-        self.state = state
-        self.sent = []
-        self.closed = False
-
-    async def send(self, message):
-        self.sent.append(message)
-
-    async def close(self):
-        self.closed = True
-        self.state = State.CLOSED
-
-    def __aiter__(self):
-        return self._iter_messages()
-
-    async def _iter_messages(self):
-        for message in self._messages:
-            yield message
-
 
 _SESSION_BEGIN = json.dumps({"event": "session.begin", "request_id": "test-request"})
 
+# The User-Agent Pipecat identifies itself with to Sarvam.
+_USER_AGENT = f"Pipecat/{pipecat_version()} Python/{platform.python_version()}"
 
-class _CapturingLogger:
+
+async def _until(predicate, timeout: float = 2.0):
+    """Wait until ``predicate()`` holds."""
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.005)
+
+
+class _Capture(FrameProcessor):
+    """Records the frames that reach it and passes them on."""
+
     def __init__(self):
-        self.debug_messages = []
-        self.info_messages = []
-        self.warning_messages = []
+        super().__init__(enable_direct_mode=True)
+        self.frames: list[Frame] = []
 
-    def debug(self, message):
-        self.debug_messages.append(message)
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        self.frames.append(frame)
+        await self.push_frame(frame, direction)
 
-    def info(self, message):
-        self.info_messages.append(message)
+    def of(self, *types) -> list:
+        return [frame for frame in self.frames if isinstance(frame, types)]
 
-    def warning(self, message):
-        self.warning_messages.append(message)
+    async def wait_for(self, frame_type, count: int = 1) -> list:
+        await _until(lambda: len(self.of(frame_type)) >= count)
+        return self.of(frame_type)
 
 
-def _query(service: SarvamRealtimeSTTService, *, sample_rate: int = 16000) -> dict[str, list[str]]:
-    # The URL is only built after StartFrame resolves the rate, so mirror what
-    # STTService.start() does here.
-    service._sample_rate = service._init_sample_rate or sample_rate
-    return parse_qs(urlparse(service._build_ws_url()).query)
+@asynccontextmanager
+async def _running(service: FrameProcessor, *, sample_rate: int = 16000, **setup_kwargs):
+    """Set up and start ``service`` between two captures.
+
+    Yields the capture before the service, which records what it pushes
+    upstream, and the one after it, which records what it pushes downstream.
+    """
+    manager = TaskManager()
+    setup = frame_processor_setup(manager, audio_in_sample_rate=sample_rate, **setup_kwargs)
+    before, after = _Capture(), _Capture()
+    before.link(service)
+    service.link(after)
+    processors = [before, service, after]
+    for processor in processors:
+        await processor.setup(setup)
+    await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+    try:
+        yield before, after
+    finally:
+        for processor in processors:
+            await processor.cleanup()
+        for task in list(manager.current_tasks()):
+            await manager.cancel_task(task)
+
+
+async def _send(service: FrameProcessor, *frames: Frame):
+    for frame in frames:
+        await service.process_frame(frame, FrameDirection.DOWNSTREAM)
 
 
 def _seconds_to_bytes(seconds: float, *, sample_rate: int = 16000) -> int:
     """Byte count for `seconds` of 16-bit mono audio."""
     return int(seconds * sample_rate * 2)
+
+
+async def _send_audio(service: FrameProcessor, seconds: float, *, sample_rate: int = 16000):
+    """Send ``seconds`` of audio in 50 ms frames, the size of one Sarvam chunk."""
+    chunk = b"\x01\x00" * (sample_rate // 20)
+    for _ in range(round(seconds * 20)):
+        await _send(
+            service, InputAudioRawFrame(audio=chunk, sample_rate=sample_rate, num_channels=1)
+        )
+
+
+@contextmanager
+def _logged(level: str = "WARNING"):
+    """Collect the log records written at ``level`` or above."""
+    records = []
+    handler_id = logger.add(lambda message: records.append(message.record), level=level)
+    try:
+        yield records
+    finally:
+        logger.remove(handler_id)
+
+
+def _usage_seconds(frames) -> list[float]:
+    return [
+        data.value.audio_seconds
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, STTUsageMetricsData)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Sarvam realtime: a fake connection
+# ---------------------------------------------------------------------------
+
+
+class _FakeWebsocket:
+    """A Sarvam realtime connection.
+
+    Records what the service sends and replays what the test feeds it. Unless
+    ``confirm`` is False, the server confirms the session first.
+    """
+
+    def __init__(
+        self,
+        *,
+        confirm: bool = True,
+        messages=(),
+        fail_send: bool = False,
+        drop_on_end: bool = False,
+    ):
+        self.state = State.OPEN
+        self.sent = []
+        self.fail_send = fail_send
+        self.drop_on_end = drop_on_end
+        self.incoming: asyncio.Queue = asyncio.Queue()
+        if confirm:
+            self.feed(_SESSION_BEGIN)
+        self.feed(*messages)
+
+    def feed(self, *messages):
+        """Queue server messages, given as dicts or as raw text or bytes."""
+        for message in messages:
+            self.incoming.put_nowait(json.dumps(message) if isinstance(message, dict) else message)
+
+    def drop(self, error: Exception | None = None):
+        """End the connection, raising ``error`` to the reader if given."""
+        self.state = State.CLOSED
+        self.incoming.put_nowait(error)
+
+    def events(self) -> list[dict]:
+        return [json.loads(message) for message in self.sent]
+
+    async def send(self, message):
+        if self.fail_send:
+            raise ConnectionResetError("socket went away")
+        self.sent.append(message)
+        if self.drop_on_end and json.loads(message) == {"event": "end"}:
+            self.drop(ConnectionClosedError(Close(1006, "Abnormal closure"), None))
+            # Let the reader see the drop before the service moves on.
+            await asyncio.sleep(0.05)
+
+    async def ping(self):
+        pass
+
+    async def close(self):
+        if self.state is not State.CLOSED:
+            self.drop()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        item = await self.incoming.get()
+        if item is None:
+            raise StopAsyncIteration
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _FakeConnect:
+    """Stands in for ``websocket_connect``, opening a :class:`_FakeWebsocket` each time."""
+
+    def __init__(self):
+        self.socket_kwargs = {}
+        self.error: Exception | None = None
+        self.urls = []
+        self.kwargs = []
+        self.sockets: list[_FakeWebsocket] = []
+
+    async def __call__(self, url, **kwargs):
+        if self.error:
+            raise self.error
+        self.urls.append(url)
+        self.kwargs.append(kwargs)
+        websocket = _FakeWebsocket(**self.socket_kwargs)
+        self.sockets.append(websocket)
+        return websocket
+
+    def query(self, index: int = 0) -> dict[str, list[str]]:
+        return parse_qs(urlparse(self.urls[index]).query)
+
+
+@pytest.fixture
+def connect(monkeypatch) -> _FakeConnect:
+    fake = _FakeConnect()
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", fake)
+    return fake
+
+
+async def _query(service, connect: _FakeConnect, *, sample_rate: int = 16000):
+    """The query string ``service`` connects to Sarvam with."""
+    async with _running(service, sample_rate=sample_rate):
+        pass
+    return connect.query()
+
+
+def _fast_reconnect(**kwargs) -> SarvamRealtimeSTTService:
+    return SarvamRealtimeSTTService(
+        api_key="test-key",
+        reconnect_backoff_min_wait=0.01,
+        reconnect_backoff_max_wait=0.01,
+        **kwargs,
+    )
+
+
+def _count_event(service, name: str) -> list:
+    """Record each time ``service`` fires the event ``name``."""
+    calls = []
+
+    @service.event_handler(name)
+    async def record(_service, *args):
+        calls.append(args)
+
+    return calls
+
+
+# ---------------------------------------------------------------------------
+# Sarvam SDK: a fake client
+# ---------------------------------------------------------------------------
+
+
+class _FakeSarvamSocket:
+    """The SDK's streaming socket: records requests and delivers test messages."""
+
+    def __init__(self):
+        self.handlers = {}
+        self.transcribed = []
+        self.flushes = 0
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    async def start_listening(self):
+        await asyncio.Event().wait()
+
+    async def transcribe(self, **kwargs):
+        self.transcribed.append(kwargs)
+
+    async def flush(self):
+        self.flushes += 1
+
+    def deliver(self, message):
+        self.handlers[EventType.MESSAGE](message)
+
+
+class _FakeSarvamAI:
+    """Stands in for ``AsyncSarvamAI``, recording streaming connections and REST requests."""
+
+    def __init__(self):
+        self.connections = []
+        self.sockets: list[_FakeSarvamSocket] = []
+        self.transcribe = AsyncMock()
+        self.speech_to_text = SimpleNamespace(transcribe=self.transcribe)
+        self.speech_to_text_streaming = SimpleNamespace(connect=self.connect)
+
+    def __call__(self, **kwargs):
+        return self
+
+    @asynccontextmanager
+    async def connect(self, **kwargs):
+        self.connections.append(kwargs)
+        socket = _FakeSarvamSocket()
+        self.sockets.append(socket)
+        yield socket
+
+
+@pytest.fixture
+def sarvam_sdk(monkeypatch) -> _FakeSarvamAI:
+    fake = _FakeSarvamAI()
+    monkeypatch.setattr("pipecat.services.sarvam.stt.AsyncSarvamAI", fake)
+    return fake
+
+
+class _FakeSarvamData:
+    """Stands in for the SDK's `message.data` on a "data" (transcript) event."""
+
+    def __init__(self, transcript: str, language_code: str | None = None):
+        self.transcript = transcript
+        self.language_code = language_code
+
+
+class _FakeSarvamMessage:
+    """Stands in for the SDK's parsed response object."""
+
+    type = "data"
+
+    def __init__(self, transcript: str, language_code: str | None = None):
+        self.data = _FakeSarvamData(transcript, language_code)
+
+    def dict(self):
+        return {"type": self.type, "data": {"transcript": self.data.transcript}}
+
+
+async def _transcribe_messages(service: SarvamSTTService, sarvam_sdk, *messages) -> list:
+    """Deliver SDK messages to a running ``service`` and return its transcriptions."""
+    async with _running(service) as (_, after):
+        for message in messages:
+            sarvam_sdk.sockets[0].deliver(message)
+        return await after.wait_for(TranscriptionFrame, len(messages))
 
 
 def test_supported_models():
@@ -117,7 +385,7 @@ def test_supported_models():
 def test_default_model():
     """Constructing without a model picks up the latest one."""
     service = SarvamSTTService(api_key="test-key")
-    assert service._settings.model == "saaras:v4"
+    assert service.settings.model == "saaras:v4"
 
 
 def test_sunset_model_raises():
@@ -145,68 +413,50 @@ def test_sarvam_without_vad_signals_recommends_no_strategies():
     assert service.service_metadata_frame().user_turn_strategies is None
 
 
-class _FakeSarvamData:
-    """Stands in for the SDK's `message.data` on a "data" (transcript) event."""
-
-    def __init__(self, transcript: str, language_code: str | None = None):
-        self.transcript = transcript
-        self.language_code = language_code
-
-
-class _FakeSarvamMessage:
-    """Stands in for the SDK's parsed response object passed to `_handle_message`."""
-
-    type = "data"
-
-    def __init__(self, transcript: str, language_code: str | None = None):
-        self.data = _FakeSarvamData(transcript, language_code)
-
-    def dict(self):
-        return {"type": self.type, "data": {"transcript": self.data.transcript}}
-
-
 @pytest.mark.asyncio
-async def test_default_configuration_leaves_language_unset(monkeypatch):
+async def test_default_configuration_leaves_language_unset(sarvam_sdk):
     """No configured language and no language_code on the message -- Sarvam's own
     "unknown" auto-detect placeholder -- leaves the frame's language unset rather
     than guessing one."""
     service = SarvamSTTService(api_key="test-key")
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
 
-    await service._handle_message(_FakeSarvamMessage("Hello there"))
+    frames = await _transcribe_messages(service, sarvam_sdk, _FakeSarvamMessage("Hello there"))
 
-    assert len(pushed) == 1
-    assert pushed[0].language is None
+    assert len(frames) == 1
+    assert frames[0].language is None
 
 
 @pytest.mark.asyncio
-async def test_unrecognized_language_code_leaves_language_unset(monkeypatch):
+async def test_unrecognized_language_code_leaves_language_unset(sarvam_sdk):
     """An unrecognized code leaves the frame language unset and warns once."""
     service = SarvamSTTService(api_key="test-key")
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
 
-    await service._handle_message(_FakeSarvamMessage("first", language_code="new-IN"))
-    await service._handle_message(_FakeSarvamMessage("second", language_code="new-IN"))
+    with _logged() as records:
+        frames = await _transcribe_messages(
+            service,
+            sarvam_sdk,
+            _FakeSarvamMessage("first", language_code="new-IN"),
+            _FakeSarvamMessage("second", language_code="new-IN"),
+        )
 
-    assert pushed[0].language is None
-    assert pushed[1].language is None
-    assert service._unmapped_language_codes_warned == {"new-IN"}
+    assert frames[0].language is None
+    assert frames[1].language is None
+    assert len([r for r in records if "'new-IN'" in r["message"]]) == 1
 
 
 @pytest.mark.asyncio
-async def test_recognized_language_code_is_mapped(monkeypatch):
+async def test_recognized_language_code_is_mapped(sarvam_sdk):
     """A language_code the table does have an entry for still resolves normally."""
     service = SarvamSTTService(api_key="test-key")
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
 
-    await service._handle_message(_FakeSarvamMessage("नमस्ते", language_code="hi-IN"))
+    frames = await _transcribe_messages(
+        service, sarvam_sdk, _FakeSarvamMessage("नमस्ते", language_code="hi-IN")
+    )
 
-    assert pushed[0].language == Language.HI_IN
+    assert frames[0].language == Language.HI_IN
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("language_code", "language"),
     [
@@ -223,21 +473,31 @@ async def test_recognized_language_code_is_mapped(monkeypatch):
         ("doi-IN", Language.DOI_IN),
     ],
 )
-def test_previously_missing_codes_now_map(language_code, language):
+async def test_previously_missing_codes_now_map(sarvam_sdk, language_code, language):
     """Supported Sarvam locale codes resolve to exact Language members."""
     service = SarvamSTTService(api_key="test-key")
     assert Language(language_code) == language
-    assert service._map_language_code_to_enum(language_code) == language
+
+    frames = await _transcribe_messages(
+        service, sarvam_sdk, _FakeSarvamMessage("text", language_code=language_code)
+    )
+
+    assert frames[0].language == language
 
 
-def test_configured_language_is_used_when_message_has_none():
+@pytest.mark.asyncio
+async def test_configured_language_is_used_when_message_has_none(sarvam_sdk):
     """An explicitly configured language is honored when the message carries none."""
     service = SarvamSTTService(
         api_key="test-key", settings=SarvamSTTService.Settings(language=Language.EN_IN)
     )
-    assert service._map_language_code_to_enum(service._get_language_string()) == Language.EN_IN
+
+    frames = await _transcribe_messages(service, sarvam_sdk, _FakeSarvamMessage("hello"))
+
+    assert frames[0].language == Language.EN_IN
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "language,legacy_code,realtime_code",
     [
@@ -251,7 +511,9 @@ def test_configured_language_is_used_when_message_has_none():
         (Language.UR, "ur-IN", "ur-IN"),
     ],
 )
-def test_base_language_settings_use_sarvam_locale_codes(language, legacy_code, realtime_code):
+async def test_base_language_settings_use_sarvam_locale_codes(
+    sarvam_sdk, connect, language, legacy_code, realtime_code
+):
     legacy = SarvamSTTService(
         api_key="test-key", settings=SarvamSTTService.Settings(language=language)
     )
@@ -259,23 +521,27 @@ def test_base_language_settings_use_sarvam_locale_codes(language, legacy_code, r
         api_key="test-key", settings=SarvamRealtimeSTTService.Settings(language=language)
     )
 
-    assert legacy._get_language_string() == legacy_code
-    assert _query(realtime)["language_code"] == [realtime_code]
+    async with _running(legacy):
+        pass
+
+    assert sarvam_sdk.connections[0]["language_code"] == legacy_code
+    assert (await _query(realtime, connect))["language_code"] == [realtime_code]
 
 
 @pytest.mark.asyncio
-async def test_realtime_unrecognized_language_is_passed_through():
+async def test_realtime_unrecognized_language_is_passed_through(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key", settings=SarvamRealtimeSTTService.Settings(language="new-IN")
     )
-    assert _query(service)["language_code"] == ["new-IN"]
 
-    service._websocket = _FakeWebsocket()
-    await service._update_settings(STTSettings(language="next-IN"))
-    assert [json.loads(message) for message in service._websocket.sent] == [
-        {"event": "config.update", "language_code": "next-IN"}
-    ]
-    assert service._settings.language == "next-IN"
+    async with _running(service):
+        await _send(service, STTUpdateSettingsFrame(delta=STTSettings(language="next-IN")))
+
+        assert connect.sockets[0].events() == [
+            {"event": "config.update", "language_code": "next-IN"}
+        ]
+    assert connect.query()["language_code"] == ["new-IN"]
+    assert service.settings.language == "next-IN"
 
 
 @pytest.mark.asyncio
@@ -310,7 +576,7 @@ async def test_realtime_raw_language_through_pipeline_and_websocket():
         {"event": "config.update", "language_code": "auto"},
         {"event": "config.update", "language_code": "new-IN"},
     ]
-    assert service._settings.language == "new-IN"
+    assert service.settings.language == "new-IN"
 
 
 @pytest.mark.parametrize(
@@ -325,7 +591,8 @@ def test_settings_fields_cannot_be_constructor_kwargs(field, value):
         SarvamRealtimeSTTService(api_key="test-key", **{field: value})
 
 
-def test_settings_values_are_applied_via_settings():
+@pytest.mark.asyncio
+async def test_settings_values_are_applied_via_settings(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         settings=SarvamRealtimeSTTService.Settings(
@@ -334,13 +601,14 @@ def test_settings_values_are_applied_via_settings():
         ),
     )
 
-    query = _query(service)
+    query = await _query(service, connect)
 
     assert query["stream_type"] == ["balanced"]
     assert query["mode"] == ["translate"]
 
 
-def test_connection_only_values_are_applied_via_constructor_arguments():
+@pytest.mark.asyncio
+async def test_connection_only_values_are_applied_via_constructor_arguments(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         sample_rate=8000,
@@ -348,23 +616,20 @@ def test_connection_only_values_are_applied_via_constructor_arguments():
         prefix_padding_ms=200,
     )
 
-    query = _query(service)
+    query = await _query(service, connect)
 
     assert query["sample_rate"] == ["8000"]
     assert query["return_timestamps"] == ["true"]
     assert query["prefix_padding_ms"] == ["200"]
 
 
-def test_default_url_uses_realtime_contract_params():
+@pytest.mark.asyncio
+async def test_default_url_uses_realtime_contract_params(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
 
-    query = _query(service)
+    query = await _query(service, connect)
 
-    assert (
-        urlparse(service._build_ws_url())
-        .geturl()
-        .startswith("wss://api.sarvam.ai/speech-to-text-realtime/ws?")
-    )
+    assert connect.urls[0].startswith("wss://api.sarvam.ai/speech-to-text-realtime/ws?")
     assert query["language_code"] == ["en-IN"]
     assert query["stream_type"] == ["balanced"]
     assert query["endpointing"] == ["vad"]
@@ -375,18 +640,20 @@ def test_default_url_uses_realtime_contract_params():
     assert query["return_timestamps"] == ["false"]
 
 
-def test_settings_allow_beta_realtime_model():
+@pytest.mark.asyncio
+async def test_settings_allow_beta_realtime_model(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         settings=SarvamRealtimeSTTService.Settings(model="saaras:v3-realtime"),
     )
 
-    query = _query(service)
+    query = await _query(service, connect)
 
     assert query["model"] == ["saaras:v3-realtime"]
 
 
-def test_validation_accepts_auto_language_and_modes():
+@pytest.mark.asyncio
+async def test_validation_accepts_auto_language_and_modes(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         settings=SarvamRealtimeSTTService.Settings(
@@ -397,7 +664,7 @@ def test_validation_accepts_auto_language_and_modes():
         ),
     )
 
-    query = _query(service)
+    query = await _query(service, connect)
 
     assert query["language_code"] == ["auto"]
     assert query["mode"] == ["translate"]
@@ -405,7 +672,8 @@ def test_validation_accepts_auto_language_and_modes():
     assert query["silence_duration_ms"] == ["700"]
 
 
-def test_string_language_setting_does_not_use_enum_converter(monkeypatch):
+@pytest.mark.asyncio
+async def test_string_language_setting_does_not_use_enum_converter(monkeypatch, connect):
     converter_calls = []
     from pipecat.services.sarvam.stt import language_to_sarvam_realtime_language
 
@@ -422,7 +690,7 @@ def test_string_language_setting_does_not_use_enum_converter(monkeypatch):
         settings=SarvamRealtimeSTTService.Settings(language="hi-IN"),
     )
 
-    assert _query(service)["language_code"] == ["hi-IN"]
+    assert (await _query(service, connect))["language_code"] == ["hi-IN"]
     # Resolved through the enum path rather than forwarded as a raw string.
     assert Language.HI_IN in converter_calls
 
@@ -471,243 +739,240 @@ def test_endpointing_is_not_a_setting():
 
 
 @pytest.mark.asyncio
-async def test_connect_uses_subscription_key_and_user_agent(monkeypatch):
-    captured = {}
+async def test_connect_uses_subscription_key_and_user_agent(connect):
+    service = SarvamRealtimeSTTService(api_key="test-key", ws_close_timeout=0.25)
 
-    async def fake_websocket_connect(url, **kwargs):
-        captured["url"] = url
-        captured["kwargs"] = kwargs
-        return _FakeWebsocket()
+    async with _running(service):
+        pass
 
-    monkeypatch.setattr(
-        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
-    )
-
-    service = SarvamRealtimeSTTService(api_key="test-key")
-    await service._connect_websocket()
-
-    assert captured["url"] == service._build_ws_url()
-    assert captured["kwargs"]["additional_headers"] == {"API-SUBSCRIPTION-KEY": "test-key"}
-    assert captured["kwargs"]["user_agent_header"] == sdk_headers()["User-Agent"]
+    assert connect.urls[0].startswith("wss://api.sarvam.ai/speech-to-text-realtime/ws?")
+    assert connect.kwargs[0]["additional_headers"] == {"API-SUBSCRIPTION-KEY": "test-key"}
+    assert connect.kwargs[0]["user_agent_header"] == _USER_AGENT
     # Routed through the base helper, so teardown uses the service's close
     # timeout rather than the library's much longer default.
-    assert captured["kwargs"]["close_timeout"] == service._ws_close_timeout
+    assert connect.kwargs[0]["close_timeout"] == 0.25
 
 
 @pytest.mark.asyncio
-async def test_failed_connect_leaves_the_service_usable(monkeypatch):
+async def test_failed_connect_leaves_the_service_usable(connect):
     """A socket that never opened can still be opened on a later attempt.
 
     `_try_reconnect` skips a service that has stopped being usable, so
     reporting the failure as permanent would bar the retry that could fix it.
     """
-    monkeypatch.setattr(
-        "pipecat.services.websocket_service.websocket_connect",
-        AsyncMock(side_effect=ConnectionError("no route to host")),
-    )
+    connect.error = ConnectionError("no route to host")
     service = SarvamRealtimeSTTService(api_key="test-key")
-    monkeypatch.setattr(service, "push_frame", AsyncMock())
 
-    await service._connect_websocket()
+    async with _running(service) as (before, _):
+        assert service.is_usable is True
 
-    assert service._websocket is None
-    assert service.is_usable is True
+    assert connect.sockets == []
+    assert any("no route to host" in error.error for error in before.of(ErrorFrame))
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream_type", ["fast", "balanced", "simulated"])
-async def test_client_sends_50ms_chunks_regardless_of_stream_type(stream_type):
+async def test_client_sends_50ms_chunks_regardless_of_stream_type(connect, stream_type):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         settings=SarvamRealtimeSTTService.Settings(stream_type=stream_type),
     )
-    service._websocket = _FakeWebsocket()
-    service._sample_rate = 16000
 
-    # 16 kHz linear16 => 1600 bytes per 50 ms.
-    await _consume(service.run_stt(b"\x01" * 800))
-    assert service._websocket.sent == []
+    def audio(data: bytes) -> InputAudioRawFrame:
+        return InputAudioRawFrame(audio=data, sample_rate=16000, num_channels=1)
 
-    await _consume(service.run_stt(b"\x02" * 800))
+    async with _running(service):
+        websocket = connect.sockets[0]
 
-    expected_audio = b"\x01" * 800 + b"\x02" * 800
-    assert service._websocket.sent == [
-        json.dumps({"event": "audio_input", "audio": base64.b64encode(expected_audio).decode()})
-    ]
+        # 16 kHz linear16 => 1600 bytes per 50 ms.
+        await _send(service, audio(b"\x01" * 800))
+        assert websocket.sent == []
+
+        await _send(service, audio(b"\x02" * 800))
+
+        expected_audio = b"\x01" * 800 + b"\x02" * 800
+        assert websocket.sent == [
+            json.dumps({"event": "audio_input", "audio": base64.b64encode(expected_audio).decode()})
+        ]
 
 
 @pytest.mark.asyncio
-async def test_manual_endpointing_sends_speech_boundaries():
+async def test_manual_endpointing_sends_speech_boundaries(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         endpointing="manual",
     )
-    service._websocket = _FakeWebsocket()
 
-    await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    async with _running(service):
+        await _send(service, VADUserStartedSpeakingFrame(), VADUserStoppedSpeakingFrame())
 
-    assert service._websocket.sent == [
-        json.dumps({"event": "speech_start"}),
-        json.dumps({"event": "speech_end"}),
-    ]
+        assert connect.sockets[0].sent == [
+            json.dumps({"event": "speech_start"}),
+            json.dumps({"event": "speech_end"}),
+        ]
 
 
 @pytest.mark.asyncio
-async def test_manual_endpointing_flushes_buffered_audio_before_speech_end():
+async def test_manual_endpointing_flushes_buffered_audio_before_speech_end(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         endpointing="manual",
     )
-    service._websocket = _FakeWebsocket()
-    service._sample_rate = 16000
 
-    # Less than one 50 ms chunk, so it stays buffered until the turn ends.
-    await _consume(service.run_stt(b"\x01" * 400))
-    assert service._websocket.sent == []
+    async with _running(service):
+        websocket = connect.sockets[0]
 
-    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        # Less than one 50 ms chunk, so it stays buffered until the turn ends.
+        await _send(
+            service, InputAudioRawFrame(audio=b"\x01" * 400, sample_rate=16000, num_channels=1)
+        )
+        assert websocket.sent == []
 
-    assert service._websocket.sent == [
-        json.dumps({"event": "audio_input", "audio": base64.b64encode(b"\x01" * 400).decode()}),
-        json.dumps({"event": "speech_end"}),
+        await _send(service, VADUserStoppedSpeakingFrame())
+
+        assert websocket.sent == [
+            json.dumps({"event": "audio_input", "audio": base64.b64encode(b"\x01" * 400).decode()}),
+            json.dumps({"event": "speech_end"}),
+        ]
+
+        # The flushed audio left the buffer, so the next turn end sends none.
+        await _send(service, VADUserStoppedSpeakingFrame())
+        assert websocket.sent[2:] == [json.dumps({"event": "speech_end"})]
+
+
+@pytest.mark.asyncio
+async def test_partial_transcript_emits_interim_frame(connect):
+    service = SarvamRealtimeSTTService(api_key="test-key")
+
+    async with _running(service) as (_, after):
+        connect.sockets[0].feed(
+            {"event": "transcript.partial", "text": ""},
+            {"event": "transcript.partial", "utterance_idx": 7, "text": "हेलो", "language": "hi"},
+        )
+        interims = await after.wait_for(InterimTranscriptionFrame)
+
+    assert len(interims) == 1
+    assert interims[0].text == "हेलो"
+    assert interims[0].language == Language.HI_IN
+    assert interims[0].result["utterance_idx"] == 7
+    assert interims[0].result["language"] == "hi"
+
+
+def _speech_boundaries(frames) -> list[type]:
+    return [
+        type(frame)
+        for frame in frames
+        if isinstance(frame, (ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame))
     ]
-    assert service._audio_buffer == bytearray()
 
 
 @pytest.mark.asyncio
-async def test_partial_transcript_emits_interim_frame(monkeypatch):
+async def test_speech_end_emits_eos_before_delayed_final(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
 
-    await service._handle_message(
-        {"event": "transcript.partial", "utterance_idx": 7, "text": "हेलो", "language": "hi"}
-    )
-    await service._handle_message({"event": "transcript.partial", "text": ""})
+    async with _running(service) as (_, after):
+        await _send_audio(service, 1.25)
+        connect.sockets[0].feed(
+            {"event": "vad.speech_start", "utterance_idx": 3},
+            {"event": "vad.speech_end", "utterance_idx": 3},
+            {"event": "transcript.final", "utterance_idx": 3, "text": "हेलो।"},
+        )
+        await after.wait_for(TranscriptionFrame)
 
-    assert len(pushed) == 1
-    assert isinstance(pushed[0], InterimTranscriptionFrame)
-    assert pushed[0].text == "हेलो"
-    assert pushed[0].language == Language.HI_IN
-    assert pushed[0].result["utterance_idx"] == 7
-    assert pushed[0].result["language"] == "hi"
+    assert _speech_boundaries(after.frames) == [
+        ProposedUserStartedSpeakingFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
+    transcripts = after.of(InterimTranscriptionFrame, TranscriptionFrame)
+    assert len(transcripts) == 1
+    assert isinstance(transcripts[0], TranscriptionFrame)
+    assert transcripts[0].text == "हेलो।"
+    assert transcripts[0].result["speech_end_audio_position_s"] == 1.25
 
 
 @pytest.mark.asyncio
-async def test_speech_end_emits_eos_before_delayed_final(monkeypatch):
+async def test_duplicate_speech_end_does_not_emit_duplicate_eos(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed = []
-    broadcasted = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
-    monkeypatch.setattr(service, "broadcast_frame", _capture_class(broadcasted))
-    monkeypatch.setattr(service, "start_ttfb_metrics", _noop)
-    monkeypatch.setattr(service, "stop_ttfb_metrics", _noop)
 
-    service._sample_rate = 16000
-    service._audio_position_bytes = _seconds_to_bytes(1.25)
-    await service._handle_message({"event": "vad.speech_start", "utterance_idx": 3})
-    await service._handle_message({"event": "vad.speech_end", "utterance_idx": 3})
-    await service._handle_message({"event": "transcript.final", "utterance_idx": 3, "text": "हेलो।"})
+    async with _running(service) as (_, after):
+        connect.sockets[0].feed(
+            {"event": "vad.speech_start", "utterance_idx": 1},
+            {"event": "vad.speech_end", "utterance_idx": 1},
+            {"event": "vad.speech_end", "utterance_idx": 1},
+            {"event": "transcript.final", "text": "done"},
+        )
+        await after.wait_for(TranscriptionFrame)
 
-    assert broadcasted == [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
-    assert len(pushed) == 1
-    assert isinstance(pushed[0], TranscriptionFrame)
-    assert pushed[0].text == "हेलो।"
-    assert pushed[0].result["speech_end_audio_position_s"] == 1.25
+    assert _speech_boundaries(after.frames) == [
+        ProposedUserStartedSpeakingFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
 
 
 @pytest.mark.asyncio
-async def test_duplicate_speech_end_does_not_emit_duplicate_eos(monkeypatch):
+async def test_post_eos_partial_is_interim_without_changing_eos_timing(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    broadcasted = []
-    monkeypatch.setattr(service, "broadcast_frame", _capture_class(broadcasted))
-    monkeypatch.setattr(service, "start_ttfb_metrics", _noop)
 
-    await service._handle_message({"event": "vad.speech_start", "utterance_idx": 1})
-    await service._handle_message({"event": "vad.speech_end", "utterance_idx": 1})
-    await service._handle_message({"event": "vad.speech_end", "utterance_idx": 1})
+    async with _running(service) as (_, after):
+        await _send_audio(service, 2.0)
+        connect.sockets[0].feed(
+            {"event": "vad.speech_start", "utterance_idx": 2},
+            {"event": "vad.speech_end", "utterance_idx": 2},
+            {"event": "transcript.partial", "utterance_idx": 2, "text": "हेल"},
+            {"event": "transcript.final", "utterance_idx": 2, "text": "हेलो।"},
+        )
+        await after.wait_for(TranscriptionFrame)
 
-    assert broadcasted == [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
+    assert _speech_boundaries(after.frames) == [
+        ProposedUserStartedSpeakingFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
+    transcripts = after.of(InterimTranscriptionFrame, TranscriptionFrame)
+    assert [type(frame) for frame in transcripts] == [InterimTranscriptionFrame, TranscriptionFrame]
+    assert transcripts[-1].result["speech_end_audio_position_s"] == 2.0
 
 
 @pytest.mark.asyncio
-async def test_post_eos_partial_is_interim_without_changing_eos_timing(monkeypatch):
+async def test_config_updated_and_pong_are_noops(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed = []
-    broadcasted = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
-    monkeypatch.setattr(service, "broadcast_frame", _capture_class(broadcasted))
-    monkeypatch.setattr(service, "start_ttfb_metrics", _noop)
-    monkeypatch.setattr(service, "stop_ttfb_metrics", _noop)
 
-    service._sample_rate = 16000
-    service._audio_position_bytes = _seconds_to_bytes(2.0)
-    await service._handle_message({"event": "vad.speech_start", "utterance_idx": 2})
-    await service._handle_message({"event": "vad.speech_end", "utterance_idx": 2})
-    await service._handle_message({"event": "transcript.partial", "utterance_idx": 2, "text": "हेल"})
-    await service._handle_message({"event": "transcript.final", "utterance_idx": 2, "text": "हेलो।"})
+    async with _running(service) as (_, after):
+        start = len(after.frames)
+        connect.sockets[0].feed(
+            {"event": "config.updated", "applied": ["language_code"]},
+            {"event": "pong"},
+            {"event": "transcript.partial", "text": "marker"},
+        )
+        await after.wait_for(InterimTranscriptionFrame)
 
-    assert broadcasted == [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
-    assert [type(frame) for frame in pushed] == [InterimTranscriptionFrame, TranscriptionFrame]
-    assert pushed[-1].result["speech_end_audio_position_s"] == 2.0
+    assert [type(frame) for frame in after.frames[start:]] == [InterimTranscriptionFrame]
 
 
 @pytest.mark.asyncio
-async def test_config_updated_and_pong_are_noops(monkeypatch):
+async def test_nonfatal_error_emits_raw_payload(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
 
-    await service._handle_message({"event": "config.updated", "applied": ["language_code"]})
-    await service._handle_message({"event": "pong"})
+    async with _running(service) as (before, _):
+        connect.sockets[0].feed(
+            {
+                "event": "error",
+                "code": "transient_warning",
+                "message": "retrying",
+                "is_fatal": False,
+            }
+        )
+        errors = await before.wait_for(ErrorFrame)
 
-    assert pushed == []
-
-
-@pytest.mark.asyncio
-async def test_nonfatal_error_emits_raw_payload(monkeypatch):
-    service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed_errors = []
-
-    async def fake_push_error(error_msg, exception=None, fatal=False, **_kwargs):
-        pushed_errors.append((error_msg, exception, fatal))
-
-    monkeypatch.setattr(service, "push_error", fake_push_error)
-
-    await service._handle_message(
-        {
-            "event": "error",
-            "code": "transient_warning",
-            "message": "retrying",
-            "is_fatal": False,
-        }
-    )
-
-    assert pushed_errors[0][0] == (
+    assert errors[0].error == (
         'Sarvam realtime STT error: {"event": "error", "code": "transient_warning", '
         '"message": "retrying", "is_fatal": false}'
     )
-    assert pushed_errors[0][1] is None
-    assert pushed_errors[0][2] is False
+    assert errors[0].exception is None
+    assert errors[0].fatal is False
 
 
 @pytest.mark.asyncio
-async def test_sarvam_error_reaches_rtvi_client(monkeypatch):
-    service = SarvamRealtimeSTTService(api_key="test-key")
-    rtvi = RTVIProcessor()
-    client_messages = []
-
-    async def capture_transport_message(message, **_kwargs):
-        client_messages.append(message)
-
-    async def deliver_error(error_msg, exception=None, fatal=False, **_kwargs):
-        await rtvi._send_error_frame(
-            ErrorFrame(error=error_msg, exception=exception, fatal=fatal, processor=service)
-        )
-
-    monkeypatch.setattr(rtvi, "push_transport_message", capture_transport_message)
-    monkeypatch.setattr(service, "push_error", deliver_error)
+async def test_sarvam_error_reaches_rtvi_client(connect):
     payload = {
         "event": "error",
         "code": "transient_warning",
@@ -715,65 +980,79 @@ async def test_sarvam_error_reaches_rtvi_client(monkeypatch):
         "is_fatal": False,
         "diagnostic": {"attempt": 2},
     }
+    connect.socket_kwargs = {"messages": [payload]}
+    service = SarvamRealtimeSTTService(api_key="test-key")
 
-    await service._handle_message(payload)
+    down, _ = await run_test(
+        Pipeline([RTVIProcessor(), service]), frames_to_send=[SleepFrame(sleep=0.1)]
+    )
 
-    assert client_messages == [
-        RTVI.Error(
-            data=RTVI.ErrorData(
-                error=(
-                    'Sarvam realtime STT error: {"event": "error", '
-                    '"code": "transient_warning", "message": "retrying", '
-                    '"is_fatal": false, "diagnostic": {"attempt": 2}}'
-                ),
-                fatal=False,
+    client_messages = [
+        frame.message
+        for frame in down
+        if isinstance(frame, OutputTransportMessageUrgentFrame)
+        and frame.message.get("type") == "error"
+    ]
+    expected = RTVI.Error(
+        data=RTVI.ErrorData(
+            error=(
+                'Sarvam realtime STT error: {"event": "error", '
+                '"code": "transient_warning", "message": "retrying", '
+                '"is_fatal": false, "diagnostic": {"attempt": 2}}'
+            ),
+            fatal=False,
+        )
+    )
+    assert client_messages == [expected.model_dump(exclude_none=True)]
+
+
+@pytest.mark.asyncio
+async def test_session_begin_logs_request_id_at_info(connect):
+    service = SarvamRealtimeSTTService(api_key="test-key")
+    expected = f"{service} Sarvam realtime session.begin request_id=test-request"
+
+    with _logged("DEBUG") as records:
+        async with _running(service):
+            await _until(lambda: any(r["message"] == expected for r in records))
+
+    [record] = [r for r in records if r["message"] == expected]
+    assert record["level"].name == "INFO"
+    assert not [
+        r for r in records if r["level"].name == "DEBUG" and "session.begin" in r["message"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_config_update_sends_without_reconnect(connect):
+    service = SarvamRealtimeSTTService(api_key="test-key")
+
+    async with _running(service):
+        await service.update_config(
+            language_code="auto", mode="translate", prompt="prefer glossary"
+        )
+
+        assert connect.sockets[0].sent == [
+            json.dumps(
+                {
+                    "event": "config.update",
+                    "language_code": "auto",
+                    "mode": "translate",
+                    "prompt": "prefer glossary",
+                }
             )
-        )
-    ]
+        ]
+    assert len(connect.sockets) == 1
 
 
 @pytest.mark.asyncio
-async def test_session_begin_logs_request_id_at_info(monkeypatch):
+async def test_update_config_rejects_a_field_sarvam_has_no_setting_for(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    captured_logger = _CapturingLogger()
-    monkeypatch.setattr("pipecat.services.sarvam.stt.logger", captured_logger)
 
-    await service._handle_message({"event": "session.begin", "request_id": "request-123"})
+    async with _running(service):
+        with pytest.raises(ValueError, match="langauge_code"):
+            await service.update_config(langauge_code="hi-IN")
 
-    assert captured_logger.info_messages == [
-        f"{service} Sarvam realtime session.begin request_id=request-123"
-    ]
-    assert captured_logger.debug_messages == []
-
-
-@pytest.mark.asyncio
-async def test_config_update_sends_without_reconnect():
-    service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
-
-    await service.update_config(language_code="auto", mode="translate", prompt="prefer glossary")
-
-    assert service._websocket.sent == [
-        json.dumps(
-            {
-                "event": "config.update",
-                "language_code": "auto",
-                "mode": "translate",
-                "prompt": "prefer glossary",
-            }
-        )
-    ]
-
-
-@pytest.mark.asyncio
-async def test_update_config_rejects_a_field_sarvam_has_no_setting_for():
-    service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
-
-    with pytest.raises(ValueError, match="langauge_code"):
-        await service.update_config(langauge_code="hi-IN")
-
-    assert service._websocket.sent == []
+        assert connect.sockets[0].sent == []
 
 
 @pytest.mark.asyncio
@@ -786,7 +1065,7 @@ async def test_update_config_rejects_a_field_sarvam_has_no_setting_for():
         ("endpointing", "manual"),
     ],
 )
-async def test_connection_only_fields_rejected_by_update_config(field, value):
+async def test_connection_only_fields_rejected_by_update_config(connect, field, value):
     """Connection-time values are constructor arguments, so `Settings` has none.
 
     That leaves nothing for a `config.update` to carry them in, which is what
@@ -795,180 +1074,172 @@ async def test_connection_only_fields_rejected_by_update_config(field, value):
     assert field not in {setting.name for setting in fields(SarvamRealtimeSTTSettings)}
 
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
 
-    with pytest.raises(ValueError, match=field):
-        await service.update_config(**{field: value})
+    async with _running(service):
+        with pytest.raises(ValueError, match=field):
+            await service.update_config(**{field: value})
 
-    assert service._websocket.sent == []
+        assert connect.sockets[0].sent == []
+
+
+def _update(delta: STTSettings) -> STTUpdateSettingsFrame:
+    return STTUpdateSettingsFrame(delta=delta)
 
 
 @pytest.mark.asyncio
-async def test_update_config_keeps_the_settings_store_in_step():
+async def test_update_config_keeps_the_settings_store_in_step(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
 
-    await service.update_config(mode="translate")
-    assert service._settings.mode == "translate"
+    async with _running(service):
+        websocket = connect.sockets[0]
+        await service.update_config(mode="translate")
+        assert service.settings.mode == "translate"
 
-    # Without the write-back this diffs against a stale "transcribe" and sends
-    # nothing, stranding the server in translate mode.
-    service._websocket.sent.clear()
-    await service._update_settings(SarvamRealtimeSTTService.Settings(mode="transcribe"))
+        # Without the write-back this diffs against a stale "transcribe" and sends
+        # nothing, stranding the server in translate mode.
+        websocket.sent.clear()
+        await _send(service, _update(SarvamRealtimeSTTService.Settings(mode="transcribe")))
 
-    assert service._websocket.sent == [json.dumps({"event": "config.update", "mode": "transcribe"})]
-    assert service._settings.mode == "transcribe"
+        assert websocket.sent == [json.dumps({"event": "config.update", "mode": "transcribe"})]
+    assert service.settings.mode == "transcribe"
 
 
 @pytest.mark.asyncio
-async def test_stream_type_change_is_left_to_the_server():
+async def test_stream_type_change_is_left_to_the_server(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         settings=SarvamRealtimeSTTService.Settings(stream_type="simulated"),
     )
-    service._websocket = _FakeWebsocket()
 
-    await service._update_settings(SarvamRealtimeSTTService.Settings(stream_type="fast"))
+    async with _running(service):
+        await _send(service, _update(SarvamRealtimeSTTService.Settings(stream_type="fast")))
 
-    assert service._websocket.sent == [
-        json.dumps({"event": "config.update", "stream_type": "fast"})
-    ]
-    assert service._settings.stream_type == "fast"
+        assert connect.sockets[0].sent == [
+            json.dumps({"event": "config.update", "stream_type": "fast"})
+        ]
+    assert service.settings.stream_type == "fast"
 
 
 @pytest.mark.asyncio
-async def test_language_delta_is_sent_as_language_code():
+async def test_language_delta_is_sent_as_language_code(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
 
-    await service._update_settings(SarvamRealtimeSTTService.Settings(language=Language.HI_IN))
+    async with _running(service):
+        await _send(service, _update(SarvamRealtimeSTTService.Settings(language=Language.HI_IN)))
 
-    assert service._websocket.sent == [
-        json.dumps({"event": "config.update", "language_code": "hi-IN"})
-    ]
-    assert service._settings.language == "hi-IN"
+        assert connect.sockets[0].sent == [
+            json.dumps({"event": "config.update", "language_code": "hi-IN"})
+        ]
+    assert service.settings.language == "hi-IN"
 
 
 @pytest.mark.asyncio
-async def test_base_settings_delta_still_derives_a_language_code():
+async def test_base_settings_delta_still_derives_a_language_code(connect):
     """`STTUpdateSettingsFrame(delta=STTSettings(...))` carries no Sarvam fields.
 
     Widening the delta is what lets a caller who never imports the Sarvam
     settings change the language and have it reach the server.
     """
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
 
-    await service._update_settings(STTSettings(language=Language.HI_IN))
+    async with _running(service):
+        await _send(service, _update(STTSettings(language=Language.HI_IN)))
 
-    assert service._websocket.sent == [
-        json.dumps({"event": "config.update", "language_code": "hi-IN"})
-    ]
-    assert service._settings.language == "hi-IN"
+        assert connect.sockets[0].sent == [
+            json.dumps({"event": "config.update", "language_code": "hi-IN"})
+        ]
+    assert service.settings.language == "hi-IN"
 
 
-def test_sample_rate_defaults_to_the_pipeline_rate():
+@pytest.mark.asyncio
+async def test_sample_rate_defaults_to_the_pipeline_rate(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
 
-    assert service._init_sample_rate is None
-    assert _query(service, sample_rate=8000)["sample_rate"] == ["8000"]
+    assert (await _query(service, connect, sample_rate=8000))["sample_rate"] == ["8000"]
+    assert service.sample_rate == 8000
 
 
-def test_explicit_sample_rate_pins_the_rate():
+@pytest.mark.asyncio
+async def test_explicit_sample_rate_pins_the_rate(connect):
     service = SarvamRealtimeSTTService(api_key="test-key", sample_rate=8000)
 
-    assert service._init_sample_rate == 8000
+    assert (await _query(service, connect, sample_rate=16000))["sample_rate"] == ["8000"]
+    assert service.sample_rate == 8000
 
 
 @pytest.mark.asyncio
-async def test_unsupported_resolved_sample_rate_reports_and_skips_connect(monkeypatch):
+async def test_unsupported_resolved_sample_rate_reports_and_skips_connect(connect):
     """An unusable pipeline rate has to surface as an error frame."""
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed_errors = []
-    connects = []
 
-    async def fake_push_error(error_msg, exception=None, fatal=False, category=None, **kwargs):
-        pushed_errors.append((error_msg, fatal, category))
+    async with _running(service, sample_rate=44100) as (before, _):
+        errors = before.of(ErrorFrame)
 
-    async def fake_connect():
-        connects.append(True)
-
-    monkeypatch.setattr(service, "push_error", fake_push_error)
-    monkeypatch.setattr(service, "_connect", fake_connect)
-    monkeypatch.setattr(WebsocketSTTService, "setup", _noop)
-    service._sample_rate = 44100
-
-    await service.setup(frame_processor_setup())
-
-    assert len(pushed_errors) == 1
-    assert "sample_rate" in pushed_errors[0][0]
+    assert len(errors) == 1
+    assert "sample_rate" in errors[0].error
     # Non-fatal, so a ServiceSwitcher can fail over to another provider.
-    assert pushed_errors[0][1] is False
+    assert errors[0].fatal is False
     # Permanent, since the rate holds for the session: the service loses its
     # usability so the switcher stops handing it audio.
-    assert pushed_errors[0][2] is ErrorCategory.INVALID_REQUEST
-    assert pushed_errors[0][2].is_permanent
-    assert connects == []
+    assert errors[0].category is ErrorCategory.INVALID_REQUEST
+    assert errors[0].category.is_permanent
+    assert connect.urls == []
 
 
 @pytest.mark.asyncio
-async def test_unsupported_resolved_sample_rate_costs_the_service_its_usability(monkeypatch):
+async def test_unsupported_resolved_sample_rate_costs_the_service_its_usability(connect):
     """The verdict has to reach `is_usable`, which is what a switcher reads."""
     service = SarvamRealtimeSTTService(api_key="test-key")
 
-    monkeypatch.setattr(service, "_connect", AsyncMock())
-    monkeypatch.setattr(service, "push_frame", AsyncMock())
-    monkeypatch.setattr(WebsocketSTTService, "setup", _noop)
-    service._sample_rate = 44100
-
-    await service.setup(frame_processor_setup())
+    async with _running(service, sample_rate=44100):
+        pass
 
     assert service.is_usable is False
 
 
 @pytest.mark.asyncio
-async def test_keepalive_uses_the_ping_event():
+async def test_keepalive_uses_the_ping_event(connect):
     """Sarvam's socket only accepts JSON events.
 
     The inherited keepalive writes raw PCM, which this endpoint rejects.
     """
-    service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
+    service = SarvamRealtimeSTTService(
+        api_key="test-key", keepalive_timeout=0.05, keepalive_interval=0.02
+    )
 
-    await service._send_keepalive(b"\x00" * 640)
+    async with _running(service):
+        websocket = connect.sockets[0]
+        await _until(lambda: websocket.sent)
 
-    assert service._websocket.sent == [json.dumps({"event": "ping"})]
+    assert websocket.sent[0] == json.dumps({"event": "ping"})
+    assert all(isinstance(message, str) for message in websocket.sent)
 
 
 @pytest.mark.parametrize("final_text", ["hello", "   "])
 @pytest.mark.asyncio
-async def test_final_transcript_reports_usage(monkeypatch, final_text):
+async def test_final_transcript_reports_usage(connect, final_text):
     """Usage is a per-utterance billing event.
 
     Leaving it to the teardown flush reports one lump sum, and a cancelled
     session reports nothing at all.
     """
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._setup = frame_processor_setup(TaskManager(), enable_usage_metrics=True)
-    service._stt_usage_pending_seconds = 2.5
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
 
-    await service._handle_message({"event": "transcript.final", "text": final_text})
+    async with _running(service, enable_usage_metrics=True) as (_, after):
+        await _send_audio(service, 2.5)
+        websocket = connect.sockets[0]
+        websocket.feed({"event": "transcript.final", "text": final_text})
+        await _until(lambda: _usage_seconds(after.frames))
+        assert _usage_seconds(after.frames) == [pytest.approx(2.5)]
 
-    usage = [
-        data
-        for frame in pushed
-        if isinstance(frame, MetricsFrame)
-        for data in frame.data
-        if isinstance(data, STTUsageMetricsData)
-    ]
-    assert [data.value.audio_seconds for data in usage] == [2.5]
-    assert service._stt_usage_pending_seconds == 0.0
+        # The usage was reported once, so the next final has none left to report.
+        websocket.feed({"event": "transcript.final", "text": "marker"})
+        await after.wait_for(TranscriptionFrame, 2 if final_text.strip() else 1)
+        assert _usage_seconds(after.frames) == [pytest.approx(2.5)]
 
 
 @pytest.mark.asyncio
-async def test_provider_vad_events_are_ignored_under_manual_endpointing(monkeypatch):
+async def test_provider_vad_events_are_ignored_under_manual_endpointing(connect):
     """The pipeline owns turn boundaries in manual mode.
 
     Acting on server VAD telemetry too would give the aggregator two competing
@@ -978,18 +1249,20 @@ async def test_provider_vad_events_are_ignored_under_manual_endpointing(monkeypa
         api_key="test-key",
         endpointing="manual",
     )
-    broadcasted = []
-    monkeypatch.setattr(service, "push_frame", _noop)
-    monkeypatch.setattr(service, "broadcast_frame", _capture_class(broadcasted))
-    monkeypatch.setattr(service, "start_ttfb_metrics", _noop)
 
-    await service._handle_message({"event": "vad.speech_start"})
-    await service._handle_message({"event": "vad.speech_end"})
+    async with _running(service) as (_, after):
+        connect.sockets[0].feed(
+            {"event": "vad.speech_start"},
+            {"event": "vad.speech_end"},
+            {"event": "transcript.partial", "text": "marker"},
+        )
+        await after.wait_for(InterimTranscriptionFrame)
 
-    assert broadcasted == []
+    assert _speech_boundaries(after.frames) == []
 
 
-def test_vad_params_are_omitted_for_manual_endpointing():
+@pytest.mark.asyncio
+async def test_vad_params_are_omitted_for_manual_endpointing(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         endpointing="manual",
@@ -1001,7 +1274,7 @@ def test_vad_params_are_omitted_for_manual_endpointing():
         ),
     )
 
-    query = _query(service)
+    query = await _query(service, connect)
 
     for param in (
         "threshold",
@@ -1014,27 +1287,43 @@ def test_vad_params_are_omitted_for_manual_endpointing():
 
 @pytest.mark.parametrize("final_text", ["hello", "   "])
 @pytest.mark.asyncio
-async def test_speech_cycle_emits_no_processing_metrics(monkeypatch, final_text):
+async def test_speech_cycle_emits_no_processing_metrics(connect, final_text):
     """A processing window anchored to the speech boundary measures nothing useful.
 
     It would time how long the user talked, and the interruption raised on
     speech start closes it immediately anyway.
     """
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._enable_metrics = True
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
-    monkeypatch.setattr(service, "broadcast_frame", _noop)
 
-    await service._handle_message({"event": "vad.speech_start"})
-    await service._handle_message({"event": "vad.speech_end"})
-    await service._handle_message({"event": "transcript.final", "text": final_text})
+    async with _running(service, enable_metrics=True) as (_, after):
+        connect.sockets[0].feed(
+            {"event": "vad.speech_start"},
+            {"event": "vad.speech_end"},
+            {"event": "transcript.final", "text": final_text},
+            {"event": "transcript.partial", "text": "marker"},
+        )
+        await after.wait_for(InterimTranscriptionFrame)
 
-    assert not [frame for frame in pushed if isinstance(frame, MetricsFrame)]
+    assert not [
+        data
+        for frame in after.of(MetricsFrame)
+        for data in frame.data
+        if isinstance(data, ProcessingMetricsData)
+    ]
+
+
+def _ttfb_values(frames) -> list[float]:
+    return [
+        data.value
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, TTFBMetricsData)
+    ]
 
 
 @pytest.mark.asyncio
-async def test_ttfb_is_anchored_to_the_vad_stop_frame(monkeypatch):
+async def test_ttfb_is_anchored_to_the_vad_stop_frame(connect):
     """TTFB has to run from the real end of speech, like every other STT service.
 
     Sarvam's own `vad.speech_end` only arrives once the server's silence window
@@ -1043,103 +1332,103 @@ async def test_ttfb_is_anchored_to_the_vad_stop_frame(monkeypatch):
     place the actual boundary.
     """
     service = SarvamRealtimeSTTService(api_key="test-key")
-    ttfb_starts = []
-    monkeypatch.setattr(service, "push_frame", _noop)
-    monkeypatch.setattr(service, "broadcast_frame", _noop)
 
-    async def fake_start_ttfb_metrics(*, start_time=None):
-        ttfb_starts.append(start_time)
+    async with _running(service, enable_metrics=True) as (_, after):
+        websocket = connect.sockets[0]
 
-    def fake_create_task(coro, name=None):
-        # The base class arms a timeout task; this service has no task manager.
-        coro.close()
+        # The provider boundary alone must not start the measurement.
+        websocket.feed(
+            {"event": "vad.speech_start"},
+            {"event": "vad.speech_end"},
+            {"event": "transcript.final", "text": "first"},
+        )
+        await after.wait_for(TranscriptionFrame)
+        assert _ttfb_values(after.frames) == []
 
-    monkeypatch.setattr(service, "start_ttfb_metrics", fake_start_ttfb_metrics)
-    monkeypatch.setattr(service, "create_task", fake_create_task)
+        # The user stopped 0.2 s before the VAD decided, one second ago.
+        await _send(service, VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=time.time() - 1))
+        websocket.feed({"event": "transcript.final", "text": "second"})
+        await after.wait_for(TranscriptionFrame, 2)
 
-    # The provider boundary alone must not start the measurement.
-    await service._handle_message({"event": "vad.speech_start"})
-    await service._handle_message({"event": "vad.speech_end"})
-    assert ttfb_starts == []
-
-    frame = VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=1000.0)
-    await service.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-    assert ttfb_starts == [1000.0 - 0.2]
+    [ttfb] = _ttfb_values(after.frames)
+    assert 1.2 <= ttfb < 2.0
 
 
 @pytest.mark.asyncio
-async def test_session_end_mid_utterance_completes_the_turn(monkeypatch):
+async def test_session_end_mid_utterance_completes_the_turn(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    broadcasted = []
-    monkeypatch.setattr(service, "push_frame", _noop)
-    monkeypatch.setattr(service, "broadcast_frame", _capture_class(broadcasted))
-    monkeypatch.setattr(service, "start_ttfb_metrics", _noop)
 
-    await service._handle_message({"event": "vad.speech_start"})
-    await service._handle_message({"event": "session.end", "audio_duration_s": 1.0})
+    async with _running(service) as (_, after):
+        connect.sockets[0].feed(
+            {"event": "vad.speech_start"},
+            {"event": "session.end", "audio_duration_s": 1.0},
+        )
+        await after.wait_for(ProposedUserStoppedSpeakingFrame)
 
-    assert broadcasted == [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
+    assert _speech_boundaries(after.frames) == [
+        ProposedUserStartedSpeakingFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
 
 
 @pytest.mark.asyncio
-async def test_socket_drop_mid_utterance_completes_the_turn(monkeypatch):
+async def test_socket_drop_mid_utterance_completes_the_turn(connect):
     """A dropped socket must still close the turn.
 
     With reconnection off, the boundary can never arrive on its own and
     external turn aggregation would wait on it forever.
     """
     service = SarvamRealtimeSTTService(api_key="test-key", reconnect_on_error=False)
-    broadcasted = []
-    monkeypatch.setattr(service, "push_frame", _noop)
-    monkeypatch.setattr(service, "broadcast_frame", _capture_class(broadcasted))
-    monkeypatch.setattr(service, "start_ttfb_metrics", _noop)
-    monkeypatch.setattr(service, "push_error", _noop)
-    # The socket dies after speech starts, with no matching `vad.speech_end`.
-    monkeypatch.setattr(
-        service,
-        "_websocket",
-        _FakeWebsocket([_SESSION_BEGIN, json.dumps({"event": "vad.speech_start"})]),
-    )
 
-    await service._receive_task_handler(AsyncMock())
+    async with _running(service) as (_, after):
+        # The socket dies after speech starts, with no matching `vad.speech_end`.
+        websocket = connect.sockets[0]
+        websocket.feed({"event": "vad.speech_start"})
+        websocket.drop()
+        await after.wait_for(ProposedUserStoppedSpeakingFrame)
 
-    assert broadcasted == [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
+    assert _speech_boundaries(after.frames) == [
+        ProposedUserStartedSpeakingFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
 
 
 @pytest.mark.asyncio
-async def test_disconnect_tolerates_socket_closing_during_flush(monkeypatch):
+async def test_disconnect_tolerates_socket_closing_during_flush(connect):
+    connect.socket_kwargs = {"fail_send": True}
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._sample_rate = 16000
 
-    class _ClosingWebsocket(_FakeWebsocket):
-        async def send(self, message):
-            raise ConnectionResetError("socket went away")
+    async with _running(service) as (before, _):
+        # Less than one chunk, so it is only sent by the flush on disconnect.
+        await _send(
+            service,
+            InputAudioRawFrame(audio=b"\x01" * 400, sample_rate=16000, num_channels=1),
+            EndFrame(),
+        )
 
-    service._websocket = _ClosingWebsocket()
-    service._audio_buffer.extend(b"\x01" * 400)
-    monkeypatch.setattr(service, "push_error", _noop)
-
-    await service._disconnect()
-
-    assert service._websocket is None
+        assert connect.sockets[0].state is State.CLOSED
+        assert any("flush failed" in error.error for error in before.of(ErrorFrame))
 
 
 @pytest.mark.asyncio
-async def test_confidence_defaults_to_one_when_not_numeric(monkeypatch):
+async def test_confidence_defaults_to_one_when_not_numeric(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
 
-    await service._handle_message({"event": "transcript.partial", "text": "hi"})
-    await service._handle_message({"event": "transcript.final", "text": "hi", "confidence": 0.42})
+    async with _running(service) as (_, after):
+        connect.sockets[0].feed(
+            {"event": "transcript.partial", "text": "hi"},
+            {"event": "transcript.final", "text": "hi", "confidence": 0.42},
+        )
+        await after.wait_for(TranscriptionFrame)
 
-    assert pushed[0].result["confidence"] == 1.0
-    assert pushed[1].result["confidence"] == 0.42
+    transcripts = after.of(InterimTranscriptionFrame, TranscriptionFrame)
+    assert transcripts[0].result["confidence"] == 1.0
+    assert transcripts[1].result["confidence"] == 0.42
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("language_code", "language"), [("hi-IN", "hi-IN"), ("auto", None)])
-def test_deprecated_language_code_sets_language(language_code, language):
+async def test_deprecated_language_code_sets_language(connect, language_code, language):
     with pytest.warns(DeprecationWarning, match="language_code"):
         service = SarvamRealtimeSTTService(
             api_key="test-key",
@@ -1148,22 +1437,22 @@ def test_deprecated_language_code_sets_language(language_code, language):
             ),
         )
 
-    assert service._settings.language == language
-    assert _query(service)["language_code"] == [language_code]
+    assert service.settings.language == language
+    assert (await _query(service, connect))["language_code"] == [language_code]
 
 
 @pytest.mark.asyncio
-async def test_deprecated_language_code_delta_is_sent_as_language():
+async def test_deprecated_language_code_delta_is_sent_as_language(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    service._websocket = _FakeWebsocket()
 
-    with pytest.warns(DeprecationWarning, match="language_code"):
-        await service._update_settings(SarvamRealtimeSTTService.Settings(language_code="auto"))
+    async with _running(service):
+        with pytest.warns(DeprecationWarning, match="language_code"):
+            await _send(service, _update(SarvamRealtimeSTTService.Settings(language_code="auto")))
 
-    assert service._websocket.sent == [
-        json.dumps({"event": "config.update", "language_code": "auto"})
-    ]
-    assert service._settings.language is None
+        assert connect.sockets[0].sent == [
+            json.dumps({"event": "config.update", "language_code": "auto"})
+        ]
+    assert service.settings.language is None
 
 
 def test_service_metadata_recommends_external_turn_strategies_in_vad_mode():
@@ -1181,6 +1470,7 @@ def test_should_interrupt_reaches_the_turn_strategies(should_interrupt):
     """
     service = SarvamRealtimeSTTService(api_key="test-key", should_interrupt=should_interrupt)
     strategies = service.service_metadata_frame().user_turn_strategies
+    assert isinstance(strategies, ExternalUserTurnStrategies)
     assert strategies.enable_interruptions is should_interrupt
 
 
@@ -1193,12 +1483,21 @@ def test_service_metadata_leaves_turn_strategies_unset_in_manual_mode():
     assert frame.user_turn_strategies is None
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kwargs", "expected"), [({}, True), ({"reconnect_on_error": False}, False)]
+    ("kwargs", "reconnects"), [({}, True), ({"reconnect_on_error": False}, False)]
 )
-def test_reconnect_on_error_defaults_on_and_can_be_turned_off(kwargs, expected):
-    service = SarvamRealtimeSTTService(api_key="test-key", **kwargs)
-    assert service._reconnect_on_error is expected
+async def test_reconnect_on_error_defaults_on_and_can_be_turned_off(connect, kwargs, reconnects):
+    service = _fast_reconnect(**kwargs)
+
+    async with _running(service):
+        connect.sockets[0].drop()
+        if reconnects:
+            await _until(lambda: len(connect.sockets) == 2)
+        else:
+            await _until(lambda: not service.is_usable)
+
+    assert len(connect.sockets) == (2 if reconnects else 1)
 
 
 @pytest.mark.asyncio
@@ -1209,70 +1508,56 @@ def test_reconnect_on_error_defaults_on_and_can_be_turned_off(kwargs, expected):
         RuntimeError("unexpected receive failure"),
     ],
 )
-async def test_receive_errors_are_reported_without_reconnect(monkeypatch, receive_error):
+async def test_receive_errors_are_reported_without_reconnect(connect, receive_error):
     service = SarvamRealtimeSTTService(api_key="test-key", reconnect_on_error=False)
-    report_error = AsyncMock()
-    try_reconnect = AsyncMock(return_value=False)
-    monkeypatch.setattr(service, "_receive_messages", AsyncMock(side_effect=receive_error))
-    monkeypatch.setattr(service, "_try_reconnect", try_reconnect)
+    connection_errors = _count_event(service, "on_connection_error")
 
-    await service._receive_task_handler(report_error)
+    async with _running(service):
+        connect.sockets[0].drop(receive_error)
+        # With reconnection off, a dropped socket ends transcription for the
+        # session and a switcher has to stop handing this service audio.
+        await _until(lambda: not service.is_usable)
+        await _until(lambda: connection_errors)
 
-    try_reconnect.assert_not_awaited()
-    report_error.assert_awaited_once()
-    # With reconnection off, a dropped socket ends transcription for the
-    # session and a switcher has to stop handing this service audio.
-    assert service.is_usable is False
+    assert len(connect.sockets) == 1
+    assert len(connection_errors) == 1
 
 
 @pytest.mark.asyncio
-async def test_intentional_disconnect_leaves_the_service_usable(monkeypatch):
+async def test_intentional_disconnect_leaves_the_service_usable(connect):
     """Teardown ends the same loop, and must not be read as a failure."""
+    connect.socket_kwargs = {"drop_on_end": True}
     service = SarvamRealtimeSTTService(api_key="test-key")
-    drop = ConnectionClosedError(Close(1006, "Abnormal closure"), None)
-    monkeypatch.setattr(service, "_receive_messages", AsyncMock(side_effect=drop))
-    service._disconnecting = True
 
-    await service._receive_task_handler(AsyncMock())
+    async with _running(service):
+        await _send(service, EndFrame())
 
-    assert service.is_usable is True
+        assert service.is_usable is True
 
 
 @pytest.mark.asyncio
-async def test_sarvam_error_is_reported_without_reconnect(monkeypatch):
+async def test_sarvam_error_is_reported_without_reconnect(connect):
     service = SarvamRealtimeSTTService(api_key="test-key", reconnect_on_error=False)
-    report_error = AsyncMock()
-    try_reconnect = AsyncMock(return_value=False)
-    pushed_errors = []
+    connection_errors = _count_event(service, "on_connection_error")
 
-    async def fake_push_error(error_msg, exception=None, fatal=False, **_kwargs):
-        pushed_errors.append((error_msg, exception, fatal))
+    async with _running(service) as (before, _):
+        websocket = connect.sockets[0]
+        websocket.feed(
+            {
+                "event": "error",
+                "code": "invalid_subscription_key",
+                "message": "Invalid subscription key",
+                "is_fatal": True,
+            }
+        )
+        websocket.drop()
+        await _until(lambda: connection_errors)
 
-    monkeypatch.setattr(
-        service,
-        "_websocket",
-        _FakeWebsocket(
-            [
-                _SESSION_BEGIN,
-                json.dumps(
-                    {
-                        "event": "error",
-                        "code": "invalid_subscription_key",
-                        "message": "Invalid subscription key",
-                        "is_fatal": True,
-                    }
-                ),
-            ]
-        ),
-    )
-    monkeypatch.setattr(service, "_try_reconnect", try_reconnect)
-    monkeypatch.setattr(service, "push_error", fake_push_error)
-
-    await service._receive_task_handler(report_error)
-
-    assert pushed_errors[0][2] is False
-    try_reconnect.assert_not_awaited()
-    report_error.assert_awaited_once()
+    errors = before.of(ErrorFrame)
+    assert "invalid_subscription_key" in errors[0].error
+    assert errors[0].fatal is False
+    assert len(connect.sockets) == 1
+    assert len(connection_errors) == 1
 
 
 async def _run_against_local_sarvam(*, close_first):
@@ -1387,40 +1672,51 @@ class _FakeSarvamRealtime:
             self.audio_per_connection[index] += 1
             count = self.audio_per_connection[index]
             if index == 0 and count == self.open_utterance_after:
-                await self._send(websocket, "vad.speech_start")
-                await self._send(websocket, "transcript.partial", "hello there")
+                await self.send_event(websocket, "vad.speech_start")
+                await self.send_event(websocket, "transcript.partial", "hello there")
             if index == 1 and self.resume_utterance and count == 3:
-                await self._send(websocket, "vad.speech_start")
-                await self._send(websocket, "vad.speech_end")
-                await self._send(websocket, "transcript.final", "how are you")
+                await self.send_event(websocket, "vad.speech_start")
+                await self.send_event(websocket, "vad.speech_end")
+                await self.send_event(websocket, "transcript.final", "how are you")
             if index == 0 and count == self.drop_first_after:
                 if self.drop_mid_utterance:
-                    await self._send(websocket, "vad.speech_start")
-                    await self._send(websocket, "transcript.partial", "hello")
-                    await self._send(websocket, "transcript.partial", "hello there")
+                    await self.send_event(websocket, "vad.speech_start")
+                    await self.send_event(websocket, "transcript.partial", "hello there")
                     if self.final_before_drop:
-                        await self._send(websocket, "vad.speech_end")
-                        await self._send(websocket, "transcript.final", "hello there")
+                        await self.send_event(websocket, "vad.speech_end")
+                        await self.send_event(websocket, "transcript.final", "hello there")
                     await asyncio.sleep(0.05)
                 websocket.transport.abort()
                 return
 
     @staticmethod
-    async def _send(websocket, event: str, text: str | None = None):
+    async def send_event(websocket, event: str, text: str | None = None):
         message = {"event": event}
         if text is not None:
             message["text"] = text
         await websocket.send(json.dumps(message))
 
 
-async def _run_fake_sarvam(server: _FakeSarvamRealtime, seconds: float, configure=None):
+class _QuickConfirmSarvamRealtime(SarvamRealtimeSTTService):
+    """Waits only briefly for the server to confirm a session."""
+
+    _CONNECTION_TIMEOUT = 0.1
+
+
+async def _run_fake_sarvam(
+    server: _FakeSarvamRealtime,
+    seconds: float,
+    service_class: type[SarvamRealtimeSTTService] = SarvamRealtimeSTTService,
+    **service_kwargs,
+):
     async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
         port = s.sockets[0].getsockname()[1]
-        service = SarvamRealtimeSTTService(
-            api_key="test-key", base_url=f"ws://127.0.0.1:{port}/ws", sample_rate=8000
+        service = service_class(
+            api_key="test-key",
+            base_url=f"ws://127.0.0.1:{port}/ws",
+            sample_rate=8000,
+            **service_kwargs,
         )
-        if configure:
-            configure(service)
         frames = []
         for _ in range(int(seconds / 0.02)):
             frames += [
@@ -1454,10 +1750,7 @@ async def test_an_utterance_cut_short_by_a_drop_ends_with_its_partial_transcript
     # The same order as a normal utterance: the boundary, then its transcript.
     assert stops[0] < transcript
     # Usage is reported ahead of the transcript, for the STT span it closes.
-    assert any(
-        isinstance(f, MetricsFrame) and any(isinstance(d, STTUsageMetricsData) for d in f.data)
-        for f in down[:transcript]
-    )
+    assert _usage_seconds(down[:transcript])
     assert len(server.audio_per_connection) == 2
 
 
@@ -1486,13 +1779,11 @@ async def test_speech_continuing_after_a_drop_becomes_a_new_utterance():
 
 @pytest.mark.asyncio
 async def test_an_utterance_ends_when_reconnecting_gives_up():
-    def fast_backoff(service):
-        service._reconnect_backoff_min_wait = 0.01
-        service._reconnect_backoff_max_wait = 0.01
-
     server = _FakeSarvamRealtime(drop_first_after=10, drop_mid_utterance=True, reject_after=1)
 
-    service, down, _ = await _run_fake_sarvam(server, seconds=1.0, configure=fast_backoff)
+    service, down, _ = await _run_fake_sarvam(
+        server, seconds=1.0, reconnect_backoff_min_wait=0.01, reconnect_backoff_max_wait=0.01
+    )
 
     assert _transcripts(down) == [("hello there", False)]
     assert sum(isinstance(f, ProposedUserStoppedSpeakingFrame) for f in down) == 1
@@ -1509,11 +1800,12 @@ async def test_stopping_mid_utterance_pushes_no_partial_transcript():
 
 
 @pytest.mark.asyncio
-async def test_an_unconfirmed_connection_is_retried(monkeypatch):
-    monkeypatch.setattr(SarvamRealtimeSTTService, "_CONNECTION_TIMEOUT", 0.1)
+async def test_an_unconfirmed_connection_is_retried():
     server = _FakeSarvamRealtime(unconfirmed=1)
 
-    service, _, _ = await _run_fake_sarvam(server, seconds=0.5)
+    service, _, _ = await _run_fake_sarvam(
+        server, seconds=0.5, service_class=_QuickConfirmSarvamRealtime
+    )
 
     assert server.handshakes == 2
     assert server.audio_per_connection[1] > 0
@@ -1522,15 +1814,17 @@ async def test_an_unconfirmed_connection_is_retried(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_connections_that_never_confirm_are_given_up_after_three(monkeypatch):
-    monkeypatch.setattr(SarvamRealtimeSTTService, "_CONNECTION_TIMEOUT", 0.1)
+    # As in production, the wait for session.begin outlasts the time after which
+    # a connection counts as stable rather than a quick failure.
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.QuickFailureTracker",
+        partial(QuickFailureTracker, min_stable_duration=0.05),
+    )
     server = _FakeSarvamRealtime(unconfirmed=None)
 
-    def stable_before_timeout(service):
-        # As in production, the wait for session.begin outlasts the time after
-        # which a connection counts as stable rather than a quick failure.
-        service._quick_failure_tracker.min_stable_duration = 0.05
-
-    service, _, _ = await _run_fake_sarvam(server, seconds=1.0, configure=stable_before_timeout)
+    service, _, _ = await _run_fake_sarvam(
+        server, seconds=1.0, service_class=_QuickConfirmSarvamRealtime
+    )
 
     assert server.handshakes == 3
     assert not service.is_usable
@@ -1607,6 +1901,7 @@ async def test_transient_error_event_is_retried(code, status_code, category):
     assert errors[0].category == category
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "message,category",
     [
@@ -1616,81 +1911,93 @@ async def test_transient_error_event_is_retried(code, status_code, category):
             ErrorCategory.AUTHENTICATION,
         ),
         ({"code": "model_unavailable", "status_code": 503, "is_fatal": True}, ErrorCategory.SERVER),
-        ({"code": "session_time_limit_exceeded", "status_code": 408, "is_fatal": True}, None),
-        ({"code": "transcriber_error", "is_fatal": False}, None),
+        (
+            {"code": "session_time_limit_exceeded", "status_code": 408, "is_fatal": True},
+            ErrorCategory.UNKNOWN,
+        ),
+        ({"code": "transcriber_error", "is_fatal": False}, ErrorCategory.UNKNOWN),
         # A rejected config.update: the session carries on, so it stays uncategorized.
-        ({"code": "invalid_config", "status_code": 400, "is_fatal": False}, None),
-        ({"code": "invalid_subscription_key", "status_code": 401}, None),
-        ({"code": 401, "status_code": True, "is_fatal": True}, None),
+        (
+            {"code": "invalid_config", "status_code": 400, "is_fatal": False},
+            ErrorCategory.UNKNOWN,
+        ),
+        ({"code": "invalid_subscription_key", "status_code": 401}, ErrorCategory.UNKNOWN),
+        ({"code": 401, "status_code": True, "is_fatal": True}, ErrorCategory.UNKNOWN),
     ],
 )
-def test_error_event_category(message, category):
-    assert _error_event_category({"event": "error", **message}) == category
-
-
-@pytest.mark.asyncio
-async def test_connected_fires_once_the_session_begins():
+async def test_error_event_category(connect, message, category):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    events = []
 
-    async def record_event(name, *_args):
-        events.append((name, service._request_id))
+    async with _running(service) as (before, _):
+        connect.sockets[0].feed({"event": "error", **message})
+        errors = await before.wait_for(ErrorFrame)
 
-    service._call_event_handler = record_event
-    service._websocket = _FakeWebsocket([_SESSION_BEGIN])
-
-    await service._receive_messages()
-
-    assert events == [("on_connected", "test-request")]
+    assert errors[0].category == category
 
 
 @pytest.mark.asyncio
-async def test_a_connection_closed_before_the_session_begins_is_not_connected():
+async def test_connected_fires_once_the_session_begins(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    events = []
+    connected = _count_event(service, "on_connected")
 
-    async def record_event(name, *_args):
-        events.append(name)
+    async with _running(service) as (_, after):
+        await _until(lambda: connected)
+        # The session's request id is attached to what it transcribes.
+        connect.sockets[0].feed({"event": "transcript.partial", "text": "hello"})
+        [interim] = await after.wait_for(InterimTranscriptionFrame)
 
-    service._call_event_handler = record_event
-    service._websocket = _FakeWebsocket([])
-
-    await service._receive_messages()
-
-    assert events == []
-    assert not service._connection_established_event.is_set()
+    assert len(connected) == 1
+    assert interim.result["request_id"] == "test-request"
 
 
 @pytest.mark.asyncio
-async def test_undecodable_messages_are_skipped(monkeypatch):
+async def test_a_connection_closed_before_the_session_begins_is_not_connected(connect):
+    connect.socket_kwargs = {"confirm": False}
+    service = SarvamRealtimeSTTService(api_key="test-key", reconnect_on_error=False)
+    connected = _count_event(service, "on_connected")
+    connection_errors = _count_event(service, "on_connection_error")
+
+    async with _running(service):
+        connect.sockets[0].drop()
+        await _until(lambda: connection_errors)
+
+    assert connected == []
+
+
+@pytest.mark.asyncio
+async def test_undecodable_messages_are_skipped(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed = []
-    monkeypatch.setattr(service, "push_frame", _capture(pushed))
-    monkeypatch.setattr(service, "_call_event_handler", _noop)
-    partial = json.dumps({"event": "transcript.partial", "text": "hello"})
-    service._websocket = _FakeWebsocket([_SESSION_BEGIN, b"\x00\x01", "not json", partial])
 
-    await service._receive_messages()
+    async with _running(service) as (_, after):
+        connect.sockets[0].feed(
+            b"\x00\x01", "not json", {"event": "transcript.partial", "text": "hello"}
+        )
+        interims = await after.wait_for(InterimTranscriptionFrame)
 
-    assert [f.text for f in pushed if isinstance(f, InterimTranscriptionFrame)] == ["hello"]
+    assert [f.text for f in interims] == ["hello"]
 
 
 @pytest.mark.asyncio
-async def test_reconnect_restarts_the_audio_position(monkeypatch):
+async def test_reconnect_restarts_the_audio_position(connect):
     """A new session's speech-end position counts from its own start."""
-    service = SarvamRealtimeSTTService(api_key="test-key")
-    monkeypatch.setattr(service, "push_frame", _noop)
-    monkeypatch.setattr(service, "broadcast_frame", _noop)
-    monkeypatch.setattr(WebsocketSTTService, "_reconnect_websocket", AsyncMock(return_value=True))
-    service._sample_rate = 16000
-    service._audio_position_bytes = _seconds_to_bytes(3.0)
+    service = _fast_reconnect()
+    connected = _count_event(service, "on_connected")
 
-    await service._reconnect_websocket(1)
-    service._audio_position_bytes += _seconds_to_bytes(0.5)
-    await service._handle_message({"event": "vad.speech_start"})
-    await service._handle_message({"event": "vad.speech_end"})
+    async with _running(service) as (_, after):
+        await _until(lambda: connected)
+        await _send_audio(service, 3.0)
+        connect.sockets[0].drop()
+        await _until(lambda: len(connected) == 2)
 
-    assert service._speech_end_audio_position_s == 0.5
+        await _send_audio(service, 0.5)
+        connect.sockets[1].feed(
+            {"event": "vad.speech_start"},
+            {"event": "vad.speech_end"},
+            {"event": "transcript.final", "text": "hello"},
+        )
+        [transcript] = await after.wait_for(TranscriptionFrame)
+
+    assert transcript.result["speech_end_audio_position_s"] == 0.5
 
 
 @pytest.mark.asyncio
@@ -1701,76 +2008,44 @@ async def test_reconnect_restarts_the_audio_position(monkeypatch):
         ([VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame], False),
     ],
 )
-async def test_reconnect_reopens_an_open_manual_turn(monkeypatch, boundaries, resent):
+async def test_reconnect_reopens_an_open_manual_turn(connect, boundaries, resent):
     """Sarvam ignores a `speech_end` whose `speech_start` went to the old session."""
-    service = SarvamRealtimeSTTService(api_key="test-key", endpointing="manual")
-    monkeypatch.setattr(service, "push_frame", _noop)
-    service._websocket = _FakeWebsocket()
-    for boundary in boundaries:
-        await service.process_frame(boundary(), FrameDirection.DOWNSTREAM)
+    service = _fast_reconnect(endpointing="manual")
+    connected = _count_event(service, "on_connected")
 
-    new_websocket = _FakeWebsocket()
+    async with _running(service):
+        await _until(lambda: connected)
+        await _send(service, *(boundary() for boundary in boundaries))
+        connect.sockets[0].drop()
+        await _until(lambda: len(connected) == 2)
 
-    async def reconnect(self, attempt_number):
-        self._websocket = new_websocket
-        return True
-
-    monkeypatch.setattr(WebsocketSTTService, "_reconnect_websocket", reconnect)
-    await service._reconnect_websocket(1)
-
-    expected = [json.dumps({"event": "speech_start"})] if resent else []
-    assert new_websocket.sent == expected
+        expected = [json.dumps({"event": "speech_start"})] if resent else []
+        assert connect.sockets[1].sent == expected
 
 
 @pytest.mark.asyncio
-async def test_error_preserves_raw_payload(monkeypatch):
+async def test_error_preserves_raw_payload(connect):
     service = SarvamRealtimeSTTService(api_key="test-key")
-    pushed_errors = []
 
-    async def fake_push_error(error_msg, exception=None, fatal=False, **_kwargs):
-        pushed_errors.append((error_msg, exception, fatal))
+    async with _running(service) as (before, _):
+        connect.sockets[0].feed(
+            {
+                "event": "error",
+                "code": "invalid_subscription_key",
+                "message": "Invalid subscription key",
+                "is_fatal": True,
+                "status_code": 1003,
+            }
+        )
+        errors = await before.wait_for(ErrorFrame)
 
-    monkeypatch.setattr(service, "push_error", fake_push_error)
-
-    payload = {
-        "event": "error",
-        "code": "invalid_subscription_key",
-        "message": "Invalid subscription key",
-        "is_fatal": True,
-        "status_code": 1003,
-    }
-    await service._handle_message(payload)
-
-    assert pushed_errors
-    assert "invalid_subscription_key" in pushed_errors[0][0]
-    assert pushed_errors[0][1] is None
-    assert pushed_errors[0][2] is False
+    assert "invalid_subscription_key" in errors[0].error
+    assert errors[0].exception is None
+    assert errors[0].fatal is False
 
 
-async def _consume(generator):
-    async for _ in generator:
-        pass
-
-
-async def _noop(*_args, **_kwargs):
-    return None
-
-
-def _capture(frames):
-    async def inner(frame, *_args, **_kwargs):
-        frames.append(frame)
-
-    return inner
-
-
-def _capture_class(frames):
-    async def inner(frame_cls, *_args, **_kwargs):
-        frames.append(frame_cls)
-
-    return inner
-
-
-def test_realtime_keyterms_are_json_encoded_and_copied():
+@pytest.mark.asyncio
+async def test_realtime_keyterms_are_json_encoded_and_copied(connect):
     terms = ["New Delhi", "नाम", 'quote" & plus+', "x" * 64] + [f"term{i}" for i in range(46)]
     service = SarvamRealtimeSTTService(
         api_key="test-key",
@@ -1779,18 +2054,24 @@ def test_realtime_keyterms_are_json_encoded_and_copied():
     )
     expected = list(terms)
     terms.append("not part of the connection")
-    query = _query(service)
+
+    query = await _query(service, connect)
+
     assert json.loads(query["keyterms"][0]) == expected
     assert query["model"] == ["saaras:v4"]
     assert query["language_code"] == ["en-IN"]
-    assert "keyterms" not in _query(SarvamRealtimeSTTService(api_key="test-key"))
+
+
+@pytest.mark.asyncio
+async def test_realtime_query_has_no_keyterms_by_default(connect):
+    query = await _query(SarvamRealtimeSTTService(api_key="test-key"), connect)
+
+    assert "keyterms" not in query
 
 
 @pytest.mark.parametrize("keyterms", [None, [], ["New Delhi", "नाम", 'quote" & plus+']])
 @pytest.mark.asyncio
 async def test_legacy_sdk_carries_keyterms_on_every_connection(monkeypatch, keyterms):
-    from contextlib import asynccontextmanager
-
     queries = []
     headers = []
 
@@ -1798,7 +2079,7 @@ async def test_legacy_sdk_carries_keyterms_on_every_connection(monkeypatch, keyt
     async def fake_connect(url, **kwargs):
         queries.append(parse_qs(urlparse(url).query))
         headers.append(kwargs["extra_headers"])
-        yield _FakeWebsocket()
+        yield _FakeWebsocket(confirm=False)
 
     monkeypatch.setattr(
         "sarvamai.speech_to_text_streaming.client.websockets_client_connect", fake_connect
@@ -1807,15 +2088,11 @@ async def test_legacy_sdk_carries_keyterms_on_every_connection(monkeypatch, keyt
     expected = list(keyterms) if keyterms is not None else None
     if keyterms is not None:
         keyterms.append("not part of the connection")
-    await service.setup(frame_processor_setup(TaskManager()))
-    try:
-        assert service._socket_client is not None
-        await service._disconnect()
-        await service._connect()
-        assert service._socket_client is not None
-        await service._disconnect()
-    finally:
-        await service.cleanup()
+
+    async with _running(service):
+        # A language change reconnects to apply it.
+        await _send(service, _update(STTSettings(language=Language.HI_IN)))
+
     assert len(queries) == 2
     for query in queries:
         if expected is None:
@@ -1824,7 +2101,7 @@ async def test_legacy_sdk_carries_keyterms_on_every_connection(monkeypatch, keyt
             assert json.loads(query["keyterms"][0]) == expected
         assert query["model"] == ["saaras:v4"]
         assert query["sample_rate"] == ["16000"]
-    assert all(h["User-Agent"] == sdk_headers()["User-Agent"] for h in headers)
+    assert all(h["User-Agent"] == _USER_AGENT for h in headers)
 
 
 @pytest.mark.asyncio
@@ -1843,61 +2120,70 @@ async def test_realtime_websocket_receives_keyterms():
             settings=SarvamRealtimeSTTService.Settings(model="saaras:v4"),
             keyterms=["New Delhi", "नाम"],
         )
-        await service._connect_websocket()
-        await service._disconnect_websocket()
+        await run_test(service, frames_to_send=[])
     assert json.loads(queries[0]["keyterms"][0]) == ["New Delhi", "नाम"]
 
 
 @pytest.mark.asyncio
-async def test_update_config_sends_keyterms_as_a_json_array():
+async def test_update_config_sends_keyterms_as_a_json_array(connect):
     service = SarvamRealtimeSTTService(api_key="test-key", keyterms=["New Delhi"])
-    service._websocket = _FakeWebsocket()
     terms = ["Sarvam", "नाम"]
 
-    await service.update_config(keyterms=terms)
-    terms.append("not part of the update")
+    async with _running(service):
+        await service.update_config(keyterms=terms)
+        terms.append("not part of the update")
 
-    # config.update takes the list itself; only the query string wants it
-    # JSON-encoded into a string.
-    assert service._websocket.sent == [
-        json.dumps({"event": "config.update", "keyterms": ["Sarvam", "नाम"]})
-    ]
-    assert service._settings.keyterms == ["Sarvam", "नाम"]
-
-
-@pytest.mark.asyncio
-async def test_updated_keyterms_survive_a_reconnect():
-    service = SarvamRealtimeSTTService(api_key="test-key", keyterms=["New Delhi"])
-    service._websocket = _FakeWebsocket()
-
-    await service._update_settings(SarvamRealtimeSTTService.Settings(keyterms=["Sarvam"]))
-
-    assert service._websocket.sent == [
-        json.dumps({"event": "config.update", "keyterms": ["Sarvam"]})
-    ]
-    # A reconnect rebuilds the query from the settings store, so it has to
-    # carry the updated terms and not the ones the service was built with.
-    assert json.loads(_query(service)["keyterms"][0]) == ["Sarvam"]
+        # config.update takes the list itself; only the query string wants it
+        # JSON-encoded into a string.
+        assert connect.sockets[0].sent == [
+            json.dumps({"event": "config.update", "keyterms": ["Sarvam", "नाम"]})
+        ]
+    assert service.settings.keyterms == ["Sarvam", "नाम"]
 
 
 @pytest.mark.asyncio
-async def test_keyterms_can_be_cleared_mid_stream():
-    service = SarvamRealtimeSTTService(api_key="test-key", keyterms=["New Delhi"])
-    service._websocket = _FakeWebsocket()
+async def test_updated_keyterms_survive_a_reconnect(connect):
+    service = _fast_reconnect(keyterms=["New Delhi"])
 
-    await service._update_settings(SarvamRealtimeSTTService.Settings(keyterms=None))
+    async with _running(service):
+        await _send(service, _update(SarvamRealtimeSTTService.Settings(keyterms=["Sarvam"])))
 
-    assert service._websocket.sent == [json.dumps({"event": "config.update", "keyterms": None})]
-    assert "keyterms" not in _query(service)
+        assert connect.sockets[0].sent == [
+            json.dumps({"event": "config.update", "keyterms": ["Sarvam"]})
+        ]
+
+        # A reconnect rebuilds the query from the settings store, so it has to
+        # carry the updated terms and not the ones the service was built with.
+        connect.sockets[0].drop()
+        await _until(lambda: len(connect.urls) == 2)
+
+    assert json.loads(connect.query(1)["keyterms"][0]) == ["Sarvam"]
 
 
-def test_settings_keyterms_take_precedence_over_the_constructor_argument():
+@pytest.mark.asyncio
+async def test_keyterms_can_be_cleared_mid_stream(connect):
+    service = _fast_reconnect(keyterms=["New Delhi"])
+
+    async with _running(service):
+        await _send(service, _update(SarvamRealtimeSTTService.Settings(keyterms=None)))
+
+        assert connect.sockets[0].sent == [json.dumps({"event": "config.update", "keyterms": None})]
+
+        connect.sockets[0].drop()
+        await _until(lambda: len(connect.urls) == 2)
+
+    assert "keyterms" not in connect.query(1)
+
+
+@pytest.mark.asyncio
+async def test_settings_keyterms_take_precedence_over_the_constructor_argument(connect):
     service = SarvamRealtimeSTTService(
         api_key="test-key",
         keyterms=["New Delhi"],
         settings=SarvamRealtimeSTTService.Settings(keyterms=["Sarvam"]),
     )
-    assert json.loads(_query(service)["keyterms"][0]) == ["Sarvam"]
+
+    assert json.loads((await _query(service, connect))["keyterms"][0]) == ["Sarvam"]
 
 
 # ---------------------------------------------------------------------------
@@ -1907,26 +2193,6 @@ def test_settings_keyterms_take_precedence_over_the_constructor_argument():
 
 def _http_service(**kwargs) -> SarvamHttpSTTService:
     return SarvamHttpSTTService(api_key="test-key", **kwargs)
-
-
-def _mock_rest_client(
-    service: SarvamHttpSTTService, response=None, error=None, responses=None
-) -> AsyncMock:
-    """Replace the service's SDK client with a stub REST transcribe call.
-
-    ``responses`` returns one response per call, in order; ``response`` is
-    returned for every call.
-    """
-    from types import SimpleNamespace
-
-    if error is not None:
-        transcribe = AsyncMock(side_effect=error)
-    elif responses is not None:
-        transcribe = AsyncMock(side_effect=responses)
-    else:
-        transcribe = AsyncMock(return_value=response)
-    service._sarvam_client = SimpleNamespace(speech_to_text=SimpleNamespace(transcribe=transcribe))
-    return transcribe
 
 
 def _rest_response(transcript: str, language_code: str | None = None):
@@ -1958,13 +2224,13 @@ def _wav_seconds(audio: bytes) -> float:
 def test_http_accepts_websocket_models(model):
     """The REST endpoint offers the same models as the WebSocket one."""
     service = _http_service(settings=SarvamHttpSTTService.Settings(model=model))
-    assert service._settings.model == model
+    assert service.settings.model == model
 
 
 def test_http_default_model():
     """Constructing without a model picks up the latest one, like the WS sibling."""
     service = _http_service()
-    assert service._settings.model == "saaras:v4"
+    assert service.settings.model == "saaras:v4"
 
 
 def test_http_unsupported_model_raises():
@@ -1973,24 +2239,34 @@ def test_http_unsupported_model_raises():
         _http_service(settings=SarvamHttpSTTService.Settings(model="saarika:v2.5"))
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model", sorted(MODEL_CONFIGS))
-def test_http_mode_accepted_by_each_model(model):
+async def test_http_mode_accepted_by_each_model(sarvam_sdk, model):
     service = _http_service(mode="codemix", settings=SarvamHttpSTTService.Settings(model=model))
-    assert service._mode == "codemix"
+    sarvam_sdk.transcribe.return_value = _rest_response("hello")
 
+    await _run_stt(service)
 
-@pytest.mark.parametrize("model", sorted(MODEL_CONFIGS))
-def test_http_mode_defaults_to_transcribe(model):
-    service = _http_service(settings=SarvamHttpSTTService.Settings(model=model))
-    assert service._mode == "transcribe"
+    assert sarvam_sdk.transcribe.await_args.kwargs["mode"] == "codemix"
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_yields_transcription_inline():
+@pytest.mark.parametrize("model", sorted(MODEL_CONFIGS))
+async def test_http_mode_defaults_to_transcribe(sarvam_sdk, model):
+    service = _http_service(settings=SarvamHttpSTTService.Settings(model=model))
+    sarvam_sdk.transcribe.return_value = _rest_response("hello")
+
+    await _run_stt(service)
+
+    assert sarvam_sdk.transcribe.await_args.kwargs["mode"] == "transcribe"
+
+
+@pytest.mark.asyncio
+async def test_http_run_stt_yields_transcription_inline(sarvam_sdk):
     """run_stt() transcribes the buffer and yields the frame itself, unlike the
     WebSocket services, whose run_stt() yields nothing."""
     service = _http_service(settings=SarvamHttpSTTService.Settings(model="saaras:v3"))
-    transcribe = _mock_rest_client(service, _rest_response("मेरा ऑर्डर कहाँ है", language_code="hi-IN"))
+    sarvam_sdk.transcribe.return_value = _rest_response("मेरा ऑर्डर कहाँ है", language_code="hi-IN")
 
     frames = await _run_stt(service, b"RIFF-fake-wav")
 
@@ -2000,7 +2276,7 @@ async def test_http_run_stt_yields_transcription_inline():
     assert frame.text == "मेरा ऑर्डर कहाँ है"
     assert frame.language == Language.HI_IN
 
-    kwargs = transcribe.await_args.kwargs
+    kwargs = sarvam_sdk.transcribe.await_args.kwargs
     filename, audio, content_type = kwargs["file"]
     assert filename.endswith(".wav")
     assert audio == b"RIFF-fake-wav"
@@ -2012,16 +2288,16 @@ async def test_http_run_stt_yields_transcription_inline():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_sends_configured_language_and_mode_for_v4():
+async def test_http_run_stt_sends_configured_language_and_mode_for_v4(sarvam_sdk):
     service = _http_service(
         mode="translate",
         settings=SarvamHttpSTTService.Settings(language=Language.EN_IN),
     )
-    transcribe = _mock_rest_client(service, _rest_response("hello", language_code="en-IN"))
+    sarvam_sdk.transcribe.return_value = _rest_response("hello", language_code="en-IN")
 
     frames = await _run_stt(service)
 
-    kwargs = transcribe.await_args.kwargs
+    kwargs = sarvam_sdk.transcribe.await_args.kwargs
     assert kwargs["model"] == "saaras:v4"
     assert kwargs["language_code"] == "en-IN"
     assert kwargs["mode"] == "translate"
@@ -2030,36 +2306,28 @@ async def test_http_run_stt_sends_configured_language_and_mode_for_v4():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_sends_odia_code_without_warning():
+async def test_http_run_stt_sends_odia_code_without_warning(sarvam_sdk):
     """A configured language is sent as the Sarvam code the base class stored,
     without resolving it again (Odia's Sarvam code differs from its Language)."""
-    import io
-
-    from loguru import logger
-
     service = _http_service(settings=SarvamHttpSTTService.Settings(language=Language.OR_IN))
-    transcribe = _mock_rest_client(service, _rest_response("ନମସ୍କାର", language_code="od-IN"))
+    sarvam_sdk.transcribe.return_value = _rest_response("ନମସ୍କାର", language_code="od-IN")
 
-    sink = io.StringIO()
-    handler_id = logger.add(sink, level="WARNING", format="{message}")
-    try:
+    with _logged() as records:
         frames = await _run_stt(service)
-    finally:
-        logger.remove(handler_id)
 
-    assert transcribe.await_args.kwargs["language_code"] == "od-IN"
+    assert sarvam_sdk.transcribe.await_args.kwargs["language_code"] == "od-IN"
     assert frames[0].language == Language.OR_IN
-    assert sink.getvalue() == ""
+    assert records == []
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_sends_keyterms_as_json_form_field():
+async def test_http_run_stt_sends_keyterms_as_json_form_field(sarvam_sdk):
     service = _http_service(keyterms=["Sarvam", "New Delhi"])
-    transcribe = _mock_rest_client(service, _rest_response("hello"))
+    sarvam_sdk.transcribe.return_value = _rest_response("hello")
 
     await _run_stt(service)
 
-    request_options = transcribe.await_args.kwargs["request_options"]
+    request_options = sarvam_sdk.transcribe.await_args.kwargs["request_options"]
     assert json.loads(request_options["additional_body_parameters"]["keyterms"]) == [
         "Sarvam",
         "New Delhi",
@@ -2067,34 +2335,31 @@ async def test_http_run_stt_sends_keyterms_as_json_form_field():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_sends_short_segment_unchanged():
+async def test_http_run_stt_sends_short_segment_unchanged(sarvam_sdk):
     service = _http_service()
-    transcribe = _mock_rest_client(service, _rest_response("hello"))
+    sarvam_sdk.transcribe.return_value = _rest_response("hello")
     audio = _wav(30)
 
     await _run_stt(service, audio)
 
-    assert transcribe.await_count == 1
-    assert transcribe.await_args.kwargs["file"][1] == audio
+    assert sarvam_sdk.transcribe.await_count == 1
+    assert sarvam_sdk.transcribe.await_args.kwargs["file"][1] == audio
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_splits_segment_over_30_seconds():
+async def test_http_run_stt_splits_segment_over_30_seconds(sarvam_sdk):
     """The REST endpoint rejects audio over 30 seconds, so a longer segment is
     sent in pieces and the transcripts are joined into one frame."""
     service = _http_service()
-    transcribe = _mock_rest_client(
-        service,
-        responses=[
-            _rest_response("first part", language_code="hi-IN"),
-            _rest_response("second part", language_code="hi-IN"),
-            _rest_response("end"),
-        ],
-    )
+    sarvam_sdk.transcribe.side_effect = [
+        _rest_response("first part", language_code="hi-IN"),
+        _rest_response("second part", language_code="hi-IN"),
+        _rest_response("end"),
+    ]
 
     frames = await _run_stt(service, _wav(65))
 
-    pieces = [call.kwargs["file"][1] for call in transcribe.await_args_list]
+    pieces = [call.kwargs["file"][1] for call in sarvam_sdk.transcribe.await_args_list]
     assert [_wav_seconds(p) for p in pieces] == [30, 30, 5]
     assert len(frames) == 1
     assert frames[0].text == "first part second part end"
@@ -2103,11 +2368,9 @@ async def test_http_run_stt_splits_segment_over_30_seconds():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_split_failure_yields_error_frame():
+async def test_http_run_stt_split_failure_yields_error_frame(sarvam_sdk):
     service = _http_service()
-    _mock_rest_client(
-        service, responses=[_rest_response("first part"), RuntimeError("piece failed")]
-    )
+    sarvam_sdk.transcribe.side_effect = [_rest_response("first part"), RuntimeError("piece failed")]
 
     frames = await _run_stt(service, _wav(45))
 
@@ -2117,10 +2380,10 @@ async def test_http_run_stt_split_failure_yields_error_frame():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_prefers_detected_language():
+async def test_http_run_stt_prefers_detected_language(sarvam_sdk):
     """The language Sarvam detected wins over the configured one."""
     service = _http_service(settings=SarvamHttpSTTService.Settings(language=Language.EN_IN))
-    _mock_rest_client(service, _rest_response("नमस्ते", language_code="hi-IN"))
+    sarvam_sdk.transcribe.return_value = _rest_response("नमस्ते", language_code="hi-IN")
 
     frames = await _run_stt(service)
 
@@ -2128,11 +2391,11 @@ async def test_http_run_stt_prefers_detected_language():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_leaves_language_unset_when_undetected():
+async def test_http_run_stt_leaves_language_unset_when_undetected(sarvam_sdk):
     """With auto-detect configured and no code on the response, the frame
     carries no language rather than a guessed one."""
     service = _http_service()
-    _mock_rest_client(service, _rest_response("नमस्ते"))
+    sarvam_sdk.transcribe.return_value = _rest_response("नमस्ते")
 
     frames = await _run_stt(service)
 
@@ -2140,24 +2403,25 @@ async def test_http_run_stt_leaves_language_unset_when_undetected():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_unrecognized_language_code_warns_once():
+async def test_http_run_stt_unrecognized_language_code_warns_once(sarvam_sdk):
     """A code the shared table lacks leaves the language unset and is warned
     about once per service, like the WebSocket sibling."""
     service = _http_service()
-    _mock_rest_client(service, _rest_response("text", language_code="xx-IN"))
+    sarvam_sdk.transcribe.return_value = _rest_response("text", language_code="xx-IN")
 
-    first = await _run_stt(service)
-    second = await _run_stt(service)
+    with _logged() as records:
+        first = await _run_stt(service)
+        second = await _run_stt(service)
 
     assert first[0].language is None
     assert second[0].language is None
-    assert service._unmapped_language_codes_warned == {"xx-IN"}
+    assert len([r for r in records if "'xx-IN'" in r["message"]]) == 1
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_skips_empty_transcript():
+async def test_http_run_stt_skips_empty_transcript(sarvam_sdk):
     service = _http_service()
-    _mock_rest_client(service, _rest_response("   "))
+    sarvam_sdk.transcribe.return_value = _rest_response("   ")
 
     frames = await _run_stt(service)
 
@@ -2165,9 +2429,9 @@ async def test_http_run_stt_skips_empty_transcript():
 
 
 @pytest.mark.asyncio
-async def test_http_run_stt_yields_error_frame_on_failure():
+async def test_http_run_stt_yields_error_frame_on_failure(sarvam_sdk):
     service = _http_service()
-    _mock_rest_client(service, error=RuntimeError("boom"))
+    sarvam_sdk.transcribe.side_effect = RuntimeError("boom")
 
     frames = await _run_stt(service)
 
@@ -2177,39 +2441,39 @@ async def test_http_run_stt_yields_error_frame_on_failure():
 
 
 @pytest.mark.asyncio
-async def test_http_update_settings_rejects_unsupported_model():
+async def test_http_update_settings_rejects_unsupported_model(sarvam_sdk):
     service = _http_service()
-    with pytest.raises(ValueError, match="saaras:v3, saaras:v4"):
-        await service._update_settings(STTSettings(model="saarika:v2.5"))
+
+    async with _running(service):
+        with pytest.raises(ValueError, match="saaras:v3, saaras:v4"):
+            await _send(service, _update(STTSettings(model="saarika:v2.5")))
+
     # The store is untouched by the rejected delta.
-    assert service._settings.model == "saaras:v4"
+    assert service.settings.model == "saaras:v4"
 
 
 @pytest.mark.asyncio
-async def test_http_update_settings_model_change_keeps_mode():
+async def test_http_update_settings_model_change_keeps_mode(sarvam_sdk):
     service = _http_service(
         mode="codemix", settings=SarvamHttpSTTService.Settings(model="saaras:v3")
     )
-    transcribe = _mock_rest_client(service, _rest_response("hello"))
+    sarvam_sdk.transcribe.return_value = _rest_response("hello")
 
-    await service._update_settings(STTSettings(model="saaras:v4"))
-    await _run_stt(service)
+    async with _running(service):
+        await _send(service, _update(STTSettings(model="saaras:v4")))
+        await _run_stt(service)
 
-    assert transcribe.await_args.kwargs["model"] == "saaras:v4"
-    assert transcribe.await_args.kwargs["mode"] == "codemix"
+    assert sarvam_sdk.transcribe.await_args.kwargs["model"] == "saaras:v4"
+    assert sarvam_sdk.transcribe.await_args.kwargs["mode"] == "codemix"
 
 
 @pytest.mark.asyncio
-async def test_http_segment_pipeline_emits_finalized_transcription():
+async def test_http_segment_pipeline_emits_finalized_transcription(sarvam_sdk):
     """Driven by VAD frames in a pipeline, a segment comes back as one
     finalized TranscriptionFrame with usage metrics ahead of it."""
-    from pipecat.frames.frames import InputAudioRawFrame
-    from pipecat.pipeline.worker import PipelineParams
-    from pipecat.tests.utils import run_test
-
     sample_rate = 16000
     service = _http_service(sample_rate=sample_rate)
-    _mock_rest_client(service, _rest_response("chai aur samosa", language_code="hi-IN"))
+    sarvam_sdk.transcribe.return_value = _rest_response("chai aur samosa", language_code="hi-IN")
 
     pcm = b"\x01\x02" * sample_rate  # 1s of 16-bit mono audio
     received_down, _ = await run_test(
