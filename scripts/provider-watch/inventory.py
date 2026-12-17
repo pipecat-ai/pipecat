@@ -51,7 +51,7 @@ REALTIME_SUBPACKAGES = {"realtime", "gemini_live", "nova_sonic"}
 
 # Realtime subpackages naming a product line distinct from the provider's other
 # realtime service, kept as the unit's variant so the two stay separate units.
-REALTIME_PRODUCT_SUBPACKAGES = {"voice_live", "live"}
+REALTIME_PRODUCT_SUBPACKAGES = {"voice_live", "live", "gemini_live_interactions"}
 
 MODULE_TYPES = {
     "llm": "llm",
