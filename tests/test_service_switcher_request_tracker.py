@@ -4,153 +4,269 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Unit tests for _ServiceSwitcherRequestTracker."""
+"""How an ``LLMSwitcher`` with ``retry_on_failover`` keeps and retries the request it answers."""
 
+import asyncio
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import patch
+
+from loguru import logger
 
 from pipecat.frames.frames import (
     ErrorFrame,
+    Frame,
+    InterruptionFrame,
     LLMContextFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
     ManuallySwitchServiceFrame,
     TextFrame,
 )
-from pipecat.pipeline.service_switcher import ServiceSwitcherStrategyManual
-from pipecat.pipeline.service_switcher_request_tracker import _ServiceSwitcherRequestTracker
+from pipecat.pipeline.llm_switcher import LLMSwitcher
+from pipecat.pipeline.service_switcher import (
+    ServiceSwitcherStrategyFailover,
+    ServiceSwitcherStrategyManual,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.llm_service import LLMService
+from pipecat.services.settings import LLMSettings
+from pipecat.tests.utils import SleepFrame, run_test
 
 
-class TestServiceSwitcherRequestTracker(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.primary = FrameProcessor(name="primary")
-        self.backup = FrameProcessor(name="backup")
-        self.third = FrameProcessor(name="third")
-        for service in (self.primary, self.backup, self.third):
-            service.queue_frame = AsyncMock()
-        self.strategy = ServiceSwitcherStrategyManual([self.primary, self.backup, self.third])
-        self.tracker = _ServiceSwitcherRequestTracker(self.strategy)
-        self.frame = LLMContextFrame(context=LLMContext())
+class _AnsweringLLM(LLMService):
+    """An LLM that answers each context with its name, or fails on it.
 
-    async def _switch_to(self, service: FrameProcessor):
-        await self.strategy.handle_frame(
-            ManuallySwitchServiceFrame(service=service), FrameDirection.DOWNSTREAM
+    With ``fail``, it reports an error before it answers: ``"permanent"``
+    leaves it unusable, ``"transient"`` is one it carries on from. It then
+    ends its response ``end_delay`` seconds later, as a real service does.
+    With ``fail_between_requests``, a ``TextFrame`` makes it report a
+    permanent error, as a connection lost while it has no request does. It
+    records each context it is asked to answer, with the direction it came
+    from.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        fail: str | None = None,
+        end_delay: float = 0,
+        fail_between_requests: bool = False,
+    ):
+        settings = LLMSettings(
+            model="test-model",
+            system_instruction=None,
+            temperature=None,
+            max_tokens=None,
+            top_p=None,
+            top_k=None,
+            frequency_penalty=None,
+            presence_penalty=None,
+            seed=None,
+            filter_incomplete_user_turns=None,
+            user_turn_completion_config=None,
+        )
+        super().__init__(name=name, settings=settings)
+        self.fail = fail
+        self.end_delay = end_delay
+        self.fail_between_requests = fail_between_requests
+        self.requests: list[tuple[LLMContext, FrameDirection]] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            if isinstance(frame, TextFrame) and self.fail_between_requests:
+                await self.push_error("connection lost", force_treat_as_permanent=True)
+            await self.push_frame(frame, direction)
+            return
+        self.requests.append((frame.context, direction))
+        await self.push_frame(LLMFullResponseStartFrame())
+        if self.fail:
+            await self.push_error(
+                "connection lost", force_treat_as_permanent=self.fail == "permanent"
+            )
+            await asyncio.sleep(self.end_delay)
+        else:
+            await self.push_frame(LLMTextFrame(text=self.name))
+        await self.push_frame(LLMFullResponseEndFrame())
+
+
+class _SwitchOnAnyError(ServiceSwitcherStrategyManual):
+    """Switches to the next service on any error, even one its service carries on from."""
+
+    async def handle_error(self, error: ErrorFrame) -> FrameProcessor | None:
+        index = self.services.index(self.active_service)
+        return await self._set_active_if_available(self.services[(index + 1) % len(self.services)])
+
+
+def _context() -> LLMContext:
+    return LLMContext(messages=[{"role": "user", "content": "Hi"}])
+
+
+def _responses(frames) -> list[tuple[type[Frame], str | None]]:
+    """The responses' frames, with the text of each text frame."""
+    return [
+        (type(f), getattr(f, "text", None))
+        for f in frames
+        if isinstance(f, (LLMFullResponseStartFrame, LLMTextFrame, LLMFullResponseEndFrame))
+    ]
+
+
+class TestLLMSwitcherRequestTracking(unittest.IsolatedAsyncioTestCase):
+    def _switcher(self, *llms, strategy_type=ServiceSwitcherStrategyFailover) -> LLMSwitcher:
+        return LLMSwitcher(llms=list(llms), strategy_type=strategy_type, retry_on_failover=True)
+
+    async def test_the_retry_follows_the_failed_response_and_nothing_else_comes_out(self):
+        primary = _AnsweringLLM("primary", fail="permanent", end_delay=0.1)
+        backup = _AnsweringLLM("backup")
+        context = _context()
+
+        down, up = await run_test(
+            self._switcher(primary, backup),
+            frames_to_send=[LLMContextFrame(context=context), SleepFrame(sleep=0.3)],
         )
 
-    async def _fail(self, service: FrameProcessor) -> ErrorFrame:
-        await service.set_usable(False)
-        return ErrorFrame(error="connection lost", processor=service)
+        self.assertEqual(primary.requests, [(context, FrameDirection.DOWNSTREAM)])
+        self.assertEqual(backup.requests, [(context, FrameDirection.DOWNSTREAM)])
+        self.assertEqual(
+            _responses(down),
+            [
+                (LLMFullResponseStartFrame, None),
+                (LLMFullResponseEndFrame, None),
+                (LLMFullResponseStartFrame, None),
+                (LLMTextFrame, "backup"),
+                (LLMFullResponseEndFrame, None),
+            ],
+        )
+        # The frame that holds the retry back until the failed response ends
+        # stays inside the switcher.
+        self.assertEqual([f for f in down if type(f).__module__ != "pipecat.frames.frames"], [])
+        self.assertEqual([f for f in up if isinstance(f, ErrorFrame)], [])
 
-    async def _failed_over(self):
-        """Track a request, fail the primary and switch to the backup."""
-        self.tracker.track_request(self.frame, FrameDirection.DOWNSTREAM)
-        request = self.tracker.find_failed_request(await self._fail(self.primary))
-        await self._switch_to(self.backup)
-        await self.tracker.wait_until_failed_service_finishes(request)
-        done = self.primary.queue_frame.await_args.args[0]
-        return request, done
+    async def test_a_request_travelling_upstream_is_retried_upstream(self):
+        primary = _AnsweringLLM("primary", fail="permanent")
+        backup = _AnsweringLLM("backup")
+        context = _context()
 
-    def test_start_records_the_active_service(self):
-        self.tracker.track_request(self.frame, FrameDirection.UPSTREAM)
-        request = self.tracker.tracked_request
-        self.assertIs(request.frame, self.frame)
-        self.assertEqual(request.direction, FrameDirection.UPSTREAM)
-        self.assertIs(request.service, self.primary)
-        self.assertFalse(request.answered)
+        await run_test(
+            self._switcher(primary, backup),
+            frames_to_send=[LLMContextFrame(context=context), SleepFrame(sleep=0.2)],
+            frames_to_send_direction=FrameDirection.UPSTREAM,
+        )
 
-    def test_clear_and_mark_answered(self):
-        self.tracker.mark_request_answered()  # nothing tracked: no-op
-        self.tracker.track_request(self.frame, FrameDirection.DOWNSTREAM)
-        self.tracker.mark_request_answered()
-        self.assertTrue(self.tracker.tracked_request.answered)
-        self.tracker.forget_request()
-        self.assertIsNone(self.tracker.tracked_request)
+        self.assertEqual(primary.requests, [(context, FrameDirection.UPSTREAM)])
+        self.assertEqual(backup.requests, [(context, FrameDirection.UPSTREAM)])
 
-    async def test_failed_request_for_an_error_that_ends_the_service(self):
-        self.tracker.track_request(self.frame, FrameDirection.DOWNSTREAM)
-        error = await self._fail(self.primary)
-        self.assertIs(self.tracker.find_failed_request(error), self.tracker.tracked_request)
+    async def test_a_failure_with_no_switch_is_not_sent_again(self):
+        primary = _AnsweringLLM("primary", fail="permanent")
+        backup = _AnsweringLLM("backup")
+        context = _context()
 
-    async def test_no_failed_request(self):
-        cases = {
-            "not an error": lambda: TextFrame(text="hi"),
-            "error from another service": lambda: ErrorFrame(error="x", processor=self.backup),
-            "service still usable": lambda: ErrorFrame(error="x", processor=self.primary),
-        }
-        self.tracker.track_request(self.frame, FrameDirection.DOWNSTREAM)
-        for name, make in cases.items():
-            with self.subTest(case=name):
-                self.assertIsNone(self.tracker.find_failed_request(make()))
+        await run_test(
+            self._switcher(primary, backup, strategy_type=ServiceSwitcherStrategyManual),
+            frames_to_send=[
+                LLMContextFrame(context=context),
+                SleepFrame(sleep=0.2),
+                # A switch made later doesn't bring the request back either.
+                ManuallySwitchServiceFrame(service=backup),
+                SleepFrame(sleep=0.1),
+            ],
+        )
 
-    async def test_no_failed_request_for_a_fatal_error(self):
-        self.tracker.track_request(self.frame, FrameDirection.DOWNSTREAM)
-        await self.primary.set_usable(False)
-        with self.assertWarns(DeprecationWarning):
-            error = ErrorFrame(error="x", fatal=True, processor=self.primary)
-        self.assertIsNone(self.tracker.find_failed_request(error))
+        self.assertEqual(primary.requests, [(context, FrameDirection.DOWNSTREAM)])
+        self.assertEqual(backup.requests, [])
 
-    async def test_no_failed_request_once_answered_or_without_one(self):
-        error = await self._fail(self.primary)
-        self.assertIsNone(self.tracker.find_failed_request(error))
-        self.tracker.track_request(self.frame, FrameDirection.DOWNSTREAM)
-        self.tracker.mark_request_answered()
-        self.assertIsNone(self.tracker.find_failed_request(error))
+    async def test_an_error_its_llm_carries_on_from_is_not_retried(self):
+        primary = _AnsweringLLM("primary", fail="transient")
+        backup = _AnsweringLLM("backup")
+        context = _context()
 
-    async def test_waits_for_the_failed_service_only_after_a_switch(self):
-        self.tracker.track_request(self.frame, FrameDirection.DOWNSTREAM)
-        request = self.tracker.find_failed_request(await self._fail(self.primary))
-        await self.tracker.wait_until_failed_service_finishes(request)
-        self.primary.queue_frame.assert_not_awaited()
+        switcher = self._switcher(primary, backup, strategy_type=_SwitchOnAnyError)
+        await run_test(
+            switcher, frames_to_send=[LLMContextFrame(context=context), SleepFrame(sleep=0.2)]
+        )
 
-        await self._switch_to(self.backup)
-        await self.tracker.wait_until_failed_service_finishes(request)
-        done = self.primary.queue_frame.await_args.args[0]
-        self.assertTrue(self.tracker.is_failed_service_finished(done))
-        self.assertFalse(self.tracker.is_failed_service_finished(self.frame))
+        self.assertIs(switcher.active_llm, backup)
+        self.assertEqual(primary.requests, [(context, FrameDirection.DOWNSTREAM)])
+        self.assertEqual(backup.requests, [])
 
-    async def test_request_to_retry_once_the_failed_service_finishes(self):
-        request, done = await self._failed_over()
-        self.assertIs(self.tracker.request_to_retry(done), request)
-        self.assertIsNone(self.tracker.request_to_retry(self.frame))
+    async def test_a_failure_between_requests_retries_nothing(self):
+        primary = _AnsweringLLM("primary", fail_between_requests=True)
+        backup = _AnsweringLLM("backup")
+        context = _context()
 
-    async def test_no_retry_after_an_interruption(self):
-        _, done = await self._failed_over()
-        self.tracker.forget_request()
-        self.assertIsNone(self.tracker.request_to_retry(done))
+        switcher = self._switcher(primary, backup)
+        errors: list[str] = []
+        sink = logger.add(lambda m: errors.append(m.record["message"]), level="ERROR")
+        try:
+            down, up = await run_test(
+                switcher,
+                frames_to_send=[
+                    TextFrame(text="hello"),
+                    SleepFrame(sleep=0.1),
+                    LLMContextFrame(context=context),
+                    SleepFrame(sleep=0.1),
+                ],
+            )
+        finally:
+            logger.remove(sink)
 
-    async def test_no_retry_after_another_switch(self):
-        _, done = await self._failed_over()
-        await self._switch_to(self.third)
-        self.assertIsNone(self.tracker.request_to_retry(done))
+        self.assertIs(switcher.active_llm, backup)
+        self.assertEqual(primary.requests, [])
+        self.assertEqual(backup.requests, [(context, FrameDirection.DOWNSTREAM)])
+        self.assertEqual(
+            _responses(down),
+            [
+                (LLMFullResponseStartFrame, None),
+                (LLMTextFrame, "backup"),
+                (LLMFullResponseEndFrame, None),
+            ],
+        )
+        self.assertEqual([f for f in up if isinstance(f, ErrorFrame)], [])
+        self.assertEqual(errors, ["primary error: connection lost"])
 
-    async def test_keeps_a_retry_that_is_still_current(self):
-        request, _ = await self._failed_over()
-        retry = LLMContextFrame(context=LLMContext())
-        self.tracker.remember_retry(retry, request)
-        self.assertFalse(self.tracker.should_drop_retry(retry))
-        self.assertFalse(self.tracker.should_drop_retry(self.frame))
+    async def _retry_outdated_on_its_way(self, outdate: Frame, llms: list[_AnsweringLLM]):
+        """Fail the primary over, and queue ``outdate`` just ahead of the retry it sends."""
+        switcher = self._switcher(*llms)
+        request = LLMContextFrame(context=_context())
+        queue_frame = switcher.queue_frame
+        retries = []
 
-    async def test_drops_a_retry_that_became_outdated_before_it_arrived(self):
-        for name, make_outdated in {
-            "interruption": lambda: self.tracker.forget_request(),
-            "switch": lambda: self._switch_to(self.third),
-        }.items():
-            with self.subTest(case=name):
-                self.setUp()
-                request, _ = await self._failed_over()
-                retry = LLMContextFrame(context=LLMContext())
-                self.tracker.remember_retry(retry, request)
-                if (result := make_outdated()) is not None:
-                    await result
-                self.assertTrue(self.tracker.should_drop_retry(retry))
+        async def outdate_the_retry(frame: Frame, *args, **kwargs):
+            if isinstance(frame, LLMContextFrame) and frame is not request:
+                retries.append(frame)
+                await queue_frame(outdate)
+            await queue_frame(frame, *args, **kwargs)
 
-    async def test_only_the_latest_retry_is_kept(self):
-        request, _ = await self._failed_over()
-        first = LLMContextFrame(context=LLMContext())
-        second = LLMContextFrame(context=LLMContext())
-        self.tracker.remember_retry(first, request)
-        self.tracker.remember_retry(second, request)
-        self.assertFalse(self.tracker.should_drop_retry(second))
-        # The slot is free again once the retry arrives.
-        self.tracker.forget_request()
-        self.assertFalse(self.tracker.should_drop_retry(second))
+        with patch.object(switcher, "queue_frame", side_effect=outdate_the_retry):
+            await run_test(switcher, frames_to_send=[request, SleepFrame(sleep=0.3)])
+
+        self.assertEqual(len(retries), 1)
+        return switcher
+
+    async def test_an_interruption_on_the_retrys_way_drops_it(self):
+        primary = _AnsweringLLM("primary", fail="permanent", end_delay=0.1)
+        backup = _AnsweringLLM("backup")
+
+        await self._retry_outdated_on_its_way(InterruptionFrame(), [primary, backup])
+
+        self.assertEqual(len(primary.requests), 1)
+        self.assertEqual(backup.requests, [])
+
+    async def test_a_switch_on_the_retrys_way_drops_it(self):
+        primary = _AnsweringLLM("primary", fail="permanent", end_delay=0.1)
+        backup, third = _AnsweringLLM("backup"), _AnsweringLLM("third")
+
+        switcher = await self._retry_outdated_on_its_way(
+            ManuallySwitchServiceFrame(service=third), [primary, backup, third]
+        )
+
+        self.assertIs(switcher.active_llm, third)
+        self.assertEqual(len(primary.requests), 1)
+        self.assertEqual(backup.requests, [])
+        self.assertEqual(third.requests, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

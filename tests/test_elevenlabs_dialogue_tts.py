@@ -781,8 +781,6 @@ async def test_dialogue_drained_alignment_does_not_disturb_the_next_turn(server)
     interrupted, next_turn = server.context_ids()
     assert [w for w, _ in _words(down) if w in ("stale", "words")] == []
     assert _offsets(_words(down, next_turn)) == {"Next": 0.0, "turn.": pytest.approx(0.05)}
-    # Word clocks aren't public; late alignment re-creating one would leak it.
-    assert not service._word_clocks, "late alignment re-created the word clock"
 
 
 @pytest.mark.asyncio

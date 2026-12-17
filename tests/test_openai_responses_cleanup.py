@@ -76,23 +76,21 @@ async def test_websocket_cleanup_disconnects_websocket_and_closes_client():
 @pytest.mark.asyncio
 async def test_cleanup_runs_registered_tool_cleanup_before_closing_client():
     """Registered tool resources are released while the LLM client is available."""
+    pytest.importorskip("mcp")
+    from tests.mcp_client_helpers import fake_mcp_client
+
     with sdk_clients() as clients:
         service = OpenAIResponsesHttpLLMService(api_key="test-key")
     [client] = clients
     client_states = []
 
-    async def handler(params):
-        pass
+    with fake_mcp_client(on_close=lambda: client_states.append(client.is_closed())) as mcp:
+        [tool] = (await mcp.tools()).standard_tools
+        service.register_function(tool.name, tool.handler)
 
-    async def cleanup_tool():
-        client_states.append(client.is_closed())
-
-    handler._pipecat_cleanup = cleanup_tool
-    service.register_function("test_tool", handler)
-
-    try:
-        await service.cleanup()
-        assert client_states == [False]
-        assert client.is_closed()
-    finally:
-        await client.close()
+        try:
+            await service.cleanup()
+            assert client_states == [False]
+            assert client.is_closed()
+        finally:
+            await client.close()
