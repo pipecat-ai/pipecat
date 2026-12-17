@@ -60,6 +60,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.google.utils import _thinking_default
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
@@ -117,8 +118,8 @@ class GeminiLiveInteractionsLLMSettings(LLMSettings):
         language: BCP-47 language code for the voice, e.g. ``"en-US"``.
             ``None`` takes the API's default.
         thinking_level: ``"minimal"``, ``"low"``, ``"medium"`` or ``"high"``.
-            ``gemini-live-duplex-1`` rejects ``"minimal"``. ``None`` takes the
-            model's default.
+            ``gemini-live-duplex-1`` rejects ``"minimal"``. ``None`` sends the
+            model's lowest level.
     """
 
     voice: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -395,6 +396,27 @@ class GeminiLiveInteractionsLLMService(LLMService[GeminiInteractionsLLMAdapter])
             return self._keepalive
         return "duplex" in str(assert_given(self._settings.model))
 
+    def _maybe_apply_thinking_default(self, body: dict[str, Any]):
+        """Send the model's lowest thinking level when none is configured.
+
+        Applies the model's entry in ``_THINKING_DEFAULTS``.
+
+        Args:
+            body: The ``POST /interactions`` body (modified in place).
+        """
+        if "thinking_level" in body.get("generation_config", {}):
+            return
+        model = assert_given(self._settings.model) or ""
+        thinking, _ = _thinking_default(model, levels_only=True)
+        self._apply_thinking_default(
+            body,
+            model,
+            {"generation_config": thinking} if thinking is not None else None,
+            can_think=True,
+            provider="Google",
+            settings_fields="`thinking_level`",
+        )
+
     async def _create_body(self) -> dict[str, Any]:
         """The ``POST /interactions`` body, from the settings and the context."""
         assert self._context is not None
@@ -432,6 +454,9 @@ class GeminiLiveInteractionsLLMService(LLMService[GeminiInteractionsLLMAdapter])
             "store": False,
             "generation_config": generation_config,
         }
+        # Applied after the settings, so a configured thinking level wins over
+        # the low-latency default.
+        self._maybe_apply_thinking_default(body)
         if system_instruction:
             body["system_instruction"] = system_instruction
         tools = adapter.from_standard_tools(self._context.tools)

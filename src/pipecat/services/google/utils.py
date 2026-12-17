@@ -45,6 +45,8 @@ _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
     "gemini-4-carbon": {"thinking_level": "low"},
     "gemini-4-hydrogen": {"thinking_level": "low"},
     "gemini-4-neon": {"thinking_level": "low"},
+    "gemini-live-1": {"thinking_level": "minimal"},
+    "gemini-live-duplex-1": {"thinking_level": "low"},
     "gemma-4-26b-a4b-it": {"thinking_level": "minimal"},
     "gemma-4-31b-it": {"thinking_level": "minimal"},
 }
