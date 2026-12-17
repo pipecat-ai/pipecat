@@ -1,6 +1,6 @@
 """FonadaLabs speech services."""
 
-from .stt import FonadaSTTService
-from .tts import FonadaTTSService
+from .stt import FonadaSTTService, FonadaSTTSettings
+from .tts import FonadaTTSService, FonadaTTSSettings
 
-__all__ = ["FonadaSTTService", "FonadaTTSService"]
+__all__ = ["FonadaSTTService", "FonadaSTTSettings", "FonadaTTSService", "FonadaTTSSettings"]

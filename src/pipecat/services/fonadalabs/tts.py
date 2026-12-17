@@ -39,10 +39,13 @@ class FonadaTTSService(TTSService):
         base_url: str = "https://api.fonada.ai/v1/text-to-speech/stream",
         request_timeout: float = 120.0,
         max_retries: int = 2,
+        settings: FonadaTTSSettings | None = None,
         **kwargs,
     ):
         """Initialize Fonada streaming TTS settings and the HTTP session."""
-        settings = self.Settings(model="klone_v3_flash", language=language, share_id=share_id)
+        settings = settings or self.Settings(
+            model="klone_v3_flash", language=language, share_id=share_id
+        )
         super().__init__(push_start_frame=True, push_stop_frames=True, settings=settings, **kwargs)
         self._api_key = api_key or os.getenv("FONADALABS_API_KEY", "")
         if not self._api_key:
@@ -103,9 +106,15 @@ class FonadaTTSService(TTSService):
                         yield TTSStoppedFrame(context_id=context_id)
                         return
                     await self.start_tts_usage_metrics(text)
+                    pending = b""
                     async for chunk in response.content.iter_chunked(self.chunk_size):
-                        if chunk:
-                            yield TTSAudioRawFrame(chunk, 24000, 1, context_id=context_id)
+                        complete = pending + chunk
+                        even_length = len(complete) - (len(complete) % 2)
+                        if even_length:
+                            yield TTSAudioRawFrame(
+                                complete[:even_length], 24000, 1, context_id=context_id
+                            )
+                        pending = complete[even_length:]
                     break
         except asyncio.CancelledError:
             raise

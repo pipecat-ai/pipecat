@@ -5,7 +5,12 @@ import json
 import pytest
 
 from pipecat.frames.frames import ErrorFrame, TranscriptionFrame, TTSAudioRawFrame
-from pipecat.services.fonadalabs import FonadaSTTService, FonadaTTSService
+from pipecat.services.fonadalabs import (
+    FonadaSTTService,
+    FonadaSTTSettings,
+    FonadaTTSService,
+    FonadaTTSSettings,
+)
 
 
 class FakeResponse:
@@ -74,8 +79,29 @@ async def test_stt_retries_transient_status():
 
 
 @pytest.mark.asyncio
+async def test_services_accept_caller_settings():
+    stt = FonadaSTTService(
+        api_key="secret",
+        settings=FonadaSTTSettings(model="kapture-v3", language="hi"),
+        aiohttp_session=FakeSession([]),
+    )
+    tts = FonadaTTSService(
+        api_key="secret",
+        settings=FonadaTTSSettings(
+            model="klone_v3_flash", language="hi", share_id="voice-1", speed=0.8
+        ),
+        aiohttp_session=FakeSession([]),
+    )
+
+    assert stt._settings.language == "hi"
+    assert tts._settings.speed == 0.8
+    await stt.cleanup()
+    await tts.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_tts_emits_pcm_audio_frames():
-    session = FakeSession([FakeResponse(200, chunks=[b"pcm-a", b"pcm-b"])])
+    session = FakeSession([FakeResponse(200, chunks=[b"pcm-", b"audi"])])
     service = FonadaTTSService(
         api_key="secret", share_id="voice-1", language="en", aiohttp_session=session
     )
@@ -83,9 +109,23 @@ async def test_tts_emits_pcm_audio_frames():
     frames = [frame async for frame in service.run_tts("hello", "context")]
 
     audio = [frame for frame in frames if isinstance(frame, TTSAudioRawFrame)]
-    assert [frame.audio for frame in audio] == [b"pcm-a", b"pcm-b"]
+    assert b"".join(frame.audio for frame in audio) == b"pcm-audi"
+    assert all(len(frame.audio) % 2 == 0 for frame in audio)
     assert all(frame.sample_rate == 24000 and frame.num_channels == 1 for frame in audio)
     assert session.calls[0][1]["data"]["share_id"] == "voice-1"
+    await service.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_tts_buffers_incomplete_pcm_sample():
+    session = FakeSession([FakeResponse(200, chunks=[b"abc", b"de"])])
+    service = FonadaTTSService(api_key="secret", share_id="voice-1", aiohttp_session=session)
+
+    frames = [frame async for frame in service.run_tts("hello", "context")]
+
+    audio = [frame.audio for frame in frames if isinstance(frame, TTSAudioRawFrame)]
+    assert b"".join(audio) == b"abcd"
+    assert all(len(chunk) % 2 == 0 for chunk in audio)
     await service.cleanup()
 
 

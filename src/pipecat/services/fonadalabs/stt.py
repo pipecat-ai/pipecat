@@ -36,10 +36,11 @@ class FonadaSTTService(SegmentedSTTService):
         aiohttp_session: aiohttp.ClientSession | None = None,
         request_timeout: float = 90.0,
         max_retries: int = 2,
+        settings: FonadaSTTSettings | None = None,
         **kwargs,
     ):
         """Initialize Fonada ASR settings and the HTTP session."""
-        settings = self.Settings(model="kapture-v3", language=language)
+        settings = settings or self.Settings(model="kapture-v3", language=language)
         super().__init__(settings=settings, **kwargs)
         self._api_key = api_key or os.getenv("FONADALABS_API_KEY", "")
         if not self._api_key:

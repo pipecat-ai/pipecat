@@ -38,6 +38,9 @@ async def main(audio_path: Path) -> None:
             elif isinstance(frame, ErrorFrame):
                 raise RuntimeError(frame.error)
 
+        if not pcm:
+            raise RuntimeError("Fonada TTS returned no audio")
+
         output_path = Path("fonadalabs-smoke-output.wav")
         with wave.open(str(output_path), "wb") as output:
             output.setnchannels(1)
