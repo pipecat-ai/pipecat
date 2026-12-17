@@ -658,15 +658,15 @@ async def test_an_unrecognized_fatal_error_code_falls_back_to_the_default_classi
 
 
 @pytest.mark.asyncio
-async def test_an_unconfirmed_session_is_treated_as_a_rejected_request(monkeypatch):
+async def test_an_unconfirmed_session_is_treated_as_a_rejected_request():
     """An endpoint that never confirms the session fails instead of hanging.
 
     A silent endpoint means the settings were rejected, not that it was slow.
     """
-    # The wait for Connected can only be shortened through the private constant.
-    monkeypatch.setattr(DeepgramFluxSageMakerSTTService, "_CONNECTION_TIMEOUT", 0.05)
     endpoint = _FakeSageMaker(confirm=False)
-    async with _flux("sagemaker", endpoint=endpoint, wait_connected=False) as (_, session):
+    async with _flux(
+        "sagemaker", endpoint=endpoint, wait_connected=False, connection_timeout=0.05
+    ) as (_, session):
         await _eventually(lambda: session.errors)
 
     error = session.errors[0]

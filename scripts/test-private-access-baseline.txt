@@ -86,8 +86,6 @@ tests/test_daily_transport.py _on_joined 3
 tests/test_daily_transport.py _params 1
 tests/test_daily_transport.py _task_manager 4
 tests/test_daily_transport.py _transcription_status 1
-tests/test_deepgram_flux_stt.py _CONNECTION_TIMEOUT 1
-tests/test_deepgram_flux_stt_reconnect.py _CONNECTION_TIMEOUT 2
 tests/test_deepgram_flux_tts.py _flush_hold_task 1
 tests/test_deepgram_flux_tts.py _held_flush_probes 1
 tests/test_deepgram_flux_tts.py _hold_flush_probe 2

@@ -230,11 +230,10 @@ async def test_a_turn_ends_when_reconnecting_gives_up():
 
 
 @pytest.mark.asyncio
-async def test_an_unconfirmed_connection_is_retried(monkeypatch):
-    monkeypatch.setattr(DeepgramFluxSTTService, "_CONNECTION_TIMEOUT", 0.1)
+async def test_an_unconfirmed_connection_is_retried():
     server = _FakeFlux(unconfirmed=1)
 
-    service, _ = await _run(server, seconds=0.5)
+    service, _ = await _run(server, seconds=0.5, connection_timeout=0.1)
 
     assert server.handshakes == 2
     assert server.audio_per_connection[1] > 0
@@ -243,7 +242,6 @@ async def test_an_unconfirmed_connection_is_retried(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_connections_that_never_confirm_are_given_up_after_three(monkeypatch):
-    monkeypatch.setattr(DeepgramFluxSTTService, "_CONNECTION_TIMEOUT", 0.1)
     # As in production, the wait for Connected outlasts the time after which a
     # connection counts as stable rather than a quick failure.
     monkeypatch.setattr(
@@ -252,7 +250,7 @@ async def test_connections_that_never_confirm_are_given_up_after_three(monkeypat
     )
     server = _FakeFlux(unconfirmed=None)
 
-    service, _ = await _run(server, seconds=1.0)
+    service, _ = await _run(server, seconds=1.0, connection_timeout=0.1)
 
     assert server.handshakes == 3
     assert not service.is_usable

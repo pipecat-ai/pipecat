@@ -39,12 +39,6 @@ from pipecat.utils.network import QuickFailureTracker
 FRAME_SECONDS = 0.02
 
 
-class _QuickConfirmationService(CartesiaTurnsSTTService):
-    """Waits 0.1 s for the server to confirm a connection."""
-
-    _CONNECTION_TIMEOUT = 0.1
-
-
 @dataclass
 class _FakeInk2:
     rejected_handshakes: int = 0
@@ -129,9 +123,9 @@ def _audio_frames(seconds: float) -> list:
     return frames
 
 
-async def _run(server: _FakeInk2, seconds: float, service_class=CartesiaTurnsSTTService, **kwargs):
+async def _run(server: _FakeInk2, seconds: float, **kwargs):
     async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
-        service = service_class(
+        service = CartesiaTurnsSTTService(
             api_key="test-key", url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}", **kwargs
         )
         down, up = await run_test(
@@ -231,7 +225,7 @@ async def test_stopping_mid_turn_lets_the_server_end_the_turn():
 async def test_an_unconfirmed_connection_is_retried():
     server = _FakeInk2(unconfirmed=1)
 
-    service, _, _ = await _run(server, seconds=0.5, service_class=_QuickConfirmationService)
+    service, _, _ = await _run(server, seconds=0.5, connection_timeout=0.1)
 
     assert server.handshakes == 2
     assert server.audio_per_connection[1] > 0
@@ -248,7 +242,7 @@ async def test_connections_that_never_confirm_are_given_up_after_three(monkeypat
     )
     server = _FakeInk2(unconfirmed=None)
 
-    service, _, _ = await _run(server, seconds=1.0, service_class=_QuickConfirmationService)
+    service, _, _ = await _run(server, seconds=1.0, connection_timeout=0.1)
 
     assert server.handshakes == 3
     assert not service.is_usable

@@ -1697,21 +1697,14 @@ class _FakeSarvamRealtime:
         await websocket.send(json.dumps(message))
 
 
-class _QuickConfirmSarvamRealtime(SarvamRealtimeSTTService):
-    """Waits only briefly for the server to confirm a session."""
-
-    _CONNECTION_TIMEOUT = 0.1
-
-
 async def _run_fake_sarvam(
     server: _FakeSarvamRealtime,
     seconds: float,
-    service_class: type[SarvamRealtimeSTTService] = SarvamRealtimeSTTService,
     **service_kwargs,
 ):
     async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
         port = s.sockets[0].getsockname()[1]
-        service = service_class(
+        service = SarvamRealtimeSTTService(
             api_key="test-key",
             base_url=f"ws://127.0.0.1:{port}/ws",
             sample_rate=8000,
@@ -1803,9 +1796,7 @@ async def test_stopping_mid_utterance_pushes_no_partial_transcript():
 async def test_an_unconfirmed_connection_is_retried():
     server = _FakeSarvamRealtime(unconfirmed=1)
 
-    service, _, _ = await _run_fake_sarvam(
-        server, seconds=0.5, service_class=_QuickConfirmSarvamRealtime
-    )
+    service, _, _ = await _run_fake_sarvam(server, seconds=0.5, connection_timeout=0.1)
 
     assert server.handshakes == 2
     assert server.audio_per_connection[1] > 0
@@ -1822,9 +1813,7 @@ async def test_connections_that_never_confirm_are_given_up_after_three(monkeypat
     )
     server = _FakeSarvamRealtime(unconfirmed=None)
 
-    service, _, _ = await _run_fake_sarvam(
-        server, seconds=1.0, service_class=_QuickConfirmSarvamRealtime
-    )
+    service, _, _ = await _run_fake_sarvam(server, seconds=1.0, connection_timeout=0.1)
 
     assert server.handshakes == 3
     assert not service.is_usable
