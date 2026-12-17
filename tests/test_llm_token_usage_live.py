@@ -248,6 +248,7 @@ _COMPAT_CLASSES = {
     "qwen": "QwenLLMService",
     "sambanova": "SambaNovaLLMService",
     "sarvam": "SarvamLLMService",
+    "scaleway": "ScalewayLLMService",
     "smallest": "SmallestLLMService",
     "together": "TogetherLLMService",
 }
