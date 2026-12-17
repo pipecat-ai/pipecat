@@ -25,14 +25,6 @@ ONE_SECOND = SAMPLE_RATE * 2
 THIRTY_SECONDS = ONE_SECOND * 30
 
 
-class _PassthroughResampler:
-    async def resample(self, audio: bytes, in_rate: int, out_rate: int) -> bytes:
-        return audio
-
-    async def reset(self):
-        pass
-
-
 class FakeStorage(BaseRecordingStorage):
     def __init__(
         self,
@@ -44,7 +36,7 @@ class FakeStorage(BaseRecordingStorage):
     ):
         super().__init__(**kwargs)
         self.calls: list[tuple] = []
-        self._write_delay = write_delay
+        self.write_delay = write_delay
         self._finish_delay = finish_delay
         self._finished = 0
         self._fail_on_write = fail_on_write
@@ -57,7 +49,7 @@ class FakeStorage(BaseRecordingStorage):
     async def _write(self, audio: bytes):
         index = self._writes
         self._writes += 1
-        await asyncio.sleep(self._write_delay)
+        await asyncio.sleep(self.write_delay)
         if index == self._fail_on_write:
             raise self._error
         self.calls.append(("write", audio))
@@ -79,12 +71,7 @@ class FakeStorage(BaseRecordingStorage):
 
 
 def _make_processor(storage: FakeStorage, **kwargs) -> AudioBufferProcessor:
-    processor = AudioBufferProcessor(
-        sample_rate=SAMPLE_RATE, num_channels=1, storage=storage, **kwargs
-    )
-    processor._input_resampler = _PassthroughResampler()
-    processor._output_resampler = _PassthroughResampler()
-    return processor
+    return AudioBufferProcessor(sample_rate=SAMPLE_RATE, num_channels=1, storage=storage, **kwargs)
 
 
 def _user_audio(seconds: float) -> tuple[list[InputAudioRawFrame], bytes]:
@@ -258,7 +245,7 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
         processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
         await asyncio.wait_for(run_test(processor, frames_to_send=frames), timeout=5)
 
-        storage._write_delay = 0
+        storage.write_delay = 0
         storage.calls.clear()
         locations: list[str] = []
         processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
