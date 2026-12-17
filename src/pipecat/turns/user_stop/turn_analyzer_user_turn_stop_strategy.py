@@ -14,6 +14,8 @@ from loguru import logger
 from pipecat.audio.turn.base_turn_analyzer import BaseTurnAnalyzer, EndOfTurnState
 from pipecat.audio.vad.vad_analyzer import VAD_STOP_SECS
 from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
     Frame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
@@ -45,6 +47,10 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
     received. Otherwise, an STT timeout is used as a fallback: the turn is
     released once ``ttfs_p99_latency`` has elapsed since the end of the user's
     speech (as reported by VAD, discounting its ``stop_secs`` silence window).
+    If an interim transcription is still awaiting its transcript when that
+    timeout expires, the turn is held for the transcript — but only for one
+    extra STT window past the expiry; after that bound the pending interim
+    is dropped and the turn releases with the text in hand.
     """
 
     def __init__(
@@ -62,7 +68,12 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
                 triggering end-of-turn. When True (default), turn-end fires
                 only after the turn analyzer reports COMPLETE *and* either a
                 finalized transcript arrives or the STT safety-net timeout
-                elapses with text in hand. When False, the strategy signals
+                elapses with text in hand. When True and an interim is still
+                awaiting its transcript at expiry, the hold is bounded by
+                one extra STT window past expiry, after which the turn
+                releases with the text in hand; the turn controller's
+                ``user_turn_stop_timeout`` watchdog remains the backstop.
+                When False, the strategy signals
                 turn-end as soon as the turn analyzer reports COMPLETE —
                 independent of transcripts. Set this to False when local
                 turn detection is the intended driver of the conversation
@@ -85,6 +96,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._vad_user_speaking = False
         self._vad_stopped: bool = False  # Whether VAD reported a stop this turn
         self._transcript_finalized = False
+        self._interim_pending: bool = False
         self._timeout_task: asyncio.Task | None = None
         self._timeout_expired: bool = False
 
@@ -138,9 +150,13 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         that follows needs a transcript of its own before the turn can end, so
         the transcript seen so far is dropped too.
         """
+        # Self-healing invariant: every release path needs text, and every
+        # non-empty transcript (or finalization) clears _interim_pending, so
+        # clearing both here cannot strand a turn on a stale interim.
         self._text = ""
         self._turn_complete = False
         self._transcript_finalized = False
+        self._interim_pending = False
         self._timeout_expired = False
         self._vad_stopped = False
         if self._timeout_task:
@@ -174,6 +190,8 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
 
         if isinstance(frame, StartFrame):
             await self._start(frame)
+        elif isinstance(frame, (CancelFrame, EndFrame)):
+            await self._discard_pending_end_of_turn()
         elif isinstance(frame, STTMetadataFrame):
             self._stt_timeout = frame.ttfs_p99_latency
             self._stop_secs_warned = False
@@ -197,8 +215,11 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             # immediately at the next VAD stop while the tail of the utterance
             # is still in flight. This can happen when the STT endpointer
             # finalizes on silences shorter than the VAD stop_secs — e.g. an
-            # aggressive STT endpoint or a manually raised stop_secs.
+            # aggressive STT endpoint or a manually raised stop_secs. The
+            # interim also marks transcription as still in flight, so the STT
+            # safety-net timer must not end the turn while it is unresolved.
             self._transcript_finalized = False
+            self._interim_pending = True
 
     async def _start(self, frame: StartFrame):
         """Process the start frame to configure the turn analyzer."""
@@ -268,6 +289,9 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
                     f"user_turn_stop_timeout parameter in the LLMUserAggregatorParams."
                 )
 
+        if self._timeout_task:
+            await self.task_manager.cancel_task(self._timeout_task)
+        self._timeout_expired = False
         self._timeout_task = self.task_manager.create_task(
             self._timeout_handler(timeout), f"{self}::_timeout_handler"
         )
@@ -280,15 +304,24 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
 
     async def _handle_transcription(self, frame: TranscriptionFrame):
         """Handle user transcription."""
-        # We don't really care about the content.
-        self._text = frame.text
+        # We don't really care about the content. An empty transcript
+        # carries no speech: it neither replaces the text in hand nor
+        # resolves a pending interim.
+        if frame.text:
+            self._text = frame.text
+            self._interim_pending = False
         if frame.finalized:
             await self._handle_transcription_finalized()
-        elif self._timeout_expired and self._turn_complete:
+        elif frame.text and self._timeout_expired and self._turn_complete:
             # The p99 timeout already elapsed without a transcript. Now that
             # we have one, trigger the turn stop immediately. This handles the
             # case where the transcript is slower to arrive than the p99 timeout,
             # trigger the user turn to stop immediately.
+            # Cancel a grace-period timer still holding for this transcript,
+            # so its expiry cannot report the same turn a second time.
+            if self._timeout_task:
+                await self.task_manager.cancel_task(self._timeout_task)
+                self._timeout_task = None
             await self.report_user_turn_stopped()
             return
 
@@ -301,6 +334,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
                 await self.task_manager.cancel_task(self._timeout_task)
             # Without VAD/turn analyzer data, assume turn is complete
             self._turn_complete = True
+            self._timeout_expired = False
             timeout = max(0, self._stt_timeout - self._stop_secs)
             self._timeout_task = self.task_manager.create_task(
                 self._timeout_handler(timeout), f"{self}::_timeout_handler"
@@ -313,6 +347,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         before it, as a ``TranscriptionFinalizedFrame`` of its own.
         """
         self._transcript_finalized = True
+        self._interim_pending = False
         # Trigger immediately if the turn is complete.
         await self._maybe_report_user_turn_stopped()
 
@@ -329,12 +364,30 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         """
         try:
             await asyncio.sleep(timeout)
+            self._timeout_expired = True
+            # Blocked only by a pending interim: hold for one extra STT
+            # window anchored at this expiry. Further interims do not
+            # re-arm it, so a never-resolving interim cannot starve the turn.
+            if (
+                self._wait_for_transcript
+                and self._turn_complete
+                and self._text
+                and not self._transcript_finalized
+                and self._interim_pending
+            ):
+                logger.debug(
+                    f"{self}: STT timeout expired with an interim transcription "
+                    f"still pending; holding the turn for one extra STT window "
+                    f"({self._stt_timeout}s) for its transcript"
+                )
+                await asyncio.sleep(self._stt_timeout)
+                self._interim_pending = False
         except asyncio.CancelledError:
             return
         finally:
-            self._timeout_task = None
+            if self._timeout_task is asyncio.current_task():
+                self._timeout_task = None
 
-        self._timeout_expired = True
         await self._maybe_report_user_turn_stopped()
 
     async def _maybe_report_user_turn_stopped(self):
@@ -343,10 +396,17 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         Conditions:
         - Turn analyzer indicates turn is complete
         - When ``wait_for_transcript`` is True (default): we have
-          transcription text *and* either the safety-net timeout has
-          elapsed or a finalized transcript arrived.
+          transcription text *and* (a finalized transcript arrived or the
+          safety-net timeout elapsed with no interim pending).
         - When ``wait_for_transcript`` is False: fire as soon as the turn
           analyzer reports COMPLETE — independent of transcripts.
+
+        A pending interim holds the timeout path for at most one extra STT
+        window past expiry (see ``_timeout_handler``); after that bound the
+        pending interim is dropped and this check releases with the text in
+        hand. Note an interim landing after this check but before the
+        report completes can still split the turn, since the completed
+        report cannot be recalled.
         """
         if not self._turn_complete:
             return
@@ -363,7 +423,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             return
 
         # For finalized transcripts, trigger immediately
-        if self._transcript_finalized:
+        if self._transcript_finalized and not self._interim_pending:
             # Cancel any remaining timeout since we're triggering now
             if self._timeout_task:
                 await self.task_manager.cancel_task(self._timeout_task)
@@ -371,6 +431,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             await self.report_user_turn_stopped()
             return
 
-        # For non-finalized, only trigger if timeout task has completed
-        if self._timeout_task is None:
+        # For non-finalized, only trigger if the safety-net timeout has
+        # expired and no interim is still waiting on its transcript.
+        if self._timeout_expired and not self._interim_pending:
             await self.report_user_turn_stopped()
