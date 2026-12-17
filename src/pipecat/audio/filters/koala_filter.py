@@ -51,15 +51,18 @@ class KoalaFilter(BaseAudioFilter):
     async def start(self, sample_rate: int):
         """Initialize the filter with the transport's sample rate.
 
+        If the sample rate isn't the one Koala requires, a ``ValueError`` is
+        raised and :meth:`filter` passes audio through unchanged.
+
         Args:
             sample_rate: The sample rate of the input transport in Hz.
         """
         self._sample_rate = sample_rate
-        if self._sample_rate != self._koala.sample_rate:
-            logger.warning(
+        self._koala_ready = self._sample_rate == self._koala.sample_rate
+        if not self._koala_ready:
+            raise ValueError(
                 f"Koala filter needs sample rate {self._koala.sample_rate} (got {self._sample_rate})"
             )
-            self._koala_ready = False
 
     async def stop(self):
         """Clean up the Koala engine when stopping."""

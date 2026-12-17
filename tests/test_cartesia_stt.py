@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-from unittest.mock import AsyncMock
+import asyncio
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -13,14 +13,75 @@ from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 from websockets.protocol import State
 
+from pipecat.frames.frames import ErrorFrame, InputAudioRawFrame, STTUpdateSettingsFrame
 from pipecat.services.cartesia.stt import CartesiaSTTService
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.errors import ErrorCategory
 
 
 class _FakeWebsocket:
-    def __init__(self, *, state=State.OPEN, send_side_effect=None):
-        self.state = state
-        self.send = AsyncMock(side_effect=send_side_effect)
+    """A Cartesia connection that records what is sent and stays open until closed."""
+
+    def __init__(self, url: str, headers: dict, *, failed_sends: int = 0):
+        self.url = url
+        self.headers = headers
+        self.state = State.OPEN
+        self.response = None
+        self.sent = []
+        self.failed_sends = failed_sends
+        self.closed = asyncio.Event()
+
+    @property
+    def query(self) -> dict:
+        return parse_qs(urlparse(self.url).query)
+
+    @property
+    def audio(self) -> list[bytes]:
+        return [message for message in self.sent if isinstance(message, bytes)]
+
+    async def send(self, message):
+        if self.failed_sends:
+            self.failed_sends -= 1
+            raise RuntimeError("websocket closed")
+        self.sent.append(message)
+
+    async def ping(self):
+        pass
+
+    async def close(self):
+        self.state = State.CLOSED
+        self.closed.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await self.closed.wait()
+        raise StopAsyncIteration
+
+
+class _FakeCartesia:
+    """Stands in for ``websocket_connect``, failing or opening fake connections."""
+
+    def __init__(self, *, error: Exception | None = None, failed_sends: int = 0):
+        self.error = error
+        self.failed_sends = failed_sends
+        self.connections: list[_FakeWebsocket] = []
+
+    async def connect(self, url, **kwargs):
+        if self.error:
+            raise self.error
+        websocket = _FakeWebsocket(
+            url, kwargs.get("additional_headers") or {}, failed_sends=self.failed_sends
+        )
+        self.connections.append(websocket)
+        return websocket
+
+
+def _fake_cartesia(monkeypatch, **kwargs) -> _FakeCartesia:
+    fake = _FakeCartesia(**kwargs)
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", fake.connect)
+    return fake
 
 
 def _websocket_rejection(status_code: int) -> InvalidStatus:
@@ -28,271 +89,189 @@ def _websocket_rejection(status_code: int) -> InvalidStatus:
     return InvalidStatus(Response(status_code, "", Headers()))
 
 
-@pytest.mark.asyncio
-async def test_cartesia_connect_failure_clears_stale_websocket(monkeypatch):
-    async def fake_websocket_connect(*args, **kwargs):
-        raise RuntimeError("connection failed")
-
-    monkeypatch.setattr(
-        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
-    )
-
-    service = CartesiaSTTService(api_key="test-key", sample_rate=16000)
-    service._websocket = _FakeWebsocket(state=State.CLOSED)
-
-    await service._connect_websocket()
-
-    assert service._websocket is None
+def _audio() -> InputAudioRawFrame:
+    return InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1)
 
 
-def _capture_connect_url(monkeypatch) -> dict:
-    """Stub out the websocket connect and capture the URL it's called with."""
-    captured = {}
-
-    async def fake_websocket_connect(url, **kwargs):
-        captured["url"] = url
-        captured["headers"] = kwargs.get("additional_headers")
-        return _FakeWebsocket()
-
-    monkeypatch.setattr(
-        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
-    )
-    return captured
-
-
-def _connected_service(**kwargs) -> CartesiaSTTService:
+async def _connect(monkeypatch, **kwargs) -> _FakeWebsocket:
+    """Run the service through a pipeline and return the connection it opened."""
+    fake = _fake_cartesia(monkeypatch)
     service = CartesiaSTTService(api_key="test-key", sample_rate=16000, **kwargs)
-    # sample_rate is normally set from StartFrame, which these tests skip.
-    service._sample_rate = 16000
-    return service
+
+    await run_test(service, frames_to_send=[])
+
+    assert len(fake.connections) == 1
+    return fake.connections[0]
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_includes_keyterm(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
+    websocket = await _connect(
+        monkeypatch,
         settings=CartesiaSTTService.Settings(model="ink-2", keyterm=["Cartesia", "Ink 2"]),
     )
 
-    await service._connect_websocket()
-
-    parsed = urlparse(captured["url"])
-    query = parse_qs(parsed.query)
+    parsed = urlparse(websocket.url)
     assert parsed.scheme == "wss"
     assert parsed.netloc == "api.cartesia.ai"
     assert parsed.path == "/stt/websocket"
-    assert query["model"] == ["ink-2"]
-    assert query["sample_rate"] == ["16000"]
-    assert query["keyterm"] == ["Cartesia", "Ink 2"]
-    assert captured["headers"]["X-API-Key"] == "test-key"
+    assert websocket.query["model"] == ["ink-2"]
+    assert websocket.query["sample_rate"] == ["16000"]
+    assert websocket.query["keyterm"] == ["Cartesia", "Ink 2"]
+    assert websocket.headers["X-API-Key"] == "test-key"
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_encodes_keyterm_spaces_as_percent_20(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
-        settings=CartesiaSTTService.Settings(model="ink-2", keyterm=["Ink 2"]),
+    websocket = await _connect(
+        monkeypatch, settings=CartesiaSTTService.Settings(model="ink-2", keyterm=["Ink 2"])
     )
 
-    await service._connect_websocket()
-
-    assert "keyterm=Ink%202" in captured["url"]
+    assert "keyterm=Ink%202" in websocket.url
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_includes_keyterm_for_ink_preview(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
+    websocket = await _connect(
+        monkeypatch,
         settings=CartesiaSTTService.Settings(model="ink-preview", keyterm=["Cartesia"]),
     )
 
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert query["model"] == ["ink-preview"]
-    assert query["keyterm"] == ["Cartesia"]
+    assert websocket.query["model"] == ["ink-preview"]
+    assert websocket.query["keyterm"] == ["Cartesia"]
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_omits_keyterm_when_not_set(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
+    websocket = await _connect(monkeypatch)
 
-    service = _connected_service()
-
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert "keyterm" not in query
+    assert "keyterm" not in websocket.query
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_omits_keyterm_for_non_ink_2_model(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
-        settings=CartesiaSTTService.Settings(keyterm=["Cartesia"]),
+    websocket = await _connect(
+        monkeypatch, settings=CartesiaSTTService.Settings(keyterm=["Cartesia"])
     )
 
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert query["model"] == ["ink-whisper"]
-    assert "keyterm" not in query
+    assert websocket.query["model"] == ["ink-whisper"]
+    assert "keyterm" not in websocket.query
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_includes_finalization_settings(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
+    websocket = await _connect(
+        monkeypatch,
         settings=CartesiaSTTService.Settings(min_volume=0.1, max_silence_duration_secs=2.5),
     )
 
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert query["min_volume"] == ["0.1"]
-    assert query["max_silence_duration_secs"] == ["2.5"]
+    assert websocket.query["min_volume"] == ["0.1"]
+    assert websocket.query["max_silence_duration_secs"] == ["2.5"]
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_omits_finalization_settings_when_not_set(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
+    websocket = await _connect(monkeypatch)
 
-    service = _connected_service()
-
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert "min_volume" not in query
-    assert "max_silence_duration_secs" not in query
+    assert "min_volume" not in websocket.query
+    assert "max_silence_duration_secs" not in websocket.query
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_omits_finalization_for_non_ink_whisper_model(
     monkeypatch,
 ):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
-        settings=CartesiaSTTService.Settings(model="ink-2", min_volume=0.1),
+    websocket = await _connect(
+        monkeypatch, settings=CartesiaSTTService.Settings(model="ink-2", min_volume=0.1)
     )
 
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert query["model"] == ["ink-2"]
-    assert "min_volume" not in query
+    assert websocket.query["model"] == ["ink-2"]
+    assert "min_volume" not in websocket.query
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_clamps_keyterms_to_limits(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
+    websocket = await _connect(
+        monkeypatch,
         settings=CartesiaSTTService.Settings(
             model="ink-2",
             keyterm=[f"term{i}" for i in range(150)],
         ),
     )
 
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert query["keyterm"] == [f"term{i}" for i in range(100)]
+    assert websocket.query["keyterm"] == [f"term{i}" for i in range(100)]
 
 
 @pytest.mark.asyncio
 async def test_cartesia_connect_websocket_url_clamps_keyterms_to_character_budget(monkeypatch):
-    captured = _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
+    websocket = await _connect(
+        monkeypatch,
         settings=CartesiaSTTService.Settings(model="ink-2", keyterm=["a" * 700, "b" * 700, "c"]),
     )
 
-    await service._connect_websocket()
-
-    query = parse_qs(urlparse(captured["url"]).query)
-    assert query["keyterm"] == ["a" * 700]
+    assert websocket.query["keyterm"] == ["a" * 700]
 
 
 @pytest.mark.asyncio
 async def test_cartesia_update_keyterm_reconnects(monkeypatch):
-    _capture_connect_url(monkeypatch)
-
-    service = _connected_service(
+    fake = _fake_cartesia(monkeypatch)
+    service = CartesiaSTTService(
+        api_key="test-key",
+        sample_rate=16000,
         settings=CartesiaSTTService.Settings(model="ink-2", keyterm=["Cartesia"]),
     )
-    reconnect = AsyncMock()
-    monkeypatch.setattr(service, "_request_reconnect", reconnect)
 
-    await service._update_settings(CartesiaSTTService.Settings(keyterm=["Ink 2"]))
+    await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(delta=CartesiaSTTService.Settings(keyterm=["Ink 2"]))
+        ],
+    )
 
-    assert service._settings.keyterm == ["Ink 2"]
-    reconnect.assert_awaited_once()
+    assert service.settings.keyterm == ["Ink 2"]
+    assert [websocket.query["keyterm"] for websocket in fake.connections] == [
+        ["Cartesia"],
+        ["Ink 2"],
+    ]
 
 
 @pytest.mark.asyncio
-async def test_cartesia_run_stt_logs_send_failure_without_clearing_websocket():
+async def test_cartesia_run_stt_keeps_the_websocket_after_a_send_failure(monkeypatch):
+    fake = _fake_cartesia(monkeypatch, failed_sends=1)
     service = CartesiaSTTService(api_key="test-key", sample_rate=16000)
-    websocket = _FakeWebsocket(send_side_effect=RuntimeError("websocket closed"))
-    service._websocket = websocket
 
-    async for _ in service.run_stt(b"\x00" * 160):
-        pass
+    await run_test(service, frames_to_send=[_audio(), SleepFrame(sleep=0.05), _audio()])
 
-    assert service._websocket is websocket
+    assert len(fake.connections) == 1
+    assert fake.connections[0].audio == [_audio().audio]
 
 
 @pytest.mark.asyncio
 async def test_cartesia_rejected_api_key_makes_the_service_unusable(monkeypatch):
-    async def fake_websocket_connect(*args, **kwargs):
-        raise _websocket_rejection(401)
-
-    monkeypatch.setattr(
-        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
-    )
-
+    _fake_cartesia(monkeypatch, error=_websocket_rejection(401))
     service = CartesiaSTTService(api_key="wrong-key", sample_rate=16000)
 
-    await service._connect_websocket()
+    await run_test(service, frames_to_send=[])
 
     assert not service.is_usable
 
 
 @pytest.mark.asyncio
 async def test_cartesia_server_error_leaves_the_service_usable(monkeypatch):
-    async def fake_websocket_connect(*args, **kwargs):
-        raise _websocket_rejection(503)
-
-    monkeypatch.setattr(
-        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
-    )
-
+    _fake_cartesia(monkeypatch, error=_websocket_rejection(503))
     service = CartesiaSTTService(api_key="test-key", sample_rate=16000)
 
-    await service._connect_websocket()
+    await run_test(service, frames_to_send=[])
 
     assert service.is_usable
 
 
 @pytest.mark.asyncio
 async def test_cartesia_classifies_the_rejection(monkeypatch):
-    async def fake_websocket_connect(*args, **kwargs):
-        raise _websocket_rejection(401)
-
-    monkeypatch.setattr(
-        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
-    )
-
+    _fake_cartesia(monkeypatch, error=_websocket_rejection(401))
     service = CartesiaSTTService(api_key="wrong-key", sample_rate=16000)
 
-    errors = []
-    service.push_frame = AsyncMock(side_effect=lambda frame, *a, **kw: errors.append(frame))
+    _, up = await run_test(service, frames_to_send=[])
 
-    await service._connect_websocket()
-
+    errors = [frame for frame in up if isinstance(frame, ErrorFrame)]
     assert errors[0].category == ErrorCategory.AUTHENTICATION

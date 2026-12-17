@@ -12,8 +12,13 @@ Options:
     --preview    Show generated configs without writing to file
 """
 
+import ast
 import inspect
+import re
 import sys
+import textwrap
+from enum import Enum
+from functools import cache
 from pathlib import Path
 
 # Add src and imports directories to path
@@ -71,48 +76,295 @@ HARDCODED_SETTINGS = {
     "system_instruction": f'"{DEFAULT_SYSTEM_INSTRUCTION}"',
 }
 
+# Settings a generated bot reads from the environment with the service's own default
+# as the fallback, so the developer sees the value and an unset or empty variable
+# still gets one. A setting whose service has no default is required.
+DEFAULTED_SETTINGS = ("model", "voice", "llm_model")
+
+# `<setting>=os.getenv("<ENV>")` in a generated config.
+_ENV_READ = re.compile(r'\b(?P<field>\w+)=os\.getenv\("(?P<env>\w+)"\)')
+
+_MISSING = object()
+
+
+def _literal_or_module_value(node: ast.expr, module_globals: dict, init_params: dict):
+    """Evaluate a default expression from a service's source, or return _MISSING.
+
+    Handles literals, module-level names and attributes (e.g. ``Model.SMALL.value``),
+    and a constructor parameter passed through (its own default).
+    """
+    try:
+        return ast.literal_eval(node)
+    except ValueError:
+        pass
+    if isinstance(node, ast.Name) and node.id in init_params:
+        default = init_params[node.id].default
+        return _MISSING if default is inspect.Parameter.empty else default
+    try:
+        return eval(compile(ast.Expression(node), "<default>", "eval"), dict(module_globals))
+    except Exception:
+        return _MISSING
+
+
+def _init_trees(service_class):
+    """Yield each ``__init__`` in the MRO as a parsed tree, with its module and parameters."""
+    for klass in service_class.__mro__:
+        init = klass.__dict__.get("__init__")
+        if init is None:
+            continue
+        try:
+            tree = ast.parse(textwrap.dedent(inspect.getsource(init)))
+        except (OSError, TypeError, SyntaxError):
+            continue
+        yield tree, vars(sys.modules[klass.__module__]), dict(inspect.signature(init).parameters)
+
+
+def _default_from_source(service_class, field: str):
+    """The default a service's ``__init__`` gives ``field``, read from its source.
+
+    Reads the first ``Settings(...)`` call in the MRO that sets ``field``. When that
+    value is a parameter that defaults to None, or there is no such call, reads the
+    ``field or <default>`` idiom (e.g. ``voice = voice or "aura-2-helena-en"``).
+    Nothing is built, so no credentials or network are needed. Returns _MISSING when
+    neither is found.
+    """
+    value = _MISSING
+    for tree, module_globals, init_params in _init_trees(service_class):
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "Settings"
+            ):
+                for kw in node.keywords:
+                    if kw.arg == field:
+                        value = _literal_or_module_value(kw.value, module_globals, init_params)
+                        break
+            if value is not _MISSING:
+                break
+        if value is not _MISSING:
+            break
+    if value is not _MISSING and value is not None:
+        return value
+
+    for tree, module_globals, init_params in _init_trees(service_class):
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.BoolOp)
+                and isinstance(node.op, ast.Or)
+                and isinstance(node.values[0], ast.Name)
+                and node.values[0].id == field
+            ):
+                fallback = _literal_or_module_value(node.values[1], module_globals, init_params)
+                if fallback is not _MISSING and fallback is not None:
+                    return fallback
+
+    # Some services build their defaults outside __init__, e.g. in a module-level
+    # `_default_settings()` that calls their settings class by name.
+    settings_class = getattr(service_class, "Settings", None)
+    if settings_class is not None:
+        module = sys.modules[service_class.__module__]
+        try:
+            tree = ast.parse(inspect.getsource(module))
+        except (OSError, TypeError, SyntaxError):
+            return value
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == settings_class.__name__
+            ):
+                for kw in node.keywords:
+                    if kw.arg == field:
+                        found = _literal_or_module_value(kw.value, vars(module), {})
+                        if found is not _MISSING and found is not None:
+                            return found
+    return value
+
+
+def _class_default(klass, field: str):
+    """The default of ``field`` as a constructor parameter or a Pydantic model field."""
+    model_fields = getattr(klass, "model_fields", None)
+    if isinstance(model_fields, dict) and field in model_fields:
+        return model_fields[field].default
+    param = inspect.signature(klass.__init__).parameters.get(field)
+    if param is not None and param.default is not inspect.Parameter.empty:
+        return param.default
+    return _MISSING
+
+
+def resolve_setting_default(service_value: str, field: str) -> str | int | None:
+    """The default for a service setting that a generated bot reads from the environment.
+
+    In order: the registry's ``param_defaults`` (for a service whose default its source
+    doesn't state, e.g. one picked from a table), then, for each class the service
+    lists, the default its ``__init__`` source gives the setting, and the setting's
+    default as a constructor parameter or model field. None when there is no default.
+    """
+    service_meta = get_service_metadata(service_value)
+    if service_meta and service_meta.param_defaults and field in service_meta.param_defaults:
+        return service_meta.param_defaults[field]
+
+    for klass in get_service_classes(service_value):
+        for value in (_default_from_source(klass, field), _class_default(klass, field)):
+            if isinstance(value, Enum):
+                value = value.value
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and value != "":
+                return value
+    return None
+
+
+def apply_setting_defaults(
+    service_value: str, config: str
+) -> tuple[str, dict[str, str | int | None]]:
+    """Give each model and voice read in ``config`` the service's default as its fallback.
+
+    Rewrites ``model=os.getenv("X")`` to ``model=os.getenv("X") or "<default>"``. The
+    ``or`` also covers a variable set to an empty string, which a copied
+    ``.env.example`` leaves behind. A setting with no default is required and reads
+    ``os.environ["X"]``.
+
+    Returns:
+        The rewritten config, and each setting's environment variable mapped to its
+        default, or to None when the service has no default.
+    """
+    settings: dict[str, str | int | None] = {}
+
+    def rewrite(match: re.Match) -> str:
+        field, env = match["field"], match["env"]
+        if field not in DEFAULTED_SETTINGS:
+            return match[0]
+        default = resolve_setting_default(service_value, field)
+        settings[env] = default
+        if default is None:
+            # Required: the service has no default to fall back to.
+            return f'{field}=os.environ["{env}"]'
+        if isinstance(default, int):
+            # The environment holds a string; the setting takes a number.
+            return f'{field}=int(os.getenv("{env}") or {default})'
+        return f'{field}=os.getenv("{env}") or "{default}"'
+
+    return _ENV_READ.sub(rewrite, config), settings
+
+
+@cache
+def _find_class(service_value: str, class_name: str):
+    """The class a config calls by ``class_name``: one of the service's own, or by search."""
+    for klass in get_service_classes(service_value):
+        if klass.__name__ == class_name:
+            return klass
+    import pipecat
+
+    result = find_class_in_directory(Path(pipecat.__file__).parent / "services", class_name)
+    if not result:
+        return None
+    try:
+        return getattr(__import__(result[1], fromlist=[class_name]), class_name)
+    except Exception:
+        return None
+
+
+def _is_required(klass, name: str) -> bool | None:
+    """Whether ``klass`` requires ``name``, as a Pydantic field or constructor parameter.
+
+    None when ``klass`` doesn't take ``name`` by that name (e.g. it passes ``**kwargs``
+    through).
+    """
+    model_fields = getattr(klass, "model_fields", None)
+    if isinstance(model_fields, dict) and name in model_fields:
+        return model_fields[name].is_required()
+    param = inspect.signature(klass.__init__).parameters.get(name)
+    if param is None:
+        return None
+    return param.default is inspect.Parameter.empty
+
+
+def _required_reads(service_value: str, config: str) -> set[tuple[str, str]]:
+    """The ``(argument, ENV)`` pairs in ``config`` whose callee requires the argument.
+
+    Each ``os.getenv("ENV")`` read is checked against the class it is passed to in
+    the config, e.g. ``OneShotInputParams(api_key=...)``, not only the service class.
+    """
+    try:
+        tree = ast.parse(config)
+    except SyntaxError:
+        return set()
+    required = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        class_name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        # Classes only: skip calls such as os.getenv() and the Settings(...) blocks.
+        if not class_name or not class_name[0].isupper() or class_name == "Settings":
+            continue
+        klass = _find_class(service_value, class_name)
+        if klass is None:
+            continue
+        for kw in node.keywords:
+            value = kw.value
+            if (
+                kw.arg
+                and isinstance(value, ast.Call)
+                and ast.unparse(value.func) == "os.getenv"
+                and len(value.args) == 1
+                and isinstance(value.args[0], ast.Constant)
+                and _is_required(klass, kw.arg)
+            ):
+                required.add((kw.arg, value.args[0].value))
+    return required
+
+
+def apply_required_reads(service_value: str, config: str) -> str:
+    """Read each value the service requires with ``os.environ[...]``.
+
+    A required constructor parameter or model field has no other source, such as an
+    SDK that reads its own variable or a cloud credential chain, so a missing variable
+    raises a KeyError that names it. An optional one keeps ``os.getenv()``, which
+    leaves those other sources free to supply the value.
+    """
+    required = _required_reads(service_value, config)
+
+    def rewrite(match: re.Match) -> str:
+        field, env = match["field"], match["env"]
+        if (field, env) not in required:
+            return match[0]
+        return f'{field}=os.environ["{env}"]'
+
+    return _ENV_READ.sub(rewrite, config)
+
+
+@cache
+def get_service_classes(service_value: str) -> tuple:
+    """Import and return each class a service's metadata lists, primary class first."""
+    service_def = get_service_metadata(service_value)
+    if not service_def or not service_def.class_name:
+        return ()
+    class_names = service_def.class_name
+    if not isinstance(class_names, list):
+        class_names = [class_names]
+
+    import pipecat
+
+    pipecat_path = Path(pipecat.__file__).parent
+    classes = []
+    for class_name in class_names:
+        try:
+            result = find_class_in_directory(pipecat_path / "services", class_name)
+            if not result:
+                continue
+            _, module_path = result
+            module = __import__(module_path, fromlist=[class_name])
+            classes.append(getattr(module, class_name))
+        except Exception as e:
+            print(f"  # Warning: Could not import {service_value}: {e}", file=sys.stderr)
+    return tuple(classes)
+
 
 def get_service_class(service_value: str):
-    """Import and return the service class for inspection."""
-    try:
-        # Find the service definition
-        all_services = (
-            ServiceRegistry.STT_SERVICES
-            + ServiceRegistry.LLM_SERVICES
-            + ServiceRegistry.TTS_SERVICES
-            + ServiceRegistry.REALTIME_SERVICES
-            + ServiceRegistry.VIDEO_SERVICES
-        )
-
-        service_def = next((s for s in all_services if s.value == service_value), None)
-        if not service_def:
-            return None
-
-        class_names = service_def.class_name
-        if not class_names:
-            return None
-
-        # Get the first class name (primary service class)
-        class_name = class_names[0] if isinstance(class_names, list) else class_names
-
-        # Import pipecat and find the class
-        import pipecat
-
-        pipecat_path = Path(pipecat.__file__).parent
-        result = find_class_in_directory(pipecat_path / "services", class_name)
-
-        if not result:
-            return None
-
-        file_path, module_path = result
-
-        # Dynamically import the module and get the class
-        module = __import__(module_path, fromlist=[class_name])
-        return getattr(module, class_name)
-
-    except Exception as e:
-        print(f"  # Warning: Could not import {service_value}: {e}", file=sys.stderr)
-        return None
+    """Import and return the service's primary class for inspection."""
+    classes = get_service_classes(service_value)
+    return classes[0] if classes else None
 
 
 def get_service_metadata(service_value: str) -> ServiceDefinition | None:
@@ -203,12 +455,6 @@ def generate_param_code(
     # e.g., gladia_stt, asyncai_tts, inworld_tts, minimax_tts
     if has_default and param.default == "":
         return f'{param_name}=os.getenv("{env_var}", "")'
-
-    # Check for param_defaults (e.g., model or voice defaults for quickstart)
-    if service_meta and service_meta.param_defaults:
-        default_value = service_meta.param_defaults.get(param_name)
-        if default_value is not None:
-            return f'{param_name}=os.getenv("{env_var}", "{default_value}")'
 
     return f'{param_name}=os.getenv("{env_var}")'
 
@@ -324,24 +570,27 @@ def generate_service_config(service_value: str) -> str | None:
                     settings_codes.append(f"{sp}={HARDCODED_SETTINGS[sp]}")
                 else:
                     env_var = get_env_var_name(service_value, sp)
-                    default_value = (
-                        service_meta.param_defaults.get(sp)
-                        if service_meta and service_meta.param_defaults
-                        else None
-                    )
-                    if default_value is not None:
-                        settings_codes.append(f'{sp}=os.getenv("{env_var}", "{default_value}")')
-                    else:
-                        settings_codes.append(f'{sp}=os.getenv("{env_var}")')
+                    settings_codes.append(f'{sp}=os.getenv("{env_var}")')
 
         return _format_with_settings(class_name, direct_codes, settings_codes)
     else:
         return _format_direct(class_name, direct_codes)
 
 
-def generate_all_configs() -> dict[str, str]:
-    """Generate configurations for all services."""
+def generate_all_configs() -> tuple[
+    dict[str, str], dict[str, dict[str, str | int | None]], list[str]
+]:
+    """Generate configurations for all services.
+
+    Returns:
+        The configs keyed by service value; each service's model and voice settings,
+        their environment variables mapped to their defaults (None when the service has
+        none); and the values of services whose config couldn't be generated (e.g.
+        because the service module failed to import).
+    """
     configs = {}
+    setting_defaults: dict[str, dict[str, str | int | None]] = {}
+    failed = []
 
     all_services = [
         ("STT", ServiceRegistry.STT_SERVICES),
@@ -358,19 +607,27 @@ def generate_all_configs() -> dict[str, str]:
 
             # Check if this service has a manual config
             if service_value in MANUAL_SERVICE_CONFIGS:
-                configs[service_value] = MANUAL_SERVICE_CONFIGS[service_value]
-                print(f"  ✓ {service_value} (manual config)", file=sys.stderr)
+                config = MANUAL_SERVICE_CONFIGS[service_value]
+                label = " (manual config)"
+            else:
+                config = generate_service_config(service_value)
+                label = ""
+            if not config:
+                failed.append(service_value)
+                print(f"  ✗ {service_value} (failed)", file=sys.stderr)
                 continue
 
-            # Otherwise, try to auto-generate
-            config = generate_service_config(service_value)
-            if config:
-                configs[service_value] = config
-                print(f"  ✓ {service_value}", file=sys.stderr)
-            else:
-                print(f"  ✗ {service_value} (skipped or failed)", file=sys.stderr)
+            config, settings = apply_setting_defaults(service_value, config)
+            config = apply_required_reads(service_value, config)
+            configs[service_value] = config
+            if settings:
+                setting_defaults[service_value] = settings
+            no_default = [env for env, default in settings.items() if default is None]
+            if no_default:
+                label += f" (no default: {', '.join(no_default)})"
+            print(f"  ✓ {service_value}{label}", file=sys.stderr)
 
-    return configs
+    return configs, setting_defaults, failed
 
 
 def format_config_dict(configs: dict[str, str]) -> str:
@@ -411,6 +668,23 @@ def format_config_dict(configs: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
+def format_setting_defaults(setting_defaults: dict[str, dict[str, str | int | None]]) -> str:
+    """Format each service's model and voice defaults, keyed by environment variable."""
+    lines = [
+        "",
+        "# Each service's model and voice settings: the environment variable a generated",
+        "# bot reads, mapped to the service's default (None when the service has none).",
+        "SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {",
+    ]
+    for service_value, settings in setting_defaults.items():
+        lines.append(f"    {service_value!r}: {{")
+        for env, default in settings.items():
+            lines.append(f"        {env!r}: {default!r},")
+        lines.append("    },")
+    lines.append("}")
+    return "\n".join(lines)
+
+
 def main():
     """Main entry point."""
     import argparse
@@ -424,12 +698,20 @@ def main():
     print("=" * 80, file=sys.stderr)
 
     # Generate configs
-    configs = generate_all_configs()
+    configs, setting_defaults, failed = generate_all_configs()
+    if failed:
+        # Writing the file now would silently drop these services from the CLI.
+        sys.exit(
+            f"\n❌ Could not generate configs for: {', '.join(failed)}\n"
+            "   See the warnings above. A service module that fails to import usually\n"
+            "   means its extra isn't installed: run\n"
+            "   `uv sync --group dev --all-extras --no-extra gstreamer --no-extra local`."
+        )
 
     print(f"\n\n# Generated {len(configs)} service configurations", file=sys.stderr)
 
     # Format as Python code
-    formatted = format_config_dict(configs)
+    formatted = format_config_dict(configs) + "\n" + format_setting_defaults(setting_defaults)
 
     if args.preview:
         print("\n" + "=" * 80)

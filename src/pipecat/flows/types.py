@@ -208,6 +208,11 @@ class NodeConfig(TypedDict, total=False):
             the end user should not see out of it.
         parent: For a node of a subflow, the name of the node that runs the
             subflow. :class:`~pipecat.flows.Flow` sets it.
+        render_placeholders: Whether to fill ``{{ key }}`` placeholders in the
+            node's prompts from ``flow_manager.state`` each time it is entered
+            (default: False). :class:`~pipecat.flows.Flow` sets it on every
+            node it builds. Leave it off for a node whose prompt text includes
+            caller or LLM input, which would otherwise be read as placeholders.
 
     Example::
 
@@ -243,6 +248,7 @@ class NodeConfig(TypedDict, total=False):
     respond_immediately: bool
     metadata: dict[str, Any]
     parent: str
+    render_placeholders: bool
 
 
 class _NoResponse:

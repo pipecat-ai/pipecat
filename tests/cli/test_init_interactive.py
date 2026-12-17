@@ -9,17 +9,40 @@
 When the developer chooses "Scaffold a runnable bot now", init runs the interactive
 questionary wizard (`ask_project_questions`) and the real `scaffold_interactive` +
 `ProjectGenerator`, in-place. These stub only the wizard and the build-method prompt,
-exercising that path end to end without needing a TTY.
+and give init in-memory streams that report themselves as a terminal, exercising that
+path end to end.
 """
 
-from typer.testing import CliRunner
+import io
+import re
+import sys
 
-import pipecat.cli.commands.init as init_mod
+import pytest
+
 import pipecat.cli.scaffold as scaffold_mod
 from pipecat.cli.main import app
 from pipecat.cli.prompts import ProjectConfig
 
-runner = CliRunner()
+
+class _Terminal(io.StringIO):
+    """A text stream that reports itself as a terminal."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def _invoke_in_terminal(monkeypatch, args: list[str]) -> tuple[int, str]:
+    """Run the CLI with a terminal on both ends, so init can prompt.
+
+    Returns the exit code and the output, without its color codes.
+    """
+    out = _Terminal()
+    with monkeypatch.context() as m:
+        m.setattr(sys, "stdin", _Terminal())
+        m.setattr(sys, "stdout", out)
+        with pytest.raises(SystemExit) as exit_info:
+            app(args, prog_name="pipecat")
+    return exit_info.value.code, re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out.getvalue())
 
 
 def _config(name="demo-bot"):
@@ -37,10 +60,8 @@ def _config(name="demo-bot"):
 
 
 def _force_scaffold_choice(monkeypatch):
-    """Force interactive init and make the build-method prompt return 'scaffold'."""
+    """Make the build-method prompt return 'scaffold'."""
     import questionary
-
-    monkeypatch.setattr(init_mod, "_is_interactive", lambda: True)
 
     class _Q:
         def ask(self):
@@ -62,8 +83,8 @@ def test_interactive_scaffold_in_place_uses_derived_name(tmp_path, monkeypatch):
     _force_scaffold_choice(monkeypatch)
 
     target = tmp_path / "my-bot"
-    result = runner.invoke(app, ["init", str(target)])
-    assert result.exit_code == 0, result.output
+    code, output = _invoke_in_terminal(monkeypatch, ["init", str(target)])
+    assert code == 0, output
     assert captured["default_name"] == "my-bot"
     assert (target / "server" / "bot.py").exists()
     assert not (target / "my-bot").exists()

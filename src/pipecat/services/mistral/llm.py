@@ -7,7 +7,7 @@
 """Mistral LLM service implementation using OpenAI-compatible interface."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from loguru import logger
 
@@ -16,13 +16,21 @@ from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationPar
 from pipecat.frames.frames import FunctionCallFromLLM
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 
 @dataclass
 class MistralLLMSettings(BaseOpenAILLMService.Settings):
-    """Settings for MistralLLMService."""
+    """Settings for MistralLLMService.
 
-    pass
+    Parameters:
+        prompt_cache_key: Key grouping the requests of one conversation, so
+            each turn reuses the prompt cache the earlier turns filled. Mistral
+            bills cached prompt tokens at a reduced rate. Use a fresh value per
+            conversation and never share one between conversations.
+    """
+
+    prompt_cache_key: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class MistralLLMService(OpenAILLMService):
@@ -67,7 +75,7 @@ class MistralLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(model="mistral-small-latest")
+        default_settings = self.Settings(model="mistral-small-latest", prompt_cache_key=None)
 
         # 2. Apply direct init arg overrides (deprecated)
         if model is not None:
@@ -158,9 +166,9 @@ class MistralLLMService(OpenAILLMService):
     def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
         """Build parameters for Mistral chat completion request.
 
-        Handles Mistral-specific parameter mapping (``random_seed`` in place
-        of ``seed``). Message-shape fixups required by Mistral are applied
-        by :class:`MistralLLMAdapter` upstream.
+        Handles Mistral's own parameters: ``random_seed`` in place of ``seed``,
+        and ``prompt_cache_key``. Message-shape fixups required by Mistral are
+        applied by :class:`MistralLLMAdapter` upstream.
         """
         params = {
             "model": self._settings.model,
@@ -179,6 +187,8 @@ class MistralLLMService(OpenAILLMService):
         # such keyword argument, so it travels in extra_body.
         if isinstance(self._settings.seed, int):
             self._merge_extra_body(params, {"random_seed": self._settings.seed})
+
+        self._merge_extra_body(params, {"prompt_cache_key": self._settings.prompt_cache_key})
 
         # Add any extra parameters
         params.update(self._settings.extra)

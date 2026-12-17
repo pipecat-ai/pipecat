@@ -9,12 +9,11 @@
 
 import asyncio
 import base64
-import contextlib
 import io
 import wave
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -23,7 +22,11 @@ from openai import BadRequestError
 
 from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
 from pipecat.frames.frames import (
+    AudioRawFrame,
     CancelFrame,
+    EndFrame,
+    ErrorFrame,
+    Frame,
     InputAudioRawFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -34,6 +37,7 @@ from pipecat.frames.frames import (
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
     LLMThoughtTextFrame,
+    StartFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -43,21 +47,135 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.nvidia.omni.llm import (
+    DEFAULT_AUDIO_RESPONSE_INSTRUCTION,
     NvidiaOmniLLMService,
-    _audio_part,
-    _TranscriptResponseExtractor,
 )
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.http import TIMEOUT_EXCEPTIONS
+from tests.frame_processor_helpers import frame_processor_setup
+
+# 16 kHz mono 16-bit audio, as the frames these tests send.
+BYTES_PER_SECOND = 32000
 
 
-def _service(*, audio_input: bool = True, **settings) -> NvidiaOmniLLMService:
-    return NvidiaOmniLLMService(
-        base_url="http://localhost:8000/v1",
-        audio_input=audio_input,
-        settings=NvidiaOmniLLMService.Settings(**settings) if settings else None,
+def _chunk(content=None, *, tool_calls=None, reasoning_content=None):
+    delta = SimpleNamespace(
+        content=content, tool_calls=tool_calls, reasoning_content=reasoning_content
     )
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=None, model=None)
+
+
+async def _stream(*chunks):
+    for chunk in chunks:
+        yield chunk
+
+
+class _FakeStream:
+    """A completion stream of a list of chunks, or of an async iterator of them."""
+
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    def __aiter__(self):
+        if isinstance(self._chunks, list):
+            return _stream(*self._chunks)
+        return self._chunks
+
+    async def close(self):
+        pass
+
+
+class _FakeClient:
+    """An OpenAI client recording each request, whose replies the test can hold.
+
+    While ``hold`` is set, a streamed reply waits for the test to release it
+    before streaming its chunks, after streaming ``lead`` if the test set it
+    for that request. A reply that reaches that wait is recorded in ``held``,
+    one cancelled there in ``cancelled``, and one that streams its whole reply
+    in ``completed``. ``errors`` are raised by the next requests, in order.
+    """
+
+    def __init__(self, *, hold: bool = False, create: Callable[..., Awaitable] | None = None):
+        self.hold = hold
+        self.lead: list = []
+        self.errors: list[Exception] = []
+        self.on_request: Callable[[], Awaitable[None]] | None = None
+        self.requests: list[dict] = []
+        self.held: list[int] = []
+        self.cancelled: list[int] = []
+        self.completed: list[int] = []
+        self._releases: list[asyncio.Event] = []
+        self._replies: list[list] = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=create or self._create))
+
+    async def close(self):
+        pass
+
+    def release(self, index: int, *chunks):
+        """Let a held reply stream ``chunks``, or a plain answer without them."""
+        if chunks:
+            self._replies[index] = list(chunks)
+        self._releases[index].set()
+
+    def release_all(self):
+        self.hold = False
+        for release in self._releases:
+            release.set()
+
+    async def wait_for(self, count: int):
+        async with asyncio.timeout(2.0):
+            while len(self.requests) < count:
+                await asyncio.sleep(0.005)
+
+    async def _create(self, **kwargs):
+        index = len(self.requests)
+        self.requests.append(kwargs)
+        release = asyncio.Event()
+        if not self.hold:
+            release.set()
+        self._releases.append(release)
+        self._replies.append([_chunk("ok")])
+        if self.on_request:
+            await self.on_request()
+        if self.errors:
+            raise self.errors.pop(0)
+        if not kwargs.get("stream"):
+            message = SimpleNamespace(content="ok")
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        lead, self.lead = self.lead, []
+        return _FakeStream(self._reply(index, lead, release))
+
+    async def _reply(self, index: int, lead: list, release: asyncio.Event):
+        for chunk in lead:
+            yield chunk
+        self.held.append(index)
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            self.cancelled.append(index)
+            raise
+        for chunk in self._replies[index]:
+            yield chunk
+        self.completed.append(index)
+
+
+def _service(
+    *, audio_input: bool = True, client=None, context=None, **settings
+) -> NvidiaOmniLLMService:
+    with patch.object(NvidiaOmniLLMService, "create_client", return_value=client or _FakeClient()):
+        return NvidiaOmniLLMService(
+            base_url="http://localhost:8000/v1",
+            audio_input=audio_input,
+            context=context,
+            settings=NvidiaOmniLLMService.Settings(**settings) if settings else None,
+        )
+
+
+def _bad_request() -> BadRequestError:
+    response = httpx.Response(400, request=httpx.Request("POST", "http://localhost:8000/v1"))
+    return BadRequestError("bad file", response=response, body=None)
 
 
 def _tool_messages(content="sunny", tool_call_id="call_1"):
@@ -77,699 +195,710 @@ def _tool_messages(content="sunny", tool_call_id="call_1"):
     ]
 
 
-def _chunk(content=None, *, tool_calls=None, reasoning_content=None):
-    delta = SimpleNamespace(
-        content=content, tool_calls=tool_calls, reasoning_content=reasoning_content
-    )
-    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=None, model=None)
+class _Omni:
+    """A started service driven frame by frame, recording what it pushes."""
 
+    def __init__(self, service: NvidiaOmniLLMService, client: _FakeClient):
+        self.service = service
+        self.client = client
+        self.pushed: list[tuple[Frame, FrameDirection]] = []
 
-async def _stream(*chunks):
-    for chunk in chunks:
-        yield chunk
+        async def capture(frame, direction=FrameDirection.DOWNSTREAM):
+            self.pushed.append((frame, direction))
 
+        service.push_frame = capture
 
-class _Turns:
-    """Replaces the service's turn runner with turns the test releases by hand."""
+    async def send(self, *frames: Frame):
+        for frame in frames:
+            await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
 
-    def __init__(self, service: NvidiaOmniLLMService):
-        self.started: list[dict] = []
-        self.cancelled: list[int] = []
-        self.completed: list[int] = []
-        self.on_start: Callable[[], Awaitable[None]] | None = None
-        self._releases: list[asyncio.Event] = []
+    async def settle(self):
+        """Release every reply and end the service once its turns finish."""
+        self.client.release_all()
+        await self.send(EndFrame())
 
-        async def run_turn(context, **kwargs):
-            index = len(self.started)
-            release = asyncio.Event()
-            self.started.append({"context": context, **kwargs})
-            self._releases.append(release)
-            if self.on_start:
-                await self.on_start()
-            try:
-                await release.wait()
-                self.completed.append(index)
-            except asyncio.CancelledError:
-                self.cancelled.append(index)
-                raise
+    def frames(self, *types: type, direction=FrameDirection.DOWNSTREAM) -> list:
+        return [f for f, d in self.pushed if d == direction and isinstance(f, types)]
 
-        async def cancel_task(task, timeout=None):
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+    def spoken(self) -> str:
+        return "".join(f.text for f in self.frames(LLMTextFrame))
 
-        service._run_turn = run_turn
-        service.create_task = lambda coro, name=None: asyncio.create_task(coro, name=name)
-        service.cancel_task = cancel_task
-        service.stop_all_metrics = AsyncMock()
+    def transcripts(self) -> list[str]:
+        return [f.text for f in self.frames(TranscriptionFrame, direction=FrameDirection.UPSTREAM)]
 
-    def release(self, index: int):
-        self._releases[index].set()
+    async def wait_until(self, predicate: Callable[[], bool]):
+        async with asyncio.timeout(2.0):
+            while not predicate():
+                await asyncio.sleep(0.005)
 
-    async def wait_for(self, count: int):
-        for _ in range(200):
-            if len(self.started) >= count:
-                return
-            await asyncio.sleep(0.005)
-        raise AssertionError(f"expected {count} turns, got {len(self.started)}")
-
-
-def _fill_audio(service: NvidiaOmniLLMService, seconds: float = 1.0):
-    service._audio_buffer = [b"\x00" * int(service._bytes_per_second() * seconds)]
+    async def wait_for_responses(self, count: int):
+        await self.wait_until(lambda: len(self.frames(LLMFullResponseEndFrame)) >= count)
 
 
 @pytest_asyncio.fixture
-async def omni():
-    service = _service()
-    turns = _Turns(service)
-    yield service, turns
-    for index in range(len(turns.started)):
-        turns.release(index)
-    await service._cancel_turns()
-
-
-@pytest.mark.asyncio
-async def test_speech_between_user_turn_frames_starts_an_audio_turn(omni):
-    service, turns = omni
-    service.push_frame = AsyncMock()
-    audio = b"\x00" * service._bytes_per_second()
-
-    await service.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-    await service.process_frame(
-        InputAudioRawFrame(audio=audio, sample_rate=16000, num_channels=1),
-        FrameDirection.DOWNSTREAM,
-    )
-    await service.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-
-    await turns.wait_for(1)
-    assert turns.started[0]["expect_transcript"] is True
-    assert turns.started[0]["turn_parts"][0]["type"] == "input_audio"
-
-
-async def _assert_queued_behind_the_first_turn(turns: _Turns):
-    await asyncio.sleep(0.01)
-    assert len(turns.started) == 1
-    assert turns.cancelled == []
-
-    turns.release(0)
-    await turns.wait_for(2)
-    assert turns.completed == [0]
-
-
-@pytest.mark.asyncio
-async def test_audio_turn_waits_for_the_turn_in_progress(omni):
-    service, turns = omni
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-
-    _fill_audio(service)
-    await service._start_audio_turn()
-
-    await _assert_queued_behind_the_first_turn(turns)
-
-
-@pytest.mark.asyncio
-async def test_text_turn_waits_for_the_turn_in_progress(omni):
-    service, turns = omni
-    context = LLMContext([{"role": "user", "content": "hi"}])
-    await service._start_text_turn(context, force=True)
-    await turns.wait_for(1)
-
-    await service._start_text_turn(context, force=True)
-
-    await _assert_queued_behind_the_first_turn(turns)
-
-
-@pytest.mark.asyncio
-async def test_context_frame_during_an_audio_turn_is_answered_after_it(omni):
-    service, turns = omni
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-
-    await service._start_text_turn(
-        LLMContext([{"role": "developer", "content": "Mention the opening hours."}])
-    )
-
-    await _assert_queued_behind_the_first_turn(turns)
-
-
-@pytest.mark.asyncio
-async def test_interruption_cancels_every_queued_turn(omni):
-    service, turns = omni
-    service.push_frame = AsyncMock()
-    await service._start_text_turn(LLMContext([{"role": "user", "content": "hi"}]), force=True)
-    await turns.wait_for(1)
-    await service._start_text_turn(LLMContext(_tool_messages()))
-
-    await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-    await asyncio.sleep(0.01)
-
-    assert turns.cancelled == [0]
-    assert len(turns.started) == 1
-
-
-@pytest.mark.asyncio
-async def test_failed_turn_does_not_block_the_queue(omni):
-    service, turns = omni
-    failing = asyncio.get_running_loop().create_future()
-    failing.set_exception(RuntimeError("boom"))
-    service._turn_tasks = [failing]
-
-    await service._start_text_turn(LLMContext([{"role": "user", "content": "hi"}]), force=True)
-    await turns.wait_for(1)
-
-
-@pytest.mark.asyncio
-async def test_short_utterance_is_ignored(omni):
-    service, turns = omni
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-
-    _fill_audio(service, seconds=0.05)
-    await service._start_audio_turn()
-    await asyncio.sleep(0.01)
-
-    assert len(turns.started) == 1
-    assert turns.cancelled == []
-
-
-@pytest.mark.asyncio
-async def test_utterance_before_any_context_is_answered_without_history(omni):
-    service, turns = omni
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-
-    assert turns.started[0]["context"].get_messages() == []
-
-
-@pytest.mark.asyncio
-async def test_typed_user_turn_is_completed_with_audio_input(omni):
-    service, turns = omni
-    await service._start_text_turn(LLMContext([{"role": "user", "content": "hi"}]))
-    await turns.wait_for(1)
-
-
-@pytest.mark.asyncio
-async def test_tool_result_is_completed_once_across_context_frames(omni):
-    service, turns = omni
-    context = LLMContext(_tool_messages())
-    await service._start_text_turn(context)
-    await turns.wait_for(1)
-    turns.release(0)
-
-    await service._start_text_turn(context)
-    await asyncio.sleep(0.01)
-
-    assert len(turns.started) == 1
-
-
-@pytest.mark.asyncio
-async def test_follow_up_waits_for_a_running_tool(omni):
-    service, turns = omni
-    await service._start_text_turn(LLMContext(_tool_messages(content="IN_PROGRESS")))
-    assert not service._turn_tasks
-
-    await service._start_text_turn(LLMContext(_tool_messages()))
-    await turns.wait_for(1)
-
-
-@pytest.mark.asyncio
-async def test_async_tool_result_replacing_its_started_message_is_completed(omni):
-    service, turns = omni
-    await service._start_text_turn(LLMContext(_tool_messages(content="started")))
-    await turns.wait_for(1)
-    turns.release(0)
-
-    await service._start_text_turn(LLMContext(_tool_messages(content="sunny")))
-    await turns.wait_for(2)
-
-
-@pytest.mark.asyncio
-async def test_developer_instruction_is_completed_with_audio_input(omni):
-    service, turns = omni
-    context = LLMContext([{"role": "developer", "content": "Introduce yourself."}])
-    await service._start_text_turn(context)
-    await turns.wait_for(1)
-
-
-@pytest.mark.asyncio
-async def test_answered_context_is_not_completed(omni):
-    service, _ = omni
-    context = LLMContext(
-        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
-    )
-    await service._start_text_turn(context)
-    assert not service._turn_tasks
-
-
-async def _report_transcript(service: NvidiaOmniLLMService, transcript: str):
-    service.push_frame = AsyncMock()
-    await service._emit_user_transcript(transcript)
-
-
-@pytest.mark.asyncio
-async def test_context_frame_recording_a_spoken_turn_is_not_answered_again(omni):
-    service, _ = omni
-    await _report_transcript(service, "where is the tower?")
-    await service._start_text_turn(LLMContext([{"role": "user", "content": "where is the tower?"}]))
-    assert not service._turn_tasks
-
-
-@pytest.mark.asyncio
-async def test_later_frame_repeating_the_spoken_turn_is_answered(omni):
-    service, turns = omni
-    await _report_transcript(service, "where is the tower?")
-    context = LLMContext([{"role": "user", "content": "where is the tower?"}])
-    await service._start_text_turn(context)
-
-    await service._start_text_turn(context)
-    await turns.wait_for(1)
-
-
-@pytest.mark.asyncio
-async def test_developer_message_after_a_spoken_turn_is_answered(omni):
-    service, turns = omni
-    await _report_transcript(service, "where is the tower?")
-    context = LLMContext(
-        [
-            {"role": "user", "content": "where is the tower?"},
-            {"role": "developer", "content": "Mention the opening hours."},
-        ]
-    )
-    await service._start_text_turn(context)
-    await turns.wait_for(1)
-
-
-@pytest.mark.asyncio
-async def test_late_spoken_turn_frame_and_tool_result_frame_complete_the_result_once(omni):
-    service, turns = omni
-    await _report_transcript(service, "weather?")
-    context = LLMContext(_tool_messages())
-    await service._start_text_turn(context)
-    await turns.wait_for(1)
-    turns.release(0)
-
-    await service._start_text_turn(context)
-    await asyncio.sleep(0.01)
-
-    assert len(turns.started) == 1
-
-
-@pytest.mark.asyncio
-async def test_tool_follow_up_carries_a_spoken_turn_missing_from_the_context(omni):
-    service, turns = omni
-    service._last_transcript = "what is the weather?"
-    await service._start_text_turn(LLMContext(_tool_messages()[1:]))
-    await turns.wait_for(1)
-
-    assert turns.started[0]["turn_parts"] == [{"type": "text", "text": "what is the weather?"}]
-
-
-@pytest.mark.asyncio
-async def test_tool_follow_up_waits_for_the_turn_that_requested_it(omni):
-    service, turns = omni
-    await service._start_text_turn(LLMContext([{"role": "user", "content": "hi"}]), force=True)
-    await turns.wait_for(1)
-
-    await service._start_text_turn(LLMContext(_tool_messages()))
-    await asyncio.sleep(0.01)
-    assert len(turns.started) == 1
-    assert turns.cancelled == []
-
-    turns.release(0)
-    await turns.wait_for(2)
-    assert turns.completed == [0]
-
-
-@pytest.mark.asyncio
-async def test_interruption_cancels_the_turn_and_drops_buffered_audio(omni):
-    service, turns = omni
-    service.push_frame = AsyncMock()
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-    service._pre_speech_buffer = [b"\x00" * 320]
-
-    await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-
-    assert turns.cancelled == [0]
-    assert not service._turn_tasks
-    assert service._pre_speech_buffer == []
-    service.stop_all_metrics.assert_awaited()
-
-
-async def _speak(service: NvidiaOmniLLMService, *, start_turn: bool = True, seconds: float = 1.0):
-    frames = [VADUserStartedSpeakingFrame()]
+async def start_omni():
+    started: list[_Omni] = []
+
+    async def start(*, hold: bool = True, **kwargs) -> _Omni:
+        client = _FakeClient(hold=hold)
+        service = _service(client=client, **kwargs)
+        omni = _Omni(service, client)
+        await service.setup(frame_processor_setup(TaskManager()))
+        await omni.send(StartFrame())
+        omni.pushed.clear()
+        started.append(omni)
+        return omni
+
+    yield start
+    for omni in started:
+        omni.client.release_all()
+        await omni.service.cleanup()
+
+
+def _utterance(audio: bytes, *, start_turn: bool = True, interrupt: bool = False) -> list[Frame]:
+    """The frames of one utterance, as the user aggregator and VAD send them."""
+    frames: list[Frame] = [VADUserStartedSpeakingFrame()]
     if start_turn:
         frames.append(UserStartedSpeakingFrame())
-    audio = b"\x00" * int(service._bytes_per_second() * seconds)
+    if interrupt:
+        frames.append(InterruptionFrame())
     frames += [
         InputAudioRawFrame(audio=audio, sample_rate=16000, num_channels=1),
         VADUserStoppedSpeakingFrame(),
     ]
     if start_turn:
         frames.append(UserStoppedSpeakingFrame())
-    for frame in frames:
-        await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+    return frames
 
 
-async def _speak_over_the_bot(service: NvidiaOmniLLMService, audio: bytes):
-    for frame in [
-        VADUserStartedSpeakingFrame(),
-        UserStartedSpeakingFrame(),
-        InterruptionFrame(),
-        InputAudioRawFrame(audio=audio, sample_rate=16000, num_channels=1),
-        VADUserStoppedSpeakingFrame(),
-        UserStoppedSpeakingFrame(),
-    ]:
-        await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+async def _speak(omni: _Omni, audio: bytes | None = None, *, start_turn: bool = True):
+    await omni.send(*_utterance(audio or b"\x00" * BYTES_PER_SECOND, start_turn=start_turn))
 
 
-def _sent_audio(turn: dict) -> bytes:
-    wav = base64.b64decode(turn["turn_parts"][0]["input_audio"]["data"])
+async def _speak_over_the_bot(omni: _Omni, audio: bytes):
+    await omni.send(*_utterance(audio, interrupt=True))
+
+
+async def _answer_speech(omni: _Omni, transcript: str):
+    """Speak, and have Omni transcribe the speech and answer it."""
+    index = len(omni.client.requests)
+    responses = len(omni.frames(LLMFullResponseEndFrame))
+    await _speak(omni)
+    await omni.client.wait_for(index + 1)
+    omni.client.release(
+        index,
+        _chunk(f"<transcript>{transcript}</transcript>"),
+        _chunk("<response>ok</response>"),
+    )
+    await omni.wait_for_responses(responses + 1)
+
+
+def _turn_message(request: dict) -> dict:
+    """The user message a turn adds to its request."""
+    return request["messages"][-1]
+
+
+def _sent_audio(request: dict) -> bytes:
+    url = _turn_message(request)["content"][0]["audio_url"]["url"]
+    wav = base64.b64decode(url.removeprefix("data:audio/wav;base64,"))
     with wave.open(io.BytesIO(wav)) as reader:
         return reader.readframes(reader.getnframes())
 
 
-@pytest.mark.asyncio
-async def test_speech_interrupted_before_its_transcript_is_answered_with_the_next_utterance(omni):
-    service, turns = omni
-    service.push_frame = AsyncMock()
-    first = b"\x01" * service._bytes_per_second()
-    second = b"\x02" * service._bytes_per_second()
-    service._audio_buffer = [first]
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-
-    await _speak_over_the_bot(service, second)
-    await turns.wait_for(2)
-
-    assert turns.cancelled == [0]
-    assert _sent_audio(turns.started[1]) == first + second
-
-
-@pytest.mark.asyncio
-async def test_transcribed_speech_is_not_answered_again_after_an_interruption(omni):
-    service, turns = omni
-    turns.on_start = lambda: _report_transcript(service, "What's the weather?")
-    second = b"\x02" * service._bytes_per_second()
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-
-    await _speak_over_the_bot(service, second)
-    await turns.wait_for(2)
-
-    assert _sent_audio(turns.started[1]) == second
-
-
-@pytest.mark.asyncio
-async def test_speech_of_a_finished_turn_is_not_answered_again(omni):
-    service, turns = omni
-    service.push_frame = AsyncMock()
-    second = b"\x02" * service._bytes_per_second()
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-    turns.release(0)
+async def _assert_queued_behind_the_first_turn(client: _FakeClient):
     await asyncio.sleep(0.01)
+    assert len(client.requests) == 1
+    assert client.cancelled == []
 
-    await _speak_over_the_bot(service, second)
-    await turns.wait_for(2)
-
-    assert _sent_audio(turns.started[1]) == second
-
-
-@pytest.mark.asyncio
-async def test_speech_without_an_interruption_lets_the_reply_finish(omni):
-    service, turns = omni
-    service.push_frame = AsyncMock()
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
-
-    await _speak(service)
-
-    await _assert_queued_behind_the_first_turn(turns)
+    client.release(0)
+    await client.wait_for(2)
+    assert client.completed == [0]
 
 
 @pytest.mark.asyncio
-async def test_speech_that_starts_no_user_turn_is_dropped(omni):
-    service, turns = omni
-    service.push_frame = AsyncMock()
-    await _speak(service, start_turn=False, seconds=2.0)
-    await service.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-    assert not service._turn_tasks
+async def test_speech_between_user_turn_frames_starts_an_audio_turn(start_omni):
+    omni = await start_omni()
 
-    await _speak(service)
-    await turns.wait_for(1)
+    await _speak(omni)
 
-    sent_audio = base64.b64decode(turns.started[0]["turn_parts"][0]["input_audio"]["data"])
-    assert len(sent_audio) < 2 * service._bytes_per_second()
+    await omni.client.wait_for(1)
+    content = _turn_message(omni.client.requests[0])["content"]
+    assert content[0]["type"] == "audio_url"
+    assert content[1] == {"type": "text", "text": DEFAULT_AUDIO_RESPONSE_INSTRUCTION}
 
 
 @pytest.mark.asyncio
-async def test_pre_speech_buffer_keeps_only_the_most_recent_audio(omni):
-    service, _ = omni
-    chunk = b"\x00" * (service._bytes_per_second() // 10)
-    for _ in range(10):
-        service._handle_input_audio(
-            InputAudioRawFrame(audio=chunk, sample_rate=16000, num_channels=1)
+async def test_audio_turn_waits_for_the_turn_in_progress(start_omni):
+    omni = await start_omni()
+    await _speak(omni)
+    await omni.client.wait_for(1)
+
+    await _speak(omni)
+
+    await _assert_queued_behind_the_first_turn(omni.client)
+
+
+@pytest.mark.asyncio
+async def test_text_turn_waits_for_the_turn_in_progress(start_omni):
+    omni = await start_omni(context=LLMContext([{"role": "user", "content": "hi"}]))
+    await omni.send(LLMRunFrame())
+    await omni.client.wait_for(1)
+
+    await omni.send(LLMRunFrame())
+
+    await _assert_queued_behind_the_first_turn(omni.client)
+
+
+@pytest.mark.asyncio
+async def test_context_frame_during_an_audio_turn_is_answered_after_it(start_omni):
+    omni = await start_omni()
+    await _speak(omni)
+    await omni.client.wait_for(1)
+
+    await omni.send(
+        LLMContextFrame(
+            LLMContext([{"role": "developer", "content": "Mention the opening hours."}])
         )
+    )
 
-    retained = sum(len(c) for c in service._pre_speech_buffer)
-    assert retained <= service._bytes_per_second() * service._settings.pre_speech_buffer_secs
-    assert retained > 0
+    await _assert_queued_behind_the_first_turn(omni.client)
 
 
 @pytest.mark.asyncio
-async def test_run_frame_completes_an_answered_context(omni):
-    service, turns = omni
-    service._context = LLMContext(
+async def test_interruption_cancels_every_queued_turn(start_omni):
+    omni = await start_omni(context=LLMContext([{"role": "user", "content": "hi"}]))
+    await omni.send(LLMRunFrame())
+    await omni.client.wait_for(1)
+    await omni.send(LLMContextFrame(LLMContext(_tool_messages())))
+
+    await omni.send(InterruptionFrame())
+    await omni.settle()
+
+    assert omni.client.cancelled == [0]
+    assert len(omni.client.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_turn_does_not_block_the_queue(start_omni):
+    omni = await start_omni(context=LLMContext([{"role": "user", "content": "hi"}]))
+    omni.client.errors.append(_bad_request())
+    await omni.send(LLMRunFrame())
+    await omni.client.wait_for(1)
+
+    await omni.send(LLMRunFrame())
+
+    await omni.client.wait_for(2)
+
+
+@pytest.mark.asyncio
+async def test_short_utterance_is_ignored(start_omni):
+    omni = await start_omni()
+    await _speak(omni)
+    await omni.client.wait_for(1)
+
+    await _speak(omni, b"\x00" * (BYTES_PER_SECOND // 20))
+    await omni.settle()
+
+    assert len(omni.client.requests) == 1
+    assert omni.client.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_utterance_before_any_context_is_answered_without_history(start_omni):
+    omni = await start_omni()
+    await _speak(omni)
+    await omni.client.wait_for(1)
+
+    assert omni.client.requests[0]["messages"] == [_turn_message(omni.client.requests[0])]
+
+
+@pytest.mark.asyncio
+async def test_typed_user_turn_is_completed_with_audio_input(start_omni):
+    omni = await start_omni()
+    await omni.send(LLMContextFrame(LLMContext([{"role": "user", "content": "hi"}])))
+    await omni.client.wait_for(1)
+
+
+@pytest.mark.asyncio
+async def test_tool_result_is_completed_once_across_context_frames(start_omni):
+    omni = await start_omni()
+    context = LLMContext(_tool_messages())
+    await omni.send(LLMContextFrame(context))
+    await omni.client.wait_for(1)
+    omni.client.release(0)
+
+    await omni.send(LLMContextFrame(context))
+    await omni.settle()
+
+    assert len(omni.client.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_follow_up_waits_for_a_running_tool(start_omni):
+    omni = await start_omni()
+    running = _tool_messages(content="IN_PROGRESS", tool_call_id="call_2")[2]
+    await omni.send(LLMContextFrame(LLMContext([*_tool_messages(), running])))
+    await omni.send(
+        LLMContextFrame(LLMContext([*_tool_messages(), {**running, "content": "rain"}]))
+    )
+    await omni.settle()
+
+    assert len(omni.client.requests) == 1
+    assert omni.client.requests[0]["messages"][-1]["content"] == "rain"
+
+
+@pytest.mark.asyncio
+async def test_async_tool_result_replacing_its_started_message_is_completed(start_omni):
+    omni = await start_omni()
+    await omni.send(LLMContextFrame(LLMContext(_tool_messages(content="started"))))
+    await omni.client.wait_for(1)
+    omni.client.release(0)
+
+    await omni.send(LLMContextFrame(LLMContext(_tool_messages(content="sunny"))))
+    await omni.client.wait_for(2)
+
+
+@pytest.mark.asyncio
+async def test_developer_instruction_is_completed_with_audio_input(start_omni):
+    omni = await start_omni()
+    context = LLMContext([{"role": "developer", "content": "Introduce yourself."}])
+    await omni.send(LLMContextFrame(context))
+    await omni.client.wait_for(1)
+
+
+@pytest.mark.asyncio
+async def test_answered_context_is_not_completed(start_omni):
+    omni = await start_omni()
+    context = LLMContext(
         [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
     )
-    await service.process_frame(LLMRunFrame(), FrameDirection.DOWNSTREAM)
-    await turns.wait_for(1)
+    await omni.send(LLMContextFrame(context))
+    await omni.settle()
+
+    assert omni.client.requests == []
 
 
 @pytest.mark.asyncio
-async def test_completion_before_any_context_is_ignored(omni):
-    service, _ = omni
-    await service._start_text_turn(None, force=True)
-    assert not service._turn_tasks
+async def test_context_frame_recording_a_spoken_turn_is_not_answered_again(start_omni):
+    omni = await start_omni()
+    await _answer_speech(omni, "where is the tower?")
+
+    await omni.send(
+        LLMContextFrame(LLMContext([{"role": "user", "content": "where is the tower?"}]))
+    )
+    await omni.settle()
+
+    assert len(omni.client.requests) == 1
 
 
 @pytest.mark.asyncio
-async def test_context_without_a_user_turn_is_not_completed(omni):
-    service, _ = omni
+async def test_later_frame_repeating_the_spoken_turn_is_answered(start_omni):
+    omni = await start_omni()
+    await _answer_speech(omni, "where is the tower?")
+    context = LLMContext([{"role": "user", "content": "where is the tower?"}])
+    await omni.send(LLMContextFrame(context))
+
+    await omni.send(LLMContextFrame(context))
+    await omni.client.wait_for(2)
+
+
+@pytest.mark.asyncio
+async def test_developer_message_after_a_spoken_turn_is_answered(start_omni):
+    omni = await start_omni()
+    await _answer_speech(omni, "where is the tower?")
+    context = LLMContext(
+        [
+            {"role": "user", "content": "where is the tower?"},
+            {"role": "developer", "content": "Mention the opening hours."},
+        ]
+    )
+    await omni.send(LLMContextFrame(context))
+    await omni.client.wait_for(2)
+
+
+@pytest.mark.asyncio
+async def test_late_spoken_turn_frame_and_tool_result_frame_complete_the_result_once(start_omni):
+    omni = await start_omni()
+    await _answer_speech(omni, "weather?")
+    context = LLMContext(_tool_messages())
+    await omni.send(LLMContextFrame(context))
+    await omni.client.wait_for(2)
+    omni.client.release(1)
+
+    await omni.send(LLMContextFrame(context))
+    await omni.settle()
+
+    assert len(omni.client.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_tool_follow_up_carries_a_spoken_turn_missing_from_the_context(start_omni):
+    omni = await start_omni()
+    await _answer_speech(omni, "what is the weather?")
+
+    await omni.send(LLMContextFrame(LLMContext(_tool_messages()[1:])))
+    await omni.client.wait_for(2)
+
+    assert _turn_message(omni.client.requests[1]) == {
+        "role": "user",
+        "content": [{"type": "text", "text": "what is the weather?"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_tool_follow_up_waits_for_the_turn_that_requested_it(start_omni):
+    omni = await start_omni(context=LLMContext([{"role": "user", "content": "hi"}]))
+    await omni.send(LLMRunFrame())
+    await omni.client.wait_for(1)
+
+    await omni.send(LLMContextFrame(LLMContext(_tool_messages())))
+
+    await _assert_queued_behind_the_first_turn(omni.client)
+
+
+@pytest.mark.asyncio
+async def test_interruption_cancels_the_turn_and_drops_buffered_audio(start_omni):
+    omni = await start_omni()
+    stop_all_metrics = AsyncMock(wraps=omni.service.stop_all_metrics)
+    omni.service.stop_all_metrics = stop_all_metrics
+    await _speak(omni)
+    await omni.client.wait_for(1)
+    await omni.send(InputAudioRawFrame(audio=b"\x01" * 320, sample_rate=16000, num_channels=1))
+
+    await omni.send(InterruptionFrame())
+
+    assert omni.client.cancelled == [0]
+    stop_all_metrics.assert_awaited()
+    second = b"\x02" * BYTES_PER_SECOND
+    await _speak(omni, second)
+    await omni.client.wait_for(2)
+    assert _sent_audio(omni.client.requests[1]) == second
+
+
+@pytest.mark.asyncio
+async def test_speech_interrupted_before_its_transcript_is_answered_with_the_next_utterance(
+    start_omni,
+):
+    omni = await start_omni()
+    first = b"\x01" * BYTES_PER_SECOND
+    second = b"\x02" * BYTES_PER_SECOND
+    await _speak(omni, first)
+    await omni.client.wait_for(1)
+
+    await _speak_over_the_bot(omni, second)
+    await omni.client.wait_for(2)
+
+    assert omni.client.cancelled == [0]
+    assert _sent_audio(omni.client.requests[1]) == first + second
+
+
+@pytest.mark.asyncio
+async def test_transcribed_speech_is_not_answered_again_after_an_interruption(start_omni):
+    omni = await start_omni()
+    omni.client.lead = [_chunk("<transcript>What's the weather?</transcript>")]
+    second = b"\x02" * BYTES_PER_SECOND
+    await _speak(omni)
+    await omni.wait_until(omni.transcripts)
+
+    await _speak_over_the_bot(omni, second)
+    await omni.client.wait_for(2)
+
+    assert omni.transcripts() == ["What's the weather?"]
+    assert _sent_audio(omni.client.requests[1]) == second
+
+
+@pytest.mark.asyncio
+async def test_speech_of_a_finished_turn_is_not_answered_again(start_omni):
+    omni = await start_omni()
+    second = b"\x02" * BYTES_PER_SECOND
+    await _speak(omni)
+    await omni.client.wait_for(1)
+    omni.client.release(0)
+    await omni.wait_for_responses(1)
+
+    await _speak_over_the_bot(omni, second)
+    await omni.client.wait_for(2)
+
+    assert _sent_audio(omni.client.requests[1]) == second
+
+
+@pytest.mark.asyncio
+async def test_speech_that_starts_no_user_turn_is_dropped(start_omni):
+    omni = await start_omni()
+    await _speak(omni, b"\x00" * (2 * BYTES_PER_SECOND), start_turn=False)
+    await omni.send(UserStoppedSpeakingFrame())
+
+    await _speak(omni)
+    await omni.client.wait_for(1)
+
+    assert len(_sent_audio(omni.client.requests[0])) < 2 * BYTES_PER_SECOND
+
+
+@pytest.mark.asyncio
+async def test_pre_speech_buffer_keeps_only_the_most_recent_audio(start_omni):
+    omni = await start_omni()
+    chunks = [bytes([i]) * (BYTES_PER_SECOND // 10) for i in range(10)]
+    for chunk in chunks:
+        await omni.send(InputAudioRawFrame(audio=chunk, sample_rate=16000, num_channels=1))
+    speech = b"\xff" * BYTES_PER_SECOND
+
+    await _speak(omni, speech)
+    await omni.client.wait_for(1)
+
+    # The default pre-speech buffer holds 0.2 s: the last two chunks.
+    assert _sent_audio(omni.client.requests[0]) == chunks[8] + chunks[9] + speech
+
+
+@pytest.mark.asyncio
+async def test_run_frame_completes_an_answered_context(start_omni):
+    omni = await start_omni(
+        context=LLMContext(
+            [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+        )
+    )
+    await omni.send(LLMRunFrame())
+    await omni.client.wait_for(1)
+
+
+@pytest.mark.asyncio
+async def test_completion_before_any_context_is_ignored(start_omni):
+    omni = await start_omni()
+    await omni.send(LLMRunFrame())
+    await omni.settle()
+
+    assert omni.client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_context_without_a_user_turn_is_not_completed(start_omni):
+    omni = await start_omni()
     context = LLMContext([LLMSpecificMessage(llm="other", message={"role": "user"})])
-    await service._start_text_turn(context)
-    assert not service._turn_tasks
+    await omni.send(LLMContextFrame(context))
+    await omni.settle()
+
+    assert omni.client.requests == []
 
 
 @pytest.mark.asyncio
-async def test_cancel_frame_cancels_the_turn_in_progress(omni):
-    service, turns = omni
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
+async def test_cancel_frame_cancels_the_turn_in_progress(start_omni):
+    omni = await start_omni()
+    await _speak(omni)
+    await omni.client.wait_for(1)
 
-    await service.cancel(CancelFrame())
+    await omni.send(CancelFrame())
 
-    assert turns.cancelled == [0]
+    assert omni.client.cancelled == [0]
 
 
 @pytest.mark.asyncio
-async def test_custom_audio_response_instruction_is_sent(omni):
-    service, turns = omni
-    service._settings.audio_response_instruction = "Answer in one word."
-    _fill_audio(service)
-    await service._start_audio_turn()
-    await turns.wait_for(1)
+async def test_custom_audio_response_instruction_is_sent(start_omni):
+    omni = await start_omni(audio_response_instruction="Answer in one word.")
+    await _speak(omni)
+    await omni.client.wait_for(1)
 
-    assert turns.started[0]["turn_parts"][1] == {"type": "text", "text": "Answer in one word."}
-
-
-def _bad_request() -> BadRequestError:
-    response = httpx.Response(400, request=httpx.Request("POST", "http://localhost:8000/v1"))
-    return BadRequestError("bad file", response=response, body=None)
+    content = _turn_message(omni.client.requests[0])["content"]
+    assert content[1] == {"type": "text", "text": "Answer in one word."}
 
 
 class TestTurnErrors:
-    def _service(self, error: Exception):
-        service = _service()
-        service.push_frame = AsyncMock()
-        service.push_error = AsyncMock()
-        service._call_event_handler = AsyncMock()
-        service._process_context = AsyncMock(side_effect=error)
+    @staticmethod
+    async def _fail(start_omni, error: Exception) -> tuple[_Omni, LLMContext]:
+        omni = await start_omni(hold=False)
+        omni.client.errors.append(error)
         context = LLMContext([{"role": "user", "content": "hi"}])
         context.remove_invalid_file_message = Mock(return_value=True)
-        return service, context
+        await omni.send(LLMContextFrame(context))
+        await omni.wait_for_responses(1)
+        return omni, context
 
     @staticmethod
-    def _pushed_types(service) -> list[type]:
-        return [type(call.args[0]) for call in service.push_frame.await_args_list]
+    def _error(omni: _Omni) -> ErrorFrame:
+        (error,) = omni.frames(ErrorFrame, direction=FrameDirection.UPSTREAM)
+        return error
 
     @pytest.mark.asyncio
-    async def test_timeout_is_reported(self):
-        service, context = self._service(TIMEOUT_EXCEPTIONS[0]("timed out"))
-        await service._run_turn(context)
+    async def test_timeout_is_reported(self, start_omni):
+        timeouts = []
+        omni = await start_omni(hold=False)
 
-        service._call_event_handler.assert_awaited_with("on_completion_timeout")
-        assert service.push_error.await_args.kwargs["error_msg"] == "LLM completion timeout"
-        assert self._pushed_types(service) == [LLMFullResponseStartFrame, LLMFullResponseEndFrame]
+        @omni.service.event_handler("on_completion_timeout")
+        async def on_completion_timeout(service):
+            timeouts.append(service)
+
+        omni.client.errors.append(TIMEOUT_EXCEPTIONS[0]("timed out"))
+        await omni.send(LLMContextFrame(LLMContext([{"role": "user", "content": "hi"}])))
+        await omni.wait_for_responses(1)
+        await omni.settle()
+
+        assert timeouts == [omni.service]
+        assert self._error(omni).error == "LLM completion timeout"
+        assert [
+            type(f) for f in omni.frames(LLMFullResponseStartFrame, LLMFullResponseEndFrame)
+        ] == [
+            LLMFullResponseStartFrame,
+            LLMFullResponseEndFrame,
+        ]
 
     @pytest.mark.asyncio
-    async def test_unconvertible_context_drops_the_invalid_file(self):
-        service, context = self._service(LLMContextConversionError("bad media"))
-        await service._run_turn(context)
+    async def test_unconvertible_context_drops_the_invalid_file(self, start_omni):
+        omni, context = await self._fail(start_omni, LLMContextConversionError("bad media"))
 
         context.remove_invalid_file_message.assert_called_once()
-        assert service.push_error.await_args.kwargs["error_msg"].endswith("bad media")
+        assert self._error(omni).error.endswith("bad media")
 
     @pytest.mark.asyncio
-    async def test_rejected_file_is_an_application_error(self):
-        service, context = self._service(_bad_request())
-        await service._run_turn(context)
+    async def test_rejected_file_is_an_application_error(self, start_omni):
+        omni, context = await self._fail(start_omni, _bad_request())
 
         context.remove_invalid_file_message.assert_called_once()
-        assert service.push_error.await_args.kwargs["category"] == ErrorCategory.APPLICATION
-        assert service._active_turn_parts is None
+        assert self._error(omni).category == ErrorCategory.APPLICATION
 
     @pytest.mark.asyncio
-    async def test_audio_turn_forgets_the_previous_transcript(self):
-        service, context = self._service(_bad_request())
-        service._last_transcript = "an earlier question"
-        await service._run_turn(context, expect_transcript=True)
+    async def test_audio_turn_forgets_the_previous_transcript(self, start_omni):
+        omni = await start_omni()
+        await _answer_speech(omni, "an earlier question")
+        omni.client.errors.append(_bad_request())
+        await _speak(omni)
+        await omni.wait_for_responses(2)
 
-        assert service._last_transcript == ""
+        await omni.send(LLMContextFrame(LLMContext(_tool_messages()[1:])))
+        await omni.settle()
+
+        assert _turn_message(omni.client.requests[2])["role"] == "tool"
 
 
 class TestStreamHandling:
-    def _service(self, *, expect_transcript: bool):
-        service = _service()
-        frames = []
-        service.push_frame = AsyncMock(side_effect=lambda frame, *a, **kw: frames.append(frame))
-        service._reset_response_state()
-        service._transcript_extractor = (
-            _TranscriptResponseExtractor() if expect_transcript else None
+    @staticmethod
+    async def _answer_speech(start_omni, *chunks) -> _Omni:
+        omni = await start_omni()
+        await _speak(omni)
+        await omni.client.wait_for(1)
+        omni.client.release(0, *chunks)
+        await omni.wait_for_responses(1)
+        return omni
+
+    @staticmethod
+    def _content_frames(omni: _Omni) -> list:
+        return omni.frames(
+            LLMThoughtStartFrame, LLMThoughtTextFrame, LLMThoughtEndFrame, LLMTextFrame
         )
-        return service, frames
-
-    async def _drain(self, service, *chunks):
-        out = []
-        async for chunk in service._handle_reasoning_content(_stream(*chunks)):
-            out.append(chunk)
-            delta = chunk.choices[0].delta
-            if delta.content:
-                await service._push_llm_text(delta.content)
-        return out
-
-    @staticmethod
-    def _spoken(frames) -> str:
-        return "".join(f.text for f in frames if isinstance(f, LLMTextFrame))
-
-    @staticmethod
-    def _transcripts(frames) -> list[str]:
-        return [f.text for f in frames if isinstance(f, TranscriptionFrame)]
 
     @pytest.mark.asyncio
-    async def test_transcript_is_split_from_the_spoken_reply(self):
-        service, frames = self._service(expect_transcript=True)
-        await self._drain(
-            service,
+    async def test_transcript_is_split_from_the_spoken_reply(self, start_omni):
+        omni = await self._answer_speech(
+            start_omni,
             _chunk("<transcript>Where is the "),
             _chunk("Eiffel Tower?</transcript>"),
             _chunk("<response>It is in Paris."),
             _chunk("</response>"),
         )
 
-        assert self._transcripts(frames) == ["Where is the Eiffel Tower?"]
-        assert self._spoken(frames) == "It is in Paris."
-        assert service._last_transcript == "Where is the Eiffel Tower?"
+        assert omni.transcripts() == ["Where is the Eiffel Tower?"]
+        assert omni.spoken() == "It is in Paris."
 
     @pytest.mark.asyncio
-    async def test_untagged_reply_still_reaches_tts(self):
-        service, frames = self._service(expect_transcript=True)
-        await self._drain(service, _chunk("It is in Paris."))
+    async def test_untagged_reply_still_reaches_tts(self, start_omni):
+        omni = await self._answer_speech(start_omni, _chunk("It is in Paris."))
 
-        assert self._transcripts(frames) == []
-        assert self._spoken(frames) == "It is in Paris."
+        assert omni.transcripts() == []
+        assert omni.spoken() == "It is in Paris."
 
     @pytest.mark.asyncio
-    async def test_reply_held_back_at_stream_end_is_flushed(self):
-        service, frames = self._service(expect_transcript=True)
-        await self._drain(
-            service, _chunk("<transcript>Hi</transcript><response>Hello the"), _chunk("re.")
+    async def test_reply_held_back_at_stream_end_is_flushed(self, start_omni):
+        omni = await self._answer_speech(
+            start_omni, _chunk("<transcript>Hi</transcript><response>Hello the"), _chunk("re.")
         )
 
-        assert self._spoken(frames) == "Hello there."
+        assert omni.spoken() == "Hello there."
 
     @pytest.mark.asyncio
-    async def test_think_tags_and_transcript_compose(self):
-        service, frames = self._service(expect_transcript=True)
-        await self._drain(
-            service,
+    async def test_think_tags_and_transcript_compose(self, start_omni):
+        omni = await self._answer_speech(
+            start_omni,
             _chunk("<think>They asked for a city.</think>"),
             _chunk("<transcript>Where is it?</transcript>"),
             _chunk("<response>In Paris.</response>"),
         )
 
+        frames = self._content_frames(omni)
         thought = "".join(f.text for f in frames if isinstance(f, LLMThoughtTextFrame))
         assert thought == "They asked for a city."
         assert isinstance(frames[0], LLMThoughtStartFrame)
         assert any(isinstance(f, LLMThoughtEndFrame) for f in frames)
-        assert self._transcripts(frames) == ["Where is it?"]
-        assert self._spoken(frames) == "In Paris."
+        assert omni.transcripts() == ["Where is it?"]
+        assert omni.spoken() == "In Paris."
 
     @pytest.mark.asyncio
-    async def test_reasoning_content_stays_out_of_the_transcript(self):
-        service, frames = self._service(expect_transcript=True)
-        await self._drain(
-            service,
+    async def test_reasoning_content_stays_out_of_the_transcript(self, start_omni):
+        omni = await self._answer_speech(
+            start_omni,
             _chunk(reasoning_content="Thinking hard."),
             _chunk("<transcript>Hi</transcript><response>Hello.</response>"),
         )
 
+        frames = self._content_frames(omni)
         assert isinstance(frames[0], LLMThoughtStartFrame)
         assert frames[1].text == "Thinking hard."
-        assert self._spoken(frames) == "Hello."
+        assert omni.transcripts() == ["Hi"]
+        assert omni.spoken() == "Hello."
 
     @pytest.mark.asyncio
-    async def test_transcript_cut_off_by_an_interruption_is_not_reported(self):
-        service, frames = self._service(expect_transcript=True)
-        await service._push_llm_text("<transcript>Where is the")
-        await service._finalize_reasoning_state(flush_buffered_text=False)
+    async def test_transcript_cut_off_by_an_interruption_is_not_reported(self, start_omni):
+        omni = await start_omni()
+        omni.client.lead = [_chunk("<transcript>Where is the")]
+        await _speak(omni)
+        await omni.wait_until(lambda: omni.client.held == [0])
 
-        assert self._transcripts(frames) == []
+        await omni.send(InterruptionFrame())
+
+        assert omni.client.cancelled == [0]
+        assert omni.transcripts() == []
 
     @pytest.mark.asyncio
-    async def test_plain_text_is_not_rewritten(self):
-        service, frames = self._service(expect_transcript=False)
-        out = await self._drain(service, _chunk("Hello"), _chunk(" there."))
+    async def test_plain_text_is_not_rewritten(self, start_omni):
+        omni = await start_omni()
+        await omni.send(LLMContextFrame(LLMContext([{"role": "user", "content": "hi"}])))
+        await omni.client.wait_for(1)
+        omni.client.release(0, _chunk("Hello"), _chunk(" there."))
+        await omni.wait_for_responses(1)
 
-        assert [c.choices[0].delta.content for c in out] == ["Hello", " there."]
-        assert self._spoken(frames) == "Hello there."
+        assert [f.text for f in omni.frames(LLMTextFrame)] == ["Hello", " there."]
 
+    @pytest.mark.parametrize("tail", ["", "<", "</trans", "</transcript"])
+    @pytest.mark.asyncio
+    async def test_unclosed_transcript_is_reported_at_stream_end(self, start_omni, tail):
+        chunks = [_chunk("<transcript>Where is the tower")] + ([_chunk(tail)] if tail else [])
+        omni = await self._answer_speech(start_omni, *chunks)
 
-class _FakeStream:
-    def __init__(self, chunks):
-        self._chunks = chunks
+        assert omni.transcripts() == ["Where is the tower"]
+        assert omni.spoken() == ""
 
-    def __aiter__(self):
-        return _stream(*self._chunks)
+    @pytest.mark.asyncio
+    async def test_angle_bracket_in_an_unclosed_transcript_is_kept(self, start_omni):
+        omni = await self._answer_speech(start_omni, _chunk("<transcript>Is 3 < 5"))
 
-    async def close(self):
-        pass
+        assert omni.transcripts() == ["Is 3 < 5"]
+
+    @pytest.mark.asyncio
+    async def test_tags_split_across_chunks_and_whitespace(self, start_omni):
+        chunks = ["  ", "<trans", "cript>Hi</transcript>", "\n", "<resp", "onse>Hello.</response>"]
+        omni = await self._answer_speech(start_omni, *[_chunk(c) for c in chunks + ["x"]])
+
+        assert omni.transcripts() == ["Hi"]
+        assert omni.spoken() == "Hello."
+
+    @pytest.mark.asyncio
+    async def test_untagged_text_after_the_transcript_is_the_response(self, start_omni):
+        omni = await self._answer_speech(
+            start_omni, _chunk("<transcript>Hi</transcript> Hello there.")
+        )
+
+        assert omni.transcripts() == ["Hi"]
+        assert omni.spoken() == "Hello there."
 
 
 @pytest.mark.asyncio
 async def test_spoken_turn_is_transcribed_and_answered_in_a_pipeline():
-    service = _service()
     create = AsyncMock(
         return_value=_FakeStream(
             [
@@ -778,10 +907,8 @@ async def test_spoken_turn_is_transcribed_and_answered_in_a_pipeline():
             ]
         )
     )
-    service._client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-    )
-    audio = b"\x00" * service._bytes_per_second()
+    service = _service(client=_FakeClient(create=create))
+    audio = b"\x00" * BYTES_PER_SECOND
 
     down_frames, up_frames = await run_test(
         service,
@@ -809,22 +936,14 @@ async def test_spoken_turn_is_transcribed_and_answered_in_a_pipeline():
 
 
 @pytest.mark.asyncio
-async def test_transcript_is_pushed_upstream_and_not_written_to_the_context():
-    service = _service()
-    context = LLMContext([{"role": "system", "content": "You are helpful."}])
-    service._context = context
-    pushed = []
-    service.push_frame = AsyncMock(
-        side_effect=lambda frame, direction=None: pushed.append((frame, direction))
-    )
-    extractor = _TranscriptResponseExtractor()
-    extractor.feed("<transcript>where is the tower?</transcript>")
+async def test_transcript_is_pushed_upstream_and_not_written_to_the_context(start_omni):
+    context = LLMContext([{"role": "assistant", "content": "How can I help?"}])
+    omni = await start_omni(context=context)
 
-    await service._maybe_push_transcript(extractor)
+    await _answer_speech(omni, "where is the tower?")
 
-    assert [m["role"] for m in context.get_messages()] == ["system"]
-    frame, direction = pushed[-1]
-    assert isinstance(frame, TranscriptionFrame)
+    assert [m["role"] for m in context.get_messages()] == ["assistant"]
+    frame, direction = next((f, d) for f, d in omni.pushed if isinstance(f, TranscriptionFrame))
     assert frame.text == "where is the tower?"
     assert direction == FrameDirection.UPSTREAM
 
@@ -835,13 +954,12 @@ def test_audio_input_announces_a_realtime_service():
 
 
 @pytest.mark.asyncio
-async def test_text_llm_ignores_user_audio():
-    service = _service(audio_input=False)
-    service.push_frame = AsyncMock()
-    await _speak(service)
+async def test_text_llm_ignores_user_audio(start_omni):
+    omni = await start_omni(audio_input=False)
+    await _speak(omni)
+    await omni.settle()
 
-    assert service._pre_speech_buffer == []
-    assert not service._turn_tasks
+    assert omni.client.requests == []
 
 
 class _SlowStream:
@@ -859,12 +977,8 @@ class _SlowStream:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("audio_input", [True, False])
 async def test_reply_requested_before_the_end_frame_is_completed(audio_input):
-    service = _service(audio_input=audio_input)
-    service._client = SimpleNamespace(
-        chat=SimpleNamespace(
-            completions=SimpleNamespace(create=AsyncMock(return_value=_SlowStream()))
-        )
-    )
+    client = _FakeClient(create=AsyncMock(return_value=_SlowStream()))
+    service = _service(audio_input=audio_input, client=client)
 
     down_frames, _ = await run_test(
         service,
@@ -877,25 +991,35 @@ async def test_reply_requested_before_the_end_frame_is_completed(audio_input):
 
 
 @pytest.mark.asyncio
-async def test_current_turn_has_user_audio_only_during_an_audio_turn():
-    service = _service()
-    assert not service.current_turn_has_user_audio()
-    service._turn_parts_var.set([_audio_part(b"\x00\x00", 16000, 1)])
-    assert service.current_turn_has_user_audio()
+async def test_current_turn_has_user_audio_only_during_an_audio_turn(start_omni):
+    omni = await start_omni(hold=False, context=LLMContext([{"role": "user", "content": "hi"}]))
+    during_turns = []
+
+    async def on_request():
+        during_turns.append(omni.service.current_turn_has_user_audio())
+
+    omni.client.on_request = on_request
+
+    await _speak(omni)
+    await omni.send(LLMRunFrame())
+    await omni.settle()
+
+    assert during_turns == [True, False]
+    assert not omni.service.current_turn_has_user_audio()
 
 
-def test_audio_turn_is_appended_without_changing_the_context_params():
-    service = _service()
-    params_from_context = {"messages": [{"role": "user", "content": "hi"}]}
-    service._turn_parts_var.set([{"type": "text", "text": "listen"}])
+@pytest.mark.asyncio
+async def test_audio_turn_is_appended_without_changing_the_context(start_omni):
+    context = LLMContext([{"role": "user", "content": "hi"}])
+    omni = await start_omni(context=context)
 
-    params = service.build_chat_completion_params(params_from_context)
+    await _speak(omni)
+    await omni.client.wait_for(1)
 
-    assert params["messages"][-1] == {
-        "role": "user",
-        "content": [{"type": "text", "text": "listen"}],
-    }
-    assert len(params_from_context["messages"]) == 1
+    messages = omni.client.requests[0]["messages"]
+    assert messages[0] == {"role": "user", "content": "hi"}
+    assert messages[-1]["content"][0]["type"] == "audio_url"
+    assert context.get_messages() == [{"role": "user", "content": "hi"}]
 
 
 def test_unset_token_limits_are_not_sent():
@@ -904,37 +1028,46 @@ def test_unset_token_limits_are_not_sent():
     assert "max_completion_tokens" not in params
 
 
-def _capture_requests(service: NvidiaOmniLLMService) -> dict:
+def _capture_requests() -> tuple[dict, _FakeClient]:
     sent: dict = {}
 
     async def create(**kwargs):
         sent.update(kwargs)
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
 
-    service._client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-    )
-    return sent
+    return sent, _FakeClient(create=create)
 
 
 @pytest.mark.asyncio
-async def test_run_inference_sends_one_token_limit_and_no_audio_turn():
-    service = _service(max_tokens=8192)
-    service._turn_parts_var.set([{"type": "text", "text": "listen"}])
-    sent = _capture_requests(service)
+async def test_run_inference_sends_one_token_limit_and_no_audio_turn(start_omni):
+    omni = await start_omni(max_tokens=8192)
+    inference_requests = []
+    has_user_audio_after = []
 
-    await service.run_inference(LLMContext([{"role": "user", "content": "hi"}]), max_tokens=2048)
+    async def run_inference_during_the_turn():
+        if len(omni.client.requests) > 1:
+            return
+        await omni.service.run_inference(
+            LLMContext([{"role": "user", "content": "hi"}]), max_tokens=2048
+        )
+        inference_requests.append(omni.client.requests[-1])
+        has_user_audio_after.append(omni.service.current_turn_has_user_audio())
 
+    omni.client.on_request = run_inference_during_the_turn
+    await _speak(omni)
+    await omni.settle()
+
+    (sent,) = inference_requests
     assert sent["max_tokens"] == 2048
     assert "max_completion_tokens" not in sent
     assert sent["messages"] == [{"role": "user", "content": "hi"}]
-    assert service._active_turn_parts == [{"type": "text", "text": "listen"}]
+    assert has_user_audio_after == [True]
 
 
 @pytest.mark.asyncio
 async def test_developer_messages_are_sent_as_user_messages():
-    service = _service()
-    sent = _capture_requests(service)
+    sent, client = _capture_requests()
+    service = _service(client=client)
 
     await service.run_inference(
         LLMContext([{"role": "developer", "content": "Introduce yourself."}])
@@ -944,29 +1077,19 @@ async def test_developer_messages_are_sent_as_user_messages():
 
 
 @pytest.mark.asyncio
-async def test_turn_parts_are_only_sent_by_the_task_running_the_turn():
-    service = _service()
-    in_turn = asyncio.Event()
-    release = asyncio.Event()
+async def test_turn_parts_are_only_sent_by_the_task_running_the_turn(start_omni):
+    omni = await start_omni()
+    await _speak(omni)
+    await omni.client.wait_for(1)
 
-    async def turn():
-        service._turn_parts_var.set([{"type": "text", "text": "listen"}])
-        in_turn.set()
-        await release.wait()
-        return service.build_chat_completion_params({"messages": []})["messages"]
-
-    turn_task = asyncio.create_task(turn())
-    await in_turn.wait()
-    concurrent = service.build_chat_completion_params({"messages": []})["messages"]
-    release.set()
+    concurrent = omni.service.build_chat_completion_params({"messages": []})["messages"]
 
     assert concurrent == []
-    assert await turn_task == [{"role": "user", "content": [{"type": "text", "text": "listen"}]}]
+    assert _turn_message(omni.client.requests[0])["content"][0]["type"] == "audio_url"
 
 
 @pytest.mark.asyncio
 async def test_multimodal_inference_returns_text_and_reasoning():
-    service = _service(max_tokens=8192)
     sent: dict = {}
 
     async def create(**kwargs):
@@ -974,9 +1097,7 @@ async def test_multimodal_inference_returns_text_and_reasoning():
         message = SimpleNamespace(content=" Berlin. ", reasoning_content="Capital of Germany.")
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
 
-    service._client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-    )
+    service = _service(client=_FakeClient(create=create), max_tokens=8192)
 
     result = await service.run_multimodal_inference(
         LLMContext([{"role": "user", "content": "Capital?"}]), max_tokens=256, reasoning_budget=64
@@ -992,7 +1113,6 @@ async def test_multimodal_inference_returns_text_and_reasoning():
 
 @pytest.mark.asyncio
 async def test_multimodal_inference_reads_content_parts_and_extra_reasoning():
-    service = _service()
     message = SimpleNamespace(
         content=[{"type": "text", "text": "Berlin."}, {"type": "image_url"}],
         model_extra={"reasoning": "Capital of Germany."},
@@ -1001,9 +1121,7 @@ async def test_multimodal_inference_reads_content_parts_and_extra_reasoning():
     async def create(**kwargs):
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
 
-    service._client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-    )
+    service = _service(client=_FakeClient(create=create))
 
     result = await service.run_multimodal_inference(
         LLMContext([{"role": "user", "content": "Capital?"}])
@@ -1014,8 +1132,6 @@ async def test_multimodal_inference_reads_content_parts_and_extra_reasoning():
 
 @pytest.mark.asyncio
 async def test_streamed_multimodal_inference_reports_deltas():
-    service = _service()
-
     def chunk(content=None, reasoning=None, finish_reason=None):
         delta = SimpleNamespace(content=content, reasoning_content=reasoning)
         return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)])
@@ -1028,9 +1144,7 @@ async def test_streamed_multimodal_inference_reports_deltas():
             chunk("lin.", finish_reason="stop"),
         )
     )
-    service._client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-    )
+    service = _service(client=_FakeClient(create=create))
     text_deltas, reasoning_deltas = [], []
 
     async def on_text(delta):
@@ -1055,12 +1169,9 @@ async def test_streamed_multimodal_inference_reports_deltas():
 
 @pytest.mark.asyncio
 async def test_text_only_service_works_as_a_plain_llm_in_a_pipeline():
-    service = _service(audio_input=False)
     create = AsyncMock(return_value=_FakeStream([_chunk("Hello there.")]))
-    service._client = SimpleNamespace(
-        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
-    )
-    audio = b"\x00" * service._bytes_per_second()
+    service = _service(audio_input=False, client=_FakeClient(create=create))
+    audio = b"\x00" * BYTES_PER_SECOND
 
     down_frames, up_frames = await run_test(
         service,
@@ -1088,51 +1199,19 @@ async def test_subclass_can_report_transcripts_it_parses_itself():
             reported.append(transcript)
             await super()._emit_user_transcript(transcript)
 
-    service = Subclass(base_url="http://localhost:8000/v1")
-    service.push_frame = AsyncMock()
-    extractor = _TranscriptResponseExtractor()
-    extractor.feed("<transcript>hello</transcript>")
-
-    await service._maybe_push_transcript(extractor)
+    client = _FakeClient(hold=True)
+    with patch.object(NvidiaOmniLLMService, "create_client", return_value=client):
+        service = Subclass(base_url="http://localhost:8000/v1")
+    omni = _Omni(service, client)
+    await service.setup(frame_processor_setup(TaskManager()))
+    try:
+        await omni.send(StartFrame())
+        await _answer_speech(omni, "hello")
+    finally:
+        await service.cleanup()
 
     assert reported == ["hello"]
-    assert service._last_transcript == "hello"
-
-
-class TestTranscriptResponseExtractor:
-    @staticmethod
-    def _feed(*chunks) -> tuple[_TranscriptResponseExtractor, str]:
-        extractor = _TranscriptResponseExtractor()
-        return extractor, "".join(extractor.feed(chunk) for chunk in chunks)
-
-    def test_tags_split_across_chunks_and_whitespace(self):
-        extractor, response = self._feed(
-            "  ", "<trans", "cript>Hi</transcript>", "\n", "<resp", "onse>Hello.</response>", "x"
-        )
-
-        assert extractor.transcript == "Hi"
-        assert response == "Hello."
-
-    def test_untagged_text_after_the_transcript_is_the_response(self):
-        extractor, response = self._feed("<transcript>Hi</transcript> Hello there.")
-
-        assert extractor.transcript == "Hi"
-        assert response == "Hello there."
-
-    @pytest.mark.parametrize("tail", ["", "<", "</trans", "</transcript"])
-    def test_unclosed_transcript_is_kept_at_stream_end(self, tail):
-        extractor, response = self._feed("<transcript>Where is the tower", tail)
-
-        assert extractor.finalize() == ""
-        assert response == ""
-        assert extractor.transcript_done
-        assert extractor.transcript == "Where is the tower"
-
-    def test_angle_bracket_in_an_unclosed_transcript_is_kept(self):
-        extractor, _ = self._feed("<transcript>Is 3 < 5")
-        extractor.finalize()
-
-        assert extractor.transcript == "Is 3 < 5"
+    assert omni.transcripts() == ["hello"]
 
 
 class TestAdapter:
@@ -1146,13 +1225,14 @@ class TestAdapter:
 
     @pytest.mark.asyncio
     async def test_input_audio_becomes_an_audio_url(self):
-        message = {"role": "user", "content": [_audio_part(b"\x00\x00", 16000, 1)]}
+        audio = AudioRawFrame(audio=b"\x00\x00", sample_rate=16000, num_channels=1)
+        message = await LLMContext.create_audio_message(audio_frames=[audio])
 
         part = await self._converted_part(message)
 
         assert part["type"] == "audio_url"
         assert part["audio_url"]["url"].startswith("data:audio/wav;base64,")
-        assert message["content"][0]["type"] == "input_audio"
+        assert message["content"][-1]["type"] == "input_audio"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

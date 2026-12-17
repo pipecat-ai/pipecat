@@ -29,8 +29,6 @@ from pipecat.frames.frames import (
     InputTransportMessageFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
-    OutputTransportMessageFrame,
-    OutputTransportMessageUrgentFrame,
     StartFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -390,17 +388,15 @@ class FastAPIWebsocketInputTransport(BaseInputTransport):
                 if not self._params.serializer:
                     continue
 
-                frame = await self._params.serializer.deserialize(message)
-
-                if not frame:
-                    continue
-
-                if isinstance(frame, InputAudioRawFrame):
-                    await self.push_audio_frame(frame)
-                elif isinstance(frame, InputTransportMessageFrame):
-                    await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-                else:
-                    await self.push_frame(frame)
+                for frame in await self._params.serializer.deserialize(message):
+                    if isinstance(frame, InputAudioRawFrame):
+                        await self.push_audio_frame(frame)
+                    elif isinstance(frame, InputTransportMessageFrame):
+                        await self.broadcast_frame(
+                            InputTransportMessageFrame, message=frame.message
+                        )
+                    else:
+                        await self.push_frame(frame)
         except Exception as e:
             logger.error(f"{self} exception receiving data: {e.__class__.__name__} ({e})")
 
@@ -443,7 +439,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         self._client = client
         self._params = params
 
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
@@ -492,7 +488,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The end frame signaling transport shutdown.
         """
         await super().stop(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         await self._client.disconnect()
 
     async def cancel(self, frame: CancelFrame):
@@ -502,7 +498,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The cancel frame signaling immediate cancellation.
         """
         await super().cancel(frame)
-        await self._write_frame(frame)
+        await self._send_frame(frame)
         await self._client.disconnect()
 
     async def cleanup(self):
@@ -525,20 +521,28 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._write_frame(frame)
+            await self._send_frame(frame)
             self._next_send_time = 0
 
-    async def send_message(
-        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ):
-        """Send a transport message frame.
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame to the WebSocket through the serializer.
+
+        Audio is paced as if played by an audio device; any other frame is
+        handed to the serializer as it arrives.
 
         Args:
-            frame: The transport message frame to send.
-        """
-        await self._write_frame(frame)
+            frame: The frame to write.
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+        Returns:
+            Whether the transport took the frame.
+        """
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        else:
+            written = await self._send_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with timing simulation.
 
         Args:
@@ -563,7 +567,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if not await self._send_frame(frame):
             return False
 
         # Simulate audio playback with a sleep.
@@ -571,7 +575,7 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_frame(self, frame: Frame) -> bool:
+    async def _send_frame(self, frame: Frame) -> bool:
         """Serialize and send a frame through the WebSocket.
 
         Returns:
@@ -586,32 +590,36 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            payload = await self._params.serializer.serialize(frame)
-            if payload:
-                # Optional protocol-level audio packetization:
-                # If a downstream WebSocket media endpoint requires fixed-size PCM frames,
-                # configure params.fixed_audio_packet_size (e.g. 640 for 20ms @ 16kHz PCM16 mono).
-                packet_bytes = self._params.fixed_audio_packet_size
-
-                if packet_bytes and isinstance(payload, (bytes, bytearray)):
-                    self._audio_send_buffer.extend(bytes(payload))
-
-                    # Send only full frames; keep remainder for the next call.
-                    while len(self._audio_send_buffer) >= packet_bytes:
-                        chunk = bytes(self._audio_send_buffer[:packet_bytes])
-                        del self._audio_send_buffer[:packet_bytes]
-                        await self._client.send(chunk)
-                    return True
-
-                await self._client.send(payload)
+            for payload in await self._params.serializer.serialize(frame):
+                await self._send_payload(payload)
         except Exception as e:
             logger.error(f"{self} exception sending data: {e.__class__.__name__} ({e})")
             success = False
 
         return success
 
+    async def _send_payload(self, payload: str | bytes):
+        """Send one serialized payload, in fixed-size packets if configured."""
+        # Optional protocol-level audio packetization:
+        # If a downstream WebSocket media endpoint requires fixed-size PCM frames,
+        # configure params.fixed_audio_packet_size (e.g. 640 for 20ms @ 16kHz PCM16 mono).
+        packet_bytes = self._params.fixed_audio_packet_size
+
+        if packet_bytes and isinstance(payload, (bytes, bytearray)):
+            self._audio_send_buffer.extend(bytes(payload))
+
+            # Send only full frames; keep remainder for the next call.
+            while len(self._audio_send_buffer) >= packet_bytes:
+                chunk = bytes(self._audio_send_buffer[:packet_bytes])
+                del self._audio_send_buffer[:packet_bytes]
+                await self._client.send(chunk)
+        else:
+            await self._client.send(payload)
+
     async def _write_audio_sleep(self):
         """Simulate audio playback timing with appropriate delays."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)
@@ -691,6 +699,11 @@ class FastAPIWebsocketTransport(BaseTransport):
         self._register_event_handler("on_client_connected")
         self._register_event_handler("on_client_disconnected")
         self._register_event_handler("on_session_timeout")
+
+    @property
+    def serializer(self) -> FrameSerializer | None:
+        """The frame serializer the transport encodes and decodes messages with."""
+        return self._params.serializer
 
     def input(self) -> FastAPIWebsocketInputTransport:
         """Get the input transport processor.
