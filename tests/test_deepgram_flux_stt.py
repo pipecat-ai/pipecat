@@ -150,7 +150,7 @@ class _FakeFlux:
 class _FakeBidiSession:
     """A SageMaker BiDi session with a fake Flux endpoint behind it."""
 
-    def __init__(self, events: list[tuple[str, int]], index: int, confirm: bool):
+    def __init__(self, events: list[tuple[str, int]], index: int, confirm: bool, open_delay: float):
         self.is_active = False
         # Every message the service sends, whether or not the session is active.
         self.attempts: list[dict] = []
@@ -158,9 +158,11 @@ class _FakeBidiSession:
         self.events = events
         self.index = index
         self.confirm = confirm
+        self.open_delay = open_delay
         self.responses: asyncio.Queue = asyncio.Queue()
 
     async def start_session(self):
+        await asyncio.sleep(self.open_delay)
         self.is_active = True
         self.events.append(("open", self.index))
         if self.confirm:
@@ -200,14 +202,15 @@ class _FakeBidiSession:
 class _FakeSageMaker:
     """Stands in for ``SageMakerBidiClient``, opening a fake session per connection."""
 
-    def __init__(self, confirm: bool = True):
+    def __init__(self, confirm: bool = True, open_delay: float = 0):
         self.confirm = confirm
+        self.open_delay = open_delay
         self.sessions: list[_FakeBidiSession] = []
         self.queries: list[str] = []
         self.events: list[tuple[str, int]] = []
 
     def __call__(self, **kwargs):
-        session = _FakeBidiSession(self.events, len(self.sessions), self.confirm)
+        session = _FakeBidiSession(self.events, len(self.sessions), self.confirm, self.open_delay)
         self.sessions.append(session)
         self.queries.append(kwargs["model_query_string"])
         return session
@@ -671,6 +674,22 @@ async def test_an_unconfirmed_session_is_treated_as_a_rejected_request():
 
     error = session.errors[0]
     assert "did not confirm the connection" in error.error
+    assert error.category == ErrorCategory.INVALID_REQUEST
+    assert not session.service.is_usable
+    assert session.connections == 0
+
+
+@pytest.mark.asyncio
+async def test_a_session_slower_to_open_than_the_connection_timeout_fails():
+    """A SageMaker session that doesn't open within ``connection_timeout`` fails."""
+    endpoint = _FakeSageMaker(open_delay=3)
+    async with _flux(
+        "sagemaker", endpoint=endpoint, wait_connected=False, connection_timeout=0.05
+    ) as (_, session):
+        await _eventually(lambda: session.errors)
+
+    error = session.errors[0]
+    assert "SageMaker session did not open within 0.05s" in error.error
     assert error.category == ErrorCategory.INVALID_REQUEST
     assert not session.service.is_usable
     assert session.connections == 0
