@@ -9,7 +9,7 @@
 import unittest.mock
 
 import pytest
-from openai import APIConnectionError
+from openai import APIConnectionError, AuthenticationError
 
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.openai.tts import OpenAICompatibleTTSService
 from pipecat.tests.utils import run_test
+from pipecat.utils.errors import ErrorCategory
 from tests.openai_http_helpers import http
 
 BASE_URL = "http://localhost:8880/v1"
@@ -201,3 +202,23 @@ async def test_server_errors_become_error_frames():
     errors = [f for f in up if isinstance(f, ErrorFrame)]
     assert errors
     assert "error getting audio" in errors[0].error
+    assert isinstance(errors[0].exception, APIConnectionError)
+
+
+@pytest.mark.asyncio
+async def test_auth_error_keeps_exception_and_category():
+    service = _service()
+    request = http.Request("POST", f"{BASE_URL}/audio/speech")
+    response = http.Response(401, request=request)
+    _mock_client(service, AuthenticationError("bad key", response=response, body=None))
+
+    _, up = await run_test(
+        service,
+        frames_to_send=[TTSSpeakFrame(text="Hello there.")],
+        pipeline_params=PipelineParams(audio_out_sample_rate=24000),
+    )
+
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert errors
+    assert isinstance(errors[0].exception, AuthenticationError)
+    assert errors[0].category == ErrorCategory.AUTHENTICATION

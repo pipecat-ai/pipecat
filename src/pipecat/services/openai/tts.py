@@ -493,7 +493,7 @@ class OpenAICompatibleTTSService(TTSService):
                         audio[:usable], self._audio_sample_rate, 1, context_id=context_id
                     )
         except APIError as e:
-            yield ErrorFrame(error=f"{self} error getting audio: {e}")
+            yield ErrorFrame(error=f"{self} error getting audio: {e}", exception=e)
 
 
 OPENAI_REALTIME_TTS_INSTRUCTIONS = (
