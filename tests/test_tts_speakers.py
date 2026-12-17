@@ -187,4 +187,4 @@ async def test_the_llm_is_taught_the_speaker_tags_after_the_prompt():
         frames_to_send_direction=FrameDirection.UPSTREAM,
     )
 
-    assert llm._settings.system_instruction == f"APP\n\n{speaker_instructions(['Ana', 'Bo'])}"
+    assert llm.settings.system_instruction == f"APP\n\n{speaker_instructions(['Ana', 'Bo'])}"

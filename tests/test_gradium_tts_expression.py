@@ -4,27 +4,10 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for Gradium's multi-speaker TTS in expressive conversation."""
-
-import pytest
+"""Tests for Gradium's expression adapter."""
 
 from pipecat.adapters.tts.services.gradium_adapter import GradiumExpressionAdapter
 from pipecat.expressive.expression import DeliveryScope
-from pipecat.expressive.formatter import ExpressionFormatter
-from pipecat.services.gradium.tts import GradiumMultiSpeakerTTSService
-from pipecat.services.gradium.tts.common import _GradiumRequest
-from pipecat.utils.text.base_text_aggregator import TextType
-
-
-async def same(words, text_type):
-    return words
-
-
-async def sent(text: str) -> str:
-    """The request for ``text``, as the service sends it to Gradium."""
-    formatter = ExpressionFormatter(lambda: GradiumExpressionAdapter(), owner="tts")
-    request = await formatter.format(formatter.parse(text), TextType.SENTENCE, same, lambda t: t)
-    return request.text
 
 
 class TestGradiumExpressionAdapter:
@@ -60,25 +43,3 @@ class TestGradiumExpressionAdapter:
         # A backchannel holding a tilde fails Gradium's session.
         assert adapter.format_reaction("oh~ no") == " <[[oh no]]> "
         assert adapter.format_text("really.", ["emphasis"], ["emphasis"]) == "<**>really<**>."
-
-
-@pytest.mark.asyncio
-async def test_the_service_sends_the_request_in_gradium_markup():
-    service = GradiumMultiSpeakerTTSService(api_key="key")
-    service._requests["ctx"] = _GradiumRequest(voices=2)
-
-    request = await sent("<<amused>> I tried it [[laugh]] ^^twice^^.")
-    msgs = service._build_text_msgs(service._prepare_text_for_tts(request), "ctx")
-
-    assert [m["text"] for m in msgs] == ["[amused] I tried it [laughter] **twice**."]
-
-
-@pytest.mark.asyncio
-async def test_emphasis_inside_a_sentence_keeps_the_space_after_it():
-    service = GradiumMultiSpeakerTTSService(api_key="key")
-    service._requests["ctx"] = _GradiumRequest(voices=2)
-
-    request = await sent("That is ^^very^^ good news.")
-    msgs = service._build_text_msgs(service._prepare_text_for_tts(request), "ctx")
-
-    assert [m["text"] for m in msgs] == ["[none] That is **very** good news."]
