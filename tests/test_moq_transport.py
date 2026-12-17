@@ -788,12 +788,12 @@ def markers(stream) -> list[dict]:
     return [
         r
         for r in stream.records
-        if {r.get("label"), r.get("type")} == {"moq-transport", "session-ending"}
+        if r.get("label") == "moq-transport" and r.get("type") == "session-ending"
     ]
 
 
-async def _speak(call: MoqCall, seconds: float, *, interruptible: bool = True):
-    """Queue TTS audio and wait until the transport has written all of it."""
+async def _speak(call: MoqCall, seconds: float, *, interruptible: bool = True) -> bytes:
+    """Queue TTS audio, wait until the transport has written all of it, and return it."""
     audio = call.fake.broadcast.audio
     before = len(audio.writes)
     frame = TTSAudioRawFrame(tone(seconds), RATE, 1)
@@ -801,6 +801,7 @@ async def _speak(call: MoqCall, seconds: float, *, interruptible: bool = True):
     await call.queue(frame)
     chunks = -(-len(frame.audio) // call.transport.output().audio_chunk_size)
     await wait_until(lambda: len(audio.writes) >= before + chunks, "the audio to be written")
+    return frame.audio
 
 
 @pytest.mark.asyncio
@@ -1163,6 +1164,8 @@ async def test_a_cut_landing_as_the_writers_pacing_sleep_ends_still_replays_firs
     cutting = started(client.cut_audio())
     fake.clock.advance(0.03)
     await wait_until(lambda: cutting.done() and writer.done(), "the cut and the write")
+    await cutting
+    await writer
     first, silence, replay, late = fake.broadcast.audio.data
     assert first == committed
     assert silence == b"\x00" * len(silence)
@@ -1206,11 +1209,9 @@ async def test_an_uninterruptible_announcement_survives_an_interruption_frame(fa
     call = served(fake)
 
     async with call.running():
-        await _speak(call, 0.04, interruptible=False)
-        announcement = fake.broadcast.audio.data[0]
-        await call.queue(InterruptionFrame())
-        await wait_until(lambda: len(fake.broadcast.audio.data) >= 3, "the cut")
-        first, silence, republished = fake.broadcast.audio.data[:3]
+        announcement = await _speak(call, 0.04, interruptible=False)
+        await call.send(InterruptionFrame())
+        first, silence, republished = fake.broadcast.audio.data
 
     assert first == announcement
     assert silence == b"\x00" * len(silence)
@@ -1883,7 +1884,8 @@ async def test_a_refused_token_mid_call_ends_it(fake, close):
     closes it and refuses the redial. The peer is reported gone, then the
     refusal."""
     first = fake.session(peers=[joining(fake)])
-    call = dialing(fake, first, moq.Error.Unauthorized())
+    refusal = moq.Error.Unauthorized()
+    call = dialing(fake, first, refusal)
 
     async with call.running():
         await call.until_event("on_client_connected")
@@ -1893,7 +1895,7 @@ async def test_a_refused_token_mid_call_ends_it(fake, close):
 
     assert len(fake.dials) == (1 if close else 2)
     (frame,) = call.errors()
-    assert frame.exception is (close or frame.exception)
+    assert frame.exception is (close or refusal)
     assert frame.category is ErrorCategory.AUTHENTICATION
     events = [name for name, *_ in call.events if name != "on_track_subscribed"]
     assert events.index("on_client_disconnected") < events.index("on_error")
@@ -2136,8 +2138,10 @@ async def test_records_published_during_a_replay_keep_their_order(fake):
         await call.until_event("on_disconnected", 2)
 
     records = fake.clients[1].kwargs["publish"].broadcasts[0].transcript.records
+    *published, marker = records
     assert [r["seq"] for r in records] == list(range(len(records)))
-    assert records[1001]["type"] == "late"
+    assert [r["type"] for r in published] == [f"r{i}" for i in range(1001)] + ["late"]
+    assert (marker["label"], marker["type"]) == ("moq-transport", "session-ending")
 
 
 @pytest.mark.asyncio
