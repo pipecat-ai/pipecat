@@ -13,7 +13,6 @@ from loguru import logger
 
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import LLMService
-from pipecat.utils import log_config
 from pipecat.utils.env import InvalidEnvVarValueError
 
 LLM_CONTEXT_LOG_ENV_VAR = "PIPECAT_LOG_LLM_CONTEXT"
@@ -29,10 +28,8 @@ class LoggingLLMService(LLMService):
 
 
 @pytest.fixture(autouse=True)
-def _reset(monkeypatch):
-    # The mode is read from the environment once per process, and nothing
-    # public forgets it, so each test clears the cached mode.
-    monkeypatch.setattr(log_config, "_llm_context_log_mode", None)
+def _unset(monkeypatch):
+    # Each test starts with the mode unread (see tests/conftest.py) and the variable unset.
     monkeypatch.delenv(LLM_CONTEXT_LOG_ENV_VAR, raising=False)
 
 

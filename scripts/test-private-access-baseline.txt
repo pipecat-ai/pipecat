@@ -1,16 +1,5 @@
 # Private accesses the tests still make; see scripts/check-test-private-access.py.
 # Only shrinks: fix tests, then run the script with --update.
-tests/cli/test_eval_display.py _EvalDashboard 1
-tests/test_evals_session.py _BotFrameSink 1
-tests/test_evals_session.py _BotSegmentTranscribedFrame 1
-tests/test_evals_session.py _BotSegmentTranscriptionFrame 1
-tests/test_evals_session.py _BotSpeechGate 1
-tests/test_evals_session.py _PersonaTurnRelay 1
-tests/test_evals_session.py _tag_bot_segments 1
-tests/test_flows_flow.py _action_manager 1
-tests/test_flows_flow.py _deferred_post_actions 1
-tests/test_llm_context_logging.py _llm_context_log_mode 1
-tests/test_log_config.py _llm_context_log_mode 1
 tests/test_mem0.py _enhance_context_with_memories 2
 tests/test_perception_reader.py _SPEECH_END_WAIT_SECS 2
 tests/test_pipecat_tone_reader.py _models 1
@@ -18,11 +7,6 @@ tests/test_pipecat_tone_tagger.py _decode 1
 tests/test_pipecat_tone_tagger.py _input 1
 tests/test_pipecat_tone_tagger.py _labels 1
 tests/test_pipecat_tone_tagger.py _models 2
-tests/test_runner_downloads.py _resolve_download_path 1
-tests/test_runner_utils.py _params 2
-tests/test_text_type_deprecations.py _aggregation_transforms 2
-tests/test_text_type_deprecations.py _skip_text_types 1
-tests/test_text_type_deprecations.py _text_transforms 2
 tests/test_universal_names.py _labels 1
 tests/test_voicemail_detector.py _classifier 2
 tests/test_voicemail_detector.py _decision 1
