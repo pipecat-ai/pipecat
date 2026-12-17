@@ -89,7 +89,9 @@ rest depends on the type:
 ``user_transcription``          ``transcript``
 ``function_call``               ``name``, the function's name as the bot
                                 reports it, or ``None``; ``args``, its
-                                arguments as reported, or ``{}``
+                                arguments as reported, or ``{}``; and
+                                ``tool_call_id``, which its
+                                ``function_call_stopped`` carries too
 ``function_call_stopped``       ``name``, as above; ``args``, holding
                                 ``tool_call_id`` and ``cancelled``
 ``llm_marker``                  ``text``, the marker's text, which may be empty;
@@ -651,6 +653,7 @@ class EvalEventStream:
                 "type": "function_call",
                 "name": data.get("function_name") or None,
                 "args": dict(data.get("arguments") or {}),
+                "tool_call_id": data.get("tool_call_id", ""),
             }
         elif msg_type == "llm-function-call-stopped":
             # How the call ended is the assertable part, so `cancelled` sits in

@@ -445,7 +445,13 @@ class TestRTVIMessagesToEvents(unittest.TestCase):
             )
         )
         self.assertEqual(
-            event, {"type": "function_call", "name": "get_weather", "args": {"city": "Paris"}}
+            event,
+            {
+                "type": "function_call",
+                "name": "get_weather",
+                "args": {"city": "Paris"},
+                "tool_call_id": "c",
+            },
         )
 
     def test_tts_text_only_in_audio_mode(self):

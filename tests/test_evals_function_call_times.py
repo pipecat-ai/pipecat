@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from pipecat.evals.client import PERSONA_TURN_EVENT
+from pipecat.evals.conversation import EvalConversation
 from pipecat.evals.events import EvalEventStream
 from pipecat.evals.judge import JudgeVerdict, RunVerdicts
 from pipecat.evals.persona import EvalPersona
@@ -20,6 +21,7 @@ from pipecat.evals.results import EvalSimulationResult, EvalTrace
 from pipecat.evals.scenario import EvalScenarioFile, EvalSimulationScenario
 from pipecat.evals.simulation_driver import EvalSimulationDriver
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frameworks.rtvi import models as RTVI
 from pipecat.services.llm_service import FunctionCallParams
 
 LOOK_UP = ("look_up_order", {"order": "A1"})
@@ -110,9 +112,44 @@ async def _run(
     calls: str, made: list[tuple[str, dict]], cancelled: str = ""
 ) -> EvalSimulationResult:
     """Run a simulation whose bot makes the calls ``made``, then cancels its latest one to ``cancelled``."""
+    events = [{"type": "function_call", "name": name, "args": args} for name, args in made]
+    if cancelled:
+        events.append(
+            {"type": "function_call_stopped", "name": cancelled, "args": {"cancelled": True}}
+        )
+    return await _run_events(calls, events, EvalEventStream(bot_audio=False, trace=EvalTrace()))
+
+
+async def _run_reported(
+    calls: str, made: list[tuple[str, dict]], stopped: str
+) -> EvalSimulationResult:
+    """Run a simulation from a bot's own messages: the calls ``made``, as call_0 and on, then ``stopped`` is cancelled."""
+    messages = [
+        RTVI.LLMFunctionCallInProgressMessage(
+            data=RTVI.LLMFunctionCallInProgressMessageData(
+                tool_call_id=f"call_{index}", function_name=name, arguments=args
+            )
+        )
+        for index, (name, args) in enumerate(made)
+    ]
+    messages.append(
+        RTVI.LLMFunctionCallStoppedMessage(
+            data=RTVI.LLMFunctionCallStoppedMessageData(
+                tool_call_id=stopped, function_name="issue_refund", cancelled=True
+            )
+        )
+    )
+    stream = EvalEventStream(bot_audio=False, trace=EvalTrace())
+    events = [stream.rtvi_message_to_event(message.model_dump()) for message in messages]
+    return await _run_events(calls, [event for event in events if event], stream)
+
+
+async def _run_events(
+    calls: str, events: list[dict], stream: EvalEventStream
+) -> EvalSimulationResult:
+    """Run a simulation over ``events``, then have the bot answer and the persona hang up."""
     simulation = _simulation(calls)
     trace = EvalTrace()
-    stream = EvalEventStream(bot_audio=False, trace=trace)
     persona = _Persona()
 
     async def progress(record):
@@ -133,12 +170,8 @@ async def _run(
 
     async def conversation():
         await stream.append({"type": PERSONA_TURN_EVENT, "text": "Order A1 arrived broken."})
-        for name, args in made:
-            await stream.append({"type": "function_call", "name": name, "args": args})
-        if cancelled:
-            await stream.append(
-                {"type": "function_call_stopped", "name": cancelled, "args": {"cancelled": True}}
-            )
+        for event in events:
+            await stream.append(event)
         await stream.append({"type": "llm_response", "text": "That's refunded."})
         await persona.handlers["end_call"](
             FunctionCallParams(
@@ -203,6 +236,39 @@ class TestFunctionCallTimes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.passed, result.failure)
         result = await _run(calls, [REFUND_A1], cancelled="issue_refund")
         self.assertFalse(result.passed)
+
+    async def test_a_cancelled_call_is_told_from_others_to_the_same_function_by_its_id(self):
+        each_once = (
+            "[{name: issue_refund, args: {order: A1}, times: 1},"
+            " {name: issue_refund, args: {order: B2}, times: 1}]"
+        )
+        for calls, made, stopped, passed in (
+            # A1 went through, its repeat was cancelled after B2 went through: one of each is left.
+            (each_once, [REFUND_A1, REFUND_A1, REFUND_B2], "call_1", True),
+            # A1 was cancelled after two B2 went through: no A1 and two B2 are left.
+            (each_once, [REFUND_A1, REFUND_B2, REFUND_B2], "call_0", False),
+            (
+                "[{name: issue_refund, args: {order: B2}, times: 2}]",
+                [REFUND_A1, REFUND_B2, REFUND_B2],
+                "call_0",
+                True,
+            ),
+            # The latest call is the cancelled one.
+            (each_once, [REFUND_A1, REFUND_B2, REFUND_B2], "call_2", True),
+            # A call that was never reported is none of these.
+            (each_once, [REFUND_A1, REFUND_B2], "call_9", True),
+        ):
+            with self.subTest(calls=calls, made=made, stopped=stopped):
+                result = await _run_reported(calls, made, stopped)
+                self.assertEqual(result.passed, passed, result.failure)
+
+    def test_a_cancellation_without_an_id_is_of_the_latest_call_to_the_function(self):
+        conversation = EvalConversation()
+        for index, (name, args) in enumerate((REFUND_A1, REFUND_B2, LOOK_UP)):
+            conversation.add_tool_call(name, args, f"call_{index}")
+        for cancelled in ([False, True, False], [True, True, False]):
+            conversation.cancel_tool_call("issue_refund")
+            self.assertEqual([call["cancelled"] for call in conversation.messages], cancelled)
 
     async def test_the_failure_names_the_calls_made_and_the_count_expected(self):
         result = await _run(
