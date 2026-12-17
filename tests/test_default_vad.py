@@ -93,8 +93,12 @@ class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
             ttfs_p99_latency=0.0,
             user_turn_strategies=UserTurnStrategies(),
         )
-        await run_test(Pipeline([vad_processor, aggregator]), frames_to_send=[frame])
-        self.assertFalse(aggregator._vad_active)
+        update = VADParamsUpdateFrame(params=VADParams(stop_secs=0.3))
+        down, _ = await run_test(
+            Pipeline([vad_processor, aggregator]), frames_to_send=[frame, update]
+        )
+        # Only the VADProcessor's analyzer is left to announce the update.
+        self.assertEqual(vad_params_announced(down).count(update.params), 1)
 
     async def test_users_vad_keeps_running_when_service_recommends_external_turns(self):
         aggregator = LLMUserAggregator(
