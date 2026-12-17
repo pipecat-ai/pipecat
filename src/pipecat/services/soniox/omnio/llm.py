@@ -78,7 +78,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.turns.user_start import ExternalUserTurnStartStrategy
 from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
-from pipecat.utils.string import _UNSPACED_SCRIPT_CHAR_RE
+from pipecat.utils.string import UNSPACED_SCRIPT_CHAR_RE
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
@@ -91,7 +91,7 @@ MAX_AUDIO_MESSAGE_BYTES = 65536
 STOP_TIMEOUT_SECS = 3.0
 
 # Text up to its last word end: a space, or a character of a script written without spaces.
-_WHOLE_WORDS_RE = re.compile(rf".*(?:\s|{_UNSPACED_SCRIPT_CHAR_RE.pattern})", re.DOTALL)
+_WHOLE_WORDS_RE = re.compile(rf".*(?:\s|{UNSPACED_SCRIPT_CHAR_RE.pattern})", re.DOTALL)
 
 
 def _prepare_language_hints(language_hints: list[Language] | None) -> list[str] | None:
