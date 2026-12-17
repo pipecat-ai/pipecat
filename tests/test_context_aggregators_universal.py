@@ -18,6 +18,7 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -4113,6 +4114,86 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.content for m in assistant_msg_stopped], ["Hi there!"])
         for msg in assistant_msg_stopped:
             self.assertFalse(msg.interrupted)
+
+    async def test_realtime_handoff_flushes_do_not_emit_llm_context_frame(self):
+        context, pair = self._build_pair(realtime_service_mode=True)
+        user, assistant = pair
+        between_frames: list[Frame] = []
+
+        class _Spy(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if direction == FrameDirection.DOWNSTREAM:
+                    between_frames.append(frame)
+                await self.push_frame(frame, direction)
+
+        await run_test(
+            Pipeline([user, _Spy(), assistant]),
+            frames_to_send=[
+                TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Hi there!"),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+                # Trailing transcript committed on EndFrame teardown.
+                TranscriptionFrame(text="Bye!", user_id="", timestamp="now"),
+            ],
+        )
+
+        self.assertFalse(any(isinstance(f, LLMContextFrame) for f in between_frames))
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context.get_messages()],
+            [("user", "Hello!"), ("assistant", "Hi there!"), ("user", "Bye!")],
+        )
+
+    async def test_realtime_deferred_handoff_flush_does_not_emit_llm_context_frame(self):
+        context, pair = self._build_pair(realtime_service_mode=True)
+        user, assistant = pair
+        user._ttfs_p99_latency = 0.01
+        between_frames: list[Frame] = []
+
+        class _Spy(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if direction == FrameDirection.DOWNSTREAM:
+                    between_frames.append(frame)
+                await self.push_frame(frame, direction)
+
+        await run_test(
+            Pipeline([user, _Spy(), assistant]),
+            frames_to_send=[
+                TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
+                LLMFullResponseStartFrame(),
+                SleepFrame(sleep=0.05),
+                LLMTextFrame("Hi there!"),
+                LLMFullResponseEndFrame(),
+            ],
+        )
+
+        self.assertFalse(any(isinstance(f, LLMContextFrame) for f in between_frames))
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context.get_messages()],
+            [("user", "Hello!"), ("assistant", "Hi there!")],
+        )
+
+    async def test_realtime_cancel_flush_does_not_emit_llm_context_frame(self):
+        context, pair = self._build_pair(realtime_service_mode=True)
+        user = pair.user()
+
+        down_frames, _ = await run_test(
+            Pipeline([user]),
+            frames_to_send=[
+                TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
+                SleepFrame(),
+                CancelFrame(),
+            ],
+        )
+
+        self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context.get_messages()],
+            [("user", "Hello!")],
+        )
 
     async def test_an_appended_message_goes_on_to_the_service(self):
         context, pair = self._build_pair(realtime_service_mode=True)
