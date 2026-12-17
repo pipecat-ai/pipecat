@@ -7,6 +7,7 @@
 import asyncio
 import struct
 import unittest
+from unittest.mock import patch
 
 from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
 from pipecat.frames.frames import (
@@ -98,6 +99,12 @@ def _user_audio(seconds: float) -> tuple[list[InputAudioRawFrame], bytes]:
 
 
 class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # The processor fills wall-clock gaps between audio frames with silence;
+        # a still clock keeps a slow event loop from adding silence to the audio sent.
+        clock = self.enterContext(patch("pipecat.processors.audio.audio_buffer_processor.time"))
+        clock.monotonic.return_value = 0.0
+
     async def test_stores_recording_in_thirty_second_chunks(self):
         storage = FakeStorage()
         processor = _make_processor(storage, auto_start_recording=True)
