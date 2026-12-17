@@ -555,7 +555,7 @@ suite:
   - bot: expressive-conversation/expressive-conversation-gemini.py
     scenarios: [scripted/expressive_conversation]
   - bot: expressive-conversation/expressive-conversation-gradium.py
-    scenarios: [scripted/expressive_conversation]
+    scenarios: [scripted/expressive_conversation, scripted/interruption]
   - bot: expressive-conversation/expressive-conversation-inworld.py
     scenarios: [scripted/expressive_conversation]
   - bot: expressive-conversation/expressive-conversation-minimax.py
