@@ -21,6 +21,7 @@ from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
+    AssistantImageRawFrame,
     BotSpeakingFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -1364,6 +1365,83 @@ class TestBaseOutputTransportWriteFrame(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             await transport.cancel(CancelFrame())
+
+    async def test_images_synced_with_audio_are_written_after_the_audio(self):
+        for live in (False, True):
+            with self.subTest(video_out_is_live=live):
+                transport = BaseOutputTransport(
+                    TransportParams(
+                        audio_out_enabled=True,
+                        video_out_enabled=True,
+                        video_out_is_live=live,
+                        video_out_width=2,
+                        video_out_height=2,
+                    )
+                )
+                transport.push_frame = AsyncMock()
+                transport.write_frame = AsyncMock(return_value=True)
+                await _start_transport(transport)
+                try:
+                    sender = transport._media_senders[None]
+                    audio = TTSAudioRawFrame(
+                        b"\x01" * sender.audio_chunk_size, sender.sample_rate, 1
+                    )
+                    image = OutputImageRawFrame(image=b"\x00" * 12, size=(2, 2), format="RGB")
+                    image.sync_with_audio = True
+                    await transport.process_frame(audio, FrameDirection.DOWNSTREAM)
+                    await transport.process_frame(image, FrameDirection.DOWNSTREAM)
+                    await asyncio.sleep(0.2)
+
+                    written = [
+                        "image" if frame is image else type(frame).__name__
+                        for frame in self._written(transport)
+                    ]
+                    self.assertIn("image", written)
+                    self.assertLess(written.index("TTSAudioRawFrame"), written.index("image"))
+                finally:
+                    await transport.cancel(CancelFrame())
+
+    async def test_assistant_images_in_live_video_are_written_and_pushed_once(self):
+        # An AssistantImageRawFrame also travels through the audio queue so it reaches
+        # the assistant aggregator; it is still drawn once and pushed on once.
+        for video_out_enabled in (False, True):
+            for sync_with_audio in (False, True):
+                with self.subTest(video_out_enabled=video_out_enabled, sync=sync_with_audio):
+                    transport = BaseOutputTransport(
+                        TransportParams(
+                            audio_out_enabled=True,
+                            video_out_enabled=video_out_enabled,
+                            video_out_is_live=True,
+                            video_out_width=2,
+                            video_out_height=2,
+                        )
+                    )
+                    transport.push_frame = AsyncMock()
+                    transport.write_frame = AsyncMock(return_value=True)
+                    await _start_transport(transport)
+                    try:
+                        sender = transport._media_senders[None]
+                        image = AssistantImageRawFrame(
+                            image=b"\x00" * 12, size=(2, 2), format="RGB"
+                        )
+                        image.sync_with_audio = sync_with_audio
+                        audio = TTSAudioRawFrame(
+                            b"\x01" * sender.audio_chunk_size, sender.sample_rate, 1
+                        )
+                        await transport.process_frame(image, FrameDirection.DOWNSTREAM)
+                        await transport.process_frame(audio, FrameDirection.DOWNSTREAM)
+                        await asyncio.sleep(0.2)
+
+                        written = [call.args[0] for call in transport.write_frame.call_args_list]
+                        pushed = [call.args[0] for call in transport.push_frame.call_args_list]
+                        self.assertEqual(
+                            sum(frame is image for frame in written), int(video_out_enabled)
+                        )
+                        self.assertEqual(sum(frame is image for frame in pushed), 1)
+                        # The audio after the image is still written.
+                        self.assertTrue(any(isinstance(f, TTSAudioRawFrame) for f in written))
+                    finally:
+                        await transport.cancel(CancelFrame())
 
     async def test_mixer_filter_and_volume_frames_are_not_written(self):
         for mixer, audio_filter in ((None, None), (_PassthroughMixer(), _InvertingFilter())):
