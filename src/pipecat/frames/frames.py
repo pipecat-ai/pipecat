@@ -2934,6 +2934,24 @@ class ClientConnectedFrame(SystemFrame):
 
 
 @dataclass
+class ClientDisconnectedFrame(SystemFrame):
+    """Frame indicating that a client has disconnected from the transport.
+
+    Transports that carry RTVI messages broadcast it from their input when a
+    client leaves, alongside the transport's ``on_client_disconnected``
+    event, so it reaches ``RTVIProcessor`` wherever it sits in the pipeline.
+    ``RTVIProcessor`` clears the client's negotiated protocol version on it,
+    so the next client starts from its own ``client-ready``.
+
+    Parameters:
+        client_id: The participant that left, on transports with several
+            participants. None when the transport has a single client.
+    """
+
+    client_id: str | None = None
+
+
+@dataclass
 class OutputTransportReadyFrame(ControlFrame):
     """Frame indicating that the output transport is ready.
 
