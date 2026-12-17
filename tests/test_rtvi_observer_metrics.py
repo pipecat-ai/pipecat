@@ -20,7 +20,24 @@ from pipecat.metrics.metrics import (
     TTFBMetricsData,
     TTSUsageMetricsData,
 )
+from pipecat.observers.base_observer import FramePushed
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.observer import RTVIObserver, RTVIObserverParams
+
+
+async def _push(observer: RTVIObserver, frame):
+    """Show the observer a frame pushed in the pipeline."""
+    source = FrameProcessor()
+    await observer.on_push_frame(
+        FramePushed(
+            source=source,
+            destination=source,
+            frame=frame,
+            direction=FrameDirection.DOWNSTREAM,
+            timestamp=0,
+            first_push=True,
+        )
+    )
 
 
 class TestRTVIObserverMetrics(unittest.IsolatedAsyncioTestCase):
@@ -31,12 +48,14 @@ class TestRTVIObserverMetrics(unittest.IsolatedAsyncioTestCase):
         sent = []
         observer.send_rtvi_message = AsyncMock(side_effect=lambda m: sent.append(m))
 
-        await observer._handle_metrics(
+        await _push(
+            observer,
             MetricsFrame(
                 data=[TTFBMetricsData(processor="cartesia_tts", value=0.2, model="sonic-english")]
-            )
+            ),
         )
-        await observer._handle_metrics(
+        await _push(
+            observer,
             MetricsFrame(
                 data=[
                     TTFAMetricsData(
@@ -47,7 +66,7 @@ class TestRTVIObserverMetrics(unittest.IsolatedAsyncioTestCase):
                         model="sonic-english",
                     )
                 ]
-            )
+            ),
         )
 
         self.assertEqual(len(sent), 2)
@@ -64,7 +83,8 @@ class TestRTVIObserverMetrics(unittest.IsolatedAsyncioTestCase):
         sent = []
         observer.send_rtvi_message = AsyncMock(side_effect=lambda m: sent.append(m))
 
-        await observer._handle_metrics(
+        await _push(
+            observer,
             MetricsFrame(
                 data=[
                     TTFBMetricsData(processor="cartesia_tts", value=0.2),
@@ -88,7 +108,7 @@ class TestRTVIObserverMetrics(unittest.IsolatedAsyncioTestCase):
                     ),
                     TTSUsageMetricsData(processor="cartesia_tts", value=42),
                 ]
-            )
+            ),
         )
 
         self.assertEqual(len(sent), 1)

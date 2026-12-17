@@ -58,16 +58,15 @@ class TestTwilioDeserializeRobustness(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_malformed_json_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize("not json")
-        self.assertIsNone(frame)
+        self.assertEqual(await self.serializer.deserialize("not json"), [])
 
     async def test_media_event_missing_payload_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize(json.dumps({"event": "media", "media": {}}))
-        self.assertIsNone(frame)
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "media", "media": {}})), []
+        )
 
     async def test_message_missing_event_key_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize(json.dumps({"foo": "bar"}))
-        self.assertIsNone(frame)
+        self.assertEqual(await self.serializer.deserialize(json.dumps({"foo": "bar"})), [])
 
 
 class TestConstructorCredentialValidation(unittest.TestCase):

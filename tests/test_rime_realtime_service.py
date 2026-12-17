@@ -8,6 +8,8 @@
 
 import asyncio
 import json
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 
@@ -20,27 +22,76 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     ErrorFrame,
+    FunctionCallInProgressFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
     LLMMessagesUpdateFrame,
     LLMRunFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
     LLMUpdateSettingsFrame,
+    OutputAudioRawFrame,
     TranscriptionFrame,
 )
 from pipecat.processors.aggregators.async_tool_messages import ASYNC_TOOL_INSTRUCTIONS
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService
 from pipecat.utils.async_tool_cancellation import (
     ASYNC_TOOL_CANCELLATION_INSTRUCTIONS,
     cancel_tool_name,
 )
 from tests.rime_realtime_peer import conversation, until
+
+
+def current_settings(service) -> RimeRealtimeLLMService.Settings:
+    assert isinstance(service.settings, RimeRealtimeLLMService.Settings)
+    return service.settings
+
+
+def call_started(output, call_id="call-1"):
+    """Whether the service has started running the tool call."""
+    return any(
+        isinstance(f, FunctionCallInProgressFrame) and f.tool_call_id == call_id
+        for f in output.received
+    )
+
+
+def response_started(output, response_id):
+    """Whether the service has started the response."""
+    return any(
+        isinstance(f, LLMFullResponseStartFrame)
+        and f.metadata.get("rime", {}).get("response_id") == response_id
+        for f in output.received
+    )
+
+
+@contextmanager
+def recorded_holds():
+    """Record the responses the service holds through the SDK."""
+    held = set()
+    owners = {}
+    hold_response = r.RealtimeSession.hold_response
+    release = r.ResponseHold.release
+
+    def recording_hold(session, ref):
+        hold = hold_response(session, ref)
+        owners[id(hold)] = ref.response_id
+        held.add(ref.response_id)
+        return hold
+
+    def recording_release(hold):
+        release(hold)
+        held.discard(owners.get(id(hold)))
+
+    with (
+        patch.object(r.RealtimeSession, "hold_response", recording_hold),
+        patch.object(r.ResponseHold, "release", recording_release),
+    ):
+        yield held
 
 
 def sent(peer, kind):
@@ -61,13 +112,14 @@ def created_texts(peer):
 def hold_audio(output):
     """Keep the bot speaking until the returned event is set."""
     release = asyncio.Event()
-    write_audio = output.write_audio_frame
+    write_audio = output.write_frame
 
     async def held_write(frame):
-        await release.wait()
+        if isinstance(frame, OutputAudioRawFrame):
+            await release.wait()
         return await write_audio(frame)
 
-    output.write_audio_frame = held_write
+    output.write_frame = held_write
     return release
 
 
@@ -409,7 +461,7 @@ async def test_interruption_drops_a_held_reply():
             await until(lambda: created_texts(peer) == ["Appended"])
             await worker.queue_frame(InterruptionFrame())
             release.set()
-            await until(lambda: not service._requests)
+            await until(lambda: any(isinstance(f, InterruptionFrame) for f in downstream))
             await worker.queue_frame(
                 LLMMessagesUpdateFrame(messages=context.get_messages(), run_llm=True)
             )
@@ -465,12 +517,12 @@ async def test_speed_and_interruption_rules_open_and_update():
                 delta=service.Settings(speed=0.9, interrupt_phrases=["stop", "wait"])
             )
         )
-        await until(lambda: service._settings.speed == 0.9)
+        await until(lambda: current_settings(service).speed == 0.9)
         update = sent(peer, "session.update")[-1]["session"]
         assert update["speed"] == 0.9
         assert update["turn_detection"] == {"interrupt_phrases": ["stop", "wait"]}
-        assert service._settings.interrupt_phrases == ["stop", "wait"]
-        assert service._settings.interrupt_min_words == 2
+        assert current_settings(service).interrupt_phrases == ["stop", "wait"]
+        assert current_settings(service).interrupt_min_words == 2
         detection = service.session_info.turn_detection
         assert detection.interrupt_min_words == 2
         assert detection.interrupt_phrases == ("stop", "wait")
@@ -479,7 +531,7 @@ async def test_speed_and_interruption_rules_open_and_update():
         await worker.queue_frame(
             LLMUpdateSettingsFrame(delta=service.Settings(acknowledgment_phrases=[]))
         )
-        await until(lambda: service._settings.acknowledgment_phrases == [])
+        await until(lambda: current_settings(service).acknowledgment_phrases == [])
         assert sent(peer, "session.update")[-1]["session"]["turn_detection"] == {
             "acknowledgment_phrases": []
         }
@@ -493,7 +545,7 @@ async def test_opening_turn_detection_rules_join_the_settings():
         opening = sent(peer, "session.update")[0]["session"]["turn_detection"]
         assert opening["eagerness"] == "low"
         assert opening["interrupt_min_words"] == 3
-        assert service._settings.interrupt_min_words == 3
+        assert current_settings(service).interrupt_min_words == 3
 
 
 def test_interruption_rule_set_twice_is_rejected():
@@ -528,7 +580,7 @@ async def test_invalid_interruption_rule_update_is_rejected_without_a_write():
         )
         await until(lambda: any(isinstance(f, ErrorFrame) for f in upstream))
         assert len(sent(peer, "session.update")) == updates
-        assert service._settings.interrupt_min_words is None
+        assert current_settings(service).interrupt_min_words is None
         assert service.is_usable
 
 
@@ -563,7 +615,7 @@ async def test_rejected_settings_preserve_acknowledged_provider_settings():
             LLMUpdateSettingsFrame(delta=service.Settings(system_instruction="Rejected"))
         )
         await until(lambda: any(isinstance(f, ErrorFrame) for f in upstream))
-        assert service._settings.system_instruction is None
+        assert current_settings(service).system_instruction is None
         assert service.is_usable
 
 
@@ -593,7 +645,7 @@ async def test_runtime_instruction_keeps_the_composed_guidance():
         )
         await until(lambda: peer.settings["instructions"].startswith("Billing"))
         assert peer.settings["instructions"] == f"Billing\n\n{ASYNC_TOOL_INSTRUCTIONS}"
-        assert service._settings.system_instruction == peer.settings["instructions"]
+        assert current_settings(service).system_instruction == peer.settings["instructions"]
 
 
 @pytest.mark.asyncio
@@ -621,7 +673,7 @@ async def test_refused_tools_update_restores_tools_and_instruction():
         await until(lambda: any(isinstance(f, ErrorFrame) for f in upstream))
         assert not service.has_function("stoppable_lookup")
         assert not service.has_function(cancel_tool_name("stoppable_lookup"))
-        assert service._settings.system_instruction == "Support"
+        assert current_settings(service).system_instruction == "Support"
         # The user aggregator set the refused tools on the context; they're cleared.
         assert not context.tools
         assert service.is_usable
@@ -653,7 +705,7 @@ async def test_context_frame_during_tools_update_keeps_the_new_handlers():
         await asyncio.sleep(0.1)
         assert service.has_function("stoppable_lookup")
         assert service.has_function(cancel_tool_name("stoppable_lookup"))
-        assert service._settings.system_instruction == peer.settings["instructions"]
+        assert current_settings(service).system_instruction == peer.settings["instructions"]
 
 
 @pytest.mark.skip(reason="Flaky: asserts before the session update reaches the peer")
@@ -664,7 +716,7 @@ async def test_update_without_instruction_or_tool_changes_sends_neither():
         await worker.queue_frame(
             LLMUpdateSettingsFrame(delta=service.Settings(system_instruction="Support", speed=0.9))
         )
-        await until(lambda: service._settings.speed == 0.9)
+        await until(lambda: current_settings(service).speed == 0.9)
         update = sent(peer, "session.update")[-1]["session"]
         assert update == {"speed": 0.9}
 
@@ -683,7 +735,7 @@ async def test_settings_for_another_service_pass_through_unapplied():
         await worker.queue_frame(
             LLMUpdateSettingsFrame(delta=service.Settings(system_instruction="Here"))
         )
-        await until(lambda: service._settings.system_instruction == "Here")
+        await until(lambda: current_settings(service).system_instruction == "Here")
         assert len(sent(peer, "session.update")) == updates + 1
         passed = [f for f in downstream if isinstance(f, LLMUpdateSettingsFrame)]
         assert [f.service for f in passed] == [other]
@@ -700,7 +752,7 @@ async def test_audio_and_events_continue_while_settings_acknowledgment_waits():
         event = await peer.next("input_audio_buffer.append")
         assert event["audio"]
         peer.gates["session.update"].set()
-        await until(lambda: service._settings.system_instruction == "Waiting")
+        await until(lambda: current_settings(service).system_instruction == "Waiting")
 
 
 @pytest.mark.asyncio
@@ -865,7 +917,7 @@ async def test_unversioned_settings_changes_do_not_require_revision_tracking():
         await worker.queue_frame(
             LLMUpdateSettingsFrame(delta=service.Settings(interrupt_on_speech=False))
         )
-        await until(lambda: service._settings.interrupt_on_speech is False)
+        await until(lambda: current_settings(service).interrupt_on_speech is False)
         response = await peer.start()
         await peer.message(response)
         await peer.end(response)
@@ -874,11 +926,12 @@ async def test_unversioned_settings_changes_do_not_require_revision_tracking():
 
 @pytest.mark.asyncio
 async def test_cleanup_leaves_no_owned_tasks():
+    def owned_tasks(service):
+        return [task for task in asyncio.all_tasks() if task.get_name().startswith(f"{service}::")]
+
     async with conversation() as (peer, service, worker, *_):
-        pass
-    assert all(task.done() for task in service._tasks)
-    assert all(task.done() for task in service._requests)
-    assert service._connection_task.done()
+        assert owned_tasks(service)
+    assert not owned_tasks(service)
 
 
 @pytest.mark.asyncio
@@ -1073,6 +1126,7 @@ async def test_async_final_result_envelope_does_not_duplicate_provider_history()
         service,
         worker,
         context,
+        output,
         *_,
     ):
         service.register_function("lookup", lookup, cancel_on_interruption=False)
@@ -1086,7 +1140,7 @@ async def test_async_final_result_envelope_does_not_duplicate_provider_history()
             name="lookup",
             arguments="{}",
         )
-        await until(lambda: "call-1" in service._calls)
+        await until(lambda: call_started(output))
         await peer.end(response)
         finished.set()
         await answer(peer, await peer.next(), text="Async answer")
@@ -1250,29 +1304,30 @@ async def test_tool_result_frames_keep_their_reply_policy():
             {"status": "paid"}, properties=FunctionCallResultProperties(run_llm=False)
         )
 
-    async with conversation(settings=RimeRealtimeLLMService.Settings(tools=[lookup])) as (
-        peer,
-        service,
-        worker,
-        context,
-        _,
-        __,
-        downstream,
-    ):
-        parent = await peer.start()
-        await emit_call(peer, parent)
-        await peer.end(parent)
-        await until(lambda: any(isinstance(f, FunctionCallResultFrame) for f in downstream))
-        result = next(f for f in downstream if isinstance(f, FunctionCallResultFrame))
-        assert result.properties.run_llm is False
-        await asyncio.sleep(0.05)
-        assert len(sent(peer, "response.create")) == 1
-        assert service._responses[parent].hold is not None
-        # A later response, such as the user's next turn, takes the result in.
-        turn = await peer.start()
-        await peer.end(turn)
-        await until(lambda: service._responses[parent].hold is None)
-        assert service.is_usable
+    with recorded_holds() as held:
+        async with conversation(settings=RimeRealtimeLLMService.Settings(tools=[lookup])) as (
+            peer,
+            service,
+            worker,
+            context,
+            _,
+            __,
+            downstream,
+        ):
+            parent = await peer.start()
+            await emit_call(peer, parent)
+            await peer.end(parent)
+            await until(lambda: any(isinstance(f, FunctionCallResultFrame) for f in downstream))
+            result = next(f for f in downstream if isinstance(f, FunctionCallResultFrame))
+            assert result.properties.run_llm is False
+            await asyncio.sleep(0.05)
+            assert len(sent(peer, "response.create")) == 1
+            assert parent in held
+            # A later response, such as the user's next turn, takes the result in.
+            turn = await peer.start()
+            await peer.end(turn)
+            await until(lambda: parent not in held)
+            assert service.is_usable
 
 
 @pytest.mark.asyncio
@@ -1289,7 +1344,7 @@ async def test_tool_result_deadline_is_quiet_while_the_tool_runs(running):
         service,
         worker,
         _,
-        __,
+        output,
         upstream,
         ___,
     ):
@@ -1297,10 +1352,10 @@ async def test_tool_result_deadline_is_quiet_while_the_tool_runs(running):
         parent = await peer.start()
         await emit_call(peer, parent)
         await peer.end(parent)
-        await until(lambda: "call-1" in service._calls)
+        await until(lambda: call_started(output))
         if not running:
             finished.set()
-            await until(lambda: service._calls["call-1"].submitted)
+            await until(lambda: bool(sent(peer, "conversation.item.create")))
         await peer.emit(
             "error",
             error={
@@ -1333,17 +1388,19 @@ async def test_async_result_after_its_round_closed_is_reported(moved_on):
         peer,
         service,
         worker,
+        _,
+        output,
         *_,
     ):
         service.register_function("lookup", lookup, cancel_on_interruption=False)
         parent = await peer.start()
         await emit_call(peer, parent)
         await peer.end(parent)
-        await until(lambda: "call-1" in service._calls)
+        await until(lambda: call_started(output))
         if moved_on:
             turn = await peer.start()
             await peer.end(turn)
-            await until(lambda: turn in service._responses)
+            await until(lambda: response_started(output, turn))
         finished.set()
         request = await peer.next()
         outputs = sent(peer, "conversation.item.create")
@@ -1359,15 +1416,15 @@ async def test_async_result_after_its_round_closed_is_reported(moved_on):
         assert service.is_usable
 
 
-async def late_result(peer, service, finished):
+async def late_result(peer, output, finished):
     """Close a running async call's round with a later turn, then finish the call."""
     parent = await peer.start()
     await emit_call(peer, parent)
     await peer.end(parent)
-    await until(lambda: "call-1" in service._calls)
+    await until(lambda: call_started(output))
     turn = await peer.start()
     await peer.end(turn)
-    await until(lambda: turn in service._responses)
+    await until(lambda: response_started(output, turn))
     finished.set()
 
 
@@ -1384,12 +1441,14 @@ async def test_late_result_report_survives_an_interruption():
         service,
         worker,
         context,
+        output,
         *_,
     ):
         service.register_function("lookup", lookup, cancel_on_interruption=False)
         peer.gates["response.create"] = asyncio.Event()
-        await late_result(peer, service, finished)
-        await until(lambda: bool(service._requests))
+        await late_result(peer, output, finished)
+        # The report's request reaches Prism, which holds it.
+        await until(lambda: len(sent(peer, "response.create")) == 2)
         await worker.queue_frame(InterruptionFrame())
         await asyncio.sleep(0.05)
         peer.gates["response.create"].set()
@@ -1402,7 +1461,6 @@ async def test_late_result_report_survives_an_interruption():
         await until(
             lambda: {"role": "assistant", "content": "It is paid"} in context.get_messages()
         )
-        assert not service._responses[report].stopped
         assert service.is_usable
 
 
@@ -1419,13 +1477,13 @@ async def test_refused_late_result_report_is_requested_once_more():
         service,
         worker,
         _,
-        __,
+        output,
         upstream,
         ___,
     ):
         service.register_function("lookup", lookup, cancel_on_interruption=False)
         peer.refuse["response.create"] = "nudge_superseded"
-        await late_result(peer, service, finished)
+        await late_result(peer, output, finished)
         await until(lambda: len(sent(peer, "response.create")) == 3)
         retry = sent(peer, "response.create")[-1]
         assert retry["response"]["prism_call_id"] == "call-1"

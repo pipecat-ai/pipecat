@@ -17,7 +17,14 @@ import pytest
 # isn't installed, matching CI environments that don't pull it.
 pytest.importorskip("baresip")
 
-from baresip import BaresipError, CallBusy, CallFailed, CallState, Config  # noqa: E402
+from baresip import (  # noqa: E402
+    BaresipError,
+    CallBusy,
+    CallFailed,
+    CallState,
+    CloseCause,
+    Config,
+)
 from baresip.events import Event, StackEvent  # noqa: E402
 
 import pipecat.transports.sip.connection as sip_connection  # noqa: E402
@@ -35,9 +42,11 @@ def make_fake_call(handle=0x1, peer="sip:2002@example.com", headers=None):
     call.headers = headers or {}
     call.state = CallState.OUTGOING
     call.final_stats = None
+    call.close_cause = None
     call.answer = AsyncMock()
     call.reject = AsyncMock()
     call.hangup = AsyncMock()
+    call.set_hangup_headers = AsyncMock()
     call.wait_established = AsyncMock()
     call.send_dtmf = AsyncMock()
     call.hold = AsyncMock()
@@ -127,13 +136,13 @@ async def test_connect_registers_and_emits_registered(env):
 
 
 @pytest.mark.asyncio
-async def test_rtp_timeout_is_off_by_default(env):
+async def test_rtp_timeout_defaults_to_thirty_seconds(env):
     connection = make_connection()
 
     await connection.connect()
 
     (config,) = env.runtime.start.await_args.args
-    assert config.rtp_timeout == 0
+    assert config.rtp_timeout == 30
 
 
 @pytest.mark.asyncio
@@ -700,6 +709,7 @@ async def test_call_closed_by_the_rtp_timeout_reports_rtp_timeout(env):
     await connection.dial("sip:9196@example.com")
     listener = call.listeners[0]
 
+    call.close_cause = CloseCause.TIMEOUT
     listener(StackEvent(event=Event.CALL_CLOSED, call=call.handle, text="rtp stream error"))
     await asyncio.wait_for(closed.wait(), EVENT_TIMEOUT)
     assert closed_payloads[0]["reason"] == "rtp timeout"
@@ -707,10 +717,9 @@ async def test_call_closed_by_the_rtp_timeout_reports_rtp_timeout(env):
 
 
 @pytest.mark.asyncio
-async def test_call_closed_flags_transfer_from_reason(env):
-    # The connection derives a `transferred` flag from the stack's exact
-    # transfer-success close reason, so a completed transfer (blind or Replaces)
-    # is told apart from a hangup on the close.
+async def test_call_closed_flags_transfer_from_close_cause(env):
+    # A completed transfer (blind or Replaces) is told apart from a hangup by
+    # the call's close cause.
     connection = make_connection()
     await connection.connect()
     call = make_fake_call()
@@ -720,6 +729,7 @@ async def test_call_closed_flags_transfer_from_reason(env):
     await connection.dial("sip:9196@example.com")
     listener = call.listeners[0]
 
+    call.close_cause = CloseCause.TRANSFERRED
     listener(StackEvent(event=Event.CALL_CLOSED, call=call.handle, text="Call transfered"))
     await asyncio.wait_for(closed.wait(), EVENT_TIMEOUT)
     assert closed_payloads[0]["reason"] == "Call transfered"
@@ -837,6 +847,143 @@ async def test_renegotiated_fires_only_once_established(env):
 
 
 @pytest.mark.asyncio
+async def test_shared_account_registers_once(env):
+    release = asyncio.Event()
+
+    async def register():
+        await release.wait()
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+    registered = [capture(connection, "registered") for connection in connections]
+
+    connecting = asyncio.gather(*(connection.connect() for connection in connections))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(connecting, EVENT_TIMEOUT)
+
+    late = make_connection()
+    await late.connect()
+
+    env.ua.register.assert_awaited_once()
+    for payloads, arrived in registered:
+        await asyncio.wait_for(arrived.wait(), EVENT_TIMEOUT)
+        assert payloads == ["sip:1001@example.com"]
+
+
+@pytest.mark.asyncio
+async def test_failed_shared_registration_is_retried(env):
+    env.ua.register = AsyncMock(side_effect=[RuntimeError("408"), None])
+    first = make_connection()
+    second = make_connection()
+
+    with pytest.raises(RuntimeError):
+        await first.connect()
+    await second.connect()
+
+    assert env.ua.register.await_count == 2
+    assert second.is_connected
+
+
+@pytest.mark.asyncio
+async def test_shared_registration_failure_reaches_every_waiter_and_is_retried(env):
+    release = asyncio.Event()
+    outcomes = [RuntimeError("408"), None]
+
+    async def register():
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            await release.wait()
+            raise outcome
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+
+    connecting = asyncio.gather(
+        *(connection.connect() for connection in connections), return_exceptions=True
+    )
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.wait_for(connecting, EVENT_TIMEOUT)
+
+    assert [type(result) for result in results] == [RuntimeError] * 3
+    assert not any(connection.is_connected for connection in connections)
+    env.ua.register.assert_awaited_once()
+
+    late = make_connection()
+    await late.connect()
+
+    assert env.ua.register.await_count == 2
+    assert late.is_connected
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_leaves_the_shared_registration_running(env):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def register():
+        started.set()
+        await release.wait()
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connections = [make_connection() for _ in range(3)]
+    tasks = [asyncio.create_task(connection.connect()) for connection in connections]
+    await asyncio.wait_for(started.wait(), EVENT_TIMEOUT)
+    await asyncio.sleep(0)
+
+    # The first connection is the one that started the registration.
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*tasks[1:]), EVENT_TIMEOUT)
+
+    env.ua.register.assert_awaited_once()
+    assert not connections[0].is_connected
+    assert all(connection.is_connected for connection in connections[1:])
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sole_connect_cancels_the_registration(env):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def register():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    env.ua.register = AsyncMock(side_effect=register)
+    connection = make_connection()
+    connecting = asyncio.create_task(connection.connect())
+    await asyncio.wait_for(started.wait(), EVENT_TIMEOUT)
+
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+
+    await asyncio.wait_for(cancelled.wait(), EVENT_TIMEOUT)
+    assert not connection.is_connected
+    env.runtime.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_account_registers_again_after_its_last_connection(env):
+    first = make_connection()
+    await first.connect()
+    await first.disconnect()
+
+    second = make_connection()
+    await second.connect()
+
+    assert env.ua.register.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_disconnect_unregisters_the_account(env):
     connection = make_connection()
     await connection.connect()
@@ -899,38 +1046,28 @@ async def _answered_outbound_call(env, connection):
 
 
 @pytest.mark.asyncio
-async def test_hangup_without_headers_sends_none(env):
+async def test_hangup_headers_are_handed_to_the_stack_when_set(env):
     connection = make_connection()
     await connection.connect()
     call = await _answered_outbound_call(env, connection)
 
-    await connection.hangup()
+    await connection.set_hangup_headers({"X-RouteType": "queue", "X-RouteValue": 7})
 
-    call.hangup.assert_awaited_once_with(headers=None)
+    call.set_hangup_headers.assert_awaited_once_with({"X-RouteType": "queue", "X-RouteValue": "7"})
 
 
+@pytest.mark.parametrize("end", ["hangup", "disconnect"])
 @pytest.mark.asyncio
-async def test_hangup_sends_the_headers_set_for_it(env):
+async def test_ending_the_call_leaves_the_headers_to_the_stack(env, end):
     connection = make_connection()
     await connection.connect()
     call = await _answered_outbound_call(env, connection)
 
-    connection.set_hangup_headers({"X-RouteType": "queue", "X-RouteValue": 7})
-    await connection.hangup()
+    await connection.set_hangup_headers({"X-RouteType": "queue"})
+    await getattr(connection, end)()
 
-    call.hangup.assert_awaited_once_with(headers={"X-RouteType": "queue", "X-RouteValue": "7"})
-
-
-@pytest.mark.asyncio
-async def test_disconnect_sends_the_headers_set_for_hangup(env):
-    connection = make_connection()
-    await connection.connect()
-    call = await _answered_outbound_call(env, connection)
-
-    connection.set_hangup_headers({"X-RouteType": "queue"})
-    await connection.disconnect()
-
-    call.hangup.assert_awaited_once_with(headers={"X-RouteType": "queue"})
+    # The stack sends the headers it was handed; the hang-up names none.
+    call.hangup.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -939,14 +1076,15 @@ async def test_hangup_headers_are_replaced_and_cleared(env):
     await connection.connect()
     call = await _answered_outbound_call(env, connection)
 
-    connection.set_hangup_headers({"X-RouteType": "queue"})
-    connection.set_hangup_headers({"X-RouteType": "agent"})
-    assert connection._hangup_headers == {"X-RouteType": "agent"}
+    await connection.set_hangup_headers({"X-RouteType": "queue"})
+    await connection.set_hangup_headers({"X-RouteType": "agent"})
+    await connection.set_hangup_headers(None)
 
-    connection.set_hangup_headers(None)
-    await connection.hangup()
-
-    call.hangup.assert_awaited_once_with(headers=None)
+    assert [c.args for c in call.set_hangup_headers.await_args_list] == [
+        ({"X-RouteType": "queue"},),
+        ({"X-RouteType": "agent"},),
+        (None,),
+    ]
 
 
 @pytest.mark.asyncio
@@ -954,12 +1092,14 @@ async def test_hangup_headers_need_an_answered_call(env):
     connection = make_connection()
     await connection.connect()
     with pytest.raises(RuntimeError, match="no active call"):
-        connection.set_hangup_headers({"X-RouteType": "queue"})
+        await connection.set_hangup_headers({"X-RouteType": "queue"})
 
-    env.ua.dial.return_value = make_fake_call()
+    call = make_fake_call()
+    env.ua.dial.return_value = call
     await connection.dial("sip:9196@example.com")
     with pytest.raises(RuntimeError, match="answered"):
-        connection.set_hangup_headers({"X-RouteType": "queue"})
+        await connection.set_hangup_headers({"X-RouteType": "queue"})
+    call.set_hangup_headers.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -981,65 +1121,26 @@ async def test_hangup_headers_need_an_answered_call(env):
 async def test_hangup_headers_are_checked_when_set(env, headers):
     connection = make_connection()
     await connection.connect()
-    await _answered_outbound_call(env, connection)
+    call = await _answered_outbound_call(env, connection)
 
     with pytest.raises(ValueError):
-        connection.set_hangup_headers(headers)
-    assert connection._hangup_headers is None
+        await connection.set_hangup_headers(headers)
+    call.set_hangup_headers.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_hangup_headers_too_long_for_the_stack_are_refused_when_set(env):
     connection = make_connection()
     await connection.connect()
-    await _answered_outbound_call(env, connection)
+    call = await _answered_outbound_call(env, connection)
 
     # "X-Fits: <value>\r\n" is the value plus ten bytes; 2048 is one too many.
     with pytest.raises(ValueError, match="less than 2048 bytes, got 2048"):
-        connection.set_hangup_headers({"X-Fits": "a" * 2038})
-    assert connection._hangup_headers is None
+        await connection.set_hangup_headers({"X-Fits": "a" * 2038})
+    call.set_hangup_headers.assert_not_awaited()
 
-    connection.set_hangup_headers({"X-Fits": "a" * 2037})
-    assert connection._hangup_headers == {"X-Fits": "a" * 2037}
-
-
-@pytest.mark.asyncio
-async def test_disconnect_finishes_when_the_stack_refuses_the_hangup_headers(env):
-    connection = make_connection()
-    await connection.connect()
-    call = await _answered_outbound_call(env, connection)
-    connection.set_hangup_headers({"X-RouteType": "queue"})
-
-    async def hangup(headers=None):
-        if headers:
-            raise ValueError("headers must fit in 2048 bytes")
-
-    call.hangup = AsyncMock(side_effect=hangup)
-
-    await connection.disconnect()
-
-    # Refused with the headers, then ended without them; teardown completed.
-    assert [c.kwargs for c in call.hangup.await_args_list] == [
-        {"headers": {"X-RouteType": "queue"}},
-        {},
-    ]
-    env.ua.unregister.assert_awaited_once()
-    env.runtime.close.assert_awaited_once()
-    assert not connection.has_active_call
-
-
-@pytest.mark.asyncio
-async def test_hangup_headers_do_not_reach_the_next_call(env):
-    connection = make_connection()
-    await connection.connect()
-    first = await _answered_outbound_call(env, connection)
-    connection.set_hangup_headers({"X-RouteType": "queue"})
-    first.listeners[0](StackEvent(event=Event.CALL_CLOSED, call=first.handle, text="hangup"))
-
-    second = await _answered_outbound_call(env, connection)
-    await connection.hangup()
-
-    second.hangup.assert_awaited_once_with(headers=None)
+    await connection.set_hangup_headers({"X-Fits": "a" * 2037})
+    call.set_hangup_headers.assert_awaited_once_with({"X-Fits": "a" * 2037})
 
 
 @pytest.mark.asyncio

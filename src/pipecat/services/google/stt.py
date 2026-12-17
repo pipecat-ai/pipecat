@@ -23,7 +23,7 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
 
 from collections.abc import AsyncGenerator
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -510,6 +510,7 @@ class GoogleSTTService(STTService):
     Raises:
         ValueError: If neither credentials nor credentials_path is provided.
         ValueError: If project ID is not found in credentials.
+        ValueError: If encoding is not a Google audio encoding name.
     """
 
     Settings = GoogleSTTSettings
@@ -594,6 +595,7 @@ class GoogleSTTService(STTService):
         credentials_path: str | None = None,
         location: str = "global",
         sample_rate: int | None = None,
+        encoding: Literal["LINEAR16", "MULAW", "ALAW"] | str = "LINEAR16",
         params: InputParams | None = None,
         settings: Settings | None = None,
         ttfs_p99_latency: float | None = GOOGLE_TTFS_P99,
@@ -606,6 +608,10 @@ class GoogleSTTService(STTService):
             credentials_path: Path to service account credentials JSON file.
             location: Google Cloud location (e.g., "global", "us-central1").
             sample_rate: Audio sample rate in Hertz.
+            encoding: Encoding of the input audio, as named by Google's
+                ``ExplicitDecodingConfig.AudioEncoding`` (e.g. ``"MULAW"``,
+                ``"ALAW"``). The audio frames must already be in this encoding.
+                Defaults to ``"LINEAR16"``.
             params: Configuration parameters for the service.
 
                 .. deprecated:: 0.0.105
@@ -677,6 +683,11 @@ class GoogleSTTService(STTService):
             settings=default_settings,
             **kwargs,
         )
+
+        try:
+            self._encoding = cloud_speech.ExplicitDecodingConfig.AudioEncoding[encoding]
+        except KeyError:
+            raise ValueError(f"Unsupported Google STT audio encoding: {encoding!r}") from None
 
         self._location = location
         self._stream = None
@@ -980,7 +991,7 @@ class GoogleSTTService(STTService):
 
         recognition_config = cloud_speech.RecognitionConfig(
             explicit_decoding_config=cloud_speech.ExplicitDecodingConfig(
-                encoding=cloud_speech.ExplicitDecodingConfig.AudioEncoding.LINEAR16,
+                encoding=self._encoding,
                 sample_rate_hertz=self.sample_rate,
                 audio_channel_count=1,
             ),

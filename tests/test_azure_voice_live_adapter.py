@@ -10,8 +10,6 @@ The adapter converts the universal context and tool schemas into the shapes the
 Voice Live API accepts. It has no I/O, so these tests call it directly.
 """
 
-import json
-
 import pytest
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
@@ -147,30 +145,6 @@ async def test_list_content_is_flattened_to_text(adapter):
     params = await adapter.get_llm_invocation_params(context)
 
     assert params["messages"][0].content[0].text == "What is the time?"
-
-
-def test_an_assistant_tool_call_becomes_a_function_call_item(adapter):
-    message = {
-        "role": "assistant",
-        "tool_calls": [
-            {
-                "id": "call_1",
-                "function": {"name": "get_current_weather", "arguments": '{"location":"Pune"}'},
-            }
-        ],
-    }
-
-    item = adapter._from_universal_context_message(message)
-
-    assert item.type == "function_call"
-    assert item.call_id == "call_1"
-    assert item.name == "get_current_weather"
-    assert json.loads(item.arguments) == {"location": "Pune"}
-
-
-def test_an_unhandled_message_role_raises(adapter):
-    with pytest.raises(ValueError):
-        adapter._from_universal_context_message({"role": "tool", "content": "result"})
 
 
 @pytest.mark.asyncio

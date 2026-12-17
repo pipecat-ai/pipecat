@@ -8,16 +8,16 @@
 
 ``pipecat init`` initializes a new Pipecat project, then routes you to a build method:
 
-- ``AGENTS.md`` — the coding-agent guide (read natively by most coding agents).
-- ``CLAUDE.md`` — a one-line ``@AGENTS.md`` import so Claude Code loads it too.
+- ``AGENTS.md`` — the coding-agent guide (read natively by Claude Code, Codex, and most
+  other coding agents).
 - ``GETTING_STARTED.md`` — for the *developer*: how to drive the agent well
   (MCP setup, how to write the first prompt, what to expect in a session).
-  Deliberately not in CLAUDE.md/AGENTS.md — those cost agent context every
+  Deliberately not in AGENTS.md — that costs agent context every
   session, and this guidance is for the human. Written only on the coding-agent
   path: it's onboarding for commissioning a build, so it doesn't fit a project
   that's already been scaffolded (where the README is the start-here).
 
-``init`` is also the scaffolder. After writing AGENTS.md + CLAUDE.md it either:
+``init`` is also the scaffolder. After writing AGENTS.md it either:
 
 - builds the project from flags or a config file when any scaffold option is given
   (``pipecat init . --bot-type web -t daily …``) — the non-interactive path coding
@@ -56,12 +56,11 @@ from pipecat.cli.scaffold import (
 console = Console()
 
 
-# Directory holding the bundled AGENTS.md / CLAUDE.md (shipped as package data; see
+# Directory holding the bundled guide files (shipped as package data; see
 # pyproject [tool.setuptools.package-data] "pipecat.cli" and MANIFEST.in).
 _AGENT_TEMPLATES = Path(pipecat.cli.__file__).parent / "agent_templates"
 
 _AGENTS_FILE = "AGENTS.md"
-_CLAUDE_FILE = "CLAUDE.md"
 _GETTING_STARTED_FILE = "GETTING_STARTED.md"
 
 # Fixed destination for `pipecat init quickstart`.
@@ -116,19 +115,18 @@ def _stamped_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _write_guide_file(path: Path, content: str, *, stamped: bool, overwrite: bool) -> str:
+def _write_guide_file(path: Path, content: str, *, overwrite: bool) -> str:
     """Write one guide file under the uniform preserve-by-default rule.
 
     Absent → write it. Present → keep it (never clobber silently) unless ``overwrite``.
-    ``stamped`` appends the provenance footer, so the file can be recognized and
-    version-checked on a later run; pass it for pipecat-owned guides (AGENTS.md,
-    GETTING_STARTED.md), not the trivial ``@AGENTS.md`` pointer in CLAUDE.md.
+    The written file ends with a provenance footer, so it can be recognized and
+    version-checked on a later run.
 
     Prints a per-file line and returns a status — ``"wrote"``, ``"overwrote"``,
     ``"kept"``, or ``"kept-stale"`` (kept, but written by a different pipecat-ai) — that
     the caller folds into a single refresh summary. Raises ``OSError`` on a write failure.
     """
-    body = content + _guide_footer() if stamped else content
+    body = content + _guide_footer()
 
     if not path.exists():
         path.write_text(body, encoding="utf-8")
@@ -146,7 +144,7 @@ def _write_guide_file(path: Path, content: str, *, stamped: bool, overwrite: boo
     if stamped_ver is not None and stamped_ver != pipecat.__version__:
         console.print(f"[yellow]•[/yellow] Kept {path} (written by pipecat-ai {stamped_ver})")
         return "kept-stale"
-    if stamped and stamped_ver is None:
+    if stamped_ver is None:
         console.print(f"[yellow]•[/yellow] Kept {path} (your own file)")
         return "kept"
     console.print(f"[yellow]•[/yellow] Kept {path}")
@@ -196,12 +194,11 @@ def _offer_refresh(target_dir: Path) -> bool:
 
 
 def _write_agent_guide(target_dir: Path, overwrite: bool) -> list[str]:
-    """Write the core agent guide — AGENTS.md and CLAUDE.md — into a directory.
+    """Write the core agent guide, AGENTS.md, into a directory.
 
-    Wanted on *every* path (coding agent, scaffold-now, quickstart), so they're written
-    upfront. Both follow the uniform rule (:func:`_write_guide_file`): an existing file is
-    kept unless ``overwrite``. AGENTS.md carries a provenance footer (so a re-run can spot
-    a stale guide); CLAUDE.md is the trivial ``@AGENTS.md`` pointer and is left unstamped.
+    Wanted on *every* path (coding agent, scaffold-now, quickstart), so it's written
+    upfront. It follows the uniform rule (:func:`_write_guide_file`): an existing file is
+    kept unless ``overwrite``.
 
     Returns the per-file statuses so the caller can follow up — a passive refresh nudge,
     or an interactive offer to refresh. The developer guide (``GETTING_STARTED.md``) is
@@ -210,21 +207,13 @@ def _write_agent_guide(target_dir: Path, overwrite: bool) -> list[str]:
     """
     try:
         agents_src = (_AGENT_TEMPLATES / _AGENTS_FILE).read_text(encoding="utf-8")
-        claude_src = (_AGENT_TEMPLATES / _CLAUDE_FILE).read_text(encoding="utf-8")
     except OSError as e:  # bundled data missing — a packaging regression
         console.print(f"[red]Error: bundled agent guide not found:[/red] {e}")
         raise typer.Exit(1)
 
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        return [
-            _write_guide_file(
-                target_dir / _AGENTS_FILE, agents_src, stamped=True, overwrite=overwrite
-            ),
-            _write_guide_file(
-                target_dir / _CLAUDE_FILE, claude_src, stamped=False, overwrite=overwrite
-            ),
-        ]
+        return [_write_guide_file(target_dir / _AGENTS_FILE, agents_src, overwrite=overwrite)]
     except OSError as e:
         console.print(f"[red]Error writing files:[/red] {e}")
         raise typer.Exit(1)
@@ -247,9 +236,7 @@ def _write_developer_guide(target_dir: Path, overwrite: bool) -> None:
 
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        _write_guide_file(
-            target_dir / _GETTING_STARTED_FILE, src, stamped=True, overwrite=overwrite
-        )
+        _write_guide_file(target_dir / _GETTING_STARTED_FILE, src, overwrite=overwrite)
     except OSError as e:
         console.print(f"[red]Error writing files:[/red] {e}")
         raise typer.Exit(1)
@@ -442,24 +429,29 @@ def _setup_context_hub() -> None:
             console.print("[green]✓[/green] Registered the Context Hub MCP server")
         elif result.returncode == _HUB_MANUAL_SETUP:
             # Editors configured by hand — Cursor, VS Code, Zed — and machines with no
-            # agent CLI at all. `install` prints the config block to paste; run directly
-            # so the developer sees it rather than having it captured here.
+            # agent CLI at all. `--print-config` prints the block to paste and nothing
+            # else; a bare `install` would go on to build the index.
             console.print(
                 "\n  No coding agent CLI found. To add the Context Hub to Cursor,\n"
                 "  VS Code, or Zed, print the config to paste with:\n"
-                "      [bold]pipecat context-hub install[/bold]"
+                "      [bold]pipecat context-hub install --print-config[/bold]"
             )
         else:
+            # `install` fails when any one client fails, so other clients may have
+            # registered. Its last line names the clients that failed.
             detail = (result.stderr or result.stdout or "").strip().splitlines()
-            console.print("\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server.")
+            console.print(
+                "\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server with "
+                "every coding agent."
+            )
             if detail:
                 console.print(f"    {detail[-1]}", markup=False, highlight=False)
-            console.print("      Retry with: [bold]pipecat context-hub install[/bold]")
+            console.print("      Retry with: [bold]pipecat context-hub install --no-refresh[/bold]")
         _offer_context_hub_index()
     except Exception:
         console.print(
             "\n  Set up the Context Hub for your coding agent with:\n"
-            "      [bold]pipecat context-hub install[/bold]"
+            "      [bold]pipecat context-hub install --no-refresh[/bold]"
         )
 
 
@@ -518,8 +510,8 @@ def _route_build_method(target_dir: Path, overwrite_guide: bool, context_hub: bo
         return
 
     # Scaffold now: run the wizard in-place. The scaffold lands in the same directory that
-    # already holds AGENTS.md/CLAUDE.md (in-place mode preserves CLAUDE.md), and its README
-    # carries the start-here guidance — so no GETTING_STARTED.md here.
+    # already holds AGENTS.md, and its README carries the start-here guidance — so no
+    # GETTING_STARTED.md here.
     from pipecat.cli.scaffold import scaffold_interactive
 
     try:
@@ -551,7 +543,7 @@ def _init_quickstart(overwrite_guide: bool) -> None:
     from pipecat.cli.scaffold import scaffold_quickstart
 
     target_dir = Path(_QUICKSTART_DIR)
-    # AGENTS.md + CLAUDE.md only — _write_agent_guide never writes GETTING_STARTED.md.
+    # AGENTS.md only — _write_agent_guide never writes GETTING_STARTED.md.
     # Quickstart is a fixed, non-interactive preset, so a stale guide just gets the nudge.
     _print_refresh_summary(_write_agent_guide(target_dir, overwrite_guide))
     try:
@@ -581,9 +573,9 @@ def _scaffold_requested(*, config, name, bot_type, transport, mode, stt, llm, tt
 # explicitly typed (vs. defaulted) so `init quickstart` can flag the ones it ignores.
 _SCAFFOLD_PARAM_NAMES = (
     "name", "bot_type", "transport", "mode", "stt", "llm", "tts", "realtime", "video",
-    "client_framework", "client_server", "daily_pstn_mode", "twilio_daily_sip_mode", "config",
+    "client_framework", "client_server", "daily_pstn_mode", "sip_mode", "config",
     "recording", "transcription", "video_input", "video_output", "deploy_to_cloud",
-    "enable_krisp", "observability", "enable_eval",
+    "enable_krisp", "min_agents", "observability", "enable_eval",
 )  # fmt: skip
 
 
@@ -610,8 +602,8 @@ def init_command(
     overwrite_guide: bool = typer.Option(
         False,
         "--overwrite-guide",
-        help=f"Overwrite existing guide files ({_AGENTS_FILE}, {_CLAUDE_FILE}, "
-        f"{_GETTING_STARTED_FILE}). By default existing files are kept.",
+        help=f"Overwrite existing guide files ({_AGENTS_FILE}, {_GETTING_STARTED_FILE}). "
+        "By default existing files are kept.",
     ),
     context_hub: bool = typer.Option(
         True,
@@ -663,7 +655,10 @@ def init_command(
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     video: str | None = typer.Option(
-        None, "--video", help="Video avatar service", rich_help_panel=_PANEL_SCAFFOLD
+        None,
+        "--video",
+        help="Video avatar service (Daily, LiveKit or SmallWebRTC)",
+        rich_help_panel=_PANEL_SCAFFOLD,
     ),
     client_framework: str | None = typer.Option(
         None,
@@ -683,10 +678,10 @@ def init_command(
         help="Daily PSTN mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
-    twilio_daily_sip_mode: str | None = typer.Option(
+    sip_mode: str | None = typer.Option(
         None,
-        "--twilio-daily-sip-mode",
-        help="Twilio+Daily SIP mode: 'dial-in' or 'dial-out'",
+        "--sip-mode",
+        help="SIP mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     config: Path | None = typer.Option(
@@ -711,13 +706,13 @@ def init_command(
     video_input: bool = typer.Option(
         False,
         "--video-input/--no-video-input",
-        help="Enable video input",
+        help="Enable video input (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     video_output: bool = typer.Option(
         False,
         "--video-output/--no-video-output",
-        help="Enable video output",
+        help="Enable video output (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     deploy_to_cloud: bool = typer.Option(
@@ -732,6 +727,14 @@ def init_command(
         help="Enable Krisp noise cancellation",
         rich_help_panel=_PANEL_FEATURES,
     ),
+    min_agents: int = typer.Option(
+        0,
+        "--min-agents",
+        help="Pipecat Cloud agents to keep warm for instant session starts. Warm agents are "
+        "billed while idle; with 0, a session after a quiet spell waits for a cold start. "
+        "Requires --deploy-to-cloud.",
+        rich_help_panel=_PANEL_FEATURES,
+    ),
     observability: bool = typer.Option(
         False,
         "--observability/--no-observability",
@@ -741,8 +744,8 @@ def init_command(
     enable_eval: bool = typer.Option(
         True,
         "--eval/--no-eval",
-        help="Add an 'eval' transport so `pipecat eval` can drive the bot for "
-        "behavioral evals. On by default.",
+        help="Add starter eval scenarios and the `pipecat eval` tooling (dev group) "
+        "for behavioral evals. On by default; --no-eval leaves them out.",
         rich_help_panel=_PANEL_FEATURES,
     ),
     dry_run: bool = typer.Option(
@@ -758,7 +761,7 @@ def init_command(
 ):
     r"""Initialize a new Pipecat project — and optionally scaffold it.
 
-    Writes the coding-agent guide (AGENTS.md, CLAUDE.md). Pass scaffold options (or
+    Writes the coding-agent guide (AGENTS.md). Pass scaffold options (or
     ``--config``) to also build a runnable bot in place; with none, ``init`` asks how you
     want to build.
 
@@ -816,13 +819,14 @@ def init_command(
             client_framework=client_framework,
             client_server=client_server,
             daily_pstn_mode=daily_pstn_mode,
-            twilio_daily_sip_mode=twilio_daily_sip_mode,
+            sip_mode=sip_mode,
             recording=recording,
             transcription=transcription,
             video_input=video_input,
             video_output=video_output,
             deploy_to_cloud=deploy_to_cloud,
             enable_krisp=enable_krisp,
+            min_agents=min_agents,
             observability=observability,
             enable_eval=enable_eval,
         )

@@ -4,17 +4,105 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-import pytest
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlsplit
 
+import pytest
+from websockets.protocol import State
+
+from pipecat.frames.frames import (
+    Frame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    StartFrame,
+    TTSSpeakFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.rime.tts import (
     RimeHttpTTSService,
     RimeNonJsonTTSService,
     RimeTTSService,
 )
 from pipecat.transcriptions.language import Language
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
-def test_coda_sampling_params_are_included_in_websocket_params():
+class FakeWebsocket:
+    """Websocket that records what the service sends and never yields a message."""
+
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.state = State.OPEN
+        self._closed = asyncio.Event()
+
+    async def send(self, msg: str):
+        self.sent.append(json.loads(msg))
+
+    async def ping(self):
+        pass
+
+    async def close(self):
+        self.state = State.CLOSED
+        self._closed.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await self._closed.wait()
+        raise StopAsyncIteration
+
+
+class Connection:
+    """The URL a service dialed and the websocket it got."""
+
+    def __init__(self):
+        self.url = ""
+        self.websocket = FakeWebsocket()
+
+    @property
+    def query(self) -> dict[str, str]:
+        return dict(parse_qsl(urlsplit(self.url).query))
+
+    def texts(self) -> list[str]:
+        return [msg["text"] for msg in self.websocket.sent if "text" in msg]
+
+    async def wait_for_texts(self, count: int) -> list[dict]:
+        async with asyncio.timeout(2.0):
+            while len(self.texts()) < count:
+                await asyncio.sleep(0.005)
+        return [msg for msg in self.websocket.sent if "text" in msg]
+
+
+@asynccontextmanager
+async def _running(monkeypatch, service: FrameProcessor):
+    """Set up and start ``service`` against a fake Rime websocket."""
+    connection = Connection()
+
+    async def connect(uri, **_kwargs):
+        connection.url = uri
+        return connection.websocket
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    await service.setup(frame_processor_setup(TaskManager()))
+    await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+    try:
+        yield connection
+    finally:
+        await service.cleanup()
+
+
+async def _send(service: FrameProcessor, *frames: Frame):
+    for frame in frames:
+        await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+
+@pytest.mark.asyncio
+async def test_coda_sampling_params_are_included_in_websocket_params(monkeypatch):
     service = RimeTTSService(
         api_key="test-api-key",
         settings=RimeTTSService.Settings(
@@ -27,17 +115,19 @@ def test_coda_sampling_params_are_included_in_websocket_params():
         ),
     )
 
-    params = service._build_ws_params()
+    async with _running(monkeypatch, service) as connection:
+        params = connection.query
 
     assert params["modelId"] == "coda"
     assert params["speaker"] == "luna"
-    assert params["repetition_penalty"] == 1.1
-    assert params["temperature"] == 0.5
-    assert params["top_p"] == 0.9
-    assert params["timeScaleFactor"] == 1.2
+    assert params["repetition_penalty"] == "1.1"
+    assert params["temperature"] == "0.5"
+    assert params["top_p"] == "0.9"
+    assert params["timeScaleFactor"] == "1.2"
 
 
-def test_mist_v3_receives_the_time_scale_factor():
+@pytest.mark.asyncio
+async def test_mist_v3_receives_the_time_scale_factor(monkeypatch):
     service = RimeTTSService(
         api_key="test-api-key",
         settings=RimeTTSService.Settings(
@@ -47,39 +137,52 @@ def test_mist_v3_receives_the_time_scale_factor():
         ),
     )
 
-    params = service._build_ws_params()
+    async with _running(monkeypatch, service) as connection:
+        params = connection.query
 
     assert params["modelId"] == "mistv3"
-    assert params["timeScaleFactor"] == 0.8
+    assert params["timeScaleFactor"] == "0.8"
 
 
-def test_inline_speed_lists_one_speed_per_bracketed_span():
+@pytest.mark.asyncio
+async def test_inline_speed_lists_one_speed_per_bracketed_span(monkeypatch):
     service = RimeTTSService(api_key="test-api-key")
 
-    text = f"{service.INLINE_SPEED('slow', 0.5)} and {service.INLINE_SPEED('fast', 1.5)}"
-    msg = service._build_msg(text)
+    async with _running(monkeypatch, service) as connection:
+        text = f"{service.INLINE_SPEED('slow', 0.5)} and {service.INLINE_SPEED('fast', 1.5)}"
+        await _send(service, TTSSpeakFrame(text))
+        [msg] = await connection.wait_for_texts(1)
 
-    assert msg["text"] == "[slow] and [fast]"
+    assert msg["text"].rstrip() == "[slow] and [fast]"
     assert msg["inlineSpeedAlpha"] == "0.5,1.5"
 
 
-def test_pronounce_wraps_the_phoneme_in_braces():
+@pytest.mark.asyncio
+async def test_pronounce_wraps_the_phoneme_in_braces(monkeypatch):
     service = RimeTTSService(api_key="test-api-key")
 
-    text = service.PRONOUNCE("Say hello", "hello", "h'El0")
-    msg = service._build_msg(text)
+    async with _running(monkeypatch, service) as connection:
+        await _send(service, TTSSpeakFrame(service.PRONOUNCE("Say hello", "hello", "h'El0")))
+        [msg] = await connection.wait_for_texts(1)
 
-    assert msg["text"] == "Say {h'El0}"
+    assert msg["text"].rstrip() == "Say {h'El0}"
     assert msg["phonemizeBetweenBrackets"] is True
 
 
-def test_non_json_service_defaults_to_coda_without_a_voice():
+@pytest.mark.asyncio
+async def test_non_json_service_defaults_to_coda_without_a_voice(monkeypatch):
     with pytest.warns(DeprecationWarning, match="RimeNonJsonTTSService"):
         service = RimeNonJsonTTSService(api_key="test-api-key")
 
-    assert service._settings.model == "coda"
-    assert service._settings.voice is None
-    assert service._url == "wss://users.rime.ai/ws"
+    assert service.settings.model == "coda"
+    assert service.settings.voice is None
+
+    async with _running(monkeypatch, service) as connection:
+        url = connection.url
+
+    assert url.startswith("wss://users.rime.ai/ws?")
+    assert connection.query["modelId"] == "coda"
+    assert "speaker" not in connection.query
 
 
 class _ErrorResponse:
@@ -155,10 +258,21 @@ async def test_mist_text_settings_are_included_in_http_payload():
     assert session.payload["noTextNormalization"] is True
 
 
-def test_spell_tag_aggregator_keeps_the_settings_language():
+@pytest.mark.asyncio
+async def test_spell_tag_aggregator_keeps_the_settings_language(monkeypatch):
+    # French doesn't take "ex." as the end of a sentence, English does.
     service = RimeTTSService(
         api_key="test-api-key",
         settings=RimeTTSService.Settings(voice="voice", language=Language.FR),
     )
 
-    assert service._text_aggregator.language == "fr"
+    async with _running(monkeypatch, service) as connection:
+        await _send(
+            service,
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Voir p. ex. ceci. Ok"),
+            LLMFullResponseEndFrame(),
+        )
+        texts = [msg["text"] for msg in await connection.wait_for_texts(2)]
+
+    assert texts[0].strip() == "Voir p. ex. ceci."

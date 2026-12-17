@@ -64,9 +64,9 @@ Environment variables:
   sends every call through its registrar, on the connection the registration
   keeps alive, so the far end sees the registrar's address; an unregistered
   one calls the host in the address dialled.
-- SIP_RTP_TIMEOUT (optional) - Seconds without received RTP after which a
+- SIP_RTP_TIMEOUT (optional) - Seconds without received audio after which a
   call is closed as dead, so a hang-up that never arrives does not leave the
-  session running; default 0 (off).
+  session running; default 30, 0 turns it off.
 - SIP_AUDIO_CODECS (optional) - Comma-separated codec preference list by
   stack name, e.g. "opus/48000/2,PCMU/8000/1".
 - SIP_AUTH_USER (optional) - Digest username when it differs from the user
@@ -120,6 +120,7 @@ Example, the configured layer::
                 await cleanup(session, config)
 """
 
+import dataclasses
 import os
 import uuid
 from typing import Any
@@ -386,11 +387,12 @@ def sip_runner_arguments(
     ``SIP_REG_INTERVAL``, ``SIP_RTP_TIMEOUT``, ``SIP_INSTANCE_ID``,
     ``SIP_NATIVE_LOG_LEVEL``, ``SIP_TRACE``, ``SIP_NET_INTERFACE``,
     ``SIP_PORT``, ``SIP_JITTER_BUFFER``, ``SIP_MEDIA_ENCRYPTION``,
-    ``SIP_EXTRA_CONFIG``) on top of the account, and carries
-    the session's ``body``, ``session_id``, signal flags and ``cli_args``
-    over from ``runner_args`` when given. The development runner, its routes and
-    :func:`~pipecat.runner.utils.create_transport` all build their SIP
-    arguments here, so a bot that calls it gets exactly what they would.
+    ``SIP_EXTRA_CONFIG``) on top of the account, and carries the session's
+    runner arguments over from ``runner_args`` when given: every field
+    :class:`~pipecat.runner.types.RunnerArguments` declares. The development
+    runner, its routes and :func:`~pipecat.runner.utils.create_transport` all
+    build their SIP arguments here, so a bot that calls it gets exactly what
+    they would.
 
     Args:
         config: The account, from :func:`configure`.
@@ -406,7 +408,7 @@ def sip_runner_arguments(
     """
     try:
         reg_interval = int(os.getenv("SIP_REG_INTERVAL", "240"))
-        rtp_timeout = int(os.getenv("SIP_RTP_TIMEOUT", "0"))
+        rtp_timeout = int(os.getenv("SIP_RTP_TIMEOUT", "30"))
     except ValueError:
         raise ValueError(
             "SIP_REG_INTERVAL and SIP_RTP_TIMEOUT must be integers (seconds)"
@@ -457,8 +459,6 @@ def sip_runner_arguments(
         session_id=runner_args.session_id if runner_args is not None else None,
     )
     if runner_args is not None:
-        args.handle_sigint = runner_args.handle_sigint
-        args.handle_sigterm = runner_args.handle_sigterm
-        args.pipeline_idle_timeout_secs = runner_args.pipeline_idle_timeout_secs
-        args.cli_args = runner_args.cli_args
+        for f in dataclasses.fields(RunnerArguments):
+            setattr(args, f.name, getattr(runner_args, f.name))
     return args

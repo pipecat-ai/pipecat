@@ -58,7 +58,8 @@ Supported transports:
 - Daily - Creates rooms and tokens, runs bot as participant
 - LiveKit - Mints room tokens, runs bot as participant
 - MOQ - Media over QUIC, connects to a MOQ relay for pub/sub streaming
-- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel
+- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel,
+  and Amazon Connect (WebSocket only; set AMAZON_CONNECT_A2A_API_KEY)
 - WebRTC - Provides local WebRTC interface with prebuilt UI
 
 The ``/start`` endpoint accepts::
@@ -93,7 +94,7 @@ To run locally:
   ``--moq-tls-generate localhost`` are the defaults)
 - MOQ (bot and browser both dial a relay): ``python bot.py -t moq --moq-connect
   https://cdn.moq.dev/anon``
-- Phone, with the Pipecat Playground app: ``python bot.py --host 0.0.0.0``, then scan the
+- Phone, with the Pipecat Prebuilt app: ``python bot.py --host 0.0.0.0``, then scan the
   QR code the runner prints
 - SIP (server: ``/start`` with transport ``sip`` and the Daily SIP-trunk webhook at
   ``/daily-sip-trunk-webhook``): ``python bot.py -t sip``
@@ -106,9 +107,11 @@ To run locally:
 import argparse
 import asyncio
 import base64
+import codecs
 import hashlib
 import hmac
 import importlib.util
+import io
 import json
 import mimetypes
 import os
@@ -178,7 +181,7 @@ except ImportError as e:
 load_dotenv(override=True)
 os.environ["ENV"] = "local"
 
-TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel"]
+TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel", "amazon_connect"]
 TRANSPORT_ROUTE_DEPENDENCIES = {
     "daily": ("daily",),
     "livekit": ("livekit.api",),
@@ -344,15 +347,15 @@ def _lan_address(host: str) -> str | None:
 
 
 def _mobile_link(args: argparse.Namespace) -> str | None:
-    """Return the link that opens Pipecat Playground, the mobile prebuilt, on this bot.
+    """Return the link that opens Pipecat Prebuilt, the mobile app, on this bot.
 
     Args:
         args: Parsed runner arguments.
 
     Returns:
         A ``pipecat://connect`` link, or ``None`` when a phone can't reach the
-        runner. The link names the transport only when the runner is limited
-        to one the app supports; otherwise the app uses the one picked in it.
+        runner. The link names no transport: the app asks ``/status`` which
+        ones the runner supports.
     """
     address = _lan_address(args.host)
     if address is None:
@@ -360,10 +363,6 @@ def _mobile_link(args: argparse.Namespace) -> str | None:
     if ":" in address:
         address = f"[{address}]"
     query = {"url": f"http://{address}:{args.port}"}
-    if args.transport == "webrtc":
-        query["transport"] = "smallwebrtc"
-    elif args.transport == "daily":
-        query["transport"] = "daily"
     return f"pipecat://connect?{urlencode(query, safe=':/')}"
 
 
@@ -504,6 +503,21 @@ def _display_width(text: str) -> int:
     return width
 
 
+def _ensure_utf8_output():
+    """Switch stdout and stderr to UTF-8 if they use another encoding.
+
+    The runner prints box drawing characters and emoji. On Windows, a stream
+    redirected to a file or pipe uses the ANSI code page (e.g. cp1252), which
+    can't encode them, so printing would raise ``UnicodeEncodeError``. Both
+    streams switch so that output redirected to one file shares one encoding.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        if codecs.lookup(stream.encoding).name != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
 def _print_dev_runner_banner():
     """Print a bordered banner identifying this as the development runner.
 
@@ -582,7 +596,7 @@ def _print_startup_message(args: argparse.Namespace):
         else:
             print(f"   → Open: {_runner_url(args)}")
     elif args.transport in TELEPHONY_TRANSPORTS:
-        print(f"🚀 Bot ready! ({args.transport.capitalize()})")
+        print(f"🚀 Bot ready! ({args.transport.replace('_', ' ').title()})")
         if not _transport_routes_enabled(args.transport):
             print(f"   → Telephony disabled ({TRANSPORT_INSTALL_HINTS['telephony']})")
         else:
@@ -962,7 +976,7 @@ def _setup_unified_start_route(
 
             existing_room_url = os.getenv("DAILY_ROOM_URL")
             session_id = str(uuid.uuid4())
-            result: StartBotResult | None = None
+            result = StartBotResult(sessionId=session_id)
 
             if create_daily_room or existing_room_url:
                 from pipecat.runner.daily import configure
@@ -1007,17 +1021,14 @@ def _setup_unified_start_route(
                         body=body,
                         session_id=session_id,
                     )
-                    result = StartBotResult(
-                        dailyRoom=room_url,
-                        dailyToken=token,
-                        sessionId=session_id,
-                    )
-                    if upload_url := _advertised_file_upload_url(session_id):
-                        result["fileUploadUrl"] = upload_url
+                    result["dailyRoom"] = room_url
+                    result["dailyToken"] = token
             else:
                 runner_args = RunnerArguments(
                     body=body, session_id=session_id, file_storage=RUNNER_FILE_STORAGE
                 )
+            if upload_url := _advertised_file_upload_url(session_id):
+                result["fileUploadUrl"] = upload_url
 
             runner_args.cli_args = args
 
@@ -1780,7 +1791,7 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
     if not _transport_routes_enabled("telephony"):
         return
 
-    if args.transport in TELEPHONY_TRANSPORTS:
+    if args.transport in TELEPHONY_TRANSPORTS and args.transport != "amazon_connect":
         # XML response templates (Exotel doesn't use XML webhooks)
         XML_TEMPLATES = {
             "twilio": f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1817,7 +1828,35 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
                 xml_content = XML_TEMPLATES.get(args.transport, "<Response></Response>")
                 return HTMLResponse(content=xml_content, media_type="application/xml")
 
+    def _is_amazon_connect_request(websocket: WebSocket) -> bool:
+        # Connect marks its upgrade request with the A2A extensions header, which lets the
+        # runner tell it apart from other providers before the connection is accepted.
+        if args.transport == "amazon_connect":
+            return True
+        return args.transport is None and "a2a-extensions" in websocket.headers
+
+    async def _handle_amazon_connect_ws(websocket: WebSocket):
+        """Authenticate with the API key Connect sends as a bearer token, then run the bot."""
+        from pipecat.serializers.amazon_connect import EXTENSION_URI
+
+        api_key = os.environ.get("AMAZON_CONNECT_A2A_API_KEY", "")
+        bearer = websocket.headers.get("authorization", "")
+        if not api_key or not hmac.compare_digest(bearer.encode(), f"Bearer {api_key}".encode()):
+            logger.warning(
+                "Amazon Connect connection rejected: invalid bearer token"
+                if api_key
+                else "Amazon Connect connection rejected: AMAZON_CONNECT_A2A_API_KEY is not set"
+            )
+            # Closing before accepting fails the upgrade with an HTTP 403.
+            await websocket.close()
+            return
+        await websocket.accept(headers=[(b"a2a-extensions", EXTENSION_URI.encode())])
+        await _run_telephony_bot(websocket, args)
+
     async def _handle_telephony_ws(websocket: WebSocket, path_token: str | None = None):
+        if _is_amazon_connect_request(websocket):
+            await _handle_amazon_connect_ws(websocket)
+            return
         if args.ws_auth == "token":
             token = path_token or _extract_ws_token(websocket)
             if not token or not _verify_and_consume_ws_token(ws_used_tokens, token):
@@ -1831,6 +1870,8 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
             return
         await websocket.accept()
         logger.debug("WebSocket connection accepted")
+        # Admitted without Connect's bearer token, so it cannot become a Connect session.
+        websocket.state.pipecat_generic_telephony = True
         await _run_telephony_bot(websocket, args)
 
     @app.websocket("/ws")
@@ -2492,6 +2533,8 @@ def main(parser: argparse.ArgumentParser | None = None):
 
     # The dial-in webhook is mounted only inside _setup_daily_routes, so --dialin is a
     # no-op for non-Daily transports; nothing to validate here.
+
+    _ensure_utf8_output()
 
     # Log level
     logger.remove()

@@ -19,6 +19,8 @@ from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams, VideoInSourceParams
 from pipecat.transports.heygen.transport import HeyGenOutputTransport
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 class TestBotCapabilities(unittest.TestCase):
@@ -145,8 +147,10 @@ class TestBotReadyCapabilities(unittest.IsolatedAsyncioTestCase):
     async def test_bot_ready_carries_worker_capabilities(self):
         capabilities = BotCapabilities(audio_in=True, audio_out=True, video_in=False)
         processor = RTVIProcessor()
-        processor._setup = SimpleNamespace(
-            pipeline_worker=SimpleNamespace(capabilities=capabilities)
+        await processor.setup(
+            frame_processor_setup(
+                TaskManager(), pipeline_worker=SimpleNamespace(capabilities=capabilities)
+            )
         )
         processor.push_transport_message = AsyncMock()
 

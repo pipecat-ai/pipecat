@@ -1,0 +1,1 @@
+- `InworldRealtimeLLMService`'s `TextGenerationConfig` now accepts Inworld's `repetition_penalty`, `stop_sequences` and `seed` generation parameters.
