@@ -109,6 +109,10 @@ EXCLUDED_SERVICES: dict[str, str] = {
         "Hears the user but replies with text, so it needs a TTS service and no STT; "
         "neither the cascade nor the realtime bot template fits that."
     ),
+    "GradiumMultiSpeakerTTSService": (
+        "Voices several characters from one LLM response, which needs a prompt "
+        "written for them; the bot templates write a single-voice assistant."
+    ),
 }
 
 

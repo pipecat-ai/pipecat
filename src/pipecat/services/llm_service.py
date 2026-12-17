@@ -91,6 +91,7 @@ from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.file_resolver import FileResolver
 from pipecat.utils.log_config import _get_llm_context_log_mode, _LLMContextLogMode
+from pipecat.utils.text.speakers import speaker_instructions
 from pipecat.utils.types import assert_given
 
 if TYPE_CHECKING:
@@ -450,6 +451,10 @@ class LLMService(AIService, Generic[TAdapter]):
         # The instruction as last composed, so a recomposition that changes
         # nothing (every tool sync recomposes) is not logged again.
         self._composed_system_instruction: str | None = None
+        # The speakers the TTS service downstream voices, from its latest
+        # TTSMetadataFrame, when it voices several: the LLM is taught to tag
+        # each line with its speaker.
+        self._tts_speakers: list[str] | None = None
         # With expressive conversation on, the expression the TTS service
         # downstream performs, from its latest TTSMetadataFrame, and the
         # signals perceived of how the user spoke, from the latest
@@ -1023,9 +1028,14 @@ class LLMService(AIService, Generic[TAdapter]):
         await self._cancel_frame_in_progress(context_frame)
 
     def _handle_tts_metadata(self, frame: TTSMetadataFrame):
-        """Teach the expression the TTS service performs, replacing any before it."""
-        self._tts_expression = frame.expression
-        self._warn_about_policy()
+        """Teach the speakers the TTS service voices, and the expression it performs.
+
+        The expression only with expressive conversation on.
+        """
+        self._tts_speakers = frame.speakers
+        if self._expressive:
+            self._tts_expression = frame.expression
+            self._warn_about_policy()
         self._compose_system_instruction()
 
     def _warn_about_policy(self):
@@ -1065,7 +1075,8 @@ class LLMService(AIService, Generic[TAdapter]):
         Joins the user's base system instruction (the single source of truth,
         captured at construction and refreshed on runtime ``system_instruction``
         updates) with any appended instructions (e.g. the ``UIWorker`` prompt
-        guide), how to read perception and the expression tags the TTS service
+        guide), the speaker tags, when the TTS service voices several speakers,
+        how to read perception and the expression tags the TTS service
         performs (with expressive conversation on), and what each LLM
         extension contributes, in extension order. Safe to call repeatedly — it always
         rebuilds from the base, so it never compounds, and it logs the result
@@ -1074,6 +1085,8 @@ class LLMService(AIService, Generic[TAdapter]):
         base = self._base_system_instruction
         parts = [base] if base else []
         parts.extend(self._appended_system_instructions)
+        if self._tts_speakers:
+            parts.append(speaker_instructions(self._tts_speakers))
         expression = expression_instructions(
             None if self._tagged_after_llm else self._tts_expression,
             self._expression_policy,
@@ -1204,7 +1217,7 @@ class LLMService(AIService, Generic[TAdapter]):
             await self._handle_summary_request(frame)
         elif isinstance(frame, ClientFunctionCallResultFrame):
             self._handle_client_function_call_result(frame)
-        elif isinstance(frame, TTSMetadataFrame) and self._expressive:
+        elif isinstance(frame, TTSMetadataFrame):
             self._handle_tts_metadata(frame)
         elif isinstance(frame, PerceptionMetadataFrame) and self._expressive:
             self._perception = frame.perception

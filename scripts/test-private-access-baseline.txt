@@ -84,7 +84,7 @@ tests/test_gradium_server_logs.py _connect_websocket 1
 tests/test_gradium_server_logs.py _receive_messages 2
 tests/test_gradium_server_logs.py _websocket 3
 tests/test_gradium_server_logs.py _websocket_connect 1
-tests/test_gradium_tts.py _build_setup_msg 3
+tests/test_gradium_tts.py _build_setup_msg 2
 tests/test_gradium_tts.py _update_settings 1
 tests/test_krisp_ip_user_turn_start_strategy.py _audio_buffer 4
 tests/test_krisp_ip_user_turn_start_strategy.py _decision_made 1
