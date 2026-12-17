@@ -174,6 +174,7 @@ IMPORTS = {
     "inworld_realtime": [
         "from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService"
     ],
+    "meta_realtime": ["from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService"],
     "xai_realtime": [
         "from pipecat.services.xai.realtime.events import SessionProperties",
         "from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService",
