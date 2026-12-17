@@ -23,7 +23,7 @@ class TestLiveKitDTMF(unittest.IsolatedAsyncioTestCase):
 
             transport = SimpleNamespace(_client=SimpleNamespace(send_dtmf=send))
             frame = frame_type(buttons=[KeypadEntry.ONE, KeypadEntry.TWO, KeypadEntry.POUND])
-            await LiveKitOutputTransport._write_dtmf_native(transport, frame)
+            await LiveKitOutputTransport._write_dtmf(transport, frame)
             self.assertEqual(sent, ["1", "2", "#"])
 
     async def test_failure_stops_remaining_digits_and_is_observable(self):
@@ -40,7 +40,7 @@ class TestLiveKitDTMF(unittest.IsolatedAsyncioTestCase):
                 _client=SimpleNamespace(send_dtmf=send), push_error=AsyncMock()
             )
             frame = frame_type(buttons=[KeypadEntry.ONE, KeypadEntry.TWO, KeypadEntry.POUND])
-            await LiveKitOutputTransport._write_dtmf_native(transport, frame)
+            await LiveKitOutputTransport._write_dtmf(transport, frame)
             self.assertEqual(sent, ["1", "2"])
             transport.push_error.assert_awaited_once()
             self.assertIs(transport.push_error.await_args.kwargs["exception"], failure)
@@ -52,7 +52,7 @@ class TestLiveKitDTMF(unittest.IsolatedAsyncioTestCase):
         )
         frame = OutputDTMFFrame(buttons=[KeypadEntry.ONE, KeypadEntry.TWO])
         with self.assertRaises(asyncio.CancelledError):
-            await LiveKitOutputTransport._write_dtmf_native(transport, frame)
+            await LiveKitOutputTransport._write_dtmf(transport, frame)
         transport._client.send_dtmf.assert_awaited_once_with("1")
         transport.push_error.assert_not_awaited()
 

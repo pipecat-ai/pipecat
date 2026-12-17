@@ -4,17 +4,20 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Unit tests for BackendLLMWorker and _BackendSession.
+"""Unit tests for BackendLLMWorker and the session a frontend holds with it.
 
 A scripted LLM service stands in for the backend model: each LLMContextFrame
 plays the next scripted response (text and/or function calls), so the tests
 exercise the real aggregators, tool loop and job plumbing under a
-WorkerRunner, driven through a _BackendSession as a frontend drives them.
+WorkerRunner, driven through a connector's session as a frontend drives them.
 """
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -30,8 +33,15 @@ from pipecat.frames.frames import (
     LLMThoughtStartFrame,
     LLMThoughtTextFrame,
 )
-from pipecat.pipeline.job_context import JobError
+from pipecat.pipeline.job_context import JobError, JobGroupError, JobGroupParams, JobParams
 from pipecat.pipeline.job_decorator import job
+from pipecat.pipeline.llm_with_backend import (
+    BackendConnector,
+    ExplicitBackendRequestStrategy,
+    TranscriptBackendRequestStrategy,
+)
+from pipecat.pipeline.llm_with_backend.connector import ConnectorContext
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import (
@@ -43,16 +53,15 @@ from pipecat.services.settings import LLMSettings
 from pipecat.workers.base_worker import BaseWorker
 from pipecat.workers.llm import BackendLLMWorker
 from pipecat.workers.llm.backend_llm_worker import (
+    ATTACH_JOB_NAME,
     BACKEND_PAIRING_INSTRUCTION,
+    MESSAGE_JOB_NAME,
     SPOKEN_MARK,
     BackendError,
+    BackendEvent,
     BackendIdle,
     BackendOutput,
     BackendToolCall,
-    _BackendSession,
-    _render_explicit_request,
-    _render_transcript_request,
-    _split_spoken,
 )
 from pipecat.workers.runner import WorkerRunner
 
@@ -154,21 +163,34 @@ async def book_taxi(params: FunctionCallParams, time: str):
     await params.result_callback({"status": "done"})
 
 
-def test_render_transcript_request_is_the_instruction_alone_when_nothing_was_said():
-    assert _render_transcript_request([], instruction="Do it") == "Do it"
+def _delegate_call(
+    messages: list | None = None, arguments: dict | None = None
+) -> FunctionCallParams:
+    """A ``delegate`` call on a frontend whose context holds the messages."""
+    return FunctionCallParams(
+        function_name="delegate",
+        tool_call_id="call_1",
+        arguments=arguments or {},
+        llm=SimpleNamespace(push_frame=AsyncMock(), broadcast_frame=AsyncMock()),  # type: ignore[arg-type]
+        pipeline_worker=None,  # type: ignore[arg-type]
+        context=LLMContext(messages or []),
+        result_callback=AsyncMock(),
+    )
 
 
-def test_a_mark_on_a_later_line_is_not_spoken_as_text():
-    note, spoken = _split_spoken("Found it.\n\n>> The test is fixed.\n>> All 42 pass.")
-    assert (note, spoken) == ("Found it.", "The test is fixed.\nAll 42 pass.")
+@pytest.mark.asyncio
+async def test_an_explicit_request_puts_the_instruction_after_the_request():
+    strategy = ExplicitBackendRequestStrategy(request_instruction="Do it")
+    request = await strategy.compose_request(_delegate_call(arguments={"request": "Book a taxi"}))
+    assert request == "Book a taxi\n\nDo it"
 
 
-def test_render_explicit_request_puts_the_instruction_after_the_request():
-    assert _render_explicit_request("Book a taxi", instruction="Do it") == "Book a taxi\n\nDo it"
-
-
-def test_render_transcript_request_points_the_backend_at_the_conversation():
-    rendered = _render_transcript_request([{"role": "user", "content": "what's the weather"}])
+@pytest.mark.asyncio
+async def test_a_transcript_request_points_the_backend_at_the_conversation():
+    strategy = TranscriptBackendRequestStrategy()
+    rendered = await strategy.compose_request(
+        _delegate_call([{"role": "user", "content": "what's the weather"}])
+    )
     assert rendered == (
         "Voice conversation so far:\n"
         "USER: what's the weather\n"
@@ -198,26 +220,30 @@ def test_a_payload_coerces_the_flags_it_carries():
     assert (rebuilt.is_thought, rebuilt.prefers_spoken) == (True, False)
 
 
-def test_render_transcript_request_flattens_what_a_transcript_can_hold():
-    """A frontend can pass its context slice as-is; only spoken text survives."""
-    rendered = _render_transcript_request(
-        [
-            {"role": "system", "content": "You are helpful."},
-            {"role": "user", "content": [{"type": "text", "text": "what is this"}]},
-            {
-                "role": "assistant",
-                "content": "Let me look.",
-                "tool_calls": [
-                    {
-                        "id": "call_1",
-                        "type": "function",
-                        "function": {"name": "look", "arguments": "{}"},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": "call_1", "content": '{"seen": true}'},
-            LLMSpecificMessage(llm="anthropic", message={"type": "thought", "text": "hmm"}),
-        ],
+@pytest.mark.asyncio
+async def test_a_transcript_request_flattens_what_a_transcript_can_hold():
+    """A frontend's context goes over as-is; only spoken text survives."""
+    strategy = TranscriptBackendRequestStrategy()
+    rendered = await strategy.compose_request(
+        _delegate_call(
+            [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": [{"type": "text", "text": "what is this"}]},
+                {
+                    "role": "assistant",
+                    "content": "Let me look.",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "look", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"seen": true}'},
+                LLMSpecificMessage(llm="anthropic", message={"type": "thought", "text": "hmm"}),
+            ]
+        )
     )
     assert rendered == (
         "Voice conversation so far:\n"
@@ -263,7 +289,66 @@ async def _drive(runner: WorkerRunner, requester: BaseWorker, backend: BackendLL
     await asyncio.wait_for(asyncio.gather(runner.run(), run_body()), timeout=15)
 
 
-async def _until_idle(session: _BackendSession) -> list:
+class _Frontend(BackendConnector):
+    """A connector that keeps what the backend produces for the test, in place of a frontend.
+
+    Iterating it yields the backend's events until the session ends.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.bind(ConnectorContext(backend_name="backend", frontend_is_realtime=False))
+        self._events: asyncio.Queue[BackendEvent | None] = asyncio.Queue()
+
+    @property
+    def capabilities(self) -> dict[str, bool]:
+        assert self.session is not None
+        return self.session.capabilities
+
+    async def send(self, request: str) -> str:
+        assert self.session is not None
+        return await self.session.send(request)
+
+    async def deliver(self, frontend: Any, event: BackendEvent) -> None:
+        await self._events.put(event)
+
+    async def hold_session(self, worker: BaseWorker):
+        await self.run_session(worker, None)  # type: ignore[arg-type]
+        await self._events.put(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> BackendEvent:
+        event = await self._events.get()
+        if event is None:
+            raise StopAsyncIteration
+        return event
+
+
+async def _until(condition, timeout: float = 5.0):
+    """Wait for a condition to hold."""
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@asynccontextmanager
+async def _attached(worker: BaseWorker):
+    """Attach to the backend as a frontend does, closing the session on the way out."""
+    frontend = _Frontend()
+    holding = asyncio.create_task(frontend.hold_session(worker))
+    await _until(lambda: frontend.session is not None or holding.done())
+    try:
+        assert frontend.session is not None, "the backend did not take the attachment"
+        yield frontend
+    finally:
+        if frontend.session is not None:
+            await frontend.session.close()
+        await holding
+
+
+async def _until_idle(session: _Frontend) -> list:
     """Collect the session's events up to and including the next idle."""
     events = []
     async for event in session:
@@ -286,7 +371,7 @@ async def test_an_attached_frontend_hears_the_backend_work_a_request_through():
     statuses: list[str] = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             statuses.append(await session.send("what's the weather in seattle"))
             events.extend(await _until_idle(session))
             assert session.capabilities == {"steering": True, "progress": True}
@@ -338,7 +423,7 @@ async def test_a_message_sent_while_the_model_runs_is_taken_up_by_the_next_run()
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             statuses.append(await session.send("First"))
             await asyncio.wait_for(lookup_started.wait(), 5)
             statuses.append(await session.send("Second"))
@@ -376,7 +461,7 @@ async def test_a_message_sent_while_a_synchronous_tool_is_in_flight_waits_for_it
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("First")
             await asyncio.wait_for(lookup_started.wait(), 5)
             assert (await session.send("Second")) == "working"
@@ -421,7 +506,7 @@ async def test_a_message_sent_while_only_an_asynchronous_tool_is_in_flight_runs_
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("First")
             await asyncio.wait_for(lookup_started.wait(), 5)
             assert (await session.send("Second")) == "working"
@@ -461,15 +546,11 @@ async def test_closing_the_session_stops_the_backend_and_the_next_session_starts
     second: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("First")
             await asyncio.wait_for(started.wait(), 5)
-        for _ in range(50):
-            if backend._attached is None and not backend.working:
-                break
-            await asyncio.sleep(0.1)
-        assert backend._attached is None
-        async with _BackendSession(requester, "backend") as session:
+        await _until(lambda: not backend.working)
+        async with _attached(requester) as session:
             await session.send("Second")
             second.extend(await _until_idle(session))
 
@@ -493,7 +574,7 @@ async def test_detaching_lets_go_of_a_request_held_for_a_call_in_flight():
     backend, requester, runner = _attached_backend(llm, tools=[slow_lookup])
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("First")
             await asyncio.wait_for(lookup_started.wait(), 5)
             # Held for the synchronous call in flight.
@@ -513,14 +594,22 @@ async def test_a_second_frontend_cannot_attach_and_a_message_needs_an_attached_f
     other = BaseWorker("other")
 
     async def body():
-        with pytest.raises(JobError, match="no frontend is attached"):
-            await _BackendSession(requester, "backend").send("Anyone there?")
-        async with _BackendSession(requester, "backend") as session:
+        message = requester.job(
+            "backend", params=JobParams(name=MESSAGE_JOB_NAME, payload={"request": "Anyone there?"})
+        )
+        with pytest.raises(JobError):
+            async with message:
+                pass
+        assert "no frontend is attached" in message.response["error"]
+        async with _attached(requester) as session:
             await session.send("Hello")
             await _until_idle(session)
-            async with _BackendSession(other, "backend") as second:
-                with pytest.raises(JobError, match="already attached"):
-                    await second.__anext__()
+            second = await other.create_job_group_and_request_job(
+                ["backend"], params=JobGroupParams(name=ATTACH_JOB_NAME)
+            )
+            with pytest.raises(JobGroupError):
+                await second.wait()
+            assert "already attached" in second.responses["backend"]["error"]
 
     await runner.add_workers(other)
     await _drive(runner, requester, backend, body)
@@ -533,7 +622,7 @@ async def test_a_backend_error_reaches_the_frontend_and_the_stream_goes_on():
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("First")
             async for event in session:
                 events.append(event)
@@ -580,7 +669,7 @@ async def test_an_attached_frontend_hears_thoughts_and_the_apps_own_outputs():
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("Do it")
             events.extend(await _until_idle(session))
 
@@ -615,7 +704,7 @@ async def test_the_session_ignores_stream_updates_it_does_not_know():
 
     async def body():
         try:
-            async with _BackendSession(requester, "backend") as session:
+            async with _attached(requester) as session:
                 events.extend(await _until_idle(session))
         finally:
             await runner.cancel()
@@ -645,7 +734,7 @@ async def test_transform_output_shapes_what_the_model_writes():
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("Do it")
             events.extend(await _until_idle(session))
 
@@ -675,7 +764,7 @@ async def test_a_marked_message_beside_tool_calls_is_spoken_and_the_calls_still_
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("Check my flight and book a taxi")
             events.extend(await _until_idle(session))
 
@@ -714,7 +803,7 @@ async def test_a_mark_partway_through_a_message_splits_it_into_a_note_and_a_resu
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("Fix the test and look up the runbook")
             events.extend(await _until_idle(session))
 
@@ -725,6 +814,25 @@ async def test_a_mark_partway_through_a_message_splits_it_into_a_note_and_a_resu
         ("Found the issue: a fixed backoff. Fixing it next.", False),
         ("The runbook says to check the status page first.", True),
         ("Fixed, and the tests pass.", True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_mark_on_a_later_line_is_not_spoken_as_text():
+    llm = _ScriptedLLM([[("text", "Found it.\n\n>> The test is fixed.\n>> All 42 pass.")]])
+    backend, requester, runner = _attached_backend(llm)
+    events: list = []
+
+    async def body():
+        async with _attached(requester) as session:
+            await session.send("Fix the test")
+            events.extend(await _until_idle(session))
+
+    await _drive(runner, requester, backend, body)
+
+    assert [(e.text, e.prefers_spoken) for e in events if isinstance(e, BackendOutput)] == [
+        ("Found it.", False),
+        ("The test is fixed.\nAll 42 pass.", True),
     ]
 
 
@@ -752,7 +860,7 @@ async def test_an_unmarked_message_is_a_note_and_a_thought_is_never_spoken():
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("Look it up")
             await asyncio.wait_for(lookup_started.wait(), 5)
             assert (await session.send("Never mind")) == "working"
@@ -778,7 +886,7 @@ def test_the_model_is_told_how_what_it_writes_reaches_the_user():
     llm = _ScriptedLLM([])
     BackendLLMWorker(llm=llm)
 
-    told = llm._settings.system_instruction or ""
+    told = llm.settings.system_instruction or ""
     assert BACKEND_PAIRING_INSTRUCTION in told
     assert SPOKEN_MARK in BACKEND_PAIRING_INSTRUCTION
 
@@ -793,12 +901,15 @@ def test_the_llm_runs_at_its_providers_default_thinking():
 
 
 def test_pipeline_worker_arguments_reach_the_worker():
-    backend = BackendLLMWorker(
-        llm=_ScriptedLLM([]), conversation_id="conversation-1", idle_timeout_secs=30
-    )
+    with patch.object(
+        PipelineWorker, "__init__", autospec=True, side_effect=PipelineWorker.__init__
+    ) as init:
+        BackendLLMWorker(
+            llm=_ScriptedLLM([]), conversation_id="conversation-1", idle_timeout_secs=30
+        )
 
-    assert backend._conversation_id == "conversation-1"
-    assert backend._idle_timeout_secs == 30
+    assert init.call_args.kwargs["conversation_id"] == "conversation-1"
+    assert init.call_args.kwargs["idle_timeout_secs"] == 30
 
 
 def test_an_llm_that_declines_the_backend_role_is_refused():
@@ -814,7 +925,7 @@ def test_an_app_can_replace_the_backends_pairing_instruction():
     llm = _ScriptedLLM([])
     BackendLLMWorker(llm=llm, pairing_instruction="Begin what the user should hear with >>.")
 
-    told = llm._settings.system_instruction or ""
+    told = llm.settings.system_instruction or ""
     assert "Begin what the user should hear with >>." in told
     assert BACKEND_PAIRING_INSTRUCTION not in told
 
@@ -831,7 +942,7 @@ async def test_a_tool_handler_that_raises_leaves_the_backend_working():
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("Do it")
             events.extend(await _until_idle(session))
 
@@ -860,7 +971,7 @@ async def test_a_chained_request_reports_at_each_step_and_idles_at_the_end():
     events: list = []
 
     async def body():
-        async with _BackendSession(requester, "backend") as session:
+        async with _attached(requester) as session:
             await session.send("Get me to the airport")
             events.extend(await _until_idle(session))
 

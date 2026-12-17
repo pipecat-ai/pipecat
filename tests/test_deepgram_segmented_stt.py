@@ -15,11 +15,13 @@ from aiohttp import web
 from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
 from pipecat.services.stt_latency import DEEPGRAM_SEGMENTED_TTFS_P99
 from pipecat.tests.utils import run_test
@@ -70,7 +72,19 @@ async def _run(aiohttp_client, app, **kwargs) -> list:
     """Transcribe one segment against ``app`` and return the frames yielded."""
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, app, session, **kwargs)
-        return [frame async for frame in service.run_stt(WAV)]
+        return await _transcribe_segment(service)
+
+
+async def _transcribe_segment(service: DeepgramSegmentedSTTService) -> list:
+    """Transcribe one segment with ``service`` and return the frames yielded."""
+    return [frame async for frame in service.run_stt(WAV)]
+
+
+async def _send_settings(
+    service: DeepgramSegmentedSTTService, delta: DeepgramSegmentedSTTService.Settings
+):
+    """Apply a settings update the way the pipeline delivers it."""
+    await service.process_frame(STTUpdateSettingsFrame(delta=delta), FrameDirection.DOWNSTREAM)
 
 
 async def _run_and_report(service: DeepgramSegmentedSTTService) -> ErrorFrame:
@@ -98,15 +112,15 @@ async def _run_and_report(service: DeepgramSegmentedSTTService) -> ErrorFrame:
 def test_defaults_use_nova_3_and_english():
     service = DeepgramSegmentedSTTService(api_key="k", aiohttp_session=object())
 
-    assert service._settings.model == "nova-3-general"
-    assert service._settings.language == "en"
-    assert service._settings.punctuate is True
+    assert service.settings.model == "nova-3-general"
+    assert service.settings.language == "en"
+    assert service.settings.punctuate is True
 
 
 def test_ttfs_latency_defaults_to_the_service_constant():
     service = DeepgramSegmentedSTTService(api_key="k", aiohttp_session=object())
 
-    assert service._ttfs_p99_latency == DEEPGRAM_SEGMENTED_TTFS_P99
+    assert service.service_metadata_frame().ttfs_p99_latency == DEEPGRAM_SEGMENTED_TTFS_P99
 
 
 #
@@ -120,9 +134,9 @@ async def test_transcribe_posts_the_wav_segment_with_the_key(aiohttp_client):
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, _listen_app(captured), session)
 
-        result = await service._transcribe(WAV)
+        frames = await _transcribe_segment(service)
 
-    assert result == _result()
+    assert frames[0].result == _result()
     assert captured["headers"]["Authorization"] == "Token test-key"
     assert captured["headers"]["Content-Type"] == "audio/wav"
     assert captured["body"] == WAV
@@ -219,10 +233,10 @@ async def test_an_extra_key_naming_a_setting_sets_it(aiohttp_client):
             settings=DeepgramSegmentedSTTService.Settings(extra={"smart_format": True}),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe_segment(service)
 
-    assert service._settings.smart_format is True
-    assert "smart_format" not in service._settings.extra
+    assert service.settings.smart_format is True
+    assert "smart_format" not in service.settings.extra
     assert [value for name, value in captured["query"] if name == "smart_format"] == ["true"]
 
 
@@ -232,8 +246,8 @@ async def test_a_settings_update_applies_to_the_next_request(aiohttp_client):
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, _listen_app(captured), session)
 
-        await service._update_settings(DeepgramSegmentedSTTService.Settings(smart_format=True))
-        await service._transcribe(WAV)
+        await _send_settings(service, DeepgramSegmentedSTTService.Settings(smart_format=True))
+        await _transcribe_segment(service)
 
     assert ("smart_format", "true") in captured["query"]
 
@@ -244,13 +258,13 @@ async def test_an_extra_key_naming_a_setting_updates_it_at_runtime(aiohttp_clien
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, _listen_app(captured), session)
 
-        await service._update_settings(
-            DeepgramSegmentedSTTService.Settings(extra={"smart_format": True})
+        await _send_settings(
+            service, DeepgramSegmentedSTTService.Settings(extra={"smart_format": True})
         )
-        await service._transcribe(WAV)
+        await _transcribe_segment(service)
 
-    assert service._settings.smart_format is True
-    assert "smart_format" not in service._settings.extra
+    assert service.settings.smart_format is True
+    assert "smart_format" not in service.settings.extra
     assert [value for name, value in captured["query"] if name == "smart_format"] == ["true"]
 
 
@@ -538,7 +552,7 @@ async def _run_timed_out(timeout: aiohttp.ClientTimeout) -> tuple[ErrorFrame, st
                 keyterm=["Jane Doe"], replace=["foo:bar"]
             ),
         )
-        frames = [frame async for frame in service.run_stt(WAV)]
+        frames = await _transcribe_segment(service)
     assert len(frames) == 1
     return frames[0], str(service)
 
@@ -589,7 +603,7 @@ async def test_a_settings_update_makes_a_rejected_service_usable_again(aiohttp_c
         service = await _service(aiohttp_client, _listen_app({}, status=403, body=body), session)
         await _run_and_report(service)
 
-        await service._update_settings(DeepgramSegmentedSTTService.Settings(model="nova-2"))
+        await _send_settings(service, DeepgramSegmentedSTTService.Settings(model="nova-2"))
 
     assert service.is_usable is True
 
@@ -637,16 +651,16 @@ async def test_a_cancelled_request_leaves_the_session_usable(aiohttp_client):
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, app, session)
 
-        request = asyncio.create_task(service._transcribe(WAV))
+        request = asyncio.create_task(_transcribe_segment(service))
         await received.wait()
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
             await request
         release.set()
 
-        result = await service._transcribe(WAV)
+        frames = await _transcribe_segment(service)
 
-    assert result == _result()
+    assert [f.result for f in frames] == [_result()]
     assert requests == 2
 
 
@@ -703,7 +717,7 @@ async def test_a_failure_to_connect_is_not_retried():
         service = DeepgramSegmentedSTTService(
             api_key="test-key", aiohttp_session=session, base_url="http://deepgram.invalid"
         )
-        frames = [frame async for frame in service.run_stt(WAV)]
+        frames = await _transcribe_segment(service)
 
     assert len([f for f in frames if isinstance(f, ErrorFrame)]) == 1
     assert connects == 1

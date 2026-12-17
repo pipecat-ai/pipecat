@@ -101,6 +101,7 @@ class VonageVideoConnectorTransportParams(TransportParams):
     Parameters:
         publisher_name: Name of the publisher stream.
         publisher_enable_opus_dtx: Whether to enable OPUS DTX for publisher audio.
+        publisher_enable_captions: Whether the published stream allows live captions.
         session_enable_migration: Whether to enable session migration.
         audio_in_auto_subscribe: Whether to automatically subscribe to audio streams.
         audio_in_frame_source: Audio source frames to emit: individual, mixed, or both.
@@ -116,6 +117,7 @@ class VonageVideoConnectorTransportParams(TransportParams):
 
     publisher_name: str = "Bot"
     publisher_enable_opus_dtx: bool = False
+    publisher_enable_captions: bool = False
     session_enable_migration: bool = False
     audio_in_auto_subscribe: bool = True
     audio_in_frame_source: AudioInFrameSource = AudioInFrameSource.MIXED
@@ -901,6 +903,7 @@ class VonageClient:
                     ),
                     has_audio=self._params.audio_out_enabled,
                     has_video=self._params.video_out_enabled,
+                    enable_captions=self._params.publisher_enable_captions,
                 ),
                 on_error_cb=self._on_publisher_error_cb,
                 on_stream_created_cb=self._on_publisher_stream_created_cb,

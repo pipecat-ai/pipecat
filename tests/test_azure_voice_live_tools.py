@@ -17,81 +17,13 @@ from typing import Any
 
 import pytest
 
+from pipecat.frames.frames import FunctionCallsStartedFrame, LLMContextFrame
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.azure.voice_live import events
-from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
+from pipecat.services.llm_service import FunctionCallParams
+from tests.azure_voice_live_helpers import VoiceLive, connected, voice_live_service
 
 CALL_ID = "call_1"
-
-
-class _EventRecorder:
-    """Records the client events sent via ``send_client_event``."""
-
-    def __init__(self):
-        self.events: list[Any] = []
-
-    async def __call__(self, event):
-        self.events.append(event)
-
-    def tool_outputs(self) -> list[tuple[str | None, str | None]]:
-        return [
-            (e.item.call_id, e.item.output)
-            for e in self.events
-            if isinstance(e, events.ConversationItemCreateEvent)
-            and e.item.type == "function_call_output"
-        ]
-
-    def responses_created(self) -> int:
-        return sum(isinstance(e, events.ResponseCreateEvent) for e in self.events)
-
-
-class _ErrorRecorder:
-    """Records the messages passed to ``push_error``."""
-
-    def __init__(self):
-        self.messages: list[str] = []
-
-    async def __call__(self, error_msg: str, **kwargs):
-        self.messages.append(error_msg)
-
-
-class _ScriptedWebSocket:
-    """Async-iterable websocket that yields scripted JSON strings."""
-
-    def __init__(self, messages: list[str]):
-        self._messages = list(messages)
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self) -> str:
-        if not self._messages:
-            raise StopAsyncIteration
-        return self._messages.pop(0)
-
-
-async def _ignore(*args, **kwargs) -> None:
-    """Stand-in for methods that need a linked processor."""
-
-
-def _make_service() -> tuple[AzureVoiceLiveLLMService, _EventRecorder, _ErrorRecorder]:
-    """Construct a service with recorded client events and errors, and no connection."""
-    service = AzureVoiceLiveLLMService(
-        api_key="test-key",
-        endpoint="https://my-resource.services.ai.azure.com",
-    )
-    sent = _EventRecorder()
-    errors = _ErrorRecorder()
-    service.send_client_event = sent
-    service.push_error = errors
-    service.push_frame = _ignore
-    service.start_processing_metrics = _ignore
-    service.start_ttfb_metrics = _ignore
-    # The session is configured by the time tool results arrive.
-    service._api_session_ready = True
-    service._llm_needs_conversation_setup = False
-    return service, sent, errors
 
 
 def _function_call_item(name: str = "get_current_weather") -> dict[str, Any]:
@@ -119,10 +51,19 @@ def _arguments_done(name: str | None, call_id: str = CALL_ID) -> dict[str, Any]:
     }
 
 
-async def _drive(service: AzureVoiceLiveLLMService, scripted: list[dict[str, Any]]) -> None:
-    """Feed scripted server-event dicts through the receive handler."""
-    service._websocket = _ScriptedWebSocket([json.dumps(e) for e in scripted])
-    await service._receive_task_handler()
+def _record_calls(live: VoiceLive) -> list[FunctionCallParams]:
+    """Register ``get_current_weather`` and return the calls it gets."""
+    calls: list[FunctionCallParams] = []
+
+    async def get_current_weather(params: FunctionCallParams):
+        calls.append(params)
+
+    live.service.register_function("get_current_weather", get_current_weather)
+    return calls
+
+
+async def _push(live: VoiceLive, context: LLMContext):
+    await live.send(LLMContextFrame(context=context))
 
 
 @pytest.mark.parametrize(
@@ -134,18 +75,11 @@ async def _drive(service: AzureVoiceLiveLLMService, scripted: list[dict[str, Any
 async def test_a_function_call_runs_once_its_arguments_are_done(name_in_arguments_event):
     """The call item is announced twice, by conversation.item.created and
     response.output_item.added, and runs once."""
-    service, _, _ = _make_service()
-    service._context = LLMContext()
-    calls = []
+    async with connected(voice_live_service()) as live:
+        calls = _record_calls(live)
+        await live.start_conversation(LLMContext())
 
-    async def _record_calls(function_calls):
-        calls.extend(function_calls)
-
-    service.run_function_calls = _record_calls
-
-    await _drive(
-        service,
-        [
+        await live.socket.feed(
             {"type": "conversation.item.created", "event_id": "e1", "item": _function_call_item()},
             {
                 "type": "response.output_item.added",
@@ -155,82 +89,77 @@ async def test_a_function_call_runs_once_its_arguments_are_done(name_in_argument
                 "item": _function_call_item(),
             },
             _arguments_done(name_in_arguments_event),
-        ],
-    )
+        )
+        await live.wait_for(lambda: bool(calls))
 
-    assert len(calls) == 1
-    assert calls[0].function_name == "get_current_weather"
-    assert calls[0].tool_call_id == CALL_ID
-    assert calls[0].arguments == {"location": "Hyderabad", "format": "celsius"}
-    assert service._pending_function_calls == {}
+        # The call is settled once it runs: repeated arguments run nothing more.
+        await live.socket.feed(_arguments_done(name_in_arguments_event))
+
+        # One run, broadcast upstream and downstream.
+        assert len(live.of_types(FunctionCallsStartedFrame)) == 2
+        assert len(calls) == 1
+        assert calls[0].function_name == "get_current_weather"
+        assert calls[0].tool_call_id == CALL_ID
+        assert calls[0].arguments == {"location": "Hyderabad", "format": "celsius"}
 
 
 @pytest.mark.asyncio
 async def test_arguments_for_an_unannounced_call_run_nothing():
-    service, _, _ = _make_service()
-    service._context = LLMContext()
-    calls = []
+    async with connected(voice_live_service()) as live:
+        calls = _record_calls(live)
+        await live.start_conversation(LLMContext())
 
-    async def _record_calls(function_calls):
-        calls.extend(function_calls)
+        await live.socket.feed(_arguments_done("get_current_weather", call_id="call_unknown"))
 
-    service.run_function_calls = _record_calls
-
-    await _drive(service, [_arguments_done("get_current_weather", call_id="call_unknown")])
-
-    assert calls == []
+        assert not live.of_types(FunctionCallsStartedFrame)
+        assert calls == []
 
 
 @pytest.mark.asyncio
 async def test_a_tool_result_is_sent_and_answered():
-    service, sent, _ = _make_service()
-    context = LLMContext()
-    await service._handle_context(context)
-    service._response_in_flight = False
-    sent.events.clear()
+    async with connected(voice_live_service()) as live:
+        context = LLMContext()
+        await live.start_conversation(context)
 
-    context.add_message({"role": "tool", "tool_call_id": CALL_ID, "content": '{"temp": 24}'})
-    await service._handle_context(context)
+        context.add_message({"role": "tool", "tool_call_id": CALL_ID, "content": '{"temp": 24}'})
+        await _push(live, context)
 
-    assert sent.tool_outputs() == [(CALL_ID, '{"temp": 24}')]
-    assert sent.responses_created() == 1
+        assert live.socket.tool_outputs() == [(CALL_ID, '{"temp": 24}')]
+        assert len(live.socket.of_type("response.create")) == 1
 
 
 @pytest.mark.asyncio
 async def test_an_async_tool_final_result_is_sent_like_a_regular_one():
     """The started marker needs nothing sent: Voice Live is already waiting on the call."""
-    service, sent, errors = _make_service()
-    context = LLMContext([async_tool_messages.build_started_message(CALL_ID)])
-    await service._handle_context(context)
-    service._response_in_flight = False
-    sent.events.clear()
+    async with connected(voice_live_service()) as live:
+        context = LLMContext([async_tool_messages.build_started_message(CALL_ID)])
+        await live.start_conversation(context)
 
-    assert sent.tool_outputs() == []
+        await _push(live, context)
+        assert live.socket.tool_outputs() == []
 
-    context.add_message(async_tool_messages.build_final_result_message(CALL_ID, '{"temp": 24}'))
-    await service._handle_context(context)
-    await service._handle_context(context)
+        context.add_message(async_tool_messages.build_final_result_message(CALL_ID, '{"temp": 24}'))
+        await _push(live, context)
+        await _push(live, context)
 
-    assert sent.tool_outputs() == [(CALL_ID, '{"temp": 24}')]
-    assert sent.responses_created() == 1
-    assert errors.messages == []
+        assert live.socket.tool_outputs() == [(CALL_ID, '{"temp": 24}')]
+        assert len(live.socket.of_type("response.create")) == 1
+        assert live.errors == []
 
 
 @pytest.mark.asyncio
 async def test_an_async_tool_intermediate_result_is_dropped_with_an_error():
     """Voice Live has no channel for streamed results."""
-    service, sent, errors = _make_service()
-    context = LLMContext([async_tool_messages.build_started_message(CALL_ID)])
-    await service._handle_context(context)
-    service._response_in_flight = False
-    sent.events.clear()
+    async with connected(voice_live_service()) as live:
+        context = LLMContext([async_tool_messages.build_started_message(CALL_ID)])
+        await live.start_conversation(context)
 
-    context.add_message(
-        async_tool_messages.build_intermediate_result_message(CALL_ID, '{"progress": 50}')
-    )
-    await service._handle_context(context)
+        context.add_message(
+            async_tool_messages.build_intermediate_result_message(CALL_ID, '{"progress": 50}')
+        )
+        await _push(live, context)
 
-    assert sent.tool_outputs() == []
-    assert sent.responses_created() == 0
-    assert len(errors.messages) == 1
-    assert "streamed" in errors.messages[0]
+        assert live.socket.tool_outputs() == []
+        assert live.socket.of_type("response.create") == []
+        assert len(live.errors) == 1
+        assert "streamed" in live.errors[0].error
