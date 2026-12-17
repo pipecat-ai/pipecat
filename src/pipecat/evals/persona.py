@@ -59,6 +59,10 @@ would say next: one short spoken turn, in the first person, in plain sentences \
 as a real caller would, and do not repeat what the assistant has already \
 understood.
 
+Give only the details stated above (names, numbers, addresses, dates). If the \
+assistant asks for one that isn't, say you don't have it or don't remember it; \
+never make one up, and never change a detail you already gave.
+
 Saying goodbye does not hang up: the call ends only when you call the \
 {end_call} tool. As soon as your goal is achieved, or it is clear the \
 assistant cannot help, call {end_call} with whether you succeeded and why. You \

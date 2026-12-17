@@ -90,6 +90,7 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
         judge: EvalJudge | None,
         trace: EvalTrace,
         progress: Callable[[EvalProgress], Awaitable[None]],
+        persona_seed: int | None = None,
     ):
         """Initialize the driver.
 
@@ -103,9 +104,12 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
             trace: The run's trace.
             progress: Awaited with an :class:`EvalSimulationProgress` for each
                 line of the conversation, and once when it ends.
+            persona_seed: The seed the persona's LLM samples with, recorded in
+                the result; ``None`` when unseeded.
         """
         super().__init__(client=client, stream=stream, judge=judge, trace=trace, progress=progress)
         self._simulation = simulation
+        self._persona_seed = persona_seed
         self._persona = persona
         self._turns = 0
         self._ended_by: str | None = None
@@ -255,6 +259,9 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
             success=self._simulation.success,
             failure_kind=failures[0].kind if failures else None,
             bot_metrics=self.bot_metrics(),
+            function_calls=self.bot_function_calls(),
+            bot_messages=self.bot_messages(),
+            persona_seed=self._persona_seed,
         )
 
     def timeline(self) -> list[dict]:

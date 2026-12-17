@@ -62,6 +62,7 @@ class EvalAssertionFailure:
             arrived, a function call was missing, ...), not what it means about
             the bot. ``reason`` is free text and differs on every run — often
             judge prose — so grouping failures across many runs keys on this.
+        said: The bot's reply the judge rejected; empty for other failures.
     """
 
     turn_index: int
@@ -69,6 +70,7 @@ class EvalAssertionFailure:
     event_name: str
     reason: str
     kind: str
+    said: str = ""
 
     def __str__(self) -> str:
         return (
@@ -168,6 +170,16 @@ class EvalScriptResult:
             the report as the bot sent it, its measurements grouped by kind
             (``ttfb``, ``processing``, ``tokens``, ...). Empty for a bot that
             runs without metrics.
+        function_calls: Every call the bot reported, in the order it made
+            them: ``name``, ``args``, ``tool_call_id``, ``at``, ``cancelled``,
+            and ``result``, what the call returned. Arguments and results are
+            there only when the bot reports at the ``full`` level, which a
+            simulation always asks for and a scripted scenario asks for when
+            it asserts on arguments.
+        bot_messages: Every message of its own making the bot sent (an
+            ``RTVIServerMessageFrame``), in order: ``at`` and ``data``. A bot
+            reports state it keeps for the run this way, such as a mock
+            backend's records, for a check to read once the run is over.
     """
 
     scenario_name: str
@@ -179,6 +191,8 @@ class EvalScriptResult:
     debug_log: list[str] = field(default_factory=list)
     skipped: str | None = None
     bot_metrics: list[dict] = field(default_factory=list)
+    function_calls: list[dict] = field(default_factory=list)
+    bot_messages: list[dict] = field(default_factory=list)
 
 
 @deprecated(
@@ -314,6 +328,19 @@ class EvalSimulationResult:
             order: ``at`` (seconds since the run's stream began) and ``data``,
             the report as the bot sent it. These are the bot's own
             measurements, not the quality ``metrics`` the run was scored on.
+        function_calls: Every call the bot reported, in the order it made
+            them: ``name``, ``args``, ``tool_call_id``, ``at``, ``cancelled``,
+            and ``result``, what the call returned. Arguments and results are
+            there only when the bot reports at the ``full`` level, which a
+            simulation always asks for and a scripted scenario asks for when
+            it asserts on arguments.
+        bot_messages: Every message of its own making the bot sent (an
+            ``RTVIServerMessageFrame``), in order: ``at`` and ``data``. A bot
+            reports state it keeps for the run this way, such as a mock
+            backend's records, for a check to read once the run is over.
+        persona_seed: The seed the persona's LLM sampled with
+            (:func:`~pipecat.evals.simulation.derive_persona_seed`), or
+            ``None`` when the run was unseeded.
     """
 
     simulation_name: str
@@ -334,6 +361,9 @@ class EvalSimulationResult:
     success: str = ""
     failure_kind: str | None = None
     bot_metrics: list[dict] = field(default_factory=list)
+    function_calls: list[dict] = field(default_factory=list)
+    bot_messages: list[dict] = field(default_factory=list)
+    persona_seed: int | None = None
 
     @property
     def passed(self) -> bool:
@@ -358,6 +388,23 @@ class EvalSimulationResult:
 
 
 @dataclass
+class EvalEarVerdict:
+    """One jury ear's transcript of a judged reply, and the judge's verdict on it.
+
+    Parameters:
+        ear: The ear's label, its STT service.
+        said: The ear's transcript of the reply.
+        passed: Whether the judge passed this transcript.
+        reason: The judge's verdict and reason, e.g. ``judge said no: ...``.
+    """
+
+    ear: str
+    said: str
+    passed: bool
+    reason: str
+
+
+@dataclass
 class EvalScriptTurnProgress:
     """A real-time progress record emitted while a turn runs (for verbose output).
 
@@ -368,6 +415,8 @@ class EvalScriptTurnProgress:
         event_name: The expectation's event (or the user text for a turn header).
         status: ``turn`` (header), ``matched``, ``failed``, or ``timeout``.
         detail: Optional extra text (failure reason, user utterance, ...).
+        said: The bot's reply the judge rejected; empty for other records.
+        ears: Each jury ear's verdict on a judged reply; empty without a jury.
     """
 
     turn_index: int
@@ -375,6 +424,8 @@ class EvalScriptTurnProgress:
     event_name: str
     status: str
     detail: str = ""
+    said: str = ""
+    ears: list[EvalEarVerdict] = field(default_factory=list)
 
 
 @dataclass

@@ -330,6 +330,10 @@ Top-level optional fields:
     sends them before driving turns (replacing the bot's context); omit to leave
     the bot's own context untouched.
 
+``bot_data:``
+    a mapping the harness sends the bot when the scenario starts, as an
+    ``eval-scenario`` message; see :mod:`pipecat.evals.scenario`.
+
 ``stop_on_failure:``
     whether the first failed turn ends the scenario (default true). A failure
     leaves the conversation in an unknown state, so the remaining turns usually
@@ -384,6 +388,12 @@ Top-level optional fields:
     audio (``tts_response``); ``text`` (the default) skips TTS and judges the
     LLM text (``llm_response``), which is faster and silent.
 
+``transcription:`` may also be a list of STT blocks, a jury: every ear
+transcribes the bot's audio, each check — the judge, ``text_contains``,
+``text_excludes``, ``text_matches`` — reads every ear's transcript, and the
+expectation passes when any ear's satisfies it. The first ear times the
+bot's turns and provides the ``response`` text.
+
 Any value can be pulled from a separate file with ``!include``, resolved
 relative to the file that names it. This is handy for sharing the
 ``judge:`` and ``user:`` blocks across scenarios::
@@ -402,6 +412,7 @@ from loguru import logger
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.evals.scenario_config import (
     _DEFAULT_JUDGE,
+    _parse_bot_data,
     _parse_judge_block,
     _parse_trigger_disconnect,
     _parse_user_block,
@@ -664,6 +675,10 @@ class EvalScriptScenario:
             context); bots without an LLM context aggregator ignore the frame.
             Omitted or empty (the default): the harness sends nothing and the
             bot keeps the context it set up itself.
+        bot_data: A mapping the harness sends the bot right after the
+            handshake, in an ``eval-scenario`` client message with the
+            scenario's name, or ``None`` to send nothing (see
+            :mod:`pipecat.evals.scenario`).
         judge: Judge LLM configuration dict with keys ``service``, ``model``,
             optional ``endpoint``, and an optional ``extra`` mapping forwarded to
             the model as top-level request parameters. Defaults to
@@ -679,7 +694,9 @@ class EvalScriptScenario:
             optional ``language`` code) used to transcribe the bot's audio for the
             ``response`` event (``None`` in text modality). Set ``language`` when
             the bot speaks a non-English language so the STT doesn't default to
-            English.
+            English. A list of such configs is a jury: each transcribes the
+            bot's audio, and an expectation's judge and text checks pass when
+            any ear's transcript passes them.
         user_audio: Whether the user's turns reach the bot as speech, derived
             from ``user.modality``. False (text, the default): each turn is sent
             as an RTVI ``send-text``. True (audio): the harness streams RTVI
@@ -716,12 +733,13 @@ class EvalScriptScenario:
     context: list[dict] = field(default_factory=list)
     judge: dict = field(default_factory=lambda: dict(_DEFAULT_JUDGE))
     bot_audio: bool = False
-    transcriber: dict | None = None
+    transcriber: dict | list[dict] | None = None
     user_audio: bool = False
     user_speech: dict | None = None
     trigger_disconnect: bool = False
     stop_on_failure: bool = True
     source_path: Path | None = None
+    bot_data: dict | None = None
 
     @classmethod
     @deprecated(
@@ -851,6 +869,7 @@ def _parse_script(data: dict, path: Path) -> EvalScriptScenario:
         trigger_disconnect=_parse_trigger_disconnect(data, path),
         stop_on_failure=bool(data.get("stop_on_failure", True)),
         source_path=path,
+        bot_data=_parse_bot_data(data, path),
     )
 
 
