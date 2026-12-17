@@ -9,7 +9,6 @@
 import dotenv
 import pytest
 
-from pipecat.utils import log_config
 from pipecat.utils.deprecation import _warned_sites
 
 
@@ -37,13 +36,3 @@ def reset_deprecated_read_warnings():
     from an empty record.
     """
     _warned_sites.clear()
-
-
-@pytest.fixture(autouse=True)
-def reset_llm_context_log_mode(monkeypatch):
-    """Let every test read ``PIPECAT_LOG_LLM_CONTEXT`` afresh.
-
-    The mode is read from the environment once per process, so a test that
-    sets the variable would otherwise get whichever mode an earlier test read.
-    """
-    monkeypatch.setattr(log_config, "_llm_context_log_mode", None)
