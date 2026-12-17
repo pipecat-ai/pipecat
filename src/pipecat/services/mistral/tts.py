@@ -13,7 +13,8 @@ generating speech from text input using HTTP streaming with Server-Sent Events.
 import base64
 import struct
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from loguru import logger
 
@@ -27,7 +28,7 @@ from pipecat.frames.frames import (
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.utils.tracing.service_decorators import traced_tts
-from pipecat.utils.types import assert_given
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
     from mistralai.client import Mistral
@@ -46,9 +47,10 @@ class MistralTTSSettings(TTSSettings):
         model: TTS model identifier.
         voice: Voice identifier.
         language: Language for speech synthesis.
+        watermarking: Whether Mistral marks the generated audio with an audio watermark.
     """
 
-    pass
+    watermarking: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class MistralTTSService(TTSService):
@@ -86,6 +88,7 @@ class MistralTTSService(TTSService):
             model="voxtral-mini-tts-2603",
             voice=None,
             language=None,
+            watermarking=None,
         )
 
         # Apply settings delta (canonical API, always wins)
@@ -150,12 +153,17 @@ class MistralTTSService(TTSService):
         try:
             await self.start_tts_usage_metrics(text)
 
+            extra_args: dict[str, Any] = {}
+            if self._settings.watermarking is not None:
+                extra_args["watermarking"] = self._settings.watermarking
+
             async with await self._client.audio.speech.complete_async(
                 input=text,
                 model=assert_given(self._settings.model),
                 voice_id=assert_given(self._settings.voice),
                 response_format="pcm",
                 stream=True,
+                **extra_args,
             ) as event_stream:
                 async for event in event_stream:
                     if isinstance(event.data, SpeechStreamAudioDelta):

@@ -5,10 +5,14 @@
 #
 
 import base64
+import ipaddress
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import aiohttp
 
 from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
 from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
@@ -109,8 +113,6 @@ class TestFileResolverFetch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, raw)
 
     async def test_allowed_url_networks_passed_to_classification(self):
-        import ipaddress
-
         resolver = FileResolver(allowed_url_networks=["10.0.0.0/8"])
         await resolver.classify("https://internal.example.com/private.pdf")
         self.classify_mock.assert_called_once_with(
@@ -119,19 +121,18 @@ class TestFileResolverFetch(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_allowed_url_networks_defaults_from_env_var(self):
-        import ipaddress
-        import os
-
         with patch.dict(os.environ, {"PIPECAT_ALLOWED_FILE_URL_NETWORKS": "10.0.0.0/8"}):
             resolver = FileResolver()
-        self.assertEqual(resolver._allowed_url_networks, [ipaddress.ip_network("10.0.0.0/8")])
+        await resolver.classify("https://internal.example.com/private.pdf")
+        self.classify_mock.assert_called_once_with(
+            "https://internal.example.com/private.pdf", [ipaddress.ip_network("10.0.0.0/8")]
+        )
 
     async def test_allowed_url_networks_argument_overrides_env_var(self):
-        import os
-
         with patch.dict(os.environ, {"PIPECAT_ALLOWED_FILE_URL_NETWORKS": "10.0.0.0/8"}):
             resolver = FileResolver(allowed_url_networks=[])
-        self.assertEqual(resolver._allowed_url_networks, [])
+        await resolver.classify("https://internal.example.com/private.pdf")
+        self.classify_mock.assert_called_once_with("https://internal.example.com/private.pdf", [])
 
     async def test_http_redirect_is_refused(self):
         session = _mock_http_session(_mock_http_response(status=302))
@@ -144,8 +145,6 @@ class TestFileResolverFetch(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(session.get.call_args.kwargs.get("allow_redirects", True))
 
     async def test_http_error_raises(self):
-        import aiohttp
-
         error = aiohttp.ClientResponseError(MagicMock(), (), status=404)
         session = _mock_http_session(_mock_http_response(raise_for_status_error=error))
         with patch("pipecat.utils.file_resolver.aiohttp.ClientSession", return_value=session):
@@ -198,16 +197,18 @@ class TestFileResolverFetch(unittest.IsolatedAsyncioTestCase):
         """An application that knows a URL's content changed can drop the cache."""
         raw_v1 = b"version 1"
         raw_v2 = b"version 2"
-        resolver = FileResolver()
-        resolver._fetch_uncached = AsyncMock(side_effect=[raw_v1, raw_v2])
+        storage = MagicMock()
+        storage.delete_after_load = False
+        storage.load = AsyncMock(side_effect=[raw_v1, raw_v2])
+        resolver = FileResolver(file_storage=storage)
 
-        self.assertEqual(await resolver.fetch("https://example.com/live.pdf"), raw_v1)
-        self.assertEqual(await resolver.fetch("https://example.com/live.pdf"), raw_v1)
+        self.assertEqual(await resolver.fetch("s3://bucket/live.pdf"), raw_v1)
+        self.assertEqual(await resolver.fetch("s3://bucket/live.pdf"), raw_v1)
 
-        resolver.forget("https://example.com/live.pdf")
+        resolver.forget("s3://bucket/live.pdf")
 
-        self.assertEqual(await resolver.fetch("https://example.com/live.pdf"), raw_v2)
-        self.assertIsNone(resolver.cached_data_url("https://example.com/live.pdf"))
+        self.assertEqual(await resolver.fetch("s3://bucket/live.pdf"), raw_v2)
+        self.assertIsNone(resolver.cached_data_url("s3://bucket/live.pdf"))
 
     async def test_local_storage_upload_deleted_after_load(self):
         """LocalFileStorage owns its uploads: a consumed file is removed from disk,
@@ -315,16 +316,38 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
 
     RAW = b"%PDF-1.4 fetched"
 
-    def _resolver(self):
-        """A real resolver with the network edge stubbed out: _fetch_uncached is
-        mocked, so fetch() still populates the caches."""
-        resolver = FileResolver()
-        resolver._fetch_uncached = AsyncMock(return_value=self.RAW)
-        return resolver
+    def setUp(self):
+        # Every URL is public unless a test says otherwise, and every http(s)
+        # URL and storage URL holds RAW.
+        classify_patcher = patch(
+            "pipecat.utils.file_resolver.classify_url_reachability",
+            new=AsyncMock(return_value=UrlReachability.PUBLIC),
+        )
+        self.classify_mock = classify_patcher.start()
+        self.addCleanup(classify_patcher.stop)
 
-    @staticmethod
-    def _seed_reachability(resolver, url, verdict):
-        resolver._reachability_cache[url] = verdict
+        self.http = _mock_http_session(_mock_http_response(body=self.RAW))
+        session_patcher = patch(
+            "pipecat.utils.file_resolver.aiohttp.ClientSession", return_value=self.http
+        )
+        session_patcher.start()
+        self.addCleanup(session_patcher.stop)
+
+        self.storage = MagicMock()
+        self.storage.delete_after_load = False
+        self.storage.load = AsyncMock(return_value=self.RAW)
+
+    def _resolver(self):
+        """A real resolver whose downloads come from the stubbed network and storage."""
+        return FileResolver(file_storage=self.storage)
+
+    def _fetched(self) -> list[str]:
+        """The URLs downloaded, over http(s) or from storage."""
+        calls = self.http.get.call_args_list + self.storage.load.call_args_list
+        return [c.args[0] for c in calls]
+
+    def _seed_reachability(self, verdict):
+        self.classify_mock.return_value = verdict
 
     @staticmethod
     def _file_url_context(url, mime="application/pdf", filename="doc.pdf"):
@@ -341,13 +364,13 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
         context = self._file_url_context("https://example.com/a.png", mime="image/png")
         before = self._snapshot(context)
         resolver = self._resolver()
-        self._seed_reachability(resolver, "https://example.com/a.png", UrlReachability.PUBLIC)
+        self._seed_reachability(UrlReachability.PUBLIC)
 
         adapter = OpenAILLMAdapter()
         adapter.file_resolver = resolver
         await adapter.prepare_file_content(context)
 
-        resolver._fetch_uncached.assert_not_called()
+        self.assertEqual(self._fetched(), [])
         self.assertEqual(context.get_messages(), before)
 
     async def test_unsupported_url_is_fetched_and_inlined_at_conversion(self):
@@ -359,7 +382,7 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
         adapter.file_resolver = resolver
         params = await adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
 
-        resolver._fetch_uncached.assert_called_once_with("https://example.com/a.pdf")
+        self.assertEqual(self._fetched(), ["https://example.com/a.pdf"])
         # The provider request carries the inlined bytes...
         item = params["messages"][0]["content"][-1]
         expected_b64 = base64.b64encode(self.RAW).decode()
@@ -371,30 +394,25 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
     async def test_supported_url_on_private_allowed_network_is_fetched(self):
         context = self._file_url_context("https://internal.example.com/a.pdf")
         resolver = self._resolver()
-        self._seed_reachability(
-            resolver, "https://internal.example.com/a.pdf", UrlReachability.ALLOWED
-        )
+        self._seed_reachability(UrlReachability.ALLOWED)
 
         adapter = AnthropicLLMAdapter()
         adapter.file_resolver = resolver
         await adapter.prepare_file_content(context)
 
-        resolver._fetch_uncached.assert_called_once()
+        self.assertEqual(self._fetched(), ["https://internal.example.com/a.pdf"])
         self.assertIsNotNone(resolver.cached_data_url("https://internal.example.com/a.pdf"))
 
     async def test_cloud_uri_passes_through_without_reachability_check(self):
         context = self._file_url_context("s3://bucket/a.pdf")
         resolver = self._resolver()
 
-        with patch(
-            "pipecat.utils.file_resolver.classify_url_reachability", new=AsyncMock()
-        ) as classify_mock:
-            adapter = AWSBedrockLLMAdapter()
+        adapter = AWSBedrockLLMAdapter()
         adapter.file_resolver = resolver
         await adapter.prepare_file_content(context)
 
-        classify_mock.assert_not_called()
-        resolver._fetch_uncached.assert_not_called()
+        self.classify_mock.assert_not_called()
+        self.assertEqual(self._fetched(), [])
 
     async def test_reachability_classified_once_per_url(self):
         """DNS classification is cached on the resolver, so repeated resolution
@@ -402,19 +420,15 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
         context = self._file_url_context("https://example.com/a.png", mime="image/png")
         resolver = self._resolver()
 
-        with patch(
-            "pipecat.utils.file_resolver.classify_url_reachability",
-            new=AsyncMock(return_value=UrlReachability.PUBLIC),
-        ) as classify_mock:
-            adapter = OpenAILLMAdapter()
-            adapter.file_resolver = resolver
-            await adapter.prepare_file_content(context)
-            await adapter.prepare_file_content(context)
-            other_adapter = OpenAIResponsesLLMAdapter()
-            other_adapter.file_resolver = resolver
-            await other_adapter.prepare_file_content(context)
+        adapter = OpenAILLMAdapter()
+        adapter.file_resolver = resolver
+        await adapter.prepare_file_content(context)
+        await adapter.prepare_file_content(context)
+        other_adapter = OpenAIResponsesLLMAdapter()
+        other_adapter.file_resolver = resolver
+        await other_adapter.prepare_file_content(context)
 
-        classify_mock.assert_called_once()
+        self.classify_mock.assert_called_once()
 
     async def test_switching_adapters_shares_the_download(self):
         """A URL one provider passes through gets fetched when another can't
@@ -426,18 +440,18 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
         adapter = GeminiVertexLLMAdapter()
         adapter.file_resolver = resolver
         await adapter.prepare_file_content(context)
-        resolver._fetch_uncached.assert_not_called()
+        self.assertEqual(self._fetched(), [])
 
         adapter = AnthropicLLMAdapter()
         adapter.file_resolver = resolver
         await adapter.prepare_file_content(context)
-        resolver._fetch_uncached.assert_called_once_with("gs://bucket/a.pdf")
+        self.assertEqual(self._fetched(), ["gs://bucket/a.pdf"])
 
         # A third provider (raw-bytes consumer) reuses the cached download.
         adapter = AWSBedrockLLMAdapter()
         adapter.file_resolver = resolver
         await adapter.prepare_file_content(context)
-        resolver._fetch_uncached.assert_called_once()
+        self.assertEqual(self._fetched(), ["gs://bucket/a.pdf"])
         self.assertEqual(resolver.cached_bytes("gs://bucket/a.pdf"), self.RAW)
 
         self.assertEqual(context.get_messages(), before)
@@ -445,7 +459,7 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
     async def test_data_url_form_prepared_for_base64_consumers(self):
         context = self._file_url_context("https://example.com/a.pdf")
         resolver = self._resolver()
-        self._seed_reachability(resolver, "https://example.com/a.pdf", UrlReachability.ALLOWED)
+        self._seed_reachability(UrlReachability.ALLOWED)
 
         adapter = AnthropicLLMAdapter()
         adapter.file_resolver = resolver
@@ -480,7 +494,7 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
         must not blow it up just because that path doesn't run resolution."""
         context = self._file_url_context("https://example.com/a.pdf")
         resolver = self._resolver()
-        self._seed_reachability(resolver, "https://example.com/a.pdf", UrlReachability.ALLOWED)
+        self._seed_reachability(UrlReachability.ALLOWED)
 
         adapter = AWSBedrockLLMAdapter()
         adapter.file_resolver = resolver
@@ -492,7 +506,7 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
     async def test_fetch_failure_raises_conversion_error(self):
         context = self._file_url_context("https://example.com/a.pdf")
         resolver = self._resolver()
-        resolver._fetch_uncached = AsyncMock(side_effect=FileResolverError("nope"))
+        self.http.get.side_effect = aiohttp.ClientError("nope")
 
         adapter = OpenAILLMAdapter()
         adapter.file_resolver = resolver
@@ -507,7 +521,7 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
         adapter.file_resolver = resolver
         await adapter.get_llm_invocation_params(context)
 
-        resolver._fetch_uncached.assert_not_called()
+        self.assertEqual(self._fetched(), [])
 
     async def test_text_only_context_is_untouched(self):
         context = LLMContext(messages=[{"role": "user", "content": "hello"}])
@@ -515,7 +529,7 @@ class TestResolveFileItems(unittest.IsolatedAsyncioTestCase):
         adapter = OpenAILLMAdapter()
         adapter.file_resolver = resolver
         await adapter.prepare_file_content(context)
-        resolver._fetch_uncached.assert_not_called()
+        self.assertEqual(self._fetched(), [])
 
 
 if __name__ == "__main__":

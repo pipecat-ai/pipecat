@@ -59,8 +59,12 @@ def test_sarvam_llm_constructor_rejects_unsupported_model():
     "model",
     [
         "deepseekv4.1-flash",
+        "deepseekv4.1-flash-1017",
+        "deepseekv4.1-flash-1017-interactive",
         "gemma4",
         "glm5.3",
+        "glm5.3-flash",
+        "qwen38-27b",
         "sarvam-105b",
         "sarvam-105b-conversations",
     ],
@@ -85,8 +89,12 @@ def test_sarvam_llm_default_model_is_sarvam_105b():
     [
         ("sarvam-105b", "https://api.sarvam.ai/v2"),
         ("deepseekv4.1-flash", "https://api.sarvam.ai/v2"),
+        ("deepseekv4.1-flash-1017", "https://api.sarvam.ai/v2"),
+        ("deepseekv4.1-flash-1017-interactive", "https://api.sarvam.ai/v2"),
         ("gemma4", "https://api.sarvam.ai/v2"),
         ("glm5.3", "https://api.sarvam.ai/v2"),
+        ("glm5.3-flash", "https://api.sarvam.ai/v2"),
+        ("qwen38-27b", "https://api.sarvam.ai/v2"),
         ("sarvam-105b-conversations", "https://api.sarvam.ai/v1"),
     ],
 )
@@ -295,6 +303,35 @@ def test_sarvam_llm_build_params_forward_core_and_extra_fields():
     assert built_params["n"] == 2
 
 
+@pytest.mark.parametrize(
+    "settings_kwargs, expected_max_tokens",
+    [
+        ({"max_completion_tokens": 64}, 64),
+        ({"extra": {"max_completion_tokens": 48}}, 48),
+        ({"max_tokens": 32, "max_completion_tokens": 64}, 32),
+        ({"max_tokens": None, "max_completion_tokens": 64}, 64),
+        ({"max_completion_tokens": None}, OPENAI_NOT_GIVEN),
+        ({}, OPENAI_NOT_GIVEN),
+    ],
+)
+def test_sarvam_llm_max_completion_tokens_sent_as_max_tokens(settings_kwargs, expected_max_tokens):
+    with patch.object(SarvamLLMService, "create_client"):
+        service = SarvamLLMService(
+            api_key="test-key",
+            settings=SarvamLLMService.Settings(model="sarvam-105b", **settings_kwargs),
+        )
+
+    invocation = OpenAILLMInvocationParams(
+        messages=[{"role": "user", "content": "Hello"}],
+        tools=OPENAI_NOT_GIVEN,
+        tool_choice=OPENAI_NOT_GIVEN,
+    )
+    built_params = service.build_chat_completion_params(invocation)
+
+    assert built_params["max_tokens"] == expected_max_tokens
+    assert "max_completion_tokens" not in built_params
+
+
 def test_sarvam_llm_extra_body_merges_with_user_extra():
     with patch.object(SarvamLLMService, "create_client"):
         settings = SarvamLLMService.Settings(
@@ -418,11 +455,12 @@ async def test_sarvam_llm_rejects_image_input_on_non_vision_model():
     assert "does not support image input" in pushed_errors[0]
 
 
-def test_sarvam_llm_accepts_image_input_on_gemma4():
+@pytest.mark.parametrize("model", ["gemma4", "qwen38-27b"])
+def test_sarvam_llm_accepts_image_input_on_vision_models(model):
     with patch.object(SarvamLLMService, "create_client"):
         service = SarvamLLMService(
             api_key="test-key",
-            settings=SarvamLLMService.Settings(model="gemma4"),
+            settings=SarvamLLMService.Settings(model=model),
         )
 
     invocation = OpenAILLMInvocationParams(
@@ -445,7 +483,7 @@ def test_sarvam_llm_accepts_image_input_on_gemma4():
         tool_choice=OPENAI_NOT_GIVEN,
     )
     built_params = service.build_chat_completion_params(invocation)
-    assert built_params["model"] == "gemma4"
+    assert built_params["model"] == model
 
 
 @pytest.mark.asyncio
@@ -825,6 +863,37 @@ async def test_sarvam_llm_run_inference_max_tokens_override():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("override, expected_max_tokens", [(None, 100), (23, 23)])
+async def test_sarvam_llm_run_inference_max_completion_tokens(override, expected_max_tokens):
+    with patch.object(SarvamLLMService, "create_client"):
+        service = SarvamLLMService(
+            api_key="test-key",
+            settings=SarvamLLMService.Settings(model="sarvam-105b", max_completion_tokens=100),
+        )
+        service._client = AsyncMock()
+
+        mock_context = MagicMock(spec=LLMContext)
+        mock_adapter = _mock_adapter()
+        mock_adapter.get_llm_invocation_params.return_value = OpenAILLMInvocationParams(
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=OPENAI_NOT_GIVEN,
+            tool_choice=OPENAI_NOT_GIVEN,
+        )
+        service.get_llm_adapter = MagicMock(return_value=mock_adapter)
+
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "token limit"
+        service._client.chat.completions.create.return_value = mock_response
+
+        await service.run_inference(mock_context, max_tokens=override)
+
+    call_kwargs = service._client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["max_tokens"] == expected_max_tokens
+    assert "max_completion_tokens" not in call_kwargs
+
+
+@pytest.mark.asyncio
 async def test_sarvam_llm_run_inference_forwards_system_instruction():
     with patch.object(SarvamLLMService, "create_client"):
         service = SarvamLLMService(
@@ -1033,7 +1102,11 @@ def _thinking_service(base_url: str | None = None, **settings) -> SarvamLLMServi
     [
         ("gemma4", "none"),
         ("deepseekv4.1-flash", "none"),
+        ("deepseekv4.1-flash-1017", "none"),
+        ("deepseekv4.1-flash-1017-interactive", "none"),
         ("glm5.3", "low"),
+        ("glm5.3-flash", "low"),
+        ("qwen38-27b", "none"),
     ],
 )
 def test_sarvam_llm_sends_the_lowest_reasoning_setting_by_default(model, effort):

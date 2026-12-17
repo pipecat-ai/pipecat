@@ -1,0 +1,1 @@
+- `GeminiLiveLLMService` now replies on Gemini 4 Live models; the Gemini 3.x protocol path it needs was gated to major version 3 and left `gemini-4-live` silent.

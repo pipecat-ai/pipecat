@@ -150,17 +150,26 @@ def test_non_blocking_tool_support_by_model(model, expected):
 
 
 @pytest.mark.parametrize(
-    "model",
+    "model, expected",
     [
-        "models/gemini-3-pro-preview",
-        "models/gemini-3.8-live",
-        "models/gemini-3.8-live-extended-thinking",
+        ("models/gemini-2.0-flash-live-001", False),
+        ("models/gemini-2.5-flash-native-audio-preview-12-2025", False),
+        # Vertex AI puts a dotted version after "gemini-live-".
+        ("gemini-live-2.5-flash-native-audio", False),
+        ("models/gemini-3-pro-preview", True),
+        ("models/gemini-3.8-live", True),
+        ("models/gemini-3.8-live-extended-thinking", True),
+        ("models/gemini-4-live", True),
+        # Gemini Live 1 is numbered apart from Gemini versions.
+        ("models/gemini-live-1", True),
+        # A number outside the version position isn't a version.
+        ("tunedModels/gemini-voice-agent-2", True),
     ],
 )
-def test_gemini_3_protocol_detection(model):
-    """Every Gemini 3.x model, including the 3.8 Live family, uses the 3.x protocol."""
+def test_gemini_3_protocol_detection(model, expected):
+    """Only Gemini 2.x uses the older protocol; every later model, Gemini Live 1 included, the 3.x one."""
     service = _make_service(model=model)
-    assert service._is_gemini_3 is True
+    assert service._uses_gemini_3_protocol is expected
 
 
 @pytest.mark.parametrize(

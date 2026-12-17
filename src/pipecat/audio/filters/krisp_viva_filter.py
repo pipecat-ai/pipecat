@@ -306,51 +306,46 @@ class KrispVivaFilter(BaseAudioFilter):
         if not self._filtering or self._session is None or self._samples_per_frame is None:
             return audio
 
-        try:
-            # Add incoming audio to our buffer
-            self._audio_buffer.extend(audio)
+        # Add incoming audio to our buffer
+        self._audio_buffer.extend(audio)
 
-            # Calculate how many complete frames we can process
-            total_samples = len(self._audio_buffer) // 2  # 2 bytes per int16 sample
-            num_complete_frames = total_samples // self._samples_per_frame
+        # Calculate how many complete frames we can process
+        total_samples = len(self._audio_buffer) // 2  # 2 bytes per int16 sample
+        num_complete_frames = total_samples // self._samples_per_frame
 
-            if num_complete_frames == 0:
-                # Not enough samples for a complete frame yet, return empty
-                return b""
+        if num_complete_frames == 0:
+            # Not enough samples for a complete frame yet, return empty
+            return b""
 
-            # Calculate how many bytes we need for complete frames
-            complete_samples_count = num_complete_frames * self._samples_per_frame
-            bytes_to_process = complete_samples_count * 2  # 2 bytes per sample
+        # Calculate how many bytes we need for complete frames
+        complete_samples_count = num_complete_frames * self._samples_per_frame
+        bytes_to_process = complete_samples_count * 2  # 2 bytes per sample
 
-            # Extract the bytes we can process
-            audio_to_process = bytes(self._audio_buffer[:bytes_to_process])
+        # Extract the bytes we can process
+        audio_to_process = bytes(self._audio_buffer[:bytes_to_process])
 
-            # Remove processed bytes from buffer, keep the remainder
-            self._audio_buffer = self._audio_buffer[bytes_to_process:]
+        # Remove processed bytes from buffer, keep the remainder
+        self._audio_buffer = self._audio_buffer[bytes_to_process:]
 
-            samples = np.frombuffer(audio_to_process, dtype=np.int16)
-            if self._uses_nanobind_bindings:
-                # nanobind's ndarray caster requires writable input, unlike pybind11's.
-                samples = samples.copy()
-            frames = samples.reshape(-1, self._samples_per_frame)
+        samples = np.frombuffer(audio_to_process, dtype=np.int16)
+        if self._uses_nanobind_bindings:
+            # nanobind's ndarray caster requires writable input, unlike pybind11's.
+            samples = samples.copy()
+        frames = samples.reshape(-1, self._samples_per_frame)
 
-            # TTS detection phase: pass audio through until bot speech clears
-            if self._tts_detection_active and self._tts_detector is not None:
-                if not self._advance_tts_detection(frames):
-                    return audio_to_process
-                self._tts_detection_active = False
+        # TTS detection phase: pass audio through until bot speech clears
+        if self._tts_detection_active and self._tts_detector is not None:
+            if not self._advance_tts_detection(frames):
+                return audio_to_process
+            self._tts_detection_active = False
 
-            # Apply NC filter
-            processed_samples = np.empty_like(samples)
+        # Apply NC filter
+        processed_samples = np.empty_like(samples)
 
-            for i, frame in enumerate(frames):
-                cleaned_frame = self._session.process(frame, self._noise_suppression_level)
-                processed_samples[
-                    i * self._samples_per_frame : (i + 1) * self._samples_per_frame
-                ] = cleaned_frame
+        for i, frame in enumerate(frames):
+            cleaned_frame = self._session.process(frame, self._noise_suppression_level)
+            processed_samples[i * self._samples_per_frame : (i + 1) * self._samples_per_frame] = (
+                cleaned_frame
+            )
 
-            return processed_samples.tobytes()
-
-        except Exception as e:
-            logger.error(f"Error during Krisp filtering: {e}", exc_info=True)
-            return audio
+        return processed_samples.tobytes()

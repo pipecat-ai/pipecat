@@ -9,7 +9,7 @@
 import re
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._minus import say_minus
+from pipecat.utils.text.transforms._amount import missing_zero, say_minus
 
 # Maps unit abbreviation to (singular, plural) spoken forms.
 _UNIT_MAP: dict[str, tuple[str, str]] = {
@@ -84,17 +84,21 @@ _PER_UNITS = _alternation(_PER_UNIT_MAP)
 _UNAMBIGUOUS_UNITS = _alternation(u for u in _UNIT_MAP if u not in _AMBIGUOUS_UNITS)
 # Liters are also written with a capital "L".
 _AMBIGUOUS_UNIT_ALT = _alternation(_AMBIGUOUS_UNITS | {"L"})
+# Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
+_NOT_ACRONYM_UNIT = r"(?!(?-i:HRS?|MINS?|SECS?)\b)"
 
 # A rate expands whole, so it is matched before single units. The slash marks
 # any unit as one, so even an ambiguous unit may follow a space ("9.8 m/s").
 # Optional spaces around the slash cover the common written form "km / h".
 _RATE_RE = re.compile(
-    rf"(\d+(?:\.\d+)?)\s*({_ALL_UNITS})\s*/\s*({_PER_UNITS})\b",
+    rf"(\d+(?:\.\d+)?)\s*{_NOT_ACRONYM_UNIT}({_ALL_UNITS})\s*/\s*({_PER_UNITS})\b",
     re.IGNORECASE,
 )
 
 # Unambiguous units allow optional whitespace between the number and the unit.
-_UNIT_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*({_UNAMBIGUOUS_UNITS})\b", re.IGNORECASE)
+_UNIT_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*{_NOT_ACRONYM_UNIT}({_UNAMBIGUOUS_UNITS})\b", re.IGNORECASE
+)
 
 # Ambiguous units require the unit to follow the digit with no space, and match
 # case-sensitively: "5M" (million) and "5G" (the network) are not meters or grams.
@@ -114,6 +118,8 @@ _ATTACHED_UNIT = (
     rf"|(?:{_AMBIGUOUS_UNIT_ALT})\b)"
 )
 _UNIT_QUANTITY = r"\d[\d,]*(?:\.\d+)?" + _ATTACHED_UNIT
+
+_MISSING_ZERO_RE = missing_zero(_ATTACHED_UNIT)
 
 # A range such as "5-10km" or "20 – 25°C": the dash becomes "to". The first
 # number must not be glued to a word or another dash ("Q3-5km", "1-2-3km"), and
@@ -173,6 +179,7 @@ async def expand_units(text: str, text_type: str | TextType) -> str:
         second_minus = "minus " if match.group(3) else ""
         return f"{first_minus}{match.group(2).rstrip()} to {second_minus}"
 
+    text = _MISSING_ZERO_RE.sub("0", text)
     text = _UNIT_RANGE_RE.sub(_replace_range, text)
     text = say_minus(_NEGATIVE_UNIT_RE, text)
     text = _DEGREE_RE.sub(_replace_degrees, text)

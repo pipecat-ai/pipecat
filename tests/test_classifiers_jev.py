@@ -10,7 +10,10 @@ import io
 import json
 import os
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -32,11 +35,30 @@ from pipecat.utils.asyncio.task_manager import TaskManager
 USAGE = {"input_tokens": 12, "output_tokens": 3}
 
 
+@contextmanager
+def _http_clients(handler: Callable | None = None) -> Iterator[list[Any]]:
+    """Collect the httpx clients built inside, each keeping the arguments it was built with.
+
+    A ``handler`` answers their requests instead of the network.
+    """
+    built = []
+
+    class RecordedClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            self.arguments = kwargs
+            if handler:
+                kwargs = {**kwargs, "transport": httpx.MockTransport(handler)}
+            super().__init__(**kwargs)
+            built.append(self)
+
+    with patch.object(httpx, "AsyncClient", RecordedClient):
+        yield built
+
+
 def _client(handler: Callable[[httpx.Request], httpx.Response], **kwargs) -> JevClient:
     """A client whose requests ``handler`` answers instead of Jev."""
-    client = JevClient(api_key="key", **kwargs)
-    client._http._transport = httpx.MockTransport(handler)
-    return client
+    with _http_clients(handler):
+        return JevClient(api_key="key", **kwargs)
 
 
 def _circle(color: str) -> ClassifierImage:
@@ -527,24 +549,26 @@ class TestJevClassifier:
             JevClassifier()
 
     def test_a_client_of_its_own_takes_the_model_endpoint_and_timeout(self):
-        classifier = JevClassifier(
-            api_key="k", model="jev-x", base_url="https://jev.test", timeout=1.5
-        )
-        assert classifier._owns_client
+        with _http_clients() as built:
+            classifier = JevClassifier(
+                api_key="k", model="jev-x", base_url="https://jev.test", timeout=1.5
+            )
         assert classifier.client.model == "jev-x"
-        assert str(classifier.client._http.base_url) == "https://jev.test"
-        assert classifier.client._http.timeout.read == 1.5
+        assert str(built[0].base_url) == "https://jev.test"
+        assert built[0].timeout.read == 1.5
 
     @pytest.mark.asyncio
     async def test_cleanup_closes_only_an_owned_client(self):
-        owned = JevClassifier(api_key="key")
+        with _http_clients() as built:
+            owned = JevClassifier(api_key="key")
         await owned.cleanup()
-        assert owned.client._http.is_closed
+        assert built[0].is_closed
 
-        shared = JevClient(api_key="key")
+        with _http_clients() as built:
+            shared = JevClient(api_key="key")
         classifier = JevClassifier(client=shared)
         await classifier.cleanup()
-        assert not shared._http.is_closed
+        assert not built[0].is_closed
         await shared.close()
 
 
@@ -613,9 +637,9 @@ class TestJevLive:
 class TestJevClientConnection:
     @pytest.mark.asyncio
     async def test_keeps_idle_connections_open_between_questions(self):
-        client = JevClient(api_key="key")
-        transport = client._http._transport
-        assert transport._pool._keepalive_expiry == 240.0
+        with _http_clients() as built:
+            client = JevClient(api_key="key")
+        assert built[0].arguments["limits"].keepalive_expiry == 240.0
         await client.close()
 
     @pytest.mark.asyncio
