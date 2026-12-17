@@ -24,6 +24,7 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
+    ClientConnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -33,6 +34,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
     StartFrame,
 )
+from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
@@ -59,6 +61,9 @@ class LemonSliceNewSessionRequest(BaseModel):
         agent_prompt: A high-level system prompt that subtly influences the avatar's movements,
             expressions, and emotional demeanor.
         idle_timeout: Idle timeout in seconds.
+        audio_sample_rate: Sample rate the avatar captures your audio at and plays it back at.
+            One of 16000, 22050, 24000, 44100 or 48000.
+        model: The LemonSlice model to run the avatar on. Uses the default model when unset.
         daily_room_url: Daily room URL to use for the session.
         daily_token: Daily token for authenticating with the room.
         lemonslice_properties: Additional connection properties to pass to the session.
@@ -72,6 +77,8 @@ class LemonSliceNewSessionRequest(BaseModel):
     agent_image: Image.Image | None = None
     agent_prompt: str | None = None
     idle_timeout: int | None = None
+    audio_sample_rate: int = 24000
+    model: str | None = None
     daily_room_url: str | None = None
     daily_token: str | None = None
     lemonslice_properties: dict | None = None
@@ -176,6 +183,8 @@ class LemonSliceTransportClient:
             agent_image=self._session_request.agent_image,
             agent_prompt=self._session_request.agent_prompt,
             idle_timeout=self._session_request.idle_timeout,
+            audio_sample_rate=self._session_request.audio_sample_rate,
+            model=self._session_request.model,
             daily_room_url=self._session_request.daily_room_url,
             daily_token=self._session_request.daily_token,
             connection_properties=connection_properties if connection_properties else None,
@@ -218,6 +227,9 @@ class LemonSliceTransportClient:
                 on_dialout_error=partial(self._on_handle_callback, "on_dialout_error"),
                 on_dialout_warning=partial(self._on_handle_callback, "on_dialout_warning"),
                 on_dtmf_event=partial(self._on_handle_callback, "on_dtmf_event"),
+                on_network_connection_status_updated=partial(
+                    self._on_handle_callback, "on_network_connection_status_updated"
+                ),
                 on_participant_joined=self._callbacks.on_participant_joined,
                 on_participant_left=self._callbacks.on_participant_left,
                 on_participant_updated=partial(self._on_handle_callback, "on_participant_updated"),
@@ -281,6 +293,7 @@ class LemonSliceTransportClient:
         """
         return "LemonSlice"
 
+    @acquires("session")
     async def start(self, frame: StartFrame):
         """Start the client and join the room.
 
@@ -292,13 +305,23 @@ class LemonSliceTransportClient:
 
         await self._daily_transport_client.join()
 
+    @releases("session")
     async def stop(self):
-        """Stop the client and end the conversation."""
+        """Stop the client and end the conversation.
+
+        Runs once the last of the transports sharing this client has stopped,
+        so the session outlives the audio the output transport is flushing.
+        """
         if not self._daily_transport_client:
             return
 
         await self._daily_transport_client.leave()
-        await self._end_session()
+        try:
+            await self._end_session()
+        except Exception as e:
+            # Raising would keep the output transport from passing the EndFrame
+            # on. cleanup() tries again.
+            logger.error(f"Failed to end LemonSlice session: {e}")
 
     async def capture_participant_video(
         self,
@@ -589,6 +612,18 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         # This is the custom track destination expected by LemonSlice
         self._transport_destination: str | None = "stream"
 
+    @property
+    def capabilities(self) -> BotCapabilities:
+        """The media this transport sends to the user.
+
+        The LemonSlice avatar publishes its video to the room itself, so the user
+        receives bot video even though this transport sends none.
+
+        Returns:
+            The ``audio_out`` capability, with ``video_out`` set.
+        """
+        return super().capabilities.override(BotCapabilities(video_out=True))
+
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the output transport.
 
@@ -636,7 +671,7 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         await super().cancel(frame)
         await self._client.stop()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a message to participants.
@@ -686,7 +721,24 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         """Handle tts response stopped events by sending response_finished message."""
         await self._client.send_response_finished_message()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames and transport messages to LemonSlice.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the LemonSlice transport.
 
         Args:
@@ -851,6 +903,8 @@ class LemonSliceTransport(BaseTransport):
     async def _on_client_connected(self, participant: Any):
         """Handle client connected events."""
         await self._call_event_handler("on_client_connected", participant)
+        if self._input:
+            await self._input.push_frame(ClientConnectedFrame())
 
     async def _on_client_disconnected(self, participant: Any):
         """Handle client disconnected events."""

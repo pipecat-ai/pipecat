@@ -11,16 +11,15 @@ from enum import Enum
 from loguru import logger
 
 from pipecat.frames.frames import (
-    EagerEndOfTurnCancelFrame,
     EndFrame,
     Frame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     SystemFrame,
-    UninterruptibleFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
+    UserTurnResponseCancelFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.frame_queue import FrameQueue
@@ -55,8 +54,8 @@ class SpeculationGate:
     turn that may not have ended, and the response that follows is held from its
     :class:`~pipecat.frames.frames.LLMFullResponseStartFrame` onward. A
     :class:`~pipecat.frames.frames.UserStoppedSpeakingFrame` releases it — the
-    turn it answers has ended — and an
-    :class:`~pipecat.frames.frames.EagerEndOfTurnCancelFrame` discards it.
+    turn it answers has ended — and a
+    :class:`~pipecat.frames.frames.UserTurnResponseCancelFrame` discards it.
     Neither names a response: only one speculation is ever in flight, since
     producing one takes a whole user turn.
 
@@ -79,9 +78,10 @@ class SpeculationGate:
     While holding, everything is held in arrival order except system frames,
     which are out-of-band throughout Pipecat — and which carry the verdicts the
     gate is waiting for, so holding them would deadlock it. That includes
-    :class:`~pipecat.frames.frames.UninterruptibleFrame` ones, which are ordered
-    like any other frame; discarding a speculation keeps them and emits them on,
-    since they can belong to work started before it.
+    uninterruptible frames (:attr:`~pipecat.frames.frames.Frame.interruptible`
+    False), which are ordered like any other frame; discarding a speculation
+    keeps them and emits them on, since they can belong to work started before
+    it.
 
     This decides rather than processes frames: :meth:`process` is synchronous
     and returns the frames its caller should push, in order. A host can
@@ -175,7 +175,7 @@ class SpeculationGate:
             # Emitted before the verdict is applied, so a released response
             # still follows the frame that ended the turn it answers.
             emitted = [(frame, direction)]
-            if isinstance(frame, (EagerEndOfTurnCancelFrame, InterruptionFrame)):
+            if isinstance(frame, (UserTurnResponseCancelFrame, InterruptionFrame)):
                 emitted += self._discard()
             elif isinstance(frame, UserStoppedSpeakingFrame):
                 emitted += self._release()
@@ -201,7 +201,7 @@ class SpeculationGate:
             # speculation around them is discarded.
             self._buffer.put_nowait((frame, direction))
         elif self._state == SpeculationState.DROPPING:
-            if isinstance(frame, UninterruptibleFrame):
+            if not frame.interruptible:
                 # Not part of the response being dropped, and nothing is being
                 # held back, so emitting it keeps it in order.
                 emitted.append((frame, direction))

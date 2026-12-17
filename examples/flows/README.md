@@ -45,6 +45,7 @@ The Python examples support multiple LLM providers (OpenAI, Anthropic, Google Ge
 - [`yaml/patient_intake/`](./yaml/patient_intake) — data-capture tools, a branch on a boolean result, and session facts such as the practice and patient names read from state
 - [`yaml/insurance_quote/`](./yaml/insurance_quote) — prompts built from computed values: the handlers store each quote in state, the results node reads it with `{{ quote.monthly_premium }}`, and adjusting the coverage re-enters the node with the new figures
 - [`yaml/podcast_interview/`](./yaml/podcast_interview) — a node that transitions back to itself
+- [`yaml/clinic_appointments/`](./yaml/clinic_appointments) — a subflow: the steps that verify a caller are written once in `verification.yaml` and run by two nodes, one returning to the booking node and the other to the cancelling node
 
 ## Flows in Python
 
@@ -61,17 +62,17 @@ Python flows define their functions as direct functions, async functions whose s
 
 Most of these examples are covered by behavioral evals that drive the bot
 end-to-end and assert on which Flows functions fire and what the bot says back.
-The scenarios live in [`scripts/release-evals/`](../../scripts/release-evals/)
+The scenarios live in [`evals/release/`](../../evals/release/)
 alongside the rest of the release eval suite — see the Flows section of its
 README. To run just the flows bots:
 
 ```bash
-scripts/release-evals/run.sh -p flows
+evals/release/run.sh -p flows
 ```
 
-Or iterate on a single bot: run it with `-t eval`, then drive one scenario
+Or iterate on a single bot: run it (`python bot.py`), then drive one scenario
 against it with
-`pipecat eval run scripts/release-evals/scenarios/<name>.yaml -v`.
+`pipecat eval run evals/release/scenarios/<name>.yaml -v`.
 
 ## Learn more
 

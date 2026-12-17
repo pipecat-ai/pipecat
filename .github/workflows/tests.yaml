@@ -22,12 +22,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "latest"
+          enable-cache: false
 
       - name: Set up Python
         run: uv python install 3.12
@@ -35,25 +36,37 @@ jobs:
       - name: Install dependencies
         run: |
           uv sync --group dev \
+            --extra aic \
             --extra anthropic \
             --extra aws \
             --extra aws-nova-sonic \
             --extra azure \
             --extra cli \
+            --extra cloudflare \
             --extra daily \
             --extra deepgram \
             --extra google \
             --extra langchain \
             --extra livekit \
+            --extra mcp \
+            --extra moq \
+            --extra openai \
             --extra pgmq \
             --extra piper \
             --extra redis \
+            --extra resampy \
+            --extra rime \
             --extra runner \
             --extra sagemaker \
             --extra sarvam \
+            --extra sip \
+            --extra soxr \
+            --extra speechmatics \
             --extra tracing \
+            --extra typesafe \
+            --extra webrtc \
             --extra websocket
 
       - name: Test with pytest
         run: |
-          uv run pytest
+          uv run pytest -n 8

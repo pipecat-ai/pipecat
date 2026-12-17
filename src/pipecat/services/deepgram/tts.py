@@ -19,6 +19,7 @@ import aiohttp
 from loguru import logger
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -26,10 +27,14 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.services.deepgram._errors import describe_refusal
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService, WebsocketTTSService
+from pipecat.utils.text.phonemes import ipa_phones, normalize_ipa, stress_before_vowels
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import NOT_GIVEN, NotGiven
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 
 @dataclass
@@ -43,6 +48,42 @@ class DeepgramTTSSettings(TTSSettings):
     """
 
     speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+
+
+# Aura-2 rejects IPA that is far longer than the word it replaces, or longer than
+# 128 characters. Short words get a floor instead of the ratio.
+_MAX_IPA_LENGTH = 128
+_MAX_IPA_WORD_RATIO = 10
+_MIN_IPA_LENGTH = 15
+
+
+def format_deepgram_pronunciation(word: str, ipa: str) -> str | None:
+    r"""Render a pronunciation as a Deepgram inline pronunciation object.
+
+    Aura-2 reads an escaped JSON object anywhere in the text and speaks its
+    ``pronounce`` value in place of its ``word``. The word stays in the text and
+    is what Deepgram bills for; the IPA is not billed. English and Spanish only.
+    Stress marks go directly before the vowel they stress; Aura-2 warns about any
+    other placement and falls back to a best-effort pronunciation.
+
+    Args:
+        word: The word being pronounced, kept as the object's ``word``.
+        ipa: The pronunciation, in IPA.
+
+    Returns:
+        The inline object, e.g.
+        ``\{"word": "dupilumab", "pronounce": "duːpˈɪljuːmæb"\}``, or None for an
+        empty pronunciation or IPA longer than Deepgram accepts for the word.
+    """
+    ipa = " ".join("".join(stress_before_vowels(ipa_phones(w))) for w in normalize_ipa(ipa).split())
+    if not ipa or len(ipa) > _MAX_IPA_LENGTH:
+        return None
+    if len(ipa) > max(_MAX_IPA_WORD_RATIO * len(word), _MIN_IPA_LENGTH):
+        return None
+    return (
+        f'\\{{"word": {json.dumps(word, ensure_ascii=False)}, '
+        f'"pronounce": {json.dumps(ipa, ensure_ascii=False)}\\}}'
+    )
 
 
 class DeepgramTTSService(WebsocketTTSService):
@@ -134,6 +175,21 @@ class DeepgramTTSService(WebsocketTTSService):
 
         self._receive_task = None
 
+    @classmethod
+    def format_pronunciation(cls, word: str, ipa: str) -> str | None:
+        """Render a pronunciation as a Deepgram inline pronunciation object.
+
+        See :func:`format_deepgram_pronunciation`.
+
+        Args:
+            word: The word being pronounced.
+            ipa: The pronunciation, in IPA.
+
+        Returns:
+            The inline object, or None when the pronunciation cannot be used.
+        """
+        return format_deepgram_pronunciation(word, ipa)
+
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate metrics.
 
@@ -214,7 +270,9 @@ class DeepgramTTSService(WebsocketTTSService):
 
             headers = {"Authorization": f"Token {self._api_key}"}
 
-            websocket = await self._websocket_connect(url, additional_headers=headers)
+            websocket = await self._websocket_connect(
+                url, additional_headers=headers, user_agent_header=USER_AGENT
+            )
             self._websocket = websocket
 
             # `response` is populated after the handshake completes (which it
@@ -225,10 +283,12 @@ class DeepgramTTSService(WebsocketTTSService):
 
             await self._call_event_handler("on_connected")
         except Exception as e:
-            logger.error(f"{self} exception: {e}")
-            await self.push_error_frame(ErrorFrame(error=f"{self} error: {e}", exception=e))
+            refusal = describe_refusal(e)
+            await self.push_error_frame(
+                ErrorFrame(error=refusal or f"{self} error: {e}", exception=e)
+            )
             self._websocket = None
-            await self._call_event_handler("on_connection_error", f"{e}")
+            await self._call_event_handler("on_connection_error", refusal or f"{e}")
 
     async def _disconnect_websocket(self):
         """Close WebSocket connection and reset state."""
@@ -298,9 +358,8 @@ class DeepgramTTSService(WebsocketTTSService):
                         # Buffer has been cleared after interruption.
                         # The on_audio_context_interrupted handler already cleaned up.
                     elif msg_type == "Warning":
-                        logger.warning(
-                            f"{self} warning: {msg.get('description', 'Unknown warning')}"
-                        )
+                        description = msg.get("warn_msg") or msg.get("description")
+                        logger.warning(f"{self} warning: {description or 'Unknown warning'}")
                     else:
                         logger.debug(f"Received unknown message type: {msg}")
                 except json.JSONDecodeError:
@@ -340,6 +399,7 @@ class DeepgramTTSService(WebsocketTTSService):
             # LLM finishes a complete response via flush_audio()
             speak_msg = {"type": "Speak", "text": text}
             await self._get_websocket().send(json.dumps(speak_msg))
+            await self.start_tts_usage_metrics(text)
 
             # The audio frames will be handled in _receive_messages
             yield None
@@ -426,6 +486,21 @@ class DeepgramHttpTTSService(TTSService):
         self._encoding = encoding
         self._mip_opt_out = mip_opt_out
 
+    @classmethod
+    def format_pronunciation(cls, word: str, ipa: str) -> str | None:
+        """Render a pronunciation as a Deepgram inline pronunciation object.
+
+        See :func:`format_deepgram_pronunciation`.
+
+        Args:
+            word: The word being pronounced.
+            ipa: The pronunciation, in IPA.
+
+        Returns:
+            The inline object, or None when the pronunciation cannot be used.
+        """
+        return format_deepgram_pronunciation(word, ipa)
+
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate metrics.
 
@@ -448,7 +523,11 @@ class DeepgramHttpTTSService(TTSService):
         # Build URL with parameters
         url = f"{self._base_url}/v1/speak"
 
-        headers = {"Authorization": f"Token {self._api_key}", "Content-Type": "application/json"}
+        headers = {
+            "Authorization": f"Token {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        }
 
         params = {
             "model": self._settings.voice,
@@ -479,21 +558,14 @@ class DeepgramHttpTTSService(TTSService):
 
                 await self.start_tts_usage_metrics(text)
 
-                CHUNK_SIZE = self.chunk_size
-
-                first_chunk = True
-                async for chunk in response.content.iter_chunked(CHUNK_SIZE):
-                    if first_chunk:
-                        await self.stop_ttfb_metrics()
-                        first_chunk = False
-
-                    if chunk:
-                        yield TTSAudioRawFrame(
-                            audio=chunk,
-                            sample_rate=self.sample_rate,
-                            num_channels=1,
-                            context_id=context_id,
-                        )
+                # HTTP chunk boundaries can fall mid-sample, so let the iterator
+                # helper keep emitted frames sample-aligned.
+                async for frame in self._stream_audio_frames_from_iterator(
+                    response.content.iter_chunked(self.chunk_size),
+                    context_id=context_id,
+                ):
+                    await self.stop_ttfb_metrics()
+                    yield frame
 
         except Exception as e:
             yield ErrorFrame(f"Error getting audio: {str(e)}")

@@ -19,10 +19,11 @@ listening), not on the transport's internal teardown bookkeeping.
 import asyncio
 import socket
 import unittest
+from unittest.mock import AsyncMock
 
 import websockets
 
-from pipecat.frames.frames import EndFrame, Frame, OutputAudioRawFrame
+from pipecat.frames.frames import EndFrame, Frame, OutputAudioRawFrame, TextFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.serializers.base_serializer import FrameSerializer
@@ -49,15 +50,15 @@ def _free_port() -> int:
 class _RawAudioSerializer(FrameSerializer):
     """Serialize audio frames as their raw bytes and EndFrame as a marker."""
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         if isinstance(frame, OutputAudioRawFrame):
-            return frame.audio
+            return [frame.audio]
         if isinstance(frame, EndFrame):
-            return END_MARKER
-        return None
+            return [END_MARKER]
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        return None
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return []
 
 
 def _params() -> SingleClientWebsocketServerParams:
@@ -186,3 +187,70 @@ class TestServerTornDownAfterSession(WebsocketServerTransportTest):
         await client.close()
 
         await self._assert_not_listening(port)
+
+
+class _CoalescingSerializer(FrameSerializer):
+    """Emits one coalesced payload every third frame, buffering the two before it."""
+
+    def __init__(self):
+        super().__init__()
+        self._seen = 0
+
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
+        """Emit the accumulated block on every third audio frame."""
+        if not isinstance(frame, OutputAudioRawFrame):
+            return []
+        self._seen += 1
+        if self._seen % 3:
+            return []
+        return [frame.audio * 3]
+
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        """Unused; only the output transport is exercised here."""
+        return []
+
+
+class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
+    """Tests for issue #5592.
+
+    A serializer that buffers audio across calls emits no payload on most of
+    them. Those frames have still been written, so pacing has to follow the
+    frames taken rather than the payloads that go out, and the frames have to
+    keep reaching downstream consumers.
+    """
+
+    def _make_output(self, serializer):
+        params = SingleClientWebsocketServerParams(serializer=serializer, audio_out_enabled=True)
+        output = SingleClientWebsocketServerTransport(params=params).output()
+        output._websocket = AsyncMock()
+        output._sample_rate = SAMPLE_RATE
+        output._write_audio_sleep = AsyncMock()
+        return output
+
+    @staticmethod
+    def _audio_frame():
+        return OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=SAMPLE_RATE, num_channels=1)
+
+    async def test_every_frame_is_paced_when_payloads_are_coalesced(self):
+        """Pacing follows the frames taken, not the payloads that go out."""
+        output = self._make_output(_CoalescingSerializer())
+
+        written = [await output.write_frame(self._audio_frame()) for _ in range(9)]
+
+        self.assertEqual(written, [True] * 9)
+        self.assertEqual(output._write_audio_sleep.await_count, 9)
+        self.assertEqual(output._websocket.send.await_count, 3)
+
+    async def test_every_payload_of_a_list_is_sent_in_order(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=["first", b"second"])
+        output = self._make_output(serializer)
+
+        self.assertTrue(await output.write_frame(TextFrame("hello")))
+
+        sent = [call.args[0] for call in output._websocket.send.await_args_list]
+        self.assertEqual(sent, ["first", b"second"])
+
+
+if __name__ == "__main__":
+    unittest.main()

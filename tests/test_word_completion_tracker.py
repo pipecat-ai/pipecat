@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import re
 import unittest
 
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
@@ -1763,7 +1764,7 @@ class TestUserFacingTextStrayAngleBracket(unittest.TestCase):
 
 class TestWordBelongsHereLiteralAngleBracketWord(unittest.TestCase):
     """End-to-end companion to
-    TestClassifyHopLiteralMatchHandlesStrayAngleBracket (test_text_segment_map.py):
+    TestLiteralAngleBracketWord (test_text_segment_map.py):
     a literal '<3' arriving as its own word-timestamp token, mid-stream, is
     recognized by literal matching and consumed normally -- not rejected as
     an unrecognized word, and not force-completing the frame.
@@ -2033,18 +2034,21 @@ class TestWordCompletionTrackerWithTransforms(unittest.TestCase):
         for word in words:
             tracker.add_word_and_check_complete(word)
 
-    # --- segment map construction ---
+    # --- tracking through the transform ---
 
-    def test_segment_map_built_when_alnum_differs(self):
-        """Segment map is created when tts_text and user_facing_text differ in alnum content."""
-        self.assertIsNotNone(self._tracker()._segment_map)
+    def test_transformed_text_is_tracked_to_the_end(self):
+        """Every word of a text whose alnum content differs from the TTS text is tracked."""
+        tracker = self._tracker()
+        self._advance(tracker, *_BILLING_WORDS)
+        self.assertTrue(tracker.is_complete)
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), _BILLING_UF)
 
-    def test_segment_map_always_built(self):
-        """A segment map is always built, regardless of whether alnum sequences differ."""
-        from pipecat.utils.context.text_segment_map import TextSegmentMap
-
+    def test_untransformed_text_is_tracked_word_by_word(self):
+        """Without a transform the user-facing cursor follows each word."""
         tracker = WordCompletionTracker("hello world")
-        self.assertIsInstance(tracker._segment_map, TextSegmentMap)
+        tracker.add_word_and_check_complete("hello")
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), "hello")
+        self.assertFalse(tracker.suppress_in_context())
 
     # --- suppress_in_context ---
 
@@ -2082,22 +2086,23 @@ class TestWordCompletionTrackerWithTransforms(unittest.TestCase):
     # --- user-facing cursor alignment ---
 
     def test_user_facing_pos_held_during_transformed_segment(self):
-        """user_facing_pos must not advance while 'five' is in the transformed segment."""
+        """The user-facing cursor must not advance while 'five' is in the transformed segment."""
         tracker = self._tracker()
         self._advance(tracker, "Your", "balance", "is")
-        pos_after_seg1 = tracker._user_facing_pos
+        accumulated_after_seg1 = tracker.get_accumulated_user_facing_text()
         tracker.add_word_and_check_complete("five")
-        self.assertEqual(tracker._user_facing_pos, pos_after_seg1)
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), accumulated_after_seg1)
 
     def test_user_facing_pos_jumps_when_segment_completes(self):
-        """user_facing_pos jumps to end of '$5,' after 'dollars,' is processed."""
+        """The user-facing cursor jumps to the end of '$5,' after 'dollars,' is processed."""
         tracker = self._tracker()
         self._advance(tracker, "Your", "balance", "is", "five")
-        pos_before = tracker._user_facing_pos
+        pos_before = len(tracker.get_accumulated_user_facing_text())
         tracker.add_word_and_check_complete("dollars,")
+        pos_after = len(tracker.get_accumulated_user_facing_text())
         expected = _BILLING_UF.index("$5,") + len("$5,")  # 16 + 3 = 19
-        self.assertEqual(tracker._user_facing_pos, expected)
-        self.assertGreater(tracker._user_facing_pos, pos_before)
+        self.assertEqual(pos_after, expected)
+        self.assertGreater(pos_after, pos_before)
 
     def test_accumulated_user_facing_after_transform_segment(self):
         """get_accumulated_user_facing_text() equals 'Your balance is $5,' after 'dollars,'."""
@@ -2848,7 +2853,8 @@ class TestWordCompletionTrackerResyncWithTags(unittest.TestCase):
     """Resyncing in a frame that also carries synthesis and LLM markup.
 
     The tags are their own segment, so a resync in the text after them has to keep
-    the LLM cursor -- still sitting before the closing ``</card>`` -- in step.
+    the LLM cursor -- already past the ``</card>`` written against ``4111`` -- in
+    step.
     """
 
     TTS = "Call <spell>4111</spell> when it is ready"
@@ -2872,10 +2878,18 @@ class TestWordCompletionTrackerResyncWithTags(unittest.TestCase):
         tracker.add_word_and_check_complete("ís")
         self.assertEqual(tracker.get_word_for_frame(), "when it is")
 
-    def test_resync_after_the_tag_carries_the_closing_tag_into_context(self):
+    def test_the_closing_tag_goes_into_context_with_the_word_it_touches(self):
+        tracker = WordCompletionTracker(
+            self.TTS, llm_text=self.LLM, user_facing_text=self.USER_FACING
+        )
+        tracker.add_word_and_check_complete("Call")
+        tracker.add_word_and_check_complete("4111")
+        self.assertEqual(tracker.get_llm_consumed(), "<card>4111</card>")
+
+    def test_resync_after_the_tag_carries_the_skipped_words_into_context(self):
         tracker = self._tracker()
         tracker.add_word_and_check_complete("ís")
-        self.assertEqual(tracker.get_llm_consumed(), "</card> when it is")
+        self.assertEqual(tracker.get_llm_consumed(), "when it is")
 
     def test_progress_skips_the_tag_it_never_shows(self):
         tracker = self._tracker()
@@ -3073,5 +3087,255 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
         self.assertEqual(tracker.get_remaining_llm_text(), "…ゼロ、いち")
 
 
+class TestWordCompletionTrackerMarkdownTokens(unittest.TestCase):
+    """Markdown sent to the TTS verbatim, reported the way Cartesia reports it.
+
+    Cartesia keeps the markdown on each whitespace-separated token (``**General``,
+    ``Overview**``) and appends a period to the last token of every line, even one
+    made only of punctuation (``---.``). Every such token must be placed where it
+    is, without the frame ending early: once a frame is force-completed, every
+    word after it is dropped for the rest of the turn.
+    """
+
+    def _assert_tracks_to_the_end(self, text: str, words: list[str]):
+        tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
+        for i, word in enumerate(words):
+            self.assertTrue(tracker.word_belongs_here(word), f"word {i} {word!r} rejected")
+            complete = tracker.add_word_and_check_complete(word)
+            is_last = i == len(words) - 1
+            self.assertEqual(complete, is_last, f"word {i} {word!r} complete={complete}")
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), text)
+
+    def test_horizontal_rule_then_heading(self):
+        text = "Look:\n\n---\n\n### **Title**\nBody text."
+        self._assert_tracks_to_the_end(
+            text, ["Look:.", "---.", "###", "**Title**.", "Body", "text."]
+        )
+
+    def test_horizontal_rule_at_frame_start(self):
+        text = "---\n\n### **Summary**\nThe provided images are comprehensive."
+        self._assert_tracks_to_the_end(
+            text,
+            ["---.", "###", "**Summary**.", "The", "provided", "images", "are", "comprehensive."],
+        )
+
+    def test_bold_label_after_a_line_ending_in_bold(self):
+        text = "#### **Week 1 (SY 25/26)**\n- **Monday**:\n  - **ENTREE**: Chicken Sandwich"
+        self._assert_tracks_to_the_end(
+            text,
+            [
+                "####",
+                "**Week",
+                "1",
+                "(SY",
+                "25/26)**.",
+                "-",
+                "**Monday**:.",
+                "-",
+                "**ENTREE**:",
+                "Chicken",
+                "Sandwich.",
+            ],
+        )
+
+    def test_bullet_with_bold_label(self):
+        text = "- **Structure**: Each day has a designated **ENTREE** (main course)."
+        self._assert_tracks_to_the_end(
+            text,
+            [
+                "-",
+                "**Structure**:",
+                "Each",
+                "day",
+                "has",
+                "a",
+                "designated",
+                "**ENTREE**",
+                "(main",
+                "course).",
+            ],
+        )
+
+    def test_frame_from_the_log(self):
+        """The frame that fell out of step in the reported session."""
+        text = (
+            "Below is a detailed description of the content across the images:\n\n---\n\n"
+            "### **General Overview**\n"
+            "- **Purpose**: These menus are designed for elementary and high school "
+            "students, offering a variety of meals each day."
+        )
+        words = [
+            "Below", "is", "a", "detailed", "description", "of", "the", "content", "across",
+            "the", "images:.", "---.", "###", "**General", "Overview**.", "-", "**Purpose**:",
+            "These", "menus", "are", "designed", "for", "elementary", "and", "high", "school",
+            "students,", "offering", "a", "variety", "of", "meals", "each", "day.",
+        ]  # fmt: skip
+        self._assert_tracks_to_the_end(text, words)
+
+
+class TestWordCompletionTrackerUnmatchedSymbolStaysPut(unittest.TestCase):
+    """A symbol token that matches nothing must not jump over symbols still to come.
+
+    A provider can report a symbol other than the one it was given -- ElevenLabs
+    reports ``→`` as ``-`` -- so the token is accepted without being placed. The
+    cursor may step past the unmatched symbol, but not past whitespace into the
+    symbol tokens that follow it (``###``, ``-``). Those arrive as their own
+    events, and once the cursor is past them they no longer belong here, so the
+    frame is force-completed and every later word of the turn is dropped.
+    """
+
+    def _assert_tracks_to_the_end(self, text: str, words: list[str]):
+        tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
+        for i, word in enumerate(words):
+            self.assertTrue(tracker.word_belongs_here(word), f"word {i} {word!r} rejected")
+            complete = tracker.add_word_and_check_complete(word)
+            is_last = i == len(words) - 1
+            self.assertEqual(complete, is_last, f"word {i} {word!r} complete={complete}")
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), text)
+
+    def test_swapped_symbol_before_a_heading(self):
+        text = "Step one →\n\n### **Step two**\nDone."
+        self._assert_tracks_to_the_end(
+            text, ["Step", "one", "-", "###", "**Step", "two**", "Done."]
+        )
+
+    def test_swapped_symbol_before_a_real_one(self):
+        text = "Step one → - step two"
+        self._assert_tracks_to_the_end(text, ["Step", "one", "-", "-", "step", "two"])
+
+    def test_swapped_symbol_before_a_word(self):
+        """A letter right after the symbol already stops the step."""
+        text = "Step one → step two"
+        self._assert_tracks_to_the_end(text, ["Step", "one", "-", "step", "two"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTagsOnlyTheLLMTextCarries(unittest.TestCase):
+    """Tags such as expressive conversation's are in the LLM's text alone: the
+    cursor into it passes over them, so a word is never attributed half a tag.
+    """
+
+    LLM_TEXT = "<<calm>> It's [[laugh]] fine now."
+    TTS_TEXT = "It's [laughter] fine now."
+    USER_FACING = "It's fine now."
+
+    def _llm_consumed(self, llm_markup):
+        tracker = WordCompletionTracker(
+            self.TTS_TEXT,
+            llm_text=self.LLM_TEXT,
+            user_facing_text=self.USER_FACING,
+            llm_markup=llm_markup,
+        )
+        consumed = []
+        for word in ["It's", "[laughter]", "fine", "now."]:
+            tracker.add_word_and_check_complete(word)
+            consumed.append(tracker.get_llm_consumed())
+        return consumed
+
+    def test_a_word_is_attributed_whole_tags(self):
+        consumed = self._llm_consumed(re.compile(r"<<[^<>]*>>|\[\[[^\[\]]*\]\]"))
+        self.assertEqual(consumed, ["<<calm>> It's", None, "[[laugh]] fine", "now."])
+
+    def test_what_is_left_starts_after_the_words_spoken(self):
+        # The service's markup takes the space after it, as the tag does.
+        tracker = WordCompletionTracker(
+            '<emotion value="calm"/> I\'m so sorry.',
+            llm_text="<<calm>> I'm so sorry.",
+            user_facing_text="I'm so sorry.",
+            llm_markup=re.compile(r"<<[^<>]*>>|\[\[[^\[\]]*\]\]"),
+        )
+        tracker.add_word_and_check_complete("I'm")
+        self.assertEqual(tracker.get_remaining_llm_text(), "so sorry.")
+
+
+class TestWordsCarryingTheirOwnSpacing(unittest.TestCase):
+    """A word that carries its own spacing gets no space put before it downstream,
+    so the space the text has in front of it comes with the word.
+    """
+
+    def test_word_brings_the_space_before_it(self):
+        text = "ค่ะ คุณ"
+        tracker = WordCompletionTracker(text, llm_text=text)
+        tracker.add_word_and_check_complete("ค่ะ")
+        tracker.add_word_and_check_complete("คุ")
+        self.assertEqual(tracker.get_word_for_frame(strip=False), " คุ")
+        self.assertEqual(tracker.get_llm_consumed(strip=False), " คุ")
+
+    def test_word_based_timestamps_are_trimmed(self):
+        text = "Hello world"
+        tracker = WordCompletionTracker(text, llm_text=text)
+        tracker.add_word_and_check_complete("Hello")
+        tracker.add_word_and_check_complete("world")
+        self.assertEqual(tracker.get_word_for_frame(), "world")
+        self.assertEqual(tracker.get_llm_consumed(), "world")
+
+
+class TestComparisonSignsAreSpokenText(unittest.TestCase):
+    """A ``<`` or ``>`` used as a comparison is text, and every cursor walks it as
+    text: nothing reaches past the words reported so far.
+    """
+
+    def _walk(self, text, words):
+        tracker = WordCompletionTracker(text, llm_text=text)
+        steps = []
+        for word in words:
+            tracker.add_word_and_check_complete(word)
+            steps.append(
+                (
+                    tracker.get_word_for_frame(),
+                    tracker.get_accumulated_llm_text(),
+                    tracker.get_accumulated_user_facing_text(),
+                )
+            )
+        return tracker, steps
+
+    def test_signs_reported_as_words(self):
+        tracker, steps = self._walk(
+            "Is 3 < 5 and 7 > 2?", ["Is", "3", "<", "5", "and", "7", ">", "2?"]
+        )
+        self.assertEqual(
+            steps,
+            [
+                ("Is", "Is", "Is"),
+                ("3", "Is 3", "Is 3"),
+                ("<", "Is 3 <", "Is 3 <"),
+                ("5", "Is 3 < 5", "Is 3 < 5"),
+                ("and", "Is 3 < 5 and", "Is 3 < 5 and"),
+                ("7", "Is 3 < 5 and 7", "Is 3 < 5 and 7"),
+                (">", "Is 3 < 5 and 7 >", "Is 3 < 5 and 7 >"),
+                ("2?", "Is 3 < 5 and 7 > 2?", "Is 3 < 5 and 7 > 2?"),
+            ],
+        )
+        self.assertTrue(tracker.is_complete)
+
+    def test_signs_not_reported(self):
+        tracker, steps = self._walk("Is 3 < 5 and 7 > 2?", ["Is", "3", "5", "and", "7", "2?"])
+        self.assertEqual(
+            [llm for _, llm, _ in steps],
+            ["Is", "Is 3", "Is 3 < 5", "Is 3 < 5 and", "Is 3 < 5 and 7", "Is 3 < 5 and 7 > 2?"],
+        )
+        self.assertEqual([word for word, _, _ in steps], ["Is", "3", "5", "and", "7", "2?"])
+        self.assertTrue(tracker.is_complete)
+
+    def test_unspaced_signs(self):
+        tracker, steps = self._walk("Is 3<5 and 7>2?", ["Is", "3<5", "and", "7>2?"])
+        self.assertEqual(
+            steps,
+            [
+                ("Is", "Is", "Is"),
+                ("3<5", "Is 3<5", "Is 3<5"),
+                ("and", "Is 3<5 and", "Is 3<5 and"),
+                ("7>2?", "Is 3<5 and 7>2?", "Is 3<5 and 7>2?"),
+            ],
+        )
+        self.assertTrue(tracker.is_complete)
+
+    def test_minimax_pause_tag_is_not_shown(self):
+        tracker, steps = self._walk("Sure <#0.5#> one moment", ["Sure", "one", "moment"])
+        self.assertEqual([word for word, _, _ in steps], ["Sure", "one", "moment"])
+        self.assertEqual(steps[-1][1], "Sure <#0.5#> one moment")
+        self.assertNotIn("#", steps[-1][2])
+        self.assertTrue(tracker.is_complete)

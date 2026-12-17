@@ -51,12 +51,18 @@ from aiortc.mediastreams import MediaStreamError  # noqa: E402
 from av import AudioFrame, VideoFrame  # noqa: E402
 
 from pipecat.frames.frames import OutputTransportMessageUrgentFrame  # noqa: E402
-from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection  # noqa: E402
+from pipecat.transports.base_transport import TransportParams  # noqa: E402
+from pipecat.transports.smallwebrtc.connection import (  # noqa: E402
+    SmallWebRTCConnection,
+    SmallWebRTCTrack,
+)
 from pipecat.transports.smallwebrtc.transport import (  # noqa: E402
     CAM_VIDEO_SOURCE,
     SCREEN_VIDEO_SOURCE,
+    RawAudioTrack,
     SmallWebRTCCallbacks,
     SmallWebRTCClient,
+    SmallWebRTCTransport,
 )
 
 
@@ -93,7 +99,10 @@ async def _noop(*args):
 def _make_client():
     connection = SmallWebRTCConnection()
     callbacks = SmallWebRTCCallbacks(
-        on_app_message=_noop, on_client_connected=_noop, on_client_disconnected=_noop
+        on_app_message=_noop,
+        on_client_connected=_noop,
+        on_client_disconnected=_noop,
+        on_track_status=_noop,
     )
     return SmallWebRTCClient(connection, callbacks), connection
 
@@ -324,6 +333,235 @@ class TestReadVideoFrameMediaStreamError(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(dead.recv.await_count, 1)
         self.assertGreaterEqual(yielded, 2)
+
+
+def _browser_like_client():
+    """An aiortc peer whose offer is shaped like the browser client's.
+
+    Audio, camera and screen share transceivers plus a data channel, all
+    bundled onto one transport, as browsers do by default.
+    """
+    from aiortc import RTCBundlePolicy, RTCConfiguration, RTCPeerConnection
+
+    client = RTCPeerConnection(RTCConfiguration(bundlePolicy=RTCBundlePolicy.MAX_BUNDLE))
+    client.addTransceiver("audio", direction="sendrecv")
+    client.addTransceiver("video", direction="sendrecv")
+    screen = client.addTransceiver("video", direction="sendonly")
+    client.createDataChannel("chat")
+    return client, screen
+
+
+class TestBundledTransceivers(unittest.IsolatedAsyncioTestCase):
+    """Every media section of a bundled offer shares one transport."""
+
+    async def test_screen_share_transceiver_shares_the_transport(self):
+        client, _screen = _browser_like_client()
+        await client.setLocalDescription(await client.createOffer())
+
+        connection = SmallWebRTCConnection()
+        await connection.initialize(
+            sdp=client.localDescription.sdp, type=client.localDescription.type
+        )
+
+        transports = {t.receiver.transport for t in connection.pc.getTransceivers()}
+        self.assertEqual(len(connection.pc.getTransceivers()), 3)
+        self.assertEqual(len(transports), 1)
+
+        await connection.disconnect()
+        await client.close()
+
+
+class TestScreenShareDelivery(unittest.IsolatedAsyncioTestCase):
+    """A screen share started after connecting reaches the bot's screen track.
+
+    Both peers run in this process and connect over localhost, so the frames
+    go through real ICE, DTLS and RTP, and through aiortc's routing of packets
+    to receivers.
+    """
+
+    async def test_screen_share_frames_reach_the_screen_track(self):
+        from aiortc import RTCSessionDescription
+        from aiortc.mediastreams import VideoStreamTrack
+
+        client, screen = _browser_like_client()
+        await client.setLocalDescription(await client.createOffer())
+
+        connection = SmallWebRTCConnection()
+        try:
+            await connection.initialize(
+                sdp=client.localDescription.sdp, type=client.localDescription.type
+            )
+            answer = connection.get_answer()
+            await client.setRemoteDescription(
+                RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
+            )
+            for _ in range(100):
+                if connection.pc.connectionState == "connected":
+                    break
+                await asyncio.sleep(0.1)
+            self.assertEqual(connection.pc.connectionState, "connected")
+
+            # The user starts sharing their screen after the call connects.
+            screen.sender.replaceTrack(VideoStreamTrack())
+
+            frame = await asyncio.wait_for(connection.screen_video_input_track().recv(), 10)
+            self.assertIsInstance(frame, VideoFrame)
+        finally:
+            await connection.disconnect()
+            await client.close()
+
+
+class TestDeprecatedJitterBufferCapacity(unittest.TestCase):
+    def test_jitter_buffer_capacity_warns(self):
+        with self.assertWarnsRegex(DeprecationWarning, "jitter_buffer_capacity"):
+            SmallWebRTCTrack(MagicMock(), jitter_buffer_capacity=512)
+
+    def test_screen_video_jitter_buffer_capacity_warns(self):
+        from pipecat.transports.smallwebrtc import connection
+
+        with self.assertWarnsRegex(DeprecationWarning, "SCREEN_VIDEO_JITTER_BUFFER_CAPACITY"):
+            self.assertEqual(connection.SCREEN_VIDEO_JITTER_BUFFER_CAPACITY, 512)
+
+
+class TestTrackStatus(unittest.IsolatedAsyncioTestCase):
+    """The peer turning a source on or off is reported with the source."""
+
+    async def test_turning_sources_on_and_off_reports_them(self):
+        track_status = AsyncMock()
+        connection = SmallWebRTCConnection()
+        callbacks = SmallWebRTCCallbacks(
+            on_app_message=_noop,
+            on_client_connected=_noop,
+            on_client_disconnected=_noop,
+            on_track_status=track_status,
+        )
+        SmallWebRTCClient(connection, callbacks)
+
+        for receiver_index, enabled in ((2, True), (2, False), (1, False), (0, False)):
+            await connection._handle_signalling_message(
+                {"type": "trackStatus", "receiver_index": receiver_index, "enabled": enabled}
+            )
+        await asyncio.sleep(0.05)
+
+        self.assertEqual(
+            [c.args for c in track_status.await_args_list],
+            [
+                ("screenVideo", True),
+                ("screenVideo", False),
+                ("camera", False),
+                ("microphone", False),
+            ],
+        )
+
+
+class TestDroppedOutputTrack(unittest.IsolatedAsyncioTestCase):
+    """A write waiting on an output track ends when the track is dropped, or it would time out."""
+
+    async def asyncSetUp(self):
+        self.client, self.connection = _make_client()
+        self.track = RawAudioTrack(16_000)
+        self.client._audio_output_track = self.track
+        self.write = self.track.add_audio_bytes(bytes(640))
+
+    async def asyncTearDown(self):
+        await self.connection._pc.close()
+
+    async def test_stopping_the_track_ends_the_write(self):
+        self.track.stop()
+
+        self.assertTrue(self.write.done())
+        self.assertFalse(self.write.result())
+
+    async def test_peer_disconnected_ends_the_write(self):
+        await self.client._handle_peer_disconnected()
+
+        self.assertTrue(self.write.done())
+
+    async def test_client_closed_ends_the_write(self):
+        await self.client._handle_client_closed()
+
+        self.assertTrue(self.write.done())
+
+
+class TestRestartPeerConnection(unittest.IsolatedAsyncioTestCase):
+    """A `restart_pc` reconnect moves the media to a new peer connection for the same client."""
+
+    async def test_restart_pc_keeps_the_client_connected(self):
+        from aiortc import RTCSessionDescription
+        from aiortc.mediastreams import AudioStreamTrack
+
+        connected = AsyncMock()
+        disconnected = AsyncMock()
+        connection = SmallWebRTCConnection()
+        client = SmallWebRTCClient(
+            connection,
+            SmallWebRTCCallbacks(
+                on_app_message=_noop,
+                on_client_connected=connected,
+                on_client_disconnected=disconnected,
+                on_track_status=_noop,
+            ),
+        )
+        peers = []
+
+        async def offer(restart_pc=False):
+            peer, _screen = _browser_like_client()
+            peer.getTransceivers()[0].sender.replaceTrack(AudioStreamTrack())
+            peers.append(peer)
+            await peer.setLocalDescription(await peer.createOffer())
+            sdp, sdp_type = peer.localDescription.sdp, peer.localDescription.type
+            if restart_pc:
+                await connection.renegotiate(sdp=sdp, type=sdp_type, restart_pc=True)
+            else:
+                await connection.initialize(sdp=sdp, type=sdp_type)
+            answer = connection.get_answer()
+            await peer.setRemoteDescription(
+                RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
+            )
+
+        async def read_audio_frame():
+            async for frame in client.read_audio_frame():
+                return frame
+
+        try:
+            await offer()
+            params = TransportParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+                audio_in_sample_rate=16000,
+                audio_out_sample_rate=16000,
+            )
+            await client.setup(params, MagicMock())
+            await client.connect()
+            self.assertIsNotNone(await asyncio.wait_for(read_audio_frame(), 10))
+
+            await offer(restart_pc=True)
+            await peers[0].close()
+
+            self.assertIsNotNone(await asyncio.wait_for(read_audio_frame(), 10))
+            self.assertIsNotNone(client._audio_output_track)
+            self.assertIs(
+                connection.pc.getTransceivers()[0].sender.track, client._audio_output_track
+            )
+            self.assertEqual(connected.await_count, 1)
+            disconnected.assert_not_awaited()
+        finally:
+            await connection.disconnect()
+            for peer in peers:
+                await peer.close()
+
+
+class TestSmallWebRTCTransportNames(unittest.TestCase):
+    def test_input_and_output_processors_take_their_own_names(self):
+        transport = SmallWebRTCTransport(
+            webrtc_connection=MagicMock(),
+            params=TransportParams(),
+            input_name="webrtc-in",
+            output_name="webrtc-out",
+        )
+
+        self.assertEqual(transport.input().name, "webrtc-in")
+        self.assertEqual(transport.output().name, "webrtc-out")
 
 
 if __name__ == "__main__":

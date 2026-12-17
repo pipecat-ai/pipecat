@@ -6,13 +6,12 @@
 
 
 import os
+import re
 from dataclasses import dataclass
 
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
@@ -26,27 +25,26 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
-)
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.google.tts import GoogleTTSService
 from pipecat.transcriptions.language import Language
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
 
 
 marker = "|----|"
+# The LLM sometimes writes the separator without its closing "|", so any run
+# of three or more dashes counts, once something other than the separator
+# follows it (a separator still streaming in, like "|--", doesn't match yet).
+marker_pattern = re.compile(r"\|-{3,}\|?(?=[^-|])")
 system_message = f"""
 You are a helpful LLM in a voice call. Your goals are to be helpful and brief in your responses.
 
@@ -132,19 +130,23 @@ class TranscriptExtractor(FrameProcessor):
             self._accumulating_transcript = True
         elif isinstance(frame, TextFrame) and self._processing_llm_response:
             if self._accumulating_transcript:
-                text = frame.text
-                split_index = text.find(marker)
-                if split_index < 0:
-                    self._accumulator += frame.text
+                # The separator can be split across text frames, so look for it
+                # in everything received so far.
+                self._accumulator += frame.text
+                match = marker_pattern.search(self._accumulator)
+                if not match:
                     # do not push this frame
                     return
-                else:
-                    self._accumulating_transcript = False
-                    self._accumulator += text[:split_index]
-                    frame.text = text[split_index + len(marker) :]
+                self._accumulating_transcript = False
+                frame.text = self._accumulator[match.end() :]
+                self._accumulator = self._accumulator[: match.start()]
             await self.push_frame(frame)
             return
         elif isinstance(frame, LLMFullResponseEndFrame):
+            if self._accumulating_transcript:
+                # No separator: speak the whole response rather than nothing.
+                await self.push_frame(TextFrame(text=self._accumulator))
+                self._accumulator = ""
             await self.push_frame(MagicDemoTranscriptionFrame(text=self._accumulator.strip()))
             self.reset()
 
@@ -193,38 +195,16 @@ class TranscriptionContextFixup(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
     llm = GoogleLLMService(
         api_key=os.environ["GOOGLE_API_KEY"],
         settings=GoogleLLMService.Settings(
-            model="gemini-2.5-flash",
+            model="gemini-3.6-flash",
             system_instruction=system_message,
             # force a certain amount of thinking if you want it
-            # thinking=GoogleLLMService.ThinkingConfig(thinking_budget=4096)
+            # thinking=GoogleLLMService.ThinkingConfig(thinking_level="medium")
         ),
     )
 
@@ -237,10 +217,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
 
     context = LLMContext()
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
     audio_collector = UserAudioCollector()
     pull_transcript_out_of_llm_output = TranscriptExtractor()
     fixup_context_messages = TranscriptionContextFixup(context)
@@ -261,10 +238,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -292,7 +265,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

@@ -11,11 +11,16 @@ using the VoiceFormatter bundle, giving fine-grained control over which
 transforms are applied and in what order.
 
 Each transform is an async callable with the signature:
-    async def transform(text: str, aggregation_type: str) -> str
+    async def transform(text: str, text_type: str) -> str
 
 Transforms are registered via text_transforms on the TTS service as a list of
-(aggregation_type, callable) pairs. The aggregation_type string controls which
+(text_type, callable) pairs. The text_type string controls which
 frames the transform applies to ("*" means all frames).
+
+The same pairs registered on LLMTextProcessor rewrite the text for everyone
+downstream (the voice, the context and the client) rather than for the voice
+alone. This example strips emoji there, so the LLM never sees its own emoji in
+the context and keeps adding more.
 
 This example shows a billing-assistant scenario where several transforms are
 composed:
@@ -43,24 +48,18 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
-)
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.aggregators.llm_text_processor import LLMTextProcessor
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.stt import CartesiaSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.utils.text.transforms import (
     email_to_speech,
     expand_currency,
@@ -72,27 +71,6 @@ from pipecat.utils.text.transforms import (
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
-
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -111,9 +89,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             (r"\bSt\.", "Street"),
             (r"\bApt\.", "Apartment"),
             (r"\bvs\b", "versus"),
-            # IPA phoneme tags are only supported on ElevenLabs v2 models, and you need to set enable_ssml_parsing=True.
-            # More details here: https://elevenlabs.io/docs/overview/capabilities/text-to-speech/best-practices#phoneme-tags-for-v2-models
-            # (r"(?i)\bSiobhan\b", '<phoneme alphabet="ipa" ph="ʃəˈvɔːn">Siobhan</phoneme>'),
             # This is an alternative that works on all models.
             (r"(?i)\bSiobhan\b", "shi-VAWN"),
         ]
@@ -126,9 +101,15 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ("*", normalize_acronyms),
         ("*", email_to_speech),
         ("*", expand_currency),
-        ("*", expand_percentages),
+        ("*", expand_percentages()),
         ("*", custom_subs),
     ]
+
+    # Transforms on the LLM text processor rewrite what everyone sees: the voice,
+    # the context and the client. Emoji removed here never reach the context, so
+    # the LLM does not see its own emoji and keep adding more.
+    strip_emoji = replace_text([(r"[\U0001F300-\U0001FAFF☀-➿]️?", "")])
+    llm_text_processor = LLMTextProcessor(text_transforms=[("*", strip_emoji)])
 
     tts = ElevenLabsTTSService(
         api_key=os.getenv("ELEVENLABS_API_KEY", ""),
@@ -157,10 +138,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
 
     context = LLMContext()
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
@@ -168,6 +146,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             stt,
             user_aggregator,
             llm,
+            llm_text_processor,
             tts,
             transport.output(),
             assistant_aggregator,
@@ -176,10 +155,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -215,7 +190,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

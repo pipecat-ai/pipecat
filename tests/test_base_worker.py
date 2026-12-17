@@ -17,6 +17,7 @@ from pipecat.bus import (
     BusDeactivateWorkerMessage,
     BusEndMessage,
     BusEndWorkerMessage,
+    BusFlushProgressMessage,
     BusFrameMessage,
     BusJobCancelMessage,
     BusJobRequestMessage,
@@ -29,15 +30,10 @@ from pipecat.bus import (
 )
 from pipecat.bus.subscriber import BusSubscriber
 from pipecat.frames.frames import EndFrame, Frame, TextFrame, TTSSpeakFrame
-from pipecat.pipeline.job_context import (
-    JobGroupError,
-    JobGroupParams,
-    JobParams,
-    JobStatus,
-)
+from pipecat.pipeline.job_context import JobGroupError, JobGroupParams, JobParams, JobStatus
 from pipecat.pipeline.job_decorator import job
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineWorker
+from pipecat.pipeline.worker import FLUSH_PROGRESS_PERIOD_SECS, PipelineWorker
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.registry import WorkerRegistry
@@ -101,6 +97,7 @@ def make_stub_pipeline_task(name, *, bridged=None, active=True):
         Pipeline([IdentityFilter()]),
         name=name,
         bridged=bridged,
+        active=active,
         cancel_on_idle_timeout=False,
         handle_flush_frame=True,
     )
@@ -314,7 +311,7 @@ class TestDrainBeforeTransition(unittest.IsolatedAsyncioTestCase):
         # A short wait rather than the production default: a test that stops
         # draining should fail in a second, not a minute.
         async def spy(timeout: float = 1.0):
-            result = await real(timeout)
+            result = await real(timeout=timeout)
             flushed.append(result)
             return result
 
@@ -408,6 +405,7 @@ class TestForeignFlushProbes(unittest.IsolatedAsyncioTestCase):
 
         workers = (origin, bystander, holder)
         runner = WorkerRunner(bus=self.bus, handle_sigint=False)
+        sent = capture_bus(self.bus)
         await runner.add_workers(*workers)
 
         # The probe crosses the bus, so every pipeline has to be up before it
@@ -420,21 +418,80 @@ class TestForeignFlushProbes(unittest.IsolatedAsyncioTestCase):
             )
 
         flushed = None
-        # Read while the workers are up: cleanup drops whatever is left.
-        bystander_probes = None
 
         async def drive():
-            nonlocal flushed, bystander_probes
+            nonlocal flushed
             await asyncio.gather(*(event.wait() for event in running))
             flushed = await origin.flush_pipeline(timeout=1.0)
-            bystander_probes = dict(bystander._foreign_probes)
+            # A worker holding a probe reports progress on it as soon as a
+            # frame reaches its sink, as the EndFrame does.
             for worker in workers:
                 await worker.queue_frame(EndFrame())
 
         await asyncio.wait_for(asyncio.gather(runner.run(), drive()), timeout=10.0)
 
         self.assertTrue(flushed)
-        self.assertEqual(bystander_probes, {})
+        progress = [m for m in sent if isinstance(m, BusFlushProgressMessage)]
+        self.assertNotIn("bystander", {m.source for m in progress})
+
+    async def test_the_worker_answering_a_probe_lets_go_of_it_once_settled(self):
+        """Each leg of the trip is a new frame, all of them under one flush id.
+
+        A holder that kept the probe would go on reporting progress on a flush
+        that is over.
+        """
+        # Leaves the probe for the holder to answer.
+        origin = PipelineWorker(
+            Pipeline([IdentityFilter()]), name="origin", bridged=(), cancel_on_idle_timeout=False
+        )
+        holder = PipelineWorker(
+            Pipeline([BusBridgeProcessor(bus=self.bus, worker_name="holder"), IdentityFilter()]),
+            name="holder",
+            cancel_on_idle_timeout=False,
+        )
+
+        tracked = []
+        track_flush_probe = holder.track_flush_probe
+
+        def track_and_record(frame):
+            tracked.append(frame.flush_id)
+            track_flush_probe(frame)
+
+        holder.track_flush_probe = track_and_record  # type: ignore[method-assign]
+
+        workers = (origin, holder)
+        runner = WorkerRunner(bus=self.bus, handle_sigint=False)
+        sent = capture_bus(self.bus)
+        await runner.add_workers(*workers)
+
+        running = [asyncio.Event() for _ in workers]
+
+        for worker, event in zip(workers, running):
+            worker.event_handler("on_pipeline_started")(
+                lambda _worker, _frame, event=event: event.set()
+            )
+
+        flushed = None
+        progress_during_flush = None
+
+        async def drive():
+            nonlocal flushed, progress_during_flush
+            await asyncio.gather(*(event.wait() for event in running))
+            flushed = await origin.flush_pipeline(timeout=1.0)
+            progress_during_flush = [m for m in sent if isinstance(m, BusFlushProgressMessage)]
+            # Progress goes out at most once a period: past it, a holder still
+            # holding the probe would report again when the EndFrame reaches
+            # its sink.
+            await asyncio.sleep(FLUSH_PROGRESS_PERIOD_SECS)
+            for worker in workers:
+                await worker.queue_frame(EndFrame())
+
+        await asyncio.wait_for(asyncio.gather(runner.run(), drive()), timeout=10.0)
+
+        self.assertTrue(flushed)
+        self.assertEqual(len(set(tracked)), 1)
+        progress = [m for m in sent if isinstance(m, BusFlushProgressMessage)]
+        self.assertEqual(progress, progress_during_flush)
 
 
 class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
@@ -445,16 +502,12 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_task_starts_inactive_by_default(self):
         """Bridged worker is inactive by default."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
         self.assertFalse(worker.active)
 
     async def test_handoff_via_bus_message_after_pipeline_start(self):
         """Task activates when BusActivateWorkerMessage received and pipeline started."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
         await worker.attach(registry=self.registry, bus=self.bus, worker_runner=self.runner)
 
         handoff_done = asyncio.Event()
@@ -506,8 +559,6 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
         """activate_worker(deactivate_self=True) deactivates before the bus
         round-trip, so this worker and the target are never both active."""
         worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = True
-        worker._pending_activation = False
         await worker.attach(registry=self.registry, bus=self.bus, worker_runner=self.runner)
 
         sent: list[tuple[str, bool]] = []
@@ -532,9 +583,7 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_activation_args_property_set_and_cleared(self):
         """activation_args returns the latest args while active and is cleared on deactivate."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
 
         activated = asyncio.Event()
         deactivated = asyncio.Event()
@@ -571,9 +620,7 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_activation_args_none_before_activation(self):
         """activation_args is None before any activation has occurred."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
         self.assertIsNone(worker.activation_args)
 
     async def test_activate_task_with_deactivate_self_sends_both_messages(self):
@@ -918,8 +965,8 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
         await parent.add_workers(child_b)
 
         # Pre-set children as finished so gather returns immediately
-        child_a._finished_event.set()
-        child_b._finished_event.set()
+        await child_a.stop()
+        await child_b.stop()
 
         await parent.on_bus_message(
             BusEndWorkerMessage(source="runner", target="parent", reason="shutdown")
@@ -942,7 +989,7 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
         async def delayed_child_finish():
             await asyncio.sleep(0.1)
             order.append("child_finished")
-            child._finished_event.set()
+            await child.stop()
 
         async def send_end():
             await asyncio.sleep(0.05)
@@ -1324,51 +1371,6 @@ class TestJobLifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request_msgs[0].target, "worker")
         self.assertEqual(request_msgs[0].payload, {"key": "val"})
 
-    async def test_repeated_requests_do_not_accumulate_watches(self):
-        """A ready worker's watch list stays empty across repeated requests."""
-        parent = await self._attach(BaseWorker("parent"))
-        await self.registry.register(WorkerReadyData(worker_name="worker", runner="test-runner"))
-
-        for _ in range(5):
-            await parent.request_job("worker", params=JobParams(payload={"k": "v"}))
-
-        self.assertNotIn("worker", self.registry._watches)
-
-    async def test_timed_out_requests_do_not_accumulate_watches(self):
-        """A request that times out waiting for a worker removes its watch."""
-        parent = await self._attach(BaseWorker("parent"))
-
-        for _ in range(5):
-            with self.assertRaises(JobGroupError):
-                await parent.request_job("ghost", params=JobParams(timeout=0.01))
-
-        self.assertNotIn("ghost", self.registry._watches)
-
-    async def test_cancelled_request_does_not_leave_a_watch(self):
-        """Cancelling a request while it waits for a worker removes its watch."""
-        parent = await self._attach(BaseWorker("parent"))
-
-        pending = asyncio.ensure_future(parent.request_job("ghost", params=JobParams()))
-        await asyncio.sleep(0)
-        # Cancelling before the watch exists would make this test vacuous.
-        self.assertEqual(len(self.registry._watches["ghost"]), 1)
-
-        pending.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await pending
-
-        self.assertNotIn("ghost", self.registry._watches)
-
-    async def test_job_group_removes_every_watch_it_installed(self):
-        """A group waiting on several workers cleans up all of their watches."""
-        parent = await self._attach(BaseWorker("parent"))
-        await register_tasks(self.registry, "w1", "w2")
-
-        await parent.request_job_group("w1", "w2", params=JobGroupParams(payload={"a": 1}))
-
-        self.assertNotIn("w1", self.registry._watches)
-        self.assertNotIn("w2", self.registry._watches)
-
     async def test_request_job_group_multiple_tasks(self):
         """request_job_group() with multiple tasks sends messages for each."""
         sent = capture_bus(self.bus)
@@ -1536,6 +1538,32 @@ class TestJobLifecycle(unittest.IsolatedAsyncioTestCase):
         # Yield to let the cancel coroutine complete its work.
         await asyncio.sleep(0.05)
         self.assertNotIn("t1", worker.active_jobs)
+
+    async def test_stop_cancels_a_job_handler_still_running(self):
+        """A handler holding a long-lived job open does not outlive the worker."""
+
+        holding = asyncio.Event()
+        cancelled = []
+
+        class Holder(BaseWorker):
+            @job(name="hold")
+            async def hold(self, message):
+                holding.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.append(message.job_id)
+                    raise
+
+        worker = await self._attach(Holder("worker"))
+        await worker.on_bus_message(
+            BusJobRequestMessage(source="parent", target="worker", job_id="t1", job_name="hold")
+        )
+        await asyncio.wait_for(holding.wait(), timeout=1.0)
+
+        await worker.stop()
+
+        self.assertEqual(cancelled, ["t1"])
 
     async def test_on_job_cancelled_fires(self):
         """BusJobCancelMessage triggers on_job_cancelled with the message."""
@@ -1756,6 +1784,72 @@ class TestJobLifecycle(unittest.IsolatedAsyncioTestCase):
 
         group = parent.job_groups[job_id]
         self.assertIsNone(group.timeout_task)
+
+
+class WatchCountingRegistry(WorkerRegistry):
+    """Registry that reports its watches, and can fail to watch one worker."""
+
+    def __init__(self):
+        super().__init__(runner_name="test-runner")
+        self.failing_watch: str | None = None
+
+    async def watch(self, worker_name, handler):
+        await super().watch(worker_name, handler)
+        if worker_name == self.failing_watch:
+            raise RuntimeError(f"cannot watch '{worker_name}'")
+
+    def watch_counts(self) -> dict[str, int]:
+        return {name: len(handlers) for name, handlers in self._watches.items()}
+
+
+class TestJobReadinessWatches(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        bus, tm = await create_test_bus()
+        self.registry = WatchCountingRegistry()
+        self.parent = BaseWorker("parent")
+        runner = WorkerRunner(bus=bus, handle_sigint=False)
+        await self.parent.attach(registry=self.registry, bus=bus, worker_runner=runner)
+        await self.parent.setup(tm)
+
+    async def test_timed_out_request_leaves_no_watches(self):
+        """A request times out while any of its workers isn't ready, and leaves no watch behind."""
+        await register_tasks(self.registry, "w1", "w2")
+
+        with self.assertRaises(JobGroupError):
+            await self.parent.request_job_group(
+                "w1", "ghost", "w2", params=JobGroupParams(timeout=0.01)
+            )
+
+        self.assertEqual(self.registry.watch_counts(), {})
+
+    async def test_cancelled_request_leaves_no_watches(self):
+        """A request cancelled while waiting for its worker leaves no watch behind."""
+        request = asyncio.create_task(self.parent.request_job("ghost"))
+        await asyncio.sleep(0)
+        self.assertEqual(self.registry.watch_counts(), {"ghost": 1})
+
+        request.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+
+        self.assertEqual(self.registry.watch_counts(), {})
+
+    async def test_job_group_leaves_no_watches(self):
+        """A group request leaves no watch behind for any of its workers."""
+        await register_tasks(self.registry, "w1", "w2")
+
+        await self.parent.request_job_group("w1", "w2")
+
+        self.assertEqual(self.registry.watch_counts(), {})
+
+    async def test_watch_failing_partway_leaves_no_watches(self):
+        """The watches already made are removed when watching a later worker fails."""
+        self.registry.failing_watch = "w2"
+
+        with self.assertRaises(RuntimeError):
+            await self.parent.request_job_group("w1", "w2", "w3")
+
+        self.assertEqual(self.registry.watch_counts(), {})
 
 
 class TestJobDecorator(unittest.IsolatedAsyncioTestCase):

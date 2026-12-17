@@ -139,6 +139,8 @@ class BaseWorker(BaseObject, BusSubscriber):
       update.
     - ``on_job_update_requested(message)``: Called when the requester asks
       for a progress update.
+    - ``on_job_group_created(group)``: Called when this worker creates a
+      job group, before its requests go out.
     - ``on_job_completed(result)``: Called when all workers in a job group
       have responded.
     - ``on_job_error(message)``: Called when a worker errors and the group
@@ -164,6 +166,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     - on_job_response: A worker sent a response.
     - on_job_update: A worker sent a progress update.
     - on_job_update_requested: Requester asked for a progress update.
+    - on_job_group_created: This worker created a job group.
     - on_job_completed: All workers in a job group responded.
     - on_job_error: A worker errored and the group was cancelled.
     - on_job_stream_start: A worker started streaming.
@@ -250,6 +253,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         self._register_event_handler("on_job_response")
         self._register_event_handler("on_job_update")
         self._register_event_handler("on_job_update_requested")
+        self._register_event_handler("on_job_group_created")
         self._register_event_handler("on_job_completed")
         self._register_event_handler("on_job_error")
         self._register_event_handler("on_job_stream_start")
@@ -424,12 +428,19 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Cancels all running job groups and reports any still-active
         job requests back to their requesters as ``CANCELLED``, so
-        parents aren't left waiting.
+        parents aren't left waiting, and cancels the handlers still
+        running for them, such as one holding a long-lived job open.
         """
         for job_id in list(self._job_groups.keys()):
             await self.cancel_job_group(job_id, reason=f"worker '{self}' stopped")
         for job_id in list(self._active_jobs.keys()):
             await self.send_job_response(job_id, status=JobStatus.CANCELLED)
+
+        # Cancel every handler still running, including any that may have
+        # already responded (so are no longer in ``_active_jobs``) but live on
+        # for some reason.
+        for task in list(self._job_handler_tasks.values()):
+            await self.cancel_task(task)
         self._finished_event.set()
 
     async def end(self, *, reason: str | None = None) -> None:
@@ -584,6 +595,13 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Called when the requester asks for a progress update.
 
         Override to send back a progress update via ``send_job_update()``.
+        """
+        pass
+
+    async def on_job_group_created(self, group: JobGroup) -> None:
+        """Called when this worker creates a job group, before its requests go out.
+
+        If this raises or is cancelled, the group is cancelled.
         """
         pass
 
@@ -1092,20 +1110,33 @@ class BaseWorker(BaseObject, BusSubscriber):
             timeout=timeout,
             cancel_on_error=cancel_on_error,
         )
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         try:
-            await self._wait_workers_ready(worker_names, timeout=group_params.timeout)
+            await self._wait_workers_ready(worker_names, group_params.timeout)
         except TimeoutError:
             raise JobGroupError("workers not ready within timeout")
 
-        group = self._create_job_group(worker_names, params=group_params)
+        # The timeout covers the wait for readiness too, so the job has what is left of it.
+        timeout = group_params.timeout
+        if timeout is not None:
+            timeout = max(timeout - (loop.time() - started), 0.0)
+        group = self._create_job_group(worker_names, params=group_params, timeout=timeout)
 
-        for worker_name in worker_names:
-            await self._send_job_request(
-                worker_name,
-                group.job_id,
-                job_name=group_params.name,
-                payload=group_params.payload,
-            )
+        try:
+            await self.on_job_group_created(group)
+            await self._call_event_handler("on_job_group_created", group)
+            for worker_name in worker_names:
+                await self._send_job_request(
+                    worker_name,
+                    group.job_id,
+                    job_name=group_params.name,
+                    payload=group_params.payload,
+                )
+        except BaseException:
+            # The caller never gets the group, so nothing else would close it.
+            await asyncio.shield(self.cancel_job_group(group.job_id, reason="request not sent"))
+            raise
 
         return group
 
@@ -1416,6 +1447,14 @@ class BaseWorker(BaseObject, BusSubscriber):
                 await handler(message)
         except asyncio.CancelledError:
             pass
+        except Exception as e:
+            if job_id in self._active_jobs:
+                await self.send_job_response(
+                    job_id,
+                    response={"error": str(e)},
+                    status=JobStatus.ERROR,
+                )
+            raise
         finally:
             self._job_handler_tasks.pop(job_id, None)
 
@@ -1519,6 +1558,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         worker_names: list[str],
         *,
         params: JobGroupParams,
+        timeout: float | None,
     ) -> JobGroup:
         job_id = str(uuid.uuid4())
         group = JobGroup(
@@ -1530,53 +1570,40 @@ class BaseWorker(BaseObject, BusSubscriber):
         )
         self._job_groups[job_id] = group
 
-        if params.timeout is not None:
+        if timeout is not None:
             group.timeout_task = self.create_task(
-                self._task_timeout(job_id, params.timeout), f"task_timeout_{job_id[:8]}"
+                self._task_timeout(job_id, timeout), f"task_timeout_{job_id[:8]}"
             )
 
         return group
 
-    async def _wait_workers_ready(
-        self, worker_names: list[str], *, timeout: float | None = None
-    ) -> None:
-        """Wait until all the named workers are registered as ready.
-
-        The readiness watches are removed before returning on every path
-        (ready, timed out, or cancelled), so repeated job requests do not
-        accumulate watches on the registry.
-
-        Args:
-            worker_names: Names of the workers to wait for.
-            timeout: Seconds to wait for, or None to wait indefinitely.
+    async def _wait_workers_ready(self, worker_names: list[str], timeout: float | None) -> None:
+        """Wait until all named workers are ready, for at most ``timeout`` seconds if set.
 
         Raises:
             RuntimeError: If the registry is not available.
-            TimeoutError: If the workers are not all ready within ``timeout``.
+            TimeoutError: If the workers are not all ready in time.
         """
-        if not self._registry:
+        registry = self._registry
+        if not registry:
             raise RuntimeError(f"Worker '{self}': registry not available")
 
-        ready_events: dict[str, asyncio.Event] = {}
         watches = []
         try:
             for name in worker_names:
                 event = asyncio.Event()
-                ready_events[name] = event
 
                 async def _on_ready(data, ev=event):
                     ev.set()
 
-                # Recorded before watching so a mid-loop failure still unwatches.
-                watches.append((name, _on_ready))
-                await self._registry.watch(name, _on_ready)
+                watches.append((name, _on_ready, event))
+                await registry.watch(name, _on_ready)
 
-            await asyncio.wait_for(
-                asyncio.gather(*(ev.wait() for ev in ready_events.values())), timeout=timeout
-            )
+            ready = asyncio.gather(*(ev.wait() for _, _, ev in watches))
+            await asyncio.wait_for(ready, timeout=timeout)
         finally:
-            for name, handler in watches:
-                self._registry.unwatch(name, handler)
+            for name, handler, _ in watches:
+                await registry.unwatch(name, handler)
 
     async def _send_job_request(
         self,
@@ -1604,7 +1631,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     def _push_job_group_event(self, job_id: str, event: JobGroupEvent) -> None:
         group = self._job_groups.get(job_id)
-        if group and group.event_queue:
+        if group:
             group.event_queue.put_nowait(event)
 
     async def _track_job_group_response(

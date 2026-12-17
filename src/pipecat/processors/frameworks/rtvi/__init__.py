@@ -8,6 +8,8 @@
 
 from pipecat.processors.frameworks.rtvi.frames import (
     RTVIClientMessageFrame,
+    RTVIFlowNodeEnteredFrame,
+    RTVISendTextFrame,
     RTVIServerMessageFrame,
     RTVIServerResponseFrame,
     RTVIUICancelJobGroupFrame,
@@ -28,10 +30,12 @@ __all__ = [
     "BotOutputTransformResult",
     "SpokenProgressData",
     "RTVIClientMessageFrame",
+    "RTVIFlowNodeEnteredFrame",
     "RTVIFunctionCallReportLevel",
     "RTVIObserver",
     "RTVIObserverParams",
     "RTVIProcessor",
+    "RTVISendTextFrame",
     "RTVIServerMessageFrame",
     "RTVIServerResponseFrame",
     "RTVIUICancelJobGroupFrame",

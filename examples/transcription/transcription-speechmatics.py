@@ -10,7 +10,6 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import Frame, InterimTranscriptionFrame, TranscriptionFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
@@ -20,9 +19,7 @@ from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.speechmatics.stt import SpeechmaticsSTTService
 from pipecat.transcriptions.language import Language
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -40,19 +37,6 @@ class TranscriptionLogger(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(audio_in_enabled=True),
-    "twilio": lambda: FastAPIWebsocketParams(audio_in_enabled=True),
-    "webrtc": lambda: TransportParams(audio_in_enabled=True),
-}
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     """Run example using Speechmatics STT.
 
@@ -60,13 +44,13 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     each individual speaker and wrap them with XML tags.
 
     If you do not wish to use diarization, then set the `enable_diarization` parameter
-    to `False` or omit it altogether. The `text_format` will only be used if diarization is enabled.
+    to `False` or omit it altogether. The `speaker_format` is only used when
+    diarization is enabled.
 
-    By default, this example will use our ENHANCED operating point, which is optimized for
-    high accuracy. You can change this by setting the `operating_point` parameter to a different
-    value.
+    The transcription model defaults to `linden-1`; set the `model` parameter to choose a
+    different one.
 
-    For more information on operating points, see the Speechmatics documentation:
+    For more information, see the Speechmatics documentation:
     https://docs.speechmatics.com/rt-api-ref
     """
     logger.info("Starting bot")
@@ -75,7 +59,8 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         api_key=os.environ["SPEECHMATICS_API_KEY"],
         settings=SpeechmaticsSTTService.Settings(
             language=Language.EN,
-            speaker_active_format="<{speaker_id}>{text}</{speaker_id}>",
+            enable_diarization=True,
+            speaker_format="<{speaker}>{text}</{speaker}>",
         ),
     )
 
@@ -105,7 +90,11 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(
+        runner_args,
+        audio_in_enabled=True,
+        audio_out_enabled=False,
+    )
     await run_bot(transport, runner_args)
 
 

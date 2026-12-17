@@ -40,15 +40,14 @@ Requirements:
 import os
 import time
 from dataclasses import dataclass
+from typing import cast
 
 from dotenv import load_dotenv
 from loguru import logger
 from openclaw_worker import WORKER_NAME, build_openclaw_worker
 
-from pipecat.adapters.schemas.direct_function import tool_options
-from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.bus.messages import BusJobResponseMessage, BusJobUpdateMessage
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import (
     FunctionCallResultProperties,
     LLMMessagesAppendFrame,
@@ -56,20 +55,16 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.job_context import JobStatus
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
-)
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -106,21 +101,6 @@ accurate, and let the user ask for more.
 
 {SPOKEN_OUTPUT_INSTRUCTION}
 """
-
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 @dataclass
@@ -279,7 +259,8 @@ async def stop_agent(params: FunctionCallParams, reason: str):
     Args:
         reason (str): Why the user wants it stopped, briefly.
     """
-    job_id = await params.pipeline_worker.stop_active_job(reason)
+    worker = cast(VoiceLoopWorker, params.pipeline_worker)
+    job_id = await worker.stop_active_job(reason)
     if job_id is None:
         await params.result_callback(
             {"status": "nothing_running"},
@@ -300,7 +281,7 @@ async def agent_status(params: FunctionCallParams):
     Read-only and instant: it reads what the voice loop already knows and does
     not touch the agent.
     """
-    active = params.pipeline_worker.active_job
+    active = cast(VoiceLoopWorker, params.pipeline_worker).active_job
     await params.result_callback(
         {
             "status": "working" if active else "idle",
@@ -329,10 +310,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
 
     context = LLMContext(tools=[send_to_agent, stop_agent, agent_status])
-    aggregators = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    aggregators = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
@@ -349,10 +327,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     worker = VoiceLoopWorker(
         pipeline,
         name="voice-loop",
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         # A user waiting on the agent is quiet, and quiet reads as idle. Decide
         # what to do about it below rather than letting the timeout end the
@@ -394,7 +368,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

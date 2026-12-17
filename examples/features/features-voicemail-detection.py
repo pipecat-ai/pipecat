@@ -9,49 +9,22 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
+from pipecat.classifiers.typesafe.jev.classifier import JevClassifier
 from pipecat.extensions.voicemail.voicemail_detector import VoicemailDetector
-from pipecat.frames.frames import TTSSpeakFrame
+from pipecat.frames.frames import EndWorkerFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
-)
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
-
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -72,25 +45,20 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Respond to what the user said in a creative, helpful, and brief way.",
         ),
     )
-    classifier_llm = OpenAILLMService(api_key=os.environ["OPENAI_API_KEY"])
-
-    voicemail = VoicemailDetector(llm=classifier_llm)
+    voicemail = VoicemailDetector(classifier=JevClassifier(api_key=os.environ["TYPESAFE_API_KEY"]))
 
     context = LLMContext()
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
             transport.input(),
             stt,
-            voicemail.detector(),  # Voicemail detection — between STT and User context aggregator
+            voicemail.detector(),  # Voicemail detection, between STT and the user aggregator
             user_aggregator,
             llm,
             tts,
-            voicemail.gate(),  # TTS gating — Immediately after the TTS service
+            voicemail.gate(),  # TTS gating, right after the TTS service
             transport.output(),
             assistant_aggregator,
         ]
@@ -98,10 +66,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -127,23 +91,20 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     async def on_voicemail_detected(processor):
         logger.info("Voicemail detected! Leaving a message...")
 
-        # Push frames using standard Pipecat pattern
         await processor.push_frame(
             TTSSpeakFrame(
-                "Hello, this is Jamie calling about your appointment. Please call me back at 555-0123 when you get this."
+                "Hello, this is Alex calling about your appointment. Please call me back at 555-0123 when you get this."
             )
         )
-
-        # NOTE: A common pattern is to end pipeline after the voicemail is left.
-        # Uncomment the following line to end the pipeline after leaving the voicemail.
-        # await processor.push_frame(EndWorkerFrame())
+        # The verdict is final and the message is left, so the call is over.
+        await processor.push_frame(EndWorkerFrame())
 
     await runner.run()
 
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

@@ -70,36 +70,59 @@ For BaseLLMAdapter helpers:
 2. _resolve_system_instruction: conflict resolution between context and settings
 """
 
+import base64
 import subprocess
 import sys
 import unittest
 import warnings
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from anthropic import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
 from google.genai.types import Content, FunctionCall, FunctionResponse, Part
 from openai._types import NotGiven as OpenAINotGiven
 
-from pipecat.adapters.base_llm_adapter import LLMContextConversionError
-from pipecat.adapters.schemas.function_schema import FunctionSchema
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
-from pipecat.adapters.services.anthropic_adapter import AnthropicLLMAdapter
-from pipecat.adapters.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter
-from pipecat.adapters.services.bedrock_adapter import AWSBedrockLLMAdapter
-from pipecat.adapters.services.gemini_adapter import GeminiLLMAdapter
-from pipecat.adapters.services.gemini_live_adapter import GeminiLiveLLMAdapter
-from pipecat.adapters.services.grok_realtime_adapter import GrokRealtimeLLMAdapter
-from pipecat.adapters.services.open_ai_adapter import OpenAILLMAdapter
-from pipecat.adapters.services.open_ai_realtime_adapter import OpenAIRealtimeLLMAdapter
-from pipecat.adapters.services.open_ai_responses_adapter import OpenAIResponsesLLMAdapter
-from pipecat.adapters.services.perplexity_adapter import PerplexityLLMAdapter
+from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
+from pipecat.adapters.llm.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter
+from pipecat.adapters.llm.services.azure_voice_live_adapter import AzureVoiceLiveLLMAdapter
+from pipecat.adapters.llm.services.bedrock_adapter import AWSBedrockLLMAdapter
+from pipecat.adapters.llm.services.deepseek_adapter import DeepSeekLLMAdapter
+from pipecat.adapters.llm.services.gemini_adapter import (
+    GeminiLLMAdapter,
+    gemini_text_bookmark_matches,
+    gemini_thought_signature_message,
+)
+from pipecat.adapters.llm.services.gemini_live_adapter import GeminiLiveLLMAdapter
+from pipecat.adapters.llm.services.grok_realtime_adapter import GrokRealtimeLLMAdapter
+from pipecat.adapters.llm.services.inworld_realtime_adapter import InworldRealtimeLLMAdapter
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMAdapter
+from pipecat.adapters.llm.services.open_ai_realtime_adapter import OpenAIRealtimeLLMAdapter
+from pipecat.adapters.llm.services.open_ai_responses_adapter import OpenAIResponsesLLMAdapter
+from pipecat.adapters.llm.services.perplexity_adapter import PerplexityLLMAdapter
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMSpecificMessage,
     LLMStandardMessage,
 )
+from pipecat.utils.file_resolver import FileResolver
 
 
-class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
+class _CachedBytesResolver(FileResolver):
+    """A file resolver whose cache holds `data` for `url`."""
+
+    def __init__(self, url: str, data: bytes):
+        super().__init__()
+        self.url = url
+        self.data = data
+
+    def cached_bytes(self, url: str) -> bytes | None:
+        return self.data if url == self.url else super().cached_bytes(url)
+
+
+class TestOpenAIGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     # In production, BaseOpenAILLMService always passes convert_developer_to_user
     # to the adapter (True or False depending on the service's supports_developer_role).
     # Tests below use False to simulate native OpenAI usage, except for the
@@ -109,7 +132,107 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         """Sets up a common adapter instance for all tests."""
         self.adapter = OpenAILLMAdapter()
 
-    def test_standard_messages_passed_through_unchanged(self):
+    async def test_unsupported_file_mime_type_raises_conversion_error(self):
+        """Test that an unsupported file MIME type raises instead of silently dropping the file.
+
+        A silent drop would leave the file's accompanying text in context
+        forever, referencing a file OpenAI never actually receives.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "please summarize"},
+                {
+                    "type": "file_base64",
+                    "file": {
+                        "file_data": "data:text/plain;base64,aGVsbG8=",
+                        "filename": "notes.txt",
+                        "mime_type": "text/plain",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        with self.assertRaises(LLMContextConversionError) as ctx:
+            await self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+
+        self.assertIn("Unsupported 'file' MIME type", str(ctx.exception))
+
+    async def test_unsupported_file_url_raises_conversion_error(self):
+        """Test that a file_url message raises instead of silently dropping the file.
+
+        OpenAI Chat can't consume non-image URLs, so without resolved content
+        in a file resolver's cache the conversion must fail loudly.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_url",
+                    "file": {"url": "https://example.com/doc.pdf", "mime_type": "application/pdf"},
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        with self.assertRaises(LLMContextConversionError) as ctx:
+            await self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+
+        self.assertIn("Unresolved file URL", str(ctx.exception))
+
+    async def test_image_file_url_converted_to_image_url(self):
+        """Test that a file_url with an image MIME type becomes image_url content.
+
+        OpenAI Chat supports public image URLs natively via image_url, so an
+        image sent as a file_url shouldn't be rejected as an unsupported file.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_url",
+                    "file": {"url": "https://example.com/photo.jpg", "mime_type": "image/jpeg"},
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
+
+        content = params["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "image_url")
+        self.assertEqual(content[0]["image_url"]["url"], "https://example.com/photo.jpg")
+
+    async def test_image_file_base64_converted_to_image_url(self):
+        """Test that an inline image file becomes image_url content with a data URL.
+
+        An image can arrive as a file_base64 item (e.g. a URL the file
+        resolution pass fetched and inlined), not only as image_url.
+        """
+        data_url = "data:image/png;base64,aGVsbG8="
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_base64",
+                    "file": {"file_data": data_url, "filename": "a.png", "mime_type": "image/png"},
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
+
+        content = params["messages"][0]["content"]
+        self.assertEqual(content[0]["type"], "image_url")
+        self.assertEqual(content[0]["image_url"]["url"], data_url)
+
+    async def test_standard_messages_passed_through_unchanged(self):
         """Test that LLMStandardMessage objects are passed through unchanged to OpenAI params."""
         # Create standard messages (OpenAI format)
         standard_messages: list[LLMStandardMessage] = [
@@ -122,7 +245,9 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=standard_messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
 
         # Verify messages are passed through unchanged
         self.assertEqual(params["messages"], standard_messages)
@@ -133,14 +258,16 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][1]["content"], "Hello, how are you?")
         self.assertEqual(params["messages"][2]["content"], "I'm doing well, thank you for asking!")
 
-    def test_tools_absent_yields_openai_sentinel(self):
+    async def test_tools_absent_yields_openai_sentinel(self):
         """A context without tools yields the sentinel the SDK omits from the request."""
         context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
 
         self.assertIsInstance(params["tools"], OpenAINotGiven)
 
-    def test_llm_specific_message_filtering(self):
+    async def test_llm_specific_message_filtering(self):
         """Test that OpenAI-specific messages are included and others are filtered out."""
         # Create messages with different LLM-specific ones
         messages = [
@@ -161,7 +288,9 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
 
         # Should only include standard messages and OpenAI-specific ones
         # (3 total: system, standard user, openai assistant)
@@ -174,7 +303,7 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
             params["messages"][2], {"role": "assistant", "content": "OpenAI specific response"}
         )
 
-    def test_complex_message_content_preserved(self):
+    async def test_complex_message_content_preserved(self):
         """Test that complex message content (like multi-part messages) is preserved."""
         # Create a message with complex content structure (text + image)
         complex_image_message = {
@@ -208,7 +337,9 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
 
         # Verify complex content is preserved
         self.assertEqual(len(params["messages"]), 3)
@@ -232,7 +363,7 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(text_content[1]["text"], "1. First, I'll examine the visual elements")
         self.assertEqual(text_content[2]["text"], "2. Then I'll provide my conclusions")
 
-    def test_system_instructions_preserved_throughout_messages(self):
+    async def test_system_instructions_preserved_throughout_messages(self):
         """Test that OpenAI adapter preserves system instructions sprinkled throughout messages."""
         # Create messages with system instructions at different positions
         messages = [
@@ -249,7 +380,9 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
 
         # OpenAI should preserve all messages unchanged, including multiple system messages
         self.assertEqual(len(params["messages"]), 7)
@@ -270,13 +403,13 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][4]["role"], "user")
         self.assertEqual(params["messages"][6]["role"], "assistant")
 
-    def test_system_instruction_only(self):
+    async def test_system_instruction_only(self):
         """system_instruction alone is prepended as a system message."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(
+        params = await self.adapter.get_llm_invocation_params(
             context, system_instruction="Be helpful.", convert_developer_to_user=False
         )
 
@@ -284,20 +417,22 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][0]["content"], "Be helpful.")
         self.assertEqual(params["messages"][1]["role"], "user")
 
-    def test_initial_system_message_only(self):
+    async def test_initial_system_message_only(self):
         """Initial system message without system_instruction passes through."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=False)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=False
+        )
 
         self.assertEqual(len(params["messages"]), 2)
         self.assertEqual(params["messages"][0]["role"], "system")
         self.assertEqual(params["messages"][0]["content"], "You are helpful.")
 
-    def test_both_system_instruction_and_system_message_warns(self):
+    async def test_both_system_instruction_and_system_message_warns(self):
         """system_instruction + initial system message warns but allows both."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -305,8 +440,8 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise.", convert_developer_to_user=False
             )
             mock_logger.warning.assert_called_once()
@@ -317,7 +452,7 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][0]["content"], "Be concise.")
         self.assertEqual(params["messages"][1]["content"], "You are helpful.")
 
-    def test_both_system_instruction_and_developer_message_no_warning(self):
+    async def test_both_system_instruction_and_developer_message_no_warning(self):
         """system_instruction + initial developer message does NOT warn."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -325,8 +460,8 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise.", convert_developer_to_user=False
             )
             mock_logger.warning.assert_not_called()
@@ -335,7 +470,7 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][0]["content"], "Be concise.")
         self.assertEqual(params["messages"][1]["role"], "developer")
 
-    def test_warning_fires_only_once(self):
+    async def test_warning_fires_only_once(self):
         """Conflict warning fires only once per adapter instance."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -343,16 +478,16 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise.", convert_developer_to_user=False
             )
-            self.adapter.get_llm_invocation_params(
+            await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise.", convert_developer_to_user=False
             )
             mock_logger.warning.assert_called_once()
 
-    def test_developer_messages_converted_to_user(self):
+    async def test_developer_messages_converted_to_user(self):
         """Developer messages are converted to user role when convert_developer_to_user is True."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -360,13 +495,15 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"], "Extra context.")
         self.assertEqual(context.get_messages()[0]["role"], "developer")
 
-    def test_developer_conversion_does_not_affect_other_roles(self):
+    async def test_developer_conversion_does_not_affect_other_roles(self):
         """convert_developer_to_user only affects developer messages, not system/user/assistant."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "System prompt."},
@@ -376,7 +513,9 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(params["messages"][0]["role"], "system")
         self.assertEqual(params["messages"][1]["role"], "user")
@@ -385,12 +524,12 @@ class TestOpenAIGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][3]["role"], "assistant")
 
 
-class TestGeminiGetLLMInvocationParams(unittest.TestCase):
+class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Sets up a common adapter instance for all tests."""
         self.adapter = GeminiLLMAdapter()
 
-    def test_malformed_message_raises_conversion_error(self):
+    async def test_malformed_message_raises_conversion_error(self):
         """Test that a malformed message raises LLMContextConversionError, preserving the underlying cause."""
         # A data URL with no comma has no base64 payload, so the adapter's
         # url.split(",")[1] raises IndexError during conversion.
@@ -404,13 +543,13 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=[malformed_message])
 
         with self.assertRaises(LLMContextConversionError) as ctx:
-            self.adapter.get_llm_invocation_params(context)
+            await self.adapter.get_llm_invocation_params(context)
 
         # The underlying cause is preserved for debugging.
         self.assertIsInstance(ctx.exception.__cause__, IndexError)
         self.assertIn("Error mapping context messages to provider format", str(ctx.exception))
 
-    def test_standard_messages_converted_to_gemini_format(self):
+    async def test_standard_messages_converted_to_gemini_format(self):
         """Test that LLMStandardMessage objects are converted to Gemini Content format."""
         # Create standard messages (OpenAI format)
         standard_messages: list[LLMStandardMessage] = [
@@ -423,7 +562,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=standard_messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Verify system instruction is extracted
         self.assertEqual(params["system_instruction"], "You are a helpful assistant.")
@@ -445,7 +584,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(len(model_msg.parts), 1)
         self.assertEqual(model_msg.parts[0].text, "I'm doing well, thank you for asking!")
 
-    def test_llm_specific_message_filtering(self):
+    async def test_llm_specific_message_filtering(self):
         """Test that Gemini-specific messages are included and others are filtered out."""
         # Create messages with different LLM-specific ones
         messages = [
@@ -466,7 +605,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Should only include standard messages and Gemini-specific ones
         # (2 total: converted standard user + gemini model)
@@ -482,7 +621,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][1].role, "model")
         self.assertEqual(params["messages"][1].parts[0].text, "Gemini specific response")
 
-    def test_complex_message_content_preserved(self):
+    async def test_complex_message_content_preserved(self):
         """Test that complex message content (like multi-part messages) is preserved and converted.
 
         This test covers image, audio, and multi-text content conversion to Gemini format.
@@ -542,7 +681,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Verify system instruction
         self.assertEqual(
@@ -604,7 +743,72 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         for i, expected_text in enumerate(expected_texts):
             self.assertEqual(model_with_text.parts[i].text, expected_text)
 
-    def test_single_system_instruction_converted_to_user(self):
+    async def test_file_url_converted_to_file_uri_part(self):
+        """Test that a supported file_url becomes a Gemini file_uri Part.
+
+        The developer API consumes its own Files API URIs directly, so those
+        pass through as `Part.from_uri` rather than being inlined.
+        """
+        url = "https://generativelanguage.googleapis.com/v1beta/files/abc"
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "file_url",
+                        "file": {
+                            "url": url,
+                            "mime_type": "application/pdf",
+                            "filename": "report.pdf",
+                        },
+                    },
+                ],
+            }
+        ]
+
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        self.assertEqual(len(params["messages"]), 1)
+        part = params["messages"][0].parts[0]
+        self.assertEqual(part.file_data.file_uri, url)
+        self.assertEqual(part.file_data.mime_type, "application/pdf")
+
+    async def test_file_base64_uses_cached_raw_bytes(self):
+        """Test that conversion consumes bytes cached by the file resolution pass.
+
+        The cache exists so the file's base64 isn't re-decoded on every
+        conversational turn; using it must take precedence over decoding
+        the data URL.
+        """
+        data_url = "data:application/pdf;base64,aGVsbG8="
+        cached = b"cached raw bytes"
+        resolver = _CachedBytesResolver(data_url, cached)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "file_base64",
+                        "file": {
+                            "file_data": data_url,
+                            "filename": "a.pdf",
+                            "mime_type": "application/pdf",
+                        },
+                    },
+                ],
+            }
+        ]
+
+        context = LLMContext(messages=messages)
+        self.adapter.file_resolver = resolver
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        part = params["messages"][0].parts[0]
+        self.assertEqual(part.inline_data.data, cached)
+        self.assertEqual(part.inline_data.mime_type, "application/pdf")
+
+    async def test_single_system_instruction_converted_to_user(self):
         """Test that when there's only a system instruction, it gets converted to user message."""
         # Create context with only a system message
         messages = [
@@ -612,7 +816,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # When there's only one message, it's converted to user in-place (not extracted)
         # so system_instruction is None
@@ -623,7 +827,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][0].role, "user")
         self.assertEqual(params["messages"][0].parts[0].text, "You are a helpful assistant.")
 
-    def test_multiple_system_instructions_handling(self):
+    async def test_multiple_system_instructions_handling(self):
         """Test that first system instruction is extracted, later ones converted to user messages."""
         # Create messages with multiple system instructions
         messages = [
@@ -637,7 +841,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # First system instruction should be extracted
         self.assertEqual(params["system_instruction"], "You are a helpful assistant.")
@@ -668,43 +872,45 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         # Should have 2 model messages (converted from assistant)
         self.assertEqual(len(model_messages), 2)
 
-    def test_system_instruction_only(self):
+    async def test_system_instruction_only(self):
         """system_instruction alone becomes the system_instruction parameter."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, system_instruction="Be helpful.")
+        params = await self.adapter.get_llm_invocation_params(
+            context, system_instruction="Be helpful."
+        )
 
         self.assertEqual(params["system_instruction"], "Be helpful.")
 
-    def test_initial_system_message_only(self):
+    async def test_initial_system_message_only(self):
         """Initial system message is extracted as system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_initial_developer_message_becomes_user(self):
+    async def test_initial_developer_message_becomes_user(self):
         """Initial developer message without system_instruction becomes user, not system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
         self.assertEqual(len(params["messages"]), 2)
         self.assertEqual(params["messages"][0].role, "user")
         self.assertEqual(params["messages"][0].parts[0].text, "Extra context.")
 
-    def test_both_system_instruction_and_system_message_warns(self):
+    async def test_both_system_instruction_and_system_message_warns(self):
         """system_instruction + initial system message warns and uses system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -712,15 +918,15 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_called_once()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_both_system_instruction_and_developer_message_no_warning(self):
+    async def test_both_system_instruction_and_developer_message_no_warning(self):
         """system_instruction + initial developer message: no warning, developer becomes user."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -728,15 +934,15 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_not_called()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_non_initial_system_message_not_extracted(self):
+    async def test_non_initial_system_message_not_extracted(self):
         """Non-initial system message is converted to user, not extracted as system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
@@ -744,7 +950,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             {"role": "user", "content": "How are you?"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # No system instruction should be extracted from non-initial position
         self.assertIsNone(params["system_instruction"])
@@ -752,20 +958,20 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         # (we check that 3 messages are present, meaning no extraction happened)
         self.assertEqual(len(params["messages"]), 3)
 
-    def test_subsequent_developer_messages_converted_to_user(self):
+    async def test_subsequent_developer_messages_converted_to_user(self):
         """Subsequent developer messages are converted to user role."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
             {"role": "developer", "content": "More instructions"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["messages"]), 2)
         # Second message (developer) should be converted to user in Google format
         self.assertEqual(params["messages"][1].role, "user")
 
-    # --- _merge_parallel_tool_calls_for_thinking ---
+    # --- merging parallel tool calls for thinking ---
     #
     # With thinking enabled, a batch of parallel tool calls arrives split across
     # separate messages (each call, then its response). The adapter regroups
@@ -794,11 +1000,22 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             ],
         )
 
-    def _thought_signature_dict(self, call_id):
-        """Build a thought_signature dict bookmarked to a function call."""
-        return {"signature": f"sig-{call_id}", "bookmark": {"function_call": call_id}}
+    def _thought_signature(self, call_id):
+        """Build a thought signature message bookmarked to a function call."""
+        return gemini_thought_signature_message(f"sig-{call_id}", {"function_call": call_id})
 
-    def test_merge_parallel_interleaved_calls_and_responses(self):
+    async def _convert(self, thought_signature_dicts, messages):
+        """Convert Gemini messages and their thought signatures, as stored in a context."""
+        context = LLMContext(
+            messages=[
+                self.adapter.create_llm_specific_message(m)
+                for m in [*messages, *thought_signature_dicts]
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(context)
+        return params["messages"]
+
+    async def test_merge_parallel_interleaved_calls_and_responses(self):
         """Parallel calls interleaved with responses merge into one model and one user turn."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -806,15 +1023,13 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             self._tool_call_message("c2"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual([p.function_call.id for p in result[0].parts], ["c1", "c2"])
         self.assertEqual([p.function_response.id for p in result[1].parts], ["c1", "c2"])
 
-    def test_merge_batch_ordered_calls_and_responses(self):
+    async def test_merge_batch_ordered_calls_and_responses(self):
         """Calls grouped first, then responses, still merge into matching turns."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -822,15 +1037,13 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             self._tool_response_message("c1"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual([p.function_call.id for p in result[0].parts], ["c1", "c2"])
         self.assertEqual([p.function_response.id for p in result[1].parts], ["c1", "c2"])
 
-    def test_merge_three_parallel_calls(self):
+    async def test_merge_three_parallel_calls(self):
         """Three parallel calls merge into a single model turn and user turn."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -840,29 +1053,25 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             self._tool_call_message("c3"),
             self._tool_response_message("c3"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual(len(result[0].parts), 3)
         self.assertEqual(len(result[1].parts), 3)
 
-    def test_merge_single_call_unchanged(self):
+    async def test_merge_single_call_unchanged(self):
         """A lone signed call and its response pass through as-is."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
             self._tool_response_message("c1"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual(len(result[0].parts), 1)
         self.assertEqual(len(result[1].parts), 1)
 
-    def test_merge_sequential_calls_with_signatures_not_merged(self):
+    async def test_merge_sequential_calls_with_signatures_not_merged(self):
         """Sequential calls (each with its own signature) stay in separate turns."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -870,14 +1079,14 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             self._tool_call_message("c2", signature="sig-c2"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1"), self._thought_signature_dict("c2")], messages
+        result = await self._convert(
+            [self._thought_signature("c1"), self._thought_signature("c2")], messages
         )
 
         self.assertEqual([m.role for m in result], ["model", "user", "model", "user"])
         self.assertTrue(all(len(m.parts) == 1 for m in result))
 
-    def test_merge_mixed_parallel_and_sequential_groups(self):
+    async def test_merge_mixed_parallel_and_sequential_groups(self):
         """A parallel group followed by a sequential call are grouped independently."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -887,14 +1096,14 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             self._tool_call_message("c3", signature="sig-c3"),
             self._tool_response_message("c3"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1"), self._thought_signature_dict("c3")], messages
+        result = await self._convert(
+            [self._thought_signature("c1"), self._thought_signature("c3")], messages
         )
 
         self.assertEqual([m.role for m in result], ["model", "user", "model", "user"])
         self.assertEqual([len(m.parts) for m in result], [2, 2, 1, 1])
 
-    def test_merge_collects_interleaved_non_tool_message(self):
+    async def test_merge_collects_interleaved_non_tool_message(self):
         """A non-tool message inside a group is collected and re-emitted after it."""
         text_message = Content(role="model", parts=[Part(text="thinking out loud")])
         messages = [
@@ -904,9 +1113,7 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
             self._tool_call_message("c2"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         # Both calls still merge (and both responses), and the interleaved text
         # is preserved after the merged group rather than stopping the merge.
@@ -915,27 +1122,162 @@ class TestGeminiGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual([p.function_response.id for p in result[1].parts], ["c1", "c2"])
         self.assertEqual(result[2].parts[0].text, "thinking out loud")
 
-    def test_merge_no_thought_signatures_unchanged(self):
+    async def test_merge_no_thought_signatures_unchanged(self):
         """Without any function-call thought signatures, messages pass through unchanged."""
         messages = [
             self._tool_call_message("c1"),
             self._tool_response_message("c1"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking([], messages)
+        result = await self._convert([], messages)
 
         self.assertEqual(len(result), 2)
 
-    def test_merge_empty_messages(self):
+    async def test_merge_empty_messages(self):
         """An empty message list returns empty."""
-        self.assertEqual(self.adapter._merge_parallel_tool_calls_for_thinking([], []), [])
+        self.assertEqual(await self._convert([], []), [])
+
+    # --- placeholder thought signatures ---
+    #
+    # Gemini 3 rejects function calls without a thought signature, so calls
+    # another provider produced get the placeholder Google documents for them.
+
+    PLACEHOLDER = b"skip_thought_signature_validator"
+
+    async def test_unsigned_tool_call_gets_placeholder_signature(self):
+        """A tool call converted from a standard message carries the placeholder."""
+        messages = [
+            {"role": "user", "content": "Switch to Gemini."},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "switch_llm", "arguments": '{"llm": "Google"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"ok": true}'},
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        call_part = params["messages"][1].parts[0]
+        self.assertEqual(call_part.function_call.id, "call_1")
+        self.assertEqual(call_part.thought_signature, self.PLACEHOLDER)
+
+    async def test_signed_parallel_group_left_unsigned_after_first_call(self):
+        """A parallel batch keeps Gemini's shape: the first call signed, the rest unsigned."""
+        messages = [
+            self._tool_call_message("c1", signature="sig-c1"),
+            self._tool_response_message("c1"),
+            self._tool_call_message("c2"),
+            self._tool_response_message("c2"),
+        ]
+        messages = await self._convert([self._thought_signature("c1")], messages)
+
+        self.assertEqual([p.thought_signature for p in messages[0].parts], ["sig-c1", None])
+
+    async def test_placeholder_skips_text_and_user_parts(self):
+        """Text parts and user turns never receive a signature."""
+        messages = await self._convert(
+            [],
+            [
+                Content(role="user", parts=[Part(text="Hi")]),
+                Content(role="model", parts=[Part(text="Hello")]),
+                self._tool_response_message("c1"),
+            ],
+        )
+
+        self.assertTrue(all(p.thought_signature is None for m in messages for p in m.parts))
+
+    def test_text_bookmark_matching(self):
+        """A text bookmark names a reply it equals or shares a prefix with, whitespace aside."""
+        cases = [
+            ("Hello there.", "Hello there.", True),
+            ("Hello there.", "Hello", True),  # interrupted reply
+            ("Hello", "Hello there.", True),  # signature with the first chunk
+            ("Hello  there.\n", " Hello there.", True),
+            ("Hello there.", "Goodbye.", False),
+            ("Hello there.", "  ", False),
+        ]
+        for bookmark_text, text, expected in cases:
+            with self.subTest(bookmark_text=bookmark_text, text=text):
+                self.assertEqual(gemini_text_bookmark_matches(bookmark_text, text), expected)
+
+    async def test_ensure_last_message_is_user_appends_when_trailing_model(self):
+        """ensure_last_message_is_user=True appends a user message after a trailing model turn."""
+        context = LLMContext(
+            messages=[
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Let me check on that."},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(
+            context, ensure_last_message_is_user=True
+        )
+        self.assertEqual([m.role for m in params["messages"]], ["user", "model", "user"])
+        self.assertEqual(params["messages"][-1].parts[0].text, ".")
+
+    async def test_ensure_last_message_is_user_after_function_response_and_model_text(self):
+        """A settled tool result followed by spoken filler ends with a user turn."""
+        context = LLMContext(
+            messages=[
+                {"role": "user", "content": "What's the weather?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"temperature": "75"}'},
+                {"role": "assistant", "content": "Let me check on that."},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(
+            context, ensure_last_message_is_user=True
+        )
+        self.assertEqual(params["messages"][-2].role, "model")
+        self.assertEqual(params["messages"][-1].role, "user")
+        self.assertEqual(params["messages"][-1].parts[0].text, ".")
+
+    async def test_ensure_last_message_is_user_off_keeps_trailing_model(self):
+        """Without the flag (default), a trailing model turn is preserved."""
+        context = LLMContext(
+            messages=[
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi there!"},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(context)
+        self.assertEqual([m.role for m in params["messages"]], ["user", "model"])
+
+    async def test_ensure_last_message_is_user_noop_when_trailing_user(self):
+        """ensure_last_message_is_user=True does nothing when the list already ends with a user."""
+        context = LLMContext(
+            messages=[
+                {"role": "user", "content": "Hello"},
+                {"role": "assistant", "content": "Hi there!"},
+                {"role": "user", "content": "How are you?"},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(
+            context, ensure_last_message_is_user=True
+        )
+        self.assertEqual(len(params["messages"]), 3)
+        self.assertEqual(params["messages"][-1].parts[0].text, "How are you?")
 
 
-class TestGeminiLiveGetLLMInvocationParams(unittest.TestCase):
+class TestGeminiLiveGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Sets up a common adapter instance for all tests."""
         self.adapter = GeminiLiveLLMAdapter()
 
-    def test_standard_messages_converted_to_gemini_format(self):
+    async def test_standard_messages_converted_to_gemini_format(self):
         """Test that messages with no tool calls are converted just like Gemini's."""
         standard_messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -944,11 +1286,11 @@ class TestGeminiLiveGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=standard_messages)
 
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
-        self.assertEqual(params, GeminiLLMAdapter().get_llm_invocation_params(context))
+        self.assertEqual(params, await GeminiLLMAdapter().get_llm_invocation_params(context))
 
-    def test_llm_specific_message_filtering(self):
+    async def test_llm_specific_message_filtering(self):
         """Test that Gemini Live-specific messages are included and others are filtered out."""
         messages = [
             GeminiLLMAdapter().create_llm_specific_message(
@@ -960,12 +1302,12 @@ class TestGeminiLiveGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["messages"]), 1)
         self.assertEqual(params["messages"][0].parts[0].text, "Gemini Live specific response")
 
-    def test_tool_call_and_result_summarized_as_text(self):
+    async def test_tool_call_and_result_summarized_as_text(self):
         """Test that a tool call and its result are summarized as text messages."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "What's the weather?"},
@@ -986,7 +1328,7 @@ class TestGeminiLiveGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["messages"]), 3)
         # The call is a model turn, its result a user turn.
@@ -1002,7 +1344,7 @@ class TestGeminiLiveGetLLMInvocationParams(unittest.TestCase):
         self.assertIn("get_weather", result_message.parts[0].text)
         self.assertIn("nice", result_message.parts[0].text)
 
-    def test_parallel_tool_calls_summarized_together(self):
+    async def test_parallel_tool_calls_summarized_together(self):
         """Test that a message calling several functions is summarized as one message."""
         messages: list[LLMStandardMessage] = [
             {
@@ -1023,7 +1365,7 @@ class TestGeminiLiveGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["messages"]), 1)
         parts = params["messages"][0].parts
@@ -1032,12 +1374,12 @@ class TestGeminiLiveGetLLMInvocationParams(unittest.TestCase):
         self.assertIn("get_restaurant", parts[0].text)
 
 
-class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
+class TestAnthropicGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Sets up a common adapter instance for all tests."""
         self.adapter = AnthropicLLMAdapter()
 
-    def test_malformed_message_raises_conversion_error(self):
+    async def test_malformed_message_raises_conversion_error(self):
         """Test that a malformed message raises LLMContextConversionError, preserving the underlying cause."""
         # A data URL with no comma has no base64 payload, so the adapter's
         # url.split(",")[1] raises IndexError during conversion.
@@ -1051,13 +1393,70 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=[malformed_message])
 
         with self.assertRaises(LLMContextConversionError) as ctx:
-            self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+            await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # The underlying cause is preserved for debugging.
         self.assertIsInstance(ctx.exception.__cause__, IndexError)
         self.assertIn("Error mapping context messages to provider format", str(ctx.exception))
 
-    def test_standard_messages_converted_to_anthropic_format(self):
+    async def test_unsupported_file_mime_type_raises_conversion_error(self):
+        """Test that an unsupported file MIME type raises instead of silently dropping the file.
+
+        A silent drop would leave the file's accompanying text in context
+        forever, referencing a file Anthropic never actually receives.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "please summarize"},
+                {
+                    "type": "file_base64",
+                    "file": {
+                        "file_data": "data:text/plain;base64,aGVsbG8=",
+                        "filename": "notes.txt",
+                        "mime_type": "text/plain",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        with self.assertRaises(LLMContextConversionError) as ctx:
+            await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+
+        self.assertIn("Unsupported 'file' MIME type", str(ctx.exception))
+
+    async def test_image_file_base64_converted_to_image_block(self):
+        """Test that an inline image file becomes an Anthropic base64 image block.
+
+        An image can arrive as a file_base64 item (e.g. a URL the file
+        resolution pass fetched and inlined), not only as image_url.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_base64",
+                    "file": {
+                        "file_data": "data:image/png;base64,aGVsbG8=",
+                        "filename": "a.png",
+                        "mime_type": "image/png",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+
+        item = params["messages"][0]["content"][0]
+        self.assertEqual(item["type"], "image")
+        self.assertEqual(
+            item["source"],
+            {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="},
+        )
+
+    async def test_standard_messages_converted_to_anthropic_format(self):
         """Test that LLMStandardMessage objects are converted to Anthropic MessageParam format."""
         # Create standard messages
         standard_messages: list[LLMStandardMessage] = [
@@ -1070,7 +1469,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=standard_messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # Verify system instruction is extracted
         self.assertEqual(params["system"], "You are a helpful assistant.")
@@ -1089,7 +1488,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(assistant_msg["role"], "assistant")
         self.assertEqual(assistant_msg["content"], "I'm doing well, thank you!")
 
-    def test_llm_specific_message_filtering(self):
+    async def test_llm_specific_message_filtering(self):
         """Test that Anthropic-specific messages are included and others are filtered out."""
         # Create anthropic-specific message content
         anthropic_message_content = {
@@ -1119,7 +1518,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # Should only have 2 messages after merging consecutive user messages: merged user + standard response
         # (openai and google specific filtered out, standard + anthropic-specific merged)
@@ -1140,7 +1539,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         # Second message: standard response
         self.assertEqual(params["messages"][1]["content"], "Response")
 
-    def test_consecutive_same_role_messages_merged(self):
+    async def test_consecutive_same_role_messages_merged(self):
         """Test that consecutive messages with the same role are merged into multi-content blocks."""
         messages = [
             {"role": "user", "content": "First user message"},
@@ -1154,7 +1553,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # Should have 2 messages after merging (1 user, 1 assistant)
         self.assertEqual(len(params["messages"]), 2)
@@ -1181,7 +1580,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(assistant_msg["content"][1]["type"], "text")
         self.assertEqual(assistant_msg["content"][1]["text"], "Second assistant message")
 
-    def test_empty_text_converted_to_empty_placeholder(self):
+    async def test_empty_text_converted_to_empty_placeholder(self):
         """Test that empty text content is converted to "(empty)" string."""
         messages = [
             {"role": "user", "content": ""},  # Empty string
@@ -1198,7 +1597,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # Check that empty string content was converted
         user_msg = params["messages"][0]
@@ -1210,7 +1609,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(assistant_msg["content"][0]["text"], "(empty)")
         self.assertEqual(assistant_msg["content"][1]["text"], "Valid text")
 
-    def test_complex_message_content_preserved(self):
+    async def test_complex_message_content_preserved(self):
         """Test that complex message structures (text + image) are properly converted to Anthropic format."""
         # Create a complex message with both text and image content
         complex_message = {
@@ -1234,7 +1633,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # Verify complex message structure is preserved and converted
         self.assertEqual(len(params["messages"]), 2)
@@ -1259,7 +1658,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(user_msg["content"][2]["type"], "text")
         self.assertEqual(user_msg["content"][2]["text"], "Please describe it in detail.")
 
-    def test_multiple_system_instructions_handling(self):
+    async def test_multiple_system_instructions_handling(self):
         """Test that first system instruction is extracted, later ones converted to user messages."""
         messages = [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -1272,7 +1671,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # System instruction should be extracted from first message
         self.assertEqual(params["system"], "You are a helpful assistant.")
@@ -1288,7 +1687,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][2]["role"], "user")
         self.assertEqual(params["messages"][2]["content"], "Remember to be concise.")
 
-    def test_single_system_message_converted_to_user(self):
+    async def test_single_system_message_converted_to_user(self):
         """Test that a single system message is converted to user role when no other messages exist."""
         messages = [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -1298,7 +1697,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # System should be NOT_GIVEN since we only have one message
         from anthropic import NOT_GIVEN
@@ -1310,23 +1709,23 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"], "You are a helpful assistant.")
 
-    def test_single_system_message_conversion_does_not_mutate_source_context(self):
+    async def test_single_system_message_conversion_does_not_mutate_source_context(self):
         """Converting a lone system message to user leaves the source context unchanged."""
         context = LLMContext(messages=[{"role": "system", "content": "You are helpful."}])
 
-        self.adapter.get_llm_invocation_params(
+        await self.adapter.get_llm_invocation_params(
             context, enable_prompt_caching=False, system_instruction="Be concise."
         )
 
         self.assertEqual(context.get_messages()[0]["role"], "system")
 
-    def test_system_instruction_only(self):
+    async def test_system_instruction_only(self):
         """system_instruction alone becomes the system parameter."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(
+        params = await self.adapter.get_llm_invocation_params(
             context, enable_prompt_caching=False, system_instruction="Be helpful."
         )
 
@@ -1334,7 +1733,79 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(len(params["messages"]), 1)
         self.assertEqual(params["messages"][0]["role"], "user")
 
-    def test_initial_developer_message_becomes_user(self):
+    async def test_prompt_caching_marks_system_instruction(self):
+        """Prompt caching adds a reusable breakpoint to the system prompt."""
+        context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
+
+        params = await self.adapter.get_llm_invocation_params(
+            context,
+            enable_prompt_caching=True,
+            system_instruction="Be helpful.",
+        )
+
+        self.assertEqual(
+            params["system"],
+            [
+                {
+                    "type": "text",
+                    "text": "Be helpful.",
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        )
+
+    async def test_prompt_caching_keeps_system_instruction_as_string_when_disabled(self):
+        """Without prompt caching, the system prompt keeps its string form."""
+        context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
+
+        params = await self.adapter.get_llm_invocation_params(
+            context,
+            enable_prompt_caching=False,
+            system_instruction="Be helpful.",
+        )
+
+        self.assertEqual(params["system"], "Be helpful.")
+
+    async def test_prompt_caching_leaves_system_omitted_when_not_configured(self):
+        """Caching does not add a system block when no system prompt exists."""
+        from anthropic import NOT_GIVEN
+
+        context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
+
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=True)
+
+        self.assertIs(params["system"], NOT_GIVEN)
+
+    async def test_prompt_caching_system_instruction_ttl(self):
+        """The system prompt's cache breakpoint carries the configured TTL."""
+        context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
+
+        for ttl in (None, "5m", "1h"):
+            with self.subTest(ttl=ttl):
+                params = await self.adapter.get_llm_invocation_params(
+                    context,
+                    enable_prompt_caching=True,
+                    system_instruction="Be helpful.",
+                    system_prompt_cache_ttl=ttl,
+                )
+
+                [system_block] = params["system"]
+                self.assertEqual(system_block["cache_control"].get("ttl"), ttl)
+
+    async def test_prompt_caching_system_instruction_ttl_ignored_when_disabled(self):
+        """A TTL doesn't mark the system prompt when prompt caching is disabled."""
+        context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
+
+        params = await self.adapter.get_llm_invocation_params(
+            context,
+            enable_prompt_caching=False,
+            system_instruction="Be helpful.",
+            system_prompt_cache_ttl="1h",
+        )
+
+        self.assertEqual(params["system"], "Be helpful.")
+
+    async def test_initial_developer_message_becomes_user(self):
         """Initial developer message without system_instruction becomes user, not system."""
         from anthropic import NOT_GIVEN
 
@@ -1344,14 +1815,14 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         self.assertEqual(params["system"], NOT_GIVEN)
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"], "Extra context.")
 
-    def test_both_system_instruction_and_system_message_warns(self):
+    async def test_both_system_instruction_and_system_message_warns(self):
         """system_instruction + initial system message warns and uses system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -1359,8 +1830,8 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context,
                 enable_prompt_caching=False,
                 system_instruction="Be concise.",
@@ -1371,7 +1842,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
 
         self.assertEqual(params["system"], "Be concise.")
 
-    def test_both_system_instruction_and_developer_message_no_warning(self):
+    async def test_both_system_instruction_and_developer_message_no_warning(self):
         """system_instruction + initial developer message: no warning, developer becomes user."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -1380,8 +1851,8 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context,
                 enable_prompt_caching=False,
                 system_instruction="Be concise.",
@@ -1393,7 +1864,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"], "Extra context.")
 
-    def test_subsequent_developer_messages_converted_to_user(self):
+    async def test_subsequent_developer_messages_converted_to_user(self):
         """Subsequent developer messages are converted to user role."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
@@ -1401,13 +1872,13 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
             {"role": "developer", "content": "More instructions"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # Developer message was converted to "user"
         self.assertEqual(params["messages"][2]["role"], "user")
         self.assertEqual(params["messages"][2]["content"], "More instructions")
 
-    def test_initial_system_discarded_when_system_instruction_provided(self):
+    async def test_initial_system_discarded_when_system_instruction_provided(self):
         """Initial system message is discarded when system_instruction is provided."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "Old instruction."},
@@ -1415,8 +1886,8 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger"):
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger"):
+            params = await self.adapter.get_llm_invocation_params(
                 context,
                 enable_prompt_caching=False,
                 system_instruction="New instruction.",
@@ -1427,7 +1898,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(len(params["messages"]), 1)
         self.assertEqual(params["messages"][0]["role"], "user")
 
-    def test_ensure_last_message_is_user_appends_when_trailing_assistant(self):
+    async def test_ensure_last_message_is_user_appends_when_trailing_assistant(self):
         """ensure_last_message_is_user=True appends a user message after a trailing assistant."""
         context = LLMContext(
             messages=[
@@ -1435,14 +1906,14 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
                 {"role": "assistant", "content": "Hi there!"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(
+        params = await self.adapter.get_llm_invocation_params(
             context, enable_prompt_caching=False, ensure_last_message_is_user=True
         )
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][-1]["role"], "user")
         self.assertEqual(params["messages"][-1]["content"], [{"type": "text", "text": "."}])
 
-    def test_ensure_last_message_is_user_off_keeps_trailing_assistant(self):
+    async def test_ensure_last_message_is_user_off_keeps_trailing_assistant(self):
         """Without the flag (default), a trailing assistant message is preserved."""
         context = LLMContext(
             messages=[
@@ -1450,11 +1921,11 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
                 {"role": "assistant", "content": "Hi there!"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
         self.assertEqual(len(params["messages"]), 2)
         self.assertEqual(params["messages"][-1]["role"], "assistant")
 
-    def test_ensure_last_message_is_user_noop_when_trailing_user(self):
+    async def test_ensure_last_message_is_user_noop_when_trailing_user(self):
         """ensure_last_message_is_user=True does nothing when the list already ends with a user."""
         context = LLMContext(
             messages=[
@@ -1463,21 +1934,21 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
                 {"role": "user", "content": "How are you?"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(
+        params = await self.adapter.get_llm_invocation_params(
             context, enable_prompt_caching=False, ensure_last_message_is_user=True
         )
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][-1]["role"], "user")
         self.assertEqual(params["messages"][-1]["content"], "How are you?")
 
-    def test_ensure_last_message_is_user_handles_empty_list(self):
+    async def test_ensure_last_message_is_user_handles_empty_list(self):
         """ensure_last_message_is_user=True handles an empty context."""
-        params = self.adapter.get_llm_invocation_params(
+        params = await self.adapter.get_llm_invocation_params(
             LLMContext(), enable_prompt_caching=False, ensure_last_message_is_user=True
         )
         self.assertEqual(len(params["messages"]), 0)
 
-    def test_ensure_last_message_is_user_noop_when_tool_result_trailing(self):
+    async def test_ensure_last_message_is_user_noop_when_tool_result_trailing(self):
         """ensure_last_message_is_user=True does nothing when a tool result (user role) trails."""
         context = LLMContext(
             messages=[
@@ -1491,13 +1962,13 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
                 {"role": "tool", "content": "Sunny, 22°C", "tool_call_id": "t1"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(
+        params = await self.adapter.get_llm_invocation_params(
             context, enable_prompt_caching=False, ensure_last_message_is_user=True
         )
         self.assertEqual(params["messages"][-1]["role"], "user")
         self.assertEqual(params["messages"][-1]["content"][0]["type"], "tool_result")
 
-    def test_thought_converted_to_thinking_block(self):
+    async def test_thought_converted_to_thinking_block(self):
         """A signed thought becomes a thinking block merged into the assistant message."""
         context = LLMContext(
             messages=[
@@ -1509,7 +1980,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
                 {"role": "assistant", "content": "It's sunny."},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         # The thought and the response merge into a single assistant message,
         # with the thinking block first.
@@ -1520,7 +1991,7 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
         )
         self.assertEqual(content[1], {"type": "text", "text": "It's sunny."})
 
-    def test_thought_with_empty_text_preserved(self):
+    async def test_thought_with_empty_text_preserved(self):
         """A signed thought with no text still round-trips as a thinking block.
 
         Models that default to ``display: "omitted"`` return thinking blocks whose
@@ -1537,14 +2008,14 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
                 {"role": "assistant", "content": "It's sunny."},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         self.assertEqual(len(params["messages"]), 2)
         content = params["messages"][1]["content"]
         self.assertEqual(content[0], {"type": "thinking", "thinking": "", "signature": "sig"})
         self.assertEqual(content[1], {"type": "text", "text": "It's sunny."})
 
-    def test_thought_without_signature_dropped(self):
+    async def test_thought_without_signature_dropped(self):
         """A thought with no signature can't be round-tripped, so it's skipped."""
         context = LLMContext(
             messages=[
@@ -1556,19 +2027,19 @@ class TestAnthropicGetLLMInvocationParams(unittest.TestCase):
                 {"role": "assistant", "content": "It's sunny."},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
+        params = await self.adapter.get_llm_invocation_params(context, enable_prompt_caching=False)
 
         self.assertEqual(len(params["messages"]), 2)
         self.assertEqual(params["messages"][0]["content"], "What's the weather?")
         self.assertEqual(params["messages"][1]["content"], "It's sunny.")
 
 
-class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
+class TestAWSBedrockGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Sets up a common adapter instance for all tests."""
         self.adapter = AWSBedrockLLMAdapter()
 
-    def test_malformed_message_raises_conversion_error(self):
+    async def test_malformed_message_raises_conversion_error(self):
         """Test that a malformed message raises LLMContextConversionError, preserving the underlying cause."""
         # A data URL with no comma has no base64 payload, so the adapter's
         # url.split(",")[1] raises IndexError during conversion.
@@ -1582,13 +2053,173 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=[malformed_message])
 
         with self.assertRaises(LLMContextConversionError) as ctx:
-            self.adapter.get_llm_invocation_params(context)
+            await self.adapter.get_llm_invocation_params(context)
 
         # The underlying cause is preserved for debugging.
         self.assertIsInstance(ctx.exception.__cause__, IndexError)
         self.assertIn("Error mapping context messages to provider format", str(ctx.exception))
 
-    def test_standard_messages_converted_to_aws_bedrock_format(self):
+    async def test_unsupported_file_mime_type_raises_conversion_error(self):
+        """Test that an unsupported file MIME type raises instead of silently dropping the file.
+
+        A silent drop would leave the file's accompanying text in context
+        forever, referencing a file Bedrock never actually receives.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "please summarize"},
+                {
+                    "type": "file_base64",
+                    "file": {
+                        "file_data": "data:application/zip;base64,aGVsbG8=",
+                        "filename": "notes.zip",
+                        "mime_type": "application/zip",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        with self.assertRaises(LLMContextConversionError) as ctx:
+            await self.adapter.get_llm_invocation_params(context)
+
+        self.assertIn("Unsupported 'file' MIME type for Bedrock", str(ctx.exception))
+
+    async def test_unsupported_s3_url_raises_conversion_error(self):
+        """Test that a non-S3 file_url raises instead of silently dropping the file.
+
+        Bedrock only consumes s3:// URIs directly, so without resolved content
+        in a file resolver's cache the conversion must fail loudly.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_url",
+                    "file": {
+                        "url": "https://example.com/doc.pdf",
+                        "mime_type": "application/pdf",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        with self.assertRaises(LLMContextConversionError) as ctx:
+            await self.adapter.get_llm_invocation_params(context)
+
+        self.assertIn("Unresolved file URL", str(ctx.exception))
+
+    async def test_file_base64_document_name_is_sanitized_for_bedrock(self):
+        """Test that an ordinary filename is sanitized to satisfy Bedrock's document name rules.
+
+        Bedrock rejects document names containing anything other than
+        alphanumerics, whitespace, hyphens, parentheses, and square brackets
+        (e.g. no "."), which an ordinary filename like "notes.pdf" violates.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_base64",
+                    "file": {
+                        "file_data": "data:application/pdf;base64,aGVsbG8=",
+                        "filename": "notes.pdf",
+                        "mime_type": "application/pdf",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        document = params["messages"][0]["content"][0]["document"]
+        self.assertEqual(document["name"], "notes pdf")
+
+    async def test_file_url_document_name_is_sanitized_for_bedrock(self):
+        """Test that document name sanitization also applies to the S3-URL file path."""
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_url",
+                    "file": {
+                        "url": "s3://bucket/notes.pdf",
+                        "filename": "notes.pdf",
+                        "mime_type": "application/pdf",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        document = params["messages"][0]["content"][0]["document"]
+        self.assertEqual(document["name"], "notes pdf")
+
+    async def test_file_base64_image_mime_type_converted_to_image_block(self):
+        """An image sent as file_base64 becomes a Bedrock image block, not a document.
+
+        Bedrock's Converse API distinguishes image blocks from document
+        blocks, so a base64 image shouldn't be rejected as an unsupported
+        file just because it arrived via the generic file path.
+        """
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_base64",
+                    "file": {
+                        "file_data": "data:image/png;base64,aGVsbG8=",
+                        "filename": "photo.png",
+                        "mime_type": "image/png",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        image = params["messages"][0]["content"][0]["image"]
+        self.assertEqual(image["format"], "png")
+        self.assertEqual(image["source"]["bytes"], base64.b64decode("aGVsbG8="))
+
+    async def test_file_base64_uses_cached_raw_bytes(self):
+        """Test that conversion consumes bytes cached by the file resolution pass.
+
+        The cache exists so the file's base64 isn't re-decoded on every
+        conversational turn; using it must take precedence over decoding
+        the data URL.
+        """
+        data_url = "data:application/pdf;base64,aGVsbG8="
+        cached = b"cached raw bytes"
+        resolver = _CachedBytesResolver(data_url, cached)
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_base64",
+                    "file": {
+                        "file_data": data_url,
+                        "filename": "a.pdf",
+                        "mime_type": "application/pdf",
+                    },
+                },
+            ],
+        }
+        context = LLMContext(messages=[message])
+
+        self.adapter.file_resolver = resolver
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        document = params["messages"][0]["content"][0]["document"]
+        self.assertEqual(document["source"]["bytes"], cached)
+
+    async def test_standard_messages_converted_to_aws_bedrock_format(self):
         """Test that LLMStandardMessage objects are converted to AWS Bedrock format."""
         # Create standard messages
         standard_messages: list[LLMStandardMessage] = [
@@ -1601,7 +2232,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=standard_messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Verify system instruction is extracted (in AWS Bedrock format)
         self.assertIsInstance(params["system"], list)
@@ -1626,7 +2257,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(len(assistant_msg["content"]), 1)
         self.assertEqual(assistant_msg["content"][0]["text"], "I'm doing well, thank you!")
 
-    def test_llm_specific_message_filtering(self):
+    async def test_llm_specific_message_filtering(self):
         """Test that AWS-specific messages are included and others are filtered out."""
         # Create aws-specific message content (which is what AWS Bedrock uses)
         aws_message_content = {
@@ -1653,7 +2284,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Should only have 2 messages after merging consecutive user messages: merged user + standard response
         # (openai and google specific filtered out, standard + aws-specific merged)
@@ -1672,7 +2303,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         # Second message: standard response
         self.assertEqual(params["messages"][1]["content"][0]["text"], "Response")
 
-    def test_consecutive_same_role_messages_merged(self):
+    async def test_consecutive_same_role_messages_merged(self):
         """Test that consecutive messages with the same role are merged into multi-content blocks."""
         messages = [
             {"role": "user", "content": "First user message"},
@@ -1686,7 +2317,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Should have 2 messages after merging (1 user, 1 assistant)
         self.assertEqual(len(params["messages"]), 2)
@@ -1708,7 +2339,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(assistant_msg["content"][0]["text"], "First assistant message")
         self.assertEqual(assistant_msg["content"][1]["text"], "Second assistant message")
 
-    def test_empty_text_converted_to_empty_placeholder(self):
+    async def test_empty_text_converted_to_empty_placeholder(self):
         """Test that empty text content is converted to "(empty)" string."""
         messages = [
             {"role": "user", "content": ""},  # Empty string
@@ -1725,7 +2356,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Check that empty string content was converted
         user_msg = params["messages"][0]
@@ -1738,7 +2369,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(assistant_msg["content"][0]["text"], "(empty)")
         self.assertEqual(assistant_msg["content"][1]["text"], "Valid text")
 
-    def test_complex_message_content_preserved(self):
+    async def test_complex_message_content_preserved(self):
         """Test that complex message structures (text + image) are properly converted to AWS Bedrock format."""
         # Create a complex message with both text and image content
         # Use a valid base64 string for the image
@@ -1765,7 +2396,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # Verify complex message structure is preserved and converted
         self.assertEqual(len(params["messages"]), 2)
@@ -1787,7 +2418,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         # Check second text part (moved to third position)
         self.assertEqual(user_msg["content"][2]["text"], "Please describe it in detail.")
 
-    def test_multiple_system_instructions_handling(self):
+    async def test_multiple_system_instructions_handling(self):
         """Test that first system instruction is extracted, later ones converted to user messages."""
         messages = [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -1800,7 +2431,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # System instruction should be extracted from first message (in AWS Bedrock format)
         self.assertIsInstance(params["system"], list)
@@ -1818,7 +2449,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][2]["role"], "user")
         self.assertEqual(params["messages"][2]["content"][0]["text"], "Remember to be concise.")
 
-    def test_single_system_message_handling(self):
+    async def test_single_system_message_handling(self):
         """Test that a single system message is converted to user role when no other messages exist."""
         messages = [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -1828,7 +2459,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         # Get invocation params
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         # When there's only one message, it's converted to user in-place (not extracted)
         # so system is None
@@ -1841,17 +2472,19 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
             params["messages"][0]["content"][0]["text"], "You are a helpful assistant."
         )
 
-    def test_system_instruction_only(self):
+    async def test_system_instruction_only(self):
         """system_instruction alone becomes the system parameter."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, system_instruction="Be helpful.")
+        params = await self.adapter.get_llm_invocation_params(
+            context, system_instruction="Be helpful."
+        )
 
         self.assertEqual(params["system"], [{"text": "Be helpful."}])
 
-    def test_initial_developer_message_becomes_user(self):
+    async def test_initial_developer_message_becomes_user(self):
         """Initial developer message without system_instruction becomes user, not system."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -1859,14 +2492,14 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system"])
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"][0]["text"], "Extra context.")
 
-    def test_both_system_instruction_and_system_message_warns(self):
+    async def test_both_system_instruction_and_system_message_warns(self):
         """system_instruction + initial system message warns and uses system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -1874,15 +2507,15 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_called_once()
 
         self.assertEqual(params["system"], [{"text": "Be concise."}])
 
-    def test_both_system_instruction_and_developer_message_no_warning(self):
+    async def test_both_system_instruction_and_developer_message_no_warning(self):
         """system_instruction + initial developer message: no warning, developer becomes user."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -1890,8 +2523,8 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_not_called()
@@ -1899,7 +2532,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["system"], [{"text": "Be concise."}])
         self.assertEqual(params["messages"][0]["role"], "user")
 
-    def test_subsequent_developer_messages_converted_to_user(self):
+    async def test_subsequent_developer_messages_converted_to_user(self):
         """Subsequent developer messages are converted to user role."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
@@ -1907,11 +2540,11 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
             {"role": "developer", "content": "More instructions"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["messages"][2]["role"], "user")
 
-    def test_ensure_last_message_is_user_appends_when_trailing_assistant(self):
+    async def test_ensure_last_message_is_user_appends_when_trailing_assistant(self):
         """ensure_last_message_is_user=True appends a user message after a trailing assistant."""
         context = LLMContext(
             messages=[
@@ -1919,12 +2552,14 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
                 {"role": "assistant", "content": "Hi there!"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context, ensure_last_message_is_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, ensure_last_message_is_user=True
+        )
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][-1]["role"], "user")
         self.assertEqual(params["messages"][-1]["content"], [{"text": "."}])
 
-    def test_ensure_last_message_is_user_off_keeps_trailing_assistant(self):
+    async def test_ensure_last_message_is_user_off_keeps_trailing_assistant(self):
         """Without the flag (default), a trailing assistant message is preserved."""
         context = LLMContext(
             messages=[
@@ -1932,11 +2567,11 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
                 {"role": "assistant", "content": "Hi there!"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
         self.assertEqual(len(params["messages"]), 2)
         self.assertEqual(params["messages"][-1]["role"], "assistant")
 
-    def test_ensure_last_message_is_user_noop_when_trailing_user(self):
+    async def test_ensure_last_message_is_user_noop_when_trailing_user(self):
         """ensure_last_message_is_user=True does nothing when the list already ends with a user."""
         context = LLMContext(
             messages=[
@@ -1945,18 +2580,20 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
                 {"role": "user", "content": "How are you?"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context, ensure_last_message_is_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, ensure_last_message_is_user=True
+        )
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][-1]["role"], "user")
 
-    def test_ensure_last_message_is_user_handles_empty_list(self):
+    async def test_ensure_last_message_is_user_handles_empty_list(self):
         """ensure_last_message_is_user=True handles an empty context."""
-        params = self.adapter.get_llm_invocation_params(
+        params = await self.adapter.get_llm_invocation_params(
             LLMContext(), ensure_last_message_is_user=True
         )
         self.assertEqual(len(params["messages"]), 0)
 
-    def test_ensure_last_message_is_user_noop_when_tool_result_trailing(self):
+    async def test_ensure_last_message_is_user_noop_when_tool_result_trailing(self):
         """ensure_last_message_is_user=True does nothing when a tool result (user role) trails."""
         context = LLMContext(
             messages=[
@@ -1970,11 +2607,13 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
                 {"role": "tool", "content": "Sunny, 22°C", "tool_call_id": "t1"},
             ]
         )
-        params = self.adapter.get_llm_invocation_params(context, ensure_last_message_is_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, ensure_last_message_is_user=True
+        )
         self.assertEqual(params["messages"][-1]["role"], "user")
         self.assertIn("toolResult", params["messages"][-1]["content"][0])
 
-    def test_image_before_text_does_not_raise_unbound_local_error(self):
+    async def test_image_before_text_does_not_raise_unbound_local_error(self):
         """Regression test for issue #4724: image placed before text must not raise UnboundLocalError.
 
         When a user message's content list places the image *before* the text (e.g. a
@@ -1999,7 +2638,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=[message])
 
         # Must not raise — previously threw UnboundLocalError.
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         user_msg = params["messages"][0]
         self.assertEqual(user_msg["role"], "user")
@@ -2009,7 +2648,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         self.assertIn("image", content[0])
         self.assertEqual(content[1]["text"], "What do you see?")
 
-    def test_image_after_text_reordered_to_first(self):
+    async def test_image_after_text_reordered_to_first(self):
         """Image placed after text is reordered to come before text (existing behaviour)."""
         message: LLMStandardMessage = {
             "role": "user",
@@ -2024,7 +2663,7 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
             ],
         }
         context = LLMContext(messages=[message])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         user_msg = params["messages"][0]
         content = user_msg["content"]
@@ -2033,8 +2672,110 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.TestCase):
         self.assertIn("image", content[0])
         self.assertEqual(content[1]["text"], "What do you see?")
 
+    async def test_thought_converted_to_reasoning_content(self):
+        """A signed thought becomes a reasoning block merged into the assistant message."""
+        context = LLMContext(
+            messages=[
+                {"role": "user", "content": "What's the weather?"},
+                LLMSpecificMessage(
+                    llm="aws",
+                    message={"type": "thought", "text": "Let me check.", "signature": "sig"},
+                ),
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "t1", "function": {"name": "get_weather", "arguments": "{}"}}
+                    ],
+                },
+                {"role": "tool", "content": "Sunny", "tool_call_id": "t1"},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(context)
 
-class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
+        # The thought and the tool call merge into a single assistant message,
+        # with the reasoning first.
+        self.assertEqual(len(params["messages"]), 3)
+        content = params["messages"][1]["content"]
+        self.assertEqual(
+            content[0],
+            {"reasoningContent": {"reasoningText": {"text": "Let me check.", "signature": "sig"}}},
+        )
+        self.assertEqual(content[1]["toolUse"]["toolUseId"], "t1")
+
+    async def test_thought_without_signature_dropped(self):
+        """A thought with no signature can't be passed back, so it's skipped."""
+        context = LLMContext(
+            messages=[
+                {"role": "user", "content": "What's the weather?"},
+                LLMSpecificMessage(llm="aws", message={"type": "thought", "text": "[REDACTED]"}),
+                {"role": "assistant", "content": "It's sunny."},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        self.assertEqual(len(params["messages"]), 2)
+        self.assertEqual(params["messages"][1]["content"], [{"text": "It's sunny."}])
+
+    def test_thought_signature_elided_from_logs(self):
+        """Reasoning signatures are elided from logged messages."""
+        context = LLMContext(
+            messages=[
+                {"role": "user", "content": "What's the weather?"},
+                LLMSpecificMessage(
+                    llm="aws",
+                    message={"type": "thought", "text": "Let me check.", "signature": "sig"},
+                ),
+            ]
+        )
+        messages = self.adapter.get_messages_for_logging(context)
+
+        reasoning = messages[1]["content"][0]["reasoningContent"]["reasoningText"]
+        self.assertEqual(reasoning, {"text": "Let me check.", "signature": "..."})
+
+
+class TestSanitizeBedrockDocumentName(unittest.IsolatedAsyncioTestCase):
+    """Tests for the document names the Bedrock adapter sends for a file."""
+
+    async def _document_name(self, filename: str) -> str:
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_url",
+                    "file": {
+                        "url": "s3://bucket/file.pdf",
+                        "filename": filename,
+                        "mime_type": "application/pdf",
+                    },
+                },
+            ],
+        }
+        params = await AWSBedrockLLMAdapter().get_llm_invocation_params(
+            LLMContext(messages=[message])
+        )
+        return params["messages"][0]["content"][0]["document"]["name"]
+
+    async def test_dot_and_underscore_replaced_with_whitespace(self):
+        self.assertEqual(await self._document_name("my_notes.pdf"), "my notes pdf")
+
+    async def test_allowed_characters_preserved(self):
+        self.assertEqual(
+            await self._document_name("Report (v2) [final] - draft"),
+            "Report (v2) [final] - draft",
+        )
+
+    async def test_consecutive_whitespace_collapsed(self):
+        self.assertEqual(await self._document_name("weird   spacing"), "weird spacing")
+
+    async def test_leading_and_trailing_whitespace_stripped(self):
+        self.assertEqual(await self._document_name("  notes.txt  "), "notes txt")
+
+    async def test_empty_or_fully_disallowed_name_falls_back_to_document(self):
+        self.assertEqual(await self._document_name(""), "document")
+        self.assertEqual(await self._document_name("..."), "document")
+
+
+class TestPerplexityGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     # Perplexity doesn't support the "developer" role, so PerplexityLLMService
     # sets supports_developer_role = False. Tests below pass
     # convert_developer_to_user=True to match production behavior.
@@ -2043,7 +2784,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         """Sets up a common adapter instance for all tests."""
         self.adapter = PerplexityLLMAdapter()
 
-    def test_standard_messages_pass_through(self):
+    async def test_standard_messages_pass_through(self):
         """Test that a valid [user, assistant, user] sequence passes through unchanged."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
@@ -2052,7 +2793,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][0]["role"], "user")
@@ -2062,7 +2805,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][2]["role"], "user")
         self.assertEqual(params["messages"][2]["content"], "How are you?")
 
-    def test_initial_system_message_preserved(self):
+    async def test_initial_system_message_preserved(self):
         """Test that a valid [system, user, assistant, user] sequence passes through unchanged."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -2072,7 +2815,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(len(params["messages"]), 4)
         self.assertEqual(params["messages"][0]["role"], "system")
@@ -2081,7 +2826,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][2]["role"], "assistant")
         self.assertEqual(params["messages"][3]["role"], "user")
 
-    def test_consecutive_same_role_messages_merged(self):
+    async def test_consecutive_same_role_messages_merged(self):
         """Test that consecutive user messages are merged into list-of-dicts content."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "First message"},
@@ -2091,7 +2836,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(len(params["messages"]), 3)
 
@@ -2108,7 +2855,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][1]["role"], "assistant")
         self.assertEqual(params["messages"][2]["role"], "user")
 
-    def test_non_initial_system_converted_to_user(self):
+    async def test_non_initial_system_converted_to_user(self):
         """Test that non-initial system messages are converted to user and merged with adjacent user."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -2119,7 +2866,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         # system(initial), user, assistant, merged(system→user + user)
         self.assertEqual(len(params["messages"]), 4)
@@ -2135,7 +2884,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(merged["content"][0]["text"], "Be concise.")
         self.assertEqual(merged["content"][1]["text"], "Tell me about Python.")
 
-    def test_multiple_system_messages_at_start_preserved(self):
+    async def test_multiple_system_messages_at_start_preserved(self):
         """Test that multiple consecutive system messages at start pass through unchanged."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are a helpful assistant."},
@@ -2144,7 +2893,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][0]["role"], "system")
@@ -2154,7 +2905,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][2]["role"], "user")
         self.assertEqual(params["messages"][2]["content"], "Hello")
 
-    def test_trailing_assistant_removed(self):
+    async def test_trailing_assistant_removed(self):
         """Test that a trailing assistant message is removed."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
@@ -2162,13 +2913,15 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(len(params["messages"]), 1)
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"], "Hello")
 
-    def test_only_system_messages_preserved(self):
+    async def test_only_system_messages_preserved(self):
         """Test that system-only contexts are left unchanged (no system→user conversion).
 
         We intentionally do not convert trailing system messages to "user"
@@ -2181,12 +2934,14 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(len(params["messages"]), 1)
         self.assertEqual(params["messages"][0]["role"], "system")
 
-    def test_system_exposed_after_trailing_assistant_removed(self):
+    async def test_system_exposed_after_trailing_assistant_removed(self):
         """Test that a system message exposed by trailing assistant removal stays system.
 
         It's important that initial system messages are never converted to
@@ -2200,14 +2955,16 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         # Trailing assistant removed → [system], system stays as-is
         self.assertEqual(len(params["messages"]), 1)
         self.assertEqual(params["messages"][0]["role"], "system")
         self.assertEqual(params["messages"][0]["content"], "You are helpful.")
 
-    def test_consecutive_assistants_merged_then_trailing_removed(self):
+    async def test_consecutive_assistants_merged_then_trailing_removed(self):
         """Test that consecutive assistant messages are merged, then trailing assistant is removed."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
@@ -2216,7 +2973,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         # After merging assistants we get [user, assistant(merged)], then trailing
         # assistant is removed, leaving just [user]
@@ -2224,7 +2983,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"], "Hello")
 
-    def test_tool_messages_preserved(self):
+    async def test_tool_messages_preserved(self):
         """Test that tool messages pass through without modification."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "What's the weather?"},
@@ -2238,7 +2997,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(len(params["messages"]), 4)
         self.assertEqual(params["messages"][0]["role"], "user")
@@ -2247,7 +3008,7 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["messages"][2]["content"], "Sunny, 72F")
         self.assertEqual(params["messages"][3]["role"], "user")
 
-    def test_developer_message_converted_to_user(self):
+    async def test_developer_message_converted_to_user(self):
         """Developer messages are converted to user role."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -2256,12 +3017,14 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(params["messages"][0]["role"], "user")
         self.assertEqual(params["messages"][0]["content"], "Extra context.")
 
-    def test_developer_message_merged_with_adjacent_user(self):
+    async def test_developer_message_merged_with_adjacent_user(self):
         """Developer→user conversion merges with adjacent user messages."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Be concise."},
@@ -2271,7 +3034,9 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         ]
 
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         # developer→user merged with following user
         self.assertEqual(len(params["messages"]), 3)
@@ -2282,57 +3047,166 @@ class TestPerplexityGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(merged["content"][0]["text"], "Be concise.")
         self.assertEqual(merged["content"][1]["text"], "Hello")
 
-    def test_empty_messages(self):
+    async def test_empty_messages(self):
         """Test that empty messages list returns empty."""
         context = LLMContext(messages=[])
-        params = self.adapter.get_llm_invocation_params(context, convert_developer_to_user=True)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
 
         self.assertEqual(params["messages"], [])
 
 
-class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
+class TestDeepSeekGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
+    # DeepSeek doesn't support the "developer" role, so DeepSeekLLMService
+    # sets supports_developer_role = False. Tests below pass
+    # convert_developer_to_user=True to match production behavior.
+
+    def setUp(self) -> None:
+        """Sets up a common adapter instance for all tests."""
+        self.adapter = DeepSeekLLMAdapter()
+
+    def _tool_call(self) -> dict:
+        return {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"location": "LA"}'},
+        }
+
+    async def test_tool_call_message_gets_empty_reasoning_content(self):
+        """An assistant tool-call message without reasoning_content gets an empty one."""
+        messages: list[LLMStandardMessage] = [
+            {"role": "user", "content": "Weather in LA?"},
+            {"role": "assistant", "tool_calls": [self._tool_call()]},
+            {"role": "tool", "content": '{"temperature": "75"}', "tool_call_id": "call_1"},
+        ]
+
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
+
+        assistant = params["messages"][1]
+        self.assertEqual(assistant["role"], "assistant")
+        self.assertEqual(assistant["reasoning_content"], "")
+        self.assertEqual(assistant["tool_calls"], [self._tool_call()])
+
+    async def test_spoken_text_before_tool_call_also_stamped(self):
+        """Assistant text recorded before a tool call (e.g. spoken via TTS) is stamped too."""
+        messages: list[LLMStandardMessage] = [
+            {"role": "user", "content": "Weather in LA?"},
+            {"role": "assistant", "content": "Let me check on that."},
+            {"role": "assistant", "tool_calls": [self._tool_call()]},
+            {"role": "tool", "content": '{"temperature": "75"}', "tool_call_id": "call_1"},
+        ]
+
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
+
+        self.assertEqual(params["messages"][1]["content"], "Let me check on that.")
+        self.assertEqual(params["messages"][1]["reasoning_content"], "")
+        self.assertEqual(params["messages"][2]["reasoning_content"], "")
+
+    async def test_existing_reasoning_content_preserved(self):
+        """An assistant message that already carries reasoning_content is left alone."""
+        messages: list[LLMStandardMessage] = [
+            {"role": "user", "content": "Weather in LA?"},
+            {
+                "role": "assistant",
+                "tool_calls": [self._tool_call()],
+                "reasoning_content": "Need the weather tool.",
+            },
+        ]
+
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
+
+        self.assertEqual(params["messages"][1]["reasoning_content"], "Need the weather tool.")
+
+    async def test_non_assistant_messages_untouched(self):
+        """System, user, and tool messages never get the field."""
+        messages: list[LLMStandardMessage] = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Weather in LA?"},
+            {"role": "assistant", "tool_calls": [self._tool_call()]},
+            {"role": "tool", "content": '{"temperature": "75"}', "tool_call_id": "call_1"},
+            {"role": "user", "content": "Thanks."},
+        ]
+
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
+
+        for i in (0, 1, 3, 4):
+            self.assertNotIn("reasoning_content", params["messages"][i])
+        self.assertEqual(params["messages"][2]["reasoning_content"], "")
+
+    async def test_context_messages_not_mutated(self):
+        """Stamping produces copies; the context's own message dicts are unchanged."""
+        assistant: LLMStandardMessage = {"role": "assistant", "content": "Hi!"}
+        messages: list[LLMStandardMessage] = [
+            {"role": "user", "content": "Hello"},
+            assistant,
+        ]
+
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(
+            context, convert_developer_to_user=True
+        )
+
+        self.assertEqual(params["messages"][1]["reasoning_content"], "")
+        self.assertNotIn("reasoning_content", assistant)
+        self.assertNotIn("reasoning_content", context.get_messages()[1])
+
+
+class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         """Sets up a common adapter instance for all tests."""
         self.adapter = OpenAIResponsesLLMAdapter()
 
-    def test_simple_user_assistant_messages(self):
+    async def test_simple_user_assistant_messages(self):
         """Simple user/assistant text messages are converted correctly."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "Hi there!"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["input"]), 2)
         self.assertEqual(params["input"][0], {"role": "user", "content": "Hello"})
         self.assertEqual(params["input"][1], {"role": "assistant", "content": "Hi there!"})
 
-    def test_system_role_converted_to_developer(self):
+    async def test_system_role_converted_to_developer(self):
         """System role messages are converted to developer role."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["input"][0]["role"], "developer")
         self.assertEqual(params["input"][0]["content"], "You are helpful.")
 
-    def test_developer_role_kept_as_developer(self):
+    async def test_developer_role_kept_as_developer(self):
         """Developer role messages are kept as developer role."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["input"][0]["role"], "developer")
         self.assertEqual(params["input"][0]["content"], "Extra context.")
 
-    def test_system_message_without_system_instruction_no_warning(self):
+    async def test_system_message_without_system_instruction_no_warning(self):
         """System message without system_instruction does not trigger a warning."""
         adapter = OpenAIResponsesLLMAdapter()
         messages: list[LLMStandardMessage] = [
@@ -2341,11 +3215,11 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            adapter.get_llm_invocation_params(context)
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            await adapter.get_llm_invocation_params(context)
             mock_logger.warning.assert_not_called()
 
-    def test_system_message_with_system_instruction_triggers_warning(self):
+    async def test_system_message_with_system_instruction_triggers_warning(self):
         """System message + system_instruction triggers a conflict warning."""
         adapter = OpenAIResponsesLLMAdapter()
         messages: list[LLMStandardMessage] = [
@@ -2354,13 +3228,13 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            await adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
             mock_logger.warning.assert_called_once()
             warning_msg = mock_logger.warning.call_args[0][0]
             self.assertIn("system_instruction", warning_msg)
 
-    def test_developer_message_with_system_instruction_no_warning(self):
+    async def test_developer_message_with_system_instruction_no_warning(self):
         """Developer message + system_instruction does NOT trigger a warning."""
         adapter = OpenAIResponsesLLMAdapter()
         messages: list[LLMStandardMessage] = [
@@ -2369,15 +3243,17 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await adapter.get_llm_invocation_params(
+                context, system_instruction="Be concise."
+            )
             mock_logger.warning.assert_not_called()
 
         # Developer message stays as developer, system_instruction becomes instructions
         self.assertEqual(params["input"][0]["role"], "developer")
         self.assertEqual(params["instructions"], "Be concise.")
 
-    def test_non_initial_system_message_no_warning(self):
+    async def test_non_initial_system_message_no_warning(self):
         """Non-initial system messages are converted without a warning."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
@@ -2386,14 +3262,16 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         adapter = OpenAIResponsesLLMAdapter()
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = adapter.get_llm_invocation_params(context, system_instruction="Be helpful.")
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await adapter.get_llm_invocation_params(
+                context, system_instruction="Be helpful."
+            )
             mock_logger.warning.assert_not_called()
 
         self.assertEqual(params["input"][1]["role"], "developer")
         self.assertEqual(params["input"][1]["content"], "New instruction")
 
-    def test_conflict_warning_fires_only_once(self):
+    async def test_conflict_warning_fires_only_once(self):
         """The conflict warning fires only once per adapter instance."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -2402,12 +3280,12 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         context = LLMContext(messages=messages)
 
         adapter = OpenAIResponsesLLMAdapter()
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
-            adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            await adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
+            await adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
             mock_logger.warning.assert_called_once()
 
-    def test_assistant_tool_calls_to_function_call(self):
+    async def test_assistant_tool_calls_to_function_call(self):
         """Assistant messages with tool_calls produce function_call input items."""
         messages = [
             {
@@ -2425,7 +3303,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             }
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["input"]), 1)
         fc = params["input"][0]
@@ -2434,7 +3312,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(fc["name"], "get_weather")
         self.assertEqual(fc["arguments"], '{"location": "SF"}')
 
-    def test_multiple_tool_calls(self):
+    async def test_multiple_tool_calls(self):
         """Multiple tool calls in one assistant message produce multiple function_call items."""
         messages = [
             {
@@ -2457,13 +3335,13 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             }
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["input"]), 2)
         self.assertEqual(params["input"][0]["name"], "get_weather")
         self.assertEqual(params["input"][1]["name"], "get_restaurant")
 
-    def test_tool_message_to_function_call_output(self):
+    async def test_tool_message_to_function_call_output(self):
         """Tool role messages produce function_call_output input items."""
         messages = [
             {
@@ -2473,7 +3351,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             }
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["input"]), 1)
         fco = params["input"][0]
@@ -2481,7 +3359,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(fco["call_id"], "call_123")
         self.assertEqual(fco["output"], '{"temperature": "72"}')
 
-    def test_mixed_conversation(self):
+    async def test_mixed_conversation(self):
         """Mixed conversation with text + function calls converts correctly."""
         messages = [
             {"role": "user", "content": "What's the weather in SF?"},
@@ -2503,7 +3381,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             {"role": "assistant", "content": "It's 72 degrees in SF."},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["input"]), 4)
         self.assertEqual(params["input"][0]["role"], "user")
@@ -2511,7 +3389,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(params["input"][2]["type"], "function_call_output")
         self.assertEqual(params["input"][3]["role"], "assistant")
 
-    def test_multimodal_text_conversion(self):
+    async def test_multimodal_text_conversion(self):
         """Multimodal text content parts are converted to input_text."""
         messages = [
             {
@@ -2522,14 +3400,14 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             }
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         content = params["input"][0]["content"]
         self.assertEqual(len(content), 1)
         self.assertEqual(content[0]["type"], "input_text")
         self.assertEqual(content[0]["text"], "What's in this image?")
 
-    def test_multimodal_image_conversion(self):
+    async def test_multimodal_image_conversion(self):
         """Multimodal image_url content parts are converted to input_image."""
         messages = [
             {
@@ -2544,7 +3422,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             }
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         content = params["input"][0]["content"]
         self.assertEqual(len(content), 2)
@@ -2553,7 +3431,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(content[1]["image_url"], "data:image/jpeg;base64,abc123")
         self.assertEqual(content[1]["detail"], "auto")
 
-    def test_multimodal_image_with_detail(self):
+    async def test_multimodal_image_with_detail(self):
         """Image content parts preserve the detail setting when provided."""
         messages = [
             {
@@ -2567,12 +3445,92 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             }
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         content = params["input"][0]["content"]
         self.assertEqual(content[0]["detail"], "high")
 
-    def test_tools_schema_flattening(self):
+    async def test_image_file_url_converted_to_input_image(self):
+        """A file_url with an image MIME type becomes input_image, not input_file.
+
+        The Responses API supports public image URLs directly via
+        input_image, so an image sent as a file_url shouldn't be mishandled
+        as a generic file.
+        """
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "file_url",
+                        "file": {
+                            "url": "https://example.com/photo.jpg",
+                            "mime_type": "image/jpeg",
+                        },
+                    },
+                ],
+            }
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        content = params["input"][0]["content"]
+        self.assertEqual(content[0]["type"], "input_image")
+        self.assertEqual(content[0]["image_url"], "https://example.com/photo.jpg")
+
+    async def test_non_image_file_url_converted_to_input_file(self):
+        """A file_url with a non-image MIME type becomes input_file."""
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "file_url",
+                        "file": {
+                            "url": "https://example.com/doc.pdf",
+                            "mime_type": "application/pdf",
+                        },
+                    },
+                ],
+            }
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        content = params["input"][0]["content"]
+        self.assertEqual(content[0]["type"], "input_file")
+        self.assertEqual(content[0]["file_url"], "https://example.com/doc.pdf")
+
+    async def test_image_file_base64_converted_to_input_image(self):
+        """An inline image file becomes input_image content with a data URL.
+
+        An image can arrive as a file_base64 item (e.g. a URL the file
+        resolution pass fetched and inlined), not only as image_url.
+        """
+        data_url = "data:image/png;base64,aGVsbG8="
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "file_base64",
+                        "file": {
+                            "file_data": data_url,
+                            "filename": "a.png",
+                            "mime_type": "image/png",
+                        },
+                    },
+                ],
+            }
+        ]
+        context = LLMContext(messages=messages)
+        params = await self.adapter.get_llm_invocation_params(context)
+
+        content = params["input"][0]["content"]
+        self.assertEqual(content[0]["type"], "input_image")
+        self.assertEqual(content[0]["image_url"], data_url)
+
+    async def test_tools_schema_flattening(self):
         """Tools schema with nested function dict is flattened to Responses API format."""
         weather_fn = FunctionSchema(
             name="get_weather",
@@ -2584,7 +3542,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         )
         tools = ToolsSchema(standard_tools=[weather_fn])
         context = LLMContext(tools=tools)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         tool_list = params["tools"]
         self.assertEqual(len(tool_list), 1)
@@ -2594,20 +3552,20 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         self.assertEqual(tool["description"], "Get the current weather")
         self.assertIn("properties", tool["parameters"])
 
-    def test_tools_absent_yields_openai_sentinel(self):
+    async def test_tools_absent_yields_openai_sentinel(self):
         """A context without tools yields the sentinel the SDK omits from the request."""
         context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsInstance(params["tools"], OpenAINotGiven)
 
-    def test_empty_messages(self):
+    async def test_empty_messages(self):
         """Empty messages list produces empty input list."""
         context = LLMContext(messages=[])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
         self.assertEqual(params["input"], [])
 
-    def test_llm_specific_message_passthrough(self):
+    async def test_llm_specific_message_passthrough(self):
         """LLMSpecificMessage with llm='openai_responses' passes through."""
         specific_msg = self.adapter.create_llm_specific_message(
             {"type": "function_call", "call_id": "x", "name": "foo", "arguments": "{}"}
@@ -2617,13 +3575,13 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             specific_msg,
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(len(params["input"]), 2)
         self.assertEqual(params["input"][0]["role"], "user")
         self.assertEqual(params["input"][1]["type"], "function_call")
 
-    def test_reasoning_message_becomes_reasoning_item(self):
+    async def test_reasoning_message_becomes_reasoning_item(self):
         """A persisted reasoning message converts to a Responses reasoning item."""
         reasoning_msg = self.adapter.create_llm_specific_message(
             {
@@ -2634,7 +3592,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             }
         )
         context = LLMContext(messages=[reasoning_msg])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(
             params["input"][0],
@@ -2646,24 +3604,24 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
             },
         )
 
-    def test_reasoning_precedes_assistant_message(self):
+    async def test_reasoning_precedes_assistant_message(self):
         """Reasoning round-trips positioned before the assistant reply it produced."""
         reasoning_msg = self.adapter.create_llm_specific_message(
             {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "ENCRYPTED"}
         )
         context = LLMContext(messages=[reasoning_msg, {"role": "assistant", "content": "Hello!"}])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["input"][0]["type"], "reasoning")
         self.assertEqual(params["input"][1]["role"], "assistant")
 
-    def test_reasoning_without_encrypted_content_omits_field(self):
+    async def test_reasoning_without_encrypted_content_omits_field(self):
         """encrypted_content is optional; omit it rather than send null."""
         reasoning_msg = self.adapter.create_llm_specific_message(
             {"type": "reasoning", "id": "rs_2", "summary": []}
         )
         context = LLMContext(messages=[reasoning_msg])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["input"][0]["type"], "reasoning")
         self.assertEqual(params["input"][0]["id"], "rs_2")
@@ -2673,87 +3631,91 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.TestCase):
         """Adapter identifier is 'openai_responses'."""
         self.assertEqual(self.adapter.id_for_llm_specific_messages, "openai_responses")
 
-    def test_system_instruction_with_messages_sets_instructions(self):
+    async def test_system_instruction_with_messages_sets_instructions(self):
         """When system_instruction is provided and input is non-empty, sets instructions."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, system_instruction="Be helpful.")
+        params = await self.adapter.get_llm_invocation_params(
+            context, system_instruction="Be helpful."
+        )
 
         self.assertEqual(params["instructions"], "Be helpful.")
         self.assertEqual(len(params["input"]), 1)
         self.assertEqual(params["input"][0]["role"], "user")
 
-    def test_system_instruction_with_empty_input_becomes_developer_message(self):
+    async def test_system_instruction_with_empty_input_becomes_developer_message(self):
         """When system_instruction is provided but input is empty, it becomes a developer message."""
         context = LLMContext(messages=[])
-        params = self.adapter.get_llm_invocation_params(context, system_instruction="Be helpful.")
+        params = await self.adapter.get_llm_invocation_params(
+            context, system_instruction="Be helpful."
+        )
 
         self.assertNotIn("instructions", params)
         self.assertEqual(len(params["input"]), 1)
         self.assertEqual(params["input"][0]["role"], "developer")
         self.assertEqual(params["input"][0]["content"], "Be helpful.")
 
-    def test_no_system_instruction_omits_instructions(self):
+    async def test_no_system_instruction_omits_instructions(self):
         """When no system_instruction is provided, instructions key is absent."""
         context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertNotIn("instructions", params)
 
 
-class TestOpenAIRealtimeGetLLMInvocationParams(unittest.TestCase):
+class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.adapter = OpenAIRealtimeLLMAdapter()
 
-    def test_system_message_extracted_as_instruction(self):
+    async def test_system_message_extracted_as_instruction(self):
         """Initial system message is extracted as system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_developer_message_becomes_user(self):
+    async def test_developer_message_becomes_user(self):
         """Developer message is converted to user, not extracted as system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
         # Developer converted to user, then packed with the other user message
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_subsequent_developer_message_becomes_user(self):
+    async def test_subsequent_developer_message_becomes_user(self):
         """Non-initial developer message is converted to user."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
         # Developer message converted to user
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_empty_messages(self):
+    async def test_empty_messages(self):
         """Empty messages list returns empty."""
         context = LLMContext(messages=[])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["messages"], [])
         self.assertIsNone(params["system_instruction"])
 
-    def test_both_system_instruction_and_system_message_warns(self):
+    async def test_both_system_instruction_and_system_message_warns(self):
         """system_instruction + initial system message warns and uses system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -2761,15 +3723,15 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_called_once()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_both_system_instruction_and_developer_message_no_warning(self):
+    async def test_both_system_instruction_and_developer_message_no_warning(self):
         """system_instruction + initial developer message: no warning, developer becomes user."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -2777,75 +3739,97 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_not_called()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_system_instruction_only(self):
+    async def test_system_instruction_only(self):
         """system_instruction without context system message returns system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
+        params = await self.adapter.get_llm_invocation_params(
+            context, system_instruction="Be concise."
+        )
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
 
-class TestGrokRealtimeGetLLMInvocationParams(unittest.TestCase):
+class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
+    async def test_packed_history_is_not_escaped(self):
+        """Multi-message history packed into one text item keeps non-ASCII text readable."""
+        for cls in (
+            OpenAIRealtimeLLMAdapter,
+            GrokRealtimeLLMAdapter,
+            InworldRealtimeLLMAdapter,
+            AzureVoiceLiveLLMAdapter,
+        ):
+            with self.subTest(adapter=cls.__name__):
+                messages: list[LLMStandardMessage] = [
+                    {"role": "user", "content": "मेरा ऑर्डर कहाँ है?"},
+                    {"role": "assistant", "content": "आपका ऑर्डर कल पहुँचेगा।"},
+                ]
+                params = await cls().get_llm_invocation_params(LLMContext(messages=messages))
+                text = params["messages"][0].content[0].text
+                self.assertIn("मेरा ऑर्डर कहाँ है?", text)
+                self.assertIn("आपका ऑर्डर कल पहुँचेगा।", text)
+
+
+class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.adapter = GrokRealtimeLLMAdapter()
 
-    def test_system_message_extracted_as_instruction(self):
+    async def test_system_message_extracted_as_instruction(self):
         """Initial system message is extracted as system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_developer_message_becomes_user(self):
+    async def test_developer_message_becomes_user(self):
         """Developer message is converted to user, not extracted as system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
         # Developer converted to user, then packed with the other user message
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_subsequent_developer_message_becomes_user(self):
+    async def test_subsequent_developer_message_becomes_user(self):
         """Non-initial developer message is converted to user."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_empty_messages(self):
+    async def test_empty_messages(self):
         """Empty messages list returns empty."""
         context = LLMContext(messages=[])
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["messages"], [])
         self.assertIsNone(params["system_instruction"])
 
-    def test_both_system_instruction_and_system_message_warns(self):
+    async def test_both_system_instruction_and_system_message_warns(self):
         """system_instruction + initial system message warns and uses system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -2853,15 +3837,15 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_called_once()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_both_system_instruction_and_developer_message_no_warning(self):
+    async def test_both_system_instruction_and_developer_message_no_warning(self):
         """system_instruction + initial developer message: no warning, developer becomes user."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -2869,55 +3853,57 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_not_called()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_system_instruction_only(self):
+    async def test_system_instruction_only(self):
         """system_instruction without context system message returns system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
+        params = await self.adapter.get_llm_invocation_params(
+            context, system_instruction="Be concise."
+        )
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
 
-class TestAWSNovaSonicGetLLMInvocationParams(unittest.TestCase):
+class TestAWSNovaSonicGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.adapter = AWSNovaSonicLLMAdapter()
 
-    def test_system_message_extracted_as_instruction(self):
+    async def test_system_message_extracted_as_instruction(self):
         """Initial system message is extracted as system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    def test_developer_message_becomes_user(self):
+    async def test_developer_message_becomes_user(self):
         """Developer message is converted to user, not extracted as system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
         # Both messages should be present (developer as user, plus the real user)
         self.assertEqual(len(params["messages"]), 2)
 
-    def test_subsequent_developer_message_becomes_user(self):
+    async def test_subsequent_developer_message_becomes_user(self):
         """Non-initial developer message is converted to user."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -2925,13 +3911,13 @@ class TestAWSNovaSonicGetLLMInvocationParams(unittest.TestCase):
             {"role": "assistant", "content": "Hi"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context)
+        params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
         # Developer becomes user, plus assistant
         self.assertEqual(len(params["messages"]), 2)
 
-    def test_both_system_instruction_and_system_message_warns(self):
+    async def test_both_system_instruction_and_system_message_warns(self):
         """system_instruction + initial system message warns and uses system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
@@ -2939,15 +3925,15 @@ class TestAWSNovaSonicGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_called_once()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_both_system_instruction_and_developer_message_no_warning(self):
+    async def test_both_system_instruction_and_developer_message_no_warning(self):
         """system_instruction + initial developer message: no warning, developer becomes user."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
@@ -2955,158 +3941,194 @@ class TestAWSNovaSonicGetLLMInvocationParams(unittest.TestCase):
         ]
         context = LLMContext(messages=messages)
 
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            params = self.adapter.get_llm_invocation_params(
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self.adapter.get_llm_invocation_params(
                 context, system_instruction="Be concise."
             )
             mock_logger.warning.assert_not_called()
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
-    def test_system_instruction_only(self):
+    async def test_system_instruction_only(self):
         """system_instruction without context system message returns system_instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "user", "content": "Hello"},
         ]
         context = LLMContext(messages=messages)
-        params = self.adapter.get_llm_invocation_params(context, system_instruction="Be concise.")
+        params = await self.adapter.get_llm_invocation_params(
+            context, system_instruction="Be concise."
+        )
 
         self.assertEqual(params["system_instruction"], "Be concise.")
 
 
-class TestBaseLLMAdapterHelpers(unittest.TestCase):
-    """Tests for the shared helper methods on BaseLLMAdapter."""
+class TestInitialSystemMessage(unittest.IsolatedAsyncioTestCase):
+    """How an initial context system message and ``system_instruction`` combine.
 
-    def setUp(self):
-        # Use OpenAILLMAdapter as a concrete implementation for testing the base helpers
-        self.adapter = OpenAILLMAdapter()
+    Anthropic takes the system prompt as a separate parameter, so the context's
+    initial system message is extracted from the messages. OpenAI keeps it in
+    the messages.
+    """
 
-    def test_extract_system_message(self):
+    async def _anthropic(self, messages, system_instruction=None):
+        return await AnthropicLLMAdapter().get_llm_invocation_params(
+            LLMContext(messages=messages),
+            system_instruction=system_instruction,
+            enable_prompt_caching=False,
+        )
+
+    async def _openai(self, messages, system_instruction=None):
+        return await OpenAILLMAdapter().get_llm_invocation_params(
+            LLMContext(messages=messages),
+            system_instruction=system_instruction,
+            convert_developer_to_user=False,
+        )
+
+    async def test_extract_system_message(self):
         """System message is extracted from messages[0]."""
-        messages = [
-            {"role": "system", "content": "Be helpful."},
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+        params = await self._anthropic(
+            [
+                {"role": "system", "content": "Be helpful."},
+                {"role": "user", "content": "Hello"},
+            ]
+        )
 
-        self.assertEqual(content, "Be helpful.")
-        self.assertEqual(len(messages), 1)  # popped
+        self.assertEqual(params["system"], "Be helpful.")
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Hello"}])
 
-    def test_extract_developer_not_extracted(self):
-        """Developer message is not extracted by _extract_initial_system."""
-        messages = [
-            {"role": "developer", "content": "Context."},
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+    async def test_extract_developer_not_extracted(self):
+        """Developer message is not extracted; it is sent as user content."""
+        params = await self._anthropic(
+            [
+                {"role": "developer", "content": "Context."},
+                {"role": "user", "content": "Hello"},
+            ]
+        )
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 2)  # not popped
-        self.assertEqual(messages[0]["role"], "developer")  # unchanged
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"][0]["role"], "user")
+        self.assertEqual(params["messages"][0]["content"][0]["text"], "Context.")
 
-    def test_developer_with_system_instruction_not_extracted(self):
-        """Developer message with system_instruction is not handled by _extract_initial_system."""
-        messages = [
-            {"role": "developer", "content": "Context."},
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction="Be helpful.")
+    async def test_developer_with_system_instruction_not_extracted(self):
+        """Developer message with system_instruction stays in the messages."""
+        params = await self._anthropic(
+            [
+                {"role": "developer", "content": "Context."},
+                {"role": "user", "content": "Hello"},
+            ],
+            system_instruction="Be helpful.",
+        )
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 2)  # not popped
-        self.assertEqual(messages[0]["role"], "developer")  # unchanged by helper
+        self.assertEqual(params["system"], "Be helpful.")
+        self.assertEqual(params["messages"][0]["content"][0]["text"], "Context.")
 
-    def test_single_system_message_becomes_user(self):
+    async def test_single_system_message_becomes_user(self):
         """Single system message is converted to user instead of extracting (empty prevention)."""
-        messages = [
-            {"role": "system", "content": "Be helpful."},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+        params = await self._anthropic([{"role": "system", "content": "Be helpful."}])
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 1)  # not popped
-        self.assertEqual(messages[0]["role"], "user")
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Be helpful."}])
 
-    def test_single_system_message_with_system_instruction_warns(self):
+    async def test_single_system_message_with_system_instruction_warns(self):
         """Single system message + system_instruction still warns even though content isn't extracted."""
-        messages = [
-            {"role": "system", "content": "Be helpful."},
-        ]
-
-        adapter = OpenAILLMAdapter()
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            content = adapter._extract_initial_system(messages, system_instruction="Be concise.")
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self._anthropic(
+                [{"role": "system", "content": "Be helpful."}], system_instruction="Be concise."
+            )
             mock_logger.warning.assert_called_once()
 
-        self.assertIsNone(content)
-        self.assertEqual(messages[0]["role"], "user")
+        self.assertEqual(params["system"], "Be concise.")
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Be helpful."}])
 
-    def test_non_system_message_ignored(self):
+    async def test_non_system_message_ignored(self):
         """Non-system/developer first message is ignored."""
-        messages = [
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+        params = await self._anthropic([{"role": "user", "content": "Hello"}])
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 1)
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Hello"}])
 
-    def test_empty_messages(self):
-        """Empty messages list returns None."""
-        messages = []
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+    async def test_empty_messages(self):
+        """Empty messages give no system prompt."""
+        params = await self._anthropic([])
 
-        self.assertIsNone(content)
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"], [])
 
-    def test_resolve_both_system_discard(self):
-        """Resolve with discard=True: system_instruction wins, warns."""
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            result = self.adapter._resolve_system_instruction(
-                "from context", "from settings", discard_context_system=True
+    async def test_resolve_both_system_discard(self):
+        """A separate system prompt: system_instruction wins, warns."""
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self._anthropic(
+                [
+                    {"role": "system", "content": "from context"},
+                    {"role": "user", "content": "Hello"},
+                ],
+                system_instruction="from settings",
             )
             mock_logger.warning.assert_called_once()
             self.assertIn("is not sent to the model", mock_logger.warning.call_args[0][0])
 
-        self.assertEqual(result, "from settings")
+        self.assertEqual(params["system"], "from settings")
 
-    def test_resolve_both_system_keep(self):
-        """Resolve with discard=False: warns but returns system_instruction."""
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            result = self.adapter._resolve_system_instruction(
-                "from context", "from settings", discard_context_system=False
+    async def test_resolve_both_system_keep(self):
+        """An inline system prompt: warns but keeps both, system_instruction first."""
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self._openai(
+                [
+                    {"role": "system", "content": "from context"},
+                    {"role": "user", "content": "Hello"},
+                ],
+                system_instruction="from settings",
             )
             mock_logger.warning.assert_called_once()
 
-        self.assertEqual(result, "from settings")
+        self.assertEqual(
+            params["messages"][:2],
+            [
+                {"role": "system", "content": "from settings"},
+                {"role": "system", "content": "from context"},
+            ],
+        )
 
-    def test_resolve_only_system_instruction(self):
-        """Only system_instruction: returns it, no warning."""
-        with patch("pipecat.adapters.base_llm_adapter.logger") as mock_logger:
-            result = self.adapter._resolve_system_instruction(
-                None, "from settings", discard_context_system=True
+    async def test_resolve_only_system_instruction(self):
+        """Only system_instruction: it is used, no warning."""
+        with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
+            params = await self._anthropic(
+                [{"role": "user", "content": "Hello"}], system_instruction="from settings"
             )
             mock_logger.warning.assert_not_called()
 
-        self.assertEqual(result, "from settings")
+        self.assertEqual(params["system"], "from settings")
 
-    def test_resolve_only_context_system_discard(self):
-        """Only context system (discard=True): returns it."""
-        result = self.adapter._resolve_system_instruction(
-            "from context", None, discard_context_system=True
+    async def test_resolve_only_context_system_discard(self):
+        """Only context system, sent separately: it becomes the system prompt."""
+        params = await self._anthropic(
+            [
+                {"role": "system", "content": "from context"},
+                {"role": "user", "content": "Hello"},
+            ]
         )
 
-        self.assertEqual(result, "from context")
+        self.assertEqual(params["system"], "from context")
 
-    def test_resolve_only_context_system_keep(self):
-        """Only context system (discard=False): returns None (already in messages)."""
-        result = self.adapter._resolve_system_instruction(
-            "from context", None, discard_context_system=False
+    async def test_resolve_only_context_system_keep(self):
+        """Only context system, sent inline: nothing is prepended (already in messages)."""
+        params = await self._openai(
+            [
+                {"role": "system", "content": "from context"},
+                {"role": "user", "content": "Hello"},
+            ]
         )
 
-        self.assertIsNone(result)
+        self.assertEqual(
+            params["messages"],
+            [
+                {"role": "system", "content": "from context"},
+                {"role": "user", "content": "Hello"},
+            ],
+        )
 
 
-class TestTrailingUserMessageInjection(unittest.TestCase):
+class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
     """Model gating for the no-prefill trailing-user-message injection.
 
     Claude 4.6+ models reject requests whose message list ends with an
@@ -3115,21 +4137,57 @@ class TestTrailingUserMessageInjection(unittest.TestCase):
     frozen legacy set that still supports prefill.
     """
 
-    def _anthropic(self, **settings):
+    def _context(self):
+        """A context ending with an assistant message."""
+        return LLMContext(
+            messages=[
+                {"role": "user", "content": "Hold on a second."},
+                {"role": "assistant", "content": "◐"},
+            ]
+        )
+
+    async def _anthropic_request(self, context=None, *, service_class=None, **settings) -> list:
+        """The messages an Anthropic service sends for `context`, by default `_context()`."""
         from pipecat.services.anthropic.llm import AnthropicLLMService
 
-        return AnthropicLLMService(
-            api_key="test-key", settings=AnthropicLLMService.Settings(**settings)
+        service_class = service_class or AnthropicLLMService
+        client = AsyncMock()
+        client.beta.messages.create.return_value = MagicMock(content=[])
+        service = service_class(
+            api_key="test-key", client=client, settings=service_class.Settings(**settings)
         )
+        await service.run_inference(context or self._context())
+        return client.beta.messages.create.call_args.kwargs["messages"]
 
-    def _bedrock(self, **settings):
+    async def _bedrock_request(self, **settings) -> list:
+        """The messages a Bedrock service sends for `_context()`."""
         from pipecat.services.aws.llm import AWSBedrockLLMService
 
-        return AWSBedrockLLMService(
-            aws_region="us-east-1", settings=AWSBedrockLLMService.Settings(**settings)
-        )
+        client = AsyncMock()
+        client.converse.return_value = {"output": {"message": {"content": []}}}
+        session = MagicMock()
+        session.create_client.return_value.__aenter__.return_value = client
+        with patch("aiobotocore.session.get_session", return_value=session):
+            service = AWSBedrockLLMService(
+                aws_region="us-east-1", settings=AWSBedrockLLMService.Settings(**settings)
+            )
+        await service.run_inference(self._context())
+        return client.converse.call_args.kwargs["messages"]
 
-    def test_anthropic_no_prefill_models_inject(self):
+    async def _google_request(self, context=None, **settings) -> list:
+        """The contents a Google service sends for `context`, by default `_context()`."""
+        from pipecat.services.google.llm import GoogleLLMService
+
+        client = AsyncMock()
+        client.aio.models.generate_content.return_value = MagicMock(candidates=[])
+        with patch("google.genai.Client", return_value=client):
+            service = GoogleLLMService(
+                api_key="test-key", settings=GoogleLLMService.Settings(**settings)
+            )
+        await service.run_inference(context or self._context())
+        return client.aio.models.generate_content.call_args.kwargs["contents"]
+
+    async def test_anthropic_no_prefill_models_inject(self):
         """Models without prefill support — including unknown future ones — inject."""
         for model in (
             "claude-sonnet-4-6",
@@ -3137,10 +4195,10 @@ class TestTrailingUserMessageInjection(unittest.TestCase):
             "claude-opus-4-8",
             "claude-sonnet-5",  # hypothetical future model: must default to inject
         ):
-            service = self._anthropic(model=model)
-            self.assertTrue(service._should_inject_trailing_user_message(), model)
+            messages = await self._anthropic_request(model=model)
+            self.assertEqual(messages[-1]["role"], "user", model)
 
-    def test_anthropic_legacy_prefill_models_do_not_inject(self):
+    async def test_anthropic_legacy_prefill_models_do_not_inject(self):
         """Models known to support prefill are left untouched."""
         for model in (
             "claude-haiku-4-5-20251001",
@@ -3148,51 +4206,38 @@ class TestTrailingUserMessageInjection(unittest.TestCase):
             "claude-opus-4-1",
             "claude-3-7-sonnet-latest",
         ):
-            service = self._anthropic(model=model)
-            self.assertFalse(service._should_inject_trailing_user_message(), model)
+            messages = await self._anthropic_request(model=model)
+            self.assertEqual(messages[-1]["role"], "assistant", model)
 
-    def test_prefill_patterns_overridable_by_subclass(self):
+    async def test_prefill_patterns_overridable_by_subclass(self):
         """Deployments with exotic model naming can override the pattern set."""
         from pipecat.services.anthropic.llm import AnthropicLLMService
 
         class CustomService(AnthropicLLMService):
             _PREFILL_SUPPORTED_PATTERNS = ("my-claude-proxy",)
 
-        service = CustomService(
-            api_key="test-key", settings=CustomService.Settings(model="my-claude-proxy-v2")
+        messages = await self._anthropic_request(
+            service_class=CustomService, model="my-claude-proxy-v2"
         )
-        self.assertFalse(service._should_inject_trailing_user_message())
+        self.assertEqual(messages[-1]["role"], "assistant")
 
-    def test_anthropic_invocation_params_append_trailing_user(self):
+    async def test_anthropic_invocation_params_append_trailing_user(self):
         """A trailing assistant message gets a user message appended, request-only."""
-        service = self._anthropic(model="claude-sonnet-4-6")
-        context = LLMContext(
-            messages=[
-                {"role": "user", "content": "Hold on a second."},
-                {"role": "assistant", "content": "◐"},
-            ]
-        )
-        params = service._get_llm_invocation_params(context)
+        context = self._context()
+        messages = await self._anthropic_request(context, model="claude-sonnet-4-6")
 
-        self.assertEqual(params["messages"][-1]["role"], "user")
-        self.assertEqual(params["messages"][-1]["content"], [{"type": "text", "text": "."}])
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertEqual(messages[-1]["content"], [{"type": "text", "text": "."}])
         # The stored context is never mutated — the fix applies to the request only.
         self.assertEqual(context.messages[-1]["role"], "assistant")
 
-    def test_anthropic_invocation_params_untouched_when_prefill_supported(self):
+    async def test_anthropic_invocation_params_untouched_when_prefill_supported(self):
         """Legacy prefill-supporting models keep the trailing assistant message."""
-        service = self._anthropic(model="claude-haiku-4-5")
-        context = LLMContext(
-            messages=[
-                {"role": "user", "content": "Hold on a second."},
-                {"role": "assistant", "content": "◐"},
-            ]
-        )
-        params = service._get_llm_invocation_params(context)
+        messages = await self._anthropic_request(model="claude-haiku-4-5")
 
-        self.assertEqual(params["messages"][-1]["role"], "assistant")
+        self.assertEqual(messages[-1]["role"], "assistant")
 
-    def test_bedrock_gate_by_model(self):
+    async def test_bedrock_gate_by_model(self):
         """Bedrock IDs match by substring; non-Claude models never inject."""
         cases = {
             "us.anthropic.claude-sonnet-4-6-v1:0": True,
@@ -3202,68 +4247,108 @@ class TestTrailingUserMessageInjection(unittest.TestCase):
             "amazon.nova-pro-v1:0": False,
         }
         for model, expected in cases.items():
-            service = self._bedrock(model=model)
-            self.assertEqual(service._should_inject_trailing_user_message(), expected, model)
+            messages = await self._bedrock_request(model=model)
+            self.assertEqual(messages[-1]["role"] == "user", expected, model)
+
+    async def test_google_gate_by_model(self):
+        """Gemini models not known to continue a trailing model turn, including future ones, inject."""
+        cases = {
+            "gemini-3.6-flash": True,
+            "gemini-3.8-flash": True,
+            "gemini-3.5-flash-lite": True,
+            "gemini-flash-latest": True,
+            "gemini-flash-lite-latest": True,
+            "gemini-4-pro": True,  # hypothetical future model: must default to inject
+            "gemini-2.0-flash": False,
+            "gemini-2.5-flash": True,  # rerouted to gemini-3.5-flash-lite
+            "gemini-2.5-flash-lite": False,
+            "gemini-2.5-pro": True,  # rerouted to gemini-3.8-flash
+            "models/gemini-2.5-pro": True,
+            "gemini-3-flash-preview": False,
+            "models/gemini-3-flash-preview": False,
+            "gemini-3.1-pro-preview": False,
+            "gemini-3.5-flash": True,
+            "gemini-pro-latest": False,
+        }
+        for model, expected in cases.items():
+            contents = await self._google_request(model=model)
+            self.assertEqual(contents[-1].role == "user", expected, model)
+
+    async def test_google_stream_params_append_trailing_user(self):
+        """A trailing model turn gets a user turn appended, request-only."""
+        context = self._context()
+        contents = await self._google_request(context, model="gemini-3.6-flash")
+
+        self.assertEqual(contents[-1].role, "user")
+        self.assertEqual(contents[-1].parts[0].text, ".")
+        self.assertEqual(context.messages[-1]["role"], "assistant")
 
 
-class TestContextSystemMessageDeprecation(unittest.TestCase):
+def _context_with_system_message():
+    return LLMContext(
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hello"},
+        ]
+    )
+
+
+async def _invoke_with_context_system_message(adapter, system_instruction):
+    if isinstance(adapter, OpenAILLMAdapter):
+        return await adapter.get_llm_invocation_params(
+            _context_with_system_message(),
+            system_instruction=system_instruction,
+            convert_developer_to_user=False,
+        )
+    if isinstance(adapter, AnthropicLLMAdapter):
+        return await adapter.get_llm_invocation_params(
+            _context_with_system_message(),
+            system_instruction=system_instruction,
+            enable_prompt_caching=False,
+        )
+    return await adapter.get_llm_invocation_params(
+        _context_with_system_message(), system_instruction=system_instruction
+    )
+
+
+# Every adapter warns from the same line, so each runs as its own test, which
+# starts from an empty record of warned sites.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_instruction", [None, "Be concise."])
+@pytest.mark.parametrize(
+    "adapter_class",
+    [
+        OpenAILLMAdapter,
+        OpenAIResponsesLLMAdapter,
+        AnthropicLLMAdapter,
+        GeminiLLMAdapter,
+        GeminiLiveLLMAdapter,
+        AWSBedrockLLMAdapter,
+        AWSNovaSonicLLMAdapter,
+        OpenAIRealtimeLLMAdapter,
+        GrokRealtimeLLMAdapter,
+    ],
+)
+async def test_every_adapter_warns_about_a_context_system_message(
+    adapter_class, system_instruction
+):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await _invoke_with_context_system_message(adapter_class(), system_instruction)
+    messages = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert messages, "expected a DeprecationWarning"
+    assert "system_instruction" in messages[0]
+
+
+class TestContextSystemMessageDeprecation(unittest.IsolatedAsyncioTestCase):
     """Every adapter warns when the system prompt is carried in the context."""
 
-    def _context(self):
-        return LLMContext(
-            messages=[
-                {"role": "system", "content": "You are helpful."},
-                {"role": "user", "content": "Hello"},
-            ]
-        )
-
-    def _invoke(self, adapter, system_instruction):
-        if isinstance(adapter, OpenAILLMAdapter):
-            return adapter.get_llm_invocation_params(
-                self._context(),
-                system_instruction=system_instruction,
-                convert_developer_to_user=False,
-            )
-        if isinstance(adapter, AnthropicLLMAdapter):
-            return adapter.get_llm_invocation_params(
-                self._context(),
-                system_instruction=system_instruction,
-                enable_prompt_caching=False,
-            )
-        return adapter.get_llm_invocation_params(
-            self._context(), system_instruction=system_instruction
-        )
-
-    def test_every_adapter_warns_with_or_without_system_instruction(self):
-        adapters = [
-            OpenAILLMAdapter,
-            OpenAIResponsesLLMAdapter,
-            AnthropicLLMAdapter,
-            GeminiLLMAdapter,
-            GeminiLiveLLMAdapter,
-            AWSBedrockLLMAdapter,
-            AWSNovaSonicLLMAdapter,
-            OpenAIRealtimeLLMAdapter,
-            GrokRealtimeLLMAdapter,
-        ]
-        for cls in adapters:
-            for system_instruction in (None, "Be concise."):
-                with self.subTest(adapter=cls.__name__, system_instruction=system_instruction):
-                    with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always")
-                        self._invoke(cls(), system_instruction)
-                    messages = [
-                        str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)
-                    ]
-                    self.assertTrue(messages, "expected a DeprecationWarning")
-                    self.assertIn("system_instruction", messages[0])
-
-    def test_warns_once_per_adapter(self):
+    async def test_warns_once_per_adapter(self):
         adapter = OpenAILLMAdapter()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            self._invoke(adapter, None)
-            self._invoke(adapter, None)
+            await _invoke_with_context_system_message(adapter, None)
+            await _invoke_with_context_system_message(adapter, None)
         deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
         self.assertEqual(len(deprecations), 1)
 
@@ -3275,13 +4360,14 @@ class TestContextSystemMessageDeprecation(unittest.TestCase):
         an interpreter whose filters ignore the category.
         """
         script = (
-            "from pipecat.adapters.services.open_ai_adapter import OpenAILLMAdapter\n"
+            "import asyncio\n"
+            "from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMAdapter\n"
             "from pipecat.processors.aggregators.llm_context import LLMContext\n"
             "ctx = LLMContext(messages=["
             "{'role': 'system', 'content': 'Be helpful.'},"
             "{'role': 'user', 'content': 'hi'}])\n"
-            "OpenAILLMAdapter().get_llm_invocation_params("
-            "ctx, system_instruction=None, convert_developer_to_user=False)\n"
+            "asyncio.run(OpenAILLMAdapter().get_llm_invocation_params("
+            "ctx, system_instruction=None, convert_developer_to_user=False))\n"
         )
         result = subprocess.run(
             [sys.executable, "-W", "ignore::DeprecationWarning", "-c", script],
@@ -3291,14 +4377,41 @@ class TestContextSystemMessageDeprecation(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("is deprecated since 1.9.0", result.stderr)
 
-    def test_no_warning_without_a_context_system_message(self):
+    async def test_no_warning_without_a_context_system_message(self):
         context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            OpenAILLMAdapter().get_llm_invocation_params(
+            await OpenAILLMAdapter().get_llm_invocation_params(
                 context, system_instruction="Be concise.", convert_developer_to_user=False
             )
         self.assertFalse([w for w in caught if issubclass(w.category, DeprecationWarning)])
+
+
+class TestSyncGetLLMInvocationParamsOverride(unittest.TestCase):
+    def test_sync_override_warns_at_class_definition(self):
+        """The warning survives the default DeprecationWarning filter and names the subclass's file."""
+        with warnings.catch_warnings(record=True) as caught:
+            # Python's default filter for a module other than __main__.
+            warnings.simplefilter("ignore", DeprecationWarning)
+
+            class SyncAdapter(OpenAILLMAdapter):
+                def get_llm_invocation_params(self, context, **kwargs):  # type: ignore[override]
+                    return {}
+
+        self.assertEqual(len(caught), 1)
+        self.assertIs(caught[0].category, DeprecationWarning)
+        self.assertIn("SyncAdapter", str(caught[0].message))
+        self.assertEqual(caught[0].filename, __file__)
+
+    def test_async_override_does_not_warn(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+
+            class AsyncAdapter(OpenAILLMAdapter):
+                async def get_llm_invocation_params(self, context, **kwargs):  # type: ignore[override]
+                    return await super().get_llm_invocation_params(context, **kwargs)
+
+        self.assertEqual(caught, [])
 
 
 if __name__ == "__main__":

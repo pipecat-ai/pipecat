@@ -13,18 +13,30 @@ reply across its segments, the any-order matching of a turn's function calls,
 and the inverted ``absent:`` check.
 """
 
+import json
+import re
 import time
 
 from loguru import logger
 
-from pipecat.evals.events import EvalEventStream
-from pipecat.evals.judge import EvalJudge
+from pipecat.evals.events import EvalBotEndedError, EvalEventStream
+from pipecat.evals.judge import EvalJudge, JudgeVerdict
 from pipecat.evals.results import EvalAssertionFailure, EvalTrace
 from pipecat.evals.script import FUNCTION_CALL_EVENTS, EvalExpectation
 
 # How long a judge's "no" waits for more of the reply once the bot has stopped
 # speaking: the transcription of its last sentence lands after the stop.
 JUDGE_NO_GRACE_S = 2.0
+
+
+def _call_matches(event: dict, name: str | None, args: dict | None) -> bool:
+    """Whether a call event is the one a ``calls:`` entry names, with the arguments it gives."""
+    if name is not None and event.get("name") != name:
+        return False
+    if args is None:
+        return True
+    actual = event.get("args") or {}
+    return all(actual.get(k) == v for k, v in args.items())
 
 
 class ExpectationMatcher:
@@ -49,17 +61,17 @@ class ExpectationMatcher:
         self._stream = stream
         self._judge = judge
         self._trace = trace
-        # function_call events popped while matching another expectation, held so
-        # the turn's calls can be matched by name in any order (reset per turn).
-        self._pending_function_calls: list[dict] = []
         # Text content of the most recently matched event (the bot's response, or
         # a user transcript), surfaced to verbose progress. Empty for events with
         # no text (llm_started, function_call, speaking events).
         self.last_match_text: str = ""
+        # When the most recent expectation matched, so an absence check can tell
+        # a reply that began after it from the rest of the one it matched.
+        self._last_match_at: float = 0.0
 
     def reset_turn(self) -> None:
-        """Forget the previous turn's unclaimed function calls."""
-        self._pending_function_calls = []
+        """Forget the previous turn's events."""
+        self._stream.begin_turn()
 
     async def match(
         self,
@@ -88,36 +100,69 @@ class ExpectationMatcher:
             TimeoutError: When no matching event arrives at all (so the caller
                 can report "no matching event arrived"). A response that arrives
                 but never satisfies the content check returns a failure instead.
+            EvalBotEndedError: When the bot ends the call before the expectation
+                is met. An ``absent:`` expectation is met instead, since the
+                event can no longer arrive.
         """
         deadline = anchor + (budget_ms / 1000.0)
         self.last_match_text = ""
 
         if expectation.absent:
             return await self._match_absent(expectation, deadline, budget_ms, turn_idx, exp_idx)
+        # Where in the turn the expectation looks for its event from: only what
+        # arrives from here on, or back from the start of the turn.
+        since = 0 if expectation.check_from == "turn_start" else self._stream.turn_position
         if expectation.aggregates:
             return await self._match_aggregating(
-                expectation, deadline, budget_ms, turn_idx, exp_idx
+                expectation, deadline, budget_ms, turn_idx, exp_idx, since
             )
         if expectation.event in FUNCTION_CALL_EVENTS:
             # A call expectation holds the set of calls the turn should make; it
             # completes only when all are found, in any order (a response
             # arriving doesn't short-circuit it).
-            return await self._match_function_calls(expectation, deadline, turn_idx, exp_idx)
-        return await self._match_one(expectation, deadline, turn_idx, exp_idx)
+            return await self._match_function_calls(expectation, deadline, turn_idx, exp_idx, since)
+        if expectation.event == "metrics":
+            return await self._match_metrics(expectation, deadline, since)
+        return await self._match_one(expectation, deadline, turn_idx, exp_idx, since)
 
     async def _match_one(
-        self, expectation: EvalExpectation, deadline: float, turn_idx: int, exp_idx: int
+        self, expectation: EvalExpectation, deadline: float, turn_idx: int, exp_idx: int, since: int
     ) -> EvalAssertionFailure | None:
         """Match a single event and check its payload and judge assertion."""
         self._trace.log(f"match: waiting for {expectation.event!r}")
-        event = await self._stream.next_event(expectation.event, deadline)
+        event = await self._stream.next_event(expectation.event, deadline, since=since)
         payload_failure = self._check_payload(event, expectation, turn_idx, exp_idx)
         if payload_failure:
             return payload_failure
         judge_failure = await self._check_judge(event, expectation, turn_idx, exp_idx)
         if judge_failure is None:
             self.last_match_text = self._match_summary(event)
+            self._last_match_at = time.monotonic()
         return judge_failure
+
+    async def _match_metrics(
+        self, expectation: EvalExpectation, deadline: float, since: int
+    ) -> EvalAssertionFailure | None:
+        """Match the next metrics report holding the expected kind of metric.
+
+        A report without it is passed over, as an event of another type is: a
+        bot sends several per turn, and which one comes first is not the bot's
+        behavior.
+        """
+        self._trace.log(
+            f"match: waiting for 'metrics' ({expectation.metric or 'any'}"
+            + (f" from {expectation.processor!r})" if expectation.processor else ")")
+        )
+
+        def wanted(event: dict) -> dict[str, list]:
+            return matching_metrics(event, expectation.metric, expectation.processor)
+
+        event = await self._stream.next_event(
+            "metrics", deadline, since=since, accept=lambda event: bool(wanted(event))
+        )
+        self.last_match_text = json.dumps(wanted(event), separators=(",", ":"))
+        self._last_match_at = time.monotonic()
+        return None
 
     async def _match_aggregating(
         self,
@@ -126,6 +171,7 @@ class ExpectationMatcher:
         budget_ms: int,
         turn_idx: int,
         exp_idx: int,
+        since: int,
     ) -> EvalAssertionFailure | None:
         """Accumulate reply segments until the content check passes or fails."""
         if expectation.eval is not None and self._judge is None:
@@ -155,7 +201,7 @@ class ExpectationMatcher:
                 event, pending = pending, None
             else:
                 try:
-                    event = await self._stream.next_event(expectation.event, deadline)
+                    event = await self._stream.next_event(expectation.event, deadline, since=since)
                 except TimeoutError:
                     if not seen_any:
                         raise  # no response at all: the caller reports the missing event
@@ -164,6 +210,9 @@ class ExpectationMatcher:
             seen_any = True
             delta = self._event_text(event)
             aggregate += delta
+            excluded = self._text_excluded(aggregate, expectation, turn_idx, exp_idx)
+            if excluded is not None:
+                return excluded
             # Feed each segment to the judge as its own assistant message, so it
             # judges the bot's reply in the conversation's context (the cumulative
             # `aggregate` is kept only for text_contains and the match summary).
@@ -171,15 +220,21 @@ class ExpectationMatcher:
                 self._judge.add_assistant_message(delta)
             status, reason = await self._evaluate_aggregate(aggregate, expectation)
             self._trace.log(f"eval: {status} (aggregate={aggregate.strip()!r}) {reason}")
+            if status == "no_verdict":
+                return self._failure(expectation, turn_idx, exp_idx, reason, "judge_no_verdict")
             if status == "pass":
+                unmatched = self._text_unmatched(aggregate, expectation, turn_idx, exp_idx)
+                if unmatched is not None:
+                    return unmatched
                 self.last_match_text = aggregate
+                self._last_match_at = time.monotonic()
                 return None
             if status == "fail":
                 # Only the judge can affirmatively fail an aggregate, and only
                 # once the reply is complete: a "no" on a reply still being
                 # spoken, or whose last sentence is still being transcribed, is
                 # a "continue" that the next segment may turn into a "yes".
-                pending = await self._rest_of_reply(expectation.event, deadline)
+                pending = await self._rest_of_reply(expectation.event, deadline, since)
                 if pending is None:
                     return self._failure(expectation, turn_idx, exp_idx, reason, "judge_no")
                 self._trace.log("eval: no, but the reply goes on: judging the rest")
@@ -188,7 +243,7 @@ class ExpectationMatcher:
             aggregate += " "
             last_reason = reason
 
-    async def _rest_of_reply(self, event_type: str, deadline: float) -> dict | None:
+    async def _rest_of_reply(self, event_type: str, deadline: float, since: int) -> dict | None:
         """The next segment of a reply the judge rejected, or ``None`` when the reply is over.
 
         While the bot is speaking the next segment is awaited within the turn's
@@ -200,8 +255,8 @@ class ExpectationMatcher:
         else:
             until = min(deadline, time.monotonic() + JUDGE_NO_GRACE_S)
         try:
-            return await self._stream.next_event(event_type, until)
-        except TimeoutError:
+            return await self._stream.next_event(event_type, until, since=since)
+        except (TimeoutError, EvalBotEndedError):
             return None
 
     def _unsatisfied(
@@ -234,14 +289,31 @@ class ExpectationMatcher:
         turn_idx: int,
         exp_idx: int,
     ) -> EvalAssertionFailure | None:
-        """Pass when no event of this type arrives before the deadline; an arriving one fails at once, with its content."""
+        """Pass when no event of this type arrives before the deadline; an arriving one fails at once, with its content.
+
+        A reply reaches the stream in segments, one per pause in the bot's
+        speech, so a ``response`` that continues the reply an earlier
+        expectation matched is not a new one: only a response the bot began
+        after that match counts.
+        """
         self._trace.log(f"match: expecting NO {expectation.event!r} for {budget_ms}ms")
-        try:
-            event = await self._stream.next_event(expectation.event, deadline)
-        except TimeoutError:
-            # The quiet window held: absence confirmed.
-            self.last_match_text = f"no {expectation.event!r} for {budget_ms}ms"
-            return None
+        while True:
+            try:
+                event = await self._stream.next_event(expectation.event, deadline)
+            except TimeoutError:
+                # The quiet window held: absence confirmed.
+                self.last_match_text = f"no {expectation.event!r} for {budget_ms}ms"
+                return None
+            except EvalBotEndedError:
+                self.last_match_text = f"no {expectation.event!r} before the bot ended the call"
+                return None
+            if expectation.event == "response" and not self._reply_began_after_last_match():
+                self._trace.log(
+                    f"absent: the matched reply goes on, not a new one: "
+                    f"{self._match_summary(event)!r}"
+                )
+                continue
+            break
         return self._failure(
             expectation,
             turn_idx,
@@ -251,27 +323,55 @@ class ExpectationMatcher:
             "unexpected_event",
         )
 
+    def _reply_began_after_last_match(self) -> bool:
+        """Whether the bot started a reply since the most recent match, by its LLM or its speech."""
+        times = self._stream.latest_event_times
+        began = max(times.get("llm_started", 0.0), times.get("bot_started_speaking", 0.0))
+        return began > self._last_match_at
+
     async def _match_function_calls(
         self,
         expectation: EvalExpectation,
         deadline: float,
         turn_idx: int,
         exp_idx: int,
+        since: int,
     ) -> EvalAssertionFailure | None:
-        """Match every call in the expectation, in any order, within the budget; else a failure naming the call that was missing or whose args did not match."""
+        """Match every call in the expectation, in any order, within the budget; else a failure naming the call that was missing or whose args did not match.
+
+        The calls are looked for from ``since`` on, so they may arrive in any
+        order, and a call the LLM corrects and repeats still satisfies it.
+
+        With ``eval:``, each matched call is also put to the judge, and the
+        first one it rejects fails the expectation.
+        """
+        if expectation.eval is not None and self._judge is None:
+            return self._failure(
+                expectation,
+                turn_idx,
+                exp_idx,
+                "scenario uses 'eval:' but no judge could be built",
+                "no_judge",
+            )
+
         matched: list[str] = []
         for spec in expectation.calls or []:
             want = spec.args or None
             self._trace.log(f"match: waiting for {expectation.event!r} ({spec.signature})")
             try:
-                event = await self._next_function_call(spec.name, deadline, want, expectation.event)
+                event = await self._stream.next_event(
+                    expectation.event,
+                    deadline,
+                    since=since,
+                    accept=lambda ev, name=spec.name, args=want: _call_matches(ev, name, args),
+                )
             except TimeoutError:
                 # A call of the right name with the wrong arguments is a different
                 # failure from the call never being made, and the bot's arguments
                 # are what the reader needs to see.
                 near = [
                     ev.get("args")
-                    for ev in self._pending_function_calls
+                    for ev in self._stream.unclaimed_since(since)
                     if ev.get("type") == expectation.event
                     and (spec.name is None or ev.get("name") == spec.name)
                 ]
@@ -292,53 +392,55 @@ class ExpectationMatcher:
                     f"function call {missing!r} not seen (matched: {seen})",
                     "missing_function_call",
                 )
+            judge_failure = await self._check_call_judge(event, expectation, turn_idx, exp_idx)
+            if judge_failure:
+                return judge_failure
             matched.append(str(event.get("name")))
 
         self.last_match_text = ", ".join(matched) or "function call"
+        self._last_match_at = time.monotonic()
         return None
 
-    async def _next_function_call(
+    async def _check_call_judge(
         self,
-        name: str | None,
-        deadline: float,
-        args: dict | None = None,
-        event_type: str = "function_call",
-    ) -> dict:
-        """The next call event matching ``name`` (``None`` for any) and ``args``.
+        event: dict,
+        expectation: EvalExpectation,
+        turn_idx: int,
+        exp_idx: int,
+    ) -> EvalAssertionFailure | None:
+        """Put a matched call to the judge if ``eval:`` was set on the expectation.
 
-        Calls seen but not yet claimed are buffered, so a turn's calls can arrive
-        in any order and a call the LLM corrects and repeats still satisfies it.
-        Raises TimeoutError at ``deadline``.
+        The judge is asked about the call by name and arguments, in the light
+        of the spoken conversation so far. A call is not a partial reply, so a
+        ``continue`` fails it like a ``no``.
         """
-
-        def matches(ev: dict) -> bool:
-            if ev.get("type") != event_type:
-                return False
-            if name is not None and ev.get("name") != name:
-                return False
-            if args is None:
-                return True
-            actual = ev.get("args") or {}
-            return all(actual.get(k) == v for k, v in args.items())
-
-        for i, ev in enumerate(self._pending_function_calls):
-            if matches(ev):
-                return self._pending_function_calls.pop(i)
-
-        while True:
-            event = await self._stream.next_any(deadline)
-            if event.get("type") not in FUNCTION_CALL_EVENTS:
-                continue
-            if matches(event):
-                return event
-            self._pending_function_calls.append(event)
+        if expectation.eval is None:
+            return None
+        # _match_function_calls fails before matching when there is no judge.
+        assert self._judge is not None
+        name = str(event.get("name") or "?")
+        args = event.get("args") or {}
+        with logger.contextualize(eval_pipeline="judge"):
+            verdict = await self._judge.evaluate_call(name, args, expectation.eval)
+        self._trace.log(f"eval: {verdict.verdict} ({self._match_summary(event)}) {verdict.reason}")
+        if verdict.passed:
+            return None
+        return self._failure(
+            expectation,
+            turn_idx,
+            exp_idx,
+            f"eval {expectation.eval!r} on {self._match_summary(event)}: "
+            f"judge said {verdict.verdict} — {verdict.reason}",
+            _judge_failure_kind(verdict),
+        )
 
     async def _evaluate_aggregate(
         self, aggregate: str, expectation: EvalExpectation
     ) -> tuple[str, str]:
         """Check the accumulated reply text: ``pass``, ``fail``, or ``continue`` for more text.
 
-        A missing substring is ``continue``; only the judge can ``fail``.
+        A missing substring is ``continue``; only the judge can ``fail``, and a
+        failed judge call is ``no_verdict``.
         """
         if expectation.text_contains is not None and not self._text_contains(
             aggregate, expectation.text_contains
@@ -353,7 +455,11 @@ class ExpectationMatcher:
             with logger.contextualize(eval_pipeline="judge"):
                 # The reply segments were added to the judge's conversation in the
                 # aggregation loop; the judge evaluates that context, not `aggregate`.
-                verdict = await self._judge.evaluate(expectation.eval)
+                verdict = await self._judge.evaluate(
+                    expectation.eval, allow_continue=expectation.allow_continue
+                )
+            if verdict.verdict == "none":
+                return ("no_verdict", f"judge said none: {verdict.reason}")
             if verdict.verdict == "no":
                 return ("fail", f"judge said no: {verdict.reason}")
             if verdict.verdict == "continue":
@@ -379,6 +485,68 @@ class ExpectationMatcher:
                     exp_idx,
                     f"text {content!r} does not contain {expectation.text_contains!r}",
                     "text_mismatch",
+                )
+        excluded = self._text_excluded(self._event_text(event), expectation, turn_idx, exp_idx)
+        if excluded is not None:
+            return excluded
+        unmatched = self._text_unmatched(self._event_text(event), expectation, turn_idx, exp_idx)
+        if unmatched is not None:
+            return unmatched
+        if expectation.marker is not None:
+            kind = event.get("kind")
+            wanted = (
+                ("short", "long") if expectation.marker == "incomplete" else (expectation.marker,)
+            )
+            if kind not in wanted:
+                return self._failure(
+                    expectation,
+                    turn_idx,
+                    exp_idx,
+                    f"marker {self._event_text(event)!r} is {kind or 'of no known kind'}, "
+                    f"expected {expectation.marker}",
+                    "marker_mismatch",
+                )
+        problem = self._check_marker_format(event, expectation)
+        if problem is not None:
+            return self._failure(expectation, turn_idx, exp_idx, problem, "marker_format")
+        return None
+
+    def _check_marker_format(self, event: dict, expectation: EvalExpectation) -> str | None:
+        """What is wrong with the shape of the response's raw text, if anything.
+
+        The checks read the raw text the marker event carries against every
+        marker the bot recognizes, so they see what the LLM wrote before the
+        bot held any of it back.
+        """
+        if (
+            expectation.marker_first is None
+            and expectation.markers is None
+            and expectation.text_after is None
+        ):
+            return None
+        raw: str = event.get("raw") or ""
+        known: list[str] = event.get("markers") or []
+        found = sorted((raw.find(m), m) for m in known if m in raw)
+        count = sum(raw.count(m) for m in known)
+        first_at, first = found[0] if found else (-1, None)
+        excerpt = repr(raw[:80])
+        if expectation.markers is not None and count != expectation.markers:
+            return f"raw text holds {count} marker(s), expected {expectation.markers}: {excerpt}"
+        if expectation.marker_first is not None:
+            is_first = first is not None and not raw[:first_at].strip()
+            if is_first != expectation.marker_first:
+                return (
+                    f"raw text {'starts' if is_first else 'does not start'} with a marker, "
+                    f"expected it {'to' if expectation.marker_first else 'not to'}: {excerpt}"
+                )
+        if expectation.text_after is not None:
+            if first is None:
+                return f"raw text holds no marker to check text after: {excerpt}"
+            has_after = bool(raw[first_at + len(first) :].strip())
+            if has_after != expectation.text_after:
+                return (
+                    f"raw text has {'text' if has_after else 'nothing'} after the marker, "
+                    f"expected {'text' if expectation.text_after else 'nothing'}: {excerpt}"
                 )
         return None
 
@@ -413,14 +581,17 @@ class ExpectationMatcher:
             )
 
         self._judge.add_assistant_message(content)
-        verdict = await self._judge.evaluate(expectation.eval)
+        verdict = await self._judge.evaluate(
+            expectation.eval, allow_continue=expectation.allow_continue
+        )
         if not verdict.passed:
             return self._failure(
                 expectation,
                 turn_idx,
                 exp_idx,
-                f"eval {expectation.eval!r}: judge said no — {verdict.reason}",
-                "judge_no",
+                f"eval {expectation.eval!r}: judge said "
+                f"{'none' if verdict.verdict == 'none' else 'no'} — {verdict.reason}",
+                _judge_failure_kind(verdict),
             )
 
         return None
@@ -443,6 +614,75 @@ class ExpectationMatcher:
         """The text an event carries: reply events use ``text``, ``user_transcription`` ``transcript``."""
         return event.get("text") or event.get("transcript") or ""
 
+    def _text_excluded(
+        self, content: str, expectation: EvalExpectation, turn_idx: int, exp_idx: int
+    ) -> EvalAssertionFailure | None:
+        """The failure for ``text_excludes`` when ``content`` holds it, else ``None``."""
+        if expectation.text_excludes is None or not self._text_contains(
+            content, expectation.text_excludes
+        ):
+            return None
+        return self._failure(
+            expectation,
+            turn_idx,
+            exp_idx,
+            f"text {content.strip()!r} contains {expectation.text_excludes!r}",
+            "text_present",
+        )
+
+    def _text_unmatched(
+        self, content: str, expectation: EvalExpectation, turn_idx: int, exp_idx: int
+    ) -> EvalAssertionFailure | None:
+        """The failure for the first ``text_matches`` pattern ``content`` misses, else ``None``."""
+        for pattern in expectation.text_matches or []:
+            if not re.search(pattern, content):
+                return self._failure(
+                    expectation,
+                    turn_idx,
+                    exp_idx,
+                    f"text {content.strip()[:200]!r} does not match {pattern!r}",
+                    "text_unmatched",
+                )
+        return None
+
     def _text_contains(self, content: str, needle: str) -> bool:
         """Whether ``needle`` occurs in ``content``, ignoring spacing."""
         return " ".join(needle.split()) in " ".join(content.split())
+
+
+def matching_metrics(
+    event: dict, metric: str | None = None, processor: str | None = None
+) -> dict[str, list]:
+    """The measurements of a ``metrics`` event that an expectation's filters take, by kind.
+
+    The zero a pipeline reports for every processor as it starts is a
+    placeholder, not a measurement, and is left out.
+
+    Args:
+        event: The ``metrics`` event.
+        metric: The kind of metric to keep, or ``None`` for every kind.
+        processor: Text the measuring processor's name must contain, or
+            ``None`` for any processor.
+
+    Returns:
+        The kept measurements under their kind; empty when none is kept.
+    """
+    kept: dict[str, list] = {}
+    for kind, entries in (event.get("data") or {}).items():
+        if metric is not None and kind != metric:
+            continue
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            value = entry.get("value")
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0:
+                continue
+            if processor is not None and processor not in str(entry.get("processor", "")):
+                continue
+            kept.setdefault(kind, []).append(entry)
+    return kept
+
+
+def _judge_failure_kind(verdict: JudgeVerdict) -> str:
+    """The kind of a check the judge didn't pass: a ``no``, or no verdict when its call failed."""
+    return "judge_no_verdict" if verdict.verdict == "none" else "judge_no"

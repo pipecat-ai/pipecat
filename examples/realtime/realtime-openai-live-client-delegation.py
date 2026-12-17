@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with client delegation to an Anthropic backend.
+"""OpenAI Live (gpt-live-1.1) with client delegation to an Anthropic backend.
 
 The live model handles the spoken conversation and hands work that needs tools
 or careful reasoning to a ``BackendLLMWorker`` running Claude, with its own
@@ -18,11 +18,10 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.observers.loggers.transcription_log_observer import TranscriptionLogObserver
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
@@ -34,9 +33,7 @@ from pipecat.runner.utils import create_transport
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.live.llm import OpenAILiveLLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.llm import BackendLLMWorker
 from pipecat.workers.runner import WorkerRunner
 
@@ -68,9 +65,8 @@ transcript. Work out what is being asked from it and answer that. The
 transcript may contain transcription errors; use the most likely intent.
 
 Use the available tools to answer questions about the weather and
-restaurants. Reply with the verified result in concise, conversational plain
-text that the assistant can say to the user — no Markdown, no raw JSON — and
-never claim an action completed without a tool result confirming it."""
+restaurants. Never claim an action completed without a tool result
+confirming it."""
 
 
 async def get_current_weather(params: FunctionCallParams, location: str, format: str):
@@ -80,6 +76,9 @@ async def get_current_weather(params: FunctionCallParams, location: str, format:
         location: The city and state, e.g. "San Francisco, CA".
         format: The temperature unit to use. Must be either "celsius" or "fahrenheit". Infer this from the user's location.
     """
+    # Uncomment to exercise longer-running backend work.
+    # import asyncio
+    # await asyncio.sleep(6)
     temperature = 75 if format == "fahrenheit" else 24
     await params.result_callback(
         {
@@ -98,28 +97,6 @@ async def get_restaurant_recommendation(params: FunctionCallParams, location: st
         location: The city and state, e.g. "San Francisco, CA".
     """
     await params.result_callback({"name": "The Golden Dragon"})
-
-
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -169,10 +146,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         observers=[TranscriptionLogObserver()],
         processor_unusable_policy=ProcessorUnusablePolicy.END,
@@ -199,7 +172,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     @backend.assistant_aggregator.event_handler("on_assistant_turn_stopped")
     async def on_backend_turn_stopped(aggregator, message: AssistantTurnStoppedMessage):
-        logger.info(f"Backend said: {message.content}")
+        logger.info(f"Backend wrote: {message.content}")
 
     @user_aggregator.event_handler("on_user_turn_message_added")
     async def on_user_turn_message_added(aggregator, message: UserTurnMessageAddedMessage):
@@ -214,7 +187,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

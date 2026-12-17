@@ -8,21 +8,24 @@
 
 A simulation describes a caller rather than a script: who they are, what
 they want, and how the outcome is judged. A persona LLM holds the
-conversation with the bot on its own. A file with a ``persona:`` is a
-simulation, and a manifest lists them under ``scenarios:`` like scripted
-ones. Example::
+conversation with the bot on its own. A scenario with a ``persona:`` is a
+simulation; it lives in a scenario file's ``scenarios:`` list
+(:mod:`pipecat.evals.scenario`) and a manifest lists the file like any other.
+Example::
 
     name: capital_curious
-    persona: |
-      A curious, polite traveler who asks one thing at a time.
-    goal: "Find out what the capital of Germany is, then say goodbye."
     judge: !include judge_text.yaml
-    success: "the bot told the caller that the capital of Germany is Berlin"
-    metrics:
-      - name: politeness
-        criterion: "the bot stayed courteous throughout"
-        min_score: 1
-    max_turns: 10
+    scenarios:
+      - name: capital_curious
+        persona: |
+          A curious, polite traveler who asks one thing at a time.
+        goal: "Find out what the capital of Germany is, then say goodbye."
+        success: "the bot told the caller that the capital of Germany is Berlin"
+        metrics:
+          - name: politeness
+            criterion: "the bot stayed courteous throughout"
+            min_score: 1
+        max_turns: 10
 
 Fields:
 
@@ -76,11 +79,18 @@ Fields:
     value from the run, no judge involved, and the metric scores 1 inside the
     range and 0 outside, which fails the run. ``turns`` is the persona's
     turns, ``duration`` the conversation's seconds from its first line to the
-    hang-up, ``words`` the longest bot reply in words, and ``latency`` the slowest
-    reply in seconds: from the persona's send to the reply's first token in
-    text mode, from the bot noticing the persona stop to its first spoken
-    sentence in audio mode, which a failure's reason spells out, since the two
-    are not comparable. The per-reply measures bound every reply.
+    hang-up, ``words`` the longest bot reply in words (each Chinese or Japanese
+    character counts as one), and ``latency`` the slowest
+    reply in seconds, each end following its own side's modality: from the
+    persona's send for text input, or the bot noticing the persona stop for
+    spoken input, to the reply's first token for a text judge, or the bot
+    starting to speak for an audio judge. A failure's reason spells out which,
+    since they are not comparable. For spoken input this leaves out the
+    bot's end-of-turn wait (its VAD ``stop_secs``, any smart-turn wait), so
+    it isn't voice-to-voice latency, which ``UserBotLatencyObserver`` reports
+    on the bot's side. A turn still unanswered when the run ends
+    by silence or its time limit counts with its wait up to the end. The
+    per-reply measures bound every reply.
     ``function_calls`` takes a ``calls:`` list instead of a range: the calls the
     bot should make, each a name or a ``name`` with ``args`` (a subset of the
     call's arguments), in any order. Every listed call must have happened and
@@ -94,7 +104,9 @@ Fields:
     (default 30 s), so a bot that never greets, or stops answering, ends the
     run as ``silence`` instead of running out the clock. A run they end has
     not succeeded. A failure of the harness's own pipeline, the persona LLM
-    first among them, ends the run at once as an error.
+    first among them, ends the run at once as an error. Waiting on the
+    persona's LLM is not a lull: a reply it hasn't finished within 60 s ends
+    the run as an error too.
 
 ``runs``
     how many times the suite runs the simulation (default 1). Every run must
@@ -102,6 +114,7 @@ Fields:
     anecdote and three are a check.
 """
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -115,11 +128,12 @@ from pipecat.evals.scenario_config import (
     _judge_segments,
     _llm_identity,
     _parse_judge_block,
+    _parse_trigger_disconnect,
     _parse_user_block,
     _user_segments,
 )
-from pipecat.evals.scenario_loader import _load_mapping
 from pipecat.evals.script import EvalFunctionCall
+from pipecat.utils.deprecation import deprecated
 
 DEFAULT_MAX_TURNS = 20
 DEFAULT_MAX_DURATION_S = 300.0
@@ -158,6 +172,77 @@ class EvalSimulationMetric:
 
 
 @dataclass
+class EvalRubric:
+    """What a conversation is judged on, without the caller a simulation plays.
+
+    It judges a conversation the harness didn't drive, such as a production
+    call recorded by
+    :class:`~pipecat.evals.conversation_observer.EvalConversationObserver`,
+    with :class:`~pipecat.evals.simulation_judge.EvalSimulationJudge`. In a
+    scenario file (:mod:`pipecat.evals.scenario`), an entry with a
+    ``success:`` and neither ``persona:`` nor ``turns:`` is a rubric. Its
+    metrics are judged ones: a measured metric needs a live run.
+
+    Parameters:
+        name: The rubric's name.
+        success: What counts as the bot having done its job, judged over the
+            whole conversation.
+        metrics: The criteria every reply is judged on.
+        judge: Judge LLM config, as a simulation's ``judge``.
+
+    Raises:
+        ValueError: If the rubric has a measured metric.
+    """
+
+    name: str
+    success: str
+    metrics: list[EvalSimulationMetric] = field(default_factory=list)
+    judge: dict = field(default_factory=lambda: dict(_DEFAULT_JUDGE))
+
+    def __post_init__(self):
+        for metric in self.metrics:
+            if metric.measure is not None:
+                raise ValueError(
+                    f"rubric {self.name!r}: metric {metric.name!r} is measured; a rubric's "
+                    "metrics are judged ('criterion:'), since a measure needs a live run"
+                )
+
+    @classmethod
+    def from_dict(cls, data: dict, *, source: str | Path = "rubric") -> "EvalRubric":
+        """Build a rubric from a mapping with a rubric entry's keys.
+
+        Args:
+            data: ``name``, ``success``, and the optional ``metrics`` and
+                ``judge`` block, each as a scenario file writes it; other keys
+                are ignored.
+            source: Where the mapping came from, for error messages.
+
+        Returns:
+            The rubric.
+
+        Raises:
+            ValueError: If a key is invalid, or ``name`` or ``success`` is missing.
+        """
+        where = Path(source)
+        name = data.get("name")
+        if not name or not isinstance(name, str):
+            raise ValueError(f"{where}: missing or invalid 'name:' field")
+        success = data.get("success")
+        if not success or not isinstance(success, str) or not success.strip():
+            raise ValueError(f"{where}: missing or invalid 'success:' field (a non-empty string)")
+        _, _, judge = _parse_judge_block(data.get("judge"), where)
+        try:
+            return cls(
+                name=name,
+                success=success.strip(),
+                metrics=_parse_metrics(data.get("metrics"), where),
+                judge=judge,
+            )
+        except ValueError as e:
+            raise ValueError(f"{where}: {e}") from e
+
+
+@dataclass
 class EvalSimulationScenario:
     """A parsed simulation file.
 
@@ -181,8 +266,13 @@ class EvalSimulationScenario:
         max_duration_s: Cap on the run's wall clock, in seconds.
         max_silence_s: Cap on a lull with no event from either side, in seconds.
         runs: How many times the suite runs the simulation; every run must pass.
-        trigger_disconnect: Whether the harness fires the bot's
+        trigger_disconnect: Whether a bot serving the server
+            :class:`~pipecat.evals.transport.EvalTransport` fires its
             ``on_client_disconnected`` handler when the connection ends.
+
+            .. deprecated:: 1.13.0
+                No replacement. A bot fires ``on_client_disconnected`` whenever
+                the harness disconnects. Will be removed in 2.0.0.
         source_path: Path the simulation was loaded from, for error messages.
     """
 
@@ -205,59 +295,80 @@ class EvalSimulationScenario:
     source_path: Path | None = None
 
     @classmethod
+    @deprecated(
+        "`EvalSimulationScenario.load` is deprecated since 1.11.0 and will be removed in "
+        "2.0.0. Use `EvalScenarioFile.load` instead."
+    )
     def load(cls, path: str | Path) -> "EvalSimulationScenario":
-        """Parse a simulation YAML file into an :class:`EvalSimulationScenario`.
+        """Parse a YAML file holding a simulation's own keys at its top level.
+
+        .. deprecated:: 1.11.0
+            Use :meth:`~pipecat.evals.scenario.EvalScenarioFile.load` instead.
+            Will be removed in 2.0.0.
 
         Args:
             path: Path to a YAML file with the simulation schema.
 
         Returns:
             The parsed simulation.
-
-        Raises:
-            ValueError: If the file structure is invalid.
-            FileNotFoundError: If the path doesn't exist.
         """
+        from pipecat.evals.scenario import _load_mapping
+
         path = Path(path)
-        data = _load_mapping(path)
+        return _parse_simulation(_load_mapping(path), path)
 
-        def text(key: str) -> str:
-            value = data.get(key)
-            if not value or not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{path}: missing or invalid '{key}:' field (a non-empty string)")
-            return value.strip()
 
-        simulator = data.get("simulator") or {}
-        if not isinstance(simulator, dict):
-            raise ValueError(f"{path}: 'simulator:' must be a mapping naming the persona LLM")
+def _parse_simulation(data: dict, path: Path) -> EvalSimulationScenario:
+    """Parse a simulation's mapping, as read from ``path``.
 
-        user_audio, user_speech = _parse_user_block(data.get("user"), path)
-        if user_audio and user_speech is None:
-            raise ValueError(
-                f"{path}: 'user.modality: audio' requires a 'user.speech:' block "
-                "(TTS service + voice) to synthesize the persona's turns"
-            )
-        bot_audio, transcriber, judge = _parse_judge_block(data.get("judge"), path)
+    Args:
+        data: The simulation's top-level mapping.
+        path: The file it came from, for error messages.
 
-        return cls(
-            name=text("name"),
-            persona=text("persona"),
-            goal=text("goal"),
-            simulator=simulator,
-            success=text("success"),
-            metrics=_parse_metrics(data.get("metrics"), path),
-            judge=judge,
-            bot_audio=bot_audio,
-            transcriber=transcriber,
-            user_audio=user_audio,
-            user_speech=user_speech,
-            max_turns=_positive_int(data, "max_turns", DEFAULT_MAX_TURNS, path),
-            max_duration_s=_positive_number(data, "max_duration_s", DEFAULT_MAX_DURATION_S, path),
-            max_silence_s=_positive_number(data, "max_silence_s", DEFAULT_MAX_SILENCE_S, path),
-            runs=_positive_int(data, "runs", 1, path),
-            trigger_disconnect=bool(data.get("trigger_disconnect", False)),
-            source_path=path,
+    Returns:
+        The parsed simulation.
+
+    Raises:
+        ValueError: If the mapping is invalid.
+    """
+
+    def text(key: str) -> str:
+        value = data.get(key)
+        if not value or not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{path}: missing or invalid '{key}:' field (a non-empty string)")
+        return value.strip()
+
+    simulator = data.get("simulator") or {}
+    if not isinstance(simulator, dict):
+        raise ValueError(f"{path}: 'simulator:' must be a mapping naming the persona LLM")
+
+    user_audio, user_speech = _parse_user_block(data.get("user"), path)
+    if user_audio and user_speech is None:
+        raise ValueError(
+            f"{path}: 'user.modality: audio' requires a 'user.speech:' block "
+            "(TTS service + voice) to synthesize the persona's turns"
         )
+    bot_audio, transcriber, judge = _parse_judge_block(data.get("judge"), path)
+
+    return EvalSimulationScenario(
+        name=text("name"),
+        persona=text("persona"),
+        goal=text("goal"),
+        simulator=simulator,
+        success=text("success"),
+        metrics=_parse_metrics(data.get("metrics"), path),
+        judge=judge,
+        bot_audio=bot_audio,
+        transcriber=transcriber,
+        user_audio=user_audio,
+        user_speech=user_speech,
+        max_turns=_positive_int(data, "max_turns", DEFAULT_MAX_TURNS, path),
+        max_duration_s=_positive_number(data, "max_duration_s", DEFAULT_MAX_DURATION_S, path),
+        max_silence_s=_positive_number(data, "max_silence_s", DEFAULT_MAX_SILENCE_S, path),
+        runs=_positive_int(data, "runs", 1, path),
+        trigger_disconnect=_parse_trigger_disconnect(data, path),
+        source_path=path,
+    )
 
 
 def _parse_metrics(raw: Any, path: Path) -> list[EvalSimulationMetric]:
@@ -368,8 +479,8 @@ def _positive_int(data: dict, key: str, default: int, path: Path) -> int:
 
 def _positive_number(data: dict, key: str, default: float, path: Path) -> float:
     value = data.get(key, default)
-    if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
-        raise ValueError(f"{path}: '{key}:' must be a positive number")
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value < math.inf:
+        raise ValueError(f"{path}: '{key}:' must be a finite positive number")
     return float(value)
 
 

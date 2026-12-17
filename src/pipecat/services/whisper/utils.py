@@ -28,10 +28,12 @@ def extract_whisper_probability(frame: TranscriptionFrame) -> float | None:
 
     Example::
 
+        import os
+
         from pipecat.services.groq.stt import GroqSTTService
         from pipecat.services.whisper.utils import extract_whisper_probability
 
-        stt = GroqSTTService(include_prob_metrics=True)
+        stt = GroqSTTService(api_key=os.getenv("GROQ_API_KEY"), include_prob_metrics=True)
         # ... use stt in pipeline ...
         # In your frame processor:
         if isinstance(frame, TranscriptionFrame):
@@ -93,7 +95,8 @@ def extract_deepgram_probability(frame: TranscriptionFrame) -> float | None:
     """Extract probability from Deepgram TranscriptionFrame result.
 
     Args:
-        frame: TranscriptionFrame with result from DeepgramSTTService.
+        frame: TranscriptionFrame from a Deepgram STT service, whose result is
+            Deepgram's JSON response as a dict.
 
     Returns:
         Probability (0-1) if available, None otherwise.
@@ -113,22 +116,22 @@ def extract_deepgram_probability(frame: TranscriptionFrame) -> float | None:
             if prob:
                 print(f"Transcription confidence: {prob:.2%}")
     """
-    if not frame.result:
+    if not isinstance(frame.result, dict):
         return None
 
-    result = frame.result
-    if hasattr(result, "channel") and result.channel:
-        if hasattr(result.channel, "alternatives") and result.channel.alternatives:
-            alt = result.channel.alternatives[0]
-            conf = getattr(alt, "confidence", None)
-            if conf is not None:
-                return float(conf)
+    alternatives = (frame.result.get("channel") or {}).get("alternatives") or []
+    if not alternatives:
+        return None
 
-            words = getattr(alt, "words", None)
-            if words:
-                word_confs = [getattr(w, "confidence", None) for w in words]
-                word_confs = [c for c in word_confs if c is not None]
-                if word_confs:
-                    return float(sum(word_confs) / len(word_confs))
+    alt = alternatives[0]
+    conf = alt.get("confidence")
+    if conf is not None:
+        return float(conf)
+
+    word_confs = [
+        w["confidence"] for w in alt.get("words") or [] if w.get("confidence") is not None
+    ]
+    if word_confs:
+        return float(sum(word_confs) / len(word_confs))
 
     return None

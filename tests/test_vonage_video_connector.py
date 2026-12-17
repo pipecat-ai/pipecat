@@ -22,6 +22,7 @@ import pytest
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientConnectedFrame,
     EndFrame,
     InputAudioRawFrame,
     InterruptionFrame,
@@ -131,6 +132,7 @@ class MockPublisherSettings:
     name: str
     has_audio: bool
     has_video: bool
+    enable_captions: bool = False
     audio_settings: MockPublisherAudioSettings | None = None
 
 
@@ -192,6 +194,7 @@ from pipecat.transports.vonage.utils import (
     process_audio_channels,
 )
 from pipecat.transports.vonage.video_connector import (
+    AudioInFrameSource,
     SubscribeSettings,
     VonageException,
     VonageVideoConnectorInputTransport,
@@ -302,6 +305,7 @@ class TestVonageVideoConnectorTransport:
         params = self.VonageVideoConnectorTransportParams()
         assert params.publisher_name == "Bot"
         assert params.publisher_enable_opus_dtx is False
+        assert params.publisher_enable_captions is False
         assert params.session_enable_migration is False
 
     def test_vonage_client_initialization(self) -> None:
@@ -649,7 +653,12 @@ class TestVonageVideoConnectorTransport:
             logging=MockLoggingSettings(level=params.video_connector_log_level),
         )
         assert self._connect_callbacks is not None
-        assert call_args[1]["on_audio_data_cb"] == client._on_session_audio_data_cb
+        # the session mixed audio callback is only registered when mixed audio is wanted
+        # (audio enabled and, by default, mixed mode); otherwise it's left out
+        if has_audio:
+            assert call_args[1]["on_audio_data_cb"] == client._on_session_audio_data_cb
+        else:
+            assert "on_audio_data_cb" not in call_args[1]
         assert call_args[1]["on_error_cb"] == self._connect_callbacks.on_error_cb
         assert call_args[1]["on_connected_cb"] == client._on_session_connected_cb
         assert call_args[1]["on_disconnected_cb"] == self._connect_callbacks.on_disconnected_cb
@@ -685,6 +694,7 @@ class TestVonageVideoConnectorTransport:
         params.video_out_enabled = has_video
         params.audio_out_channels = 2 if has_video else 1
         params.publisher_enable_opus_dtx = not has_video
+        params.publisher_enable_captions = has_audio
         params.publisher_name = "test-audio" if has_audio else "test-video"
 
         client = await self._create_client(params)
@@ -714,6 +724,7 @@ class TestVonageVideoConnectorTransport:
             ),
             has_audio=has_audio,
             has_video=has_video,
+            enable_captions=params.publisher_enable_captions,
         )
         assert call_args[1]["on_error_cb"] == client._on_publisher_error_cb
         assert call_args[1]["on_stream_created_cb"] == client._on_publisher_stream_created_cb
@@ -871,6 +882,28 @@ class TestVonageVideoConnectorTransport:
             await client.connect()
 
         assert "Could not connect to session" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_vonage_client_concurrent_connects_failure(self) -> None:
+        """Test VonageClient concurrent connects all get the connection error."""
+        params = self.VonageVideoConnectorTransportParams(audio_out_enabled=True)
+        client = await self._create_client(params, setup_connect_mock=False)
+        self._setup_audio_ready_callback(client, call_ready_for_audio=False)
+
+        connect1_task = asyncio.create_task(client.connect())
+        connect2_task = asyncio.create_task(client.connect())
+        await self._wait_for_condition(lambda: self._connect_callbacks is not None)
+        assert self._connect_callbacks is not None
+
+        session = vonage_video_mock.models.Session(id="session")
+        self._connect_callbacks.on_error_cb(session, "Invalid token", 1004)
+
+        results = await asyncio.gather(connect1_task, connect2_task, return_exceptions=True)
+
+        self.mock_client_instance.connect.assert_called_once()
+        for result in results:
+            assert isinstance(result, VonageException)
+            assert "Invalid token" in str(result)
 
     @pytest.mark.asyncio
     async def test_vonage_client_disconnect_before_connecting(self) -> None:
@@ -1800,7 +1833,7 @@ class TestVonageVideoConnectorTransport:
             on_connected_cb=callbacks.on_connected_cb,
             on_disconnected_cb=callbacks.on_disconnected_cb,
             on_render_frame_cb=client._on_subscriber_video_data_cb,
-            on_audio_data_cb=client._on_subscriber_audio_data_cb,
+            # default mode is mixed, so the per-subscriber audio callback is not registered
             on_caption_text_cb=client._on_subscriber_caption_text_cb,
         )
         listener.on_stream_received.reset_mock()
@@ -2070,6 +2103,85 @@ class TestVonageVideoConnectorTransport:
             assert not transport._connected
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("audio_in_frame_source", "expect_mixed_cb"),
+        [
+            (None, True),  # default mode is mixed
+            (AudioInFrameSource.MIXED, True),
+            (AudioInFrameSource.BOTH, True),
+            (AudioInFrameSource.INDIVIDUAL, False),
+        ],
+    )
+    async def test_vonage_client_registers_mixed_audio_cb_by_mode(
+        self,
+        audio_in_frame_source: AudioInFrameSource | None,
+        expect_mixed_cb: bool,
+    ) -> None:
+        """Test that the session mixed audio callback is registered only when the mode wants it."""
+        params_kwargs: dict[str, Any] = {"audio_in_enabled": True}
+        if audio_in_frame_source is not None:
+            params_kwargs["audio_in_frame_source"] = audio_in_frame_source
+        params = self.VonageVideoConnectorTransportParams(**params_kwargs)
+        client = await self._create_client(params)
+
+        await client.connect()
+
+        connect_kwargs = self.mock_client_instance.connect.call_args.kwargs
+        if expect_mixed_cb:
+            assert connect_kwargs["on_audio_data_cb"] == client._on_session_audio_data_cb
+        else:
+            assert "on_audio_data_cb" not in connect_kwargs
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("audio_in_frame_source", "expect_individual_cb"),
+        [
+            (None, False),  # default mode is mixed
+            (AudioInFrameSource.MIXED, False),
+            (AudioInFrameSource.INDIVIDUAL, True),
+            (AudioInFrameSource.BOTH, True),
+        ],
+    )
+    async def test_vonage_client_registers_per_subscriber_audio_cb_by_mode(
+        self,
+        audio_in_frame_source: AudioInFrameSource | None,
+        expect_individual_cb: bool,
+    ) -> None:
+        """Test that the per-subscriber audio callback is registered only when the mode wants it.
+
+        The stream is still audio-subscribed regardless of mode so the mixer keeps being fed.
+        """
+        params_kwargs: dict[str, Any] = {"audio_in_enabled": True}
+        if audio_in_frame_source is not None:
+            params_kwargs["audio_in_frame_source"] = audio_in_frame_source
+        params = self.VonageVideoConnectorTransportParams(**params_kwargs)
+        client = await self._create_client(params)
+
+        await client.connect()
+
+        stream_id = "audio-stream"
+        await self._subscribe_n_handle_callbacks(
+            client,
+            stream_id,
+            SubscribeSettings(subscribe_to_audio=True),
+            lambda callbacks: callbacks.on_connected_cb(
+                vonage_video_mock.models.Subscriber(
+                    stream=vonage_video_mock.models.Stream(
+                        id=stream_id, connection=DUMMY_CONNECTION
+                    )
+                )
+            ),
+        )
+
+        subscribe_kwargs = self.mock_client_instance.subscribe.call_args.kwargs
+        if expect_individual_cb:
+            assert subscribe_kwargs["on_audio_data_cb"] == client._on_subscriber_audio_data_cb
+        else:
+            assert "on_audio_data_cb" not in subscribe_kwargs
+        # audio subscription itself is independent of the frame mode
+        assert subscribe_kwargs["settings"].subscribe_to_audio is True
+
+    @pytest.mark.asyncio
     async def test_vonage_output_transport_initialization(self) -> None:
         """Test VonageVideoConnectorOutputTransport initialization."""
         params = self.VonageVideoConnectorTransportParams()
@@ -2106,7 +2218,7 @@ class TestVonageVideoConnectorTransport:
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_audio_frame(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_audio_frame method."""
+        """Test VonageVideoConnectorOutputTransport writing an audio frame."""
 
         params = self.VonageVideoConnectorTransportParams(
             audio_out_sample_rate=48000, audio_out_channels=2, audio_out_enabled=True
@@ -2123,14 +2235,14 @@ class TestVonageVideoConnectorTransport:
                 audio=b"\x00\x01\x02\x03", sample_rate=16000, num_channels=1
             )
 
-            await transport.write_audio_frame(audio_frame)
+            await transport.write_frame(audio_frame)
 
             # Verify audio was written to client
             client_write_audio_mock.assert_called_once_with(audio_frame)
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_not_connected(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame method."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame when not connected."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(video_out_enabled=True)
         )
@@ -2149,7 +2261,7 @@ class TestVonageVideoConnectorTransport:
 
         with patch.object(client, "write_video", AsyncMock(return_value=True)) as write_video_mock:
             await transport.stop(EndFrame())
-            result = await transport.write_video_frame(video_frame)
+            result = await transport.write_frame(video_frame)
 
             # Should return False when not connected
             assert result is False
@@ -2157,7 +2269,7 @@ class TestVonageVideoConnectorTransport:
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_connected(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame method when connected."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame when connected."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(
                 video_out_enabled=True,
@@ -2181,7 +2293,7 @@ class TestVonageVideoConnectorTransport:
 
         with patch.object(client, "write_video", AsyncMock(return_value=True)) as write_video_mock:
             transport._connected = True
-            result = await transport.write_video_frame(video_frame)
+            result = await transport.write_frame(video_frame)
 
             # Should return True and call write_video when connected
             assert result is True
@@ -2189,7 +2301,7 @@ class TestVonageVideoConnectorTransport:
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_invalid_size(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame with invalid frame size."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame with invalid size."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(
                 video_out_enabled=True,
@@ -2208,14 +2320,14 @@ class TestVonageVideoConnectorTransport:
         )
 
         transport._connected = True
-        result = await transport.write_video_frame(video_frame)
+        result = await transport.write_frame(video_frame)
 
         # Should return False for invalid size
         assert result is False
 
     @pytest.mark.asyncio
     async def test_vonage_output_transport_write_video_frame_invalid_format(self) -> None:
-        """Test VonageVideoConnectorOutputTransport write_video_frame with invalid color format."""
+        """Test VonageVideoConnectorOutputTransport writing a video frame with invalid format."""
         transport = await self._create_output_transport(
             params=self.VonageVideoConnectorTransportParams(
                 video_out_enabled=True,
@@ -2234,7 +2346,7 @@ class TestVonageVideoConnectorTransport:
         )
 
         transport._connected = True
-        result = await transport.write_video_frame(video_frame)
+        result = await transport.write_frame(video_frame)
 
         # Should return False for invalid size
         assert result is False
@@ -2584,6 +2696,25 @@ class TestVonageVideoConnectorTransport:
                     "connectionData": "subscriber-conn-data",
                 },
             )
+
+    @pytest.mark.asyncio
+    async def test_vonage_transport_pushes_client_connected_frame(self) -> None:
+        """A subscriber connecting pushes a ClientConnectedFrame from the input."""
+        params = self.VonageVideoConnectorTransportParams()
+        transport = await self._create_transport(params)
+        transport.input()
+
+        mock_subscriber = Mock()
+        mock_subscriber.stream = Mock()
+        mock_subscriber.stream.id = "subscriber-789"
+        mock_subscriber.stream.connection = Mock()
+        mock_subscriber.stream.connection.data = "subscriber-conn-data"
+
+        with patch.object(transport._input, "push_frame", new_callable=AsyncMock) as push_frame:
+            await transport._on_subscriber_connected(mock_subscriber)
+
+        push_frame.assert_called_once()
+        assert isinstance(push_frame.call_args.args[0], ClientConnectedFrame)
 
     @pytest.mark.asyncio
     async def test_vonage_transport_first_participant_flag(self) -> None:

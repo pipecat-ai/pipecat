@@ -6,29 +6,136 @@
 
 """Scripted scenario file format for Pipecat behavioral evaluations.
 
-A scenario is a YAML file describing a scripted conversation and the semantic
-events expected to flow back from the bot. Simple example::
+A scripted scenario describes a conversation and the semantic events expected
+to flow back from the bot. It lives in a scenario file's ``scenarios:`` list
+(:mod:`pipecat.evals.scenario`). Simple example::
 
     name: simple_user_input
-    turns:
-      - user: "hello world"
-        expect:
-          - event: user_started_speaking
-          - event: user_transcription
-            text_contains: "hello world"
+    scenarios:
+      - name: simple_user_input
+        turns:
+          - user: "hello world"
+            expect:
+              - event: user_started_speaking
+              - event: user_transcription
+                text_contains: "hello world"
 
 The harness plays each turn and checks the events the bot emits back, in
-order. A file with a ``persona:`` instead of ``turns:`` is the other kind, a
-simulation, where an LLM plays the user (:mod:`pipecat.evals.simulation`).
+order. A scenario with a ``persona:`` instead of ``turns:`` is the other kind,
+a simulation, where an LLM plays the user (:mod:`pipecat.evals.simulation`).
+The keys below are a scenario's; the file-level ones (``user:``, ``judge:``,
+``context:``, ``stop_on_failure:``) may also sit at the top of the file as
+defaults for every scenario in it.
 
 Event names are the friendly names the harness maps RTVI server messages onto:
 ``user_started_speaking``, ``user_stopped_speaking``, ``vad_user_started_speaking``,
 ``vad_user_stopped_speaking``, ``user_transcription``, ``bot_started_speaking``,
 ``bot_stopped_speaking``, ``llm_started``, ``response``, ``llm_response``,
-``tts_response``, ``function_call``, ``function_call_stopped``. The
-``vad_*`` events are the raw
-VAD signal, useful as a timing anchor when a turn-detection strategy gates or defers the
-turn-level ``user_stopped_speaking`` (e.g. filtering incomplete turns).
+``llm_marker``, ``tts_response``, ``function_call``, ``function_call_stopped``,
+``image``, ``bot_backchannel``, ``user_backchannel``, ``expression``, ``metrics``,
+``server_message``, ``flow_node``. The ``vad_*`` events are the raw VAD signal, useful as a timing anchor when a turn-detection strategy
+gates or defers the turn-level ``user_stopped_speaking`` (e.g. filtering incomplete
+turns).
+
+``image`` is an image the bot output, such as a generated one; the bot reports
+images only to a scenario that expects one::
+
+    turns:
+      - expect:
+          - event: image
+            within_ms: 60000
+
+``metrics`` is a report of what the bot's processors measured, such as a
+service's TTFB, its processing time or its usage. A bot sends them when its
+pipeline has ``enable_metrics`` on, grouped by kind (``ttfb``, ``processing``,
+``tokens``, ...). ``metric:`` names the kind the report must hold and
+``processor:`` text the measuring processor's name must contain; a bare
+``metrics`` takes any report. A report that arrived while an expectation above
+was waiting for its own event is behind this one, so look back for it::
+
+    turns:
+      - user: "What is the capital of Germany?"
+        expect:
+          - event: user_transcription
+          - event: metrics
+            metric: ttfb
+            processor: STT
+            check_from: turn_start
+
+Every report of a run is kept with its result, expected or not, so an
+expectation is only needed to hold a turn open until one arrives.
+
+``server_message`` is a message of the bot's own making: whatever data it
+pushed in an ``RTVIServerMessageFrame``. It is how a bot built for an eval
+reports what only it can know, such as a result it computed or that it has
+finished its work on a turn. The event's text is the data as JSON (or the
+data itself when it is a string), so the content checks read it and a matched
+expectation records it in the run's result::
+
+    turns:
+      - user: "What is the capital of Germany?"
+        expect:
+          - event: server_message
+            text_contains: '"done": true'
+
+``flow_node`` is the bot's conversation flow, built with Pipecat Flows,
+entering a node. The event's text is the node's name, so ``text_matches``
+pins the node a turn leads to; a node of a subflow is named
+``<parent>.<node>``::
+
+    turns:
+      - user: "I'd like to book an appointment."
+        expect:
+          - event: flow_node
+            text_matches: ['^verify_to_book[.]']
+
+``llm_marker`` is the sideband marker the bot's LLM emitted in a response, such
+as the turn-completion markers of ``filter_incomplete_user_turns``. It arrives
+when the response ends. ``marker:`` says which one: ``complete`` (the turn was
+finished and the bot answers), ``short`` (the user was cut off and the bot
+waits), ``long`` (the user asked for time), ``incomplete`` (either of the
+last two), or ``silent`` (the LLM answered with its silent mark and the bot
+dropped the reply unspoken). A bare ``llm_marker`` asserts only that the bot
+read a response.
+Markers never reach clients by default; a scenario that asserts on one asks the
+bot to report them::
+
+    turns:
+      - user: "Let me think about it, hmmm"
+        expect:
+          - event: llm_marker
+            marker: incomplete        # the bot held the turn open
+      - user: "I think I'd go to Japan."
+        expect:
+          - event: llm_marker
+            marker: complete          # ... and answered this one
+          - event: response
+            eval: "engages with the user's answer about Japan"
+
+The event also carries the response's raw text, as the LLM produced it before
+the bot held anything back, so a scenario can check how well the LLM follows
+the protocol: ``marker_first`` (nothing before the marker), ``markers`` (how
+many markers the text holds), and ``text_after`` (whether text follows the
+first marker, which a complete turn should have and an incomplete one should
+not)::
+
+    - user: "I'd go to Japan because"
+      expect:
+        - event: llm_marker
+          marker: short
+          marker_first: true
+          markers: 1
+          text_after: false
+
+A marker the LLM lets slip into its reply reaches the user, so the reply's
+own text is worth checking too: ``text_excludes`` fails when the text holds
+the given string, the mirror of ``text_contains``::
+
+    - user: "What is the capital of Germany?"
+      expect:
+        - event: llm_response
+          text_contains: Berlin
+          text_excludes: "●"
 
 The bot's reply can be asserted three ways:
 
@@ -56,6 +163,29 @@ Supported expectation fields (per event):
 ``text_contains: <str>``
     substring check on the event's text content, ignoring whitespace differences
 
+``text_excludes: <str>``
+    the reverse: the event's text content must not hold this substring
+
+``text_matches: <regex> | [<regex>, ...]``
+    regular expressions (Python ``re.search``) the event's text content must
+    each match, such as a format the reply must open with. The failure names
+    the first pattern that did not match
+
+``marker: <str>``
+    for ``llm_marker`` — the marker's meaning: ``complete``, ``short``, ``long``,
+    or ``incomplete`` for either of the last two
+
+``marker_first: <bool>``, ``markers: <int>``, ``text_after: <bool>``
+    for ``llm_marker`` — checks on the response's raw text: whether the first
+    marker comes before any text, how many markers the text holds, and whether
+    text follows the first marker
+
+``metric: <str>``, ``processor: <str>``
+    for ``metrics`` — the kind of metric the report must hold (``ttfb``,
+    ``processing``, ``tokens``, ...), and text the name of the processor that
+    measured it must contain. The zero a pipeline reports for every processor
+    as it starts is not a measurement and never matches
+
 ``calls:``
     for ``function_call`` — the set of calls the turn should make, matched by
     name in any order; the expectation passes only when all are found::
@@ -77,13 +207,39 @@ Supported expectation fields (per event):
 
 ``eval: <str>``
     natural-language criterion the event's text content must satisfy, evaluated
-    by a judge LLM (see :mod:`pipecat.evals.judge`).
+    by the judge (see :mod:`pipecat.evals.judge`).
+
+    On ``function_call`` the criterion is about the call instead: each call
+    ``calls:`` (or the ``name:``/``args:`` shorthand) matches is put to the
+    judge by name and arguments, over the conversation so far, which is how a
+    scenario checks what ``args:`` cannot match verbatim. A
+    ``function_call_stopped`` carries no arguments, only how the call ended,
+    so it takes no ``eval:``::
+
+        - event: function_call
+          calls:
+            - name: submit_session_suggestion
+          eval: "a session about OpenTelemetry tracing, submitted for Jennifer Smith"
+
+``allow_continue: false``
+    with ``eval:`` — judge the reply yes or no, never ``continue``. The judge
+    answers ``continue`` for a reply on the way to its answer, a "let me check"
+    before the result, and the harness then waits for more of the reply.
+    Setting ``allow_continue: false`` forces the judge to consider the reply
+    as final, the thing to be judged, rather than skipping it: a wait
+    reassurance ("still working on it...") is judged that way::
+
+        - event: response
+          eval: "says it is still working on the task, reporting no result"
+          allow_continue: false
 
 ``absent: true``
     invert the expectation: assert that NO event of this type arrives before the
     ``within_ms`` budget expires (default 60s — set ``within_ms`` explicitly to
     keep the quiet-window wait short). Matches on event type only, so it cannot
-    be combined with ``text_contains``, ``eval:``, or ``calls:``. Used for
+    be combined with ``text_contains``, ``eval:``, or ``calls:``. A ``response``
+    that continues the reply an earlier expectation matched is not a new one;
+    only a reply the bot began after that match counts. Used for
     duplicate-output regressions::
 
         - event: response
@@ -91,6 +247,27 @@ Supported expectation fields (per event):
         - event: response
           absent: true
           within_ms: 30000
+
+``check_from: turn_start``
+    Expectations are met in order: each is looked for only once the one
+    above it has been met, and an event of another type that arrives in the
+    meantime is passed over. ``check_from: turn_start`` lets an expectation
+    run against events since the beginning of the turn that were not used by
+    the expectations above it. The default, ``previous``, looks only from
+    where the expectation above it was met. Use it for an event whose timing
+    the bot does not control, such as a call a backend makes at its own pace,
+    or a reply some models give before the tool call that others give after::
+
+        - event: function_call
+          calls:
+            - name: delegate
+        - event: response
+          eval: "tells a joke"
+          check_from: turn_start    # a model may say it before it delegates
+        - event: function_call
+          calls:
+            - name: check_ci_status
+          check_from: turn_start    # the backend makes it in its own time
 
 Instead of ``user:``, a turn may press DTMF keys with ``dtmf:`` (the two are
 mutually exclusive — you press keys or you talk)::
@@ -133,6 +310,17 @@ is sent at its own sample rate, so it need not match the bot's input rate, and
           - event: response
             eval: "the response says the capital of Germany is Berlin"
 
+In audio modality a spoken turn may also pause, as a person does mid-thought:
+``user:`` is then a list of text and ``pause_ms:`` silences, played to the bot
+as one stretch of audio. The judge and ``text_contains`` see the text alone.
+A turn's pauses can total at most 60 seconds (``MAX_TURN_PAUSE_MS``)::
+
+    turns:
+      - user:
+          - "So last week I went to"
+          - pause_ms: 2000
+          - "Spain with my family."
+
 ``expect:`` is optional; omit it for a turn that only sends input or only waits.
 
 Top-level optional fields:
@@ -163,6 +351,7 @@ Top-level optional fields:
             service: kokoro        # local TTS that synthesizes the user turns
             voice: af_heart        # voices are language-specific
             language: en           # optional; must match the voice
+            speed: 1.0             # optional; Kokoro's rate, pauses included
             sample_rate: 16000     # optional
             # or, for any other TTS: factory: my_evals.voice (a callable
             # taking this mapping and returning a local or HTTP TTSService)
@@ -172,17 +361,20 @@ Top-level optional fields:
     spoken turns all name an ``audio:`` recording needs no ``speech:`` block.
 
 ``judge:``
-    what the judge evaluates, and with which LLM::
+    what the judge evaluates, and what decides the verdicts::
 
         judge:
           modality: audio          # audio | text (default text)
-          eval:                    # the judge LLM (default ollama)
+          eval:                    # what judges (default ollama)
             service: ollama
             model: gemma4:12b
-            # or, for any other LLM: factory: my_evals.judge (a callable
-            # taking this mapping and returning an OpenAI-compatible service)
+            # or factory: my_evals.judge, a callable taking this mapping and
+            # returning a BaseClassifier or an OpenAI-compatible LLM service
+            # explainer: an LLM block giving the reasons behind the verdicts
+            # (see pipecat.evals.judge)
           transcription:           # required when modality is audio
-            service: moonshine     # STT for the bot's audio (or whisper, or a factory)
+            service: moonshine     # STT for the bot's audio (or whisper, or a factory
+                                   # returning a SegmentedSTTService)
             model: small-streaming # optional
             language: en           # optional; the language the bot speaks
             padding_secs: 0        # optional; silence padded around the
@@ -193,13 +385,14 @@ Top-level optional fields:
     LLM text (``llm_response``), which is faster and silent.
 
 Any value can be pulled from a separate file with ``!include``, resolved
-relative to the scenario file's directory. This is handy for sharing the
+relative to the file that names it. This is handy for sharing the
 ``judge:`` and ``user:`` blocks across scenarios::
 
     user: !include user_audio.yaml
     judge: !include judge_audio.yaml
 """
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -207,22 +400,41 @@ from typing import Any
 from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.evals.scenario_config import _DEFAULT_JUDGE, _parse_judge_block, _parse_user_block
-from pipecat.evals.scenario_loader import _load_mapping
+from pipecat.evals.scenario_config import (
+    _DEFAULT_JUDGE,
+    _parse_judge_block,
+    _parse_trigger_disconnect,
+    _parse_user_block,
+)
 from pipecat.utils.deprecation import deprecated
 
+# The most a turn's pauses can add up to. A caller silent for longer has stopped
+# taking part, and the turn's audio, silence included, is built in memory.
+MAX_TURN_PAUSE_MS = 60_000
+
 # Events whose payloads carry bot-generated text the judge can sensibly
-# evaluate. Asserting ``eval:`` on anything else (user transcripts, tool
-# calls, interruption signals) produces a parser warning — the test controls
-# user input deterministically, so judging it adds cost without signal.
+# evaluate, including the expression the bot's TTS performed. Asserting
+# ``eval:`` on anything else but a function call (user transcripts,
+# interruption signals) produces a parser warning — the test controls user
+# input deterministically, so judging it adds cost without signal.
 # ``response`` is the modality-agnostic alias, resolved to one of the others
 # after parsing (see _resolve_response_events).
-JUDGEABLE_EVENTS = frozenset({"response", "llm_response", "tts_response"})
+JUDGEABLE_EVENTS = frozenset({"response", "llm_response", "tts_response", "expression"})
 
 # Events carrying a function call, matched by name and arguments rather than by
 # text: ``function_call`` when one starts, ``function_call_stopped`` when it ends
 # (its ``args`` say whether it was cancelled or ran to completion).
 FUNCTION_CALL_EVENTS = ("function_call", "function_call_stopped")
+
+# What a ``marker:`` may name on an ``llm_marker`` expectation. The first three
+# are the kinds the turn-completion mixin stamps on its markers; ``incomplete``
+# accepts ``short`` or ``long``; ``silent`` is the LLM service's kind for a
+# reply it dropped as its silent mark.
+MARKER_KINDS = ("complete", "short", "long", "incomplete", "silent")
+
+# Where an expectation checks for its event from: where the expectation above
+# it was met, or the beginning of the turn.
+CHECK_FROM = ("previous", "turn_start")
 
 
 @dataclass
@@ -263,36 +475,77 @@ class EvalExpectation:
             asserted unless set explicitly.
         text_contains: Optional substring check on the event's text content
             (``llm_response.text`` or ``user_transcription.transcript``).
+        text_excludes: Optional substring the event's text content must not
+            hold. Checked on the text the expectation matched; with
+            ``text_contains``, on the reply accumulated up to the match.
+        text_matches: Optional regular expressions (``re.search``) the event's
+            text content must each match, checked on the same text as
+            ``text_excludes``.
         calls: For a ``function_call`` event, the set of calls expected in the
             turn. They are matched by name in any order and the expectation passes
             only when all of them are found. Built from ``calls:`` in the YAML, or
             from the single ``name:``/``args:`` shorthand.
         eval: Optional natural-language criterion the event's text content
-            must satisfy. Evaluated by a judge LLM. Only meaningful on the
-            bot-generated text events: ``response``, ``llm_response``, and
-            ``tts_response``.
+            must satisfy. Evaluated by a judge LLM. Meaningful on the
+            bot-generated text events (``response``, ``llm_response``,
+            ``tts_response``, and the ``expression`` its TTS performed) and on
+            the function-call events, where it is about each matched call's
+            name and arguments rather than text.
+        marker: For an ``llm_marker`` event, the meaning the marker must have:
+            one of :data:`MARKER_KINDS`, where ``incomplete`` accepts ``short``
+            or ``long``.
+        marker_first: For an ``llm_marker`` event, whether the first marker in
+            the response's raw text must come before any text.
+        markers: For an ``llm_marker`` event, how many markers the response's
+            raw text must hold.
+        text_after: For an ``llm_marker`` event, whether text must (True) or
+            must not (False) follow the first marker in the raw text.
+        metric: For a ``metrics`` event, the kind of metric the report must
+            hold, as the bot names it: ``ttfb``, ``processing``, ``tokens``, ...
+        processor: For a ``metrics`` event, text the name of the processor
+            that measured the metric must contain.
+        check_from: Where the expectation checks for its event from:
+            ``previous`` (the default), where the expectation above it was
+            met; or ``turn_start``, the beginning of the turn, at events the
+            expectations above it did not use.
+        allow_continue: With ``eval``, whether the judge may answer
+            ``continue`` and have the harness wait for more of the reply;
+            ``None`` leaves it to the judge's own setting. ``False`` forces
+            the judge to consider the reply as final, the thing to be judged,
+            rather than skipping it.
         absent: When True, the expectation is inverted: it passes only when NO
             event of this type arrives before the ``within_ms`` budget expires,
             and fails as soon as one does. Matches on event type only;
-            ``text_contains``, ``eval``, and ``calls`` are not allowed alongside
-            it.
+            ``text_contains``, ``text_excludes``, ``text_matches``, ``eval``,
+            ``calls`` and the marker checks are not allowed alongside it.
     """
 
     event: str
     within_ms: int | None = None
     text_contains: str | None = None
+    text_excludes: str | None = None
+    text_matches: list[str] | None = None
     calls: list[EvalFunctionCall] | None = None
     eval: str | None = None
+    marker: str | None = None
+    marker_first: bool | None = None
+    markers: int | None = None
+    text_after: bool | None = None
+    metric: str | None = None
+    processor: str | None = None
+    check_from: str = "previous"
+    allow_continue: bool | None = None
     absent: bool = False
 
     @property
     def aggregates(self) -> bool:
         """Whether the check accumulates text across events rather than matching one.
 
-        A reply with a content check accumulates the bot's segments; a
+        A reply with a content check accumulates the bot's segments, and an
+        ``expression`` check the expression performed in the turn; a
         ``user_transcription`` with ``text_contains`` accumulates an STT's pieces.
         """
-        if self.event in ("response", "llm_response", "tts_response"):
+        if self.event in ("response", "llm_response", "tts_response", "expression"):
             return self.text_contains is not None or self.eval is not None
         if self.event == "user_transcription":
             return self.text_contains is not None and self.eval is None
@@ -343,6 +596,10 @@ class EvalScriptTurn:
             ``send-text`` in text modality, or synthesized speech (``raw-audio``)
             in audio modality. If absent, the turn just waits for and asserts on
             expected events.
+        parts: The turn's text and pauses, in order, when it pauses: text to
+            speak, or the milliseconds of silence between texts. ``user`` then
+            holds the text alone. Requires ``user.modality: audio``, and the
+            pauses can total at most :data:`MAX_TURN_PAUSE_MS`.
         audio: Optional path to an audio file (resolved relative to the scenario
             file) played as this turn instead of synthesizing ``user``. Any
             format ``soundfile`` reads works (WAV, MP3, FLAC, OGG, ...);
@@ -373,6 +630,7 @@ class EvalScriptTurn:
 
     user: str | None
     expect: list[EvalExpectation] = field(default_factory=list)
+    parts: list[str | int] | None = None
     audio: str | None = None
     dtmf: str | None = None
     send_after: EvalSendAfter | None = None
@@ -429,14 +687,17 @@ class EvalScriptScenario:
         user_speech: Parsed from the ``user.speech:`` block; the TTS config the
             harness synthesizes user turns with (``None`` in text modality).
             Mapping with ``service``, ``voice``, and optional ``model`` /
-            ``language`` / ``sample_rate`` / ``api_key``. Set ``language`` (a
+            ``language`` / ``speed`` / ``sample_rate`` / ``api_key``. Set ``language`` (a
             code like ``zh``) to synthesize non-English user turns.
-        trigger_disconnect: Whether the harness fires the bot's
+        trigger_disconnect: Whether a bot serving the server
+            :class:`~pipecat.evals.transport.EvalTransport` fires its
             ``on_client_disconnected`` handler when this scenario's connection
-            ends. Bots often cancel their pipeline there, so this is False by
-            default to avoid that between scenarios; set True to exercise the
-            bot's disconnect path. Independent of ``--stop-bot``, which tears the
-            bot down via ``eval-cancel`` regardless of the handler.
+            ends.
+
+            .. deprecated:: 1.13.0
+                No replacement. A bot fires ``on_client_disconnected`` whenever
+                the harness disconnects. Will be removed in 2.0.0.
+
         stop_on_failure: Whether the first failed turn ends the scenario
             (default True). A failed turn leaves the conversation in an unknown
             state, so continuing usually costs one timeout per remaining turn.
@@ -463,80 +724,46 @@ class EvalScriptScenario:
     source_path: Path | None = None
 
     @classmethod
+    @deprecated(
+        "`EvalScriptScenario.load` is deprecated since 1.11.0 and will be removed in 2.0.0. "
+        "Use `EvalScenarioFile.load` instead."
+    )
     def load(cls, path: str | Path) -> "EvalScriptScenario":
-        """Parse a scenario YAML file into an :class:`EvalScriptScenario`.
+        """Parse a YAML file holding a scenario's own keys at its top level.
+
+        .. deprecated:: 1.11.0
+            Use :meth:`~pipecat.evals.scenario.EvalScenarioFile.load` instead.
+            Will be removed in 2.0.0.
 
         Args:
             path: Path to a YAML file with the scenario schema.
 
         Returns:
             The parsed scenario.
-
-        Raises:
-            ValueError: If the file structure is invalid.
-            FileNotFoundError: If the path doesn't exist.
         """
+        from pipecat.evals.scenario import _load_mapping
+
         path = Path(path)
-        data = _load_mapping(path)
-
-        name = data.get("name")
-        if not name or not isinstance(name, str):
-            raise ValueError(f"{path}: missing or invalid 'name:' field")
-
-        raw_turns = data.get("turns")
-        if not isinstance(raw_turns, list):
-            raise ValueError(f"{path}: 'turns:' must be a list")
-
-        turns = [_parse_turn(t, path, idx) for idx, t in enumerate(raw_turns)]
-
-        raw_context = data.get("context")
-        if raw_context is None:
-            context: list[dict] = []
-        elif isinstance(raw_context, list):
-            context = raw_context
-        else:
-            raise ValueError(f"{path}: 'context:' must be a list of message dicts")
-
-        # user: { modality: audio|text, speech: {...} }. Audio synthesizes each user
-        # turn via TTS (exercising the bot's STT); text sends it as text.
-        user_audio, user_speech = _parse_user_block(data.get("user"), path)
-        _check_user_audio(turns, user_audio, user_speech, path)
-
-        # judge: { modality: audio|text, eval: {...}, transcription: {...} }. Audio
-        # means the bot speaks and the judge evaluates the transcription of its
-        # actual audio (tts_response); text means the bot's LLM text directly
-        # (llm_response, bot skips TTS). Stored as bot_audio/transcriber/judge.
-        bot_audio, transcriber, judge = _parse_judge_block(data.get("judge"), path)
-
-        # Resolve the modality-agnostic `response` event and check event/modality
-        # consistency now that the judge modality is known.
-        _resolve_response_events(turns, bot_audio, path)
-
-        return cls(
-            name=name,
-            turns=turns,
-            context=context,
-            judge=judge,
-            bot_audio=bot_audio,
-            transcriber=transcriber,
-            user_audio=user_audio,
-            user_speech=user_speech,
-            trigger_disconnect=bool(data.get("trigger_disconnect", False)),
-            stop_on_failure=bool(data.get("stop_on_failure", True)),
-            source_path=path,
-        )
+        return _parse_script(_load_mapping(path), path)
 
     def wants_response(self) -> bool:
         """Whether any expectation asserts on the transcription of the bot's audio."""
         return any(exp.event == "response" for turn in self.turns for exp in turn.expect)
 
     def required_report_level(self) -> str | None:
-        """The function-call report level the scenario's assertions need: ``full`` for args, ``name`` for names, else ``None``."""
+        """The function-call report level the scenario's assertions need: ``full`` for args, ``name`` for names, else ``None``.
+
+        A call with an ``eval:`` needs ``full`` too: the judge is asked about
+        the call's arguments. A run can ask for more with
+        :attr:`~pipecat.evals.session.EvalSessionParams.function_call_report_level`.
+        """
         needs_name = False
         for turn in self.turns:
             for exp in turn.expect:
                 if exp.event not in FUNCTION_CALL_EVENTS:
                     continue
+                if exp.eval is not None:
+                    return "full"
                 # name/args live in exp.calls (the parser normalizes the single
                 # name:/args: shorthand into it too).
                 for call in exp.calls or []:
@@ -555,6 +782,76 @@ class EvalScriptScenario:
             if any(exp.event in vad_events for exp in turn.expect):
                 return True
         return False
+
+    def needs_bot_images(self) -> bool:
+        """Whether the scenario asserts on the images the bot outputs, which it reports only on request."""
+        return any(exp.event == "image" for turn in self.turns for exp in turn.expect)
+
+    def needs_marker_events(self) -> bool:
+        """Whether the scenario asserts on the LLM's markers, which the bot emits only on request."""
+        return any(exp.event == "llm_marker" for turn in self.turns for exp in turn.expect)
+
+
+def _parse_script(data: dict, path: Path) -> EvalScriptScenario:
+    """Parse a scripted scenario's mapping, as read from ``path``.
+
+    Args:
+        data: The scenario's top-level mapping.
+        path: The file it came from; error messages name it and the turns'
+            ``audio:`` and ``image:`` paths resolve relative to it.
+
+    Returns:
+        The parsed scenario.
+
+    Raises:
+        ValueError: If the mapping is invalid.
+    """
+    name = data.get("name")
+    if not name or not isinstance(name, str):
+        raise ValueError(f"{path}: missing or invalid 'name:' field")
+
+    raw_turns = data.get("turns")
+    if not isinstance(raw_turns, list):
+        raise ValueError(f"{path}: 'turns:' must be a list")
+
+    turns = [_parse_turn(t, path, idx) for idx, t in enumerate(raw_turns)]
+
+    raw_context = data.get("context")
+    if raw_context is None:
+        context: list[dict] = []
+    elif isinstance(raw_context, list):
+        context = raw_context
+    else:
+        raise ValueError(f"{path}: 'context:' must be a list of message dicts")
+
+    # user: { modality: audio|text, speech: {...} }. Audio synthesizes each user
+    # turn via TTS (exercising the bot's STT); text sends it as text.
+    user_audio, user_speech = _parse_user_block(data.get("user"), path)
+    _check_user_audio(turns, user_audio, user_speech, path)
+
+    # judge: { modality: audio|text, eval: {...}, transcription: {...} }. Audio
+    # means the bot speaks and the judge evaluates the transcription of its
+    # actual audio (tts_response); text means the bot's LLM text directly
+    # (llm_response, bot skips TTS). Stored as bot_audio/transcriber/judge.
+    bot_audio, transcriber, judge = _parse_judge_block(data.get("judge"), path)
+
+    # Resolve the modality-agnostic `response` event and check event/modality
+    # consistency now that the judge modality is known.
+    _resolve_response_events(turns, bot_audio, path)
+
+    return EvalScriptScenario(
+        name=name,
+        turns=turns,
+        context=context,
+        judge=judge,
+        bot_audio=bot_audio,
+        transcriber=transcriber,
+        user_audio=user_audio,
+        user_speech=user_speech,
+        trigger_disconnect=_parse_trigger_disconnect(data, path),
+        stop_on_failure=bool(data.get("stop_on_failure", True)),
+        source_path=path,
+    )
 
 
 @deprecated(
@@ -579,6 +876,11 @@ def _check_user_audio(
             raise ValueError(
                 f"{path}: turn #{idx} has 'audio:' but the scenario is text modality — "
                 "set 'user.modality: audio' to play it to the bot"
+            )
+        if turn.parts is not None and not user_audio:
+            raise ValueError(
+                f"{path}: turn #{idx} pauses in 'user:' but the scenario is text modality — "
+                "set 'user.modality: audio' to speak it to the bot"
             )
 
     # A turn naming a file is played as-is; only the rest need a voice to speak them.
@@ -616,9 +918,7 @@ def _parse_turn(t: Any, path: Path, idx: int) -> EvalScriptTurn:
     if not isinstance(t, dict):
         raise ValueError(f"{path}: turn #{idx} must be a mapping")
 
-    user = t.get("user")
-    if user is not None and not isinstance(user, str):
-        raise ValueError(f"{path}: turn #{idx} 'user:' must be a string if present")
+    user, parts = _parse_user(t.get("user"), path, idx)
 
     dtmf = _parse_dtmf(t.get("dtmf"), path, idx)
     if user is not None and dtmf is not None:
@@ -655,6 +955,11 @@ def _parse_turn(t: Any, path: Path, idx: int) -> EvalScriptTurn:
                 f"{path}: turn #{idx} has 'audio:' but no 'user:' — give the text the "
                 "recording says, so the judge and 'text_contains' have the turn's input"
             )
+        if parts is not None:
+            raise ValueError(
+                f"{path}: turn #{idx} has both 'audio:' and pauses in 'user:' — "
+                "a recording has its own pauses"
+            )
         audio = str((path.parent / audio).resolve())
 
     # Image paths resolve relative to the scenario file, so a scenario is portable.
@@ -665,7 +970,47 @@ def _parse_turn(t: Any, path: Path, idx: int) -> EvalScriptTurn:
         image = str((path.parent / image).resolve())
 
     return EvalScriptTurn(
-        user=user, dtmf=dtmf, expect=expect, send_after=send_after, image=image, audio=audio
+        user=user,
+        parts=parts,
+        dtmf=dtmf,
+        expect=expect,
+        send_after=send_after,
+        image=image,
+        audio=audio,
+    )
+
+
+def _parse_user(user: Any, path: Path, turn_idx: int) -> tuple[str | None, list[str | int] | None]:
+    """Parse a turn's ``user:``: its text, and its text and pauses when it pauses."""
+    if user is None or isinstance(user, str):
+        return user, None
+    if not isinstance(user, list):
+        raise ValueError(
+            f"{path}: turn #{turn_idx} 'user:' must be a string, or a list of text and pauses"
+        )
+    parts = [_parse_user_part(part, path, turn_idx) for part in user]
+    texts = [part for part in parts if isinstance(part, str)]
+    if not texts:
+        raise ValueError(f"{path}: turn #{turn_idx} 'user:' has pauses but no text")
+    pause_ms = sum(part for part in parts if isinstance(part, int))
+    if pause_ms > MAX_TURN_PAUSE_MS:
+        raise ValueError(
+            f"{path}: turn #{turn_idx} pauses for {pause_ms} ms in total; "
+            f"a turn can pause for at most {MAX_TURN_PAUSE_MS} ms"
+        )
+    return " ".join(texts), parts
+
+
+def _parse_user_part(part: Any, path: Path, turn_idx: int) -> str | int:
+    """Parse one item of a pausing ``user:``: text, or a pause's milliseconds."""
+    if isinstance(part, str) and part.strip():
+        return part.strip()
+    if isinstance(part, dict) and set(part) == {"pause_ms"}:
+        pause_ms = part["pause_ms"]
+        if isinstance(pause_ms, int) and not isinstance(pause_ms, bool) and pause_ms > 0:
+            return pause_ms
+    raise ValueError(
+        f"{path}: turn #{turn_idx} 'user:' items must be text or 'pause_ms: <positive int>'"
     )
 
 
@@ -729,24 +1074,69 @@ def _parse_expectation(e: Any, path: Path, turn_idx: int, exp_idx: int) -> EvalE
         )
 
     criterion = e.get("eval")
-    if criterion is not None and event not in JUDGEABLE_EVENTS:
+    if criterion is not None and event == "function_call_stopped":
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx}: 'eval:' on "
+            f"'function_call_stopped': a stopped call carries no arguments to judge; "
+            f"put the 'eval:' on the 'function_call' instead"
+        )
+    if criterion is not None and event not in JUDGEABLE_EVENTS and event != "function_call":
         logger.warning(
             f"{path}: turn #{turn_idx} expectation #{exp_idx}: 'eval:' on "
             f"event {event!r} — judge only makes sense on bot-generated text "
-            f"events ({', '.join(sorted(JUDGEABLE_EVENTS))}). Will run but is "
-            "unlikely to be meaningful."
+            f"events ({', '.join(sorted(JUDGEABLE_EVENTS))}) and 'function_call'. "
+            "Will run but is unlikely to be meaningful."
         )
 
+    allow_continue = e.get("allow_continue")
+    if allow_continue is not None and not isinstance(allow_continue, bool):
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx} 'allow_continue:' must be a boolean"
+        )
+    if allow_continue is not None and criterion is None:
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx} 'allow_continue:' "
+            f"only applies with 'eval:'"
+        )
     absent = e.get("absent", False)
     if not isinstance(absent, bool):
         raise ValueError(
             f"{path}: turn #{turn_idx} expectation #{exp_idx} 'absent:' must be a boolean"
         )
+    check_from = e.get("check_from", "previous")
+    if check_from not in CHECK_FROM:
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx} 'check_from:' must be one of "
+            f"{', '.join(CHECK_FROM)}, not {check_from!r}"
+        )
+    if absent and "check_from" in e:
+        # An absence is about what arrives after the expectations before it;
+        # looking back for it has no meaning.
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx} 'absent: true' "
+            f"cannot be combined with 'check_from'"
+        )
     if absent:
         # An absent expectation matches on event type only: content and call
         # checks describe an event that must arrive, which contradicts absence.
         conflicting = [
-            key for key in ("text_contains", "eval", "calls", "name", "args") if key in e
+            key
+            for key in (
+                "text_contains",
+                "text_excludes",
+                "text_matches",
+                "eval",
+                "calls",
+                "name",
+                "args",
+                "marker",
+                "marker_first",
+                "markers",
+                "text_after",
+                "metric",
+                "processor",
+            )
+            if key in e
         ]
         if conflicting:
             raise ValueError(
@@ -756,12 +1146,62 @@ def _parse_expectation(e: Any, path: Path, turn_idx: int, exp_idx: int) -> EvalE
 
     calls = _parse_function_calls(e, event, path, turn_idx, exp_idx) if not absent else None
 
+    where = f"{path}: turn #{turn_idx} expectation #{exp_idx}"
+    marker_keys = [key for key in ("marker", "marker_first", "markers", "text_after") if key in e]
+    if marker_keys and event != "llm_marker":
+        raise ValueError(
+            f"{where} {', '.join(repr(k) + ':' for k in marker_keys)} only applies to "
+            f"the 'llm_marker' event, not {event!r}"
+        )
+    marker = e.get("marker")
+    if marker is not None and marker not in MARKER_KINDS:
+        raise ValueError(
+            f"{where} 'marker:' must be one of {', '.join(MARKER_KINDS)}, not {marker!r}"
+        )
+    for key, kind in (("marker_first", bool), ("text_after", bool), ("markers", int)):
+        value = e.get(key)
+        if value is not None and (
+            not isinstance(value, kind) or isinstance(value, bool) != (kind is bool)
+        ):
+            raise ValueError(f"{where} '{key}:' must be a {kind.__name__}")
+
+    for key in ("metric", "processor"):
+        value = e.get(key)
+        if value is None:
+            continue
+        if event != "metrics":
+            raise ValueError(f"{where} '{key}:' only applies to the 'metrics' event, not {event!r}")
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{where} '{key}:' must be a non-empty string")
+
+    text_matches = e.get("text_matches")
+    if isinstance(text_matches, str):
+        text_matches = [text_matches]
+    if text_matches is not None:
+        if not isinstance(text_matches, list) or not all(isinstance(p, str) for p in text_matches):
+            raise ValueError(f"{where} 'text_matches:' must be a pattern or a list of patterns")
+        for pattern in text_matches:
+            try:
+                re.compile(pattern)
+            except re.error as ex:
+                raise ValueError(f"{where} 'text_matches:' pattern {pattern!r}: {ex}") from ex
+
     return EvalExpectation(
         event=event,
         within_ms=e.get("within_ms"),
         text_contains=e.get("text_contains"),
+        text_excludes=e.get("text_excludes"),
+        text_matches=text_matches,
         calls=calls,
         eval=criterion,
+        marker=marker,
+        marker_first=e.get("marker_first"),
+        markers=e.get("markers"),
+        text_after=e.get("text_after"),
+        metric=e.get("metric"),
+        processor=e.get("processor"),
+        check_from=check_from,
+        allow_continue=allow_continue,
         absent=absent,
     )
 

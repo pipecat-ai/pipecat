@@ -10,52 +10,24 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
-)
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.google.gemini_live.stt import GeminiSTTService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.google.tts import GeminiTTSService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
-
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
-    logger.info("Starting bot with Gemini TTS")
+    logger.info("Starting bot with Gemini 3.8 TTS")
 
     stt = GeminiSTTService(
         api_key=os.environ["GOOGLE_API_KEY"],
@@ -67,43 +39,40 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         # ),
     )
 
+    # Gemini 3.8 TTS treats the LLM's text as a verbatim transcript. Sustained
+    # delivery style goes in `prompt` (sent as speech_metadata.style), while
+    # momentary vocal events stay inline as angle-bracket tags. A custom voice
+    # from Voice design can be used by passing its `voice_...` ID as `voice`.
     tts = GeminiTTSService(
         api_key=os.environ["GOOGLE_API_KEY"],
         settings=GeminiTTSService.Settings(
-            model="gemini-3.1-flash-tts-preview",
+            model="gemini-3.8-flash-tts",
+            # model="gemini-3.8-flash-lite-tts",
             voice="Puck",
+            prompt="Warm and conversational, at a relaxed pace.",
         ),
     )
 
     llm = GoogleLLMService(
         api_key=os.environ["GOOGLE_API_KEY"],
         settings=GoogleLLMService.Settings(
-            system_instruction="""You are a helpful assistant in a voice conversation.
+            system_instruction="""You are a helpful assistant in a voice conversation. Offer to whisper a secret or laugh at a user's joke.
 
-            IMPORTANT: You're using Gemini TTS which supports expressive markup tags. You can use these tags in your responses:
-            - [sigh] - Insert a sigh sound
-            - [laughing] - Insert a laugh
-            - [uhm] - Insert a hesitation sound
-            - [whispering] - Speak the next part in a whisper
-            - [shouting] - Speak the next part louder
-            - [extremely fast] - Speak the next part very quickly
-            - [short pause], [medium pause], [long pause] - Add pauses for dramatic effect
+            IMPORTANT: Your responses are spoken by a TTS voice that reads your text verbatim. Write exactly the words to be spoken — no stage directions, delivery instructions, or descriptions of how to speak.
+
+            You may occasionally insert a momentary vocal event inline using an angle-bracket tag: <laugh>, <sigh>, <cough>, <breath>, <short pause>, <medium pause>, <long pause>. Use them sparingly and only where a person would naturally make that sound.
 
             Examples:
-            - "Well [sigh] that's a tricky question."
-            - "[laughing] That's a great joke!"
-            - "[whispering] Let me tell you a secret."
-            - "The answer is... [long pause] ...42!"
+            - "Well <sigh> that's a tricky question."
+            - "<laugh> That's a great joke!"
+            - "The answer is... <long pause> ...42!"
 
             Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Keep responses concise. Respond to what the user said in a creative and helpful way.""",
         ),
     )
 
     context = LLMContext()
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
@@ -119,10 +88,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -153,7 +118,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

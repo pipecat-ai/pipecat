@@ -38,18 +38,21 @@ from typing import TYPE_CHECKING, Any, cast
 from loguru import logger
 
 from pipecat.runner.types import (
+    AmazonConnectCallData,
     CallData,
     DailyRunnerArguments,
     EvalRunnerArguments,
     ExotelCallData,
     LiveKitRunnerArguments,
     MOQRunnerArguments,
+    SIPRunnerArguments,
     SmallWebRTCRunnerArguments,
     TelnyxCallData,
     VonageRunnerArguments,
     WebSocketRunnerArguments,
 )
 from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.utils.deprecation import deprecated
 
 if TYPE_CHECKING:
     # Imported for type-checking only so the typed guard functions (e.g.
@@ -106,8 +109,25 @@ def _detect_transport_type_from_message(message_data: dict) -> str:
         logger.trace("Auto-detected: EXOTEL")
         return "exotel"
 
+    # Amazon Connect detection (a JSON-RPC INIT_SESSION request)
+    from pipecat.serializers.amazon_connect import is_init_session
+
+    if is_init_session(message_data):
+        logger.trace("Auto-detected: AMAZON_CONNECT")
+        return "amazon_connect"
+
     logger.trace("Auto-detection failed - unknown format")
     return "unknown"
+
+
+def _parse_eval_connect(message: dict):
+    """The eval flags of an ``eval-connect`` message, or ``None`` for any other message."""
+    # A cheap check first, so non-eval connections don't import the evals package.
+    if not isinstance(message, dict) or message.get("type") != "client-message":
+        return None
+    from pipecat.evals.serializer import parse_eval_connect
+
+    return parse_eval_connect(message)
 
 
 async def parse_telephony_websocket(websocket: "WebSocket"):
@@ -159,6 +179,30 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
                 "to": str,
             }
 
+        - Amazon Connect (the ``INIT_SESSION`` request, sent first; no second message is
+          read)::
+
+            {
+                "stream_id": str,  # the A2A session ID
+                "call_id": str,  # the contact ARN
+                "context_id": str,
+                "instance_arn": str,
+                "contact_arn": str,
+                "is_audio": bool,  # voice (audio streaming) rather than chat
+                "supported_finish_types": list[str],
+                "history": list[dict],
+                "contact_context": dict | None,
+            }
+
+        - Eval (the harness's ``eval-connect`` message, sent first)::
+
+            {
+                "body": dict  # the connection's eval flags
+            }
+
+        An eval is recognized from the first message alone; no second message
+        is read, so the harness's next message reaches the eval transport.
+
     Raises:
         ValueError: If WebSocket closes before sending any messages.
 
@@ -196,6 +240,44 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
         pass
     except StopAsyncIteration:
         raise ValueError("WebSocket closed before receiving telephony handshake messages")
+
+    eval_flags = _parse_eval_connect(first_message)
+    if eval_flags is not None:
+        logger.debug("Detected transport: eval (from first message)")
+        result = ("eval", CallData(body=eval_flags.model_dump()))
+        setattr(websocket, "_pipecat_parsed_telephony", result)  # noqa: B010
+        return result
+
+    if _detect_transport_type_from_message(first_message) == "amazon_connect":
+        # INIT_SESSION is recognized from the first message alone. The next message
+        # (CHANNEL_STATE) is left for the transport's serializer.
+        if getattr(websocket.state, "pipecat_generic_telephony", False) is True:
+            raise ValueError(
+                "Amazon Connect sessions must connect with the Connect bearer token, "
+                "which this socket was not admitted with"
+            )
+        init = first_message["params"]["message"]["parts"][0]["data"]["initSession"]
+        logger.debug("Detected transport: amazon_connect (from first message)")
+        result = (
+            "amazon_connect",
+            AmazonConnectCallData(
+                stream_id=first_message["params"]["message"].get("contextId"),
+                call_id=init.get("contactArn"),
+                context_id=first_message["params"]["message"].get("contextId"),
+                instance_arn=init.get("instanceArn"),
+                contact_arn=init.get("contactArn"),
+                is_audio=bool(
+                    init.get("audioInputConfiguration") or init.get("audioOutputConfiguration")
+                ),
+                interaction_mode=init.get("interactionMode", "HANDOFF"),
+                supported_finish_types=init.get("supportedFinishTypes", []),
+                history=init.get("history", []),
+                contact_context=init.get("contactContext"),
+                init_message=first_message_raw,
+            ),
+        )
+        setattr(websocket, "_pipecat_parsed_telephony", result)  # noqa: B010
+        return result
 
     try:
         # Second message - optional, some providers may only send one
@@ -333,8 +415,17 @@ def _is_vonage(transport: BaseTransport) -> "TypeGuard[VonageVideoConnectorTrans
     return _transport_is(transport, "VonageVideoConnectorTransport")
 
 
+@deprecated(
+    "`get_transport_client_id` is deprecated since 1.13.0 and will be removed in 2.0.0. "
+    "Use `BaseTransport.get_client_id()` instead."
+)
 def get_transport_client_id(transport: BaseTransport, client: Any) -> str:
     """Get client identifier from transport-specific client object.
+
+    .. deprecated:: 1.13.0
+        Use :meth:`~pipecat.transports.base_transport.BaseTransport.get_client_id`
+        instead: ``transport.get_client_id(client)``.
+        Will be removed in 2.0.0.
 
     Args:
         transport: The transport instance.
@@ -343,21 +434,27 @@ def get_transport_client_id(transport: BaseTransport, client: Any) -> str:
     Returns:
         Client identifier string, empty if transport not supported.
     """
-    if _is_smallwebrtc(transport):
-        return client.pc_id
-    if _is_daily(transport):
-        return client["id"]
-    if _is_vonage(transport):
-        return client["streamId"]
-
-    logger.warning(f"Unable to get client id from unsupported transport {type(transport)}")
-    return ""
+    return transport.get_client_id(client)
 
 
+@deprecated(
+    "`maybe_capture_participant_camera` is deprecated since 1.13.0 and will be removed in "
+    "2.0.0. Use `TransportParams.video_in_sources` or "
+    "`BaseTransport.capture_participant_video()` instead."
+)
 async def maybe_capture_participant_camera(
     transport: BaseTransport, client: Any, framerate: int = 0
 ):
     """Capture participant camera video if transport supports it.
+
+    .. deprecated:: 1.13.0
+        Use :attr:`~pipecat.transports.base_transport.TransportParams.video_in_sources`
+        or :meth:`~pipecat.transports.base_transport.BaseTransport.capture_participant_video`
+        instead: the first captures the listed sources as each user connects, the
+        second captures a source on demand. On Vonage, subscribe to video with
+        ``video_in_auto_subscribe`` or
+        ``VonageVideoConnectorTransport.subscribe_to_stream()``.
+        Will be removed in 2.0.0.
 
     Args:
         transport: The transport instance.
@@ -366,10 +463,10 @@ async def maybe_capture_participant_camera(
     """
     if _is_daily(transport):
         await transport.capture_participant_video(
-            client["id"], framerate=framerate, video_source="camera"
+            client["id"], framerate=framerate, video_source="camera", on_request_only=framerate == 0
         )
     elif _is_smallwebrtc(transport):
-        await transport.capture_participant_video(video_source="camera")
+        await transport.capture_participant_video(client.pc_id, None, "camera")
     elif _is_vonage(transport):
         # Imported in-branch (not at module scope) to avoid a hard Vonage dependency;
         # we only get here when the transport is Vonage, so the extra is installed.
@@ -385,10 +482,22 @@ async def maybe_capture_participant_camera(
         )
 
 
+@deprecated(
+    "`maybe_capture_participant_screen` is deprecated since 1.13.0 and will be removed in "
+    "2.0.0. Use `TransportParams.video_in_sources` or "
+    "`BaseTransport.capture_participant_video()` instead."
+)
 async def maybe_capture_participant_screen(
     transport: BaseTransport, client: Any, framerate: int = 0
 ):
     """Capture participant screen video if transport supports it.
+
+    .. deprecated:: 1.13.0
+        Use :attr:`~pipecat.transports.base_transport.TransportParams.video_in_sources`
+        or :meth:`~pipecat.transports.base_transport.BaseTransport.capture_participant_video`
+        instead: the first captures the listed sources as each user connects, the
+        second captures a source on demand.
+        Will be removed in 2.0.0.
 
     Args:
         transport: The transport instance.
@@ -397,10 +506,13 @@ async def maybe_capture_participant_screen(
     """
     if _is_daily(transport):
         await transport.capture_participant_video(
-            client["id"], framerate=framerate, video_source="screenVideo"
+            client["id"],
+            framerate=framerate,
+            video_source="screenVideo",
+            on_request_only=framerate == 0,
         )
     elif _is_smallwebrtc(transport):
-        await transport.capture_participant_video(video_source="screenVideo")
+        await transport.capture_participant_video(client.pc_id, None, "screenVideo")
 
 
 def _smallwebrtc_sdp_cleanup_ice_candidates(text: str, pattern: str) -> str:
@@ -459,19 +571,125 @@ def smallwebrtc_sdp_munging(sdp: str, host: str | None) -> str:
     return sdp
 
 
-def _get_transport_params(transport_key: str, transport_params: dict[str, Callable]) -> Any:
+def _default_transport_params(transport_key: str) -> Any:
+    """Build parameters with audio in and out enabled for a transport.
+
+    Args:
+        transport_key: The transport key, as used in a ``transport_params`` dict.
+
+    Returns:
+        The transport's parameter class, with audio input and output enabled.
+    """
+    params_class: type[TransportParams] = TransportParams
+    if transport_key == "daily":
+        from pipecat.transports.daily.transport import DailyParams
+
+        params_class = DailyParams
+    elif transport_key == "livekit":
+        from pipecat.transports.livekit.transport import LiveKitParams
+
+        params_class = LiveKitParams
+    elif transport_key == "eval":
+        from pipecat.evals.transport import EvalTransportParams
+
+        params_class = EvalTransportParams
+    elif transport_key == "sip":
+        from pipecat.transports.sip.transport import SIPParams
+
+        params_class = SIPParams
+    elif transport_key == "vonage":
+        from pipecat.transports.vonage.video_connector import (
+            VonageVideoConnectorTransportParams,
+        )
+
+        params_class = VonageVideoConnectorTransportParams
+    elif transport_key == "websocket":
+        from pipecat.serializers.protobuf import ProtobufFrameSerializer
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        # A plain websocket client speaks Pipecat's protobuf frames; telephony
+        # transports get their provider's serializer when they're created.
+        return FastAPIWebsocketParams(
+            audio_in_enabled=True,
+            audio_out_enabled=True,
+            add_wav_header=False,
+            serializer=ProtobufFrameSerializer(),
+        )
+    elif transport_key in ("twilio", "telnyx", "plivo", "exotel", "amazon_connect"):
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        params_class = FastAPIWebsocketParams
+    elif transport_key == "moq":
+        from pipecat.transports.moq.transport import MOQParams
+
+        params_class = MOQParams
+    return params_class(audio_in_enabled=True, audio_out_enabled=True)
+
+
+# The settings every transport's parameters share, which create_transport() applies
+# on top of whichever transport a session uses. video_out_bitrate is deprecated in
+# favor of provider-specific settings, so it isn't one of them.
+_TRANSPORT_OVERRIDE_FIELDS = frozenset(TransportParams.model_fields) - {"video_out_bitrate"}
+
+
+def _check_transport_overrides(overrides: dict[str, Any]) -> None:
+    """Raise when an override names a field outside the shared transport settings.
+
+    Raises:
+        ValueError: If any override isn't a shared ``TransportParams`` field.
+    """
+    unknown = sorted(set(overrides) - _TRANSPORT_OVERRIDE_FIELDS)
+    if unknown:
+        raise ValueError(
+            f"Unknown transport setting(s) for create_transport(): {', '.join(unknown)}. "
+            "It takes TransportParams fields; set transport-specific ones in transport_params."
+        )
+
+
+def _apply_transport_overrides(params: Any, overrides: dict[str, Any] | None) -> Any:
+    """Apply ``overrides`` to transport parameters, validated by their own class.
+
+    The parameters are rebuilt rather than assigned to, so the class's
+    validators check the result.
+
+    Args:
+        params: The transport parameters to start from.
+        overrides: Shared ``TransportParams`` fields and their values.
+
+    Returns:
+        New parameters of the same class, or ``params`` when there are no overrides.
+    """
+    if not overrides:
+        return params
+    values = {name: getattr(params, name) for name in params.model_fields_set}
+    values.update(overrides)
+    return type(params).model_validate(values)
+
+
+def _get_transport_params(
+    transport_key: str,
+    transport_params: dict[str, Callable] | None,
+    overrides: dict[str, Any] | None = None,
+) -> Any:
     """Get transport parameters from factory function.
 
     Args:
         transport_key: The transport key to look up
-        transport_params: Dict mapping transport names to parameter factory functions
+        transport_params: Dict mapping transport names to parameter factory
+            functions, or None for audio in and out on every transport.
+        overrides: Shared ``TransportParams`` fields applied on top of the
+            parameters.
 
     Returns:
         Transport parameters from the factory function
 
     Raises:
-        ValueError: If transport key is missing from transport_params
+        ValueError: If transport key is missing from transport_params, or an
+            override value is invalid.
     """
+    if transport_params is None:
+        logger.debug(f"Using default audio transport params for {transport_key}")
+        return _apply_transport_overrides(_default_transport_params(transport_key), overrides)
     if transport_key not in transport_params:
         raise ValueError(
             f"Missing transport params for '{transport_key}'. "
@@ -480,6 +698,33 @@ def _get_transport_params(transport_key: str, transport_params: dict[str, Callab
 
     params = transport_params[transport_key]()
     logger.debug(f"Using transport params for {transport_key}")
+    return _apply_transport_overrides(params, overrides)
+
+
+def _get_eval_transport_params(
+    transport_params: dict[str, Callable] | None, overrides: dict[str, Any] | None = None
+) -> Any:
+    """Get the eval transport's parameters, with its serializer defaulted.
+
+    Defaulting the serializer to ``EvalSerializer`` means a bot only has to opt
+    into audio input.
+
+    Raises:
+        ValueError: If the ``"eval"`` entry is missing or doesn't build an
+            ``EvalTransportParams``.
+    """
+    from pipecat.evals.serializer import EvalSerializer
+    from pipecat.evals.transport import EvalTransportParams
+
+    params = _get_transport_params("eval", transport_params, overrides)
+    if not isinstance(params, EvalTransportParams):
+        raise ValueError(
+            "Eval transport params must be an EvalTransportParams instance. "
+            "Set transport_params['eval'] to a lambda returning "
+            "EvalTransportParams(audio_in_enabled=True)."
+        )
+    if params.serializer is None:
+        params.serializer = EvalSerializer()
     return params
 
 
@@ -518,6 +763,10 @@ async def _create_telephony_transport(
             call_sid=call_data["call_id"],
             account_sid=os.getenv("TWILIO_ACCOUNT_SID", ""),
             auth_token=os.getenv("TWILIO_AUTH_TOKEN", ""),
+            api_key_sid=os.getenv("TWILIO_API_KEY") or None,
+            api_key_secret=os.getenv("TWILIO_API_SECRET") or None,
+            region=os.getenv("TWILIO_REGION") or None,
+            edge=os.getenv("TWILIO_EDGE") or None,
         )
     elif transport_type == "telnyx":
         from pipecat.serializers.telnyx import TelnyxFrameSerializer
@@ -545,10 +794,30 @@ async def _create_telephony_transport(
             stream_sid=call_data["stream_id"],
             call_sid=call_data["call_id"],
         )
+    elif transport_type == "amazon_connect":
+        from pipecat.serializers.amazon_connect import ConnectA2ASerializer
+
+        serializer = ConnectA2ASerializer()
+        serializer.set_trace_context(websocket.headers.get("traceparent"))
+        # INIT_SESSION decides voice or chat; the serializer answers it before the transport
+        # starts reading, and the pipeline then starts on the next message.
+        reply = serializer.take_raw_reply(await serializer.deserialize(call_data["init_message"]))
+        if reply is None:
+            raise ValueError("The Amazon Connect serializer produced no INIT_SESSION reply")
+        await websocket.send_text(reply)
+        if "error" in json.loads(reply):
+            raise ValueError("Amazon Connect rejected the INIT_SESSION request as malformed")
+        params.serializer = serializer
+        params.audio_in_enabled = params.audio_out_enabled = serializer.is_audio_session
+        # Silence filler would open response tasks that never close, and Connect needs audio
+        # delivered at or ahead of realtime.
+        params.audio_out_auto_silence = False
+        params.audio_out_end_silence_secs = 0
+        params.audio_out_skip_pacing = True
     else:
         raise ValueError(
             f"Unsupported telephony provider: {transport_type}. "
-            f"Supported providers: twilio, telnyx, plivo, exotel"
+            f"Supported providers: twilio, telnyx, plivo, exotel, amazon_connect"
         )
 
     return FastAPIWebsocketTransport(websocket=websocket, params=params)
@@ -595,29 +864,114 @@ def _maybe_apply_daily_dialin(params: Any, body: Any) -> None:
     params.api_url = request.daily_api_url
 
 
+def _sip_account_available(runner_args: Any) -> bool:
+    """Whether plain runner arguments can be served by the SIP transport.
+
+    True when the body carries a ``sip_client`` block (a Daily SIP-trunk
+    notification) or the environment holds an account. Never true for the
+    provisioning case alone: a bot that passes plain arguments by mistake must
+    not silently create a Daily SIP client.
+    """
+    body = getattr(runner_args, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("sip_client"), dict):
+        return True
+    return bool(os.getenv("SIP_USER") and os.getenv("SIP_DOMAIN"))
+
+
+def _create_sip_transport(
+    runner_args: SIPRunnerArguments,
+    transport_params: dict[str, Callable] | None,
+    overrides: dict[str, Any] | None = None,
+) -> BaseTransport:
+    params = _get_transport_params("sip", transport_params, overrides)
+
+    from pipecat.transports.sip.connection import SIPConnection
+    from pipecat.transports.sip.transport import SIPTransport
+
+    connection = SIPConnection(
+        user=runner_args.user,
+        domain=runner_args.domain,
+        password=runner_args.password,
+        transport=runner_args.transport,
+        audio_codecs=runner_args.audio_codecs,
+        auth_user=runner_args.auth_user,
+        extra_params=runner_args.extra_params,
+        reg_interval=runner_args.reg_interval,
+        rtp_timeout=runner_args.rtp_timeout,
+        instance_id=runner_args.instance_id,
+        native_log_level=runner_args.native_log_level,
+        sip_trace=runner_args.sip_trace,
+        net_interface=runner_args.net_interface,
+        sip_port=runner_args.sip_port,
+        jitter_buffer_mode=runner_args.jitter_buffer_mode,
+        jitter_buffer_ms=runner_args.jitter_buffer_ms,
+        media_encryption=runner_args.media_encryption,
+        extra_config=runner_args.extra_config,
+    )
+    return SIPTransport(connection, params=params)
+
+
 async def create_transport(
-    runner_args: Any, transport_params: dict[str, Callable]
+    runner_args: Any,
+    transport_params: dict[str, Callable] | None = None,
+    **overrides: Any,
 ) -> BaseTransport:
     """Create a transport from runner arguments using factory functions.
 
-    This function uses the clean transport_params factory pattern where users
-    define a dictionary mapping transport names to parameter factory functions.
+    The runner arguments decide the transport, so one bot serves every
+    transport the runner or Pipecat Cloud starts it with. Without
+    ``transport_params``, each transport gets its own parameter class with
+    audio in and out enabled. Keyword arguments set any ``TransportParams``
+    field on top of that, on whichever transport the session uses: a noise
+    filter, video input or output. ``transport_params`` maps transport names to
+    functions that build each transport's parameters, for transport-specific
+    settings; it must then name every transport the bot runs on, and keyword
+    arguments still apply on top.
+
+    SIP needs no transport-specific arguments from the bot. Plain
+    ``RunnerArguments`` whose body carries a ``sip_client`` block (a Daily
+    SIP-trunk notification, what Pipecat Cloud passes through) or whose
+    environment holds ``SIP_USER``/``SIP_PASS``/``SIP_DOMAIN`` build the SIP
+    transport too: the account is resolved with
+    :func:`pipecat.runner.sip.configure` and converted with
+    :func:`pipecat.runner.sip.sip_runner_arguments`, the same path the
+    development runner takes. A temporary Daily SIP client is never
+    provisioned here; call ``configure()`` yourself for that.
 
     Args:
         runner_args: Arguments from the runner.
         transport_params: Dict mapping transport names to parameter factory functions.
-            Keys should be: "daily", "webrtc", "twilio", "telnyx", "plivo", "exotel"
+            Keys should be: "daily", "webrtc", "twilio", "telnyx", "plivo", "exotel",
+            "amazon_connect"
             Values should be functions that return transport parameters when called.
+            When None, every transport gets audio in and out enabled.
+        **overrides: ``TransportParams`` fields to set on the transport's
+            parameters, such as ``audio_in_filter`` or ``video_in_enabled``.
+            Filters and mixers are objects a session owns, so create them in
+            ``bot()`` for each call rather than once at module level.
 
     Returns:
         Configured transport instance.
 
     Raises:
-        ValueError: If transport key is missing from transport_params or runner_args type is unsupported.
+        ValueError: If transport key is missing from transport_params, runner_args
+            type is unsupported, or an override names an unknown field or has an
+            invalid value.
         ImportError: If required dependencies are not installed.
 
     Example::
 
+        # Audio in and out on every transport:
+        transport = await create_transport(runner_args)
+
+        # The same, with noise reduction and video input on every transport:
+        transport = await create_transport(
+            runner_args,
+            audio_in_filter=krisp_viva_filter_if_available(),
+            video_in_enabled=True,
+        )
+
+        # Or per-transport parameters:
         transport_params = {
             "daily": lambda: DailyParams(
                 audio_in_enabled=True,
@@ -647,6 +1001,8 @@ async def create_transport(
                 audio_out_enabled=True,
                 # add_wav_header and serializer will be set automatically
             ),
+            "amazon_connect": lambda: FastAPIWebsocketParams(),
+            # audio and the serializer are set automatically from INIT_SESSION
             "vonage": lambda: VonageVideoConnectorTransportParams(
                 audio_in_enabled=True,
                 audio_out_enabled=True
@@ -655,9 +1011,11 @@ async def create_transport(
 
         transport = await create_transport(runner_args, transport_params)
     """
+    _check_transport_overrides(overrides)
+
     # Create transport based on runner args type
     if isinstance(runner_args, DailyRunnerArguments):
-        params = _get_transport_params("daily", transport_params)
+        params = _get_transport_params("daily", transport_params, overrides)
 
         # Transparently wire PSTN dial-in (no-op when body has none).
         _maybe_apply_daily_dialin(params, runner_args.body)
@@ -672,7 +1030,7 @@ async def create_transport(
         )
 
     elif isinstance(runner_args, SmallWebRTCRunnerArguments):
-        params = _get_transport_params("webrtc", transport_params)
+        params = _get_transport_params("webrtc", transport_params, overrides)
 
         from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
@@ -683,7 +1041,7 @@ async def create_transport(
 
     elif isinstance(runner_args, WebSocketRunnerArguments):
         if runner_args.transport_type == "websocket":
-            params = _get_transport_params("websocket", transport_params)
+            params = _get_transport_params("websocket", transport_params, overrides)
             from pipecat.transports.websocket.fastapi import FastAPIWebsocketTransport
 
             return FastAPIWebsocketTransport(websocket=runner_args.websocket, params=params)
@@ -696,14 +1054,24 @@ async def create_transport(
         runner_args.transport_type = transport_type
         runner_args.call_data = call_data
 
-        params = _get_transport_params(transport_type, transport_params)
+        if transport_type == "eval":
+            from pipecat.evals.fastapi_transport import EvalFastAPIWebsocketTransport
+            from pipecat.evals.serializer import EvalConnectionFlags
+
+            return EvalFastAPIWebsocketTransport(
+                runner_args.websocket,
+                _get_eval_transport_params(transport_params, overrides),
+                EvalConnectionFlags.model_validate(call_data.body),
+            )
+
+        params = _get_transport_params(transport_type, transport_params, overrides)
 
         # Create telephony transport with pre-parsed data
         return await _create_telephony_transport(
             runner_args.websocket, params, transport_type, call_data
         )
     elif isinstance(runner_args, LiveKitRunnerArguments):
-        params = _get_transport_params("livekit", transport_params)
+        params = _get_transport_params("livekit", transport_params, overrides)
 
         from pipecat.transports.livekit.transport import LiveKitTransport
 
@@ -719,18 +1087,9 @@ async def create_transport(
         # RTVIProcessor and pass an RTVIObserver to the task. Default the
         # serializer to EvalSerializer so examples only need to opt into
         # audio input.
-        from pipecat.evals.serializer import EvalSerializer
-        from pipecat.evals.transport import EvalTransport, EvalTransportParams
+        from pipecat.evals.transport import EvalTransport
 
-        params = _get_transport_params("eval", transport_params)
-        if not isinstance(params, EvalTransportParams):
-            raise ValueError(
-                "Eval transport params must be an EvalTransportParams instance. "
-                "Set transport_params['eval'] to a lambda returning "
-                "EvalTransportParams(audio_in_enabled=True)."
-            )
-        if params.serializer is None:
-            params.serializer = EvalSerializer()
+        params = _get_eval_transport_params(transport_params, overrides)
 
         # EvalTransport handles the eval-only behavior: the virtual mic, skip-TTS
         # before an on-connect greeting, and audio capture/recording.
@@ -739,6 +1098,8 @@ async def create_transport(
             host=runner_args.host,
             port=runner_args.port,
         )
+    elif isinstance(runner_args, SIPRunnerArguments):
+        return _create_sip_transport(runner_args, transport_params, overrides)
     elif isinstance(runner_args, VonageRunnerArguments):
         from pipecat.transports.vonage.video_connector import (
             VonageVideoConnectorTransport,
@@ -758,6 +1119,7 @@ async def create_transport(
                 **webrtc_params.model_dump(),
                 video_in_auto_subscribe=True,
             )
+        params = _apply_transport_overrides(params, overrides)
 
         return VonageVideoConnectorTransport(
             runner_args.application_id,
@@ -766,13 +1128,17 @@ async def create_transport(
             params=params,
         )
     elif isinstance(runner_args, MOQRunnerArguments):
-        params = _get_transport_params("moq", transport_params)
+        params = _get_transport_params("moq", transport_params, overrides)
 
         from pipecat.transports.moq.transport import MOQParams, MOQTransport
 
-        # Convert TransportParams to MOQParams if needed, applying runner args
+        # Convert TransportParams to MOQParams if needed, applying runner args.
+        # Only the fields that were set carry over, so MOQParams keeps its own
+        # defaults, such as its sample rates, for the rest.
         if not isinstance(params, MOQParams):
-            params = MOQParams(**params.model_dump())
+            params = MOQParams(**params.model_dump(exclude_unset=True))
+        if runner_args.relay_url is not None:
+            params.relay_url = runner_args.relay_url
         params.verify_ssl = runner_args.verify_ssl
         params.namespace = runner_args.namespace
         params.participant_id = runner_args.participant_id
@@ -783,12 +1149,15 @@ async def create_transport(
         params.serve_tls_cert = runner_args.serve_tls_cert
         params.serve_tls_key = runner_args.serve_tls_key
 
-        transport = MOQTransport(
-            params=params,
-            host=runner_args.host,
-            port=runner_args.port,
-            path=runner_args.path,
-        )
+        # Host and port only matter when the URL is composed from them (and,
+        # in serve mode, for the default bind); when the runner arguments
+        # carry a URL instead, the transport's defaults stay in place.
+        transport_kwargs: dict = {"path": runner_args.path}
+        if runner_args.host is not None:
+            transport_kwargs["host"] = runner_args.host
+        if runner_args.port is not None:
+            transport_kwargs["port"] = runner_args.port
+        transport = MOQTransport(params=params, **transport_kwargs)
 
         # Auto-wire the runner back-channel: when the transport finishes
         # MOQ bring-up, copy out the cert fingerprints (serve mode) and
@@ -804,5 +1173,17 @@ async def create_transport(
 
         return transport
 
+    elif _sip_account_available(runner_args):
+        # Plain arguments with a SIP account in the body or the environment: resolve and
+        # convert them here so the bot writes the same line it would under the runner.
+        import aiohttp
+
+        from pipecat.runner.sip import configure, sip_runner_arguments
+
+        async with aiohttp.ClientSession() as session:
+            config = await configure(session, body=getattr(runner_args, "body", None))
+        return _create_sip_transport(
+            sip_runner_arguments(config, runner_args), transport_params, overrides
+        )
     else:
         raise ValueError(f"Unsupported runner arguments type: {type(runner_args)}")

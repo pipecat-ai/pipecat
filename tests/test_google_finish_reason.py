@@ -7,7 +7,6 @@
 """Tests for finish_reason handling in GoogleLLMService."""
 
 from contextlib import contextmanager
-from unittest.mock import patch
 
 import pytest
 from google.genai.types import (
@@ -25,7 +24,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.google.llm import GoogleLLMService
+from tests.google_llm_helpers import FakeGenaiModels, chunks, google_llm_service, run_context
 
 
 def _chunk(*, parts=None, finish_reason=None) -> GenerateContentResponse:
@@ -47,31 +46,16 @@ def _captured_warnings():
         logger.remove(sink_id)
 
 
-async def _stream(*chunks):
+async def _stream(*responses):
     """Run a context through the service against a canned stream.
 
     Returns:
         The pushed frames and any warnings logged while streaming.
     """
-    service = GoogleLLMService(api_key="test-key")
-    frames = []
+    service = google_llm_service(FakeGenaiModels(chunks(*responses)))
 
-    async def capture_frame(frame, direction=None):
-        frames.append(frame)
-
-    async def fake_stream(context):
-        async def generator():
-            for chunk in chunks:
-                yield chunk
-
-        return generator()
-
-    with (
-        patch.object(service, "push_frame", capture_frame),
-        patch.object(service, "_stream_content", fake_stream),
-        _captured_warnings() as warnings,
-    ):
-        await service._process_context(LLMContext())
+    with _captured_warnings() as warnings:
+        frames, _ = await run_context(service)
 
     return frames, warnings
 
@@ -81,8 +65,8 @@ async def test_response_is_bracketed_when_no_text_is_generated():
     """An empty response still opens and closes, so aggregators aren't left waiting."""
     frames, warnings = await _stream(_chunk(parts=[], finish_reason=FinishReason.STOP))
 
-    assert isinstance(frames[0], LLMFullResponseStartFrame)
-    assert isinstance(frames[-1], LLMFullResponseEndFrame)
+    types = [type(f) for f in frames]
+    assert types[-2:] == [LLMFullResponseStartFrame, LLMFullResponseEndFrame]
     assert warnings == []
 
 
@@ -141,3 +125,52 @@ async def test_chunks_without_finish_reason_log_no_warning():
 
     assert [f.text for f in frames if isinstance(f, LLMTextFrame)] == ["Partial", " text."]
     assert warnings == []
+
+
+async def _run_inference(*, parts=None, finish_reason=None):
+    """Run a one-shot inference against a canned, complete response.
+
+    Returns:
+        The returned text and any warnings logged during the call.
+    """
+    models = FakeGenaiModels(response=_chunk(parts=parts, finish_reason=finish_reason))
+    service = google_llm_service(models)
+
+    with _captured_warnings() as warnings:
+        result = await service.run_inference(LLMContext())
+
+    return result, warnings
+
+
+@pytest.mark.asyncio
+async def test_run_inference_normal_stop_logs_no_warning():
+    """A one-shot reply that ended normally is returned without a warning."""
+    result, warnings = await _run_inference(
+        parts=[Part(text="Hello there.")], finish_reason=FinishReason.STOP
+    )
+
+    assert result == "Hello there."
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", [FinishReason.SAFETY, FinishReason.PROHIBITED_CONTENT])
+async def test_run_inference_withheld_reply_logs_the_reason(finish_reason):
+    """A withheld one-shot reply returns None and logs why."""
+    result, warnings = await _run_inference(parts=None, finish_reason=finish_reason)
+
+    assert result is None
+    assert len(warnings) == 1
+    assert finish_reason.name in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_run_inference_truncated_reply_is_returned_with_a_warning():
+    """A reply cut off at the output token limit is still returned, with a warning."""
+    result, warnings = await _run_inference(
+        parts=[Part(text="The conversation so far cove")], finish_reason=FinishReason.MAX_TOKENS
+    )
+
+    assert result == "The conversation so far cove"
+    assert len(warnings) == 1
+    assert "MAX_TOKENS" in warnings[0]

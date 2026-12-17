@@ -87,6 +87,13 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
         )
         self.sample_rates_patch.start()
 
+        # krisp_instance keeps the krisp_audio module from whichever test file
+        # imported it first, which may be another file's mock without a version.
+        self.krisp_instance_patch = patch(
+            "pipecat.audio.krisp_instance.krisp_audio", self.mock_krisp_audio
+        )
+        self.krisp_instance_patch.start()
+
         # Patch KrispVivaSDKManager
         self.sdk_manager_patcher = patch(
             "pipecat.audio.filters.krisp_viva_filter.KrispVivaSDKManager"
@@ -99,6 +106,7 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
         """Clean up test fixtures after each test method."""
         # Stop all patchers
         self.sample_rates_patch.stop()
+        self.krisp_instance_patch.stop()
         self.sdk_manager_patcher.stop()
 
         # Remove temporary model file
@@ -125,6 +133,14 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
 
             # Verify SDK was NOT acquired during initialization (happens in start())
             self.mock_sdk_manager.acquire.assert_not_called()
+            self.assertEqual(filter_instance._model_path, self.model_path)
+
+    async def test_initialization_with_deprecated_env_variable(self):
+        """Test that the KRISP_VIVA_MODEL_PATH fallback works and warns."""
+        with patch.dict(os.environ, {"KRISP_VIVA_MODEL_PATH": self.model_path}, clear=True):
+            with self.assertWarnsRegex(DeprecationWarning, "KRISP_VIVA_MODEL_PATH"):
+                filter_instance = KrispVivaFilter()
+
             self.assertEqual(filter_instance._model_path, self.model_path)
 
     async def test_initialization_without_model_path(self):
@@ -371,21 +387,20 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
 
         self.mock_session.process.assert_called_once()
 
-    async def test_filter_error_handling(self):
-        """Test that filter handles processing errors gracefully."""
+    async def test_filter_raises_processing_errors(self):
+        """Test that a processing error is raised for the transport to report."""
         filter_instance = KrispVivaFilter(model_path=self.model_path)
         await filter_instance.start(16000)
 
         # Make session.process raise an exception
-        self.mock_session.process.side_effect = Exception("Processing error")
+        self.mock_session.process.side_effect = RuntimeError("Processing error")
 
         # Create audio data for one complete frame
         samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
         input_audio = samples.tobytes()
 
-        # Should return original audio on error
-        output_audio = await filter_instance.filter(input_audio)
-        self.assertEqual(output_audio, input_audio)
+        with self.assertRaises(RuntimeError):
+            await filter_instance.filter(input_audio)
 
     async def test_filter_different_sample_rates(self):
         """Test filtering with different sample rates."""

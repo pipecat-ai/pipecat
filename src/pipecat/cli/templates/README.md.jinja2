@@ -4,8 +4,6 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/how_it_works_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/how_it_works_twilio_daily_sip.jinja2' %}
 {% endif %}
 ## Configuration
 
@@ -44,8 +42,6 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/setup_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/setup_twilio_daily_sip.jinja2' %}
 {% else %}
 ## Setup
 {% if 'twilio' in transports %}
@@ -55,6 +51,10 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 {% if 'telnyx' in transports %}
 
 {% include '_readme_blocks/setup_telnyx.jinja2' %}
+{% endif %}
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
+
+{% include '_readme_blocks/setup_sip.jinja2' %}
 {% endif %}
 
 ### Server
@@ -83,10 +83,23 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
    ```bash
    uv run bot.py
    ```
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
 
+   For a SIP call, run `uv run bot.py -t sip -d` instead (see Setting Up SIP).
+{% endif %}
+
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
+   The runner serves every transport; the caller selects which one (a web/mobile
+   client picks its transport when it connects). To talk to the bot locally, open
+   http://localhost:7860/client. It runs over SmallWebRTC, a dev dependency that
+   the Docker image (`uv sync --no-dev`) leaves out.
+{% else %}
    The runner serves every transport; the caller selects which one (a web/mobile
    client picks its transport when it connects; a telephony provider connects to
-   `/ws`).
+   `/ws`). To talk to the bot locally, open http://localhost:7860/client. It runs
+   over SmallWebRTC, a dev dependency that the Docker image (`uv sync --no-dev`)
+   leaves out.
+{% endif %}
 {% if has_telephony %}
 
    For telephony, expose the bot with a public tunnel and point your provider's
@@ -104,10 +117,12 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 This project includes behavioral evals: scripted conversations that drive the bot headless — no live call needed. Starter scenarios live in `server/evals/`; edit them as your bot takes shape and copy them to add more.
 
-From `server/`, run the bot with the eval transport, then drive scenarios against it from a second terminal (the bot stays up across runs):
+The eval tooling is a dev dependency: `uv sync` installs it, and the Docker image, which syncs with `--no-dev`, leaves it out. A deployed bot needs nothing extra: `create_transport()` in `bot.py` builds the eval transport when the harness connects.
+
+From `server/`, run the bot, then drive scenarios against it from a second terminal (the bot stays up across runs):
 
 ```bash
-uv run bot.py -t eval
+uv run bot.py
 {% if mode == 'cascade' %}
 # In another terminal:
 uv run pipecat eval run evals/starter_text.yaml -v    # fast text-mode check
@@ -145,7 +160,52 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 
    {% if client_server == "vite" %}
    > **Note:** Environment variables in Vite are bundled into the client and exposed in the browser. For production applications that require secret protection, consider implementing a backend proxy server to handle API requests and manage sensitive credentials securely.
+
    {% endif %}
+{% if client_framework == "react" %}
+   The client renders the [Pipecat UI](https://ui.pipecat.ai) console: the connect flow, transcript, metrics, device and session info, and a live event stream. Pipecat UI is a shadcn registry, so its components are installed as source under `src/components/pipecat`, `src/hooks` and `src/lib`, and they are yours to edit and style.
+
+   The console is built from those same components. To build your own UI, replace it with a composition of your own; this is the minimal one:
+
+   ```tsx
+   import { PipecatClientProvider } from '@pipecat-ai/client-react';
+
+   import { BotAudioOutput } from '@/components/pipecat/bot-audio';
+   import { ConnectButton } from '@/components/pipecat/connect-button';
+   import { Conversation } from '@/components/pipecat/conversation';
+   import { UserAudioControl } from '@/components/pipecat/user-audio-control';
+   import {
+     DEFAULT_TRANSPORT,
+     TRANSPORT_FACTORIES,
+     TRANSPORT_PROPS,
+   } from '@/config';
+   import { usePipecatApp } from '@/hooks/use-pipecat-app';
+
+   export const VoiceApp = () => {
+     const { client, connect, disconnect } = usePipecatApp({
+       transportType: DEFAULT_TRANSPORT,
+       transportFactory: TRANSPORT_FACTORIES[DEFAULT_TRANSPORT],
+       ...TRANSPORT_PROPS[DEFAULT_TRANSPORT],
+     });
+     if (!client) return null;
+     return (
+       <PipecatClientProvider client={client}>
+         <Conversation />
+         <UserAudioControl />
+         <ConnectButton onConnect={connect} onDisconnect={disconnect} />
+         <BotAudioOutput />
+       </PipecatClientProvider>
+     );
+   };
+   ```
+
+   To add more components or pull in upstream changes, use the shadcn CLI; the `@pipecat` registry is already configured in `components.json`:
+
+   ```bash
+   npx shadcn@latest add @pipecat/audio-visualizer-wave
+   npx shadcn@latest add @pipecat/conversation --diff
+   ```
+{% endif %}
 
 4. **Run development server**:
 
@@ -164,8 +224,6 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/project_structure_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/project_structure_twilio_daily_sip.jinja2' %}
 {% else %}
 ## Project Structure
 
@@ -205,9 +263,15 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 
 ## Deploying to Pipecat Cloud
 
+Deploying uses the Pipecat CLI's Pipecat Cloud plugin. Install the CLI with it:
+
+```bash
+uv tool install "pipecat-ai[cli]" --with pipecatcloud
+```
+
 This project is configured for deployment to Pipecat Cloud. You can learn how to deploy to Pipecat Cloud in the [Pipecat Quickstart Guide](https://docs.pipecat.ai/getting-started/quickstart#step-2-deploy-to-production).
 
-Refer to the [Pipecat Cloud Documentation](https://docs.pipecat.ai/deployment/pipecat-cloud/introduction) to learn more about configuring, deploying, and managing your agents in Pipecat Cloud.
+Refer to the [Pipecat Cloud Documentation](https://docs.pipecat.ai/pipecat-cloud/introduction) to learn more about configuring, deploying, and managing your agents in Pipecat Cloud.
 
 {% endif %}
 {% if enable_observability %}
@@ -258,7 +322,7 @@ pipecat context-hub install
 
 - [Pipecat Documentation](https://docs.pipecat.ai/)
 {% if generate_client and client_framework == "react" %}
-- [Voice UI Kit Documentation](https://voiceuikit.pipecat.ai/)
+- [Pipecat UI Documentation](https://ui.pipecat.ai)
 {% endif %}
 - [Pipecat GitHub](https://github.com/pipecat-ai/pipecat)
 - [Pipecat Examples](https://github.com/pipecat-ai/pipecat-examples)

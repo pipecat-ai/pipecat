@@ -6,6 +6,7 @@
 
 """Main project generator that orchestrates file creation."""
 
+import json
 import shutil
 import subprocess
 import sys
@@ -149,13 +150,8 @@ class ProjectGenerator:
         # 1. Generate bot.py (in server/)
         self._generate_bot_file(server_path)
 
-        # 1b. Generate server.py and server_utils.py for Daily PSTN and Twilio + Daily SIP
-        if (
-            "daily_pstn_dialin" in self.config.transports
-            or "daily_pstn_dialout" in self.config.transports
-            or "twilio_daily_sip_dialin" in self.config.transports
-            or "twilio_daily_sip_dialout" in self.config.transports
-        ):
+        # 1b. Generate server.py and server_utils.py for Daily PSTN dial-out
+        if "daily_pstn_dialout" in self.config.transports:
             self._generate_server_files(server_path)
 
         # 2. Generate pyproject.toml (in server/)
@@ -192,28 +188,9 @@ class ProjectGenerator:
         return project_path
 
     def _generate_server_files(self, project_path: Path) -> None:
-        """Generate server.py and server_utils.py for Daily PSTN dial-out or Twilio + Daily SIP."""
-        # Determine which templates to use based on transport type and mode
-        if self.config.daily_pstn_mode:
-            # Daily PSTN - only dial-out has server files (dial-in doesn't need them)
-            if self.config.daily_pstn_mode == "dial-in":
-                # Daily PSTN dial-in doesn't require server.py/server_utils.py
-                return
-            mode = self.config.daily_pstn_mode  # 'dial-out'
-            server_template_name = f"server/server_pstn_{mode.replace('-', '')}.py.jinja2"
-            utils_template_name = f"server/server_utils_pstn_{mode.replace('-', '')}.py.jinja2"
-        elif self.config.twilio_daily_sip_mode:
-            # Twilio + Daily SIP
-            mode = self.config.twilio_daily_sip_mode  # 'dial-in' or 'dial-out'
-            server_template_name = (
-                f"server/server_twilio_daily_sip_{mode.replace('-', '')}.py.jinja2"
-            )
-            utils_template_name = (
-                f"server/server_utils_twilio_daily_sip_{mode.replace('-', '')}.py.jinja2"
-            )
-        else:
-            # Shouldn't happen, but provide a fallback
-            return
+        """Generate server.py and server_utils.py for Daily PSTN dial-out."""
+        server_template_name = "server/server_pstn_dialout.py.jinja2"
+        utils_template_name = "server/server_utils_pstn_dialout.py.jinja2"
 
         # Generate server.py
         server_template = self.env.get_template(server_template_name)
@@ -287,6 +264,7 @@ class ProjectGenerator:
             "transcription": self.config.transcription,
             "observability": self.config.enable_observability,
             "eval": self.config.enable_eval,
+            "video_in_sources": self.config.video_input,
         }
 
         # Get imports
@@ -317,7 +295,7 @@ class ProjectGenerator:
             "enable_eval": self.config.enable_eval,
             "service_configs": ServiceRegistry.SERVICE_CONFIGS,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
             "needs_session": needs_session,
         }
 
@@ -350,19 +328,22 @@ class ProjectGenerator:
         # Extract all required extras
         extras = ServiceLoader.extract_extras_for_services(services)
 
-        # The `evals` extra bundles the `pipecat eval` command and the harness's
-        # local speech stack (Kokoro + Moonshine) to run the starter scenarios.
-        if self.config.enable_eval:
-            extras.add("evals")
-
-        # Build the pipecat-ai dependency string. Floor at 1.4.0: generated bots use
-        # create_transport + the typed CallData/runner-args API, which land in 1.4.0.
+        # The floor tracks the release the templates are written against, so new
+        # projects get the APIs they use.
+        pipecat_floor = ">=1.19.0"
         pipecat_extras = ",".join(sorted(extras))
-        pipecat_dependency = f"pipecat-ai[{pipecat_extras}]>=1.4.0"
+        pipecat_dependency = f"pipecat-ai[{pipecat_extras}]{pipecat_floor}"
 
         context = {
             "project_name": self.config.project_name,
             "pipecat_dependency": pipecat_dependency,
+            "evals_dependency": f"pipecat-ai[evals]{pipecat_floor}",
+            # Every bot can be tested locally over SmallWebRTC; it is a runtime
+            # dependency only when it is a production transport.
+            "webrtc_dev_dependency": None
+            if "webrtc" in extras
+            else f"pipecat-ai[webrtc]{pipecat_floor}",
+            "enable_eval": self.config.enable_eval,
             "deploy_to_cloud": self.config.deploy_to_cloud,
             "enable_observability": self.config.enable_observability,
             "transports": self.config.transports,
@@ -384,11 +365,38 @@ class ProjectGenerator:
             "realtime_service": self.config.realtime_service,
             "video_service": self.config.video_service,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
+            "env_setting": self._env_setting,
         }
 
         content = template.render(**context)
         (project_path / ".env.example").write_text(content, encoding="utf-8")
+
+    def _env_setting(self, env_var: str) -> str:
+        """The .env.example line for a model or voice setting the bot reads.
+
+        A setting with a default is shown commented out with that default, which the
+        bot falls back to; one whose service has no default must be set.
+
+        Raises:
+            ValueError: If no selected service reads ``env_var``.
+        """
+        defaults: dict[str, str | int | None] = {}
+        for service in (
+            self.config.stt_service,
+            self.config.llm_service,
+            self.config.tts_service,
+            self.config.realtime_service,
+            self.config.video_service,
+        ):
+            if service:
+                defaults.update(ServiceRegistry.SETTING_DEFAULTS.get(service, {}))
+        if env_var not in defaults:
+            raise ValueError(f".env.example names {env_var}, which no selected service reads")
+        default = defaults[env_var]
+        if default is None:
+            return f"# Required: the service has no default.\n{env_var}="
+        return f"# {env_var}={default}"
 
     def _generate_eval_scenarios(self, server_path: Path) -> None:
         """Generate starter eval scenarios in server/evals/.
@@ -441,7 +449,7 @@ class ProjectGenerator:
 
         # Categorize transports for the run instructions
         telephony_transports = {"twilio", "telnyx", "plivo", "exotel"}
-        webrtc_transports = {"smallwebrtc", "daily"}
+        webrtc_transports = {"smallwebrtc", "daily", "livekit"}
         has_telephony = any(t in telephony_transports for t in self.config.transports)
         has_webrtc = any(t in webrtc_transports for t in self.config.transports)
 
@@ -483,7 +491,7 @@ class ProjectGenerator:
             "has_telephony": has_telephony,
             "has_webrtc": has_webrtc,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
         }
 
         content = template.render(**context)
@@ -496,7 +504,7 @@ class ProjectGenerator:
         context = {
             "transports": self.config.transports,
             "daily_pstn_mode": self.config.daily_pstn_mode,
-            "twilio_daily_sip_mode": self.config.twilio_daily_sip_mode,
+            "sip_mode": self.config.sip_mode,
         }
 
         content = template.render(**context)
@@ -509,6 +517,9 @@ class ProjectGenerator:
         context = {
             "project_name": self.config.project_name,
             "enable_krisp": self.config.enable_krisp,
+            "video_input": self.config.video_input,
+            "video_output": self.config.video_output,
+            "min_agents": self.config.min_agents,
         }
 
         content = template.render(**context)
@@ -531,17 +542,13 @@ class ProjectGenerator:
                 f"  • Go to your project: [bold cyan]cd {self.config.project_name}[/bold cyan]"
             )
 
-        # Check if this is Daily PSTN or Twilio + Daily SIP (special handling)
+        # Daily PSTN runs a server.py alongside the bot (special handling)
         is_daily_pstn = any(
             t in ["daily_pstn_dialin", "daily_pstn_dialout"] for t in self.config.transports
         )
-        is_twilio_daily_sip = any(
-            t in ["twilio_daily_sip_dialin", "twilio_daily_sip_dialout"]
-            for t in self.config.transports
-        )
 
-        if is_daily_pstn or is_twilio_daily_sip:
-            # Special instructions for Daily PSTN and Twilio + Daily SIP
+        if is_daily_pstn:
+            # Special instructions for Daily PSTN
             console.print("\n  [bold]Server setup:[/bold]")
             console.print("  • Go to server: [bold cyan]cd server[/bold cyan]")
             console.print("  • Install dependencies: [bold cyan]uv sync[/bold cyan]")
@@ -553,7 +560,7 @@ class ProjectGenerator:
 
             if self.config.deploy_to_cloud:
                 console.print(
-                    "\n[dim]See https://docs.pipecat.ai/deployment/pipecat-cloud for deployment info.[/dim]\n"
+                    "\n[dim]See https://docs.pipecat.ai/pipecat-cloud/introduction for deployment info.[/dim]\n"
                 )
             else:
                 console.print(
@@ -586,6 +593,11 @@ class ProjectGenerator:
         has_telephony = any(t in telephony_transports for t in self.config.transports)
 
         console.print("  • Run your bot: [bold cyan]uv run bot.py[/bold cyan]")
+        if {"sip_dialin", "sip_dialout"} & set(self.config.transports):
+            console.print(
+                "  • Take a SIP call: [bold cyan]uv run bot.py -t sip -d[/bold cyan] "
+                "(see the README's SIP setup)"
+            )
         if self.config.enable_eval:
             starter = (
                 "evals/starter_text.yaml"
@@ -593,7 +605,7 @@ class ProjectGenerator:
                 else "evals/starter_audio.yaml"
             )
             console.print(
-                "  • Test it headless: [bold cyan]uv run bot.py -t eval[/bold cyan], then in "
+                "  • Test it with evals: [bold cyan]uv run bot.py[/bold cyan], then in "
                 f"another terminal [bold cyan]uv run pipecat eval run {starter} -v[/bold cyan]"
             )
         if has_telephony:
@@ -605,7 +617,7 @@ class ProjectGenerator:
         # Add cloud deployment info if applicable
         if self.config.deploy_to_cloud:
             console.print(
-                "\n[dim]See https://docs.pipecat.ai/deployment/pipecat-cloud for deployment info.[/dim]\n"
+                "\n[dim]See https://docs.pipecat.ai/pipecat-cloud/introduction for deployment info.[/dim]\n"
             )
         else:
             console.print("\n[dim]See README.md for detailed setup instructions.[/dim]\n")
@@ -645,6 +657,11 @@ class ProjectGenerator:
 
         # Copy all files and render .jinja2 templates
         self._copy_and_render_directory(source_template_dir, client_path)
+
+        # React clients also get the vendored Pipecat UI component source, which
+        # the shadcn CLI would otherwise install into src/.
+        if self.config.client_framework == "react":
+            self._copy_and_render_directory(self._pipecat_ui_dir() / "src", client_path / "src")
 
     def _copy_and_render_directory(self, source_dir: Path, dest_dir: Path) -> None:
         """Recursively copy directory contents, rendering .jinja2 templates.
@@ -701,18 +718,63 @@ class ProjectGenerator:
             console.print(f"[red]{e}[/red]")
             raise
 
-        # Prepare context - only need transport values and project name
+        # Prepare context - transport values, the npm packages those transports
+        # need in the client, project name and the npm dependencies the vendored
+        # Pipecat UI snapshot needs
         # Transform transport strings to objects for template iteration
         transport_objects = [{"value": t} for t in self.config.transports]
 
         context = {
             "project_name": self.config.project_name,
             "transports": transport_objects,
+            "transport_packages": self._client_transport_packages(),
+            "ui_dependencies": self._pipecat_ui_dependencies(),
         }
 
         # Render and write
         rendered = template.render(**context)
         dest_file.write_text(rendered, encoding="utf-8")
+
+    def _client_transport_packages(self) -> dict[str, str]:
+        """Return the npm packages the selected web transports need in the client."""
+        packages: dict[str, str] = {}
+        for value in self.config.transports:
+            service = ServiceLoader.get_service_by_value(ServiceRegistry.WEBRTC_TRANSPORTS, value)
+            if service and service.client_package and service.client_package_version:
+                packages[service.client_package] = service.client_package_version
+        return packages
+
+    @staticmethod
+    def _pipecat_ui_dir() -> Path:
+        """Return the vendored Pipecat UI snapshot directory.
+
+        The snapshot is what ``npx shadcn add @pipecat/...`` installs into a
+        project; ``scripts/cli/sync-pipecat-ui.mjs`` refreshes it from the registry.
+        """
+        import pipecat.cli
+
+        return Path(pipecat.cli.__file__).parent / "templates" / "client" / "_pipecat_ui"
+
+    def _pipecat_ui_dependencies(self) -> dict[str, str]:
+        """Return the npm dependency ranges recorded with the Pipecat UI snapshot.
+
+        Raises:
+            RuntimeError: If the snapshot manifest is missing or malformed.
+        """
+        manifest = self._pipecat_ui_dir() / "dependencies.json"
+        try:
+            dependencies = json.loads(manifest.read_text(encoding="utf-8"))["dependencies"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise RuntimeError(
+                f"Pipecat UI snapshot manifest missing or malformed at {manifest}; "
+                "regenerate it with `node scripts/cli/sync-pipecat-ui.mjs`"
+            ) from e
+        if not isinstance(dependencies, dict):
+            raise RuntimeError(
+                f"Pipecat UI snapshot manifest at {manifest} has no dependency map; "
+                "regenerate it with `node scripts/cli/sync-pipecat-ui.mjs`"
+            )
+        return dependencies
 
     def _ruff_command(self) -> list[str]:
         """Resolve the command used to invoke Ruff.
@@ -739,7 +801,7 @@ class ProjectGenerator:
             fmt = subprocess.run(
                 [*ruff, "format", str(project_path)],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 check=False,
             )
 
@@ -747,7 +809,7 @@ class ProjectGenerator:
             imports = subprocess.run(
                 [*ruff, "check", "--fix", "--select", "I", str(project_path)],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
                 check=False,
             )
         except (FileNotFoundError, OSError) as e:
