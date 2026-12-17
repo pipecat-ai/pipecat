@@ -82,7 +82,7 @@ class TestRTVIObserverPushes(unittest.IsolatedAsyncioTestCase):
         frame = VADUserStartedSpeakingFrame()
 
         await self._push(frame)
-        self.observer._apply_config(RTVIConfigureObserverFrame(vad_user_speaking_enabled=True))
+        await self._push(RTVIConfigureObserverFrame(vad_user_speaking_enabled=True))
         await self._push(frame, first_push=False)
 
         self.observer.send_rtvi_message.assert_not_awaited()
@@ -93,10 +93,10 @@ class TestRTVIObserverPushes(unittest.IsolatedAsyncioTestCase):
         transport = BaseOutputTransport(TransportParams())
 
         await self._push(frame)
-        self.assertEqual(self.observer._queued_aggregated_text_frames, [])
-
         await self._push(frame, first_push=False, source=transport)
-        self.assertEqual(self.observer._queued_aggregated_text_frames, [frame])
+        await self._push(BotStartedSpeakingFrame())
+
+        self.assertEqual(self._sent_outputs(), ["hello"])
 
     @staticmethod
     def _left_out(text, text_type="sentence"):
@@ -257,7 +257,10 @@ class TestRTVIObserverPushes(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_transcription_is_only_sent_as_user_input_without_user_transcription(self):
-        self.observer._params.user_transcription_enabled = False
+        with self.assertWarns(DeprecationWarning):
+            params = RTVIObserverParams(user_transcription_enabled=False)
+        self.observer = RTVIObserver(params=params)
+        self.observer.send_rtvi_message = AsyncMock()
         await self._push(TranscriptionFrame(text="Hello.", user_id="user", timestamp="now"))
 
         self.assertEqual([type(m) for m in self._sent_messages()], [RTVI.UserInputMessage])
@@ -281,7 +284,8 @@ class TestRTVIObserverPushes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((message.data.msg_id, message.data.user_id), ("msg-1", "user"))
 
     async def test_user_input_is_kept_from_the_client_when_disabled(self):
-        self.observer._params.user_input_enabled = False
+        self.observer = RTVIObserver(params=RTVIObserverParams(user_input_enabled=False))
+        self.observer.send_rtvi_message = AsyncMock()
         await self._push(TranscriptionFrame(text="Hello.", user_id="user", timestamp="now"))
         await self._push(UserBackchannelFrame(text="mhm", user_id="user", timestamp="now"))
         await self._push(RTVISendTextFrame(msg_id="msg-1", text="Hello."))
@@ -290,12 +294,45 @@ class TestRTVIObserverPushes(unittest.IsolatedAsyncioTestCase):
 
 
 class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.observer = RTVIObserver(params=RTVIObserverParams(skip_text_types=["status"]))
-        self.observer.send_rtvi_message = AsyncMock()
-        # The bot is speaking, so text is sent right away instead of queued.
-        self.observer._bot_is_speaking = True
+    async def asyncSetUp(self):
         self.transport = BaseOutputTransport(TransportParams())
+        await self._use_observer()
+
+    async def _use_observer(self, *, client_version=None, **params):
+        """Observe with a new observer, the bot speaking so text is sent right away.
+
+        Args:
+            client_version: The protocol version of the connected client, or
+                None for no client.
+            **params: The observer's params, on top of skipping status text.
+        """
+        rtvi = None
+        if client_version:
+            rtvi = SimpleNamespace(client_version=client_version, client_ready=True)
+        params.setdefault("skip_text_types", ["status"])
+        self.observer = RTVIObserver(rtvi, params=RTVIObserverParams(**params))
+        self.observer.send_rtvi_message = AsyncMock()
+        await self._push(BotStartedSpeakingFrame())
+        self.observer.send_rtvi_message.reset_mock()
+
+    async def _assert_forgotten(self, segment):
+        """Check a word of ``segment`` is sent: the segment isn't skipped anymore.
+
+        The word skips text-to-speech, so it is sent whether or not the bot is speaking.
+        """
+        self.observer.send_rtvi_message.reset_mock()
+        word = self._word("late", segment)
+        word.skip_tts = True
+        await self._push(word)
+        self.assertIn("late", self._sent_texts())
+
+    async def _assert_remembered(self, segment):
+        """Check a word of ``segment`` is not sent: the segment is still skipped."""
+        self.observer.send_rtvi_message.reset_mock()
+        word = self._word("late", segment)
+        word.skip_tts = True
+        await self._push(word)
+        self.assertNotIn("late", self._sent_texts())
 
     async def _push(self, frame):
         await self.observer.on_push_frame(
@@ -449,7 +486,7 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
         await self._push(status)
         await self._push(self._progress(status, "One moment, please.", ""))
 
-        self.assertEqual(self.observer._skipped_segment_ids, set())
+        await self._assert_forgotten(status)
 
     async def test_a_skipped_segment_cut_off_is_forgotten_when_the_bot_stops(self):
         status = self._segment("One moment, please.", "status")
@@ -460,17 +497,17 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
         await self._push(BotStoppedSpeakingFrame())
 
         self.assertNotIn("One", self._sent_texts())
-        self.assertEqual(self.observer._skipped_segment_ids, set())
+        await self._assert_forgotten(status)
 
     async def test_a_skipped_segment_cut_off_in_a_pause_is_forgotten_when_the_bot_speaks(self):
         status = self._segment("One moment, please.", "status")
         await self._push(status)
         await self._push(BotStoppedSpeakingFrame())
-        self.assertEqual(self.observer._skipped_segment_ids, {status.id})
+        await self._assert_remembered(status)
 
         await self._push(InterruptionFrame())
         await self._push(BotStartedSpeakingFrame())
-        self.assertEqual(self.observer._skipped_segment_ids, set())
+        await self._assert_forgotten(status)
 
     async def test_a_skipped_segment_spoken_in_one_piece_is_forgotten(self):
         status = self._segment("One moment, please.", "status")
@@ -478,10 +515,7 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
         await self._push(TTSTextFrame(status.text, "status", segment_id=status.id))
 
         self.observer.send_rtvi_message.assert_not_awaited()
-        self.assertEqual(self.observer._skipped_segment_ids, set())
-
-    def _connect_client(self, version):
-        self.observer._rtvi = SimpleNamespace(client_version=version, client_ready=True)
+        await self._assert_forgotten(status)
 
     async def test_a_backchannel_is_sent_as_output_and_tts_text(self):
         backchannel = self._segment("Mm-hmm, go on.", TextType.BACKCHANNEL)
@@ -518,7 +552,7 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
     async def test_a_backchannel_is_kept_from_older_clients(self):
         for version in ([2, 1, 0], [1, 4, 0]):
             with self.subTest(version=version):
-                self._connect_client(version)
+                await self._use_observer(client_version=version)
                 backchannel = self._segment("Mm-hmm, go on.", TextType.BACKCHANNEL)
                 await self._push(backchannel)
                 await self._push(self._word("Mm-hmm,", backchannel))
@@ -526,10 +560,10 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
                 await self._push(self._progress(backchannel, "Mm-hmm, go on.", ""))
 
                 self.observer.send_rtvi_message.assert_not_awaited()
-                self.assertEqual(self.observer._skipped_segment_ids, set())
+                await self._assert_forgotten(backchannel)
 
     async def test_a_backchannel_spoken_in_one_piece_is_kept_from_older_clients(self):
-        self._connect_client([2, 1, 0])
+        await self._use_observer(client_version=[2, 1, 0])
         backchannel = self._segment("Mm-hmm.", TextType.BACKCHANNEL)
         spoken = TTSTextFrame(backchannel.text, TextType.BACKCHANNEL, segment_id=backchannel.id)
         spoken.will_be_spoken = True
@@ -537,12 +571,11 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
         await self._push(spoken)
 
         self.observer.send_rtvi_message.assert_not_awaited()
-        self.assertEqual(self.observer._skipped_segment_ids, set())
+        await self._assert_forgotten(backchannel)
 
     async def test_an_expression_sound_is_sent_as_output_alone(self):
         # Not as TTS text, which a client takes for words the bot spoke.
-        self._connect_client([2, 3, 0])
-        self.observer._params.tts_raw_text_enabled = True
+        await self._use_observer(client_version=[2, 3, 0], tts_raw_text_enabled=True)
         for text, text_type in (
             ("laugh", TextType.EXPRESSION_SOUND),
             ("400", TextType.EXPRESSION_PAUSE),
@@ -559,7 +592,7 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
     async def test_an_expression_sound_is_kept_from_older_clients(self):
         for version in ([2, 2, 0], [1, 4, 0]):
             with self.subTest(version=version):
-                self._connect_client(version)
+                await self._use_observer(client_version=version)
                 for text_type in (TextType.EXPRESSION_SOUND, TextType.EXPRESSION_PAUSE):
                     sound = TTSTextFrame("laugh", text_type, context_id="turn")
                     sound.will_be_spoken = True
@@ -568,7 +601,7 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
                 self.observer.send_rtvi_message.assert_not_awaited()
 
     async def test_a_segment_after_a_backchannel_is_sent_to_older_clients(self):
-        self._connect_client([2, 1, 0])
+        await self._use_observer(client_version=[2, 1, 0])
         backchannel = self._segment("Mm-hmm.", TextType.BACKCHANNEL)
         sentence = self._segment("That sounds fun.", TextType.SENTENCE)
         await self._push(backchannel)
@@ -579,7 +612,7 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._sent_texts(), ["That sounds fun.", "That"])
 
     async def test_a_backchannel_is_kept_from_the_client_when_skipped(self):
-        self.observer._params.skip_text_types = ["status", TextType.BACKCHANNEL]
+        await self._use_observer(skip_text_types=["status", TextType.BACKCHANNEL])
         backchannel = self._segment("Mm-hmm.", TextType.BACKCHANNEL)
         await self._push(backchannel)
         await self._push(self._word("Mm-hmm.", backchannel))

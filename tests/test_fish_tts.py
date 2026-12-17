@@ -6,81 +6,137 @@
 
 """Unit tests for Fish Audio TTS."""
 
-from unittest.mock import AsyncMock
+import asyncio
 
 import ormsgpack
 import pytest
+from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
+from pipecat.frames.frames import ErrorFrame, TTSAudioRawFrame, TTSSpeakFrame
 from pipecat.services.fish.tts import FishAudioTTSService
+from pipecat.tests.utils import run_test
 from pipecat.utils.types import NOT_GIVEN
 
 
+class FakeFishWebsocket:
+    """A Fish Audio socket that records connects and sends, and answers a flush with audio."""
+
+    def __init__(self, audio_chunks=()):
+        self.state = State.OPEN
+        self.connects = []
+        self.sent = []
+        self.audio_chunks = list(audio_chunks)
+        self.incoming = asyncio.Queue()
+
+    async def send(self, data):
+        message = ormsgpack.unpackb(data)
+        self.sent.append(message)
+        if message["event"] == "flush":
+            for chunk in self.audio_chunks:
+                self.incoming.put_nowait(ormsgpack.packb({"event": "audio", "audio": chunk}))
+            self.audio_chunks = []
+
+    async def close(self):
+        self.state = State.CLOSED
+
+    async def __aiter__(self):
+        while True:
+            yield await self.incoming.get()
+
+
+@pytest.fixture
+def fish_socket(monkeypatch):
+    """Route the service's connection to a fake socket and record the connect call."""
+    websocket = FakeFishWebsocket()
+
+    async def connect(uri, **kwargs):
+        websocket.connects.append((uri, kwargs))
+        return websocket
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    return websocket
+
+
+async def _speak(service, *texts):
+    """Run the service with a TTSSpeakFrame per text, returning (down, up) frames."""
+    return await asyncio.wait_for(
+        run_test(service, frames_to_send=[TTSSpeakFrame(text=text) for text in texts]),
+        timeout=5,
+    )
+
+
+def _errors(frames):
+    return [frame.error for frame in frames if isinstance(frame, ErrorFrame)]
+
+
 @pytest.mark.asyncio
-async def test_one_silent_context_writes_off_the_service():
-    service = FishAudioTTSService(api_key="key", max_consecutive_zero_audio_contexts=1)
+async def test_one_silent_context_writes_off_the_service(fish_socket):
+    service = FishAudioTTSService(
+        api_key="key", max_consecutive_zero_audio_contexts=1, stop_frame_timeout_s=0.1
+    )
 
-    assert service._max_consecutive_zero_audio_contexts == 1
+    _, up = await _speak(service, "Hello.")
+
+    assert _errors(up) == ["1 consecutive TTS contexts completed with no audio"]
+    assert not service.is_usable
 
 
 @pytest.mark.asyncio
-async def test_the_silent_context_limit_can_be_raised():
-    service = FishAudioTTSService(api_key="key", max_consecutive_zero_audio_contexts=4)
+async def test_the_silent_context_limit_can_be_raised(fish_socket):
+    service = FishAudioTTSService(
+        api_key="key", max_consecutive_zero_audio_contexts=4, stop_frame_timeout_s=0.1
+    )
 
-    assert service._max_consecutive_zero_audio_contexts == 4
+    _, up = await _speak(service, "Hello.")
+
+    assert len(_errors(up)) == 1
+    assert "completed with no audio" in _errors(up)[0]
+    assert service.is_usable
 
 
-async def _start_request(settings=None):
-    """Connect with a mocked socket and return the start message's request."""
-    service = FishAudioTTSService(api_key="key", settings=settings)
-    websocket = AsyncMock()
-    service._websocket_connect = AsyncMock(return_value=websocket)
+async def _start_request(fish_socket, settings=None):
+    """Connect to a fake socket and return the start message's request."""
+    await run_test(FishAudioTTSService(api_key="key", settings=settings), frames_to_send=[])
 
-    await service._connect_websocket()
-
-    message = ormsgpack.unpackb(websocket.send.await_args.args[0])
+    message = fish_socket.sent[0]
     assert message["event"] == "start"
     return message["request"]
 
 
-async def _connect_headers(settings=None):
-    """Connect with a mocked socket and return the handshake headers."""
-    service = FishAudioTTSService(api_key="key", settings=settings)
-    service._websocket_connect = AsyncMock(return_value=AsyncMock())
+async def _connect_kwargs(fish_socket, settings=None):
+    """Connect to a fake socket and return the connect call's keyword arguments."""
+    await run_test(FishAudioTTSService(api_key="key", settings=settings), frames_to_send=[])
 
-    await service._connect_websocket()
-
-    return service._websocket_connect.await_args.kwargs["additional_headers"]
+    _, kwargs = fish_socket.connects[0]
+    return kwargs
 
 
 @pytest.mark.asyncio
-async def test_default_model_is_s3_pro():
-    headers = await _connect_headers()
+async def test_default_model_is_s3_pro(fish_socket):
+    kwargs = await _connect_kwargs(fish_socket)
 
-    assert headers["model"] == "s3-pro"
-
-
-@pytest.mark.asyncio
-async def test_drama_3_model_is_sent_in_handshake():
-    headers = await _connect_headers(FishAudioTTSService.Settings(model="drama-3"))
-
-    assert headers["model"] == "drama-3"
+    assert kwargs["additional_headers"]["model"] == "s3-pro"
 
 
 @pytest.mark.asyncio
-async def test_socket_accepts_audio_messages_over_1_mib():
-    service = FishAudioTTSService(api_key="key")
-    service._websocket_connect = AsyncMock(return_value=AsyncMock())
+async def test_drama_3_model_is_sent_in_handshake(fish_socket):
+    kwargs = await _connect_kwargs(fish_socket, FishAudioTTSService.Settings(model="drama-3"))
 
-    await service._connect_websocket()
-
-    assert service._websocket_connect.await_args.kwargs["max_size"] == 16 * 1024 * 1024
+    assert kwargs["additional_headers"]["model"] == "drama-3"
 
 
 @pytest.mark.asyncio
-async def test_start_message_omits_unset_request_settings():
-    request = await _start_request()
+async def test_socket_accepts_audio_messages_over_1_mib(fish_socket):
+    kwargs = await _connect_kwargs(fish_socket)
+
+    assert kwargs["max_size"] == 16 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_start_message_omits_unset_request_settings(fish_socket):
+    request = await _start_request(fish_socket)
 
     for name in ("chunk_length", "min_chunk_length", "condition_on_previous_chunks"):
         assert name not in request
@@ -88,14 +144,15 @@ async def test_start_message_omits_unset_request_settings():
 
 
 @pytest.mark.asyncio
-async def test_start_message_carries_set_request_settings():
+async def test_start_message_carries_set_request_settings(fish_socket):
     request = await _start_request(
+        fish_socket,
         FishAudioTTSService.Settings(
             chunk_length=150,
             min_chunk_length=20,
             condition_on_previous_chunks=False,
             prosody_normalize_loudness=False,
-        )
+        ),
     )
 
     assert request["chunk_length"] == 150
@@ -119,41 +176,16 @@ def test_nested_prosody_mapping_carries_normalize_loudness():
     assert delta.prosody_normalize_loudness is False
 
 
-class _Messages:
-    """A websocket stand-in that yields the given messages, then ends."""
-
-    def __init__(self, messages):
-        self._messages = list(messages)
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self._messages:
-            raise StopAsyncIteration
-        return self._messages.pop(0)
-
-
 @pytest.mark.asyncio
-async def test_short_audio_chunks_are_kept():
+async def test_short_audio_chunks_are_kept(fish_socket):
     # A decoded chunk is PCM, so a short one is real audio (an utterance's tail).
-    service = FishAudioTTSService(api_key="key")
     chunks = [b"\x01\x00" * 160, b"\x02\x00" * 1024]
-    service._websocket = _Messages(
-        ormsgpack.packb({"event": "audio", "audio": chunk}) for chunk in chunks
-    )
-    service.get_active_audio_context_id = lambda: "ctx"
-    service.stop_ttfb_metrics = AsyncMock()
-    appended = []
+    fish_socket.audio_chunks = list(chunks)
+    service = FishAudioTTSService(api_key="key", stop_frame_timeout_s=0.1)
 
-    async def append_to_audio_context(context_id, frame):
-        appended.append(frame.audio)
+    down, _ = await _speak(service, "Hello.")
 
-    service.append_to_audio_context = append_to_audio_context
-
-    await service._receive_messages()
-
-    assert appended == chunks
+    assert [frame.audio for frame in down if isinstance(frame, TTSAudioRawFrame)] == chunks
 
 
 class TestS2ExpressionAdapter:

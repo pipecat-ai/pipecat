@@ -8,10 +8,10 @@
 
 import asyncio
 import unittest
-
-from websockets.protocol import State
+from unittest.mock import patch
 
 from pipecat.frames.frames import ErrorFrame
+from pipecat.services import websocket_service
 from pipecat.services.openclaw.client import (
     OpenClawError,
     OpenClawGatewayClient,
@@ -28,6 +28,20 @@ from pipecat.services.openclaw.frames import (
 from pipecat.services.openclaw.gateway import OpenClawGatewayService
 from pipecat.tests.utils import SleepFrame, run_test
 from tests.openclaw_fake_gateway import FakeGateway
+
+
+async def _connect(client: OpenClawGatewayClient):
+    """Connect ``client``, and return the websocket it opened."""
+    opened = []
+    websocket_connect = websocket_service.websocket_connect
+
+    async def connect(*args, **kwargs):
+        opened.append(await websocket_connect(*args, **kwargs))
+        return opened[-1]
+
+    with patch.object(websocket_service, "websocket_connect", connect):
+        await client.connect()
+    return opened[0]
 
 
 class TestOpenClawGatewayClient(unittest.IsolatedAsyncioTestCase):
@@ -316,29 +330,22 @@ class TestOpenClawGatewayClient(unittest.IsolatedAsyncioTestCase):
             url=self.gateway.url, token="test-token", ws_close_timeout=0.5, ws_send_timeout=1.5
         )
         self.addAsyncCleanup(client.disconnect)
-        await client.connect()
+        websocket = await _connect(client)
 
-        self.assertEqual(client._websocket.close_timeout, 0.5)
-        self.assertEqual(client._websocket.send_timeout, 1.5)
+        self.assertEqual(websocket.close_timeout, 0.5)
+        self.assertEqual(websocket.send_timeout, 1.5)
 
     async def test_a_request_that_never_leaves_is_not_left_waiting(self):
         """A send that fails settles the request instead of stranding it."""
 
-        class _BrokenSocket:
-            state = State.OPEN
+        async def send(_):
+            raise ConnectionError("the socket is gone")
 
-            async def send(self, _):
-                raise ConnectionError("the socket is gone")
-
-            async def close(self):
-                pass
-
-        await self.client.connect()
-        self.client._websocket = _BrokenSocket()
+        websocket = await _connect(self.client)
+        websocket.send = send
 
         with self.assertRaises(ConnectionError):
-            await self.client.start("hello")
-        self.assertFalse(self.client._pending)
+            await asyncio.wait_for(self.client.start("hello"), timeout=2)
 
 
 class TestOpenClawGatewayService(unittest.IsolatedAsyncioTestCase):

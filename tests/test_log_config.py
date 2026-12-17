@@ -4,57 +4,75 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for the process-wide logging controls in ``pipecat.utils.log_config``."""
+"""Tests for how ``PIPECAT_LOG_LLM_CONTEXT`` is read, through the lines LLM services log."""
+
+import io
 
 import pytest
+from loguru import logger
 
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.services.llm_service import LLMService
 from pipecat.utils import log_config
 from pipecat.utils.env import InvalidEnvVarValueError
-from pipecat.utils.log_config import (
-    _LLM_CONTEXT_LOG_ENV_VAR,
-    _get_llm_context_log_mode,
-    _LLMContextLogMode,
-)
+
+LLM_CONTEXT_LOG_ENV_VAR = "PIPECAT_LOG_LLM_CONTEXT"
+
+MESSAGES = [{"role": "user", "content": "What's the weather?"}]
+
+
+class LoggingLLMService(LLMService):
+    """Logs the line a service logs when it generates a response."""
+
+    def generate_response(self):
+        self._log_llm_response(LLMContext(messages=MESSAGES))
 
 
 @pytest.fixture(autouse=True)
 def _reset(monkeypatch):
+    # The mode is read from the environment once per process, and nothing
+    # public forgets it, so each test clears the cached mode.
     monkeypatch.setattr(log_config, "_llm_context_log_mode", None)
-    monkeypatch.delenv(_LLM_CONTEXT_LOG_ENV_VAR, raising=False)
+    monkeypatch.delenv(LLM_CONTEXT_LOG_ENV_VAR, raising=False)
+
+
+def _logs_context() -> bool:
+    """Whether a new service's response line includes the context."""
+    sink = io.StringIO()
+    handler_id = logger.add(sink, level="DEBUG", format="{message}")
+    try:
+        LoggingLLMService().generate_response()
+    finally:
+        logger.remove(handler_id)
+    return str(MESSAGES) in sink.getvalue()
 
 
 def test_defaults_to_full():
-    assert _get_llm_context_log_mode() == _LLMContextLogMode.FULL
+    assert _logs_context()
 
 
 @pytest.mark.parametrize("raw", ["", "   "])
 def test_empty_env_var_defaults_to_full(monkeypatch, raw):
-    monkeypatch.setenv(_LLM_CONTEXT_LOG_ENV_VAR, raw)
-    assert _get_llm_context_log_mode() == _LLMContextLogMode.FULL
+    monkeypatch.setenv(LLM_CONTEXT_LOG_ENV_VAR, raw)
+    assert _logs_context()
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        (" Off ", _LLMContextLogMode.OFF),
-        ("FULL", _LLMContextLogMode.FULL),
-    ],
-)
-def test_reads_env_var(monkeypatch, raw, expected):
-    monkeypatch.setenv(_LLM_CONTEXT_LOG_ENV_VAR, raw)
-    assert _get_llm_context_log_mode() == expected
+@pytest.mark.parametrize("raw, full", [(" Off ", False), ("FULL", True)])
+def test_reads_env_var(monkeypatch, raw, full):
+    monkeypatch.setenv(LLM_CONTEXT_LOG_ENV_VAR, raw)
+    assert _logs_context() == full
 
 
 def test_invalid_env_var_raises(monkeypatch):
-    monkeypatch.setenv(_LLM_CONTEXT_LOG_ENV_VAR, "verbose")
+    monkeypatch.setenv(LLM_CONTEXT_LOG_ENV_VAR, "verbose")
     with pytest.raises(InvalidEnvVarValueError) as exc_info:
-        _get_llm_context_log_mode()
-    assert exc_info.value.name == _LLM_CONTEXT_LOG_ENV_VAR
+        LoggingLLMService()
+    assert exc_info.value.name == LLM_CONTEXT_LOG_ENV_VAR
     assert exc_info.value.value == "verbose"
 
 
 def test_env_var_read_once(monkeypatch):
-    monkeypatch.setenv(_LLM_CONTEXT_LOG_ENV_VAR, "off")
-    assert _get_llm_context_log_mode() == _LLMContextLogMode.OFF
-    monkeypatch.setenv(_LLM_CONTEXT_LOG_ENV_VAR, "full")
-    assert _get_llm_context_log_mode() == _LLMContextLogMode.OFF
+    monkeypatch.setenv(LLM_CONTEXT_LOG_ENV_VAR, "off")
+    assert not _logs_context()
+    monkeypatch.setenv(LLM_CONTEXT_LOG_ENV_VAR, "full")
+    assert not _logs_context()

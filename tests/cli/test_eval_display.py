@@ -6,29 +6,18 @@
 
 """Tests for how `pipecat eval` renders a run's outcome."""
 
-import contextlib
-import io
+import re
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from rich.console import Console
 from typer.testing import CliRunner
 
-from pipecat.cli.commands.eval import (
-    _build_scenario_runs,
-    _eval_verdict,
-    _EvalDashboard,
-    _expand_scenario_paths,
-    _finalize_evals,
-    _fmt_duration,
-    _group_outcome,
-    _print_progress,
-    _rate_level,
-    _turn_tally,
-    eval_app,
-)
+from pipecat.cli.commands.eval import _EvalDashboard, eval_app
 from pipecat.evals.results import (
     EvalScriptResult,
     EvalScriptTurnResult,
@@ -38,118 +27,236 @@ from pipecat.evals.results import (
 from pipecat.evals.scenario import EvalKind
 from pipecat.evals.suite import EvalRun
 
+# A scripted scenario file and a simulation file, as `pipecat eval run` loads them.
+_SCRIPT = "name: s\nscenarios: [{name: s, turns: []}]\n"
+_SIMULATION = (
+    "name: book\nsimulator: {service: openai, model: gpt-4o-mini}\nscenarios:\n"
+    "  - name: book\n    persona: A diner.\n    goal: Book a table.\n"
+    "    success: the bot booked a table\n"
+)
 
-def _run(statuses: list[str] | None) -> EvalRun:
-    """An EvalRun whose result has turns in the given statuses (None for no result)."""
-    result = None
-    if statuses is not None:
-        turns = [EvalScriptTurnResult(turn_index=i, status=s) for i, s in enumerate(statuses)]
-        result = EvalScriptResult(
-            scenario_name="s",
-            passed=all(t.status == "passed" for t in turns),
-            turns=turns,
+# A run's turn tally beside its verdict, e.g. "2/3 turns".
+_TALLY = re.compile(r"\d+/\d+ turns")
+
+
+def _script_result(statuses: list[str]) -> EvalScriptResult:
+    """A scripted scenario's result with turns in the given statuses."""
+    turns = [EvalScriptTurnResult(turn_index=i, status=s) for i, s in enumerate(statuses)]
+    return EvalScriptResult(
+        scenario_name="s", passed=all(t.status == "passed" for t in turns), turns=turns
+    )
+
+
+def _simulation_result(succeeded: bool | None) -> EvalSimulationResult:
+    """A simulation's result; ``succeeded=None`` is one that errored out."""
+    if succeeded is None:
+        return EvalSimulationResult(
+            simulation_name="book", succeeded=False, error="bot never answered"
         )
-    return EvalRun(bot="bot", scenario="s", scenario_path=Path("s.yaml"), result=result)
+    return EvalSimulationResult(
+        simulation_name="book",
+        succeeded=succeeded,
+        reason="judged",
+        ended_by="end_call" if succeeded else "max_turns",
+    )
+
+
+def _invoke_run(
+    paths: list[Path],
+    *,
+    result: EvalScriptResult | EvalSimulationResult | None = None,
+    progress: tuple = (),
+    error: Exception | None = None,
+    verbose: bool = False,
+):
+    """Run ``pipecat eval run`` over ``paths`` with stand-in sessions.
+
+    Each session reports ``progress`` and returns ``result``, or fails to start
+    with ``error``. Returns the CLI result and the (scenario, bot URL) of every
+    session started, in order.
+    """
+    started: list[tuple[str, str]] = []
+
+    class _Session:
+        def __init__(self):
+            self.handlers = []
+
+        @classmethod
+        def from_scenario(cls, scenario, bot_url, **kwargs):
+            started.append((scenario.name, bot_url))
+            if error:
+                raise error
+            return cls()
+
+        def add_event_handler(self, name, handler):
+            self.handlers.append(handler)
+
+        async def run(self):
+            for p in progress:
+                for handler in self.handlers:
+                    handler(self, p)
+            return result
+
+    args = ["run", *map(str, paths), "--bot-url", "ws://bot"]
+    with (
+        tempfile.TemporaryDirectory() as logs,
+        patch("pipecat.cli.commands.eval.EvalSession", _Session),
+    ):
+        cli = CliRunner().invoke(eval_app, [*args, "--logs-dir", logs, *(["-v"] * verbose)])
+    return cli, started
+
+
+def _invoke_suite(runs: list[EvalRun]):
+    """Run ``pipecat eval suite`` over ``runs``, already finished; return the CLI result."""
+
+    class _Suite:
+        def __init__(self, manifest):
+            self.runs = runs
+
+        def filter(self, **kwargs):
+            return runs
+
+        def add_event_handler(self, name, handler):
+            self.on_update = handler
+
+        async def run(self, *args, **kwargs):
+            for run in runs:
+                self.on_update(self, run)
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch("pipecat.cli.commands.eval.EvalManifest") as manifest,
+        patch("pipecat.cli.commands.eval.EvalSuite", _Suite),
+    ):
+        manifest.load.return_value = SimpleNamespace(
+            runs_dir=Path(tmp), record=False, concurrency=1
+        )
+        return CliRunner().invoke(eval_app, ["suite", "manifest.yaml"])
+
+
+def _scenario(tmp: str, text: str = _SCRIPT, name: str = "s.yaml") -> Path:
+    """Write a scenario file in ``tmp``."""
+    path = Path(tmp) / name
+    path.write_text(text)
+    return path
 
 
 class TestTurnTally(unittest.TestCase):
+    def _output(self, result: EvalScriptResult) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, _ = _invoke_run([_scenario(tmp)], result=result)
+        return cli.output
+
     def test_fully_driven_run_is_counted(self):
-        self.assertEqual(_turn_tally(_run(["passed", "failed", "passed"])), "2/3 turns")
+        self.assertIn("2/3 turns", self._output(_script_result(["passed", "failed", "passed"])))
         # Nothing passing is still a rate worth printing: every turn was scored.
-        self.assertEqual(_turn_tally(_run(["failed", "failed"])), "0/2 turns")
+        self.assertIn("0/2 turns", self._output(_script_result(["failed", "failed"])))
 
     def test_stopped_run_has_no_rate(self):
         # The undriven turns were never attempted, so any fraction over them would
         # read as turns that failed. Where it stopped is in the failure listing.
         for statuses in (["passed", "failed", "not_run"], ["failed", "not_run"]):
             with self.subTest(statuses=statuses):
-                self.assertEqual(_turn_tally(_run(statuses)), "")
+                self.assertNotRegex(self._output(_script_result(statuses)), _TALLY)
 
     def test_passing_run_says_nothing(self):
         # The ✓ already says it; a tally beside it would only add noise.
-        self.assertEqual(_turn_tally(_run(["passed", "passed"])), "")
+        self.assertNotRegex(self._output(_script_result(["passed", "passed"])), _TALLY)
 
     def test_run_without_turns(self):
-        self.assertEqual(_turn_tally(_run(None)), "")
-        self.assertEqual(_turn_tally(_run([])), "")
+        self.assertNotRegex(self._output(_script_result([])), _TALLY)
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, _ = _invoke_run([_scenario(tmp)], error=RuntimeError("no bot"))
+        self.assertIn("error: RuntimeError: no bot", cli.output)
+        self.assertNotRegex(cli.output, _TALLY)
 
 
 class TestScenarioPathExpansion(unittest.TestCase):
     def test_directory_arguments_expand_in_sorted_order(self):
         with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            (directory / "zeta.yaml").write_text("name: zeta\n")
-            (directory / "alpha.yaml").write_text("name: alpha\n")
-            (directory / "notes.txt").write_text("not a scenario\n")
+            _scenario(tmp, "name: zeta\nscenarios: [{name: a, turns: []}]\n", "zeta.yaml")
+            _scenario(tmp, "name: alpha\nscenarios: [{name: a, turns: []}]\n", "alpha.yaml")
+            _scenario(tmp, "not a scenario\n", "notes.txt")
 
-            paths = _expand_scenario_paths([directory])
+            _, started = _invoke_run([Path(tmp)], result=_script_result([]))
 
-        self.assertEqual(paths, [directory / "alpha.yaml", directory / "zeta.yaml"])
+        self.assertEqual([name for name, _ in started], ["alpha/a", "zeta/a"])
 
     def test_both_yaml_suffixes_are_taken(self):
         """A manifest resolves either suffix, so a directory does too."""
         with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            (directory / "beta.yml").write_text("name: beta\n")
-            (directory / "alpha.yaml").write_text("name: alpha\n")
+            _scenario(tmp, "name: beta\nscenarios: [{name: a, turns: []}]\n", "beta.yml")
+            _scenario(tmp, "name: alpha\nscenarios: [{name: a, turns: []}]\n", "alpha.yaml")
 
-            paths = _expand_scenario_paths([directory])
+            _, started = _invoke_run([Path(tmp)], result=_script_result([]))
 
-        self.assertEqual(paths, [directory / "alpha.yaml", directory / "beta.yml"])
+        self.assertEqual([name for name, _ in started], ["alpha/a", "beta/a"])
 
     def test_include_fragments_are_left_out(self):
         """The judge, user, and simulator blocks a directory's scenarios include have no name."""
         with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            (directory / "alpha.yaml").write_text(
-                "name: alpha\nscenarios: [{name: alpha, turns: []}]\n"
-            )
-            (directory / "judge_text.yaml").write_text("modality: text\n")
-            (directory / "simulator.yaml").write_text("service: openai\n")
-            # Not valid YAML: still taken, so the run reports it instead of hiding it.
-            (directory / "broken.yaml").write_text("name: [broken\n")
+            _scenario(tmp, "name: alpha\nscenarios: [{name: alpha, turns: []}]\n", "alpha.yaml")
+            _scenario(tmp, "modality: text\n", "judge_text.yaml")
+            _scenario(tmp, "service: openai\n", "simulator.yaml")
 
-            paths = _expand_scenario_paths([directory])
+            cli, started = _invoke_run([Path(tmp)], result=_script_result([]))
 
-        self.assertEqual(paths, [directory / "alpha.yaml", directory / "broken.yaml"])
+        self.assertEqual(cli.exit_code, 0, cli.output)
+        self.assertEqual(started, [("alpha/alpha", "ws://bot")])
+
+    def test_a_file_that_is_not_valid_yaml_is_taken(self):
+        """Taken so the run fails on it instead of hiding it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            _scenario(tmp, "name: alpha\nscenarios: [{name: alpha, turns: []}]\n", "alpha.yaml")
+            _scenario(tmp, "name: [broken\n", "broken.yaml")
+
+            cli, _ = _invoke_run([Path(tmp)], result=_script_result([]))
+
+        self.assertEqual(cli.exit_code, 1)
 
     def test_file_arguments_are_preserved(self):
-        scenario = Path("scenario.yaml")
-        self.assertEqual(_expand_scenario_paths([scenario]), [scenario])
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, _ = _invoke_run([Path(tmp) / "scenario.yaml"])
+        self.assertRegex(cli.output, r"scenario.*failed to load")
 
     def test_empty_directory_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(Exception, "No \.yaml or \.yml scenario files found"):
-                _expand_scenario_paths([Path(tmp)])
+            cli, started = _invoke_run([Path(tmp)])
+        self.assertEqual(cli.exit_code, 2)
+        self.assertRegex(" ".join(cli.output.split()), r"No \.yaml or \.yml scenario files found")
+        self.assertEqual(started, [])
 
 
 class TestScenarioRuns(unittest.TestCase):
     def test_a_group_file_becomes_a_run_per_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
-            group = Path(tmp) / "group.yaml"
-            group.write_text(
-                "name: g\nscenarios:\n  - name: a\n    turns: []\n  - name: b\n    turns: []\n"
+            group = _scenario(
+                tmp,
+                "name: g\nscenarios:\n  - name: a\n    turns: []\n  - name: b\n    turns: []\n",
+                "group.yaml",
             )
-            single = Path(tmp) / "single.yaml"
-            single.write_text("name: single\nscenarios: [{name: single, turns: []}]\n")
+            single = _scenario(
+                tmp, "name: single\nscenarios: [{name: single, turns: []}]\n", "single.yaml"
+            )
 
-            runs = _build_scenario_runs([group, single], "ws://bot")
+            _, started = _invoke_run([group, single], result=_script_result([]))
 
-        self.assertEqual([r.scenario for r in runs], ["g/a", "g/b", "single/single"])
-        self.assertEqual([r.scenario_path for r in runs], [group, group, single])
-        self.assertTrue(all(r.bot_url == "ws://bot" for r in runs))
+        self.assertEqual(
+            started, [("g/a", "ws://bot"), ("g/b", "ws://bot"), ("single/single", "ws://bot")]
+        )
 
     def test_a_rubric_entry_has_nothing_to_run(self):
         with tempfile.TemporaryDirectory() as tmp:
-            mixed = Path(tmp) / "mixed.yaml"
-            mixed.write_text(
+            mixed = _scenario(
+                tmp,
                 "name: m\nscenarios:\n  - name: a\n    turns: []\n"
-                "  - name: production\n    success: the bot booked a table\n"
+                "  - name: production\n    success: the bot booked a table\n",
+                "mixed.yaml",
             )
 
-            runs = _build_scenario_runs([mixed], "ws://bot")
+            _, started = _invoke_run([mixed], result=_script_result([]))
 
-        self.assertEqual([r.scenario for r in runs], ["m/a"])
+        self.assertEqual([name for name, _ in started], ["m/a"])
 
     def test_paths_with_nothing_to_run_fail_the_command(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,14 +272,20 @@ class TestScenarioRuns(unittest.TestCase):
 
     def test_a_file_that_fails_to_load_is_one_failed_run(self):
         with tempfile.TemporaryDirectory() as tmp:
-            broken = Path(tmp) / "broken.yaml"
-            broken.write_text("name: broken\n")
+            broken = _scenario(tmp, "name: broken\n", "broken.yaml")
 
-            runs = _build_scenario_runs([broken], "ws://bot")
+            cli, started = _invoke_run([broken])
 
-        self.assertEqual(len(runs), 1)
-        self.assertEqual(runs[0].status, "done")
-        self.assertIn("failed to load", runs[0].error or "")
+        self.assertEqual(started, [])
+        self.assertEqual(cli.exit_code, 1)
+        self.assertIn("failed to load", cli.output)
+        self.assertIn("0/1 passed, 1 failed", cli.output)
+
+
+def _run(statuses: list[str] | None) -> EvalRun:
+    """An EvalRun whose result has turns in the given statuses (None for no result)."""
+    result = _script_result(statuses) if statuses is not None else None
+    return EvalRun(bot="bot", scenario="s", scenario_path=Path("s.yaml"), result=result)
 
     def test_a_file_that_is_not_valid_yaml_is_one_failed_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -195,17 +308,6 @@ def _simulation_run(
     sweep: bool = False,
 ) -> EvalRun:
     """A finished simulation run; ``succeeded=None`` is one that errored out."""
-    if succeeded is None:
-        result = EvalSimulationResult(
-            simulation_name="book", succeeded=False, error="bot never answered"
-        )
-    else:
-        result = EvalSimulationResult(
-            simulation_name="book",
-            succeeded=succeeded,
-            reason="judged",
-            ended_by="end_call" if succeeded else "max_turns",
-        )
     return EvalRun(
         bot="bot",
         scenario="book",
@@ -215,19 +317,28 @@ def _simulation_run(
         attempts=attempts,
         sweep=sweep,
         status="done",
-        result=result,
+        result=_simulation_result(succeeded),
     )
 
 
 class TestSimulationProgress(unittest.TestCase):
     def test_lines_print_as_spoken_and_the_end_says_how(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            _print_progress(None, EvalSimulationProgress("bot", "Hi! How can I help?", 0))  # type: ignore[arg-type]
-            _print_progress(None, EvalSimulationProgress("user", "A table for two.", 1))  # type: ignore[arg-type]
-            _print_progress(None, EvalSimulationProgress("ended", "end_call", 1))  # type: ignore[arg-type]
+        progress = (
+            EvalSimulationProgress("bot", "Hi! How can I help?", 0),
+            EvalSimulationProgress("user", "A table for two.", 1),
+            EvalSimulationProgress("ended", "end_call", 1),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, _ = _invoke_run(
+                [_scenario(tmp, _SIMULATION, "book.yaml")],
+                result=_simulation_result(True),
+                progress=progress,
+                verbose=True,
+            )
+        lines = cli.output.splitlines()
+        start = lines.index("      bot: Hi! How can I help?")
         self.assertEqual(
-            out.getvalue().splitlines(),
+            lines[start : start + 4],
             [
                 "      bot: Hi! How can I help?",
                 "      user: A table for two.",
@@ -238,52 +349,67 @@ class TestSimulationProgress(unittest.TestCase):
 
 
 class TestSimulationVerdicts(unittest.TestCase):
+    def _output(self, succeeded: bool | None) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, _ = _invoke_run(
+                [_scenario(tmp, _SIMULATION, "book.yaml")], result=_simulation_result(succeeded)
+            )
+        return cli.output
+
     def test_a_simulation_run_reads_its_own_outcome(self):
-        self.assertEqual(_eval_verdict(_simulation_run(True)), "passed")
-        self.assertEqual(_eval_verdict(_simulation_run(False)), "failed")
-        self.assertEqual(_eval_verdict(_simulation_run(None)), "error")
+        self.assertIn("1/1 passed", self._output(True))
+        failed = self._output(False)
+        self.assertIn("0/1 passed, 1 failed", failed)
+        self.assertIn("goal not met: judged", failed)
+        errored = self._output(None)
+        self.assertIn("0/1 passed, 1 failed", errored)
+        self.assertIn("— bot never answered", errored)
+        self.assertNotIn("goal not met", errored)
 
     def test_detail_is_how_it_ended(self):
-        self.assertEqual(_turn_tally(_simulation_run(True)), "end_call")
-        self.assertEqual(_turn_tally(_simulation_run(False)), "max_turns")
+        self.assertIn("book/book end_call", self._output(True))
+        self.assertIn("book/book max_turns", self._output(False))
 
     def test_errored_runs_stay_out_of_the_rate(self):
         # The errors are reported on their own rather than counted as the bot failing.
         group = [_simulation_run(s, attempt=i) for i, s in enumerate((True, None, None), 1)]
-        self.assertEqual(_group_outcome(group)[:3], (1, 1, 2))
+        output = _invoke_suite(group).output
+        self.assertRegex(output, r"book\s+1/1 \(100%\).*2 errored")
 
     def test_every_required_run_must_pass_and_a_sweep_only_measures(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                required = [
-                    _simulation_run(s, attempt=i) for i, s in enumerate((True, True, True), 1)
-                ]
-                self.assertEqual(_finalize_evals(required, Path(tmp), 1.0, False), 0)
-                one_failed = [
-                    _simulation_run(s, attempt=i) for i, s in enumerate((True, True, False), 1)
-                ]
-                self.assertEqual(_finalize_evals(one_failed, Path(tmp), 1.0, False), 1)
-                # The same runs as a --repeat sweep are data, not a break.
-                sweep = [
-                    _simulation_run(s, attempt=i, sweep=True)
-                    for i, s in enumerate((True, True, False), 1)
-                ]
-                self.assertEqual(_finalize_evals(sweep, Path(tmp), 1.0, False), 0)
-                # A single-run simulation is judged on that run alone.
-                self.assertEqual(
-                    _finalize_evals([_simulation_run(False, attempts=1)], Path(tmp), 1.0, False),
-                    1,
-                )
-            self.assertIn("goal not met", out.getvalue())
+        required = [_simulation_run(s, attempt=i) for i, s in enumerate((True, True, True), 1)]
+        self.assertEqual(_invoke_suite(required).exit_code, 0)
+        one_failed = [_simulation_run(s, attempt=i) for i, s in enumerate((True, True, False), 1)]
+        result = _invoke_suite(one_failed)
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("goal not met", result.output)
+        # The same runs as a --repeat sweep are data, not a break.
+        sweep = [
+            _simulation_run(s, attempt=i, sweep=True) for i, s in enumerate((True, True, False), 1)
+        ]
+        self.assertEqual(_invoke_suite(sweep).exit_code, 0)
+        # A single-run simulation is judged on that run alone.
+        self.assertEqual(_invoke_suite([_simulation_run(False, attempts=1)]).exit_code, 1)
 
 
 class TestDurations(unittest.TestCase):
+    """A row's duration: tenths, then minutes, with no sixty seconds in between."""
+
     def test_tenths_then_minutes_with_no_sixty_seconds_in_between(self):
-        self.assertEqual(_fmt_duration(5.04), "5.0s")
-        self.assertEqual(_fmt_duration(59.94), "59.9s")
-        self.assertEqual(_fmt_duration(59.96), "1m 00s")
-        self.assertEqual(_fmt_duration(124.4), "2m 04s")
+        for duration_ms, shown in (
+            (5040, "5.0s"),
+            (59940, "59.9s"),
+            (59960, "1m 00s"),
+            (124400, "2m 04s"),
+        ):
+            with self.subTest(duration_ms=duration_ms):
+                run = _simulation_run(True, attempt=1, attempts=1)
+                run.duration_ms = duration_ms
+                console = Console(width=120, height=24, record=True, force_terminal=False)
+                console.print(_EvalDashboard([run], 0.0, grouped=True))
+                text = console.export_text()
+                self.assertIn(shown, text)
+                self.assertNotIn("60.0s", text)
 
 
 class TestDashboard(unittest.TestCase):
@@ -318,16 +444,6 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("↑", lines[0])
         self.assertIn("scenario_21", "".join(lines))
         self.assertIn("passed", lines[-1])
-
-
-class TestRateLevel(unittest.TestCase):
-    """A rate's color is a verdict on the attempts that finished."""
-
-    def test_levels(self):
-        self.assertEqual(_rate_level(0, 0), "dim")
-        self.assertEqual(_rate_level(3, 3), "green")
-        self.assertEqual(_rate_level(2, 3), "red")
-        self.assertEqual(_rate_level(0, 3), "red")
 
 
 class TestDashboardSpinner(unittest.TestCase):

@@ -15,6 +15,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from http import HTTPStatus
 
 import pytest
@@ -33,8 +34,15 @@ from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.cartesia.turns.stt import CartesiaTurnsSTTService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.network import QuickFailureTracker
 
 FRAME_SECONDS = 0.02
+
+
+class _QuickConfirmationService(CartesiaTurnsSTTService):
+    """Waits 0.1 s for the server to confirm a connection."""
+
+    _CONNECTION_TIMEOUT = 0.1
 
 
 @dataclass
@@ -121,13 +129,11 @@ def _audio_frames(seconds: float) -> list:
     return frames
 
 
-async def _run(server: _FakeInk2, seconds: float, configure=None):
+async def _run(server: _FakeInk2, seconds: float, service_class=CartesiaTurnsSTTService, **kwargs):
     async with serve(server.handle, "127.0.0.1", 0, process_request=server.process_request) as s:
-        service = CartesiaTurnsSTTService(
-            api_key="test-key", url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
+        service = service_class(
+            api_key="test-key", url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}", **kwargs
         )
-        if configure:
-            configure(service)
         down, up = await run_test(
             service,
             frames_to_send=_audio_frames(seconds),
@@ -198,13 +204,11 @@ async def test_speech_continuing_after_a_drop_becomes_a_new_turn():
 
 @pytest.mark.asyncio
 async def test_a_turn_ends_when_reconnecting_gives_up():
-    def fast_backoff(service):
-        service._reconnect_backoff_min_wait = 0.01
-        service._reconnect_backoff_max_wait = 0.01
-
     server = _FakeInk2(drop_first_after=10, drop_mid_turn=True, reject_after=1)
 
-    service, down, _ = await _run(server, seconds=1.0, configure=fast_backoff)
+    service, down, _ = await _run(
+        server, seconds=1.0, reconnect_backoff_min_wait=0.01, reconnect_backoff_max_wait=0.01
+    )
 
     transcripts, stops = _turn_ends(down)
     assert transcripts == [("hello there", False)]
@@ -224,11 +228,10 @@ async def test_stopping_mid_turn_lets_the_server_end_the_turn():
 
 
 @pytest.mark.asyncio
-async def test_an_unconfirmed_connection_is_retried(monkeypatch):
-    monkeypatch.setattr(CartesiaTurnsSTTService, "_CONNECTION_TIMEOUT", 0.1)
+async def test_an_unconfirmed_connection_is_retried():
     server = _FakeInk2(unconfirmed=1)
 
-    service, _, _ = await _run(server, seconds=0.5)
+    service, _, _ = await _run(server, seconds=0.5, service_class=_QuickConfirmationService)
 
     assert server.handshakes == 2
     assert server.audio_per_connection[1] > 0
@@ -237,15 +240,15 @@ async def test_an_unconfirmed_connection_is_retried(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_connections_that_never_confirm_are_given_up_after_three(monkeypatch):
-    monkeypatch.setattr(CartesiaTurnsSTTService, "_CONNECTION_TIMEOUT", 0.1)
+    # As in production, the wait for connected outlasts the time after which a
+    # connection counts as stable rather than a quick failure.
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.QuickFailureTracker",
+        partial(QuickFailureTracker, min_stable_duration=0.05),
+    )
     server = _FakeInk2(unconfirmed=None)
 
-    def stable_before_timeout(service):
-        # As in production, the wait for connected outlasts the time after
-        # which a connection counts as stable rather than a quick failure.
-        service._quick_failure_tracker.min_stable_duration = 0.05
-
-    service, _, _ = await _run(server, seconds=1.0, configure=stable_before_timeout)
+    service, _, _ = await _run(server, seconds=1.0, service_class=_QuickConfirmationService)
 
     assert server.handshakes == 3
     assert not service.is_usable
@@ -269,14 +272,13 @@ async def test_audio_keeps_flowing_while_the_provider_is_down():
     # The connection drops and every reconnect is rejected. Reconnecting
     # happens in the background, so frames pass through the service on time
     # while each attempt fails and backs off.
-    def long_backoff(service):
-        service._reconnect_backoff_min_wait = 30
-        service._reconnect_backoff_max_wait = 30
-
     server = _FakeInk2(drop_first_after=5, reject_after=1)
 
     start = time.monotonic()
-    _, down, _ = await asyncio.wait_for(_run(server, seconds=0.5, configure=long_backoff), 10)
+    _, down, _ = await asyncio.wait_for(
+        _run(server, seconds=0.5, reconnect_backoff_min_wait=30, reconnect_backoff_max_wait=30),
+        10,
+    )
 
     assert time.monotonic() - start < 3
     assert sum(isinstance(f, InputAudioRawFrame) for f in down) == 25
