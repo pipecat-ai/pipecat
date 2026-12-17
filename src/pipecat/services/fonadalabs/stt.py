@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 
 import aiohttp
 
@@ -14,6 +14,7 @@ from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
+from pipecat.utils.types import is_given
 
 
 @dataclass
@@ -40,7 +41,16 @@ class FonadaSTTService(SegmentedSTTService):
         **kwargs,
     ):
         """Initialize Fonada ASR settings and the HTTP session."""
-        settings = settings or self.Settings(model="kapture-v3", language=language)
+        defaults = self.Settings(model="kapture-v3", language=language)
+        if settings is None:
+            settings = defaults
+        else:
+            overrides = {
+                field.name: value
+                for field in fields(settings)
+                if is_given(value := getattr(settings, field.name)) and value is not None
+            }
+            settings = replace(defaults, **overrides)
         super().__init__(settings=settings, **kwargs)
         self._api_key = api_key or os.getenv("FONADALABS_API_KEY", "")
         if not self._api_key:

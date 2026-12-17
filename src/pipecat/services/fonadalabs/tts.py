@@ -3,7 +3,7 @@
 import asyncio
 import os
 from collections.abc import AsyncGenerator
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 
 import aiohttp
 
@@ -12,6 +12,7 @@ from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import is_given
 
 
 @dataclass
@@ -43,9 +44,16 @@ class FonadaTTSService(TTSService):
         **kwargs,
     ):
         """Initialize Fonada streaming TTS settings and the HTTP session."""
-        settings = settings or self.Settings(
-            model="klone_v3_flash", language=language, share_id=share_id
-        )
+        defaults = self.Settings(model="klone_v3_flash", language=language, share_id=share_id)
+        if settings is None:
+            settings = defaults
+        else:
+            overrides = {
+                field.name: value
+                for field in fields(settings)
+                if is_given(value := getattr(settings, field.name)) and value is not None
+            }
+            settings = replace(defaults, **overrides)
         super().__init__(push_start_frame=True, push_stop_frames=True, settings=settings, **kwargs)
         self._api_key = api_key or os.getenv("FONADALABS_API_KEY", "")
         if not self._api_key:

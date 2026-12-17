@@ -100,6 +100,22 @@ async def test_services_accept_caller_settings():
 
 
 @pytest.mark.asyncio
+async def test_tts_merges_constructor_values_with_caller_settings():
+    service = FonadaTTSService(
+        api_key="secret",
+        share_id="voice-1",
+        language="en",
+        settings=FonadaTTSSettings(speed=0.8),
+        aiohttp_session=FakeSession([]),
+    )
+
+    assert service._settings.share_id == "voice-1"
+    assert service._settings.language == "en"
+    assert service._settings.speed == 0.8
+    await service.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_tts_emits_pcm_audio_frames():
     session = FakeSession([FakeResponse(200, chunks=[b"pcm-", b"audi"])])
     service = FonadaTTSService(
