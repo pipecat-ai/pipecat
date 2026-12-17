@@ -176,9 +176,12 @@ from pipecat.classifiers.base_classifier import (
     YesNoResult,
 )
 from pipecat.classifiers.llm.classifier import LLMClassifier
-from pipecat.evals.services import classifier_from_config, llm_service_from_config
+from pipecat.evals.services import (
+    classifier_from_config,
+    llm_service_from_config,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.llm_service import LLMService
+from pipecat.services.llm_service import LLMService, run_schema_inference
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.security.redaction import redact_secrets
@@ -543,6 +546,37 @@ class EvalJudge:
                     verdict = self._with_reason(verdict, reason)
             self._cache[key] = verdict
         return self._cache[key]
+
+    async def evaluate_reply(
+        self,
+        criterion: str,
+        reply: str,
+        *,
+        replaces: int,
+        allow_continue: bool | None = None,
+    ) -> JudgeVerdict:
+        """Judge another transcript of the latest reply, as :meth:`evaluate` judges the recorded one.
+
+        A transcription jury's ears each hear the reply their own way; each is
+        judged in the same conversation, which is left as it was.
+
+        Args:
+            criterion: Natural-language description of what the reply should express.
+            reply: The transcript to judge in place of the latest reply.
+            replaces: How many trailing segments of the conversation the reply
+                stands in for.
+            allow_continue: As for :meth:`evaluate`.
+
+        Returns:
+            The verdict, cached as :meth:`evaluate` caches it.
+        """
+        transcript = self._transcript
+        kept = transcript[: len(transcript) - replaces] if replaces else list(transcript)
+        self._transcript = kept + ([{"role": "assistant", "content": reply}] if reply else [])
+        try:
+            return await self.evaluate(criterion, allow_continue=allow_continue)
+        finally:
+            self._transcript = transcript
 
     async def evaluate_call(self, name: str, args: dict | None, criterion: str) -> JudgeVerdict:
         """Judge whether a function call the bot made satisfies ``criterion``, in the conversation so far.
@@ -1081,14 +1115,13 @@ class _Explainer:
         )
 
         try:
-            response = await asyncio.wait_for(
-                self._service.run_inference(
-                    context=context,
-                    max_tokens=self._max_tokens if max_tokens is None else max_tokens,
-                    system_instruction=EXPLAIN_SYSTEM_INSTRUCTION,
-                    response_schema=schema,
-                ),
-                _EXPLAINER_TIMEOUT_S,
+            response = await run_schema_inference(
+                self._service,
+                context,
+                max_tokens=self._max_tokens if max_tokens is None else max_tokens,
+                system_instruction=EXPLAIN_SYSTEM_INSTRUCTION,
+                response_schema=schema,
+                timeout_s=_EXPLAINER_TIMEOUT_S,
             )
         except Exception as e:
             logger.error(f"Explainer call failed: {e.__class__.__name__} ({e})")
