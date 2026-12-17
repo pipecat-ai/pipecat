@@ -124,7 +124,7 @@ class TestJambonzTextFrames(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.serializer.audio_in_sample_rate, JAMBONZ_RATE)
 
     async def test_a_dtmf_digit_becomes_a_frame_and_keeps_the_call(self):
-        frame = await self.serializer.deserialize(
+        [frame] = await self.serializer.deserialize(
             json.dumps({"event": "dtmf", "dtmf": "5", "duration": "1600"})
         )
 
@@ -135,7 +135,7 @@ class TestJambonzTextFrames(unittest.IsolatedAsyncioTestCase):
     async def test_every_keypad_entry_is_recognised(self):
         for digit in "0123456789*#":
             with self.subTest(digit=digit):
-                frame = await self.serializer.deserialize(
+                [frame] = await self.serializer.deserialize(
                     json.dumps({"event": "dtmf", "dtmf": digit})
                 )
                 self.assertIsInstance(frame, InputDTMFFrame)
@@ -143,8 +143,8 @@ class TestJambonzTextFrames(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_digit_that_is_not_on_a_keypad_is_ignored(self):
         """Dropping it beats raising inside the transport's read loop."""
-        self.assertIsNone(
-            await self.serializer.deserialize(json.dumps({"event": "dtmf", "dtmf": "A"}))
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "dtmf", "dtmf": "A"})), []
         )
         self.assert_call_survived()
 
@@ -155,7 +155,7 @@ class TestJambonzTextFrames(unittest.IsolatedAsyncioTestCase):
             {"type": "playDone"},
         ):
             with self.subTest(event=event):
-                self.assertIsNone(await self.serializer.deserialize(json.dumps(event)))
+                self.assertEqual(await self.serializer.deserialize(json.dumps(event)), [])
                 self.assert_call_survived()
 
     async def test_only_the_first_text_frame_is_the_preamble(self):
@@ -167,7 +167,7 @@ class TestJambonzTextFrames(unittest.IsolatedAsyncioTestCase):
         self.assert_call_survived()
 
     async def test_an_undecodable_event_is_ignored(self):
-        self.assertIsNone(await self.serializer.deserialize("not json"))
+        self.assertEqual(await self.serializer.deserialize("not json"), [])
         self.assert_call_survived()
 
     async def test_audio_still_arrives_after_an_event(self):
@@ -175,8 +175,10 @@ class TestJambonzTextFrames(unittest.IsolatedAsyncioTestCase):
         every audio frame after it was dropped."""
         await self.serializer.deserialize(json.dumps({"event": "dtmf", "dtmf": "1"}))
 
-        frames = [await self.serializer.deserialize(audio(FRAME_BYTES)) for _ in range(PUMP)]
-        self.assertTrue([f for f in frames if f is not None])
+        frames = [
+            f for _ in range(PUMP) for f in await self.serializer.deserialize(audio(FRAME_BYTES))
+        ]
+        self.assertTrue(frames)
 
 
 class TestJambonzMixType(unittest.IsolatedAsyncioTestCase):
@@ -192,8 +194,8 @@ class TestJambonzMixType(unittest.IsolatedAsyncioTestCase):
         serializer = await self._serializer("mono")
         self.assertEqual(serializer.mix_type, "mono")
 
-        frames = [await serializer.deserialize(audio(FRAME_BYTES)) for _ in range(PUMP)]
-        self.assertTrue([f for f in frames if f is not None])
+        frames = [f for _ in range(PUMP) for f in await serializer.deserialize(audio(FRAME_BYTES))]
+        self.assertTrue(frames)
 
     async def test_stereo_is_dropped_rather_than_misread(self):
         """Two interleaved channels read as mono play at double speed with the
@@ -201,8 +203,8 @@ class TestJambonzMixType(unittest.IsolatedAsyncioTestCase):
         serializer = await self._serializer("stereo")
         self.assertEqual(serializer.mix_type, "stereo")
 
-        frames = [await serializer.deserialize(audio(FRAME_BYTES)) for _ in range(PUMP)]
-        self.assertEqual([f for f in frames if f is not None], [])
+        frames = [f for _ in range(PUMP) for f in await serializer.deserialize(audio(FRAME_BYTES))]
+        self.assertEqual(frames, [])
 
     async def test_mixed_is_dropped_even_though_it_would_decode(self):
         """`mixed` is a single channel, so it would be interpreted correctly.
@@ -212,8 +214,8 @@ class TestJambonzMixType(unittest.IsolatedAsyncioTestCase):
         serializer = await self._serializer("mixed")
         self.assertEqual(serializer.mix_type, "mixed")
 
-        frames = [await serializer.deserialize(audio(FRAME_BYTES)) for _ in range(PUMP)]
-        self.assertEqual([f for f in frames if f is not None], [])
+        frames = [f for _ in range(PUMP) for f in await serializer.deserialize(audio(FRAME_BYTES))]
+        self.assertEqual(frames, [])
 
 
 class TestJambonzDeserialize(unittest.IsolatedAsyncioTestCase):
@@ -230,8 +232,9 @@ class TestJambonzDeserialize(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.serializer.trace_id, "00000000000000000000000000000000")
 
     async def test_audio_becomes_input_frames_at_the_pipeline_rate(self):
-        frames = [await self.serializer.deserialize(audio(FRAME_BYTES)) for _ in range(PUMP)]
-        received = [f for f in frames if f is not None]
+        received = [
+            f for _ in range(PUMP) for f in await self.serializer.deserialize(audio(FRAME_BYTES))
+        ]
 
         self.assertTrue(received)
         for frame in received:
@@ -245,7 +248,7 @@ class TestJambonzDeserialize(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(got, 1.05 * ideal)
 
     async def test_an_undecodable_text_frame_is_ignored(self):
-        self.assertIsNone(await self.serializer.deserialize("not json"))
+        self.assertEqual(await self.serializer.deserialize("not json"), [])
         self.assertEqual(self.serializer.audio_in_sample_rate, JAMBONZ_RATE)
 
 
@@ -262,7 +265,7 @@ class TestJambonzPreambleHandling(unittest.IsolatedAsyncioTestCase):
         serializer = JambonzFrameSerializer()
         await serializer.setup(frame_processor_setup(audio_in_sample_rate=PIPELINE_RATE))
 
-        self.assertIsNone(await serializer.deserialize(audio(FRAME_BYTES)))
+        self.assertEqual(await serializer.deserialize(audio(FRAME_BYTES)), [])
 
     async def test_a_configured_rate_is_not_overridden_by_the_preamble(self):
         serializer = JambonzFrameSerializer(
@@ -277,7 +280,7 @@ class TestJambonzPreambleHandling(unittest.IsolatedAsyncioTestCase):
         serializer = JambonzFrameSerializer()
         await serializer.setup(frame_processor_setup(audio_in_sample_rate=PIPELINE_RATE))
 
-        self.assertIsNone(await serializer.deserialize("[1, 2, 3]"))
+        self.assertEqual(await serializer.deserialize("[1, 2, 3]"), [])
         self.assertIsNone(serializer.audio_in_sample_rate)
 
     async def test_the_whole_preamble_is_available(self):

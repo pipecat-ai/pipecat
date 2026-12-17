@@ -7,7 +7,11 @@
 """Tests for the HTTP variant of OpenAIResponsesHttpLLMService."""
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+import inspect
+from collections.abc import Sequence
+from dataclasses import dataclass
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 from openai import APITimeoutError, BadRequestError
@@ -36,6 +40,7 @@ from openai.types.responses.response_usage import (
 
 from pipecat.frames.frames import (
     ErrorFrame,
+    Frame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -45,67 +50,88 @@ from pipecat.frames.frames import (
     LLMThoughtStartFrame,
     LLMThoughtTextFrame,
 )
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.metrics.metrics import LLMTokenUsage
+from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.services.llm_service import FunctionCallFromLLM
 from pipecat.services.openai.responses.llm import OpenAIResponsesHttpLLMService
 from pipecat.tests.utils import run_test
 from pipecat.utils.errors import ErrorCategory
 from tests.openai_http_helpers import http
+from tests.openai_responses_helpers import (
+    FakeEventStream,
+    FakeResponsesClient,
+    errors,
+    fake_responses_client,
+    function_calls,
+    texts,
+    token_usage,
+    usage_metrics_params,
+)
 
 
-def _make_service(**kwargs):
-    """Create an HTTP service with the client and metrics hooks mocked out."""
-    with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
-        service = OpenAIResponsesHttpLLMService(api_key="test-key", **kwargs)
-
-    service._client = AsyncMock()
-    service.start_ttfb_metrics = AsyncMock()
-    service.stop_ttfb_metrics = AsyncMock()
-    service.start_llm_usage_metrics = AsyncMock()
-    service._push_llm_text = AsyncMock()
-
-    # Skip the adapter / param-building plumbing; we only exercise the
-    # streaming completion handler here.
-    adapter = MagicMock()
-    adapter.get_messages_for_logging.return_value = []
-    adapter.get_llm_invocation_params = AsyncMock(return_value={})
-    service.get_llm_adapter = MagicMock(return_value=adapter)
-    service._build_response_params = MagicMock(return_value={})
-
-    return service
+def _service(**kwargs) -> OpenAIResponsesHttpLLMService:
+    return OpenAIResponsesHttpLLMService(api_key="test-key", **kwargs)
 
 
-class _FakeAsyncStream:
-    """Minimal stand-in for openai.AsyncStream that yields preset events."""
-
-    def __init__(self, events):
-        self._events = list(events)
-
-    async def _iterator(self):
-        for event in self._events:
-            yield event
-
-    def __aiter__(self):
-        return self._iterator()
-
-    async def close(self):
-        pass
+def _context_frame() -> LLMContextFrame:
+    return LLMContextFrame(LLMContext(messages=[{"role": "user", "content": "hi"}]))
 
 
-def _completed_event(usage):
-    """Build a ResponseCompletedEvent carrying the given usage object."""
+@dataclass
+class _Run:
+    """What one inference pushed, and the requests the fake client received."""
+
+    down: Sequence[Frame]
+    up: Sequence[Frame]
+    client: FakeResponsesClient
+
+    @property
+    def errors(self) -> list[str]:
+        return errors(self.up)
+
+    @property
+    def texts(self) -> list[str]:
+        return texts(self.down)
+
+    @property
+    def usage(self) -> list[LLMTokenUsage]:
+        return token_usage(self.down)
+
+    @property
+    def function_calls(self) -> list[FunctionCallFromLLM]:
+        return function_calls(self.down)
+
+
+async def _run(*replies, **kwargs) -> _Run:
+    """Run one inference, answering its requests with the given replies."""
+    with fake_responses_client(*replies) as client:
+        service = _service(**kwargs)
+    down, up = await run_test(
+        service, frames_to_send=[_context_frame()], pipeline_params=usage_metrics_params()
+    )
+    return _Run(down, up, client)
+
+
+def _completed_event(usage, output=()):
+    """Build a ResponseCompletedEvent carrying the given usage and output."""
     response = MagicMock()
+    response.id = "resp_1"
     response.usage = usage
     response.model = "gpt-4.1"
+    response.output = list(output)
     event = MagicMock(spec=ResponseCompletedEvent)
     event.response = response
     return event
 
 
-async def _run(service, *events):
-    """Drive _process_context over a fake stream of the given events."""
-    service._client.responses.create = AsyncMock(return_value=_FakeAsyncStream(events))
-    await service._process_context(MagicMock(spec=LLMContext))
+def _stalled(seconds, events):
+    """A reply that streams the given events after stalling for a while."""
+
+    async def reply(**params):
+        await asyncio.sleep(seconds)
+        return FakeEventStream(events)
+
+    return reply
 
 
 def _failed_event(error, usage=None):
@@ -143,7 +169,7 @@ def _text_delta_event(text):
 
 
 # ---------------------------------------------------------------------------
-# _process_context — token usage parsing
+# Token usage parsing
 # ---------------------------------------------------------------------------
 
 
@@ -151,8 +177,6 @@ class TestHttpTokenUsageMetrics:
     @pytest.mark.asyncio
     async def test_token_usage_with_details(self):
         """Native OpenAI responses (detail objects present) pass through unchanged."""
-        service = _make_service()
-
         usage = ResponseUsage(
             input_tokens=100,
             output_tokens=50,
@@ -160,9 +184,9 @@ class TestHttpTokenUsageMetrics:
             input_tokens_details=InputTokensDetails(cached_tokens=20, cache_write_tokens=30),
             output_tokens_details=OutputTokensDetails(reasoning_tokens=10),
         )
-        await _run(service, _completed_event(usage))
+        run = await _run([_completed_event(usage)])
 
-        tokens = service.start_llm_usage_metrics.call_args[0][0]
+        [tokens] = run.usage
         assert tokens.prompt_tokens == 100
         assert tokens.completion_tokens == 50
         assert tokens.total_tokens == 150
@@ -179,8 +203,6 @@ class TestHttpTokenUsageMetrics:
         fall back to 0 for cache/reasoning tokens. Regression test for the
         'NoneType' object has no attribute 'cached_tokens' crash.
         """
-        service = _make_service()
-
         # construct() mirrors the SDK's lenient parse of a usage object that
         # lacks the detail sub-objects: the fields end up as None.
         usage = ResponseUsage.construct(
@@ -190,10 +212,9 @@ class TestHttpTokenUsageMetrics:
             input_tokens_details=None,
             output_tokens_details=None,
         )
-        await _run(service, _completed_event(usage))
+        run = await _run([_completed_event(usage)])
 
-        assert service.start_llm_usage_metrics.called
-        tokens = service.start_llm_usage_metrics.call_args[0][0]
+        [tokens] = run.usage
         assert tokens.prompt_tokens == 10
         assert tokens.completion_tokens == 5
         assert tokens.total_tokens == 15
@@ -210,8 +231,6 @@ class TestHttpTokenUsageMetrics:
         lenient parse. The handler must coalesce those to 0 rather than leak
         None into metrics.
         """
-        service = _make_service()
-
         usage = ResponseUsage.construct(
             input_tokens=10,
             output_tokens=5,
@@ -219,10 +238,9 @@ class TestHttpTokenUsageMetrics:
             input_tokens_details=InputTokensDetails.construct(),
             output_tokens_details=OutputTokensDetails.construct(),
         )
-        await _run(service, _completed_event(usage))
+        run = await _run([_completed_event(usage)])
 
-        assert service.start_llm_usage_metrics.called
-        tokens = service.start_llm_usage_metrics.call_args[0][0]
+        [tokens] = run.usage
         assert tokens.cache_read_input_tokens == 0
         assert tokens.cache_creation_input_tokens == 0
         assert tokens.reasoning_tokens == 0
@@ -234,13 +252,10 @@ class TestHttpTokenUsageMetrics:
         The SDK's lenient parse leaves omitted required counts as None. The
         handler must coalesce them to 0 so metrics never receive None.
         """
-        service = _make_service()
-
         usage = ResponseUsage.construct(input_tokens=10)
-        await _run(service, _completed_event(usage))
+        run = await _run([_completed_event(usage)])
 
-        assert service.start_llm_usage_metrics.called
-        tokens = service.start_llm_usage_metrics.call_args[0][0]
+        [tokens] = run.usage
         assert tokens.prompt_tokens == 10
         assert tokens.completion_tokens == 0
         assert tokens.total_tokens == 0
@@ -250,18 +265,13 @@ class TestHttpTokenUsageMetrics:
 
 
 # ---------------------------------------------------------------------------
-# _process_context — reasoning capture
+# Reasoning capture
 # ---------------------------------------------------------------------------
 
 
 class TestHttpReasoningCapture:
     @pytest.mark.asyncio
     async def test_summary_streamed_and_reasoning_item_persisted(self):
-        service = _make_service()
-        service.push_frame = AsyncMock()
-        adapter = service.get_llm_adapter()
-        adapter.create_llm_specific_message.side_effect = lambda m: m
-
         delta1 = MagicMock(spec=ResponseReasoningSummaryTextDeltaEvent)
         delta1.delta = "Think"
         delta2 = MagicMock(spec=ResponseReasoningSummaryTextDeltaEvent)
@@ -276,17 +286,17 @@ class TestHttpReasoningCapture:
         done = MagicMock(spec=ResponseOutputItemDoneEvent)
         done.item = item
 
-        await _run(service, delta1, delta2, done)
+        run = await _run([delta1, delta2, done])
 
-        pushed = [c.args[0] for c in service.push_frame.call_args_list]
+        pushed = run.down
         assert sum(isinstance(f, LLMThoughtStartFrame) for f in pushed) == 1
         assert [f.text for f in pushed if isinstance(f, LLMThoughtTextFrame)] == ["Think", "ing..."]
         assert sum(isinstance(f, LLMThoughtEndFrame) for f in pushed) == 1
 
-        append_frames = [f for f in pushed if isinstance(f, LLMMessagesAppendFrame)]
-        assert len(append_frames) == 1
-        stored = adapter.create_llm_specific_message.call_args[0][0]
-        assert stored == {
+        [append_frame] = [f for f in pushed if isinstance(f, LLMMessagesAppendFrame)]
+        [stored] = append_frame.messages
+        assert isinstance(stored, LLMSpecificMessage)
+        assert stored.message == {
             "type": "reasoning",
             "id": "rs_1",
             "summary": [{"type": "summary_text", "text": "Thinking..."}],
@@ -295,7 +305,7 @@ class TestHttpReasoningCapture:
 
 
 # ---------------------------------------------------------------------------
-# _process_context — in-stream terminal error events
+# In-stream terminal error events
 # ---------------------------------------------------------------------------
 
 
@@ -309,15 +319,12 @@ class TestHttpStreamErrorEvents:
 
     @pytest.mark.asyncio
     async def test_response_failed_pushes_error(self):
-        service = _make_service()
-        service.push_error = AsyncMock()
-
         error = MagicMock()
         error.message = "Content filter triggered"
-        await _run(service, _failed_event(error))
+        run = await _run([_failed_event(error)])
 
-        service.push_error.assert_called_once()
-        assert "Content filter triggered" in service.push_error.call_args.kwargs["error_msg"]
+        [message] = run.errors
+        assert "Content filter triggered" in message
 
     @pytest.mark.asyncio
     async def test_response_failed_without_error_details(self):
@@ -326,13 +333,10 @@ class TestHttpStreamErrorEvents:
         The SDK's lenient parse leaves it as None; the handler must still push
         an error rather than raise on attribute access.
         """
-        service = _make_service()
-        service.push_error = AsyncMock()
+        run = await _run([_failed_event(None)])
 
-        await _run(service, _failed_event(None))
-
-        service.push_error.assert_called_once()
-        assert "Response failed" in service.push_error.call_args.kwargs["error_msg"]
+        [message] = run.errors
+        assert "Response failed" in message
 
     @pytest.mark.asyncio
     async def test_response_failed_with_empty_error_message(self):
@@ -341,34 +345,25 @@ class TestHttpStreamErrorEvents:
         The generic fallback must still apply, so the pushed error is never
         just the bare prefix.
         """
-        service = _make_service()
-        service.push_error = AsyncMock()
-
         error = MagicMock()
         error.message = None
-        await _run(service, _failed_event(error))
+        run = await _run([_failed_event(error)])
 
-        service.push_error.assert_called_once()
-        assert "Response failed" in service.push_error.call_args.kwargs["error_msg"]
+        [message] = run.errors
+        assert "Response failed" in message
 
     @pytest.mark.asyncio
     async def test_response_incomplete_pushes_error(self):
-        service = _make_service()
-        service.push_error = AsyncMock()
-
         details = MagicMock()
         details.reason = "max_output_tokens"
-        await _run(service, _incomplete_event(details))
+        run = await _run([_incomplete_event(details)])
 
-        service.push_error.assert_called_once()
-        assert "max_output_tokens" in service.push_error.call_args.kwargs["error_msg"]
+        [message] = run.errors
+        assert "max_output_tokens" in message
 
     @pytest.mark.asyncio
     async def test_response_incomplete_reports_token_usage(self):
         """A response cut short is billed for the tokens it used."""
-        service = _make_service()
-        service.push_error = AsyncMock()
-
         details = MagicMock()
         details.reason = "max_output_tokens"
         usage = ResponseUsage.construct(
@@ -378,18 +373,15 @@ class TestHttpStreamErrorEvents:
             input_tokens_details=None,
             output_tokens_details=None,
         )
-        await _run(service, _incomplete_event(details, usage))
+        run = await _run([_incomplete_event(details, usage)])
 
-        tokens = service.start_llm_usage_metrics.call_args[0][0]
+        [tokens] = run.usage
         assert tokens.prompt_tokens == 12
         assert tokens.completion_tokens == 50
         assert tokens.total_tokens == 62
 
     @pytest.mark.asyncio
     async def test_response_failed_reports_token_usage(self):
-        service = _make_service()
-        service.push_error = AsyncMock()
-
         error = MagicMock()
         error.message = "server_error"
         usage = ResponseUsage.construct(
@@ -399,31 +391,25 @@ class TestHttpStreamErrorEvents:
             input_tokens_details=None,
             output_tokens_details=None,
         )
-        await _run(service, _failed_event(error, usage))
+        run = await _run([_failed_event(error, usage)])
 
-        tokens = service.start_llm_usage_metrics.call_args[0][0]
+        [tokens] = run.usage
         assert tokens.prompt_tokens == 12
         assert tokens.completion_tokens == 3
 
     @pytest.mark.asyncio
     async def test_response_incomplete_without_details(self):
-        service = _make_service()
-        service.push_error = AsyncMock()
+        run = await _run([_incomplete_event(None)])
 
-        await _run(service, _incomplete_event(None))
-
-        service.push_error.assert_called_once()
-        assert "Response incomplete" in service.push_error.call_args.kwargs["error_msg"]
+        [message] = run.errors
+        assert "Response incomplete" in message
 
     @pytest.mark.asyncio
     async def test_error_event_pushes_error(self):
-        service = _make_service()
-        service.push_error = AsyncMock()
+        run = await _run([_error_event("Internal server error")])
 
-        await _run(service, _error_event("Internal server error"))
-
-        service.push_error.assert_called_once()
-        assert "Internal server error" in service.push_error.call_args.kwargs["error_msg"]
+        [message] = run.errors
+        assert "Internal server error" in message
 
     @pytest.mark.asyncio
     async def test_real_sdk_events_are_read_from_the_right_fields(self):
@@ -452,35 +438,25 @@ class TestHttpStreamErrorEvents:
             (incomplete, "max_output_tokens"),
             (error, "Internal server error"),
         ):
-            service = _make_service()
-            service.push_error = AsyncMock()
+            run = await _run([event])
 
-            await _run(service, event)
-
-            service.push_error.assert_called_once()
-            assert expected in service.push_error.call_args.kwargs["error_msg"]
+            [message] = run.errors
+            assert expected in message
 
     @pytest.mark.asyncio
     async def test_terminal_error_stops_consuming_the_stream(self):
         """A terminal event ends the turn: later events must not be processed."""
-        service = _make_service()
-        service.push_error = AsyncMock()
-
         error = MagicMock()
         error.message = "Content filter triggered"
-        await _run(service, _failed_event(error), _text_delta_event("should not be spoken"))
+        run = await _run([_failed_event(error), _text_delta_event("should not be spoken")])
 
-        service.push_error.assert_called_once()
-        service._push_llm_text.assert_not_called()
+        assert len(run.errors) == 1
+        assert run.texts == []
 
     @pytest.mark.asyncio
     async def test_terminal_error_does_not_run_announced_function_call(self):
         """A function call whose arguments never finished streaming before a
         terminal error must not be executed with fabricated empty arguments."""
-        service = _make_service()
-        service.push_error = AsyncMock()
-        service.run_function_calls = AsyncMock()
-
         item = MagicMock(spec=ResponseFunctionToolCall)
         item.id = "item_1"
         item.name = "get_weather"
@@ -495,19 +471,16 @@ class TestHttpStreamErrorEvents:
         error = MagicMock()
         error.message = "upstream provider error"
 
-        await _run(service, added, delta, _failed_event(error))
+        run = await _run([added, delta, _failed_event(error)])
 
-        service.push_error.assert_called_once()
-        service.run_function_calls.assert_not_called()
+        assert len(run.errors) == 1
+        assert run.function_calls == []
 
     @pytest.mark.asyncio
     async def test_terminal_error_still_runs_completed_function_calls(self):
         """Parallel tool calls: a call whose arguments finished streaming before
         the terminal error (e.g. a later item truncated by max_output_tokens)
         must still run — only the unfinished call is dropped."""
-        service = _make_service()
-        service.push_error = AsyncMock()
-        service.run_function_calls = AsyncMock()
 
         def _tool_call_added(item_id, name, call_id):
             item = MagicMock(spec=ResponseFunctionToolCall)
@@ -537,39 +510,33 @@ class TestHttpStreamErrorEvents:
         details = MagicMock()
         details.reason = "max_output_tokens"
 
-        await _run(
-            service,
-            _tool_call_added("item_1", "get_weather", "call_1"),
-            args_done,
-            item_done,
-            _tool_call_added("item_2", "get_time", "call_2"),
-            partial_delta,
-            _incomplete_event(details),
+        run = await _run(
+            [
+                _tool_call_added("item_1", "get_weather", "call_1"),
+                args_done,
+                item_done,
+                _tool_call_added("item_2", "get_time", "call_2"),
+                partial_delta,
+                _incomplete_event(details),
+            ]
         )
 
-        service.push_error.assert_called_once()
-        service.run_function_calls.assert_called_once()
-        fc_list = service.run_function_calls.call_args.args[0]
-        assert [fc.function_name for fc in fc_list] == ["get_weather"]
-        assert fc_list[0].arguments == {"city": "SF"}
+        assert len(run.errors) == 1
+        assert [fc.function_name for fc in run.function_calls] == ["get_weather"]
+        assert run.function_calls[0].arguments == {"city": "SF"}
 
     @pytest.mark.asyncio
     async def test_response_failed_reaches_pipeline_as_error_frame(self):
         """Pipeline-level check: an in-stream response.failed event must surface
         as an ErrorFrame, which is what failover strategies react to."""
-        service = _make_service()
-
         error = MagicMock()
         error.message = "upstream provider error"
-        service._client.responses.create = AsyncMock(
-            return_value=_FakeAsyncStream([_failed_event(error)])
-        )
-
-        context = LLMContext()
+        with fake_responses_client([_failed_event(error)]):
+            service = _service()
 
         down_frames, up_frames = await run_test(
             service,
-            frames_to_send=[LLMContextFrame(context=context)],
+            frames_to_send=[LLMContextFrame(context=LLMContext())],
             expected_down_frames=[
                 LLMServiceMetadataFrame,
                 LLMFullResponseStartFrame,
@@ -602,38 +569,35 @@ class TestHttpEmptyResponse:
         )
 
     async def _run(self, *events):
-        service = _make_service()
-        service.push_error = AsyncMock()
-        service.run_function_calls = AsyncMock()
         with patch("pipecat.services.openai.responses.llm.logger") as mock_logger:
-            await _run(service, *events)
-        return service, mock_logger
+            run = await _run(list(events))
+        return run, mock_logger
 
     @pytest.mark.asyncio
     async def test_reasoning_only_response_pushes_error(self):
         reasoning = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[])
-        service, mock_logger = await self._run(self._completed([reasoning]))
+        run, mock_logger = await self._run(self._completed([reasoning]))
 
-        service.push_error.assert_awaited_once()
-        assert "resp_1" in service.push_error.call_args.kwargs["error_msg"]
+        [message] = run.errors
+        assert "resp_1" in message
         assert "['reasoning']" in mock_logger.warning.call_args.args[0]
 
     @pytest.mark.asyncio
     async def test_refusal_is_named_in_the_warning(self):
         refusal = ResponseOutputRefusal(type="refusal", refusal="I can't help with that.")
-        service, mock_logger = await self._run(self._completed([self._message([refusal])]))
+        run, mock_logger = await self._run(self._completed([self._message([refusal])]))
 
-        service.push_error.assert_awaited_once()
+        assert len(run.errors) == 1
         assert "['message[refusal]']" in mock_logger.warning.call_args.args[0]
 
     @pytest.mark.asyncio
     async def test_text_response_pushes_no_error(self):
         text = ResponseOutputText(type="output_text", text="Hello", annotations=[])
-        service, mock_logger = await self._run(
+        run, mock_logger = await self._run(
             _text_delta_event("Hello"), self._completed([self._message([text])])
         )
 
-        service.push_error.assert_not_awaited()
+        assert run.errors == []
         mock_logger.warning.assert_not_called()
 
     @pytest.mark.asyncio
@@ -645,18 +609,16 @@ class TestHttpEmptyResponse:
         added.item = call
         done = MagicMock(spec=ResponseOutputItemDoneEvent)
         done.item = call
-        service, _ = await self._run(added, done, self._completed([call]))
+        run, _ = await self._run(added, done, self._completed([call]))
 
-        service.push_error.assert_not_awaited()
-        service.run_function_calls.assert_awaited_once()
+        assert run.errors == []
+        assert [fc.function_name for fc in run.function_calls] == ["end_session"]
 
     @pytest.mark.asyncio
     async def test_empty_response_reaches_pipeline_as_error_frame(self):
-        service = _make_service()
         reasoning = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[])
-        service._client.responses.create = AsyncMock(
-            return_value=_FakeAsyncStream([self._completed([reasoning])])
-        )
+        with fake_responses_client([self._completed([reasoning])]):
+            service = _service()
 
         down_frames, up_frames = await run_test(
             service,
@@ -680,85 +642,59 @@ class TestHttpEmptyResponse:
 
 class TestHttpRetryOnTimeout:
     def test_disabled_by_default(self):
-        service = _make_service()
-        assert service._retry_on_timeout is False
-        assert service._retry_timeout_secs == 5.0
+        parameters = inspect.signature(OpenAIResponsesHttpLLMService).parameters
+        assert parameters["retry_on_timeout"].default is False
+        assert parameters["retry_timeout_secs"].default == 5.0
 
     @pytest.mark.asyncio
     async def test_no_timeout_applied_when_disabled(self):
-        service = _make_service()
+        run = await _run(_stalled(0.1, [_text_delta_event("hi")]), retry_timeout_secs=0.05)
 
-        async def slow_create(**kwargs):
-            await asyncio.sleep(0.1)
-            return _FakeAsyncStream([])
-
-        service._client.responses.create = AsyncMock(side_effect=slow_create)
-
-        await service._create_stream({})
-
-        assert service._client.responses.create.await_count == 1
+        assert len(run.client.requests) == 1
+        assert run.texts == ["hi"]
 
     @pytest.mark.asyncio
     async def test_reissues_request_on_timeout(self):
-        service = _make_service(retry_on_timeout=True, retry_timeout_secs=0.05)
+        run = await _run(
+            _stalled(10, [_text_delta_event("late")]),
+            [_text_delta_event("hi")],
+            retry_on_timeout=True,
+            retry_timeout_secs=0.05,
+        )
 
-        stream = _FakeAsyncStream([])
-        attempts = []
-
-        async def create(**kwargs):
-            attempts.append(kwargs)
-            if len(attempts) == 1:
-                await asyncio.sleep(10)
-            return stream
-
-        service._client.responses.create = AsyncMock(side_effect=create)
-
-        assert await service._create_stream({"model": "gpt-4.1"}) is stream
-        assert len(attempts) == 2
+        assert len(run.client.requests) == 2
+        assert run.client.requests[1] == run.client.requests[0]
+        assert run.texts == ["hi"]
 
     @pytest.mark.asyncio
     async def test_retry_is_unbounded(self):
         """The retry must outlive retry_timeout_secs, or it would be pointless."""
-        service = _make_service(retry_on_timeout=True, retry_timeout_secs=0.05)
+        run = await _run(
+            _stalled(10, [_text_delta_event("late")]),
+            # Longer than retry_timeout_secs.
+            _stalled(0.15, [_text_delta_event("hi")]),
+            retry_on_timeout=True,
+            retry_timeout_secs=0.05,
+        )
 
-        stream = _FakeAsyncStream([])
-        attempts = 0
-
-        async def create(**kwargs):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                await asyncio.sleep(10)
-            await asyncio.sleep(0.15)  # longer than retry_timeout_secs
-            return stream
-
-        service._client.responses.create = AsyncMock(side_effect=create)
-
-        assert await service._create_stream({}) is stream
-        assert attempts == 2
+        assert len(run.client.requests) == 2
+        assert run.texts == ["hi"]
 
     @pytest.mark.asyncio
     async def test_api_timeout_error_also_retries(self):
-        service = _make_service(retry_on_timeout=True, retry_timeout_secs=0.05)
+        run = await _run(
+            APITimeoutError(request=http.Request("POST", "https://api.openai.com")),
+            [_text_delta_event("hi")],
+            retry_on_timeout=True,
+            retry_timeout_secs=0.05,
+        )
 
-        stream = _FakeAsyncStream([])
-        attempts = 0
-
-        async def create(**kwargs):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise APITimeoutError(request=http.Request("POST", "https://api.openai.com"))
-            return stream
-
-        service._client.responses.create = AsyncMock(side_effect=create)
-
-        assert await service._create_stream({}) is stream
-        assert attempts == 2
+        assert len(run.client.requests) == 2
+        assert run.texts == ["hi"]
 
 
 # ---------------------------------------------------------------------------
-# process_frame — error classification
+# Error classification
 # ---------------------------------------------------------------------------
 
 
@@ -785,46 +721,43 @@ class TestHttpErrorClassification:
     )
     async def test_bad_request_usability(self, code, category, usable):
         """Only a content-filter 400 leaves the service usable."""
-        service = _make_service()
-        service.push_frame = AsyncMock()
-        service.start_processing_metrics = AsyncMock()
-        service.stop_processing_metrics = AsyncMock()
-        service._process_context = AsyncMock(side_effect=_bad_request_with_code(code))
+        with fake_responses_client(_bad_request_with_code(code)):
+            service = _service()
 
-        errors = []
+        categories = []
 
         @service.event_handler("on_error")
         async def on_error(processor, error):
-            errors.append(error.category)
+            categories.append(error.category)
 
-        await service.process_frame(LLMContextFrame(LLMContext()), FrameDirection.DOWNSTREAM)
+        await run_test(service, frames_to_send=[_context_frame()])
 
-        assert errors == [category]
+        assert categories == [category]
         assert service.is_usable is usable
 
 
 # ---------------------------------------------------------------------------
-# _build_response_params — default reasoning effort
+# Default reasoning effort
 # ---------------------------------------------------------------------------
 
 
 class TestHttpReasoningParams:
-    def _params(self, model):
-        # Built without _make_service, which stubs out _build_response_params.
-        with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
-            service = OpenAIResponsesHttpLLMService(
-                api_key="test-key",
-                settings=OpenAIResponsesHttpLLMService.Settings(model=model),
-            )
-        return service._build_response_params({"input": []})
+    async def _params(self, model):
+        with fake_responses_client(SimpleNamespace(output_text="ok")) as client:
+            service = _service(settings=OpenAIResponsesHttpLLMService.Settings(model=model))
+        await service.run_inference(LLMContext(messages=[{"role": "user", "content": "hi"}]))
+        [request] = client.requests
+        return request
 
-    def test_listed_models_get_their_effort(self):
+    @pytest.mark.asyncio
+    async def test_listed_models_get_their_effort(self):
         """Models listed in the reasoning defaults get their lowest effort."""
-        assert self._params("gpt-5-mini")["reasoning"] == {"effort": "minimal"}
-        assert self._params("gpt-5.5")["reasoning"] == {"effort": "none"}
-        assert self._params("o3")["reasoning"] == {"effort": "low"}
+        assert (await self._params("gpt-5-mini"))["reasoning"] == {"effort": "minimal"}
+        assert (await self._params("gpt-5.5"))["reasoning"] == {"effort": "none"}
+        assert (await self._params("o3"))["reasoning"] == {"effort": "low"}
 
-    def test_unlisted_models_run_at_openais_default(self):
+    @pytest.mark.asyncio
+    async def test_unlisted_models_run_at_openais_default(self):
         """Every other model is left at the provider default."""
         for model in ("gpt-6.2", "gpt-4.1"):
-            assert "reasoning" not in self._params(model), model
+            assert "reasoning" not in await self._params(model), model

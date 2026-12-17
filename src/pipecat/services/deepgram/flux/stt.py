@@ -14,6 +14,7 @@ from loguru import logger
 from pydantic import BaseModel
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -27,6 +28,8 @@ from pipecat.services.deepgram.flux.stt_base import (
 )
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.utils.deprecation import deprecated
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 # Re-export for backward compatibility
 __all__ = [
@@ -339,6 +342,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             websocket = await self._websocket_connect(
                 f"{self._url}?{self._build_query_string()}",
                 additional_headers={"Authorization": f"Token {self._api_key}"},
+                user_agent_header=USER_AGENT,
             )
             self._websocket = websocket
 

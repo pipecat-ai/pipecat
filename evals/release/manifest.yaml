@@ -59,7 +59,7 @@ suite:
   - bot: voice/voice-deepgram.py
     scenarios: [scripted/capital_question]
   - bot: voice/voice-deepgram-flux.py
-    scenarios: [scripted/capital_question]
+    scenarios: [scripted/capital_question, scripted/interruption_spoken_text]
   - bot: voice/voice-deepgram-flux-eager.py
     scenarios: [scripted/capital_question, scripted/filter_incomplete_turns]
   - bot: voice/voice-deepgram-flux-manual.py

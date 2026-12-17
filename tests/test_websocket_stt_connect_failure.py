@@ -13,6 +13,8 @@ from collections.abc import AsyncGenerator
 from unittest.mock import patch
 
 import pytest
+import pytest_asyncio
+from aiohttp import web
 from websockets.protocol import State
 
 from pipecat.frames.frames import ErrorFrame, Frame, InputAudioRawFrame
@@ -54,12 +56,12 @@ class ConnectFailingSTTService(WebsocketSTTService):
     """
 
     def __init__(self, *, failures: int, **kwargs):
+        kwargs.setdefault("reconnect_backoff_min_wait", 0.05)
+        kwargs.setdefault("reconnect_backoff_max_wait", 0.05)
         super().__init__(settings=STTSettings(model=None, language=None), **kwargs)
         self._failures = failures
         self.connect_attempts = 0
         self._receive_task: asyncio.Task | None = None
-        self._reconnect_backoff_min_wait = 0.05
-        self._reconnect_backoff_max_wait = 0.05
 
     async def setup(self, setup: FrameProcessorSetup):
         await super().setup(setup)
@@ -162,9 +164,12 @@ async def test_failed_connect_is_not_retried_without_reconnect_on_error():
 
 @pytest.mark.asyncio
 async def test_teardown_stops_a_reconnect_waiting_on_backoff():
-    service = ConnectFailingSTTService(failures=100, sample_rate=SAMPLE_RATE)
-    service._reconnect_backoff_min_wait = 30
-    service._reconnect_backoff_max_wait = 30
+    service = ConnectFailingSTTService(
+        failures=100,
+        sample_rate=SAMPLE_RATE,
+        reconnect_backoff_min_wait=30,
+        reconnect_backoff_max_wait=30,
+    )
 
     start = time.monotonic()
     await _run(service, 0.2)
@@ -175,7 +180,7 @@ async def test_teardown_stops_a_reconnect_waiting_on_backoff():
 
 SERVICES = [
     ("assemblyai.stt", "AssemblyAISTTService", {}),
-    ("aws.stt", "AWSTranscribeSTTService", {"region": "us-east-1"}),
+    ("aws.stt", "AWSTranscribeSTTService", {"region": "us-east-1", "aws_access_key_id": "test-id"}),
     ("gladia.stt", "GladiaSTTService", {}),
     ("meta.stt", "MetaSTTService", {}),
     ("openai.stt", "OpenAIRealtimeSTTService", {}),
@@ -185,43 +190,66 @@ SERVICES = [
 ]
 
 
+@pytest_asyncio.fixture
+async def gladia_url(aiohttp_server):
+    """A Gladia API that opens every session at an unreachable websocket URL."""
+
+    async def open_session(request):
+        return web.json_response({"url": "wss://example.invalid", "id": "session"})
+
+    app = web.Application()
+    app.router.add_post("/v2/live", open_session)
+    server = await aiohttp_server(app)
+    return str(server.make_url("/v2/live"))
+
+
+def _make_service(module: str, name: str, kwargs: dict, gladia_url: str, **params):
+    cls = getattr(importlib.import_module(f"pipecat.services.{module}"), name)
+    if name == "GladiaSTTService":
+        # Gladia opens its session over HTTP before connecting the websocket.
+        kwargs = {**kwargs, "url": gladia_url}
+    return cls(api_key="test-key", sample_rate=SAMPLE_RATE, **kwargs, **params)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "name", "kwargs"), SERVICES)
-async def test_failed_connect_starts_the_receive_loop(module, name, kwargs):
+async def test_failed_connect_starts_the_receive_loop(module, name, kwargs, gladia_url):
     """The receive loop is what retries, so it starts even without a websocket."""
-    cls = getattr(importlib.import_module(f"pipecat.services.{module}"), name)
-    service = cls(api_key="test-key", **kwargs)
-    service._session_url = "wss://example.invalid"  # Gladia opens its session over HTTP first.
-    started = []
-
-    def create_task(coroutine, name=None):
-        started.append(coroutine.__name__)
-        coroutine.close()
-
-    async def push_error(*args, **kwargs):
-        pass
+    service = _make_service(
+        module,
+        name,
+        kwargs,
+        gladia_url,
+        reconnect_backoff_min_wait=0.05,
+        reconnect_backoff_max_wait=0.05,
+    )
+    attempts = []
 
     async def fail_connect(uri, **kwargs):
+        attempts.append(uri)
         raise ConnectionRefusedError(111, "Connection refused")
 
-    service.create_task = create_task
-    service.push_error = push_error
+    # No audio is sent, so only the receive loop connects again.
     with patch("pipecat.services.websocket_service.websocket_connect", fail_connect):
-        await service._connect()
+        await run_test(service, frames_to_send=[SleepFrame(sleep=0.3)])
 
-    assert service._websocket is None
-    assert "_receive_task_handler" in started
+    assert len(attempts) >= 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("module", "name", "kwargs"), SERVICES)
-async def test_teardown_without_a_connection_stops_the_receive_loop(module, name, kwargs):
+async def test_teardown_without_a_connection_stops_the_receive_loop(
+    module, name, kwargs, gladia_url
+):
     """Ending the pipeline stops a receive loop waiting to reconnect."""
-    cls = getattr(importlib.import_module(f"pipecat.services.{module}"), name)
-    service = cls(api_key="test-key", sample_rate=SAMPLE_RATE, **kwargs)
-    service._session_url = "wss://example.invalid"  # Gladia opens its session over HTTP first.
-    service._reconnect_backoff_min_wait = 30
-    service._reconnect_backoff_max_wait = 30
+    service = _make_service(
+        module,
+        name,
+        kwargs,
+        gladia_url,
+        reconnect_backoff_min_wait=30,
+        reconnect_backoff_max_wait=30,
+    )
 
     async def fail_connect(uri, **kwargs):
         raise ConnectionRefusedError(111, "Connection refused")
