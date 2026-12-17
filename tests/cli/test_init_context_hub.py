@@ -17,6 +17,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+from contextlib import ExitStack
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -268,6 +270,88 @@ class TestIndexBuild:
 
 
 _STATUS = "Building the Context Hub index... · "
+
+
+class TestIndexBuildCleanup:
+    @pytest.mark.parametrize(
+        "failure",
+        [KeyboardInterrupt(), RuntimeError("progress failed")],
+        ids=["interrupt", "error"],
+    )
+    @pytest.mark.parametrize("stop", ["terminate", "timeout", "interrupt"])
+    def test_progress_failure_stops_the_child(self, monkeypatch, failure, stop):
+        from pipecat.cli.commands.init import _build_context_hub_index
+
+        popen = subprocess.Popen
+        children = []
+        second_interrupt = KeyboardInterrupt()
+
+        def _refresh(args, **kwargs):
+            # Windows virtualenv redirectors spawn a grandchild; test the owned process itself.
+            executable = getattr(sys, "_base_executable", sys.executable)
+            child = popen([executable, "-c", "import time; time.sleep(60)"], **kwargs)
+            children.append(child)
+            if stop != "terminate":
+                monkeypatch.setattr(child, "terminate", lambda: None)
+                wait = child.wait
+
+                def wait_for_child(timeout=None):
+                    if timeout is None:
+                        return wait()
+                    if stop == "interrupt":
+                        raise second_interrupt
+                    return wait(0.01)
+
+                monkeypatch.setattr(child, "wait", wait_for_child)
+            return child
+
+        def _fail(*args, **kwargs):
+            raise failure
+
+        monkeypatch.setattr("subprocess.Popen", _refresh)
+        monkeypatch.setattr("pipecat.cli.commands.init._latest_log_line", _fail)
+        monkeypatch.setattr("pipecat.cli.commands.init._INDEX_BUILD_POLL_SECONDS", 0)
+        try:
+            with pytest.raises(BaseException) as caught:
+                _build_context_hub_index()
+            assert children[0].poll() is not None
+            assert caught.value is (second_interrupt if stop == "interrupt" else failure)
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows log sharing")
+    def test_locked_log_does_not_mask_interrupt(self, monkeypatch):
+        from pipecat.cli.commands.init import _build_context_hub_index
+
+        popen = subprocess.Popen
+        interrupt = KeyboardInterrupt()
+        with ExitStack() as log_handles:
+
+            def start_child(args, **kwargs):
+                log_path = Path(kwargs["stdout"].name)
+
+                def cleanup_log():
+                    log_path.unlink(missing_ok=True)
+                    if log_path.parent.exists():
+                        log_path.parent.rmdir()
+
+                log_handles.callback(cleanup_log)
+                log_handles.enter_context(log_path.open())
+                executable = getattr(sys, "_base_executable", sys.executable)
+                return popen([executable, "-c", "import time; time.sleep(60)"], **kwargs)
+
+            def fail(*args):
+                raise interrupt
+
+            monkeypatch.setattr("subprocess.Popen", start_child)
+            monkeypatch.setattr("pipecat.cli.commands.init._latest_log_line", fail)
+            monkeypatch.setattr("pipecat.cli.commands.init._INDEX_BUILD_POLL_SECONDS", 0)
+            with pytest.raises(KeyboardInterrupt) as caught:
+                _build_context_hub_index()
+            assert caught.value is interrupt
 
 
 class TestStatusLine:

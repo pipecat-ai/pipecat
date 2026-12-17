@@ -317,7 +317,8 @@ def _build_context_hub_index() -> bool:
     Returns True if the index was built.
     """
     started = time.monotonic()
-    with tempfile.TemporaryDirectory() as workspace:
+    # A Windows venv launcher can exit just before its interpreter closes the log.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=sys.platform == "win32") as workspace:
         log_path = Path(workspace) / "refresh.log"
         # Both streams into one file, so a failure reads in the order it happened
         # whichever stream carried it. A file rather than a pipe because nothing drains a
@@ -331,14 +332,27 @@ def _build_context_hub_index() -> bool:
                 stdout=sink,
                 stderr=sink,
             )
-            carried, detail = "", ""
-            with console.status(_index_status(""), spinner="dots") as status:
-                while process.poll() is None:
-                    time.sleep(_INDEX_BUILD_POLL_SECONDS)
-                    carried, line = _latest_log_line(reader, carried)
-                    if line:
-                        detail = line
-                        status.update(_index_status(detail))
+            try:
+                carried, detail = "", ""
+                with console.status(_index_status(""), spinner="dots") as status:
+                    while process.poll() is None:
+                        time.sleep(_INDEX_BUILD_POLL_SECONDS)
+                        carried, line = _latest_log_line(reader, carried)
+                        if line:
+                            detail = line
+                            status.update(_index_status(detail))
+            finally:
+                # Stop the child before closing its log handles and temporary directory.
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
 
         elapsed = _format_duration(time.monotonic() - started)
         if process.returncode == 0:
