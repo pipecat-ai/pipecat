@@ -6,6 +6,8 @@
 
 import asyncio
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from pipecat.frames.frames import (
     ClientFunctionCallResultFrame,
@@ -15,10 +17,12 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     InterruptionFrame,
+    StartFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 from tests.test_llm_service import MockLLMService
 
 
@@ -28,9 +32,16 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
     TIMEOUT = 0.1
     SETTLE = 0.3
 
-    def _service(self, **kwargs) -> tuple[MockLLMService, list, list]:
+    async def _service(self, **kwargs) -> tuple[MockLLMService, list, list]:
         service = MockLLMService(**kwargs)
-        service._task_manager = TaskManager()
+        await service.setup(
+            frame_processor_setup(
+                TaskManager(),
+                pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None),
+            )
+        )
+        await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        self.addAsyncCleanup(service.cleanup)
 
         broadcast_frames = []
         pushed_frames = []
@@ -46,7 +57,13 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         return service, broadcast_frames, pushed_frames
 
     async def _run_call(
-        self, service: MockLLMService, function_name: str, arguments=None, tool_call_id="call_1"
+        self,
+        service: MockLLMService,
+        function_name: str,
+        arguments=None,
+        tool_call_id="call_1",
+        *,
+        settle=True,
     ):
         await service.run_function_calls(
             [
@@ -58,12 +75,14 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
                 )
             ]
         )
-        # Let the call's task start and push its request.
-        await asyncio.sleep(0.01)
+        if settle:
+            # Let the call's task start.
+            await asyncio.sleep(0.01)
 
     async def _answer(self, service: MockLLMService, result, tool_call_id="call_1"):
-        service._handle_client_function_call_result(
-            ClientFunctionCallResultFrame(tool_call_id=tool_call_id, result=result)
+        await service.process_frame(
+            ClientFunctionCallResultFrame(tool_call_id=tool_call_id, result=result),
+            FrameDirection.DOWNSTREAM,
         )
         await asyncio.sleep(0.01)
 
@@ -74,7 +93,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         return [frame for frame in frames if isinstance(frame, FunctionCallInProgressFrame)]
 
     async def test_call_is_marked_as_a_client_function_call(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function("build")
 
         await self._run_call(service, "build", {"site_id": 3})
@@ -86,7 +105,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(in_progress[0].arguments, {"site_id": 3})
 
     async def test_server_call_is_not_marked_as_a_client_function_call(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
 
         async def build(params):
             await params.result_callback("built")
@@ -97,15 +116,16 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self._in_progress(broadcast)[0].client_function)
 
     async def test_answer_arriving_before_the_handler_starts_settles_the_call(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function("build")
 
         async def answer_on_in_progress(frame_cls, **frame_kwargs):
             frame = frame_cls(**frame_kwargs)
             broadcast.append(frame)
             if isinstance(frame, FunctionCallInProgressFrame):
-                service._handle_client_function_call_result(
-                    ClientFunctionCallResultFrame(tool_call_id=frame.tool_call_id, result="built")
+                await service.process_frame(
+                    ClientFunctionCallResultFrame(tool_call_id=frame.tool_call_id, result="built"),
+                    FrameDirection.DOWNSTREAM,
                 )
 
         service.broadcast_frame = answer_on_in_progress
@@ -114,7 +134,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._results(broadcast)[0].result, "built")
 
     async def test_registering_a_server_handler_replaces_a_client_function(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
 
         async def build(params):
             await params.result_callback("built on the server")
@@ -130,7 +150,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].result, "built on the server")
 
     async def test_client_answer_settles_the_call(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function("build")
 
         await self._run_call(service, "build")
@@ -145,7 +165,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].result, "built")
 
     async def test_catch_all_sends_every_call_to_the_client(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function(None)
 
         await self._run_call(service, "anything")
@@ -155,7 +175,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._results(broadcast)[0].result, "done")
 
     async def test_answer_for_an_unknown_call_is_ignored(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function("build")
 
         await self._run_call(service, "build")
@@ -164,7 +184,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._results(broadcast), [])
 
     async def test_client_cannot_answer_a_server_call(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         release = asyncio.Event()
 
         async def verify_identity(params):
@@ -185,7 +205,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[0].result, {"verified": False})
 
     async def test_client_cannot_answer_a_server_call_while_a_client_call_runs(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         release = asyncio.Event()
 
         async def verify_identity(params):
@@ -209,7 +229,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results["server_call"].result, {"verified": False})
 
     async def test_run_llm_is_set_on_the_result(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function("build", run_llm=False)
 
         await self._run_call(service, "build")
@@ -220,7 +240,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(results[0].properties.run_llm)
 
     async def test_result_handler_settles_the_call(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         answers = []
 
         async def check(params, result):
@@ -241,7 +261,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(results[0].properties.run_llm)
 
     async def test_result_handler_error_settles_the_call_as_failed(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
 
         async def check(params, result):
             raise ValueError("bad answer")
@@ -256,7 +276,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bad answer", results[0].error)
 
     async def test_result_handler_and_run_llm_together_are_rejected(self):
-        service, _, _ = self._service()
+        service, _, _ = await self._service()
 
         async def check(params, result):
             await params.result_callback(result)
@@ -265,7 +285,7 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
             service.register_client_function("build", result_handler=check, run_llm=False)
 
     async def test_timeout_cancels_the_call_and_a_late_answer_is_ignored(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function("build", timeout_secs=self.TIMEOUT)
 
         await self._run_call(service, "build")
@@ -274,20 +294,34 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._results(broadcast), [])
         self.assertIsInstance(broadcast[-1], FunctionCallCancelFrame)
-        self.assertEqual(service._client_function_calls, {})
 
     async def test_interruption_cancels_the_call_and_a_late_answer_is_ignored(self):
-        service, broadcast, _ = self._service()
+        service, broadcast, _ = await self._service()
         service.register_client_function("build")
 
         await self._run_call(service, "build")
-        await service._handle_interruptions(InterruptionFrame())
+        await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
         await asyncio.sleep(self.SETTLE)
         await self._answer(service, "too late")
 
         self.assertEqual(self._results(broadcast), [])
         self.assertIsInstance(broadcast[-1], FunctionCallCancelFrame)
-        self.assertEqual(service._client_function_calls, {})
+
+    async def test_answer_for_a_call_cancelled_before_it_starts_is_ignored(self):
+        service, broadcast, _ = await self._service()
+        service.register_client_function("build")
+
+        await self._run_call(service, "build", settle=False)
+        # Cancel before the call's task gets its first step.
+        await service.cancel_function_calls()
+        await asyncio.sleep(0.01)
+
+        with patch("pipecat.services.llm_service.logger") as mock_logger:
+            await self._answer(service, "too late")
+
+        self.assertEqual(self._results(broadcast), [])
+        self.assertIsInstance(broadcast[-1], FunctionCallCancelFrame)
+        mock_logger.warning.assert_called_once()
 
 
 if __name__ == "__main__":

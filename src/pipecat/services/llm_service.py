@@ -2681,6 +2681,9 @@ class LLMService(AIService, Generic[TAdapter]):
             tool_call_id=runner_item.tool_call_id,
             run_llm=run_llm,
         )
+        # A call cancelled before its task started never reaches the task's
+        # cleanup, so its client answer is forgotten here.
+        self._client_function_calls.pop(runner_item.tool_call_id, None)
         if not runner_item.registry_item.cancel_on_interruption:
             await self.broadcast_frame(
                 BackgroundWorkFinishedFrame, work_id=runner_item.tool_call_id
