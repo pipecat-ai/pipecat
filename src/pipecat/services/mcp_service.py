@@ -32,13 +32,18 @@ try:
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.exceptions import MCPError
-    from mcp.types import CONNECTION_CLOSED, TextContent
+    from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams, TextContent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use an MCP client, you need to `uv add "pipecat-ai[mcp]"`.')
     raise ImportError(f"Missing module: {e}") from e
 
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
+
+# Bound discovery even when the server keeps issuing fresh cursors or empty pages.
+_TOOL_DISCOVERY_TIMEOUT = 30.0
+_MAX_TOOL_PAGES = 100
+_MAX_LISTED_TOOLS = 10_000
 
 _MAX_ERROR_DETAIL = 200
 _STOCK_ERROR = "Sorry, could not call the MCP tool"
@@ -271,7 +276,8 @@ class MCPClient(BaseObject):
 
         Args:
             server_params: Server connection parameters (stdio, SSE, or streamable HTTP).
-            tools_filter: Optional list of tool names to register. If None, all tools are registered.
+            tools_filter: Tool names to register. ``None`` allows all tools, while an empty
+                list allows none.
             tools_output_filters: Optional dict mapping tool names to filter functions that process tool outputs.
                                   Each filter function receives the raw tool output (any type) and returns the processed output (any type).
             tools_arguments: Optional dict mapping tool names to fixed arguments that are
@@ -343,10 +349,9 @@ class MCPClient(BaseObject):
             _NotConnectedError: If no owner has asked the client for a session.
         """
         async with self._lifecycle_lock:
-            if as_owner:
-                self._session_requested = True
-            if self._session_requested:
+            if as_owner or self._session_requested:
                 await self._start_locked()
+                self._session_requested = True
             return self._get_active_session()
 
     async def _start_locked(self) -> None:
@@ -465,19 +470,50 @@ class MCPClient(BaseObject):
     async def tools(self) -> ToolsSchema:
         """Get the available MCP tools, ready for LLM auto-registration.
 
-        Starts the server connection if needed, then returns a ToolsSchema
+        An empty allowlist returns no tools without connecting. Otherwise,
+        starts the server connection if needed, then returns a ToolsSchema
         whose function schemas carry their call handlers, so the LLM service
         registers them automatically when the context advertises its tools::
 
             context = LLMContext(messages=[...], tools=await mcp.tools())
 
-        The connection is closed automatically at pipeline teardown; call
-        :meth:`close` only to release it earlier.
+        Discovery closes a connection it opened if listing fails. Once handlers
+        are registered, the LLM service closes the connection at teardown.
+        Use ``async with client:`` around setup and execution to also cover
+        failures between discovery and registration.
 
         Returns:
             A ToolsSchema containing the available tools with handlers attached.
+
+        Raises:
+            TimeoutError: Listing all pages takes longer than 30 seconds.
+            RuntimeError: A cursor repeats or discovery exceeds 100 pages or
+                10,000 tools, including tools excluded by the filter.
+            ValueError: Multiple selected tools have the same name.
         """
-        session = await self._open_session(as_owner=True)
+        if self._tools_filter == []:
+            return ToolsSchema(standard_tools=[])
+
+        # Keep first discovery atomic with respect to start() and close(): a
+        # failed attempt must never close a session another owner has acquired.
+        async with self._lifecycle_lock:
+            if not self._session_requested:
+                try:
+                    await self._start_locked()
+                    tools = await self._list_tools_helper(
+                        self._get_active_session(), attach_handlers=True
+                    )
+                except BaseException:
+                    await self._close_locked()
+                    raise
+                # No handler will carry the cleanup hook to the LLM service.
+                if tools.standard_tools:
+                    self._session_requested = True
+                else:
+                    await self._close_locked()
+                return tools
+            await self._start_locked()
+            session = self._get_active_session()
         return await self._list_tools_helper(session, attach_handlers=True)
 
     @deprecated(
@@ -502,8 +538,7 @@ class MCPClient(BaseObject):
         """
         session = self._get_active_session()
         tools_schema = await self._list_tools_helper(session)
-        for function_schema in tools_schema.standard_tools:
-            llm.register_function(function_schema.name, self._tool_wrapper_with_cleanup)
+        self._register_tools_schema(tools_schema, llm)
         return tools_schema
 
     def _get_active_session(self) -> ClientSession:
@@ -550,6 +585,19 @@ class MCPClient(BaseObject):
             tools_schema: The ToolsSchema to register with the LLM service.
             llm: The Pipecat LLM service to register tools with.
         """
+        self._register_tools_schema(tools_schema, llm)
+
+    def _register_tools_schema(self, tools_schema: ToolsSchema, llm: LLMService | LLMSwitcher):
+        """Check all names on every target before registering any part of the set."""
+        tools_schema.validate_tool_names()
+        targets = llm.llms if isinstance(llm, LLMSwitcher) else [llm]
+        for schema in tools_schema.standard_tools:
+            if not self._allows_tool(schema.name):
+                raise ValueError(f"Tool {schema.name!r} is excluded by tools_filter")
+            if schema.handler is not None and schema.handler is not self._tool_wrapper_with_cleanup:
+                raise ValueError(f"Tool {schema.name!r} belongs to a different handler")
+            for target in targets:
+                target.validate_function_registration(schema.name, self._tool_wrapper_with_cleanup)
         for function_schema in tools_schema.standard_tools:
             llm.register_function(function_schema.name, self._tool_wrapper_with_cleanup)
 
@@ -703,28 +751,48 @@ class MCPClient(BaseObject):
             if self._active_session is session:
                 await self._close_locked()
 
+    def _allows_tool(self, name: str) -> bool:
+        return self._tools_filter is None or name in self._tools_filter
+
     async def _list_tools_helper(self, session, attach_handlers: bool = False):
-        available_tools = await session.list_tools()
+        available_tools = {}
+        unknown = dict.fromkeys(self._tools_arguments)
+        seen_cursors = set()
+        listed = 0
+        async with asyncio.timeout(_TOOL_DISCOVERY_TIMEOUT):
+            page = await session.list_tools()
+            while True:
+                listed += len(page.tools)
+                if listed > _MAX_LISTED_TOOLS:
+                    raise RuntimeError(f"MCP tools/list exceeded tool limit of {_MAX_LISTED_TOOLS}")
+                for tool in page.tools:
+                    unknown.pop(tool.name, None)
+                    if not self._allows_tool(tool.name):
+                        continue
+                    if tool.name in available_tools:
+                        raise ValueError(f"Duplicate MCP tool name: {tool.name!r}")
+                    available_tools[tool.name] = tool
+
+                cursor = page.next_cursor
+                if cursor is None:
+                    break
+                if cursor in seen_cursors:
+                    raise RuntimeError("MCP server returned a repeated tools/list cursor")
+                seen_cursors.add(cursor)
+                if len(seen_cursors) >= _MAX_TOOL_PAGES:
+                    raise RuntimeError(f"MCP tools/list exceeded page limit of {_MAX_TOOL_PAGES}")
+                page = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+
         tool_schemas: list[FunctionSchema] = []
+        logger.debug(f"Found {listed} available tools")
 
-        logger.debug(f"Found {len(available_tools.tools)} available tools")
-
-        available_names = {tool.name for tool in available_tools.tools}
-        unknown = [name for name in self._tools_arguments if name not in available_names]
         if unknown:
             logger.warning(
                 f"{self} tools_arguments configured for tool(s) the server does not "
                 f"advertise: {', '.join(unknown)}"
             )
 
-        for tool in available_tools.tools:
-            tool_name = tool.name
-
-            # Apply tools filter if configured
-            if self._tools_filter and tool_name not in self._tools_filter:
-                logger.debug(f"Skipping tool '{tool_name}' - not in allowed tools list")
-                continue
-
+        for tool_name, tool in available_tools.items():
             logger.debug(f"Processing tool: {tool_name}")
             logger.debug(f"Tool description: {tool.description}")
 

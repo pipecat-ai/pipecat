@@ -83,52 +83,53 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ),
     )
 
-    memory_tools = await memory_mcp.tools()
-    github_tools = await github_mcp.tools()
+    async with memory_mcp, github_mcp:
+        memory_tools = await memory_mcp.tools()
+        github_tools = await github_mcp.tools()
 
-    all_standard_tools = memory_tools.standard_tools + github_tools.standard_tools
-    all_tools = ToolsSchema(standard_tools=all_standard_tools)
+        all_standard_tools = memory_tools.standard_tools + github_tools.standard_tools
+        all_tools = ToolsSchema(standard_tools=all_standard_tools)
 
-    context = LLMContext(
-        messages=[{"role": "user", "content": "Please introduce yourself."}],
-        tools=all_tools,
-    )
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+        context = LLMContext(
+            messages=[{"role": "user", "content": "Please introduce yourself."}],
+            tools=all_tools,
+        )
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
-    pipeline = Pipeline(
-        [
-            transport.input(),  # Transport user input
-            stt,
-            user_aggregator,  # User spoken responses
-            llm,  # LLM
-            tts,  # TTS
-            transport.output(),  # Transport bot output
-            assistant_aggregator,  # Assistant spoken responses and tool context
-        ]
-    )
+        pipeline = Pipeline(
+            [
+                transport.input(),  # Transport user input
+                stt,
+                user_aggregator,  # User spoken responses
+                llm,  # LLM
+                tts,  # TTS
+                transport.output(),  # Transport bot output
+                assistant_aggregator,  # Assistant spoken responses and tool context
+            ]
+        )
 
-    worker = PipelineWorker(
-        pipeline,
-        idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
-        processor_unusable_policy=ProcessorUnusablePolicy.END,
-    )
+        worker = PipelineWorker(
+            pipeline,
+            idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+            processor_unusable_policy=ProcessorUnusablePolicy.END,
+        )
 
-    runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
+        runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
 
-    await runner.add_workers(worker)
+        await runner.add_workers(worker)
 
-    @transport.event_handler("on_client_connected")
-    async def on_client_connected(transport, client):
-        logger.info(f"Client connected: {client}")
-        # Kick off the conversation.
-        await worker.queue_frames([LLMRunFrame()])
+        @transport.event_handler("on_client_connected")
+        async def on_client_connected(transport, client):
+            logger.info(f"Client connected: {client}")
+            # Kick off the conversation.
+            await worker.queue_frames([LLMRunFrame()])
 
-    @transport.event_handler("on_client_disconnected")
-    async def on_client_disconnected(transport, client):
-        logger.info("Client disconnected")
-        await runner.cancel()
+        @transport.event_handler("on_client_disconnected")
+        async def on_client_disconnected(transport, client):
+            logger.info("Client disconnected")
+            await runner.cancel()
 
-    await runner.run()
+        await runner.run()
 
 
 async def bot(runner_args: RunnerArguments):

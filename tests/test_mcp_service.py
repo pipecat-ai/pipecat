@@ -32,6 +32,9 @@ from mcp.types import (  # noqa: E402
     TextContent,
 )
 
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema  # noqa: E402
+from pipecat.pipeline.llm_switcher import LLMSwitcher  # noqa: E402
+from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
 from pipecat.services import mcp_service  # noqa: E402
 from pipecat.services.llm_service import LLMService  # noqa: E402
 from pipecat.services.mcp_service import MCPClient  # noqa: E402
@@ -107,7 +110,7 @@ class _FakeSession:
         server.initializes += 1
 
     async def list_tools(self):
-        return SimpleNamespace(tools=self._server.tools)
+        return SimpleNamespace(tools=self._server.tools, next_cursor=None)
 
     async def call_tool(self, name, arguments=None):
         server = self._server
@@ -226,6 +229,162 @@ class TestTools(MCPClientTestBase):
             self.assertIsNotNone(schema.handler)
         await client.close()
 
+    async def test_tools_follows_pagination_cursors(self):
+        pages = {
+            None: ([_tool("weather")], "next"),
+            "next": ([], "last"),
+            "last": ([_tool("news")], None),
+        }
+
+        async def list_tools(session, *, params=None):
+            tools, cursor = pages[params.cursor if params else None]
+            return SimpleNamespace(tools=tools, next_cursor=cursor)
+
+        client, _ = self._make_client([])
+        with patch.object(_FakeSession, "list_tools", list_tools):
+            async with client:
+                schemas = (await client.tools()).standard_tools
+        self.assertEqual([schema.name for schema in schemas], ["weather", "news"])
+        self.assertIsNotNone(schemas[-1].handler)
+
+    async def test_tools_rejects_repeated_cursor(self):
+        client, _ = self._make_client([])
+        page = SimpleNamespace(tools=[], next_cursor="same")
+        with patch.object(_FakeSession, "list_tools", return_value=page):
+            async with client:
+                with self.assertRaisesRegex(RuntimeError, "repeated tools/list cursor"):
+                    await client.tools()
+
+    async def test_distinct_cursors_stop_at_page_limit(self):
+        client, _ = self._make_client([])
+        pages = [SimpleNamespace(tools=[], next_cursor=str(i)) for i in range(3)]
+        with (
+            patch.object(mcp_service, "_MAX_TOOL_PAGES", 2),
+            patch.object(_FakeSession, "list_tools", side_effect=pages) as listing,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "page limit"):
+                await client.tools()
+            self.assertEqual(listing.await_count, 2)
+
+    async def test_tool_budget_counts_filtered_tools_across_pages(self):
+        client, _ = self._make_client([], tools_filter=["allowed"])
+        pages = [
+            SimpleNamespace(tools=[_tool("allowed"), _tool("hidden")], next_cursor="last"),
+            SimpleNamespace(tools=[_tool("other")], next_cursor=None),
+        ]
+        with (
+            patch.object(mcp_service, "_MAX_LISTED_TOOLS", 2),
+            patch.object(_FakeSession, "list_tools", side_effect=pages),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "tool limit"):
+                await client.tools()
+
+    async def test_discovery_timeout_cancels_stalled_second_page(self):
+        client, server = self._make_client([])
+
+        async def list_tools(session, *, params=None):
+            if params is None:
+                return SimpleNamespace(tools=[_tool("first")], next_cursor="next")
+            await asyncio.sleep(1)
+            raise AssertionError("Expected discovery to time out")
+
+        with (
+            patch.object(mcp_service, "_TOOL_DISCOVERY_TIMEOUT", 0.05),
+            patch.object(_FakeSession, "list_tools", list_tools),
+        ):
+            with self.assertRaises(TimeoutError):
+                await client.tools()
+
+        self.assertEqual(server.exits, 1)
+        await client.tools()
+        self.assertEqual(server.enters, 2)
+
+    async def test_cancelled_discovery_releases_new_session(self):
+        client, server = self._make_client([])
+        started = asyncio.Event()
+
+        async def stalled(session):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(_FakeSession, "list_tools", stalled):
+            task = asyncio.create_task(client.tools())
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(server.exits, 1)
+
+    async def test_failed_discovery_preserves_started_session(self):
+        client, server = self._make_client([_tool("existing")])
+        async with client:
+            with patch.object(_FakeSession, "list_tools", side_effect=RuntimeError("failed")):
+                with self.assertRaisesRegex(RuntimeError, "failed"):
+                    await client.tools()
+            self.assertEqual(server.exits, 0)
+            await client.tools()
+            self.assertEqual(server.enters, 1)
+        self.assertEqual(server.exits, 1)
+
+    async def test_mutated_tools_rejected_before_registration(self):
+        first, _ = self._make_client([_tool("shared")])
+        tools = await first.tools()
+        context = LLMContext(tools=tools)
+        service = LLMService()
+        service._sync_registered_tool_handlers(context.tools)
+        original = service._functions["shared"]
+        second, _ = self._make_client([])
+        pages = [
+            SimpleNamespace(tools=[_tool("unique")], next_cursor="last"),
+            SimpleNamespace(tools=[_tool("shared")], next_cursor=None),
+        ]
+        with patch.object(_FakeSession, "list_tools", side_effect=pages):
+            tools.standard_tools.extend((await second.tools()).standard_tools)
+        with self.assertRaisesRegex(ValueError, "Duplicate.*shared"):
+            service._sync_registered_tool_handlers(context.tools)
+        self.assertIs(service._functions["shared"], original)
+        self.assertFalse(service.has_function("unique"))
+        with self.assertRaisesRegex(ValueError, "Duplicate.*shared"):
+            LLMContext(tools=tools)
+
+    async def test_later_page_cannot_shadow_another_servers_tool(self):
+        first, first_server = self._make_client([_tool("shared")])
+        with self.assertRaisesRegex(ValueError, "Duplicate.*shared"):
+            async with first:
+                second, second_server = self._make_client([])
+                async with second:
+                    first_tools = await first.tools()
+                    pages = [
+                        SimpleNamespace(tools=[_tool("unique")], next_cursor="next"),
+                        SimpleNamespace(tools=[_tool("shared")], next_cursor=None),
+                    ]
+                    with patch.object(_FakeSession, "list_tools", side_effect=pages):
+                        second_tools = await second.tools()
+                    ToolsSchema(
+                        standard_tools=first_tools.standard_tools + second_tools.standard_tools
+                    )
+        self.assertEqual((first_server.exits, second_server.exits), (1, 1))
+
+    async def test_disjoint_servers_keep_their_handlers_at_budget_boundary(self):
+        first, _ = self._make_client([_tool("first")])
+        first_tools = await first.tools()
+        second, _ = self._make_client([], tools_filter=["second"])
+        pages = [
+            SimpleNamespace(tools=[_tool("first")], next_cursor="next"),
+            SimpleNamespace(tools=[_tool("second")], next_cursor=None),
+        ]
+        with (
+            patch.object(mcp_service, "_MAX_TOOL_PAGES", 2),
+            patch.object(mcp_service, "_MAX_LISTED_TOOLS", 2),
+            patch.object(_FakeSession, "list_tools", side_effect=pages),
+        ):
+            second_tools = await second.tools()
+        combined = ToolsSchema(
+            standard_tools=first_tools.standard_tools + second_tools.standard_tools
+        )
+        self.assertEqual([s.name for s in combined.standard_tools], ["first", "second"])
+        self.assertIsNot(combined.standard_tools[0].handler, combined.standard_tools[1].handler)
+
     async def test_tools_reads_the_schema(self):
         client, _ = self._make_client(
             [_tool("tool_a", properties={"x": {"type": "string"}}, required=["x"])]
@@ -319,6 +478,91 @@ class TestTools(MCPClientTestBase):
         self.assertEqual(server.enters, 1)
         self.assertEqual(server.initializes, 1)
         await client.close()
+
+    async def test_paginated_tools_filter_controls_advertisement_and_registration(self):
+        pages = [
+            SimpleNamespace(tools=[_tool("first")], next_cursor="next"),
+            SimpleNamespace(tools=[_tool("second")], next_cursor=None),
+        ]
+        for allowlist, expected in [
+            (None, ["first", "second"]),
+            ([], []),
+            (["second"], ["second"]),
+        ]:
+            with self.subTest(allowlist=allowlist):
+                client, _ = self._make_client([], tools_filter=allowlist)
+                service = LLMService()
+                async with client:
+                    with patch.object(_FakeSession, "list_tools", side_effect=pages):
+                        tools = await client.tools()
+                    self.assertEqual([tool.name for tool in tools.standard_tools], expected)
+                    service._sync_registered_tool_handlers(tools)
+                    for name in ("first", "second"):
+                        self.assertEqual(service.has_function(name), name in expected)
+
+    async def test_no_selected_handlers_releases_only_implicit_session(self):
+        client, server = self._make_client([_tool("hidden")], tools_filter=["missing"])
+        self.assertEqual((await client.tools()).standard_tools, [])
+        self.assertEqual(server.exits, 1)
+        async with client:
+            self.assertEqual((await client.tools()).standard_tools, [])
+            self.assertEqual(server.exits, 1)
+        self.assertEqual(server.exits, 2)
+
+    async def test_empty_filter_needs_no_implicit_connection(self):
+        client, server = self._make_client([_tool("hidden")], tools_filter=[])
+        self.assertEqual((await client.tools()).standard_tools, [])
+        self.assertEqual(server.enters, 0)
+
+    async def test_failed_start_does_not_leave_a_discovery_owner(self):
+        client, server = self._make_client([])
+        server.fail_initializes = 1
+        with self.assertRaises(RuntimeError):
+            await client.start()
+        with patch.object(_FakeSession, "list_tools", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                await client.tools()
+        self.assertEqual(server.exits, 2)
+
+    async def test_duplicate_across_pages_fails_before_schema_conversion(self):
+        client, server = self._make_client([])
+        pages = [
+            SimpleNamespace(tools=[_tool("duplicate")], next_cursor="next"),
+            SimpleNamespace(tools=[_tool("duplicate")], next_cursor=None),
+        ]
+        with (
+            patch.object(_FakeSession, "list_tools", side_effect=pages),
+            patch.object(client, "_convert_mcp_schema_to_pipecat") as convert,
+        ):
+            with self.assertRaisesRegex(ValueError, "Duplicate.*duplicate"):
+                await client.tools()
+            convert.assert_not_called()
+        self.assertEqual(server.exits, 1)
+
+    async def test_legacy_owner_cannot_silently_handle_another_clients_tools(self):
+        first, _ = self._make_client([_tool("shared")])
+        service = LLMService()
+        await first.start()
+        with self.assertWarns(DeprecationWarning):
+            await first.register_tools(service)
+        original = service._functions["shared"]
+        second, _ = self._make_client([_tool("unique"), _tool("shared")])
+        tools = await second.tools()
+        with self.assertRaisesRegex(ValueError, "shared"):
+            service._sync_registered_tool_handlers(tools)
+        self.assertIs(service._functions["shared"], original)
+        self.assertFalse(service.has_function("unique"))
+
+    async def test_legacy_schema_registration_respects_client_filter(self):
+        source, _ = self._make_client([_tool("hidden")])
+        await source.start()
+        target, _ = self._make_client([], tools_filter=[])
+        service = LLMService()
+        with self.assertWarns(DeprecationWarning):
+            tools = await source.get_tools_schema()
+            with self.assertRaisesRegex(ValueError, "hidden"):
+                await target.register_tools_schema(tools, service)
+        self.assertFalse(service.has_function("hidden"))
 
     async def test_tools_respects_tools_filter(self):
         client, server = self._make_client(
@@ -947,6 +1191,56 @@ class TestDeprecatedRegistrationApi(MCPClientTestBase):
         for schema in tools_schema.standard_tools:
             self.assertIsNone(schema.handler)
         await client.close()
+
+    async def test_legacy_registration_rejects_another_owner_before_any_changes(self):
+        service = LLMService()
+        first, _ = self._make_client([_tool("shared")])
+        await first.start()
+        second, _ = self._make_client([])
+        async with second:
+            with self.assertWarns(DeprecationWarning):
+                await first.register_tools(service)
+                await first.register_tools(service)
+                original = service._functions["shared"]
+                pages = [
+                    SimpleNamespace(tools=[_tool("unique")], next_cursor="last"),
+                    SimpleNamespace(tools=[_tool("shared")], next_cursor=None),
+                ]
+                with patch.object(_FakeSession, "list_tools", side_effect=pages):
+                    with self.assertRaisesRegex(ValueError, "shared"):
+                        await second.register_tools(service)
+                self.assertIs(service._functions["shared"], original)
+                self.assertFalse(service.has_function("unique"))
+                with self.assertRaisesRegex(ValueError, "shared"):
+                    await second.register_tools_schema(await first.get_tools_schema(), service)
+                self.assertIs(service._functions["shared"], original)
+
+    async def test_switcher_checks_all_targets_before_registering(self):
+        primary, fallback = LLMService(), LLMService()
+        switcher = LLMSwitcher(llms=[primary, fallback])
+        first, _ = self._make_client([_tool("shared")])
+        fallback._sync_registered_tool_handlers(await first.tools())
+        original = fallback._functions["shared"]
+        second, _ = self._make_client([_tool("shared")])
+        async with second:
+            with self.assertWarns(DeprecationWarning), self.assertRaisesRegex(ValueError, "shared"):
+                await second.register_tools(switcher)
+        self.assertFalse(primary.has_function("shared"))
+        self.assertIs(fallback._functions["shared"], original)
+
+    async def test_empty_filter_blocks_legacy_registration_on_every_page(self):
+        client, _ = self._make_client([], tools_filter=[])
+        pages = [
+            SimpleNamespace(tools=[_tool("first")], next_cursor="next"),
+            SimpleNamespace(tools=[_tool("second")], next_cursor=None),
+        ]
+        llm = MagicMock()
+        async with client:
+            with patch.object(_FakeSession, "list_tools", side_effect=pages):
+                with self.assertWarns(DeprecationWarning):
+                    tools = await client.register_tools(llm)
+        llm.register_function.assert_not_called()
+        self.assertEqual(tools.standard_tools, [])
 
     async def test_register_tools_warns_and_registers(self):
         client, server = self._make_client([_tool("tool_a"), _tool("tool_b")])
