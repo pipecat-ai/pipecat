@@ -7,6 +7,7 @@
 import asyncio
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -266,7 +267,7 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.collector.blocks, [])
         self.assertEqual(
             [c.args for c in audio_filter.set_pre_process_tap.call_args_list],
-            [(observer._on_filter_block,), (None,)],
+            [(observer._analysis._on_filter_block,), (None,)],
         )
 
     async def test_filter_tap_feeds_collector_and_reattaches_on_setup(self):
@@ -283,7 +284,7 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
             [(SAMPLE_RATE, 160), (SAMPLE_RATE, 160)],
         )
         self.assertEqual(len(self.collector.blocks), 4)
-        self.assertEqual(audio_filter.taps, [observer._on_filter_block, None] * 2)
+        self.assertEqual(audio_filter.taps, [observer._analysis._on_filter_block, None] * 2)
 
     async def test_filter_mode_analyzes_only_tapped_audio(self):
         audio_filter = _TapFilter()
@@ -343,6 +344,24 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
         await self._run(observer, [])
 
         self.assertTrue(self.analyzer.terminated)
+        self.manager.release.assert_called_once_with("test-cache-key")
+
+    async def test_cleanup_finishes_when_session_termination_fails(self):
+        self.analyzer.terminate_session = MagicMock(side_effect=RuntimeError("terminate failed"))
+        executors = []
+
+        def executor(**kwargs):
+            executors.append(ThreadPoolExecutor(**kwargs))
+            return executors[-1]
+
+        observer = self._create()
+
+        with patch(f"{AIC_TYTO_MODULE}.ThreadPoolExecutor", side_effect=executor):
+            await self._run(observer, [])
+
+        self.analyzer.terminate_session.assert_called_once()
+        self.assertEqual(len(executors), 1)
+        self.assertTrue(executors[0]._shutdown)
         self.manager.release.assert_called_once_with("test-cache-key")
 
 
