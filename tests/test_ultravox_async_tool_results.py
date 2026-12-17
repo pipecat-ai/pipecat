@@ -7,10 +7,8 @@
 """Ultravox delivers a tool's result once, on the channel its call is on.
 
 An async call gets a placeholder ``client_tool_result`` as soon as Ultravox
-invokes it, so its actual result has to reach the model as user-side text
-whether the context holds it as a deferred async message or, when it arrived
-before the conversation moved on, as an ordinary tool result. A synchronous
-call's result goes out as the ``client_tool_result`` itself.
+invokes it, so its actual result reaches the model as user-side text. A
+synchronous call's result goes out as the ``client_tool_result`` itself.
 """
 
 import asyncio
@@ -21,7 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pipecat.frames.frames import LLMContextFrame, StartFrame
+from pipecat.frames.frames import FunctionCallResultFrame, LLMContextFrame, StartFrame
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
@@ -33,8 +31,17 @@ RESULT = '{"temperature": 72}'
 ASYNC_RESULT_TEXT = '[Async tool result for tool_call_id=call-1] {"temperature": 72}'
 
 
+def _result(tool_call_id: str) -> FunctionCallResultFrame:
+    return FunctionCallResultFrame(
+        function_name="get_weather",
+        tool_call_id=tool_call_id,
+        arguments={},
+        result={"temperature": 72},
+    )
+
+
 async def _keeps_running(params: FunctionCallParams):
-    """A tool that keeps running: the tests put its result in the context themselves."""
+    """A tool that keeps running: the tests push its result themselves."""
     await asyncio.Event().wait()
 
 
@@ -119,56 +126,54 @@ class TestUltravoxToolResultDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(placeholder["invocationId"], "call-1")
         self.socket.sent.clear()
 
-    async def _push(self, context: LLMContext):
-        await self.service.process_frame(
-            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
-        )
+    async def _push(
+        self, context: LLMContext, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ):
+        await self.service.process_frame(LLMContextFrame(context=context), direction)
 
     def _tool_result(self, tool_call_id: str, content: str) -> dict:
         return {"role": "tool", "tool_call_id": tool_call_id, "content": content}
 
     async def test_sync_result_is_sent_as_client_tool_result(self):
-        context = LLMContext(messages=[self._tool_result("call-1", RESULT)])
-
-        await self._push(context)
-        # Delivered once, however often the context is pushed.
-        await self._push(context)
+        await self.service.push_frame(_result("call-1"))
 
         self.assertEqual(
             self.socket.sent,
             [{"type": "client_tool_result", "invocationId": "call-1", "result": RESULT}],
         )
 
-    async def test_async_result_settled_in_place_is_sent_as_user_text(self):
+    async def test_async_result_is_sent_as_user_text(self):
+        # The placeholder already answered the invocation on Ultravox's side.
         await self._invoke_async_tool()
-        context = LLMContext(messages=[self._tool_result("call-1", RESULT)])
 
-        await self._push(context)
+        await self.service.push_frame(_result("call-1"))
 
         self.assertEqual(
             self.socket.sent, [{"type": "user_text_message", "text": ASYNC_RESULT_TEXT}]
         )
 
-    async def test_deferred_async_result_is_sent_as_user_text(self):
+    async def test_a_result_the_context_records_is_not_sent_again(self):
         await self._invoke_async_tool()
-        context = LLMContext(
-            messages=[
-                async_tool_messages.build_started_message("call-1"),
-                async_tool_messages.build_final_result_message("call-1", RESULT),
-            ]
-        )
-
+        context = LLMContext()
         await self._push(context)
+        await self.service.push_frame(_result("call-1"))
+
+        # The assistant aggregator records the result as the call's tool
+        # message, or as an async-tool message once the conversation has
+        # moved on.
+        context.add_message(self._tool_result("call-1", RESULT))
+        await self._push(context, FrameDirection.UPSTREAM)
+        context.add_message(async_tool_messages.build_final_result_message("call-1", RESULT))
+        await self._push(context, FrameDirection.UPSTREAM)
 
         self.assertEqual(
             self.socket.sent, [{"type": "user_text_message", "text": ASYNC_RESULT_TEXT}]
         )
 
-    async def test_result_is_delivered_once_across_context_pushes(self):
-        await self._invoke_async_tool()
-        context = LLMContext(messages=[self._tool_result("call-1", RESULT)])
+    async def test_a_result_the_first_context_brings_with_it_is_not_sent(self):
+        # It belongs to a call made before this one started.
+        context = LLMContext(messages=[self._tool_result("call-0", RESULT)])
 
         await self._push(context)
-        await self._push(context)
 
-        self.assertEqual(len(self.socket.of_type("user_text_message")), 1)
+        self.assertEqual(self.socket.sent, [])
