@@ -268,6 +268,22 @@ class GradiumMultiSpeakerTTSService(GradiumTTSBase):
         names = self._speaker_names[: len(voices)]
         return names + [f"Speaker {i + 1}" for i in range(len(names), len(voices))]
 
+    async def on_audio_context_interrupted(self, context_id: str):
+        """End the interrupted request on Gradium by reconnecting.
+
+        Gradium has no message that cancels a request, and ends one only after
+        speaking all of its text, so an interrupted request would hold one of
+        the model's few concurrent sessions, and the next request could be
+        refused. Closing the connection ends it at once.
+
+        Args:
+            context_id: The interrupted context's ID.
+        """
+        await super().on_audio_context_interrupted(context_id)
+        if context_id in self._requests:
+            await self._disconnect()
+            await self._connect()
+
     def _prepare_text_for_tts(self, text: str) -> str:
         """Keep each tag whole for word tracking, held markup attached to the word after it.
 

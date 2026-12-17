@@ -18,6 +18,7 @@ from websockets.protocol import State
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     Frame,
+    InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -34,7 +35,7 @@ from pipecat.services.gradium.tts import (
     GradiumTTSService,
 )
 from pipecat.services.tts_service import TextAggregationMode
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.text.speakers import SPEAKER_TAG, speaker_tag
 
 #: 80 ms of 48 kHz silence, as the server sends audio.
@@ -560,6 +561,37 @@ async def test_multi_tells_a_backchannel_from_the_next_speakers_word_by_its_word
 
     assert _words(downstream) == ["Did", "you", "know", "that?", "Yeah,", "even", "more."]
     assert _backchannels(downstream) == ["Really?"]
+
+
+@pytest.mark.asyncio
+async def test_multi_interruption_ends_the_request_by_reconnecting(monkeypatch):
+    """Gradium can't cancel a request, and one left open holds one of the
+    model's few sessions, so an interrupted request is ended by closing its
+    connection, and the next reply is sent on a new one."""
+    servers: list[_FakeGradium] = []
+
+    async def connect(uri, **kwargs):
+        servers.append(_FakeGradium())
+        return servers[-1]
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    service = GradiumMultiSpeakerTTSService(api_key="key")
+
+    await _speak(
+        service,
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame(f"{_tag(1)}Let me tell you a story. It"),
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+            *_reply(f"{_tag(2)}Go ahead."),
+        ],
+    )
+
+    first, second = servers[:2]
+    assert [m["text"] for m in first.of_type("text")] == ["Let me tell you a story."]
+    assert first.state is State.CLOSED
+    assert [m["text"] for m in second.of_type("text")] == ["Go ahead."]
 
 
 def test_multi_requires_sentence_aggregation():
