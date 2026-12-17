@@ -1,4 +1,4 @@
-"""Streaming FonadaLabs Klone v2 Flash text-to-speech service."""
+"""Streaming FonadaLabs Klone v3 Flash text-to-speech service."""
 
 import asyncio
 import os
@@ -16,7 +16,7 @@ from pipecat.utils.tracing.service_decorators import traced_tts
 
 @dataclass
 class FonadaTTSSettings(TTSSettings):
-    """Settings for Fonada Klone v2 Flash."""
+    """Settings for Fonada Klone v3 Flash."""
 
     share_id: str | None = None
     speed: float | None = None
@@ -24,7 +24,7 @@ class FonadaTTSSettings(TTSSettings):
 
 
 class FonadaTTSService(TTSService):
-    """Stream Fonada Klone v2 Flash PCM audio into a Pipecat pipeline."""
+    """Stream Fonada Klone v3 Flash PCM audio into a Pipecat pipeline."""
 
     Settings = FonadaTTSSettings
     _settings: Settings
@@ -36,13 +36,13 @@ class FonadaTTSService(TTSService):
         share_id: str | None = None,
         language: str | Language = Language.EN,
         aiohttp_session: aiohttp.ClientSession | None = None,
-        base_url: str = "https://api.fonada.ai/v1/voice-clone/stream",
+        base_url: str = "https://api.fonada.ai/v1/text-to-speech/stream",
         request_timeout: float = 120.0,
         max_retries: int = 2,
         **kwargs,
     ):
         """Initialize Fonada streaming TTS settings and the HTTP session."""
-        settings = self.Settings(model="klone_v2_flash", language=language, share_id=share_id)
+        settings = self.Settings(model="klone_v3_flash", language=language, share_id=share_id)
         super().__init__(push_start_frame=True, push_stop_frames=True, settings=settings, **kwargs)
         self._api_key = api_key or os.getenv("FONADALABS_API_KEY", "")
         if not self._api_key:
@@ -78,7 +78,7 @@ class FonadaTTSService(TTSService):
             "text": text,
             "language": language.split("-", 1)[0].lower(),
             "output_audio_codec": "pcm",
-            "model": "klone_v2_flash",
+            "model": "klone_v3_flash",
             "share_id": share_id,
         }
         if self._settings.speed is not None:
