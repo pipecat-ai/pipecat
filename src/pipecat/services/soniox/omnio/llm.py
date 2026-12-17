@@ -17,6 +17,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, NamedTuple
 
 from loguru import logger
@@ -126,16 +127,23 @@ def _take_texts(text: str, typed: list[_TypedText]) -> str:
     return text
 
 
+class _OutputStage(Enum):
+    """Where an output is: each stage follows the one before, and any can be cancelled."""
+
+    SEEN = "seen"  # A message about it arrived, but not its agent_output_start.
+    STARTED = "started"  # Waiting for the outputs before it to play out.
+    RELEASED = "released"  # Its frames go into the pipeline.
+    CANCELLED = "cancelled"
+
+
 @dataclass
 class _OutputState:
     """One of Omnio's outputs, from its first message until its ``done`` is sent.
 
     Parameters:
         index: The output's index.
-        started: Whether its ``agent_output_start`` arrived.
-        released: Whether its frames go into the pipeline.
-        ended: Whether its ``agent_output_end`` arrived.
-        cancelled: Whether it was cancelled.
+        stage: Where the output is.
+        ended: Whether its ``agent_output_end`` arrived; it can arrive at any stage.
         buffered: Frames held back until the output is released.
         text: The text shown so far.
         partial_word: The unfinished word that ended the last audio chunk.
@@ -144,10 +152,8 @@ class _OutputState:
     """
 
     index: int
-    started: bool = False
-    released: bool = False
+    stage: _OutputStage = _OutputStage.SEEN
     ended: bool = False
-    cancelled: bool = False
     buffered: list[Frame] = field(default_factory=list)
     text: str = ""
     partial_word: str = ""
@@ -685,7 +691,9 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
             return
         await self._stop_agent_output()
         async with self._output_lock:
-            outputs = [o for _, o in sorted(self._outputs.items()) if not o.cancelled]
+            outputs = [
+                o for _, o in sorted(self._outputs.items()) if o.stage != _OutputStage.CANCELLED
+            ]
             for output in outputs:
                 await self._drop_output(output)
         for output in outputs:
@@ -996,7 +1004,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         await self._close_user_turn()
         output = self._find_output(evt.output_index, create=True)
         if output:
-            output.started = True
+            output.stage = _OutputStage.STARTED
             await self._call_event_handler("on_agent_output_start", evt.output_index)
             await self._release_next()
 
@@ -1067,7 +1075,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
             return
         logger.debug(f"{self}: output {output.index} cancelled: {evt.cause}")
         async with self._output_lock:
-            playing = output.released and not (
+            playing = output.stage == _OutputStage.RELEASED and not (
                 self._tracker and self._tracker.is_played_out(output.index)
             )
             if playing and not self._stopping:
@@ -1082,9 +1090,10 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
 
     async def _drop_output(self, output: _OutputState):
         """Cancel an output: drop its held frames and end it in the pipeline."""
-        output.cancelled = True
+        released = output.stage == _OutputStage.RELEASED
+        output.stage = _OutputStage.CANCELLED
         output.buffered.clear()
-        if output.released and not output.ended:
+        if released and not output.ended:
             await self.push_frame(TTSStoppedFrame())
             await self.push_frame(LLMFullResponseEndFrame())
 
@@ -1103,7 +1112,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         output = self._outputs.get(output_index)
         if output is None and create and output_index > self._newest_finished_index:
             output = self._outputs[output_index] = _OutputState(output_index)
-        if output is None or output.cancelled:
+        if output is None or output.stage == _OutputStage.CANCELLED:
             logger.debug(f"{self}: dropping a message about output {output_index}")
             return None
         return output
@@ -1120,9 +1129,9 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
     async def _emit(self, output: _OutputState, *frames: Frame):
         """Push an output's frames, or hold them until the output is released."""
         async with self._output_lock:
-            if output.cancelled:
+            if output.stage == _OutputStage.CANCELLED:
                 return
-            if output.released:
+            if output.stage == _OutputStage.RELEASED:
                 for frame in frames:
                     await self._push_output_frame(output, frame)
             else:
@@ -1148,10 +1157,10 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         async with self._output_lock:
             for index in sorted(self._outputs):
                 output = self._outputs[index]
-                if output.cancelled:
+                if output.stage == _OutputStage.CANCELLED:
                     continue
-                if not output.released:
-                    if output.started:
+                if output.stage != _OutputStage.RELEASED:
+                    if output.stage == _OutputStage.STARTED:
                         await self._release_output(index)
                     return
                 if not (self._tracker and self._tracker.is_played_out(index)):
@@ -1160,7 +1169,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
     async def _release_output(self, output_index: int):
         """Push an output's start frames and buffered frames into the pipeline."""
         output = self._outputs[output_index]
-        output.released = True
+        output.stage = _OutputStage.RELEASED
         if self._tracker:
             self._tracker.start_output(output_index)
         await self.push_frame(LLMFullResponseStartFrame())
@@ -1178,10 +1187,11 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         outputs that aren't in the pipeline are dropped.
         """
         output = self._outputs.get(output_index)
-        if not output or not (output.released or output.cancelled):
+        if not output or output.stage not in (_OutputStage.RELEASED, _OutputStage.CANCELLED):
             logger.debug(f"{self}: dropping a position report for output {output_index}")
             return
-        done = done and (output.ended or output.cancelled)
+        cancelled = output.stage == _OutputStage.CANCELLED
+        done = done and (output.ended or cancelled)
         played_s = min(played_s, output.audio_s)
         if done:
             played_s = max(played_s, output.reported_s)
@@ -1191,7 +1201,7 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
             return
         output.reported_s = played_s
         await self._send_position(output_index, played_s, done)
-        if done and not output.cancelled:
+        if done and not cancelled:
             await self._release_next()
 
     async def _send_position(self, output_index: int, played_s: float, done: bool):
