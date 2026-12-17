@@ -6,22 +6,39 @@
 
 """Gradium single-speaker Text-to-Speech service."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
-from pipecat.services.gradium.tts.common import GradiumTTSBase, GradiumTTSJsonConfig
+from pipecat.services.gradium.tts.common import GradiumTTSBase
 from pipecat.services.gradium.utils import GradiumLogLevel
 from pipecat.services.settings import TTSSettings
 from pipecat.utils.deprecation import deprecated
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 
 @dataclass
 class GradiumTTSSettings(TTSSettings):
-    """Settings for GradiumTTSService."""
+    """Settings for GradiumTTSService.
 
-    pass
+    The model settings below are sent with each request; None leaves a value to
+    the server, and a change applies from the next request.
+
+    Parameters:
+        temp: Sampling temperature. Lower is more deterministic, 0.0 fully so.
+            The server's default is 0.7.
+        padding_bonus: How much the voice pauses, from -5 to 5: negative
+            pauses less, positive more. The server's default is 0.0.
+        rewrite_rules: Text rewriting applied before synthesis: a language
+            (``"en"``, ``"fr"``, ``"fr-be"``, ``"fr-ch"``, ``"de"``, ``"es"``,
+            ``"pt"``) enables all of its rules, ``"none"`` disables rewriting.
+            The server's default is the voice's language.
+    """
+
+    temp: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    padding_bonus: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    rewrite_rules: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class GradiumTTSService(GradiumTTSBase):
@@ -30,7 +47,10 @@ class GradiumTTSService(GradiumTTSBase):
     Settings = GradiumTTSSettings
     _settings: Settings
 
-    SETUP_FIELDS: ClassVar[frozenset[str]] = frozenset({"model", "voice"})
+    JSON_CONFIG_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"temp", "padding_bonus", "rewrite_rules"}
+    )
+    SETUP_FIELDS: ClassVar[frozenset[str]] = frozenset({"model", "voice"}) | JSON_CONFIG_FIELDS
 
     @deprecated(
         "`GradiumTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
@@ -56,7 +76,7 @@ class GradiumTTSService(GradiumTTSBase):
         voice_id: str | None = None,
         url: str = "wss://api.gradium.ai/api/speech/tts",
         model: str | None = None,
-        json_config: str | dict[str, Any] | GradiumTTSJsonConfig | None = None,
+        json_config: str | dict[str, Any] | None = None,
         log_level: GradiumLogLevel | None = None,
         params: InputParams | None = None,
         settings: Settings | None = None,
@@ -79,9 +99,9 @@ class GradiumTTSService(GradiumTTSBase):
                     Use ``settings=GradiumTTSService.Settings(model=...)`` instead.
                     Will be removed in 2.0.0.
 
-            json_config: Advanced model settings, sent with every request: a
-                ``GradiumTTSService.JsonConfig``, or an object or its JSON string
-                for keys it does not have.
+            json_config: Model settings that have no setting of their own, as an
+                object or its JSON string, sent with every request. Settings
+                take precedence over the same keys here.
             log_level: Opt in to the server's log messages, such as a warning
                 about an unknown or deprecated ``json_config`` key: the lowest
                 level to receive ("debug", "info", "warning" or "error"). They
@@ -101,6 +121,9 @@ class GradiumTTSService(GradiumTTSBase):
             model="default",
             voice="_6Aslh2DxfmnRLmP",
             language=None,
+            temp=None,
+            padding_bonus=None,
+            rewrite_rules=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -114,7 +137,6 @@ class GradiumTTSService(GradiumTTSBase):
         # 3. Apply params overrides — only if settings not provided
         if params is not None:
             self._warn_init_param_moved_to_settings("params")
-            # Note: params.temp has no corresponding settings field
 
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
@@ -123,11 +145,7 @@ class GradiumTTSService(GradiumTTSBase):
         super().__init__(
             api_key=api_key,
             url=url,
-            json_config=(
-                json_config.to_dict()
-                if isinstance(json_config, GradiumTTSJsonConfig)
-                else json_config
-            ),
+            json_config=json_config,
             log_level=log_level,
             settings=default_settings,
             **kwargs,

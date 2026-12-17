@@ -6,14 +6,15 @@
 
 """Gradium Text-to-Speech services."""
 
-from pipecat.services.gradium.tts.common import GradiumTTSJsonConfig
-from pipecat.services.gradium.tts.multi import GradiumMultiTTSService, GradiumMultiTTSSettings
+from pipecat.services.gradium.tts.multi_speaker import (
+    GradiumMultiSpeakerTTSService,
+    GradiumMultiSpeakerTTSSettings,
+)
 from pipecat.services.gradium.tts.single import GradiumTTSService, GradiumTTSSettings
 
 __all__ = [
-    "GradiumMultiTTSService",
-    "GradiumMultiTTSSettings",
-    "GradiumTTSJsonConfig",
+    "GradiumMultiSpeakerTTSService",
+    "GradiumMultiSpeakerTTSSettings",
     "GradiumTTSService",
     "GradiumTTSSettings",
 ]
