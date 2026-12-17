@@ -11,7 +11,8 @@ models on its own GIL; in one shared process those loads would stall the
 event loop that paces every other run's audio.
 
 Invoked as ``python -m pipecat.evals._session_subprocess <config.json>``.
-The config carries the scenario path, the bot URL, and the run's params;
+The config carries the scenario path and its include search path, the bot
+URL, and the run's params;
 the result is written back as JSON to the ``result_path`` it names.
 """
 
@@ -32,7 +33,10 @@ from pipecat.evals.suite import capture_pipeline_logs
 
 async def _run(config: dict) -> EvalScriptResult | EvalSimulationResult:
     """Build and run the session for the scenario named in ``config``, whichever kind it is."""
-    loaded = EvalScenarioFile.load(Path(config["scenario_path"]))[config["scenario_name"]]
+    include_dirs = config.get("include_dirs") or []
+    loaded = EvalScenarioFile.load(Path(config["scenario_path"]), include_dirs)[
+        config["scenario_name"]
+    ]
     if isinstance(loaded, EvalRubric):
         raise ValueError(f"{loaded.name} is a rubric, which has nothing to run")
     params = EvalSessionParams.model_validate(config["params"])
