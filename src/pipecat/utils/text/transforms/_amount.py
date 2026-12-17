@@ -8,9 +8,39 @@
 
 import re
 
+from num2words import num2words
+
+# Indian lakh/crore grouping: two-digit groups before the last three digits.
+_INDIAN_GROUPED_DIGITS = r"\d{1,2}(?:,\d{2})+,\d{3}"
+
 # A whole number written with thousands grouping ("1,000,000"), Indian lakh/crore
 # grouping ("1,00,000") or no grouping. Meant to sit inside a capture group.
-GROUPED_DIGITS = r"\d{1,2}(?:,\d{2})+,\d{3}|\d{1,3}(?:,\d{3})*|\d+"
+GROUPED_DIGITS = rf"{_INDIAN_GROUPED_DIGITS}|\d{{1,3}}(?:,\d{{3}})*|\d+"
+
+_INDIAN_GROUPED_RE = re.compile(_INDIAN_GROUPED_DIGITS)
+
+
+def whole_to_words(written: str) -> str:
+    """Spell the whole number *written*, in the scale its grouping is written in.
+
+    A number with Indian lakh/crore grouping reads in lakh and crore
+    ("12,50,000" is "twelve lakh, fifty thousand"), the way someone who writes
+    it says it. Any other number reads in thousands and millions.
+
+    Args:
+        written: The whole part as written, with any grouping commas.
+
+    Returns:
+        The number in words.
+    """
+    whole = int(written.replace(",", "") or "0")
+    if _INDIAN_GROUPED_RE.fullmatch(written):
+        try:
+            return num2words(whole, lang="en_IN")
+        except OverflowError:
+            # num2words' Indian English stops below 10^10 (a thousand crore).
+            pass
+    return num2words(whole, lang="en")
 
 
 def minus_before(amount_start: str) -> re.Pattern[str]:

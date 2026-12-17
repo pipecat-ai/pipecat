@@ -16,6 +16,7 @@ from pipecat.utils.text.transforms._amount import (
     minus_before,
     missing_zero,
     say_minus,
+    whole_to_words,
 )
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
@@ -78,11 +79,11 @@ def expand_numbers(
             # Reading the fraction one digit at a time keeps trailing zeros audible,
             # which also keeps a decimal agreeing with the plural unit expand_units
             # picks for it ("1.0 kilometers").
-            return f"{num2words(whole, lang='en')} point " + " ".join(
+            return f"{whole_to_words(match.group(1))} point " + " ".join(
                 num2words(int(digit), lang="en") for digit in frac_str
             )
 
-        return num2words(whole, lang="en")
+        return whole_to_words(match.group(1))
 
     async def _transform(text: str, text_type: str | TextType) -> str:
         text = _MISSING_ZERO_RE.sub("0", text)

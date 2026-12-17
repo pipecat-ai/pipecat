@@ -11,7 +11,12 @@ import re
 from num2words import num2words
 
 from pipecat.frames.frames import TextType
-from pipecat.utils.text.transforms._amount import GROUPED_DIGITS, minus_before, say_minus
+from pipecat.utils.text.transforms._amount import (
+    GROUPED_DIGITS,
+    minus_before,
+    say_minus,
+    whole_to_words,
+)
 
 # Maps currency symbol to (singular, plural, cents_singular, cents_plural)
 _CURRENCY_MAP: dict[str, tuple[str, str, str | None, str | None]] = {
@@ -99,18 +104,18 @@ _SHARED_SYMBOL_RANGE_RE = re.compile(
 _NEGATIVE_CURRENCY_RE = minus_before(rf"{_CURRENCY_START}\s*\.?\d")
 
 
-def _amount_to_words(n: float, singular: str, plural: str) -> str:
-    words = num2words(n, lang="en")
-    unit = singular if n == 1 else plural
+def _amount_to_words(written: str, singular: str, plural: str) -> str:
+    words = whole_to_words(written)
+    unit = singular if int(written.replace(",", "") or "0") == 1 else plural
     return f"{words} {unit}"
 
 
-def _spell_decimal(whole: int, frac_str: str) -> str:
-    """Spell *whole* and the digits of *frac_str* ("2", "50" is "two point five").
+def _spell_decimal(written: str, frac_str: str) -> str:
+    """Spell the whole number *written* and the digits of *frac_str* ("2", "50" is "two point five").
 
     Trailing zeros in *frac_str* are not read out.
     """
-    number = num2words(whole, lang="en")
+    number = whole_to_words(written)
     fraction = frac_str.rstrip("0")
     if fraction:
         number += " point " + " ".join(num2words(int(d), lang="en") for d in fraction)
@@ -122,13 +127,11 @@ def _currency_match(match: re.Match) -> str:
     code: str = match.group(1)
     symbol = _CURRENCY_CODES.get(code.rstrip("."), code)
     # An amount without a leading zero ("$.99") has no whole part.
-    whole_str = match.group(2).replace(",", "") or "0"
+    written = match.group(2) or "0"
     frac_str = match.group(3)
 
     currency = _CURRENCY_MAP.get(symbol, ("unit", "units", "cent", "cents"))
     singular, plural, c_singular, c_plural = currency
-
-    whole = int(whole_str)
 
     scale: str | None = match.group(4) or match.group(5)
     if scale:
@@ -136,18 +139,18 @@ def _currency_match(match: re.Match) -> str:
         # belongs to the scaled number, and the unit is always plural. IGNORECASE also
         # matches look-alike letters ("thouſand"), which are read as written.
         spoken = " ".join(_SCALES.get(word, word) for word in scale.lower().split())
-        return f"{_spell_decimal(whole, frac_str or '')} {spoken} {plural}"
+        return f"{_spell_decimal(written, frac_str or '')} {spoken} {plural}"
 
-    result = _amount_to_words(whole, singular, plural)
+    result = _amount_to_words(written, singular, plural)
 
     if frac_str and c_singular and c_plural:
         frac = int(frac_str[:2].ljust(2, "0"))
         if frac > 0:
-            result += " and " + _amount_to_words(frac, c_singular, c_plural)
+            result += " and " + _amount_to_words(str(frac), c_singular, c_plural)
         elif frac_str.strip("0"):
             # No whole cents but a non-zero fraction ("$0.0085"): "zero dollars" would
             # misstate the price, so read the amount as a decimal.
-            return f"{_spell_decimal(whole, frac_str)} {plural}"
+            return f"{_spell_decimal(written, frac_str)} {plural}"
 
     return result
 
