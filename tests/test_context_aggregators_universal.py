@@ -2689,7 +2689,20 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-        (_, up_frames) = await run_test(
+        # The pushed context is live, so record the tool results it held when pushed.
+        tool_results_at_push = []
+        push_frame = aggregator.push_frame
+
+        async def record_push(frame, direction=FrameDirection.DOWNSTREAM):
+            if isinstance(frame, LLMContextFrame):
+                tool_results_at_push.append(
+                    [m["content"] for m in frame.context.messages if m["role"] == "tool"]
+                )
+            await push_frame(frame, direction)
+
+        aggregator.push_frame = record_push
+
+        await run_test(
             aggregator,
             frames_to_send=[
                 *self._parallel_calls("get_weather", "get_image"),
@@ -2719,8 +2732,8 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_down_frames=[],
             expected_up_frames=[LLMContextFrame],
         )
-        tool_results = [m["content"] for m in up_frames[0].context.messages if m["role"] == "tool"]
-        self.assertNotIn("IN_PROGRESS", tool_results)
+        self.assertEqual(len(tool_results_at_push), 1)
+        self.assertNotIn("IN_PROGRESS", tool_results_at_push[0])
 
     async def test_function_call_cancel_waits_for_announced_sibling(self):
         """A cancelled call doesn't run inference while a sibling is only announced."""
