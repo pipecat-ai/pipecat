@@ -45,6 +45,34 @@ async def test_start_loads_files_matching_sample_rate(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_start_downmixes_multi_channel_files(tmp_path):
+    stereo = np.zeros((3, 2), dtype=np.int16)
+    stereo[:, 0] = 1000
+    stereo[:, 1] = -1000
+    path = _write_wav(tmp_path / "stereo.wav", stereo)
+
+    mixer = await _started_mixer({"stereo": path}, "stereo")
+
+    # The channels cancel each other out once the file is mixed down to mono.
+    assert mixer._sounds["stereo"].tolist() == [0, 0, 0]
+
+
+@pytest.mark.asyncio
+async def test_mix_consumes_multi_channel_files_at_the_frame_rate(tmp_path):
+    stereo = np.zeros((4, 2), dtype=np.int16)
+    stereo[:, 0] = 1000
+    stereo[:, 1] = -1000
+    path = _write_wav(tmp_path / "stereo.wav", stereo)
+    mixer = await _started_mixer({"stereo": path}, "stereo", volume=1.0)
+
+    mixed = await mixer.mix(_pcm([0, 0, 0, 0]))
+
+    # Four frames of a four-frame file: the whole clip, not its first half.
+    assert _samples(mixed).tolist() == [0, 0, 0, 0]
+    assert mixer._sound_pos == 4
+
+
+@pytest.mark.asyncio
 async def test_start_skips_file_with_wrong_sample_rate(tmp_path):
     path = _write_wav(tmp_path / "a.wav", [1, 2, 3], sample_rate=8000)
 
