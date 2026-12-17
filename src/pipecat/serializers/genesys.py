@@ -865,26 +865,27 @@ class GenesysAudioHookSerializer(FrameSerializer):
         self._media_info = params.get("media")  # This is a list of media objects
         self._input_variables = params.get("inputVariables")  # Custom vars from Genesys
 
-        # Extract media configuration if present
-        # media is a list like: [{"type": "audio", "format": "PCMU", "channels": ["external"], "rate": 8000}]
+        # The client offers several channel layouts and the server picks one of
+        # them, for example:
+        # [{"type": "audio", "format": "PCMU", "channels": ["external"], "rate": 8000}]
         media_list = self._media_info
-        if media_list and isinstance(media_list, list) and len(media_list) > 0:
-            audio_media: dict[str, Any] = media_list[0]  # Get first media entry
-            channels = audio_media.get("channels", [])
-            logger.debug(
-                f"Genesys audio config: format={audio_media.get('format')}, channels={channels}, rate={audio_media.get('rate')}"
-            )
-            # channels is a list like ["external"] or ["external", "internal"]
-            if isinstance(channels, list):
+        if media_list and isinstance(media_list, list):
+            offered = [media.get("channels", []) for media in media_list]
+            if self._params.channel == AudioHookChannel.BOTH:
+                wanted = ["external", "internal"]
+            else:
+                wanted = [self._params.channel.value]
+
+            if wanted not in offered:
+                # Take the first offer, since we can only answer with one of them.
+                channels = offered[0]
+                logger.warning(f"Genesys did not offer channels {wanted}, using {channels} instead")
                 if "external" in channels and "internal" in channels:
                     self._params.channel = AudioHookChannel.BOTH
-                    logger.debug("Stereo mode: extracting external channel")
                 elif "external" in channels:
                     self._params.channel = AudioHookChannel.EXTERNAL
-                    logger.debug("Mono mode: external channel")
                 elif "internal" in channels:
                     self._params.channel = AudioHookChannel.INTERNAL
-                    logger.debug("Mono mode: internal channel")
 
         # Log participant info for debugging
         ani = self._participant.get("ani", "unknown") if self._participant else "unknown"
