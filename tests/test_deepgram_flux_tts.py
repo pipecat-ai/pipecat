@@ -25,9 +25,11 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     EndFrame,
     ErrorFrame,
+    Frame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMarkerFrame,
     LLMMessagesTransformFrame,
     LLMTextFrame,
     PipelineFlushFrame,
@@ -414,7 +416,7 @@ async def test_flux_tts_completed_turn_is_not_interrupted():
 LONG_AUDIO = b"\x00\x00" * 48000
 
 
-async def _barge_in(speech: TTSSpeakFrame, **handler_kwargs) -> tuple[list[dict], list]:
+async def _barge_in(*frames: Frame, **handler_kwargs) -> tuple[list[dict], list]:
     """Speak, barge in while the audio plays and return what Flux received and the frames."""
     captured: dict = {"messages": []}
     handler = _flux_server_handler(captured, last_chunk=LONG_AUDIO, **handler_kwargs)
@@ -431,7 +433,7 @@ async def _barge_in(speech: TTSSpeakFrame, **handler_kwargs) -> tuple[list[dict]
         down_frames, _ = await run_test(
             tts_service,
             frames_to_send=[
-                speech,
+                *frames,
                 SleepFrame(sleep=0.3),
                 InterruptionFrame(),
                 SleepFrame(sleep=0.2),
@@ -467,9 +469,12 @@ async def test_flux_tts_leaves_uninterruptible_speech_playing():
 
 
 @pytest.mark.asyncio
-async def test_flux_tts_interruption_corrects_assistant_context():
+@pytest.mark.parametrize("marker,lead", [(None, ""), ("●", "● "), ("[DONE] ", "[DONE] ")])
+async def test_flux_tts_interruption_corrects_assistant_context(marker, lead):
     """Flux's spoken text replaces only the interrupted assistant message."""
+    markers = [LLMMarkerFrame(marker, append_to_context_immediately=False)] if marker else []
     _, frames = await _barge_in(
+        *markers,
         TTSSpeakFrame("Hello  from Flux."),
         interrupt_reply={
             "type": "SpeechInterrupted",
@@ -480,10 +485,10 @@ async def test_flux_tts_interruption_corrects_assistant_context():
 
     (transform,) = _transforms(frames)
     earlier = {"role": "assistant", "content": "Earlier reply."}
-    interrupted = {"role": "assistant", "content": "Hello from Flux. Another sentence."}
+    interrupted = {"role": "assistant", "content": f"{lead}Hello from Flux. Another sentence."}
     user = {"role": "user", "content": "Wait, actually"}
-    newer = {"role": "assistant", "content": "Sure, what would you like?"}
-    corrected = {"role": "assistant", "content": "Hello from"}
+    newer = {"role": "assistant", "content": f"{lead}Sure. {lead}Hello from Flux. What next?"}
+    corrected = {"role": "assistant", "content": f"{lead}Hello from"}
     assert transform([earlier, interrupted]) == [earlier, corrected]
     assert transform([earlier]) == [earlier]
     # A late answer still corrects the reply before the user's next message,
