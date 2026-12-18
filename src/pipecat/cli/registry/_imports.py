@@ -185,6 +185,9 @@ IMPORTS = {
     ],
     "openai_live_realtime": ["from pipecat.services.openai.live.llm import OpenAILiveLLMService"],
     "rime_realtime": ["from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService"],
+    "soniox_omnio_realtime": [
+        "from pipecat.services.soniox.omnio.llm import SonioxOmnioLLMService"
+    ],
     "zoom_ai_realtime": [
         "from pipecat.services.zoom_ai.realtime.llm import ZoomAIRealtimeLLMService"
     ],

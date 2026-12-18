@@ -6,5 +6,9 @@
   "2.4.0": {
     "contract_sha256": "ecd98fb4055320fbe11f57e8afbe87029c3594b125727f326d38be36e5517f91",
     "pipecat": "1.17.0"
+  },
+  "2.5.0": {
+    "contract_sha256": "54612f7f8015a2e8f59f778bcd09953ec38dc48aa8ecfed2d3eac770e1c27d54",
+    "pipecat": "1.19.0"
   }
 }
