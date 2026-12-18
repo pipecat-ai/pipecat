@@ -103,19 +103,23 @@ class RawAudioTrack(AudioStreamTrack):
     supporting queued audio data with proper synchronization.
     """
 
-    def __init__(self, sample_rate: int, auto_silence: bool = True):
+    def __init__(self, sample_rate: int, auto_silence: bool = True, num_channels: int = 1):
         """Initialize the raw audio track.
 
         Args:
             sample_rate: The audio sample rate in Hz.
+            num_channels: The number of output audio channels.
             auto_silence: If True, emit silence when the queue is empty. If False,
                 wait until audio data is available.
         """
         super().__init__()
+        if num_channels not in (1, 2):
+            raise ValueError("Small WebRTC audio output supports one or two channels.")
         self._sample_rate = sample_rate
+        self._num_channels = num_channels
         self._auto_silence = auto_silence
         self._samples_per_10ms = sample_rate * 10 // 1000
-        self._bytes_per_10ms = self._samples_per_10ms * 2  # 16-bit (2 bytes per sample)
+        self._bytes_per_10ms = self._samples_per_10ms * num_channels * 2
         self._timestamp = 0
         self._start = time.time()
         # Queue of (bytes, future), broken into 10ms sub chunks as needed
@@ -186,7 +190,8 @@ class RawAudioTrack(AudioStreamTrack):
         samples = np.frombuffer(chunk, dtype=np.int16)
 
         # Create AudioFrame
-        frame = AudioFrame.from_ndarray(samples[None, :], layout="mono")
+        layout = "stereo" if self._num_channels == 2 else "mono"
+        frame = AudioFrame.from_ndarray(samples[None, :], layout=layout)
         frame.sample_rate = self._sample_rate
         frame.pts = self._timestamp
         frame.time_base = fractions.Fraction(1, self._sample_rate)
@@ -597,6 +602,7 @@ class SmallWebRTCClient:
         if self._params.audio_out_enabled:
             self._audio_output_track = RawAudioTrack(
                 sample_rate=self._out_sample_rate,
+                num_channels=self._params.audio_out_channels,
                 auto_silence=self._params.audio_out_auto_silence,
             )
             self._webrtc_connection.replace_audio_track(self._audio_output_track)
