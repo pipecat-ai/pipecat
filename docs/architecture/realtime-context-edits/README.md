@@ -26,6 +26,9 @@ log says why:
 conversation is unchanged, so the model still has the earlier messages.
 ```
 
+Such an edit gives the model nothing new to answer, so the service asks for no response to
+it: `run_llm=True` on its frame has no effect.
+
 A service only makes an edit it processes. A frame pushed from a processor placed after the
 service reaches the assistant aggregator without passing through the service, so it changes
 the `LLMContext` only, and the assistant aggregator logs a warning that says so. It logs the
