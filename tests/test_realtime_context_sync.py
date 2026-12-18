@@ -1462,16 +1462,17 @@ class RealtimeContextSyncEndRemovalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [("delete", "item_third"), ("append", ["And next week?"])])
 
 
-class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase):
-    """A service can say its provider's conversation only gains user messages.
+class RealtimeContextSyncRolesTheProviderCannotAddTests(unittest.IsolatedAsyncioTestCase):
+    """A service can name the roles of the messages its provider's conversation can't gain.
 
     These tests stand in for a service whose provider takes text from the
-    user's side only once a session has started.
+    user's side only once a session has started, so it can't add an assistant
+    message.
     """
 
     def setUp(self):
         self.context_sync = RealtimeContextSync(
-            service_name="RealtimeService#0", adds_user_messages_only=True
+            service_name="RealtimeService#0", cannot_add_roles={"assistant"}
         )
         self.first = _message("What's the weather?")
         self.context = LLMContext([self.first])
@@ -1503,6 +1504,34 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
         (warning,) = self.warnings
         self.assertIn("changes the context only", warning)
         self.assertIn("can't add an assistant message", warning)
+
+    async def test_a_provider_that_cannot_add_a_user_message_is_sent_none(self):
+        context_sync = RealtimeContextSync(
+            service_name="RealtimeService#0", cannot_add_roles={"user", "assistant"}
+        )
+        sent = []
+
+        async def append_messages(context_sync, messages, run_llm):
+            sent.extend(messages)
+
+        context_sync.add_event_handler("on_append_messages", append_messages)
+        await context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
+        context_sync.conversation_set_up()
+        note = _message("The order has shipped.", role="developer")
+
+        await context_sync.handle_frame(
+            LLMMessagesAppendFrame(messages=[note]), FrameDirection.DOWNSTREAM
+        )
+        await context_sync.handle_frame(
+            LLMMessagesAppendFrame(messages=[_message("Tell me a joke.")]),
+            FrameDirection.DOWNSTREAM,
+        )
+
+        self.assertEqual(sent, [note])
+        (warning,) = self.warnings
+        self.assertIn("can't add a user message", warning)
 
     async def test_an_append_with_an_assistant_message_among_others_sends_none_of_them(self):
         await self._set_up()

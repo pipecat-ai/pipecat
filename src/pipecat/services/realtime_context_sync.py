@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Collection
 
 from loguru import logger
 
@@ -213,13 +214,15 @@ class RealtimeContextSync(BaseObject):
     ``LLMContext`` only. While the conversation holds no items its start is
     also its end, and the service adds the message there.
 
-    Some providers take text from the user's side only once a session has
-    started. A service with such a provider says so when it creates this
-    class (``adds_user_messages_only=True``), and sends a system or developer
-    message as a user message. An assistant message sent that way would read
-    as the user's words. So once the provider's conversation is set up, an
-    append, an update or a transform that adds an assistant message changes
-    the ``LLMContext`` only, and this class logs a warning that says so.
+    Some providers can't add a message in every role once a session has
+    started. One that takes text from the user's side only gets a system or
+    developer message as a user message from its service, and an assistant
+    message sent that way would read as the user's words. A service with such
+    a provider names the roles the provider can't add when it creates this
+    class (``cannot_add_roles={"assistant"}``). Once the provider's
+    conversation is set up, an append, an update or a transform that adds a
+    message in one of those roles changes the ``LLMContext`` only, and this
+    class logs a warning that says so.
 
     A transform runs on a copy of the messages. That lets this class see a
     message the transform changed in place, and keeps the ``LLMContext`` as
@@ -301,7 +304,7 @@ class RealtimeContextSync(BaseObject):
         function_call_results_trigger_response: bool = False,
         removes_from_end_only: bool = False,
         inserts_after_an_item_only: bool = False,
-        adds_user_messages_only: bool = False,
+        cannot_add_roles: Collection[str] = (),
         **kwargs,
     ):
         """Initialize the context sync.
@@ -321,10 +324,10 @@ class RealtimeContextSync(BaseObject):
                 an item after another one. When True, an update or a
                 transform that adds a message ahead of every item the
                 conversation keeps changes the context only.
-            adds_user_messages_only: Whether the provider's conversation can
-                only gain user messages. When True, an append, an update or a
-                transform that adds an assistant message changes the context
-                only.
+            cannot_add_roles: The roles of the messages the provider's
+                conversation can't gain once it is set up, such as
+                ``{"assistant"}``. An append, an update or a transform that
+                adds a message in one of them changes the context only.
             **kwargs: Additional arguments passed to the parent class.
         """
         super().__init__(**kwargs)
@@ -332,7 +335,7 @@ class RealtimeContextSync(BaseObject):
         self._function_call_results_trigger_response = function_call_results_trigger_response
         self._removes_from_end_only = removes_from_end_only
         self._inserts_after_an_item_only = inserts_after_an_item_only
-        self._adds_user_messages_only = adds_user_messages_only
+        self._cannot_add_roles = frozenset(cannot_add_roles)
         self._context: LLMContext | None = None
         # The context as an LLMContextRealtimeAttachFrame brought it, to work
         # out a change that passes before the session is seeded.
@@ -839,14 +842,16 @@ class RealtimeContextSync(BaseObject):
             _ConversationEditError: If the provider's conversation can't gain
                 one of them.
         """
-        if (
-            self._conversation_set_up
-            and self._adds_user_messages_only
-            and any(_is_assistant_message(message) for message in messages)
-        ):
-            raise _ConversationEditError(
-                "this service can't add an assistant message to the provider's conversation"
-            )
+        if not self._conversation_set_up:
+            return
+        for message in messages:
+            role = None if isinstance(message, LLMSpecificMessage) else message.get("role")
+            if role in self._cannot_add_roles:
+                article = "an" if role == "assistant" else "a"
+                raise _ConversationEditError(
+                    f"this service can't add {article} {role} message to the provider's "
+                    "conversation"
+                )
 
     def _warn_opening_system_message_not_sent(
         self, frame: LLMMessagesUpdateFrame | LLMMessagesTransformFrame
@@ -1065,10 +1070,6 @@ class _ItemMessages:
     def items_of(self, message: LLMContextMessage) -> list[str]:
         """List the ids of the provider items that stand for a message, oldest first."""
         return self._item_ids_by_message.get(id(message), [])
-
-
-def _is_assistant_message(message: LLMContextMessage) -> bool:
-    return not isinstance(message, LLMSpecificMessage) and message.get("role") == "assistant"
 
 
 def _function_call_ids(message: LLMContextMessage) -> set[str]:
