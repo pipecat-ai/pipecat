@@ -292,7 +292,7 @@ class UltravoxRealtimeLLMService(LLMService):
         self._context_sync = RealtimeContextSync(
             service_name=self.name,
             function_call_results_trigger_response=True,
-            adds_user_messages_only=True,
+            cannot_add_roles={"assistant"},
         )
         self._context_sync.add_event_handler(
             "on_append_messages", self._on_context_sync_append_messages
