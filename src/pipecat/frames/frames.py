@@ -2407,6 +2407,8 @@ class STTMetadataFrame(ServiceMetadataFrame):
 class LLMServiceKind(Enum):
     """The kind of an LLM service, which says how it takes part in a conversation.
 
+    The properties say what a kind implies, and code acts on those.
+
     ``CASCADE`` is a text LLM. It answers when the user aggregator pushes the
     ``LLMContext`` at the end of the user's turn, and reads the whole
     conversation from it. (Example: ``OpenAILLMService``)
@@ -2429,13 +2431,50 @@ class LLMServiceKind(Enum):
     AUDIO_INPUT = "audio_input"
     REALTIME = "realtime"
 
+    @property
+    def answers_user_turns_on_its_own(self) -> bool:
+        """Whether a service of this kind answers the user's spoken turns on its own.
+
+        Such a service hears the user's audio itself and starts its answer
+        from it. Other services answer a turn when the user aggregator pushes
+        the ``LLMContext`` at the turn's end.
+        """
+        return self in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+
+    @property
+    def user_transcript_can_trail_turn(self) -> bool:
+        """Whether the user's transcript can arrive after the user's turn has ended.
+
+        The transcript then comes from the LLM service. This is a fact of its
+        own, apart from :attr:`answers_user_turns_on_its_own`: a service can
+        answer from the audio and have the transcript complete when the turn
+        ends.
+        """
+        return self in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+
+    @property
+    def keeps_own_conversation_history(self) -> bool:
+        """Whether the provider of a service of this kind keeps its own copy of the conversation.
+
+        Such a service starts its session from the ``LLMContext`` and the
+        provider keeps the conversation from there. Other services read the
+        ``LLMContext`` each time they run.
+        """
+        return self is LLMServiceKind.REALTIME
+
+    @property
+    def answers_in_audio(self) -> bool:
+        """Whether a service of this kind answers in audio, where other services answer in text."""
+        return self is LLMServiceKind.REALTIME
+
 
 @dataclass
 class LLMServiceMetadataFrame(ServiceMetadataFrame):
     """Metadata broadcast by an LLM service at pipeline start.
 
-    An LLM service says which kind it is with ``kind``. The properties say
-    what a kind implies.
+    An LLM service says which kind it is with ``kind``. What a kind implies
+    is in :class:`LLMServiceKind`'s properties, which this frame also has for
+    its own kind.
 
     Parameters:
         is_realtime_service: Whether the broadcasting service is a realtime
@@ -2487,39 +2526,23 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
 
     @property
     def answers_user_turns_on_its_own(self) -> bool:
-        """Whether the service answers the user's spoken turns on its own.
-
-        Such a service hears the user's audio itself and starts its answer
-        from it. Other services answer a turn when the user aggregator pushes
-        the ``LLMContext`` at the turn's end.
-        """
-        return self.kind in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+        """:attr:`LLMServiceKind.answers_user_turns_on_its_own` of the service's kind."""
+        return self.kind.answers_user_turns_on_its_own
 
     @property
     def user_transcript_can_trail_turn(self) -> bool:
-        """Whether the user's transcript can arrive after the user's turn has ended.
-
-        The transcript then comes from the LLM service. This is a fact of its
-        own, apart from :attr:`answers_user_turns_on_its_own`: a service can
-        answer from the audio and have the transcript complete when the turn
-        ends.
-        """
-        return self.kind in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+        """:attr:`LLMServiceKind.user_transcript_can_trail_turn` of the service's kind."""
+        return self.kind.user_transcript_can_trail_turn
 
     @property
     def keeps_own_conversation_history(self) -> bool:
-        """Whether the service's provider keeps its own copy of the conversation.
-
-        Such a service starts its session from the ``LLMContext`` and the
-        provider keeps the conversation from there. Other services read the
-        ``LLMContext`` each time they run.
-        """
-        return self.kind is LLMServiceKind.REALTIME
+        """:attr:`LLMServiceKind.keeps_own_conversation_history` of the service's kind."""
+        return self.kind.keeps_own_conversation_history
 
     @property
     def answers_in_audio(self) -> bool:
-        """Whether the service answers in audio, where other services answer in text."""
-        return self.kind is LLMServiceKind.REALTIME
+        """:attr:`LLMServiceKind.answers_in_audio` of the service's kind."""
+        return self.kind.answers_in_audio
 
 
 @dataclass

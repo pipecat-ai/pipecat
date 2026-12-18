@@ -804,30 +804,30 @@ class LLMUserAggregator(LLMContextAggregator):
         self._register_event_handler("on_user_mute_stopped")
         self._register_event_handler("on_user_backchannel")
 
-        # Three facts about the LLM service, each deciding a behavior of its own:
+        # The kind of the LLM service. Three things it implies each decide a
+        # behavior of their own here:
         #
-        # - _llm_answers_user_turns_on_its_own: the service hears the user's
-        #   audio itself and starts its answer from it, so the end of a user
-        #   turn doesn't run the LLM, and an empty transcript doesn't mean the
+        # - answers_user_turns_on_its_own: the service hears the user's audio
+        #   itself and starts its answer from it, so the end of a user turn
+        #   doesn't run the LLM, and an empty transcript doesn't mean the
         #   model missed the speech.
-        # - _llm_user_transcript_can_trail_turn: the user's transcript can
-        #   arrive after the turn has ended. The user message is then written
-        #   when the assistant response starts, and turn strategies don't wait
-        #   for a transcript.
-        # - _llm_keeps_own_conversation_history: the service's provider keeps
-        #   its own copy of the conversation, so a context edit (an
+        # - user_transcript_can_trail_turn: the user's transcript can arrive
+        #   after the turn has ended. The user message is then written when
+        #   the assistant response starts, and turn strategies don't wait for
+        #   a transcript.
+        # - keeps_own_conversation_history: the service's provider keeps its
+        #   own copy of the conversation, so a context edit (an
         #   LLMMessagesAppendFrame, LLMMessagesUpdateFrame or
         #   LLMMessagesTransformFrame) goes on to the service.
         #
-        # An explicit realtime_service_mode sets all three: True as for a
-        # realtime service, False as for a cascade LLM (legacy context
-        # writes). Left at None (the default), all three start as for a
-        # cascade LLM and follow the LLM service's metadata (see
-        # _handle_llm_service_metadata).
+        # An explicit realtime_service_mode sets the kind: True a realtime
+        # service, False a cascade LLM (legacy context writes). Left at None
+        # (the default), the kind starts as a cascade LLM and follows the LLM
+        # service's metadata (see _handle_llm_service_metadata).
         self._realtime_service_mode = _realtime_service_mode
-        self._llm_answers_user_turns_on_its_own = bool(_realtime_service_mode)
-        self._llm_user_transcript_can_trail_turn = bool(_realtime_service_mode)
-        self._llm_keeps_own_conversation_history = bool(_realtime_service_mode)
+        self._llm_kind = (
+            LLMServiceKind.REALTIME if _realtime_service_mode else LLMServiceKind.CASCADE
+        )
 
         user_turn_strategies = self._params.user_turn_strategies or UserTurnStrategies()
 
@@ -858,12 +858,12 @@ class LLMUserAggregator(LLMContextAggregator):
         # it's auto-configured (the default), the mutation is deferred to
         # _handle_llm_service_metadata, which also applies it on top of any
         # service-recommended external strategies.
-        if self._llm_user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_trail_turn:
             self._apply_realtime_mode_strategy_mutations(
                 user_turn_strategies,
                 are_user_provided_custom_strategies=self._params.user_turn_strategies is not None,
             )
-        if self._llm_answers_user_turns_on_its_own:
+        if self._llm_kind.answers_user_turns_on_its_own:
             self._disable_empty_user_turn_recovery()
 
         self._user_is_muted = False
@@ -1150,7 +1150,7 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._start_controllers()
 
     async def _stop(self, frame: EndFrame):
-        if self._llm_user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_trail_turn:
             # Realtime mode: cancel any pending deferred handoff flush
             # and commit trailing user content directly. The
             # on_user_turn_stopped event already fired (if turn frames
@@ -1163,7 +1163,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
     async def _cancel(self, frame: CancelFrame):
         # See _stop — same realtime-mode vs cascade dispatch.
-        if self._llm_user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_trail_turn:
             await self._cancel_realtime_handoff_flush_task()
             await self.push_aggregation()
         else:
@@ -1372,8 +1372,8 @@ class LLMUserAggregator(LLMContextAggregator):
         """Handle an ``LLMServiceMetadataFrame`` broadcast by an LLM service.
 
         A cascade LLM needs no configuration. For a realtime or an audio-input
-        service, record what the service says about itself, each fact on its
-        own, when the user left ``realtime_service_mode`` unset (``None``); an
+        service, record the service's kind when the user left
+        ``realtime_service_mode`` unset (``None``); an
         explicit ``True``/``False`` is honored as-is (``False`` opts out
         silently). When the user's transcript can trail the turn, strip
         transcript dependence from the active strategies — including any
@@ -1392,11 +1392,9 @@ class LLMUserAggregator(LLMContextAggregator):
             return
 
         if self._realtime_service_mode is None:
-            self._llm_answers_user_turns_on_its_own = frame.answers_user_turns_on_its_own
-            self._llm_user_transcript_can_trail_turn = frame.user_transcript_can_trail_turn
-            self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
+            self._llm_kind = frame.kind
 
-        if self._llm_keeps_own_conversation_history:
+        if self._llm_kind.keeps_own_conversation_history:
             await self.push_frame(LLMContextRealtimeAttachFrame(context=self._context))
 
         # Log once per session.
@@ -1409,12 +1407,12 @@ class LLMUserAggregator(LLMContextAggregator):
                     "auto-configured for it."
                 )
 
-        # An explicit realtime_service_mode=False leaves these facts off: the
-        # user opted out, which is honored silently.
-        if self._llm_answers_user_turns_on_its_own:
+        # An explicit realtime_service_mode=False leaves the kind a cascade
+        # LLM's: the user opted out, which is honored silently.
+        if self._llm_kind.answers_user_turns_on_its_own:
             self._disable_empty_user_turn_recovery()
 
-        if self._llm_user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_trail_turn:
             strategies = self._user_turn_controller.user_turn_strategies
             self._apply_realtime_mode_strategy_mutations(
                 strategies,
@@ -1566,7 +1564,7 @@ class LLMUserAggregator(LLMContextAggregator):
         await self.push_context_frame()
 
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
-        if self._llm_keeps_own_conversation_history:
+        if self._llm_kind.keeps_own_conversation_history:
             await self._realtime_handle_context_edit(frame)
             return
         self.add_messages(frame.messages)
@@ -1574,7 +1572,7 @@ class LLMUserAggregator(LLMContextAggregator):
             await self.push_context_frame()
 
     async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
-        if self._llm_keeps_own_conversation_history:
+        if self._llm_kind.keeps_own_conversation_history:
             await self._realtime_handle_context_edit(frame)
             return
         self.set_messages(frame.messages)
@@ -1582,7 +1580,7 @@ class LLMUserAggregator(LLMContextAggregator):
             await self.push_context_frame()
 
     async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
-        if self._llm_keeps_own_conversation_history:
+        if self._llm_kind.keeps_own_conversation_history:
             await self._realtime_handle_context_edit(frame)
             return
         self.transform_messages(frame.transform)
@@ -1717,7 +1715,7 @@ class LLMUserAggregator(LLMContextAggregator):
         strategy: BaseUserTurnStopStrategy,
         speculation: UserTurnSpeculation | None = None,
     ):
-        if self._llm_answers_user_turns_on_its_own:
+        if self._llm_kind.answers_user_turns_on_its_own:
             # The service answers the turn on its own, so there is no
             # inference to trigger here. Fire the event without pushing
             # aggregation.
@@ -1818,7 +1816,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
         await self._user_idle_controller.process_frame(UserStoppedSpeakingFrame())
 
-        if self._llm_user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_trail_turn:
             # Realtime mode: the user message isn't finalized at
             # turn-stop time — the assistant response start is the
             # effective end-of-turn signal, and the user message is
@@ -2042,12 +2040,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         )
         self._params = params
 
-        # Whether the user's transcript can arrive after the user's turn has
-        # ended, mirroring the user half (see LLMUserAggregator.__init__): set
-        # by an explicit realtime_service_mode, and otherwise by the LLM
-        # service's metadata.
+        # The kind of the LLM service, mirroring the user half (see
+        # LLMUserAggregator.__init__): set by an explicit
+        # realtime_service_mode, and otherwise by the LLM service's metadata.
         self._realtime_service_mode = _realtime_service_mode
-        self._llm_user_transcript_can_trail_turn = bool(_realtime_service_mode)
+        self._llm_kind = (
+            LLMServiceKind.REALTIME if _realtime_service_mode else LLMServiceKind.CASCADE
+        )
         self._paired_user_aggregator = _paired_user_aggregator
 
         self._function_calls_in_progress: dict[str, FunctionCallInProgressFrame | None] = {}
@@ -2266,14 +2265,17 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 await self.push_context_frame(FrameDirection.UPSTREAM)
         elif isinstance(frame, LLMServiceMetadataFrame):
             # Auto-configure the assistant half too — the broadcast reaches
-            # both halves. The assistant only needs the fact for its trailing
-            # flush; the user half owns the strategy mutations.
-            if frame.user_transcript_can_trail_turn and self._realtime_service_mode is None:
-                self._llm_user_transcript_can_trail_turn = True
-                # The trailing flush needs the back-reference to the user half
-                # (always wired by the pair — this surfaces unsupported direct
-                # construction instead of silently dropping user messages).
-                self._require_paired_user_aggregator()
+            # both halves. The assistant only needs the kind for its trailing
+            # flush; the user half owns the strategy mutations. As in the user
+            # half, a cascade LLM needs no configuration.
+            if self._realtime_service_mode is None and frame.kind is not LLMServiceKind.CASCADE:
+                self._llm_kind = frame.kind
+                if self._llm_kind.user_transcript_can_trail_turn:
+                    # The trailing flush needs the back-reference to the user
+                    # half (always wired by the pair — this surfaces
+                    # unsupported direct construction instead of silently
+                    # dropping user messages).
+                    self._require_paired_user_aggregator()
             await self.push_frame(frame, direction)
         elif isinstance(frame, ProposedUserStartedSpeakingFrame):
             # A broadcast sends a copy each way, so a proposal from a service
@@ -2297,7 +2299,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self._summarizer.process_frame(frame)
 
     async def _start(self, frame: StartFrame):
-        if self._llm_user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_trail_turn:
             self._require_paired_user_aggregator()
 
     def _require_paired_user_aggregator(self):
@@ -2804,7 +2806,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Realtime mode treats LLMFullResponseStartFrame as the user
         # turn's end signal for context-writing purposes — see
         # _realtime_handle_llm_start.
-        if self._llm_user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_trail_turn:
             await self._realtime_handle_llm_start()
             return
         await self._trigger_assistant_turn_started()
@@ -2828,7 +2830,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Cancel any still-pending deferred handoff flush and commit
         # the user message now so it precedes the assistant message in
         # context.
-        if self._llm_user_transcript_can_trail_turn and self._paired_user_aggregator is not None:
+        if (
+            self._llm_kind.user_transcript_can_trail_turn
+            and self._paired_user_aggregator is not None
+        ):
             await self._paired_user_aggregator._realtime_handoff_flush_immediate()
         await self._trigger_assistant_turn_stopped()
 
