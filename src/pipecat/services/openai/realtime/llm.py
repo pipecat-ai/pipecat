@@ -755,14 +755,19 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             frame: The frame to push.
             direction: The direction of frame pushing.
         """
-        # The API hears of a cancellation only for a call it is waiting on.
-        cancels_a_closed_call = (
+        if not self._keeps_from_context_sync(frame):
+            await self._context_sync.handle_pushed_frame(frame, direction)
+        await super().push_frame(frame, direction)
+
+    def _keeps_from_context_sync(self, frame: Frame) -> bool:
+        """Whether a function call's frame stays out of the API's conversation.
+
+        The API hears of a cancellation only for a call it is waiting on.
+        """
+        return (
             isinstance(frame, FunctionCallCancelFrame)
             and frame.tool_call_id not in self._open_function_calls
         )
-        if not cancels_a_closed_call:
-            await self._context_sync.handle_pushed_frame(frame, direction)
-        await super().push_frame(frame, direction)
 
     async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
         """Start the session from its first context, as the context sync asks."""
