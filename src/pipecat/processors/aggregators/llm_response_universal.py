@@ -63,6 +63,7 @@ from pipecat.frames.frames import (
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolChoiceFrame,
     LLMSetToolsFrame,
@@ -1385,7 +1386,7 @@ class LLMUserAggregator(LLMContextAggregator):
         in an ``LLMContextRealtimePreSeedFrame``, on every broadcast, so that
         a service a ServiceSwitcher switches to gets it too.
         """
-        if not (frame.is_realtime_service or frame.is_audio_input_service):
+        if frame.kind is LLMServiceKind.CASCADE:
             return
 
         if self._realtime_service_mode is None:
@@ -1400,7 +1401,7 @@ class LLMUserAggregator(LLMContextAggregator):
         if not self._realtime_metadata_handled:
             self._realtime_metadata_handled = True
             if self._realtime_service_mode is None:
-                kind = "realtime" if frame.is_realtime_service else "audio-input"
+                kind = "realtime" if frame.kind is LLMServiceKind.REALTIME else "audio-input"
                 logger.debug(
                     f"{self}: detected {kind} service `{frame.service_name}`; "
                     "auto-configured for it."

@@ -45,6 +45,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -463,7 +464,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         """Realtime service; emits no server-side turn frames, so recommends no external strategies."""
         # The API exposes an `interrupted` event but no turn-start/-end.
         self._warn_if_realtime_service_emits_no_turn_frames(emits_turn_frames=False)
-        return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.REALTIME)
 
     # Minimum google-genai with full interaction_status support: 2.18.0 added
     # the LiveServerContent field, 2.19.0 the IDLE enum value the server sends.
