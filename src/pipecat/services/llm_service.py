@@ -1642,6 +1642,11 @@ class LLMService(AIService, Generic[TAdapter]):
         )
         self._functions[function_name].client_function = True
 
+    def _awaits_client_function_result(self, tool_call_id: str) -> bool:
+        """Whether a client function call with this id is waiting for the client's answer."""
+        future = self._client_function_calls.get(tool_call_id)
+        return future is not None and not future.done()
+
     def _handle_client_function_call_result(self, frame: ClientFunctionCallResultFrame):
         future = self._client_function_calls.get(frame.tool_call_id)
         if future is None or future.done():
