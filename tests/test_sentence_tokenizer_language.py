@@ -155,10 +155,21 @@ async def test_parallel_channels_use_the_same_language_for_slicing():
 
 
 @pytest.mark.asyncio
-async def test_parallel_channels_keep_closers_with_their_sentence():
+@pytest.mark.parametrize(
+    ("tokens", "sentences"),
+    [
+        (
+            ["（「你好。」）下", "一句。", "（「再见。」）", "然后", "走了。", "好"],
+            ["（「你好。」）", "下一句。", "（「再见。」）", "然后走了。"],
+        ),
+        (["（「你好。", "」）", "下一句。", "好"], ["（「你好。」）", "下一句。"]),
+        (["（「你好。」）下一句。好"], ["（「你好。」）", "下一句。"]),
+    ],
+)
+async def test_parallel_channels_keep_closers_with_their_sentence(tokens, sentences):
     sequencer = AggregatedFrameSequencer(streaming=True)
     frames = []
-    for token in ["（「你好。」）下", "一句。", "（「再见。」）", "然后", "走了。", "好"]:
+    for token in tokens:
         frames.extend(
             await sequencer.register_spoken(
                 AggregatedTextFrame(token, TextType.TOKEN),
@@ -168,7 +179,6 @@ async def test_parallel_channels_keep_closers_with_their_sentence():
                 language="zh",
             )
         )
-    sentences = ["（「你好。」）", "下一句。", "（「再见。」）", "然后走了。"]
     assert promoted_sentences(frames) == sentences
     assert [f.raw_text for f in frames] == sentences
     spoken = sequencer.force_complete("context", last_word_pts=0)
