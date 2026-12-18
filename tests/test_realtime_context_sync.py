@@ -671,6 +671,17 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
             self.sent, [("delete", "item_second"), ("insert", "item_redacted", "item_first")]
         )
 
+    async def test_the_conversation_is_set_up_from_the_service_saying_so_until_the_session_ends(
+        self,
+    ):
+        self.assertFalse(self.context_sync.conversation_is_set_up)
+
+        await self._set_up()
+        self.assertTrue(self.context_sync.conversation_is_set_up)
+
+        self.context_sync.session_ended()
+        self.assertFalse(self.context_sync.conversation_is_set_up)
+
     async def test_nothing_is_sent_before_the_conversation_is_set_up(self):
         self._handle_edits()
         await self.context_sync.handle_frame(

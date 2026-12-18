@@ -1495,6 +1495,10 @@ class LLMUserAggregator(LLMContextAggregator):
         explains why the service takes the change from the frame, not from
         the context.
         """
+        # The frame has to reach the assistant aggregator, or the context
+        # never gets the change. On its way it can wait behind the bot's
+        # speech, where an interruption would drop it.
+        frame.interruptible = False
         await self.push_frame(frame)
 
     async def _start_controllers(self):
@@ -2340,12 +2344,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
         return aggregation
 
     async def _add_aggregation_to_context(self) -> str:
-        """Commit the held assistant aggregation as a context message, pushing no frames.
+        """Commit the held assistant aggregation as a context message, mid-turn.
 
         For flushes in the middle of an open assistant turn (a user file or
         image arriving mid-reply), where the downstream context and timestamp
         frames — and push_context_frame()'s side effects — belong to the
-        turn's real end, not to this commit.
+        turn's real end, not to this commit. It pushes none of them. A
+        realtime LLM service is still told which of its provider's items the
+        message was written from (``LLMContextRealtimeMessageWrittenFrame``).
 
         Returns:
             The committed aggregation, or an empty string if none was held.
