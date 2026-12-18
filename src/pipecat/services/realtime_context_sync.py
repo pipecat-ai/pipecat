@@ -154,10 +154,9 @@ class RealtimeContextSync(BaseObject):
     What the user and the bot said is in provider items the provider creates,
     and an LLM aggregator writes it to the context later. The service puts
     each item's id on the transcripts and the text it pushes
-    (``TextFrame.realtime_provider_item_id``), and the aggregator that writes
-    a message from them sends back an
-    ``LLMContextRealtimeMessageWrittenFrame`` naming the message and its
-    items. The service also reports the item
+    (``TextFrame.llm_provider_item_id``), and the aggregator that writes a
+    message from them sends back an ``LLMContextRealtimeMessageWrittenFrame``
+    naming the message and its items. The service also reports the item
     for something the user said as soon as the provider creates it
     (:meth:`record_user_speech_provider_item`), because an
     ``LLMMessagesUpdateFrame`` can arrive before the turn's message is
