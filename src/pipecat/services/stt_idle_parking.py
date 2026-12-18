@@ -20,6 +20,8 @@ import asyncio
 import math
 import time
 from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Protocol
@@ -128,26 +130,47 @@ def _frame_secs(frame: InputAudioRawFrame) -> float:
 
 
 class _HeldAudioBuffer:
-    """Audio and speech ends held in arrival order, the oldest audio dropped first."""
+    """Audio and speech ends held in arrival order, the oldest audio dropped first.
 
-    def __init__(self):
+    Held audio is a rolling pre-roll of ``preroll_secs`` until a wake makes it
+    owed: owed audio belongs to the next connection, so it is kept, up to
+    ``_MAX_HELD_SECS``, until it is taken for sending.
+    """
+
+    def __init__(self, preroll_secs: float):
+        self._preroll_secs = preroll_secs
         self._items: deque[_HeldAudio | _SpeechEnd] = deque()
         self._secs = 0.0
+        self._owed = False
 
     def __bool__(self) -> bool:
         return bool(self._items)
 
-    def append_audio(self, frame: InputAudioRawFrame, direction: FrameDirection, max_secs: float):
-        """Hold a frame, then drop the oldest audio past ``max_secs``."""
+    @property
+    def owed(self) -> bool:
+        """Whether the held audio must reach the next connection."""
+        return self._owed
+
+    def owe(self):
+        """Keep what is held, and what comes next, for the next connection."""
+        self._owed = True
+
+    def forgive(self):
+        """Go back to keeping a rolling pre-roll, as when a connection could not open."""
+        self._owed = False
+        self._trim(self._preroll_secs)
+
+    def append_audio(self, frame: InputAudioRawFrame, direction: FrameDirection):
+        """Hold a frame, then drop the oldest audio past what may be held."""
         self._items.append(_HeldAudio(frame, direction))
         self._secs += _frame_secs(frame)
-        self.trim(max_secs)
+        self._trim(_MAX_HELD_SECS if self._owed else self._preroll_secs)
 
     def append_speech_end(self):
         """Mark that the user stopped speaking after the audio held so far."""
         self._items.append(_SPEECH_END)
 
-    def trim(self, max_secs: float):
+    def _trim(self, max_secs: float):
         """Drop the oldest audio until no more than ``max_secs`` is held."""
         while self._secs > max_secs and self._items:
             oldest = self._items[0]
@@ -176,6 +199,7 @@ class _HeldAudioBuffer:
         """Drop everything held."""
         self._items.clear()
         self._secs = 0.0
+        self._owed = False
 
     def has_speech_onset(self, frame: InputAudioRawFrame) -> bool:
         """Whether the held audio in ``frame``'s format contains the start of speech."""
@@ -207,8 +231,14 @@ class _IdleParkingSupervisor:
 
     Only the supervisor task opens and closes the connection, one step at a
     time, so two attempts can never overlap. Frame handling reports events
-    through the ``note_*`` and ``on_*`` methods, which return at once, and
-    reads :attr:`holding_audio` to know whether audio can be sent now.
+    through the ``note_*`` and ``on_*`` methods, which return at once, reads
+    :attr:`holding_audio` to know whether audio can be sent now, and sends
+    inside :meth:`sending` or, for held audio, :meth:`delivery`. A connection is
+    never closed during a send.
+
+    A wake makes the held audio owed to the next connection. Until owed audio
+    has been sent, the connection is wanted whatever else is going on, so a
+    park, a mute or a slow open never drops speech already accepted.
 
     A connection is opened with the settings current when it starts opening.
     Each settings change bumps a version, and a connection that opened on an
@@ -225,12 +255,20 @@ class _IdleParkingSupervisor:
         self._service = service
         self._params = params
         self._state = _ConnectionState.OPEN
-        self._held = _HeldAudioBuffer()
+        self._held = _HeldAudioBuffer(params.preroll_secs)
+        self._delivering = False
+        self._sends = 0
+        self._no_sends = asyncio.Event()
+        self._no_sends.set()
         self._last_activity = time.monotonic()
+        self._delivered_at = -math.inf
         self._muted_at: float | None = None
         self._bot_speaking = False
         self._settings_version = 0
-        self._reconnect_requested = False
+        # Each connection that opens gets the next number, so a reconnect asked
+        # of one connection is not made of the next.
+        self._connection = 0
+        self._reconnect_connection: int | None = None
         self._retry_at = 0.0
         self._retry_secs = _FIRST_RETRY_SECS
         self._stream_restarted = False
@@ -259,12 +297,7 @@ class _IdleParkingSupervisor:
 
     async def drain(self):
         """Wait, briefly, for a connection that is opening, so held audio can be sent."""
-        if self._state is _ConnectionState.OPEN:
-            return
-        reopening = self._state is _ConnectionState.OPENING or (
-            self._state is _ConnectionState.PARKED and self._wanted(time.monotonic())
-        )
-        if not reopening:
+        if self._state is _ConnectionState.OPEN or not self._owes_audio:
             return
         try:
             await asyncio.wait_for(self._opened.wait(), timeout=_DRAIN_TIMEOUT_SECS)
@@ -279,35 +312,74 @@ class _IdleParkingSupervisor:
         """
         if self._state is _ConnectionState.OPEN:
             return False
-        if self._state is _ConnectionState.OPENING:
-            self._held.append_audio(frame, direction, _MAX_HELD_SECS)
-            return True
-        self._held.append_audio(frame, direction, self._params.preroll_secs)
+        self._held.append_audio(frame, direction)
         if (
             self._params.wake_on_speech_onset
+            and not self._held.owed
             and not self._service.is_muted
             and self._held.has_speech_onset(frame)
         ):
             self.note_activity()
         return True
 
-    def take_held(self) -> tuple[list[_HeldAudio | _SpeechEnd], bool]:
-        """Take the held audio once the connection is open.
+    @asynccontextmanager
+    async def delivery(self) -> AsyncIterator[tuple[list[_HeldAudio | _SpeechEnd], bool]]:
+        """Take the held audio to send, once the connection is open.
 
-        Returns:
+        The connection stays wanted until the block exits, and sent audio
+        counts as speech, so the connection is not parked before the service
+        has answered it.
+
+        Yields:
             The held audio and speech ends in order, and whether the connection
             reopened since audio was last sent, so the audio does not continue
             the audio sent before.
         """
         if self._state is not _ConnectionState.OPEN:
-            return [], False
+            yield [], False
+            return
         restarted, self._stream_restarted = self._stream_restarted, False
-        return self._held.take(), restarted
+        items = self._held.take()
+        if not items:
+            yield [], restarted
+            return
+        self._delivering = True
+        try:
+            async with self.sending():
+                yield items, restarted
+        finally:
+            self._delivering = False
+            self._delivered_at = self._last_activity = time.monotonic()
+            self._changed.set()
+
+    @asynccontextmanager
+    async def sending(self):
+        """Mark a send to the connection, which is not closed until the send ends."""
+        self._sends += 1
+        self._no_sends.clear()
+        try:
+            yield
+        finally:
+            self._sends -= 1
+            if not self._sends:
+                self._no_sends.set()
 
     def note_activity(self):
-        """Report speech or a transcript, which keeps the connection wanted."""
+        """Report speech, which keeps the connection wanted or wakes it."""
         self._last_activity = time.monotonic()
+        if self._state is not _ConnectionState.OPEN and not self._service.is_muted:
+            self._held.owe()
         self._changed.set()
+
+    def note_transcript(self):
+        """Report a transcript, which keeps an open connection wanted.
+
+        A transcript that arrives while the connection closes answers audio sent
+        before, so it does not wake the connection.
+        """
+        if self._state is _ConnectionState.OPEN:
+            self._last_activity = time.monotonic()
+            self._changed.set()
 
     def note_speech_end(self):
         """Report the user stopped speaking while audio is held."""
@@ -326,10 +398,11 @@ class _IdleParkingSupervisor:
     def on_mute(self, muted: bool):
         """Report the user was muted or unmuted.
 
-        Audio held while muted is dropped, as muted audio is never transcribed.
+        A pre-roll is dropped, as the audio after an unmute does not follow it.
+        Owed audio, accepted before the mute, is still sent.
         """
         self._muted_at = time.monotonic() if muted else None
-        if muted and self.holding_audio:
+        if muted and not self._held.owed:
             self._held.clear()
         self._changed.set()
 
@@ -341,7 +414,7 @@ class _IdleParkingSupervisor:
     def request_reconnect(self):
         """Ask for a new connection, made once the user's turn is over."""
         if self._state is _ConnectionState.OPEN:
-            self._reconnect_requested = True
+            self._reconnect_connection = self._connection
         else:
             # A connection that is opening is opened again; a parked one opens
             # with the current settings anyway.
@@ -355,14 +428,18 @@ class _IdleParkingSupervisor:
     def _wanted_until(self, now: float) -> float:
         """When the connection stops being wanted, or infinity while it is in use."""
         service = self._service
-        if not service.supports_idle_parking:
+        if not service.supports_idle_parking or self._owes_audio:
             return math.inf
         if service.is_muted and self._muted_at is not None:
-            return self._muted_at + self._params.mute_secs
+            return max(self._muted_at, self._delivered_at) + self._params.mute_secs
         if service._user_speaking or service._is_user_turn_open():
             return math.inf
         window = self._params.idle_secs if self._bot_speaking else self._params.listening_secs
         return self._last_activity + window
+
+    @property
+    def _owes_audio(self) -> bool:
+        return self._delivering or (self._held.owed and bool(self._held))
 
     def _wanted(self, now: float) -> bool:
         return now < self._wanted_until(now)
@@ -395,8 +472,8 @@ class _IdleParkingSupervisor:
             if self._wanted(now) and now >= self._retry_at:
                 await self._open()
         elif self._state is _ConnectionState.OPEN:
-            if self._reconnect_requested and self._service._can_reconnect:
-                self._reconnect_requested = False
+            if self._reconnect_connection == self._connection and self._service._can_reconnect:
+                self._reconnect_connection = None
                 self._set_state(_ConnectionState.OPENING)
                 await self._close_connection()
                 await self._open()
@@ -406,6 +483,9 @@ class _IdleParkingSupervisor:
     async def _park(self):
         logger.debug(f"{self._service}: parking the idle connection")
         self._set_state(_ConnectionState.PARKING)
+        # Owed audio keeps the connection wanted, so none is left; a wake that
+        # was asked for and found no audio is over.
+        self._held.clear()
         await self._close_connection()
         self._set_state(_ConnectionState.PARKED)
         try:
@@ -416,6 +496,7 @@ class _IdleParkingSupervisor:
     async def _open(self):
         logger.debug(f"{self._service}: opening the parked connection")
         self._set_state(_ConnectionState.OPENING)
+        self._held.owe()
         while True:
             version = self._settings_version
             try:
@@ -423,7 +504,7 @@ class _IdleParkingSupervisor:
             except Exception as e:
                 logger.warning(f"{self._service}: could not open the connection: {e}")
                 await self._close_connection()
-                self._held.trim(self._params.preroll_secs)
+                self._held.forgive()
                 self._retry_at = time.monotonic() + self._retry_secs
                 self._retry_secs = min(self._retry_secs * 2, _MAX_RETRY_SECS)
                 self._set_state(_ConnectionState.PARKED)
@@ -435,10 +516,17 @@ class _IdleParkingSupervisor:
             await self._close_connection()
         self._retry_at = 0.0
         self._retry_secs = _FIRST_RETRY_SECS
+        self._connection += 1
         self._stream_restarted = True
         self._set_state(_ConnectionState.OPEN)
 
     async def _close_connection(self):
+        # Callers first set a state that holds new audio, so only a send
+        # already under way can still be using the connection.
+        try:
+            await asyncio.wait_for(self._no_sends.wait(), timeout=_DRAIN_TIMEOUT_SECS)
+        except TimeoutError:
+            logger.debug(f"{self._service}: closing the connection during a send")
         try:
             await self._service._park_connection()
         except Exception as e:

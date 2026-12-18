@@ -86,6 +86,8 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         self,
         *,
         connect_secs: float = 0.0,
+        disconnect_secs: float = 0.0,
+        send_secs: float = 0.0,
         failed_connects: int = 0,
         parkable: bool = True,
         **kwargs,
@@ -94,6 +96,8 @@ class _FakeWebsocketSTT(WebsocketSTTService):
             sample_rate=SAMPLE_RATE, settings=STTSettings(model=None, language=None), **kwargs
         )
         self.connect_secs = connect_secs
+        self.disconnect_secs = disconnect_secs
+        self.send_secs = send_secs
         self.failed_connects = failed_connects
         self.parkable = parkable
         # The connection made at pipeline start, already open.
@@ -138,6 +142,8 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         self.is_open = True
 
     async def _disconnect(self):
+        if self.disconnect_secs:
+            await asyncio.sleep(self.disconnect_secs)
         if self.is_open:
             self.disconnect_calls += 1
             self.connections_in_use -= 1
@@ -158,6 +164,8 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         self._record(FINALIZE)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
+        if self.send_secs:
+            await asyncio.sleep(self.send_secs)
         self._record(audio)
         yield None
 
@@ -336,6 +344,133 @@ async def test_speech_end_while_opening_is_finalized_after_its_audio():
 
     _assert_no_errors(stt, up_frames)
     assert _sent_after_wake(stt) == [_pcm_chunk(2), FINALIZE, _pcm_chunk(3)]
+
+
+@pytest.mark.asyncio
+async def test_connection_that_opens_after_the_idle_window_sends_its_held_speech():
+    stt = _FakeWebsocketSTT(connect_secs=0.15, idle_parking=_params())
+
+    _, up_frames = await _run(
+        stt,
+        [
+            *_parked(),
+            VADUserStartedSpeakingFrame(),
+            _audio(2),
+            VADUserStoppedSpeakingFrame(),  # the idle window ends before the open does
+            SleepFrame(0.3),
+            _audio(3),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert stt.connect_calls == 1
+    assert _sent_after_wake(stt)[:2] == [_pcm_chunk(2), FINALIZE]
+
+
+@pytest.mark.asyncio
+async def test_mute_while_opening_still_sends_the_speech_before_it():
+    stt = _FakeWebsocketSTT(connect_secs=0.1, idle_parking=_params(listening_secs=1.0))
+
+    _, up_frames = await _run(
+        stt,
+        [
+            *_parked(),
+            VADUserStartedSpeakingFrame(),
+            _audio(2),
+            STTMuteFrame(mute=True),  # the connection is still opening
+            SleepFrame(0.2),
+            _audio(3),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert _sent_after_wake(stt) == [_pcm_chunk(2)]
+
+
+@pytest.mark.asyncio
+async def test_speech_while_the_connection_closes_is_kept_whole():
+    stt = _FakeWebsocketSTT(disconnect_secs=0.3, idle_parking=_params(preroll_secs=0.1))
+    speech = [_audio(tag) for tag in range(2, 8)]  # longer than the pre-roll
+
+    _, up_frames = await _run(
+        stt,
+        [
+            _audio(1),
+            SleepFrame(0.1),  # parking, and the close takes a while
+            VADUserStartedSpeakingFrame(),
+            *speech,
+            SleepFrame(0.5),
+            _audio(8),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert _sent_after_wake(stt) == [frame.audio for frame in speech] + [_pcm_chunk(8)]
+
+
+@pytest.mark.asyncio
+async def test_end_frame_waits_for_speech_held_while_the_connection_closes():
+    stt = _FakeWebsocketSTT(disconnect_secs=0.3, idle_parking=_params())
+
+    _, up_frames = await _run(
+        stt,
+        [
+            _audio(1),
+            SleepFrame(0.1),  # parking, and the close takes a while
+            VADUserStartedSpeakingFrame(),
+            _audio(2),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert _sent_after_wake(stt) == [_pcm_chunk(2)]
+
+
+@pytest.mark.asyncio
+async def test_connection_is_not_parked_while_held_audio_is_being_sent():
+    stt = _FakeWebsocketSTT(send_secs=0.05, idle_parking=_params(preroll_secs=0.2))
+
+    _, up_frames = await _run(
+        stt,
+        [
+            *_parked(),
+            _audio(2),
+            _audio(3),
+            _audio(4),
+            VADUserStartedSpeakingFrame(),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(0.05),
+            _audio(5),  # sends the held audio, slower than the idle window
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert _sent_after_wake(stt)[:4] == [_pcm_chunk(2), _pcm_chunk(3), _pcm_chunk(4), FINALIZE]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_asked_of_a_parked_connection_is_not_made_of_the_next():
+    stt = _FakeWebsocketSTT(idle_parking=_params(idle_secs=5.0, listening_secs=5.0))
+
+    _, up_frames = await _run(
+        stt,
+        [
+            VADUserStartedSpeakingFrame(),
+            STTUpdateSettingsFrame(delta=STTSettings(language="es")),  # deferred
+            VADUserStoppedSpeakingFrame(),
+            *_parked(),
+            VADUserStartedSpeakingFrame(),  # opens with the new language
+            SleepFrame(0.05),
+            _audio(2),
+            VADUserStoppedSpeakingFrame(),
+            UserStoppedSpeakingFrame(),
+            SleepFrame(0.4),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert stt.connect_calls == 1
+    assert stt.connection_languages[-1] is not None
 
 
 @pytest.mark.asyncio

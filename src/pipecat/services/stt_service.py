@@ -760,20 +760,25 @@ class STTService(AIService):
             self._reconnect_audio_buffer.append((frame, direction))
             return
 
-        if self._muted:
-            return
-
         # A service that can no longer work can't transcribe anything, and
         # services that connect on demand would attempt a handshake per chunk.
         if not self.is_usable:
             return
 
-        if self._idle_parker is not None and frame.audio:
-            if self._idle_parker.hold(frame, direction):
+        if self._muted:
+            # Held audio was accepted before the mute, so it is still sent.
+            await self._send_held_audio()
+            return
+
+        if self._idle_parker is None:
+            await self._send_audio_to_stt(frame)
+            return
+
+        async with self._idle_parker.sending():
+            if frame.audio and self._idle_parker.hold(frame, direction):
                 return
             await self._send_held_audio()
-
-        await self._send_audio_to_stt(frame)
+            await self._send_audio_to_stt(frame)
 
     async def _send_audio_to_stt(self, frame: InputAudioRawFrame):
         """Resample a frame's audio and send it to the STT service."""
@@ -807,15 +812,15 @@ class STTService(AIService):
         """
         if self._idle_parker is None:
             return
-        items, restarted = self._idle_parker.take_held()
-        if restarted:
-            # The audio after a reopen does not continue the audio before it.
-            await self._send_resampler.reset()
-        for item in items:
-            if item is _SPEECH_END:
-                await self._finalize_held_speech()
-            elif isinstance(item, _HeldAudio) and not self._muted:
-                await self._send_audio_to_stt(item.frame)
+        async with self._idle_parker.delivery() as (items, restarted):
+            if restarted:
+                # The audio after a reopen does not continue the audio before it.
+                await self._send_resampler.reset()
+            for item in items:
+                if item is _SPEECH_END:
+                    await self._finalize_held_speech()
+                elif isinstance(item, _HeldAudio):
+                    await self._send_audio_to_stt(item.frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames, handling VAD events and audio segmentation.
@@ -904,7 +909,7 @@ class STTService(AIService):
             and isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame))
         ):
             # The provider is still transcribing, so the connection is in use.
-            self._idle_parker.note_activity()
+            self._idle_parker.note_transcript()
 
         if isinstance(frame, TranscriptionFrame):
             # Store the transcript time for TTFB calculation
