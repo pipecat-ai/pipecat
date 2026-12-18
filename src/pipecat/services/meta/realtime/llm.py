@@ -32,7 +32,6 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
-    FunctionCallCancelFrame,
     FunctionCallFromLLM,
     FunctionCallResultFrame,
     InputAudioRawFrame,
@@ -41,7 +40,6 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
-    LLMMessagesAppendFrame,
     LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
@@ -58,12 +56,14 @@ from pipecat.frames.frames import (
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
+    LLMContextMessage,
     LLMStandardMessage,
     standard_message_text,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.llm_service import LLMService, LLMWithBackendRole
 from pipecat.services.meta.realtime import events
+from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.services.websocket_service import WS_CLOSE_TIMEOUT
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
@@ -290,15 +290,6 @@ def _bare_key(api_key: str) -> str:
     return key
 
 
-def _result_text(result: Any) -> str:
-    """A function's result as text: the server takes no empty result."""
-    if result is None or result == "":
-        return "COMPLETED"
-    if isinstance(result, str):
-        return result
-    return json.dumps(result, ensure_ascii=False)
-
-
 @dataclass
 class _SessionFailure:
     """Why a session didn't open.
@@ -374,15 +365,20 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     turns and handles barge-in itself, so the pipeline needs no VAD analyzer.
     The server trims an interrupted reply in its conversation on its own.
 
-    Muse Realtime Voice takes the user's turns as speech and takes no user or
-    assistant text during a session. An
-    :class:`~pipecat.frames.frames.LLMMessagesAppendFrame`'s system and
-    developer messages go to the session as developer instructions as it
-    arrives; with ``run_llm=True``, the voice model replies to them. Its user
-    and assistant messages stay in the context and reach the server with the
-    next session's preseeded history. A typed user message that asks for a
-    reply (``run_llm=True``) gets a non-fatal error instead of a reply. A
-    later ``LLMRunFrame`` starts no reply.
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``. Muse Realtime Voice only adds to the end
+    of a session's conversation, and takes system and developer messages
+    there, as developer instructions. It takes the user's turns as speech and
+    no user or assistant text. So an edit that adds a user or an assistant
+    message, removes a message or adds one anywhere but the end changes the
+    ``LLMContext`` only, and reaches the server with the next session's
+    preseeded history.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
+
+    A later ``LLMRunFrame`` starts no reply.
 
     A rejected API key or session is a permanent error. A session that fails
     to open, or that the server closes right after opening, is retried with
@@ -489,7 +485,27 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._turn_detection = turn_detection
         self._audio_input_paused = start_audio_paused
         self._resampler = create_stream_resampler()
-        self._context: LLMContext | None = None
+        # The delegation backend answers a function call's result by itself.
+        # The server takes developer instructions during a session, and no
+        # user or assistant text.
+        self._context_sync = RealtimeContextSync(
+            service_name=self.name,
+            function_call_results_trigger_response=True,
+            cannot_add_roles={"user", "assistant"},
+        )
+        self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_request_response", self._on_context_sync_request_response
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_cancel_function_call", self._on_context_sync_cancel_function_call
+        )
 
         self._websocket: ClientConnection | None = None
         self._receive_task: asyncio.Task | None = None
@@ -526,8 +542,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._reply_on_transcript = False
         # A reply was asked for while one was running.
         self._response_owed = False
-        # Appended messages that no reply has taken in yet.
-        self._messages_awaiting_response = False
         self._response_start_pushed = False
         self._tts_started = False
         # Replies an interruption cancelled, whose audio still arriving is dropped.
@@ -569,6 +583,15 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._calls_made = 0
 
         self._register_event_handler("on_delegation_created")
+
+    @property
+    def _context(self) -> LLMContext | None:
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate usage metrics.
@@ -712,8 +735,11 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         """
         await super().process_frame(frame, direction)
 
+        await self._context_sync.handle_frame(frame, direction)
+
         if isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context, direction)
+            # The context may bring a change to the session's configuration.
+            await self._update_session()
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -721,8 +747,6 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             await self._interrupt_response()
         elif isinstance(frame, UserStoppedSpeakingFrame):
             await self._commit_user_turn()
-        elif isinstance(frame, LLMMessagesAppendFrame):
-            await self._add_appended_messages(frame)
         elif isinstance(frame, LLMSetToolsFrame):
             # A realtime session gets no context frame per turn, so the
             # registered handlers follow the new tools here.
@@ -741,25 +765,39 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             frame: The frame to push.
             direction: The direction of frame pushing.
         """
-        if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, FunctionCallResultFrame):
-                await self._send_function_call_result(frame)
-            elif isinstance(frame, FunctionCallCancelFrame):
-                await self._answer_call(frame.tool_call_id, "CANCELLED")
+        if not self._keeps_from_context_sync(frame, direction):
+            await self._context_sync.handle_pushed_frame(frame, direction)
         await super().push_frame(frame, direction)
 
-    async def _handle_context(self, context: LLMContext, direction: FrameDirection):
-        if self._context is None:
-            self._context = context
-            self._session_opens_conversation = True
-            self._start_session()
-            return
-        self._context = context
+    def _keeps_from_context_sync(self, frame: Frame, direction: FrameDirection) -> bool:
+        """Whether a function call's frame stays out of its delegation.
+
+        An intermediate result is dropped: the server takes one result per
+        delegated call.
+        """
+        if direction != FrameDirection.DOWNSTREAM or not isinstance(frame, FunctionCallResultFrame):
+            return False
+        is_final = frame.properties.is_final if frame.properties else True
+        if not is_final:
+            logger.warning(
+                f"{self}: the server takes one result per delegated call; dropping the "
+                f"intermediate result for {frame.function_name}"
+            )
+        return not is_final
+
+    async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
+        """Open the first session from its first context, as the context sync asks."""
+        self._session_opens_conversation = True
+        self._start_session()
+
+    async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync):
+        """Ask for the reply the context sync asks for.
+
+        The context frame that asks may bring a change to the session's
+        configuration, which needs a new session before the reply.
+        """
         await self._update_session()
-        # A context frame travelling upstream comes from the assistant
-        # aggregator, asking for a reply to what was appended since the last one.
-        if direction == FrameDirection.UPSTREAM and self._messages_awaiting_response:
-            await self._create_response()
+        await self._create_response()
 
     async def _send_user_audio(self, frame: InputAudioRawFrame):
         if not self._start_session():
@@ -844,42 +882,23 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._reply_on_transcript = True
         await self._send(events.InputAudioBufferCommitEvent())
 
-    async def _add_appended_messages(self, frame: LLMMessagesAppendFrame):
-        """Send an append's system and developer messages as developer instructions.
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ):
+        """Send messages to the session as developer instructions, as the context sync asks.
 
-        The server takes no user or assistant text during a session, so those
-        messages aren't sent: the aggregator records them in the context, and
-        the next session's preseeded history carries them. A typed user
-        message that asks for a reply gets a non-fatal error instead.
-
-        Whether the voice model replies to the instructions is the aggregator's
-        call: an append that asks to run comes back as the context frame the
-        assistant aggregator pushes upstream (see :meth:`_handle_context`).
-        With no session open, nothing is sent: the next session's history
-        comes from the context.
+        While a session is open, the context sync hands this service system
+        and developer messages only. With no session open, nothing is sent:
+        the next session's preseeded history comes from the context sync's
+        current context, which holds the messages.
         """
-        typed_user_turn = False
-        for message in frame.messages:
-            role = message.get("role") if isinstance(message, dict) else None
-            if role == "user" or role == "assistant":
-                typed_user_turn = typed_user_turn or role == "user"
-                continue
+        for message in messages:
             text = self._item_text(standard_message_text(message))
-            if not text:
-                continue
-            await self._send_item(events.ConversationItem.instruction(text))
-            self._messages_awaiting_response = True
-        if typed_user_turn and frame.run_llm:
-            # The reply would answer a turn the server never received.
-            self._messages_awaiting_response = False
-            await self.push_error(
-                error_msg=(
-                    "Muse Realtime Voice takes the user's turns as speech, so it doesn't "
-                    "reply to a typed user message. The message stays in the context for "
-                    "the next session."
-                ),
-                category=ErrorCategory.APPLICATION,
-            )
+            if text:
+                await self._send_item(events.ConversationItem.instruction(text))
 
     async def _send_item(self, item: events.ConversationItem):
         if self._websocket is None:
@@ -929,15 +948,22 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     # function calls
     #
 
-    async def _send_function_call_result(self, frame: FunctionCallResultFrame):
-        is_final = frame.properties.is_final if frame.properties else True
-        if not is_final:
-            logger.warning(
-                f"{self}: the server takes one result per delegated call; dropping the intermediate "
-                f"result for {frame.function_name}"
-            )
-            return
-        await self._answer_call(frame.tool_call_id, _result_text(frame.result))
+    async def _on_context_sync_send_function_call_result(
+        self,
+        context_sync: RealtimeContextSync,
+        tool_call_id: str,
+        result: str,
+        is_final: bool,
+        run_llm: bool,
+    ):
+        """Give the Responses backend a function call's result, as the context sync asks."""
+        await self._answer_call(tool_call_id, result)
+
+    async def _on_context_sync_cancel_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+    ):
+        """Answer a cancelled call with ``"CANCELLED"``, as the context sync asks."""
+        await self._answer_call(tool_call_id, "CANCELLED")
 
     async def _answer_call(self, call_id: str, text: str):
         """Give the Responses backend a function call's result.
@@ -1245,7 +1271,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         """The handshake that opens a session for the current context and settings."""
         s = self._settings
         params = await self.get_llm_adapter().get_llm_invocation_params(
-            self._context or LLMContext(),
+            self._context_sync.current_context or LLMContext(),
             system_instruction=assert_given(s.system_instruction),
         )
         tools = params["tools"]
@@ -1440,6 +1466,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         """Make an open session the service's, and send what waited for it."""
         self._websocket = websocket
         self._session_handshake = handshake
+        # The handshake's preseeded history set the conversation up.
+        self._context_sync.conversation_set_up()
         self._session_opened_at = time.monotonic()
         # The whole history is preseeded. The delegation backend answers only a
         # user turn that is new in the session, so a preseeded last user turn
@@ -1523,6 +1551,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
 
     def _reset_session_state(self):
         """Forget what only the session that ended knew."""
+        self._context_sync.session_ended()
         self._session_handshake = None
         self._user_turn_open = False
         self._reply_on_transcript = False
@@ -1672,7 +1701,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._response_requested = False
         self._response_id = event.response.id
         # The reply takes in everything appended before it.
-        self._messages_awaiting_response = False
+        self._context_sync.response_started()
         if self._cancel_next_response:
             # The reply an interruption cancelled before it started. The cancel
             # may have reached the server before the reply did, so it goes again.
