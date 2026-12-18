@@ -209,10 +209,6 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
     # Fields applied to results as they arrive, so no connection change is needed.
     _LOCAL_FIELDS = {"min_confidence"}
     _MULTILINGUAL_MODEL = "flux-general-multi"
-    # How long to wait for Flux to confirm a new connection. An endpoint that
-    # rejects a connection parameter sends neither a Connected message nor an
-    # error, so the wait needs a bound.
-    _CONNECTION_TIMEOUT = 10.0
     # Flux error codes whose cause a retry cannot clear. Rejected credentials
     # don't appear here: those fail the HTTP handshake and are classified from
     # its status code, never reaching a Flux error message. Anything not listed
@@ -241,6 +237,7 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         vad_force_turn_endpoint: bool = False,
         watchdog_min_timeout: float = 0.5,
         enable_eager_end_of_turn: bool = False,
+        connection_timeout: float = 10.0,
         settings: Settings,
         ttfs_p99_latency: float | None = DEEPGRAM_FLUX_TTFS_P99,
         **kwargs,
@@ -271,6 +268,8 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                 the ones Flux withdraws. Turning it on sets
                 ``eager_eot_threshold`` to ``_DEFAULT_EAGER_EOT_THRESHOLD`` when the settings leave it
                 unset, since Flux reports no prediction without it.
+            connection_timeout: Seconds to wait for a new connection to be
+                confirmed before treating it as failed. Defaults to 10.0.
             settings: Fully resolved settings instance (built by concrete subclass).
             ttfs_p99_latency: P99 latency from speech end to final transcript in
                 seconds. Only reported with ``vad_force_turn_endpoint=True``.
@@ -293,6 +292,10 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
             ttfs_p99_latency=ttfs_p99_latency,
             **kwargs,
         )
+
+        # An endpoint that rejects a connection parameter sends neither a
+        # Connected message nor an error, so the wait for one needs a bound.
+        self._connection_timeout = connection_timeout
 
         # Flux reports no prediction unless a threshold asks for one, so an
         # unconfigured threshold would leave the feature silently inert.
@@ -442,15 +445,15 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
 
         Raises:
             FluxConnectionNotConfirmedError: If no confirmation arrives within
-                ``_CONNECTION_TIMEOUT``.
+                ``connection_timeout``.
         """
         try:
             await asyncio.wait_for(
-                self._connection_established_event.wait(), timeout=self._CONNECTION_TIMEOUT
+                self._connection_established_event.wait(), timeout=self._connection_timeout
             )
         except TimeoutError:
             raise FluxConnectionNotConfirmedError(
-                f"Flux did not confirm the connection within {self._CONNECTION_TIMEOUT}s; "
+                f"Flux did not confirm the connection within {self._connection_timeout}s; "
                 "the endpoint may not accept the current connection settings"
             ) from None
 

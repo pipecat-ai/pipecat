@@ -7,11 +7,13 @@
 import argparse
 import dataclasses
 import json
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from pipecat.runner.run import _run_sip
+from pipecat.runner.run import main
 from pipecat.runner.sip import (
     SIPClientConfig,
     cleanup,
@@ -429,8 +431,19 @@ class TestParseJitterBuffer(unittest.TestCase):
                 parse_jitter_buffer(spec)
 
 
-class TestRunSip(unittest.IsolatedAsyncioTestCase):
-    """_run_sip: env parsing and the cleanup-in-finally contract."""
+class TestRunSip(unittest.TestCase):
+    """The runner's direct SIP mode: env parsing and the cleanup-in-finally contract."""
+
+    def setUp(self):
+        self.configure_mock = AsyncMock(return_value=PROVISIONED_CONFIG)
+        self.cleanup_mock = AsyncMock()
+
+    def _bot_module(self, bot: AsyncMock, file_storage=None) -> types.ModuleType:
+        module = types.ModuleType("bot")
+        module.bot = bot  # type: ignore[attr-defined]
+        if file_storage is not None:
+            module.create_file_storage = lambda: file_storage  # type: ignore[attr-defined]
+        return module
 
     def _session_cm(self):
         # aiohttp.ClientSession() used as an async context manager.
@@ -439,59 +452,52 @@ class TestRunSip(unittest.IsolatedAsyncioTestCase):
         cm.__aexit__ = AsyncMock(return_value=False)
         return cm
 
-    def _patches(self, env, bot):
-        return (
+    def _run_sip(self, env, bot, *, runner_body=None, file_storage=None):
+        """Run the runner's ``main()`` with ``-t sip -d``."""
+        argv = ["bot.py", "-t", "sip", "-d"]
+        if runner_body:
+            argv += ["--runner-body", runner_body]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.dict(sys.modules, {"__main__": self._bot_module(bot, file_storage)}),
             patch.dict("os.environ", env, clear=True),
             patch("pipecat.runner.run.aiohttp.ClientSession", return_value=self._session_cm()),
-            patch("pipecat.runner.sip.configure", AsyncMock(return_value=PROVISIONED_CONFIG)),
-            patch("pipecat.runner.sip.cleanup", AsyncMock()),
-            patch("pipecat.runner.run._get_bot_module", return_value=bot),
-        )
+            patch("pipecat.runner.sip.configure", self.configure_mock),
+            patch("pipecat.runner.sip.cleanup", self.cleanup_mock),
+            patch("pipecat.runner.run.logger", MagicMock()),
+            patch("pipecat.runner.run.RUNNER_FILE_STORAGE", None),
+        ):
+            main()
 
-    async def test_non_integer_reg_interval_exits(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock()
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches(
-            {"SIP_REG_INTERVAL": "not-an-int"}, bot
-        )
-        with env_patch, session_patch, configure_patch, cleanup_patch as cleanup_mock, bot_patch:
-            with self.assertRaises(SystemExit):
-                await _run_sip(argparse.Namespace(runner_body=None))
+    def test_non_integer_reg_interval_exits(self):
+        bot = AsyncMock()
+        with self.assertRaises(SystemExit):
+            self._run_sip({"SIP_REG_INTERVAL": "not-an-int"}, bot)
 
-        bot.bot.assert_not_awaited()
-        cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
+        bot.assert_not_awaited()
+        self.cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
 
-    async def test_malformed_jitter_buffer_exits(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock()
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches(
-            {"SIP_JITTER_BUFFER": "fixed:60-40"}, bot
-        )
-        with env_patch, session_patch, configure_patch, cleanup_patch as cleanup_mock, bot_patch:
-            with self.assertRaises(SystemExit):
-                await _run_sip(argparse.Namespace(runner_body=None))
+    def test_malformed_jitter_buffer_exits(self):
+        bot = AsyncMock()
+        with self.assertRaises(SystemExit):
+            self._run_sip({"SIP_JITTER_BUFFER": "fixed:60-40"}, bot)
 
-        bot.bot.assert_not_awaited()
-        cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
+        bot.assert_not_awaited()
+        self.cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
 
-    async def test_cleanup_runs_when_bot_raises(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock(side_effect=RuntimeError("bot boom"))
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches(
-            {
-                "SIP_REG_INTERVAL": "900",
-                "SIP_RTP_TIMEOUT": "45",
-                "SIP_NET_INTERFACE": "127.0.0.1",
-                "SIP_JITTER_BUFFER": "adaptive:20-100",
-            },
-            bot,
-        )
-        with env_patch, session_patch, configure_patch, cleanup_patch as cleanup_mock, bot_patch:
-            with self.assertRaises(RuntimeError):
-                await _run_sip(argparse.Namespace(runner_body=None))
+    def test_cleanup_runs_when_bot_raises(self):
+        bot = AsyncMock(side_effect=RuntimeError("bot boom"))
+        env = {
+            "SIP_REG_INTERVAL": "900",
+            "SIP_RTP_TIMEOUT": "45",
+            "SIP_NET_INTERFACE": "127.0.0.1",
+            "SIP_JITTER_BUFFER": "adaptive:20-100",
+        }
+        with self.assertRaises(RuntimeError):
+            self._run_sip(env, bot)
 
-        cleanup_mock.assert_awaited_once()  # cleanup runs in finally even on bot error
-        runner_args = bot.bot.await_args.args[0]
+        self.cleanup_mock.assert_awaited_once()  # cleanup runs in finally even on bot error
+        runner_args = bot.await_args.args[0]
         self.assertEqual(runner_args.reg_interval, 900)
         self.assertEqual(runner_args.rtp_timeout, 45)
         self.assertEqual(runner_args.net_interface, "127.0.0.1")
@@ -499,28 +505,21 @@ class TestRunSip(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner_args.jitter_buffer_ms, (20, 100))
         self.assertTrue(runner_args.handle_sigint)
 
-    async def test_runner_body_file_reaches_configure_and_the_bot(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock()
+    def test_runner_body_file_reaches_configure_and_the_bot(self):
+        bot = AsyncMock()
         body = {"sip_client": BODY_CLIENT, "dialout": {"to": "sip:callee@example.com"}}
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             json.dump(body, f)
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches({}, bot)
-        with env_patch, session_patch, configure_patch as configure_mock, cleanup_patch, bot_patch:
-            await _run_sip(argparse.Namespace(runner_body=f.name))
+        self._run_sip({}, bot, runner_body=f.name)
 
-        self.assertEqual(configure_mock.await_args.kwargs["body"], body)
-        runner_args = bot.bot.await_args.args[0]
+        self.assertEqual(self.configure_mock.await_args.kwargs["body"], body)
+        runner_args = bot.await_args.args[0]
         self.assertEqual(runner_args.body, body)
         self.assertIsNotNone(runner_args.session_id)
 
-    async def test_upload_storage_reaches_the_bot(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock()
+    def test_upload_storage_reaches_the_bot(self):
+        bot = AsyncMock()
         storage = MagicMock()
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches({}, bot)
-        with env_patch, session_patch, configure_patch, cleanup_patch, bot_patch:
-            with patch("pipecat.runner.run.RUNNER_FILE_STORAGE", storage):
-                await _run_sip(argparse.Namespace(runner_body=None))
+        self._run_sip({}, bot, file_storage=storage)
 
-        self.assertIs(bot.bot.await_args.args[0].file_storage, storage)
+        self.assertIs(bot.await_args.args[0].file_storage, storage)

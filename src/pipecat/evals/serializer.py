@@ -237,7 +237,7 @@ class EvalSerializer(FrameSerializer):
             ]
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserialize an inbound JSON RTVI message into a frame.
 
         Args:
@@ -246,39 +246,39 @@ class EvalSerializer(FrameSerializer):
         Returns:
             An ``LLMMessagesUpdateFrame`` for the eval-context control message, an
             ``InputTransportMessageFrame`` wrapping any other RTVI message, or
-            ``None`` if the payload is not a valid RTVI message.
+            an empty list if the payload is not a valid RTVI message.
         """
         try:
             message = json.loads(data)
         except (json.JSONDecodeError, TypeError) as e:
             logger.warning(f"EvalSerializer: dropping non-JSON message: {e}")
-            return None
+            return []
 
         if not isinstance(message, dict) or message.get("label") != RTVI.MESSAGE_LABEL:
             logger.warning(f"EvalSerializer: ignoring non-RTVI message: {message!r}")
-            return None
+            return []
 
         # The transport already applied the connection's flags: from this
         # message when it was built, or from the URL when it is the server.
         if parse_eval_connect(message) is not None:
-            return None
+            return []
 
         context = self._maybe_context_frame(message)
         if context is not None:
-            return context
+            return [context]
 
         configure = self._maybe_configure_frame(message)
         if configure is not None:
-            return configure
+            return [configure]
 
         cancel = self._maybe_cancel_frame(message)
         if cancel is not None:
-            return cancel
+            return [cancel]
 
         if self._maybe_store_image(message):
-            return None
+            return []
 
-        return InputTransportMessageFrame(message=message)
+        return [InputTransportMessageFrame(message=message)]
 
     def _maybe_context_frame(self, message: dict) -> Frame | None:
         """Return an ``LLMMessagesUpdateFrame`` for the eval-context message, else None."""
@@ -376,7 +376,7 @@ class EvalClientSerializer(RTVIClientSerializer):
         # EVAL_STT_SAMPLE_RATE for the pipeline's VAD/STT.
         self._resampler = None
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserialize an RTVI server message: the bot's audio as audio, any other raw.
 
         Args:
@@ -384,8 +384,8 @@ class EvalClientSerializer(RTVIClientSerializer):
 
         Returns:
             An ``InputAudioRawFrame`` for the bot's audio, the bot's message as an
-            ``InputTransportMessageFrame`` otherwise, or ``None`` if it is not an
-            RTVI message.
+            ``InputTransportMessageFrame`` otherwise, or an empty list if it is
+            not an RTVI message.
         """
         try:
             message = json.loads(data)
@@ -403,7 +403,7 @@ class EvalClientSerializer(RTVIClientSerializer):
             if sample_rate and sample_rate != EVAL_STT_SAMPLE_RATE and audio:
                 audio = await self._resample(audio, sample_rate)
                 sample_rate = EVAL_STT_SAMPLE_RATE
-            return InputAudioRawFrame(audio=audio, sample_rate=sample_rate, num_channels=1)
+            return [InputAudioRawFrame(audio=audio, sample_rate=sample_rate, num_channels=1)]
 
         return await super().deserialize(data)
 

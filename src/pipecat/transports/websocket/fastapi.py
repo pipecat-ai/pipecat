@@ -388,17 +388,15 @@ class FastAPIWebsocketInputTransport(BaseInputTransport):
                 if not self._params.serializer:
                     continue
 
-                frame = await self._params.serializer.deserialize(message)
-
-                if not frame:
-                    continue
-
-                if isinstance(frame, InputAudioRawFrame):
-                    await self.push_audio_frame(frame)
-                elif isinstance(frame, InputTransportMessageFrame):
-                    await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-                else:
-                    await self.push_frame(frame)
+                for frame in await self._params.serializer.deserialize(message):
+                    if isinstance(frame, InputAudioRawFrame):
+                        await self.push_audio_frame(frame)
+                    elif isinstance(frame, InputTransportMessageFrame):
+                        await self.broadcast_frame(
+                            InputTransportMessageFrame, message=frame.message
+                        )
+                    else:
+                        await self.push_frame(frame)
         except Exception as e:
             logger.error(f"{self} exception receiving data: {e.__class__.__name__} ({e})")
 
@@ -620,6 +618,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
     async def _write_audio_sleep(self):
         """Simulate audio playback timing with appropriate delays."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)
@@ -699,6 +699,11 @@ class FastAPIWebsocketTransport(BaseTransport):
         self._register_event_handler("on_client_connected")
         self._register_event_handler("on_client_disconnected")
         self._register_event_handler("on_session_timeout")
+
+    @property
+    def serializer(self) -> FrameSerializer | None:
+        """The frame serializer the transport encodes and decodes messages with."""
+        return self._params.serializer
 
     def input(self) -> FastAPIWebsocketInputTransport:
         """Get the input transport processor.
