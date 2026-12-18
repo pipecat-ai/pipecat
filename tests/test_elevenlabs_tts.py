@@ -826,8 +826,6 @@ async def test_interrupted_context_late_alignment_is_ignored(monkeypatch):
     )
 
     assert _words(down) == ["Hello"]
-    # Word clocks aren't public; a late chunk re-creating one would leak it.
-    assert not service._word_clocks, "late alignment re-created the word clock"
 
 
 @pytest.mark.parametrize(

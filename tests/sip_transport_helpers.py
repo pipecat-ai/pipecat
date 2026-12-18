@@ -11,18 +11,21 @@ where :mod:`pipecat.transports.sip.connection` imports them. It records what
 the connection asks of the stack, and its calls (``FakeCall``) fire the stack's
 events on the event loop, as the binding does. ``SIPCall`` runs a
 ``SIPTransport`` on it in a pipeline, recording the frames the transport pushes,
-the audio and video it writes, and the events it emits.
+the audio and video it writes, and the events it emits. ``TransportClock``
+keeps the transport module's sleeps and timers on virtual time.
 """
 
 import asyncio
 import contextlib
 import itertools
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import patch
 
 from baresip import (
     Account,
+    AudioBridged,
     AudioInfo,
     AudioNotActive,
     AudioWarning,
@@ -95,7 +98,10 @@ class FakeAudio:
     """A call's audio taps: received PCM to read, written PCM, and stream info.
 
     ``accepts`` holds how many bytes the next writes take; a write takes all of
-    its bytes once the list is empty.
+    its bytes once the list is empty. With ``tx_holds_writes`` the bytes written
+    stay in ``tx_buffered``, as if the transmit clock had stopped. While the
+    call is ``bridged`` to another, reads return nothing and writes and flushes
+    are refused, as the binding does; ``bridged_writes`` counts the refused writes.
     """
 
     active: bool = True
@@ -103,6 +109,9 @@ class FakeAudio:
     tx_sample_rate: int = 8000
     tx_channels: int = 1
     tx_buffered: int = 0
+    tx_holds_writes: bool = False
+    bridged: bool = False
+    bridged_writes: int = 0
     rx_sample_rate: int = 8000
     rx_channels: int = 1
     accepts: list[int] = field(default_factory=list)
@@ -142,19 +151,28 @@ class FakeAudio:
         if self.read_error:
             raise self.read_error
         self.reads.append(max_bytes)
+        if self.bridged:
+            return b""
         pcm = bytes(self.received[:max_bytes])
         del self.received[:max_bytes]
         return pcm
 
     def write(self, pcm: bytes) -> int:
         self.check_active()
+        if self.bridged:
+            self.bridged_writes += 1
+            raise AudioBridged("the call's audio is bridged to another call")
         accepted = self.accepts.pop(0) if self.accepts else len(pcm)
         if accepted:
             self.writes.append(bytes(pcm[:accepted]))
+        if self.tx_holds_writes:
+            self.tx_buffered += accepted
         return accepted
 
     def flush_tx(self):
         self.check_active()
+        if self.bridged:
+            raise AudioBridged("the call's audio is bridged to another call")
         self.flushes += 1
 
     def check_active(self):
@@ -219,10 +237,12 @@ class FakeCall:
         self.final_stats = None
         self.close_cause = None
         self.media_encrypted = False
+        self.bridged_with: FakeCall | None = None
         self.audio = FakeAudio()
         self.video = FakeVideo()
         self.requests: list[Request] = []
         self.failures = Failures()
+        self.actions: dict[str, Callable[[], Awaitable[None]]] = {}
         self.listeners: list[Callable] = []
         self.dtmf_listeners: list[Callable] = []
         self.info_listeners: list[Callable] = []
@@ -241,6 +261,10 @@ class FakeCall:
         """Raise ``error`` from the connection's next ``name`` request."""
         self.failures.fail_next(name, error)
 
+    def on_request(self, name: str, action: Callable[[], Awaitable[None]]):
+        """Run ``action`` while each of the connection's ``name`` requests is in progress."""
+        self.actions[name] = action
+
     # Stack events.
 
     def fire(self, event: Event, text: str | None = None):
@@ -255,8 +279,9 @@ class FakeCall:
         self.fire(Event.CALL_RTPESTAB, "audio")
 
     def close(self, reason: str = "hangup", cause=None):
-        """Close the call with ``reason`` and the binding's ``CloseCause``."""
+        """Close the call with ``reason`` and the binding's ``CloseCause``, ending its bridge."""
         self.close_cause = cause
+        self.join(None)
         self.fire(Event.CALL_CLOSED, reason)
 
     def establish(self):
@@ -309,45 +334,70 @@ class FakeCall:
         self.warning_listeners.remove(listener)
 
     async def wait_established(self, *args, **kwargs):
-        self.record("wait_established", args, kwargs)
+        await self.request("wait_established", args, kwargs)
         await asyncio.shield(self.establishment())
 
     async def hangup(self, *args, **kwargs):
-        self.record("hangup", args, kwargs)
+        await self.request("hangup", args, kwargs)
         # Hanging up a call that is still ringing ends its establishment.
         if not self.establishment().done():
             self.refuse(CallFailed("hangup"))
 
     async def answer(self, *args, **kwargs):
-        self.record("answer", args, kwargs)
+        await self.request("answer", args, kwargs)
 
     async def reject(self, *args, **kwargs):
-        self.record("reject", args, kwargs)
+        await self.request("reject", args, kwargs)
 
     async def set_hangup_headers(self, *args, **kwargs):
-        self.record("set_hangup_headers", args, kwargs)
+        await self.request("set_hangup_headers", args, kwargs)
 
     async def send_dtmf(self, *args, **kwargs):
-        self.record("send_dtmf", args, kwargs)
+        await self.request("send_dtmf", args, kwargs)
 
     async def hold(self, *args, **kwargs):
-        self.record("hold", args, kwargs)
+        await self.request("hold", args, kwargs)
 
     async def resume(self, *args, **kwargs):
-        self.record("resume", args, kwargs)
+        await self.request("resume", args, kwargs)
 
     async def transfer(self, *args, **kwargs):
-        self.record("transfer", args, kwargs)
+        await self.request("transfer", args, kwargs)
 
     async def attended_transfer(self, *args, **kwargs):
-        self.record("attended_transfer", args, kwargs)
+        await self.request("attended_transfer", args, kwargs)
 
     async def set_video_direction(self, *args, **kwargs):
-        self.record("set_video_direction", args, kwargs)
+        await self.request("set_video_direction", args, kwargs)
 
-    def record(self, name: str, args: tuple, kwargs: dict):
-        """Record a request, then raise the error queued for it, if any."""
+    async def bridge(self, other: "FakeCall"):
+        await self.request("bridge", (other,), {})
+        self.join(other)
+
+    async def unbridge(self):
+        await self.request("unbridge", (), {})
+        self.join(None)
+
+    async def reject_transfer(self, *args, **kwargs):
+        await self.request("reject_transfer", args, kwargs)
+
+    def join(self, other: "FakeCall | None"):
+        """Bridge this call with ``other``, or end its bridge when None."""
+        for call in (self.bridged_with, other):
+            if call is not None:
+                call.bridged_with = None
+                call.audio.bridged = False
+        self.bridged_with = other
+        self.audio.bridged = other is not None
+        if other is not None:
+            other.bridged_with = self
+            other.audio.bridged = True
+
+    async def request(self, name: str, args: tuple, kwargs: dict):
+        """Record a request, run its action, then raise the error queued for it, if any."""
         self.requests.append(Request(name, args, kwargs))
+        if name in self.actions:
+            await self.actions[name]()
         self.failures.check(name)
 
     def establishment(self) -> asyncio.Future:
@@ -394,8 +444,10 @@ class FakeUserAgent:
     async def unregister(self, timeout: float):
         await self.baresip.unregister(self)
 
-    async def dial(self, uri: str, headers: dict | None = None, video: bool | str = False):
-        return self.baresip.dial(uri, headers=headers, video=video)
+    async def dial(
+        self, uri: str, headers: dict | None = None, video: bool | str = False, **kwargs
+    ):
+        return self.baresip.dial(uri, headers=headers, video=video, **kwargs)
 
 
 class FakeBaresip:
@@ -630,14 +682,16 @@ class SIPCall:
         """Wait until the transport has handled every call event fired so far.
 
         A SIP INFO marker travels through the same events as the rest, so it
-        needs a call that is still active; without one, only the pipeline is
-        flushed.
+        needs the transport's call to be active; without one, only the pipeline
+        is flushed. A pipeline that has finished is not flushed.
         """
         if self.connection.has_active_call:
             marker = f"settle-{next(self.markers)}"
-            self.call.send_info(SETTLE_CONTENT_TYPE, marker.encode())
+            (call,) = [c for c in self.baresip.calls if c.session_id == self.connection.session_id]
+            call.send_info(SETTLE_CONTENT_TYPE, marker.encode())
             await wait_until(lambda: marker in self.settled, "the call events to be handled")
-        await self.send()
+        if not (self.run_task and self.run_task.done()):
+            await self.send()
 
     async def send(self, *frames: Frame):
         """Queue frames and wait until the pipeline has processed them."""
@@ -681,3 +735,117 @@ class SIPCall:
             if not self.run_task.done():
                 await self.worker.cancel()
             await self.run_task
+
+
+@dataclass
+class ClockTimer:
+    """A sleep or a ``call_later()`` timer waiting for a ``TransportClock`` to reach it."""
+
+    kind: str
+    delay: float
+    deadline: float
+    action: Callable[[], Any]
+    done: bool = False
+
+    def cancel(self):
+        """Drop the timer, as ``asyncio.TimerHandle.cancel()`` does."""
+        self.done = True
+
+
+class TransportClock:
+    """Virtual time for the SIP transport module.
+
+    Patched in as the module's ``asyncio``: its sleeps, and the ``call_later()``
+    timers of the running loop it hands out, wait for this clock. Time moves
+    only through ``advance()``, ``run_until()`` and ``run_for()``.
+    """
+
+    def __init__(self):
+        self.now = 0.0
+        self.timers: list[ClockTimer] = []
+
+    def pending(self, kind: str | None = None) -> list[ClockTimer]:
+        """The sleeps (``"sleep"``) and timers (``"timer"``) still waiting."""
+        return [t for t in self.timers if not t.done and (kind is None or t.kind == kind)]
+
+    async def sleep(self, delay: float, result=None):
+        if delay <= 0:
+            await asyncio.sleep(0)
+            return result
+        woken = asyncio.get_running_loop().create_future()
+        timer = self.schedule("sleep", delay, lambda: woken.done() or woken.set_result(None))
+        try:
+            await woken
+        finally:
+            timer.cancel()
+        return result
+
+    def call_later(self, delay: float, callback: Callable, *args) -> ClockTimer:
+        return self.schedule("timer", delay, lambda: callback(*args))
+
+    def schedule(self, kind: str, delay: float, action: Callable[[], Any]) -> ClockTimer:
+        timer = ClockTimer(kind, delay, self.now + delay, action)
+        self.timers.append(timer)
+        return timer
+
+    def advance(self, seconds: float):
+        """Move the clock on, running the sleeps and timers due by then."""
+        self.now += seconds
+        for timer in sorted(self.pending(), key=lambda t: t.deadline):
+            if not timer.done and timer.deadline <= self.now:
+                timer.done = True
+                timer.action()
+        self.timers = self.pending()
+
+    async def run_until(self, predicate: Callable[[], Any], what: str):
+        """Move from sleep to sleep until ``predicate`` holds."""
+        try:
+            async with asyncio.timeout(WAIT_TIMEOUT_SECS):
+                while not predicate():
+                    sleeps = self.pending("sleep")
+                    if sleeps:
+                        self.advance(min(t.deadline for t in sleeps) - self.now)
+                    await asyncio.sleep(0.001)
+        except TimeoutError:
+            raise AssertionError(f"timed out waiting for {what}") from None
+
+    async def run_for(self, seconds: float):
+        """Move from sleep to sleep for ``seconds``."""
+        until = self.now + seconds
+        await self.run_until(lambda: self.now >= until, f"{seconds} s to pass")
+
+    @contextlib.contextmanager
+    def patching(self) -> Iterator["TransportClock"]:
+        """Make the SIP transport module keep time on this clock."""
+        with patch("pipecat.transports.sip.transport.asyncio", ClockAsyncio(self)):
+            yield self
+
+
+class ClockLoop:
+    """The running loop, with its ``call_later()`` timers kept by a ``TransportClock``."""
+
+    def __init__(self, clock: TransportClock, loop: asyncio.AbstractEventLoop):
+        self.clock = clock
+        self.loop = loop
+
+    def __getattr__(self, name: str):
+        return getattr(self.loop, name)
+
+    def call_later(self, delay: float, callback: Callable, *args) -> ClockTimer:
+        return self.clock.call_later(delay, callback, *args)
+
+
+class ClockAsyncio:
+    """The SIP transport module's ``asyncio``, keeping time on a ``TransportClock``."""
+
+    def __init__(self, clock: TransportClock):
+        self.clock = clock
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+    async def sleep(self, delay: float, result=None):
+        return await self.clock.sleep(delay, result)
+
+    def get_running_loop(self) -> ClockLoop:
+        return ClockLoop(self.clock, asyncio.get_running_loop())

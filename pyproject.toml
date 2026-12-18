@@ -160,7 +160,7 @@ sarvam = [ "sarvamai==0.1.28" ]
 sentry = [ "sentry-sdk>=2.28.0,<4" ]
 silero = []
 simli = [ "simli-ai~=2.1.0"]
-sip = [ "baresip-python>=0.7.1,<0.8", "opencv-python-headless>=4.11.0.86,<5" ]
+sip = [ "baresip-python>=0.8.1,<0.9", "opencv-python-headless>=4.11.0.86,<5" ]
 smallest = []
 soniox = []
 soundfile = []
@@ -236,7 +236,7 @@ where = ["src"]
 "pipecat.cli" = [
     "templates/**/*",
     "templates/**/.gitignore",
-    # Agent-readiness files written by `pipecat init` (AGENTS.md, GETTING_STARTED.md).
+    # Agent-readiness files written by `pipecat init` (AGENTS.md).
     "agent_templates/**/*",
 ]
 

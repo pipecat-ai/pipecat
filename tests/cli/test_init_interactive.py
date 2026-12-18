@@ -4,13 +4,12 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for the interactive scaffold path of `pipecat init` (the wizard).
+"""Tests for the interactive path of `pipecat init` (the wizard).
 
-When the developer chooses "Scaffold a runnable bot now", init runs the interactive
-questionary wizard (`ask_project_questions`) and the real `scaffold_interactive` +
-`ProjectGenerator`, in-place. These stub only the wizard and the build-method prompt,
-and give init in-memory streams that report themselves as a terminal, exercising that
-path end to end.
+Interactive init runs the questionary wizard (`ask_project_questions`) and the real
+`scaffold_interactive` + `ProjectGenerator`, in place. These stub only the wizard's
+questions and give init in-memory streams that report themselves as a terminal,
+exercising that path end to end.
 """
 
 import io
@@ -59,34 +58,22 @@ def _config(name="demo-bot"):
     )
 
 
-def _force_scaffold_choice(monkeypatch):
-    """Make the build-method prompt return 'scaffold'."""
-    import questionary
-
-    class _Q:
-        def ask(self):
-            return "scaffold"
-
-    monkeypatch.setattr(questionary, "select", lambda *a, **k: _Q())
-
-
-def test_interactive_scaffold_in_place_uses_derived_name(tmp_path, monkeypatch):
-    # The build-method prompt returns "scaffold", so init runs the wizard in-place,
-    # deriving the wizard's default name from the directory (no <name> subfolder).
+def test_interactive_scaffold_in_place_names_project_after_dir(tmp_path, monkeypatch):
+    # Init runs the wizard in place, naming the project after the directory it scaffolds
+    # into (no <name> subfolder).
     captured = {}
 
-    def fake_questions(default_name=None):
-        captured["default_name"] = default_name
-        return _config(name=default_name or "demo-bot")
+    def fake_questions(project_name):
+        captured["project_name"] = project_name
+        return _config(name=project_name)
 
     monkeypatch.setattr(scaffold_mod, "ask_project_questions", fake_questions)
-    _force_scaffold_choice(monkeypatch)
 
     target = tmp_path / "my-bot"
     code, output = _invoke_in_terminal(monkeypatch, ["init", str(target)])
     assert code == 0, output
-    assert captured["default_name"] == "my-bot"
+    assert captured["project_name"] == "my-bot"
     assert (target / "server" / "bot.py").exists()
     assert not (target / "my-bot").exists()
-    # init initializes for agent-led dev before scaffolding.
+    # The scaffolded project is set up for coding agents.
     assert (target / "AGENTS.md").exists()

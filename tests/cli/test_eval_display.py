@@ -6,6 +6,8 @@
 
 """Tests for how `pipecat eval` renders a run's outcome."""
 
+import contextlib
+import io
 import re
 import tempfile
 import time
@@ -14,10 +16,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from rich.console import Console
+import typer
+from rich.console import Console, ConsoleRenderable
 from typer.testing import CliRunner
 
-from pipecat.cli.commands.eval import _EvalDashboard, eval_app
+from pipecat.cli.commands.eval import eval_app
 from pipecat.evals.results import (
     EvalScriptResult,
     EvalScriptTurnResult,
@@ -132,6 +135,56 @@ def _invoke_suite(runs: list[EvalRun]):
             runs_dir=Path(tmp), record=False, concurrency=1
         )
         return CliRunner().invoke(eval_app, ["suite", "manifest.yaml"])
+
+
+class _Terminal(io.StringIO):
+    """Standard output that reports itself as a terminal, so the suite shows its dashboard."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def _dashboard(runs: list[EvalRun]) -> ConsoleRenderable:
+    """The live dashboard ``pipecat eval suite`` shows on a terminal for ``runs``.
+
+    Every run is in the state the test left it in; the dashboard reads them as
+    it renders, so a test can change a run between two renders.
+    """
+    shown: list[ConsoleRenderable] = []
+
+    class _Live:
+        def __init__(self, renderable, **kwargs):
+            shown.append(renderable)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return None
+
+    class _Suite:
+        def __init__(self, manifest):
+            self.runs = runs
+
+        def filter(self, **kwargs):
+            return runs
+
+        async def run(self, *args, **kwargs):
+            pass
+
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch("pipecat.cli.commands.eval.EvalManifest") as manifest,
+        patch("pipecat.cli.commands.eval.EvalSuite", _Suite),
+        patch("pipecat.cli.commands.eval.Live", _Live),
+        contextlib.redirect_stdout(_Terminal()),
+    ):
+        manifest.load.return_value = SimpleNamespace(
+            runs_dir=Path(tmp), record=False, concurrency=1
+        )
+        typer.main.get_command(eval_app).main(["suite", "manifest.yaml"], standalone_mode=False)
+    [dashboard] = shown
+    return dashboard
 
 
 def _scenario(tmp: str, text: str = _SCRIPT, name: str = "s.yaml") -> Path:
@@ -403,10 +456,12 @@ class TestDurations(unittest.TestCase):
             (124400, "2m 04s"),
         ):
             with self.subTest(duration_ms=duration_ms):
-                run = _simulation_run(True, attempt=1, attempts=1)
-                run.duration_ms = duration_ms
+                # A repeated row, whose clock is its two attempts' durations together.
+                runs = [_simulation_run(True, attempt=n, attempts=2) for n in (1, 2)]
+                for run in runs:
+                    run.duration_ms = duration_ms // 2
                 console = Console(width=120, height=24, record=True, force_terminal=False)
-                console.print(_EvalDashboard([run], 0.0, grouped=True))
+                console.print(_dashboard(runs))
                 text = console.export_text()
                 self.assertIn(shown, text)
                 self.assertNotIn("60.0s", text)
@@ -421,7 +476,7 @@ class TestDashboard(unittest.TestCase):
             run.scenario = f"scenario_{i}"
             run.duration_ms = 1234
         console = Console(width=100, height=24, record=True, force_terminal=False)
-        console.print(_EvalDashboard(runs, 0.0))
+        console.print(_dashboard(runs))
         lines = console.export_text().rstrip("\n").splitlines()
         self.assertEqual(len([line for line in lines if "scenario_" in line]), 3)
         self.assertIn("1234ms", lines[0])
@@ -438,7 +493,7 @@ class TestDashboard(unittest.TestCase):
             runs.append(run)
         runs[21].status = "running"
         console = Console(width=100, height=12, record=True, force_terminal=False)
-        console.print(_EvalDashboard(runs, 0.0))
+        console.print(_dashboard(runs))
         lines = console.export_text().rstrip("\n").splitlines()
         self.assertLessEqual(len(lines), 12)
         self.assertIn("↑", lines[0])
@@ -450,7 +505,7 @@ class TestDashboardSpinner(unittest.TestCase):
     """A running row's spinner advances from frame to frame."""
 
     @staticmethod
-    def _status_glyph(dashboard: _EvalDashboard, at: float) -> str:
+    def _status_glyph(dashboard: ConsoleRenderable, at: float) -> str:
         console = Console(
             width=100, height=24, record=True, force_terminal=False, get_time=lambda: at
         )
@@ -461,12 +516,14 @@ class TestDashboardSpinner(unittest.TestCase):
     def test_the_spinner_animates_across_frames(self):
         for grouped in (False, True):
             with self.subTest(grouped=grouped):
-                runs = [_simulation_run(True, attempt=1, attempts=1) for _ in range(2)]
+                # Repeated runs make the suite show a row per (bot, scenario).
+                attempts = 2 if grouped else 1
+                runs = [_simulation_run(True, attempt=1, attempts=attempts) for _ in range(2)]
                 for i, run in enumerate(runs):
                     run.scenario = f"scenario_{i}"
                 runs[1].status = "running"
                 runs[1].result = None
-                dashboard = _EvalDashboard(runs, 0.0, grouped=grouped)
+                dashboard = _dashboard(runs)
                 first = self._status_glyph(dashboard, 0.0)
                 later = self._status_glyph(dashboard, 0.3)
                 self.assertNotEqual(first, later)
@@ -480,7 +537,7 @@ class TestDashboardSpinner(unittest.TestCase):
         pending.result = None
         for run in (stopping, pending):
             run.scenario = "scenario_1"
-        dashboard = _EvalDashboard([stopping, pending], 0.0, grouped=True)
+        dashboard = _dashboard([stopping, pending])
         self.assertEqual(self._status_glyph(dashboard, 0.0), "·")
         stopping.stopping = True
         first = self._status_glyph(dashboard, 0.0)
@@ -497,7 +554,7 @@ class TestGroupedDashboard(unittest.TestCase):
         runs: list[EvalRun], *, width: int = 120, height: int = 24, styles: bool = False
     ) -> str:
         console = Console(width=width, height=height, record=True, force_terminal=styles)
-        console.print(_EvalDashboard(runs, 0.0, grouped=True))
+        console.print(_dashboard(runs))
         return console.export_text(styles=styles)
 
     def test_a_row_still_running_shows_what_is_left_and_its_rate_so_far(self):
@@ -611,9 +668,12 @@ class TestGroupedDashboard(unittest.TestCase):
 
     def test_a_row_that_ran_once_shows_its_duration(self):
         run = _simulation_run(True, attempt=1, attempts=1)
+        run.scenario = "once"
         run.duration_ms = 12300
-        text = self._render([run])
-        self.assertIn("12.3s", text)
+        repeated = [_simulation_run(True, attempt=n) for n in (1, 2, 3)]
+        text = self._render([run, *repeated])
+        row = next(line for line in text.splitlines() if "once" in line)
+        self.assertIn("12.3s", row)
 
     def test_a_long_sweep_is_windowed_with_the_tally_kept_on_screen(self):
         # More rows than a terminal shows: the window follows the active row,
@@ -644,10 +704,11 @@ class TestGroupedDashboard(unittest.TestCase):
         # Rich never has to crop the dashboard with an ellipsis.
         runs = []
         for i in range(12):
-            run = _simulation_run(True, attempt=1, attempts=1)
-            run.bot = f"function-calling/function-calling-openai-responses-async-{i:02d}.py"
-            run.scenario = f"async_tool_deferred_delivery_audio_{i:02d}"
-            runs.append(run)
+            for attempt in (1, 2):
+                run = _simulation_run(True, attempt=attempt, attempts=2)
+                run.bot = f"function-calling/function-calling-openai-responses-async-{i:02d}.py"
+                run.scenario = f"async_tool_deferred_delivery_audio_{i:02d}"
+                runs.append(run)
         text = self._render(runs, width=60, height=12)
         lines = text.rstrip("\n").splitlines()
         self.assertLessEqual(len(lines), 12)
