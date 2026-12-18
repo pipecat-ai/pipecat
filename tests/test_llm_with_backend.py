@@ -38,6 +38,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -119,14 +120,14 @@ class _RealtimeFrontend(_TextFrontend):
     """A frontend that announces itself as speech-to-speech."""
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
-        return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.REALTIME)
 
 
 class _AudioInputFrontend(_TextFrontend):
     """A frontend that announces itself as hearing the user's audio and answering in text."""
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
-        return LLMServiceMetadataFrame(service_name=self.name, is_audio_input_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.AUDIO_INPUT)
 
 
 class _DelegatingFrontend(_TextFrontend):

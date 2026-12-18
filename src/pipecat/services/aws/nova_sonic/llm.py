@@ -44,6 +44,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMTextFrame,
     TextType,
@@ -291,7 +292,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; emits no server-side turn frames, so recommends no external strategies."""
         self._warn_if_realtime_service_emits_no_turn_frames(emits_turn_frames=False)
-        return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.REALTIME)
 
     def __init__(
         self,
