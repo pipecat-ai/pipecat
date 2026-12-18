@@ -29,8 +29,8 @@ def register_language(language_class: type[SpokenLanguage]) -> type[SpokenLangua
     language already registered replaces it until it is unregistered.
 
     Each region is checked for what the categories the class claims need (see
-    :meth:`SpokenLanguage.problems`), so a missing piece fails here rather than
-    when text reaches it.
+    :meth:`SpokenLanguage.problems`), so a missing piece fails when the language is
+    registered.
 
     Args:
         language_class: The language.

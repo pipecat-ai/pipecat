@@ -13,7 +13,7 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._suffix import sub_with_suffix
+from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -52,8 +52,10 @@ def _write_dates(spoken: SpokenLanguage, text: str) -> str:
         day, month = (first, second) if spoken.day_first else (second, first)
         return _replace(spoken.say_date, year, month, day) or match.group(0)
 
-    text = sub_with_suffix(_ISO_DATE_RE, _iso, text, spoken)
-    return sub_with_suffix(_numeric_date(spoken.date_separators), _numeric, text, spoken)
+    text = say_matches(_ISO_DATE_RE, _iso, text, spoken, TransformCategory.DATES)
+    return say_matches(
+        _numeric_date(spoken.date_separators), _numeric, text, spoken, TransformCategory.DATES
+    )
 
 
 async def normalize_dates(
@@ -62,8 +64,9 @@ async def normalize_dates(
     """Expand date expressions to their spoken form.
 
     Handles ISO format (``YYYY-MM-DD``) and numeric dates (``05/10/2023`` or
-    ``05-10-2023``), read month first in English (``MM/DD/YYYY``) and day first in
-    Spanish (``DD/MM/YYYY``).
+    ``05-10-2023``), read in the order the language and region write them: month
+    first in American English (``MM/DD/YYYY``), day first in Spanish and British
+    English (``DD/MM/YYYY``).
 
     Args:
         text: Input text possibly containing date expressions.

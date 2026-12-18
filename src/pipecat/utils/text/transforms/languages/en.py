@@ -6,12 +6,14 @@
 
 """English, for the transforms that write words."""
 
+import re
 from datetime import datetime
 
 from num2words import num2words
 
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages.base import (
+    Context,
     Currency,
     CurrencyName,
     EmailWords,
@@ -41,6 +43,29 @@ _MONTH_NAMES = (
     "November",
     "December",
 )
+
+
+# Regions that write a numeric date day first ("05/10/2023" is 5 October), as CLDR
+# has them. The others write the month first, as the United States does.
+_DAY_FIRST_REGIONS = frozenset(
+    {
+        Language.EN_AU,
+        Language.EN_GB,
+        Language.EN_GH,
+        Language.EN_HK,
+        Language.EN_IE,
+        Language.EN_IN,
+        Language.EN_KE,
+        Language.EN_NG,
+        Language.EN_NZ,
+        Language.EN_SG,
+        Language.EN_TZ,
+    }
+)
+
+# A unit written as one letter right after a number that also means something else:
+# "5m" is often million ("5m users"), "5g" the network generation.
+_ALSO_NOT_A_UNIT = re.compile(r"\d[mg]\Z")
 
 
 class English(SpokenLanguage):
@@ -137,6 +162,34 @@ class English(SpokenLanguage):
     day_first = False
 
     ordinal_marks = {"st": None, "nd": None, "rd": None, "th": None}
+
+    def __init__(self, region: Language):
+        """Initialize English for one of its regions.
+
+        Args:
+            region: ``Language.EN`` or one of its regional variants.
+        """
+        super().__init__(region)
+        self.day_first = region in _DAY_FIRST_REGIONS
+
+    def is_sure(self, category: TransformCategory, context: Context) -> bool:
+        """Whether English is sure enough to say what was found.
+
+        It isn't for a number after "version" ("version 2.10"), a time beside
+        "ratio" or "aspect" ("16:10 aspect ratio"), or "5m" and "5g" before a word,
+        where they are often million and the network generation ("5m users",
+        "5g networks"); before "of" ("2g of salt") or nothing ("Run 5m") they are
+        units.
+        """
+        before = (context.before or "").lower()
+        after = (context.after or "").lower()
+        if category is TransformCategory.NUMBERS and before in {"version", "v", "ver"}:
+            return False
+        if category is TransformCategory.TIMES and after in {"ratio", "aspect"}:
+            return False
+        if category is TransformCategory.UNITS and _ALSO_NOT_A_UNIT.search(context.written):
+            return after in {"", "of"}
+        return super().is_sure(category, context)
 
     def say_date(self, date: datetime) -> str:
         """Say a date ("May 10th, twenty twenty-three")."""

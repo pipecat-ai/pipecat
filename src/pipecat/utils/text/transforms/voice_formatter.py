@@ -20,8 +20,8 @@ class VoiceFormatter:
 
     The formatter is given the language of the text by the service it is
     registered with, and passes it to each transform. Each transform that writes
-    words (currency, numbers, percentages, units, email addresses and dates)
-    supports its own languages, and leaves text in any other language unchanged
+    words (currency, numbers, percentages, units, email addresses, dates, times,
+    ordinals and abbreviations) supports its own languages, and leaves text in any other language unchanged
     for the TTS service to read as written.
 
     Example::
@@ -93,10 +93,10 @@ class VoiceFormatter:
             normalize_times: Expand clock times to spoken form (e.g. ``"9:05"`` →
                 ``"nine oh five"``). Disabled by default.
             expand_ordinals: Expand ordinals to spoken form (e.g. ``"3rd"`` →
-                ``"third"``, ``"3. taksit"`` → ``"üçüncü taksit"`` in Turkish).
+                ``"third"``, ``"1.º piso"`` → ``"primer piso"`` in Spanish).
                 Disabled by default.
             expand_abbreviations: Expand the abbreviations the language lists
-                (e.g. ``"KDV"`` → ``"katma değer vergisi"`` in Turkish). Disabled by
+                (e.g. ``"IVA"`` → ``"impuesto sobre el valor añadido"``). Disabled by
                 default; a language that lists none leaves the text unchanged.
             custom_replacements: List of ``(regex_pattern, replacement)`` pairs applied
                 after all other transforms.
@@ -162,8 +162,8 @@ class VoiceFormatter:
             self._transforms.append(_expand_units)
 
         # expand_abbreviations runs after currency and units, which read codes such
-        # as "TL" themselves, and before normalize_acronyms, which would letter-space
-        # an abbreviation such as "KDV".
+        # as "US$" themselves, and before normalize_acronyms, which would letter-space
+        # an abbreviation such as "IVA".
         if expand_abbreviations:
             from pipecat.utils.text.transforms.abbreviations import (
                 expand_abbreviations as _expand_abbreviations,

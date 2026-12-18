@@ -13,7 +13,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import minus_before, missing_zero, say_minus
-from pipecat.utils.text.transforms._suffix import sub_with_suffix
+from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -32,7 +32,7 @@ class _NumberPatterns:
 
 @cache
 def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
-    """Build the patterns for numbers written the way *numbers* writes them."""
+    """Build the patterns for numbers written the way *spoken* writes them."""
     d = re.escape(spoken.decimal)
     # A dot next to a number continues it in every language, and so does the
     # language's decimal separator: a dotted sequence such as a version ("1.2.3") or
@@ -118,6 +118,12 @@ def expand_numbers(
         patterns = _patterns(spoken)
         text = patterns.missing_zero.sub("0", text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
-        return sub_with_suffix(patterns.number, lambda m: _num_to_words(m, spoken), text, spoken)
+        return say_matches(
+            patterns.number,
+            lambda m: _num_to_words(m, spoken),
+            text,
+            spoken,
+            TransformCategory.NUMBERS,
+        )
 
     return _transform

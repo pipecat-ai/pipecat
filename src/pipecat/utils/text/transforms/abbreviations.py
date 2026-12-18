@@ -12,7 +12,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import alternation
-from pipecat.utils.text.transforms._suffix import sub_with_suffix
+from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
     Noun,
     SpokenLanguage,
@@ -23,7 +23,7 @@ from pipecat.utils.text.transforms.languages import (
 
 @cache
 def _pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
-    # Whole words only, so "KDV" isn't read inside "KDVSIZ".
+    # Whole words only, so an abbreviation isn't read inside a longer word.
     return re.compile(rf"(?<!\w)(?:{alternation(spoken.abbreviations)})(?!\w)")
 
 
@@ -32,7 +32,7 @@ def _write_abbreviations(spoken: SpokenLanguage, text: str) -> str:
         said = spoken.abbreviations[match[0]]
         return (said.one, said) if isinstance(said, Noun) else (said, None)
 
-    return sub_with_suffix(_pattern(spoken), say, text, spoken)
+    return say_matches(_pattern(spoken), say, text, spoken, TransformCategory.ABBREVIATIONS)
 
 
 async def expand_abbreviations(

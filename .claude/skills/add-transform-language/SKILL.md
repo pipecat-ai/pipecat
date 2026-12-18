@@ -24,9 +24,9 @@ Before writing code, find out, from the language's style guides and, where given
 
 - How it writes numbers (separators, grouping) and says them, including whether a number agrees with its noun (gender, case) and how nouns change after a number (plural forms).
 - How it writes and says amounts, percentages ("%18" or "18 %"), units, numeric dates, clock times and ordinals ("3rd", "3.º", "3.").
-- Whether suffixes are written after numbers or abbreviations ("5'te", "TL'den").
+- Whether suffixes are written after numbers or abbreviations ("EU:n", "5:ssä").
 - Which regions differ, and how.
-- Whether a library already says numbers in the language well. `num2words` is the default (`cardinal`, `say_ordinal`); check its output, since a supported language may still need an override (num2words joins Turkish words: "yirmibir").
+- Whether a library already says numbers in the language well. `num2words` is the default (`cardinal`, `say_ordinal`); check its output, since a supported language may still need an override (num2words may join a language's number words into one).
 
 ### Step 2: Write the class, checking its data against CLDR
 
@@ -50,7 +50,7 @@ for n in (1, 2, 5):
 - **Units and currencies:** run the last two lookups for each `Unit` and `Currency` the language names. CLDR names units by id (`length-mile`, `mass-kilogram`, `duration-hour`, `speed-kilometer-per-hour`, `angle-degree`) and currencies by ISO code (`USD`, `MXN`, `TRY`). A unit CLDR has no name for comes back as its id ("length-mile"): find the name elsewhere, or leave the unit out.
 - **Regions:** run the separator and currency lookups for each regional `Language` value (`Locale.parse("es_MX")`, with `numbers.get_territory_currencies("MX")` for its currency). Every region whose answers differ from the language's needs its own handling in `__init__`.
 
-CLDR's names are written forms, not always what is said: correct them for speech (Turkish CLDR names a rate "kilometre/saat", with the slash), and add subunits and genders, which CLDR doesn't give. CLDR has none of the words a transform reads between numbers (`point`, `minus`, `to`, `percent`, `per`, `cents_joiner`, `email_words`) or the `ordinal_marks`; take those from the language's own sources. Implement `say_date` and `say_time`, and set `categories` to what the language writes, leaving a category out rather than claiming it half done.
+CLDR's names are written forms, not always what is said: correct them for speech (CLDR may write a rate with a slash, "km/h"), and add subunits and genders, which CLDR doesn't give. CLDR has none of the words a transform reads between numbers (`point`, `minus`, `to`, `percent`, `per`, `cents_joiner`, `email_words`) or the `ordinal_marks`; take those from the language's own sources. Implement `say_date` and `say_time`, and set `categories` to what the language writes, leaving a category out rather than claiming it half done.
 
 ### Step 3: Write the grammar as overrides
 
@@ -63,13 +63,13 @@ Override a method only where the language differs from the base class's default.
 | More plural forms than one and other | `plural_category`, with `Noun(few=..., many=...)` |
 | A word between a number and its noun ("un millón de euros") | `with_noun` |
 | A range's first number differs ("una a dos millas") | `spell_range_start` |
-| A range's word depends on what follows it ("on üç ile on yedi arası") | `range_word` |
-| A range of percentages said whole ("yüzde beş ila on") | `say_percent_range` |
+| A range's word depends on the word after the range | `range_word` |
+| A range of percentages said whole, the percent word once | `say_percent_range` |
 | Amounts with scale words ("2 millones") | `say_scaled_amount` |
-| Word order of a percentage ("yüzde on sekiz") | `say_percent` |
+| Word order of a percentage, the percent word first | `say_percent` |
 | Ordinals that agree, or shorten before a noun | `say_ordinal` |
-| An ordinal mark that is only an ordinal before certain words ("3. taksit", not "2026. yıl") | `is_ordinal` |
-| Unit abbreviations of the language's own ("dk", "sa") | `unit_abbreviations` |
+| A reading the language isn't sure of without a cue: "5m" before a word ("5m users"), a number after "version", an ordinal mark not before one of the nouns ordinals are written with | `is_sure`, given what was written, the word before and after, and any suffix; answer `False` only where a reading is likely wrong, citing the source of the cue |
+| Unit abbreviations of the language's own ("seg" for seconds) | `unit_abbreviations` |
 | Suffixes after numbers or abbreviations | `suffix_marks`, and `attach_suffix` where a suffix changes with the word it follows; it is given the `Noun` it follows, so a `Noun` subclass can carry what the suffix needs (a possessive compound, say), and an abbreviation can be given as a `Noun` for the same reason |
 | A region writes or says something differently | set the attribute in `__init__`, by `region` |
 | A whole category read by the language's own library | `rewrite` |

@@ -18,7 +18,7 @@ from pipecat.utils.text.transforms._amount import (
     say_minus,
     word_after,
 )
-from pipecat.utils.text.transforms._suffix import sub_with_suffix
+from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
 from pipecat.utils.text.transforms.languages import (
     Noun,
     PluralCategory,
@@ -136,7 +136,7 @@ def _written_units(spoken: SpokenLanguage) -> tuple[dict[str, Unit], dict[str, U
     """The unit each abbreviation is written for, and each one that ends a rate.
 
     The language's own abbreviations join the shared ones, and its abbreviations for
-    an hour, minute or second also end a rate ("km/sa").
+    an hour, minute or second also end a rate ("m/seg").
     """
     units = {**_ABBREVIATIONS, **spoken.unit_abbreviations}
     rates = {a: u for a, u in spoken.unit_abbreviations.items() if u in _RATE_DENOMINATORS}
@@ -194,7 +194,7 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
         degree=re.compile(rf"({number})\s*{degree_with_scale}"),
         missing_zero=missing_zero(attached, spoken.decimal),
         # A range such as "5-10km" or "20 – 25°C": the dash becomes the language's
-        # "to". The first number must not be glued to a word or another dash
+        # range word. The first number must not be glued to a word or another dash
         # ("Q3-5km", "1-2-3km"), and the dash is spaced on both sides or neither, so
         # "5km -2km" keeps its minus sign. An optional leading minus on either end
         # is spoken as "minus", including a Unicode minus, which is also excluded
@@ -219,7 +219,7 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
     def _quantity(match: re.Match, noun: Noun) -> tuple[str, Noun]:
         # Only a bare one takes the singular; a decimal such as "1.0" reads as
         # plural in speech. The language may spell the number ("una milla",
-        # "iki virgül beş kilometre"), unless it ends a longer number ("1.500 km")
+        # "two point five kilometers"), unless it ends a longer number ("1.500 km")
         # or another expression ("05/10/2023 kg").
         number = match.group(1)
         whole, _, fraction = number.partition(spoken.decimal)
@@ -244,7 +244,7 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         letter = (match.group(2) or "").upper()
         scale = spoken.temperature_scales.get(TemperatureScale(letter)) if letter else None
         degrees, noun = _quantity(match, names[Unit.DEGREE])
-        # The scale's name ends what was said, and is no noun the language named.
+        # What was said ends with the scale's name ("Celsius"), not a named noun.
         return (f"{degrees} {scale}", None) if scale else (degrees, noun)
 
     def _replace_rate(match: re.Match) -> tuple[str, Noun]:
@@ -254,6 +254,10 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         return " ".join(w for w in words if w), per_unit
 
     def _replace_range(match: re.Match) -> str:
+        if not is_sure_at(
+            spoken, TransformCategory.UNITS, match.string, match.start(), match.end(4)
+        ):
+            return match.group(0)
         first_minus = f"{spoken.minus} " if match.group(1) else ""
         second_minus = f"{spoken.minus} " if match.group(3) else ""
         # The first number agrees with the unit written after the second.
@@ -267,10 +271,10 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
     text = patterns.missing_zero.sub("0", text)
     text = patterns.range.sub(_replace_range, text)
     text = say_minus(patterns.negative, text, spoken.minus)
-    text = sub_with_suffix(patterns.degree, _replace_degrees, text, spoken)
-    text = sub_with_suffix(patterns.rate, _replace_rate, text, spoken)
-    text = sub_with_suffix(patterns.unit, _replace, text, spoken)
-    return sub_with_suffix(patterns.ambiguous_unit, _replace, text, spoken)
+    text = say_matches(patterns.degree, _replace_degrees, text, spoken, TransformCategory.UNITS)
+    text = say_matches(patterns.rate, _replace_rate, text, spoken, TransformCategory.UNITS)
+    text = say_matches(patterns.unit, _replace, text, spoken, TransformCategory.UNITS)
+    return say_matches(patterns.ambiguous_unit, _replace, text, spoken, TransformCategory.UNITS)
 
 
 async def expand_units(
@@ -279,9 +283,8 @@ async def expand_units(
     """Expand unit abbreviations to their full spoken form.
 
     A quantity of exactly one takes the singular form of the unit. The number is
-    kept as written, except where a language makes a number agree with its noun:
-    there a whole number is spelled in agreement with the unit (``"1 mi"`` is ``"una
-    milla"`` in Spanish), and a decimal is kept.
+    kept as written unless the language spells it: Spanish spells a whole number in
+    agreement with the unit (``"1 mi"`` is ``"una milla"``) and keeps a decimal.
 
     Args:
         text: Input text possibly containing unit expressions.

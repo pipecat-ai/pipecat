@@ -190,6 +190,24 @@ class EmailWords:
     plus: str
 
 
+@dataclass(frozen=True)
+class Context:
+    """Something a transform found to read, with what surrounds it.
+
+    Parameters:
+        written: What was found, as written ("9:05", "5m", "3rd").
+        before: The word right before it, or ``None``.
+        after: The word right after it (and after its suffix), or ``None``.
+        suffix: The suffix written right after it, without its mark ("n" in
+            "EU:n"), or ``None``.
+    """
+
+    written: str
+    before: str | None
+    after: str | None
+    suffix: str | None = None
+
+
 CURRENCY_SYMBOLS: Mapping[str, Currency] = {
     "$": Currency.DOLLAR,
     "€": Currency.EURO,
@@ -269,8 +287,8 @@ class SpokenLanguage:
     - Ordinals: a mark in :attr:`ordinal_marks`, and :meth:`say_ordinal`.
     - Abbreviations: an entry in :attr:`abbreviations`.
 
-    A language that writes suffixes after a number or an abbreviation ("5'te" in
-    Turkish) sets :attr:`suffix_marks` and overrides :meth:`attach_suffix`; every
+    A language that writes suffixes after a number or an abbreviation ("EU:n")
+    sets :attr:`suffix_marks` and overrides :meth:`attach_suffix`; every
     transform then hands it what it said along with the suffix.
 
     Example::
@@ -346,7 +364,7 @@ class SpokenLanguage:
 
     symbol_after: bool = False
     """Whether an amount may also be written before its symbol or code ("42,50 €",
-    "2.500 TL")."""
+    "500 US$")."""
 
     # Units
 
@@ -356,8 +374,8 @@ class SpokenLanguage:
 
     unit_abbreviations: Mapping[str, Unit] = {}
     """Abbreviations the language writes for units, beyond the ones every language
-    shares ("km", "kg", "°C"), lowercase: "dk" for minutes in Turkish. An
-    abbreviation for an hour, minute or second also ends a rate ("km/sa")."""
+    shares ("km", "kg", "°C"), lowercase, such as "seg" for seconds. An
+    abbreviation for an hour, minute or second also ends a rate ("m/seg")."""
 
     per: str
     """The word that joins a rate's units ("per"), or ``""`` for none."""
@@ -388,23 +406,23 @@ class SpokenLanguage:
     ordinal_marks: Mapping[str, Gender | None] = {}
     """Each mark written right after an ordinal's digits ("rd", "º"), with the gender
     it marks, or ``None``. A mark that ends in a period ("3.") makes an ordinal only
-    before a lowercase word ("3. taksit"), since the period may also end a
+    before a lowercase word ("3. kerta"), since the period may also end a
     sentence."""
 
     roman_ordinals: bool = False
-    """Whether a Roman numeral with a period mark is an ordinal too ("XIV. yüzyıl")."""
+    """Whether a Roman numeral with a period mark is an ordinal too ("XIV.")."""
 
     # Abbreviations
 
     abbreviations: Mapping[str, str | Noun] = {}
-    """Each abbreviation, as written, with how it is said ("KDV": "katma değer
-    vergisi"). Matched case-sensitively, as a whole word. A :class:`Noun` is said in
+    """Each abbreviation, as written, with how it is said ("IVA": "impuesto sobre el
+    valor añadido"). Matched case-sensitively, as a whole word. A :class:`Noun` is said in
     its :attr:`~Noun.one` form, and is what :meth:`attach_suffix` is given."""
 
     # Suffixes
 
     suffix_marks: frozenset[str] = frozenset()
-    """The marks that join a suffix to a number or an abbreviation ("'" in "5'te").
+    """The marks that join a suffix to a number or an abbreviation (":" in "EU:n").
     Empty when the language writes no such suffixes."""
 
     def __init__(self, region: Language):
@@ -441,6 +459,12 @@ class SpokenLanguage:
             if category in _TRIALS:
                 method, trial = _TRIALS[category]
                 found += self._failure(name, method, trial)
+        for category in self.categories:
+            found += self._failure(
+                category.name.lower(),
+                "is_sure",
+                lambda s, c=category: s.is_sure(c, Context("1", None, None)),
+            )
         if self.categories & _READS_RANGES:
             found += self._failure("ranges", "range_word", lambda s: s.range_word(None))
         if self.categories & _SPELLS_NUMBERS:
@@ -479,6 +503,31 @@ class SpokenLanguage:
             The rewritten text, or ``None`` to let the transform rewrite it.
         """
         return None
+
+    def is_sure(self, category: TransformCategory, context: Context) -> bool:
+        """Whether the language is sure enough of what was found to say it.
+
+        Every transform asks before saying anything, a range included; what the
+        language isn't sure of is left as written for the TTS service to read. Answer
+        ``False`` only where a reading is likely wrong, since the text is then left
+        unread for every bot of the language: a cue a word away ("version" before
+        "2.10"), a written form with another common meaning ("5m" for million), or a
+        rule the language's style guides give.
+
+        By default the language is sure of everything but an ordinal whose mark ends
+        in a period, which also ends sentences: that is an ordinal only before a
+        lowercase word ("3. kerta", not "... number 2. Then").
+
+        Args:
+            category: The category the transform reads it as.
+            context: What was found, and the words around it.
+
+        Returns:
+            Whether to say it.
+        """
+        if category is TransformCategory.ORDINALS and context.written.endswith("."):
+            return context.after is not None and context.after[:1].islower()
+        return True
 
     # Numbers
 
@@ -523,8 +572,8 @@ class SpokenLanguage:
 
         Keeps the digits for the TTS service to read; a language where a number
         agrees with its noun spells it in agreement ("doscientas millas"), and one
-        that spells every number before a unit spells decimals too ("iki virgül beş
-        kilometre").
+        that spells every number before a unit spells decimals too ("two point five
+        kilometers").
 
         Args:
             whole: The number's whole part.
@@ -548,8 +597,7 @@ class SpokenLanguage:
         """The word a range's dash is read as ("5-10 km" is "5 to 10 km").
 
         Every transform that reads ranges asks for it. A language whose word depends
-        on what follows the range overrides this ("on üç ile on yedi arası", but
-        "on ila on beş kilometre").
+        on the word after the range overrides this.
 
         Args:
             following: The word right after the range, or ``None``.
@@ -570,11 +618,11 @@ class SpokenLanguage:
 
         With ``None``, the range is read as the transform reads any range: its dash
         as *word*, and each percentage on its own. A language that says the percent
-        word once overrides this ("yüzde beş ila on").
+        word once, before the numbers, overrides this.
 
         Args:
-            low: The first number, spelled ("beş").
-            high: The second number, spelled ("on").
+            low: The first number, spelled ("five").
+            high: The second number, spelled ("ten").
             word: The range's word, from :meth:`range_word`.
 
         Returns:
@@ -657,25 +705,6 @@ class SpokenLanguage:
 
     # Ordinals
 
-    def is_ordinal(self, mark: str, following: str | None) -> bool:
-        """Whether a number with an ordinal mark is an ordinal, given the word after it.
-
-        A mark that ends in a period also ends sentences, so it makes an ordinal only
-        before a lowercase word ("3. taksit", not "Sıra 2. Peki?"); any other mark
-        always does. A language can narrow this, for example to the nouns an
-        ordinal is written before.
-
-        Args:
-            mark: The mark, as in :attr:`ordinal_marks`.
-            following: The word right after the mark, or ``None``.
-
-        Returns:
-            Whether to say the number as an ordinal.
-        """
-        if not mark.endswith("."):
-            return True
-        return following is not None and following[:1].islower()
-
     def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
         """Say an ordinal ("third").
 
@@ -696,9 +725,8 @@ class SpokenLanguage:
         """Join a suffix written after a number or an abbreviation to what was said.
 
         Only called for a language with :attr:`suffix_marks`. A language whose
-        suffixes change with the word they follow ("TL'den" is "Türk lirasından")
-        overrides this; a subclass of :class:`Noun` can carry what it needs to know
-        about each noun.
+        suffixes change with the word they follow overrides this; a subclass of
+        :class:`Noun` can carry what it needs to know about each noun.
 
         Args:
             words: What the transform said for the number or abbreviation.

@@ -26,6 +26,7 @@ CASES = {
         ),
         (Language.EN_IN, "About 1,00,000 people", "About one hundred thousand people"),
         (Language.EN, "Version 1.2.3", "Version 1.2.3"),
+        (Language.EN, "Update to version 2.10", "Update to version 2.10"),
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (Language.EN, "Code 2030", "Code 2 0 3 0"),
@@ -45,6 +46,9 @@ CASES = {
         (Language.EN, "From $10-20", "From ten dollars to twenty dollars"),
     ],
     "expand_units": [
+        (Language.EN, "It has 5m users", "It has 5m users"),
+        (Language.EN, "Rolling out 5g networks", "Rolling out 5g networks"),
+        (Language.EN, "Add 2g of salt", "Add 2 grams of salt"),
         (Language.EN, "Only 1km left", "Only 1 kilometer left"),
         (Language.EN, "Run 5km at 100kph", "Run 5 kilometers at 100 kilometers per hour"),
         (Language.EN, "It's 25°C", "It's 25 degrees Celsius"),
@@ -53,6 +57,9 @@ CASES = {
         (Language.EN, "Write to ana@example.com", "Write to ana at example dot com"),
     ],
     "normalize_dates": [
+        (Language.EN_US, "Due 05/10/2023", "Due May 10th, twenty twenty-three"),
+        (Language.EN_GB, "Due 05/10/2023", "Due October 5th, twenty twenty-three"),
+        (Language.EN_IN, "Due 05/10/2023", "Due October 5th, twenty twenty-three"),
         (Language.EN, "On 05/10/2023", "On May 10th, twenty twenty-three"),
         (Language.EN, "On 2023-05-10", "On May 10th, twenty twenty-three"),
     ],
@@ -61,6 +68,7 @@ CASES = {
         (Language.EN, "Open 9:00 to 14:30", "Open nine o'clock to fourteen thirty"),
         (Language.EN, "Lands at 14:00", "Lands at fourteen hundred"),
         (Language.EN, "Mixed 3:1 and 25:00", "Mixed 3:1 and 25:00"),
+        (Language.EN, "A 16:10 aspect ratio", "A 16:10 aspect ratio"),
         (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
     ],
     "expand_ordinals": [

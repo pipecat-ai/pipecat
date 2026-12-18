@@ -21,6 +21,7 @@ transforms then write it::
 
 from pipecat.utils.text.transforms.languages.base import (
     CURRENCY_SYMBOLS,
+    Context,
     Currency,
     CurrencyName,
     EmailWords,
@@ -47,6 +48,7 @@ register_language(Spanish)
 
 __all__ = [
     "CURRENCY_SYMBOLS",
+    "Context",
     "Currency",
     "CurrencyName",
     "EmailWords",

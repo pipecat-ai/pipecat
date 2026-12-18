@@ -40,6 +40,7 @@ from pipecat.utils.text.transforms import (
     normalize_times,
 )
 from pipecat.utils.text.transforms.languages import (
+    Context,
     Currency,
     CurrencyName,
     Noun,
@@ -332,8 +333,8 @@ _PIECES = [
     "x", "Q3", "$", "€", "£", "¥", "₹", "Rs ", "US$", "MX$", " €", " million", " millones",
     " mil", "k", "bn", " km", "km", " mi", " kg", "°C", " °F", "/h", " mph", "05/10/2023",
     "2023-05-10", "01/01/2000", "ana@x.es", "14:30", "9.05", "3rd", "º", ".ª", "3. ",
-    " taksit", "XIV.", "'te", "’de", "%18", " TL", "05.03.2026", "13:00-17:00", "%5-10",
-    " arası", " - ",
+    " kerta", "XIV.", "'ssa", "’lla", "%18", " EUR", "05.03.2026", "13:00-17:00", "%5-10",
+    " välillä", " - ",
 ]  # fmt: skip
 
 
@@ -501,7 +502,7 @@ class _Marked(SpokenLanguage):
         Unit.VOLT: Noun("<v>", "<vs>"),
         Unit.KILOWATT_HOUR: Noun("<kwh>", "<kwhs>"),
     }
-    unit_abbreviations = {"dk": Unit.MINUTE}
+    unit_abbreviations = {"mn": Unit.MINUTE}
     per = "<per>"
     day_first = True
     date_separators = "./"
@@ -529,8 +530,16 @@ class _Marked(SpokenLanguage):
     def say_percent_range(self, low: str, high: str, word: str) -> str:
         return f"{self.percent} {low} {word} {high}"
 
-    def is_ordinal(self, mark: str, following: str | None) -> bool:
-        return following in {"kerta", "vuosisata"}
+    def is_sure(self, category: TransformCategory, context: Context) -> bool:
+        if category is TransformCategory.ORDINALS:
+            return context.after in {"kerta", "vuosisata"}
+        if category is TransformCategory.NUMBERS:
+            return context.before != "versio"
+        if category is TransformCategory.TIMES and "." in context.written:
+            return context.suffix is not None or context.before == "klo"
+        if category is TransformCategory.UNITS:
+            return context.after != "x"
+        return super().is_sure(category, context)
 
     def say_ordinal(self, n: int, gender, before_noun: bool) -> str:
         return f"<{n}th{'+' if before_noun else ''}>"
@@ -550,9 +559,9 @@ def marked():
 @pytest.mark.parametrize(
     ("transform", "written", "spoken"),
     [
-        (expand_numbers(digit_cutoff=None), "5'te ve 7", "<5>[te:] ve <7>"),
-        (expand_percentages(), "%18'i ve 5%", "<18> <percent>[i:] ve <5> <percent>"),
-        (expand_currency, "1.250,75 EUR'den", "<1250> <euros> <75> <cs>[den:<c>]"),
+        (expand_numbers(digit_cutoff=None), "5'ssa ja 7", "<5>[ssa:] ja <7>"),
+        (expand_percentages(), "%18'sta ja 5%", "<18> <percent>[sta:] ja <5> <percent>"),
+        (expand_currency, "1.250,75 EUR'sta", "<1250> <euros> <75> <cs>[sta:<c>]"),
         (expand_currency, "5 EUR'n", "<5> <euros>[n:<euro>]"),
         (expand_currency, "2,5 milj EUR", "<2> <point> <5> <milj> <euros>"),
         (expand_currency, "5 EURX", "5 EURX"),
@@ -565,13 +574,16 @@ def marked():
         (expand_percentages(), "5 - 10 % between", "<percent> <5> <with> <10> between"),
         (expand_units, "10-15 km between", "10 <with> <15> <kms> between"),
         (normalize_times, "13:00-17:00 between", "<13h00> <with> <17h00> between"),
-        (normalize_times, "13.00 - 17.30'da", "<13h00> <to> <17h30>[da:]"),
+        (normalize_times, "13.00 - 17.30'lla", "<13h00> <to> <17h30>[lla:]"),
         (normalize_times, "25:00-17:00", "25:00-<17h00>"),
-        (expand_units, "5 km’de ja 2,5 km", "<5> <kms>[de:<km>] ja <2,5> <kms>"),
-        (expand_units, "5 dk, 5 km/dk", "<5> <mins>, <5> <kms> <per> <min>"),
+        (normalize_times, "Oli 14.30 ja klo 14.30", "Oli 14.30 ja klo <14h30>"),
+        (expand_numbers(digit_cutoff=None), "versio 2,5 ja 3", "versio 2,5 ja <3>"),
+        (expand_units, "10-15 km x ja 5 km", "10-15 km x ja <5> <kms>"),
+        (expand_units, "5 km’ssa ja 2,5 km", "<5> <kms>[ssa:<km>] ja <2,5> <kms>"),
+        (expand_units, "5 mn, 5 km/mn", "<5> <mins>, <5> <kms> <per> <min>"),
         (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, 5 V ja <5> <kwhs>"),
-        (normalize_dates, "05.03.2026'da", "<5/3/2026>[da:]"),
-        (normalize_times, "14.30'da, 9:05", "<14h30>[da:], <9h05>"),
+        (normalize_dates, "05.03.2026'lla", "<5/3/2026>[lla:]"),
+        (normalize_times, "14.30'lla, 9:05", "<14h30>[lla:], <9h05>"),
         (expand_ordinals, "3. kerta ja 4. talo", "<3th+> kerta ja 4. talo"),
         (expand_ordinals, "Sija 2. Hei", "Sija 2. Hei"),
         (expand_ordinals, "XIV. vuosisata, IIII. kerta", "<14th+> vuosisata, IIII. kerta"),

@@ -12,7 +12,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import alternation, word_after
-from pipecat.utils.text.transforms._suffix import sub_with_suffix
+from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -55,14 +55,18 @@ def _write_ordinals(spoken: SpokenLanguage, text: str) -> str:
     digits, roman = _patterns(spoken)
 
     def say(match: re.Match, n: int | None, mark: str) -> str:
-        following = word_after(match.string, match.end())
-        if n is None or not spoken.is_ordinal(mark, following):
+        if n is None:
             return match.group(0)
-        return spoken.say_ordinal(n, spoken.ordinal_marks[mark], following is not None)
+        before_noun = word_after(match.string, match.end()) is not None
+        return spoken.say_ordinal(n, spoken.ordinal_marks[mark], before_noun)
 
-    text = sub_with_suffix(digits, lambda m: say(m, int(m[1]), m[2]), text, spoken)
+    text = say_matches(
+        digits, lambda m: say(m, int(m[1]), m[2]), text, spoken, TransformCategory.ORDINALS
+    )
     if roman:
-        text = sub_with_suffix(roman, lambda m: say(m, _roman(m[1]), "."), text, spoken)
+        text = say_matches(
+            roman, lambda m: say(m, _roman(m[1]), "."), text, spoken, TransformCategory.ORDINALS
+        )
     return text
 
 
@@ -72,11 +76,12 @@ async def expand_ordinals(
     """Expand ordinals to their spoken form.
 
     An ordinal is a number followed by a mark the language writes it with:
-    ``"3rd"`` in English, ``"3.º"`` or ``"3.ª"`` in Spanish, ``"3."`` in Turkish.
+    ``"3rd"`` in English, ``"3.º"`` or ``"3.ª"`` in Spanish, ``"3."`` in a language
+    that writes ordinals with a period.
     A mark that ends in a period makes an ordinal only before a lowercase word, so
     a number that ends a sentence is left as written; a language can narrow when a
     mark makes an ordinal with
-    :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_ordinal`.
+    :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_sure`.
 
     Args:
         text: Input text possibly containing ordinals.

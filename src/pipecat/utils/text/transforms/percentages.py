@@ -16,7 +16,7 @@ from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import grouped_digits, missing_zero, word_after
-from pipecat.utils.text.transforms._suffix import sub_with_suffix
+from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -134,6 +134,9 @@ def expand_percentages(
 def _percent_transform(
     read_trailing_zeros: bool,
 ) -> Callable[[str, str | TextType, Language | str | None], Awaitable[str]]:
+    def _sure(spoken: SpokenLanguage, match: re.Match) -> bool:
+        return is_sure_at(spoken, TransformCategory.PERCENTAGES, match.string, *match.span())
+
     def _spell(spoken: SpokenLanguage, number: str) -> str:
         whole, _, fraction = number.replace(spoken.group, "").partition(spoken.decimal)
         if not read_trailing_zeros:
@@ -149,25 +152,36 @@ def _percent_transform(
     def _write_ranges(spoken: SpokenLanguage, patterns: _PercentPatterns, text: str) -> str:
         # A range the language says whole is said first; any other is read as any
         # range is: its dash as the range word, then each percentage on its own.
-        text = sub_with_suffix(
-            patterns.range, lambda m: _say_range(m, spoken, m[1], m[3]), text, spoken
-        )
-        text = patterns.range.sub(
-            lambda m: (
-                f"{(m[1] + (m[2] or '')).rstrip()} "
-                f"{spoken.range_word(word_after(m.string, m.end()))} {m[3]}{m[4]}"
-            ),
+        text = say_matches(
+            patterns.range,
+            lambda m: _say_range(m, spoken, m[1], m[3]),
             text,
+            spoken,
+            TransformCategory.PERCENTAGES,
         )
+
+        def dash(m: re.Match) -> str:
+            if not _sure(spoken, m):
+                return m.group(0)
+            word = spoken.range_word(word_after(m.string, m.end()))
+            return f"{(m[1] + (m[2] or '')).rstrip()} {word} {m[3]}{m[4]}"
+
+        def dash_first(m: re.Match) -> str:
+            if not _sure(spoken, m):
+                return m.group(0)
+            return f"%{m[1]} {spoken.range_word(word_after(m.string, m.end()))} %{m[2]}"
+
+        text = patterns.range.sub(dash, text)
         if not spoken.percent_before:
             return text
-        text = sub_with_suffix(
-            patterns.range_first, lambda m: _say_range(m, spoken, m[1], m[2]), text, spoken
-        )
-        return patterns.range_first.sub(
-            lambda m: f"%{m[1]} {spoken.range_word(word_after(m.string, m.end()))} %{m[2]}",
+        text = say_matches(
+            patterns.range_first,
+            lambda m: _say_range(m, spoken, m[1], m[2]),
             text,
+            spoken,
+            TransformCategory.PERCENTAGES,
         )
+        return patterns.range_first.sub(dash_first, text)
 
     def _percent_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
         whole = int(match.group(1).replace(spoken.group, ""))
@@ -183,11 +197,19 @@ def _percent_transform(
         text = _write_ranges(spoken, patterns, text)
         text = patterns.negative.sub(f"{spoken.minus} ", text)
         if spoken.percent_before:
-            text = sub_with_suffix(
-                patterns.percent_first, lambda m: _percent_to_words(m, spoken), text, spoken
+            text = say_matches(
+                patterns.percent_first,
+                lambda m: _percent_to_words(m, spoken),
+                text,
+                spoken,
+                TransformCategory.PERCENTAGES,
             )
-        return sub_with_suffix(
-            patterns.percent, lambda m: _percent_to_words(m, spoken), text, spoken
+        return say_matches(
+            patterns.percent,
+            lambda m: _percent_to_words(m, spoken),
+            text,
+            spoken,
+            TransformCategory.PERCENTAGES,
         )
 
     async def _transform(

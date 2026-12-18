@@ -12,7 +12,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import word_after
-from pipecat.utils.text.transforms._suffix import sub_with_suffix
+from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -54,8 +54,8 @@ def _write_times(spoken: SpokenLanguage, text: str) -> str:
         word = spoken.range_word(word_after(match.string, match.end()))
         return f"{first} {word} {second}"
 
-    text = sub_with_suffix(time_range, say_range, text, spoken)
-    return sub_with_suffix(time, say, text, spoken)
+    text = say_matches(time_range, say_range, text, spoken, TransformCategory.TIMES)
+    return say_matches(time, say, text, spoken, TransformCategory.TIMES)
 
 
 async def normalize_times(
@@ -64,7 +64,7 @@ async def normalize_times(
     """Expand clock times to their spoken form.
 
     A time is hours and two-digit minutes, from ``0:00`` to ``23:59``, joined by a
-    separator the language writes (``":"``, and ``"."`` in Turkish). Two times
+    separator the language writes (``":"``, or ``"."`` in some). Two times
     joined by a dash are a range, its dash read as the language's range word
     (``"9:00-17:00"`` is ``"nine o'clock to seventeen hundred"``).
 

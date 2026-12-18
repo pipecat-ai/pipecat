@@ -79,6 +79,16 @@ _WORD_AFTER = re.compile(r"\s+([^\W\d_]+)")
 
 
 def word_after(text: str, pos: int) -> str | None:
-    """The word that follows *pos* after whitespace ("arası" in "13:00-17:00 arası"), if one does."""
+    """The word that follows *pos* after whitespace ("away" in "5-10 km away"), if one does."""
     found = _WORD_AFTER.match(text, pos)
+    return found[1] if found else None
+
+
+_WORD_BEFORE = re.compile(r"([^\W\d_]+)\s+\Z")
+
+
+def word_before(text: str, pos: int) -> str | None:
+    """The word that precedes *pos* before whitespace ("at" in "at 9:05"), if one does."""
+    # A word and its space fit in the last 40 characters, so only those are searched.
+    found = _WORD_BEFORE.search(text, max(0, pos - 40), pos)
     return found[1] if found else None
