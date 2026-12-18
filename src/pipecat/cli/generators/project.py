@@ -417,9 +417,15 @@ class ProjectGenerator:
         if self.config.mode == "cascade":
             scenarios.insert(0, "starter_text.yaml")
 
+        # These transports select handlers (run_bot_logic_*.jinja2) that don't greet an eval
+        # connection: dial-out waits for the callee; Daily dial-in greets on a Daily-only event.
+        bot_speaks_first = not (
+            {"daily_pstn_dialin", "daily_pstn_dialout", "sip_dialout"} & set(self.config.transports)
+        )
         context = {
             "project_name": self.config.project_name,
             "mode": self.config.mode,
+            "bot_speaks_first": bot_speaks_first,
         }
         for scenario in scenarios:
             template = self.env.get_template(f"server/evals/{scenario}.jinja2")
