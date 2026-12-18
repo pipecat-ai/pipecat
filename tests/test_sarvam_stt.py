@@ -2252,6 +2252,31 @@ async def test_legacy_reconnects_after_the_connection_drops(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_legacy_cleanup_closes_the_connection_without_an_end_frame(monkeypatch):
+    """A pipeline torn down before it starts only cleans up, which still closes the connection."""
+    closed = asyncio.Event()
+
+    async def endpoint(websocket):
+        await websocket.wait_closed()
+        closed.set()
+
+    async with serve(endpoint, "127.0.0.1", 0) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service()
+        events = _record_events(service, "on_connected")
+        manager = TaskManager()
+        await service.setup(frame_processor_setup(manager))
+        try:
+            await _until(lambda: events == ["on_connected"])
+            await service.cleanup()
+            async with asyncio.timeout(2):
+                await closed.wait()
+        finally:
+            for task in list(manager.current_tasks()):
+                await manager.cancel_task(task)
+
+
+@pytest.mark.asyncio
 async def test_legacy_rejected_key_gives_up_without_reporting_the_key(monkeypatch):
     process_request, handshakes = _refuse(HTTPStatus.UNAUTHORIZED, None)
     connection_errors = []
