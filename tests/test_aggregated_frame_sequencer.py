@@ -488,6 +488,38 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tts_frames[0].text, "world")
         self.assertEqual(tts_frames[0].pts, 50)
 
+    async def test_remaining_text_leaves_out_the_services_markup(self):
+        """Markup the service was sent isn't spoken, so the rest of the text is
+        emitted without it, and the context still gets the LLM's text."""
+        seq = _seq()
+        await seq.register_spoken(
+            _spoken_frame("hello world", raw_text="hello [happy] world"),
+            "ctx1",
+            "hello <[happy]>world <[laughter]>",
+            True,
+        )
+        seq.process_word("hello", pts=10, context_id="ctx1")  # "world" never arrives
+
+        result = seq.force_complete("ctx1", last_word_pts=50)
+        [frame] = [f for f in result if isinstance(f, TTSTextFrame)]
+        self.assertEqual(frame.text, "world")
+        self.assertEqual(frame.raw_text, "[happy] world")
+
+    async def test_a_slot_of_markup_alone_leaves_out_the_markup_and_keeps_its_llm_text(self):
+        """A slot whose text is only the service's markup is completed by the
+        next slot's word: nothing is shown for it, but its LLM text still
+        reaches the context."""
+        seq = _seq()
+        await seq.register_spoken(
+            _spoken_frame("", raw_text="[[react: wow]]"), "ctx1", "<[[wow]]>", True
+        )
+        await seq.register_spoken(_spoken_frame("Yes."), "ctx1", "Yes.", True)
+
+        frames = seq.process_word("Yes.", pts=10, context_id="ctx1")
+        words = [(f.text, f.raw_text) for f in frames if isinstance(f, TTSTextFrame)]
+
+        self.assertEqual(words, [("", "[[react: wow]]"), ("Yes.", "Yes.")])
+
     async def test_remaining_text_carries_the_segment_id(self):
         seq = _seq()
         segment = _spoken_frame("hello world")
