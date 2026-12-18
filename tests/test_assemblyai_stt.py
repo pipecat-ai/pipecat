@@ -4,12 +4,16 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for the AssemblyAI streaming STT service connection parameters."""
+"""Tests for the AssemblyAI streaming STT service."""
 
 import asyncio
 import io
 import json
-import unittest
+from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, cast
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -17,64 +21,239 @@ from loguru import logger
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
+    DataFrame,
+    ErrorFrame,
+    Frame,
+    InputAudioRawFrame,
     InterimTranscriptionFrame,
+    InterruptionFrame,
+    LLMContextAssistantTurnFrame,
     ProposedUserStartedSpeakingFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
+    UserAudioRawFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.assemblyai.models import (
-    AssemblyAIConnectionParams,
-    ErrorMessage,
-    TerminationMessage,
-    TurnMessage,
-    Word,
-)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.assemblyai.models import AssemblyAIConnectionParams
 from pipecat.services.assemblyai.stt import AssemblyAISTTService, is_u3_pro_model
+from pipecat.tests.utils import run_test
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
 from tests.frame_processor_helpers import frame_processor_setup
 
-
-def _query(service: AssemblyAISTTService) -> dict[str, list[str]]:
-    """Build the WebSocket URL and return its parsed query parameters."""
-    return parse_qs(urlparse(service._build_ws_url()).query)
+FORCE_ENDPOINT = json.dumps({"type": "ForceEndpoint"})
+TERMINATE = json.dumps({"type": "Terminate"})
 
 
-def _setup_service(service: AssemblyAISTTService, monkeypatch, sample_rate: int) -> None:
-    """Set the service up with the given input sample rate, without connecting."""
+class FakeAssemblyAIConnection:
+    """One websocket connection to the fake AssemblyAI server."""
 
-    async def fake_connect():
-        pass
+    def __init__(self, server: "FakeAssemblyAI", url: str):
+        self.server = server
+        self.url = url
+        self.state = State.OPEN
+        self.messages: asyncio.Queue[str | None] = asyncio.Queue()
 
-    monkeypatch.setattr(service, "_connect", fake_connect)
+    async def send(self, message: str | bytes):
+        if self.state is not State.OPEN:
+            raise ConnectionError("connection closed")
+        self.server.sent.append(message)
+        if message == TERMINATE:
+            self.receive(
+                {"type": "Termination", "audio_duration_seconds": 1, "session_duration_seconds": 1}
+            )
+        elif message == FORCE_ENDPOINT and self.server.force_endpoint_reply:
+            self.receive(self.server.force_endpoint_reply)
+
+    def receive(self, message: dict[str, Any]):
+        """Queue a message for the service to receive."""
+        self.messages.put_nowait(json.dumps(message))
+
+    async def close(self):
+        self.state = State.CLOSED
+        self.messages.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        message = await self.messages.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+
+class FakeAssemblyAI:
+    """A fake AssemblyAI streaming server, reached through the service's websocket connect.
+
+    It records every connection and everything the service sends, answers a
+    Terminate with a Termination, and answers a ForceEndpoint with
+    ``force_endpoint_reply`` when one is given.
+    """
+
+    def __init__(self, force_endpoint_reply: dict[str, Any] | None = None):
+        self.force_endpoint_reply = force_endpoint_reply
+        self.connections: list[FakeAssemblyAIConnection] = []
+        self.sent: list[str | bytes] = []
+
+    async def connect(self, url: str, **kwargs) -> FakeAssemblyAIConnection:
+        connection = FakeAssemblyAIConnection(self, url)
+        self.connections.append(connection)
+        return connection
+
+    @property
+    def query(self) -> dict[str, list[str]]:
+        """The query parameters of the latest connection."""
+        return parse_qs(urlparse(self.connections[-1].url).query)
+
+    @property
+    def reconnects(self) -> int:
+        return len(self.connections) - 1
+
+    @property
+    def configuration_updates(self) -> list[dict[str, Any]]:
+        """The fields of every UpdateConfiguration message sent."""
+        updates = []
+        for message in self.sent:
+            if isinstance(message, str) and message.startswith("{"):
+                fields = json.loads(message)
+                if fields.pop("type") == "UpdateConfiguration":
+                    updates.append(fields)
+        return updates
+
+    @contextmanager
+    def serving(self):
+        with patch("pipecat.services.websocket_service.websocket_connect", self.connect):
+            yield self
+
+
+@dataclass
+class ServerMessageFrame(DataFrame):
+    """A message for the fake AssemblyAI server to send to the service."""
+
+    message: dict[str, Any]
+
+
+class ServerMessageSender(FrameProcessor):
+    """Has the server send each ServerMessageFrame's message once the service passes it on.
+
+    Placed after the service, so the service has handled every earlier frame
+    by then.
+    """
+
+    def __init__(self, server: FakeAssemblyAI):
+        super().__init__(enable_direct_mode=True)
+        self.server = server
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, ServerMessageFrame):
+            self.server.connections[-1].receive(frame.message)
+        else:
+            await self.push_frame(frame, direction)
+
+
+def _while_connected(
+    service: AssemblyAISTTService,
+    action: Callable[[], Awaitable[Any]] | None = None,
+    *,
+    sample_rate: int = 16000,
+) -> FakeAssemblyAI:
+    """Set the service up against a fake server, run an action, and clean it up."""
+    server = FakeAssemblyAI()
 
     async def run():
         await service.setup(frame_processor_setup(TaskManager(), audio_in_sample_rate=sample_rate))
+        if action:
+            await action()
+        await service.cleanup()
 
-    asyncio.run(run())
+    with server.serving():
+        asyncio.run(run())
+    return server
 
 
-def test_sample_rate_inherits_setup_when_omitted(monkeypatch):
+def _query(service: AssemblyAISTTService, *, sample_rate: int = 16000) -> dict[str, list[str]]:
+    """Connect the service and return the query parameters of its websocket URL."""
+    return _while_connected(service, sample_rate=sample_rate).query
+
+
+def _run(
+    service: AssemblyAISTTService,
+    *frames: Frame,
+    force_endpoint_reply: dict[str, Any] | None = None,
+) -> tuple[FakeAssemblyAI, list[Frame], list[Frame]]:
+    """Run frames through the service, connected to a fake server.
+
+    Returns the server and the frames that came out downstream and upstream.
+    """
+    server = FakeAssemblyAI(force_endpoint_reply)
+
+    async def run():
+        return await run_test(
+            Pipeline([service, ServerMessageSender(server)]), frames_to_send=list(frames)
+        )
+
+    with server.serving():
+        down, up = asyncio.run(run())
+    return server, list(down), list(up)
+
+
+def _settings(service: AssemblyAISTTService) -> AssemblyAISTTService.Settings:
+    return cast(AssemblyAISTTService.Settings, service.settings)
+
+
+def _update(**fields) -> STTUpdateSettingsFrame:
+    return STTUpdateSettingsFrame(delta=AssemblyAISTTService.Settings(**fields))
+
+
+@contextmanager
+def _warnings():
+    """Collect the warnings logged inside the block."""
+    sink = io.StringIO()
+    handler_id = logger.add(sink, level="WARNING", format="{message}")
+    try:
+        yield sink
+    finally:
+        logger.remove(handler_id)
+
+
+def _pcm(ms: int, sample: bytes = b"\1\0") -> bytes:
+    """16-bit mono audio at 16 kHz."""
+    return sample * (16 * ms)
+
+
+def _audio(ms: int, sample: bytes = b"\1\0") -> InputAudioRawFrame:
+    return InputAudioRawFrame(audio=_pcm(ms, sample), sample_rate=16000, num_channels=1)
+
+
+def _vad_stop() -> VADUserStoppedSpeakingFrame:
+    # stop_secs=0 skips the TTFB measurement.
+    return VADUserStoppedSpeakingFrame(stop_secs=0.0)
+
+
+def test_sample_rate_inherits_setup_when_omitted():
     service = AssemblyAISTTService(api_key="test-key")
 
-    _setup_service(service, monkeypatch, 8000)
+    query = _query(service, sample_rate=8000)
 
     assert service.sample_rate == 8000
-    assert _query(service)["sample_rate"] == ["8000"]
+    assert query["sample_rate"] == ["8000"]
 
 
-def test_explicit_sample_rate_overrides_setup(monkeypatch):
+def test_explicit_sample_rate_overrides_setup():
     service = AssemblyAISTTService(api_key="test-key", sample_rate=16000)
 
-    _setup_service(service, monkeypatch, 8000)
+    query = _query(service, sample_rate=8000)
 
     assert service.sample_rate == 16000
-    assert _query(service)["sample_rate"] == ["16000"]
+    assert query["sample_rate"] == ["16000"]
 
 
 def test_default_model_is_assemblyai_stt_3_7_realtime_agent():
@@ -208,7 +387,7 @@ def test_beta_variant_allows_assemblyai_turn_detection_mode():
         settings=AssemblyAISTTService.Settings(model="u3-rt-pro-beta-1"),
         vad_force_turn_endpoint=False,
     )
-    assert is_u3_pro_model(service._settings.model)
+    assert is_u3_pro_model(service.settings.model)
 
 
 def test_update_agent_context_works_for_beta_variant():
@@ -216,15 +395,10 @@ def test_update_agent_context_works_for_beta_variant():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="u3-rt-pro-beta-1"),
     )
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server = _while_connected(service, lambda: service.update_agent_context("hello"))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service.update_agent_context("hello"))
-
-    assert sent == [{"agent_context": "hello"}]
+    assert server.configuration_updates == [{"agent_context": "hello"}]
 
 
 # --- universal-3-5-pro (U3 Pro family) ---
@@ -256,7 +430,7 @@ def test_universal_3_5_pro_allows_assemblyai_turn_detection_mode():
         settings=AssemblyAISTTService.Settings(model="universal-3-5-pro"),
         vad_force_turn_endpoint=False,
     )
-    assert is_u3_pro_model(service._settings.model)
+    assert is_u3_pro_model(service.settings.model)
 
 
 def test_update_agent_context_works_for_universal_3_5_pro():
@@ -264,15 +438,10 @@ def test_update_agent_context_works_for_universal_3_5_pro():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="universal-3-5-pro"),
     )
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server = _while_connected(service, lambda: service.update_agent_context("hello"))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service.update_agent_context("hello"))
-
-    assert sent == [{"agent_context": "hello"}]
+    assert server.configuration_updates == [{"agent_context": "hello"}]
 
 
 # --- universal-3-6-pro (U3 Pro family; universal-3-5-pro upgraded) ---
@@ -304,7 +473,7 @@ def test_universal_3_6_pro_allows_assemblyai_turn_detection_mode():
         settings=AssemblyAISTTService.Settings(model="universal-3-6-pro"),
         vad_force_turn_endpoint=False,
     )
-    assert is_u3_pro_model(service._settings.model)
+    assert is_u3_pro_model(service.settings.model)
 
 
 def test_update_agent_context_works_for_universal_3_6_pro():
@@ -312,15 +481,10 @@ def test_update_agent_context_works_for_universal_3_6_pro():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="universal-3-6-pro"),
     )
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server = _while_connected(service, lambda: service.update_agent_context("hello"))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service.update_agent_context("hello"))
-
-    assert sent == [{"agent_context": "hello"}]
+    assert server.configuration_updates == [{"agent_context": "hello"}]
 
 
 # --- assemblyai-stt-3-7-realtime-agent (U3 Pro family; Universal-3.7 voice agents) ---
@@ -354,7 +518,7 @@ def test_assemblyai_stt_3_7_realtime_agent_allows_assemblyai_turn_detection_mode
         settings=AssemblyAISTTService.Settings(model="assemblyai-stt-3-7-realtime-agent"),
         vad_force_turn_endpoint=False,
     )
-    assert is_u3_pro_model(service._settings.model)
+    assert is_u3_pro_model(service.settings.model)
 
 
 def test_update_agent_context_works_for_assemblyai_stt_3_7_realtime_agent():
@@ -362,15 +526,10 @@ def test_update_agent_context_works_for_assemblyai_stt_3_7_realtime_agent():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="assemblyai-stt-3-7-realtime-agent"),
     )
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server = _while_connected(service, lambda: service.update_agent_context("hello"))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service.update_agent_context("hello"))
-
-    assert sent == [{"agent_context": "hello"}]
+    assert server.configuration_updates == [{"agent_context": "hello"}]
 
 
 def test_deprecated_connection_params_accept_assemblyai_stt_3_7_realtime_agent():
@@ -382,7 +541,7 @@ def test_deprecated_connection_params_accept_assemblyai_stt_3_7_realtime_agent()
             ),
         )
     assert _query(service)["speech_model"] == ["assemblyai-stt-3-7-realtime-agent"]
-    assert is_u3_pro_model(service._settings.model)
+    assert is_u3_pro_model(service.settings.model)
 
 
 def test_assemblyai_stt_3_7_realtime_is_not_a_voice_agent_model():
@@ -901,17 +1060,12 @@ def test_prompt_alone_raises_for_universal_streaming():
 
 def test_update_agent_context_clips_and_sends():
     service = AssemblyAISTTService(api_key="test-key")
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
-
-    service._send_update_configuration = fake_send
-    asyncio.run(service.update_agent_context("a" * 2000))
+    server = _while_connected(service, lambda: service.update_agent_context("a" * 2000))
 
     # Stored (so a reconnect re-seeds it) and sent via UpdateConfiguration, clipped.
-    assert service._settings.agent_context == "a" * 1500
-    assert sent == [{"agent_context": "a" * 1500}]
+    assert _settings(service).agent_context == "a" * 1500
+    assert server.configuration_updates == [{"agent_context": "a" * 1500}]
 
 
 def test_update_agent_context_noop_for_non_u3():
@@ -919,63 +1073,32 @@ def test_update_agent_context_noop_for_non_u3():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="universal-streaming-english"),
     )
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server = _while_connected(service, lambda: service.update_agent_context("hello"))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service.update_agent_context("hello"))
-
-    assert sent == []
-    assert service._settings.agent_context is None
+    assert server.configuration_updates == []
+    assert _settings(service).agent_context is None
 
 
 def test_update_agent_context_ignores_empty_text():
     service = AssemblyAISTTService(api_key="test-key")
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server = _while_connected(service, lambda: service.update_agent_context(""))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service.update_agent_context(""))
-
-    assert sent == []
+    assert server.configuration_updates == []
 
 
-# --- _update_settings routing for hot-updatable fields ---
-
-
-def _stub_connection(service: AssemblyAISTTService) -> tuple[list, list]:
-    """Stub out network methods; return (sent UpdateConfigurations, reconnects)."""
-    sent, reconnects = [], []
-
-    async def fake_send(**fields):
-        sent.append(fields)
-
-    async def fake_disconnect():
-        reconnects.append("disconnect")
-
-    async def fake_connect():
-        reconnects.append("connect")
-
-    service._send_update_configuration = fake_send
-    service._disconnect = fake_disconnect
-    service._connect = fake_connect
-    return sent, reconnects
+# --- Settings updates for hot-updatable fields ---
 
 
 def test_update_settings_agent_context_only_sends_without_reconnect():
     service = AssemblyAISTTService(api_key="test-key")
-    sent, reconnects = _stub_connection(service)
 
-    delta = AssemblyAISTTService.Settings(agent_context="a" * 2000)
-    asyncio.run(service._update_settings(delta))
+    server, _, _ = _run(service, _update(agent_context="a" * 2000))
 
     # Hot update: clipped UpdateConfiguration, no reconnect.
-    assert sent == [{"agent_context": "a" * 1500}]
-    assert reconnects == []
+    assert server.configuration_updates == [{"agent_context": "a" * 1500}]
+    assert server.reconnects == 0
 
 
 def test_update_settings_agent_context_not_sent_for_non_u3():
@@ -983,38 +1106,32 @@ def test_update_settings_agent_context_not_sent_for_non_u3():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="universal-streaming-english"),
     )
-    sent, reconnects = _stub_connection(service)
 
-    delta = AssemblyAISTTService.Settings(agent_context="hello")
-    asyncio.run(service._update_settings(delta))
+    server, _, _ = _run(service, _update(agent_context="hello"))
 
     # agent_context is u3-rt-pro-only; nothing goes to the server.
-    assert sent == []
-    assert reconnects == []
+    assert server.configuration_updates == []
+    assert server.reconnects == 0
 
 
 def test_update_settings_language_codes_only_sends_without_reconnect():
     service = AssemblyAISTTService(api_key="test-key")
-    sent, reconnects = _stub_connection(service)
 
-    delta = AssemblyAISTTService.Settings(language_codes=[Language.EN, Language.ES])
-    asyncio.run(service._update_settings(delta))
+    server, _, _ = _run(service, _update(language_codes=[Language.EN, Language.ES]))
 
     # Hot update: UpdateConfiguration carries the resolved codes, no reconnect.
-    assert sent == [{"language_codes": ["en", "es"]}]
-    assert reconnects == []
+    assert server.configuration_updates == [{"language_codes": ["en", "es"]}]
+    assert server.reconnects == 0
 
 
 def test_update_settings_language_codes_empty_list_clears_steering():
     service = AssemblyAISTTService(api_key="test-key")
-    sent, reconnects = _stub_connection(service)
 
-    delta = AssemblyAISTTService.Settings(language_codes=[])
-    asyncio.run(service._update_settings(delta))
+    server, _, _ = _run(service, _update(language_codes=[]))
 
     # An empty list is the server's "clear steering back to the model default".
-    assert sent == [{"language_codes": []}]
-    assert reconnects == []
+    assert server.configuration_updates == [{"language_codes": []}]
+    assert server.reconnects == 0
 
 
 @pytest.mark.parametrize(
@@ -1025,21 +1142,15 @@ def test_update_settings_language_codes_not_sent_for_non_u3(model):
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model=model),
     )
-    sent, reconnects = _stub_connection(service)
 
-    sink = io.StringIO()
-    handler_id = logger.add(sink, level="WARNING", format="{message}")
-    try:
-        delta = AssemblyAISTTService.Settings(language_codes=[Language.ES])
-        asyncio.run(service._update_settings(delta))
-    finally:
-        logger.remove(handler_id)
+    with _warnings() as warnings:
+        server, _, _ = _run(service, _update(language_codes=[Language.ES]))
 
-    # Steering is U3 Pro-only; the server would discard this, so don't send it —
+    # Steering is U3 Pro-only; the server would discard this, so don't send it,
     # and don't reconnect either, since those models aren't steered at all.
-    assert sent == []
-    assert reconnects == []
-    assert "only supported by U3 Pro models" in sink.getvalue()
+    assert server.configuration_updates == []
+    assert server.reconnects == 0
+    assert "only supported by U3 Pro models" in warnings.getvalue()
 
 
 def test_update_settings_language_codes_non_u3_warns_once():
@@ -1047,52 +1158,41 @@ def test_update_settings_language_codes_non_u3_warns_once():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="universal-streaming-english"),
     )
-    _stub_connection(service)
 
-    sink = io.StringIO()
-    handler_id = logger.add(sink, level="WARNING", format="{message}")
-    try:
-        asyncio.run(
-            service._update_settings(AssemblyAISTTService.Settings(language_codes=[Language.ES]))
+    with _warnings() as warnings:
+        _run(
+            service,
+            _update(language_codes=[Language.ES]),
+            _update(language_codes=[Language.FR]),
         )
-        asyncio.run(
-            service._update_settings(AssemblyAISTTService.Settings(language_codes=[Language.FR]))
-        )
-    finally:
-        logger.remove(handler_id)
 
     # A language-switching bot would otherwise warn on every attempt.
-    assert sink.getvalue().count("only supported by U3 Pro models") == 1
+    assert warnings.getvalue().count("only supported by U3 Pro models") == 1
 
 
 def test_update_settings_language_codes_with_agent_context_sends_both():
     service = AssemblyAISTTService(api_key="test-key")
-    sent, reconnects = _stub_connection(service)
 
-    delta = AssemblyAISTTService.Settings(agent_context="Hello.", language_codes=[Language.ES])
-    asyncio.run(service._update_settings(delta))
+    server, _, _ = _run(service, _update(agent_context="Hello.", language_codes=[Language.ES]))
 
     # Both fields are hot-updatable, so neither triggers a reconnect.
-    assert sent == [{"agent_context": "Hello."}, {"language_codes": ["es"]}]
-    assert reconnects == []
+    assert server.configuration_updates == [
+        {"agent_context": "Hello."},
+        {"language_codes": ["es"]},
+    ]
+    assert server.reconnects == 0
 
 
 def test_update_settings_language_codes_over_limit_ignored():
     service = AssemblyAISTTService(api_key="test-key")
-    sent, reconnects = _stub_connection(service)
 
-    sink = io.StringIO()
-    handler_id = logger.add(sink, level="WARNING", format="{message}")
-    try:
-        delta = AssemblyAISTTService.Settings(language_codes=OVER_LIMIT_LANGUAGES)
-        asyncio.run(service._update_settings(delta))
-    finally:
-        logger.remove(handler_id)
+    with _warnings() as warnings:
+        server, _, _ = _run(service, _update(language_codes=OVER_LIMIT_LANGUAGES))
 
     # AssemblyAI closes the session on an over-long list, so it is never sent.
-    assert sent == []
-    assert reconnects == []
-    assert "at most 10 languages" in sink.getvalue()
+    assert server.configuration_updates == []
+    assert server.reconnects == 0
+    assert "at most 10 languages" in warnings.getvalue()
 
 
 def test_update_settings_language_codes_over_limit_leaves_settings_intact():
@@ -1100,14 +1200,15 @@ def test_update_settings_language_codes_over_limit_leaves_settings_intact():
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(language_codes=[Language.ES]),
     )
-    _stub_connection(service)
 
-    asyncio.run(
-        service._update_settings(AssemblyAISTTService.Settings(language_codes=OVER_LIMIT_LANGUAGES))
+    # A connect-time change afterwards reconnects with the URL built from the settings.
+    server, _, _ = _run(
+        service, _update(language_codes=OVER_LIMIT_LANGUAGES), _update(vad_threshold=0.5)
     )
 
-    # A rejected list must not reach _settings, which a reconnect rebuilds from.
-    assert _query(service)["language_codes"] == [json.dumps(["es"])]
+    # A rejected list must not reach the settings, which a reconnect rebuilds from.
+    assert server.reconnects == 1
+    assert server.query["language_codes"] == [json.dumps(["es"])]
 
 
 def test_update_settings_over_limit_language_codes_still_reconnects_for_other_fields():
@@ -1115,127 +1216,103 @@ def test_update_settings_over_limit_language_codes_still_reconnects_for_other_fi
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(language_codes=[Language.ES]),
     )
-    sent, reconnects = _stub_connection(service)
 
-    delta = AssemblyAISTTService.Settings(
-        model="u3-rt-pro",
-        language_codes=OVER_LIMIT_LANGUAGES,
-    )
-    asyncio.run(service._update_settings(delta))
+    server, _, _ = _run(service, _update(model="u3-rt-pro", language_codes=OVER_LIMIT_LANGUAGES))
 
     # Dropping language_codes leaves the connect-time model change to reconnect,
     # and the rebuilt URL carries the previous steering.
-    assert reconnects == ["disconnect", "connect"]
-    assert sent == []
-    assert _query(service)["language_codes"] == [json.dumps(["es"])]
+    assert server.reconnects == 1
+    assert server.configuration_updates == []
+    assert server.query["speech_model"] == ["u3-rt-pro"]
+    assert server.query["language_codes"] == [json.dumps(["es"])]
 
 
 def test_update_settings_mixed_delta_reconnects_without_update_configuration():
     service = AssemblyAISTTService(api_key="test-key")
-    sent, reconnects = _stub_connection(service)
 
-    delta = AssemblyAISTTService.Settings(agent_context="hello", vad_threshold=0.5)
-    asyncio.run(service._update_settings(delta))
+    server, _, _ = _run(service, _update(agent_context="hello", vad_threshold=0.5))
 
-    # Connect-time field changed → reconnect; the new connection's URL
+    # Connect-time field changed, so it reconnects; the new connection's URL
     # re-seeds agent_context, so no separate UpdateConfiguration is sent.
-    assert sent == []
-    assert reconnects == ["disconnect", "connect"]
-    assert "agent_context" in service._build_ws_url()
+    assert server.configuration_updates == []
+    assert server.reconnects == 1
+    assert server.query["agent_context"] == ["hello"]
 
 
-# --- _process_assistant_turn ---
+# --- Assistant turns (context carryover) ---
 
 
-def test__process_assistant_turn_delegates_to_update_agent_context():
+def _assistant_turn(text: str) -> LLMContextAssistantTurnFrame:
+    return LLMContextAssistantTurnFrame(text=text, timestamp="2026-01-01T00:00:00Z")
+
+
+def test_assistant_turn_updates_agent_context():
     service = AssemblyAISTTService(api_key="test-key")
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server, _, _ = _run(service, _assistant_turn("Hello there."))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service._process_assistant_turn("Hello there."))
-
-    assert sent == [{"agent_context": "Hello there."}]
-    assert service._settings.agent_context == "Hello there."
+    assert server.configuration_updates == [{"agent_context": "Hello there."}]
+    assert _settings(service).agent_context == "Hello there."
 
 
-def test__process_assistant_turn_noop_for_non_u3():
+def test_assistant_turn_noop_for_non_u3():
     service = AssemblyAISTTService(
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(model="universal-streaming-english"),
     )
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server, _, _ = _run(service, _assistant_turn("Hello."))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service._process_assistant_turn("Hello."))
-
-    assert sent == []
+    assert server.configuration_updates == []
 
 
-def test__process_assistant_turn_noop_when_carryover_disabled():
+def test_assistant_turn_noop_when_carryover_disabled():
     service = AssemblyAISTTService(
         api_key="test-key",
         settings=AssemblyAISTTService.Settings(previous_context_n_turns=0),
     )
-    sent = []
 
-    async def fake_send(**fields):
-        sent.append(fields)
+    server, _, _ = _run(service, _assistant_turn("Hello."))
 
-    service._send_update_configuration = fake_send
-    asyncio.run(service._process_assistant_turn("Hello."))
-
-    assert sent == []
+    assert server.configuration_updates == []
 
 
 def test_speech_started_proposes_turn_without_interrupting():
     # The service proposes the turn; the user turn strategies decide it and own
     # the interruption, so nothing is interrupted from here.
     service = AssemblyAISTTService(api_key="test-key", vad_force_turn_endpoint=False)
-    events = []
 
-    async def fake_broadcast_frame(frame_cls, **kwargs):
-        events.append(("broadcast", frame_cls))
+    _, down, up = _run(service, ServerMessageFrame({"type": "SpeechStarted", "timestamp": 0}))
 
-    async def fake_broadcast_interruption():
-        events.append(("interruption", None))
-
-    service.broadcast_frame = fake_broadcast_frame
-    service.broadcast_interruption = fake_broadcast_interruption
-
-    asyncio.run(service._handle_speech_started(None))
-
-    assert events == [("broadcast", ProposedUserStartedSpeakingFrame)]
+    assert any(isinstance(f, ProposedUserStartedSpeakingFrame) for f in down)
+    assert any(isinstance(f, ProposedUserStartedSpeakingFrame) for f in up)
+    assert not any(isinstance(f, InterruptionFrame) for f in down + up)
 
 
 def test_termination_acknowledges_without_ending_pipeline():
     # The server sends Termination in reply to our Terminate, including on a
     # settings-triggered reconnect, so it must not end the pipeline.
     service = AssemblyAISTTService(api_key="test-key")
-    pushed = []
+    termination = {
+        "type": "Termination",
+        "audio_duration_seconds": 1,
+        "session_duration_seconds": 2,
+    }
 
-    async def fake_push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    service.push_frame = fake_push_frame
-
-    message = TerminationMessage(
-        type="Termination", audio_duration_seconds=1, session_duration_seconds=2
+    _, down, up = _run(
+        service,
+        ServerMessageFrame(termination),
+        ServerMessageFrame(_turn("Hello", end_of_turn=True)),
     )
-    asyncio.run(service._handle_termination(message))
 
-    assert service._termination_event.is_set()
-    assert pushed == []
+    # The session goes on: a later turn is still transcribed, and nothing else is pushed.
+    assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["Hello"]
+    assert [type(f).__name__ for f in up] == ["STTMetadataFrame"]
 
 
 def test_should_interrupt_rides_on_recommended_strategies():
-    # should_interrupt no longer gates a local broadcast; it configures the
-    # strategies the service recommends via its metadata frame.
+    # should_interrupt configures the strategies the service recommends via its
+    # metadata frame.
     for should_interrupt in (True, False):
         service = AssemblyAISTTService(
             api_key="test-key",
@@ -1256,31 +1333,36 @@ def _turn(
     end_of_turn: bool,
     speaker: str | None = None,
     words: list[tuple[str, str | None]] | None = None,
-) -> TurnMessage:
-    return TurnMessage(
-        turn_order=0,
-        turn_is_formatted=end_of_turn,
-        end_of_turn=end_of_turn,
-        transcript=transcript,
-        end_of_turn_confidence=1.0,
-        words=[
-            Word(start=0, end=1, text=text, confidence=1.0, word_is_final=True, speaker=label)
+) -> dict[str, Any]:
+    """A Turn message as AssemblyAI sends it."""
+    message: dict[str, Any] = {
+        "type": "Turn",
+        "turn_order": 0,
+        "turn_is_formatted": end_of_turn,
+        "end_of_turn": end_of_turn,
+        "transcript": transcript,
+        "end_of_turn_confidence": 1.0,
+        "words": [
+            {
+                "start": 0,
+                "end": 1,
+                "text": text,
+                "confidence": 1.0,
+                "word_is_final": True,
+                "speaker": label,
+            }
             for text, label in words or []
         ],
-        speaker=speaker,
-    )
+    }
+    if speaker is not None:
+        message["speaker_label"] = speaker
+    return message
 
 
-def _transcription_frames(service: AssemblyAISTTService, message: TurnMessage) -> list:
-    """Run one Turn message through the service and return the pushed frames."""
-    pushed = []
-
-    async def fake_push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    service.push_frame = fake_push_frame
-    asyncio.run(service._handle_transcription(message))
-    return [f for f in pushed if isinstance(f, (TranscriptionFrame, InterimTranscriptionFrame))]
+def _transcription_frames(service: AssemblyAISTTService, *frames: Frame) -> list:
+    """Run frames through the service and return the transcriptions it pushed."""
+    _, down, _ = _run(service, *frames)
+    return [f for f in down if isinstance(f, (TranscriptionFrame, InterimTranscriptionFrame))]
 
 
 @pytest.mark.parametrize("vad_force_turn_endpoint", [True, False])
@@ -1290,9 +1372,13 @@ def test_final_turn_carries_speaker_and_keeps_user_id(vad_force_turn_endpoint):
         vad_force_turn_endpoint=vad_force_turn_endpoint,
         settings=AssemblyAISTTService.Settings(speaker_labels=True),
     )
-    service._user_id = "session-user"
+    user_audio = UserAudioRawFrame(
+        audio=_pcm(10), sample_rate=16000, num_channels=1, user_id="session-user"
+    )
 
-    frames = _transcription_frames(service, _turn("Hello", end_of_turn=True, speaker="A"))
+    frames = _transcription_frames(
+        service, user_audio, ServerMessageFrame(_turn("Hello", end_of_turn=True, speaker="A"))
+    )
 
     assert len(frames) == 1
     assert isinstance(frames[0], TranscriptionFrame)
@@ -1309,7 +1395,7 @@ def test_interim_turn_without_speaker_has_no_label():
         ),
     )
 
-    frames = _transcription_frames(service, _turn("Hel", end_of_turn=False))
+    frames = _transcription_frames(service, ServerMessageFrame(_turn("Hel", end_of_turn=False)))
 
     assert isinstance(frames[0], InterimTranscriptionFrame)
     assert frames[0].text == "Hel"
@@ -1324,7 +1410,9 @@ def test_speaker_format_setting_labels_text():
         ),
     )
 
-    frames = _transcription_frames(service, _turn("Hello", end_of_turn=True, speaker="B"))
+    frames = _transcription_frames(
+        service, ServerMessageFrame(_turn("Hello", end_of_turn=True, speaker="B"))
+    )
 
     assert frames[0].text == "B: Hello"
     assert frames[0].speaker.label == "B"
@@ -1334,7 +1422,7 @@ def test_deprecated_speaker_format_arg_moves_to_settings():
     with pytest.warns(DeprecationWarning, match="speaker_format"):
         service = AssemblyAISTTService(api_key="test-key", speaker_format="{speaker}: {text}")
 
-    assert service._settings.speaker_format == "{speaker}: {text}"
+    assert _settings(service).speaker_format == "{speaker}: {text}"
 
 
 def test_speaker_format_not_sent_to_assemblyai():
@@ -1347,15 +1435,19 @@ def test_speaker_format_not_sent_to_assemblyai():
 
 
 def test_update_settings_speaker_format_does_not_reconnect():
-    service = AssemblyAISTTService(api_key="test-key")
-    sent, reconnects = _stub_connection(service)
+    service = AssemblyAISTTService(
+        api_key="test-key", settings=AssemblyAISTTService.Settings(speaker_labels=True)
+    )
 
-    delta = AssemblyAISTTService.Settings(speaker_format="{speaker}: {text}")
-    changed = asyncio.run(service._update_settings(delta))
+    server, down, _ = _run(
+        service,
+        _update(speaker_format="{speaker}: {text}"),
+        ServerMessageFrame(_turn("Hello", end_of_turn=True, speaker="B")),
+    )
 
-    assert "speaker_format" in changed
-    assert sent == []
-    assert reconnects == []
+    assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["B: Hello"]
+    assert server.configuration_updates == []
+    assert server.reconnects == 0
 
 
 @pytest.mark.parametrize("placeholder", ["PENDING", "UNKNOWN"])
@@ -1367,7 +1459,9 @@ def test_unassigned_speaker_is_not_a_label(placeholder):
         ),
     )
 
-    frames = _transcription_frames(service, _turn("Hello", end_of_turn=True, speaker=placeholder))
+    frames = _transcription_frames(
+        service, ServerMessageFrame(_turn("Hello", end_of_turn=True, speaker=placeholder))
+    )
 
     assert frames[0].speaker is None
     assert frames[0].text == "Hello"
@@ -1377,20 +1471,14 @@ def test_speaker_revision_is_not_an_error():
     service = AssemblyAISTTService(
         api_key="test-key", settings=AssemblyAISTTService.Settings(speaker_labels=True)
     )
-    errors = []
-
-    async def fake_push_error(*args, **kwargs):
-        errors.append((args, kwargs))
-
-    service.push_error = fake_push_error
     message = {
         "type": "SpeakerRevision",
         "revisions": [{"turn_order": 0, "speaker_label": "B", "words": []}],
     }
 
-    asyncio.run(service._handle_message(message))
+    _, _, up = _run(service, ServerMessageFrame(message))
 
-    assert errors == []
+    assert not any(isinstance(f, ErrorFrame) for f in up)
 
 
 def test_final_turn_is_split_by_word_speakers():
@@ -1418,7 +1506,7 @@ def test_final_turn_is_split_by_word_speakers():
         ],
     )
 
-    frames = _transcription_frames(service, message)
+    frames = _transcription_frames(service, ServerMessageFrame(message))
 
     assert [(f.speaker, f.text, f.finalized) for f in frames] == [
         (TranscriptionSpeaker("B", 1), "B: Mine is the banana.", False),
@@ -1437,7 +1525,7 @@ def test_unassigned_word_takes_the_turn_speaker():
         words=[("Yeah.", "PENDING"), ("Different.", "A")],
     )
 
-    frames = _transcription_frames(service, message)
+    frames = _transcription_frames(service, ServerMessageFrame(message))
 
     assert [(f.speaker, f.text) for f in frames] == [
         (TranscriptionSpeaker("A", 1), "Yeah. Different."),
@@ -1455,51 +1543,25 @@ def test_turn_speaker_is_used_when_words_do_not_match_the_transcript():
         words=[("It", "A"), ("takes", "A"), ("forty", "B"), ("minutes.", "B")],
     )
 
-    frames = _transcription_frames(service, message)
+    frames = _transcription_frames(service, ServerMessageFrame(message))
 
     assert [(f.speaker, f.text) for f in frames] == [
         (TranscriptionSpeaker("A", 1), "It takes 40 minutes."),
     ]
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def test_disconnect_terminates_an_open_session_before_closing():
     service = AssemblyAISTTService(api_key="test-key")
-    service._audio_buffer.extend(b"\1\2")
-    events = []
 
-    class FakeWebsocket:
-        state = State.OPEN
+    with _warnings() as warnings:
+        server, _, up = _run(service, _audio(30))
 
-        async def send(self, message):
-            events.append(("send", message))
-            if message == json.dumps({"type": "Terminate"}):
-                # The receive loop sets this on the server's Termination reply.
-                service._termination_event.set()
-
-        async def close(self):
-            events.append("close")
-
-    async def fake_cancel_task(task, timeout=None):
-        events.append(("cancel", task))
-
-    service._websocket = FakeWebsocket()
-    service._receive_task = "receive-task"
-    service.cancel_task = fake_cancel_task
-
-    asyncio.run(service._disconnect())
-
-    assert events == [
-        ("send", b"\1\2"),
-        ("send", json.dumps({"type": "Terminate"})),
-        ("cancel", "receive-task"),
-        "close",
-    ]
-    assert service._receive_task is None
-    assert service._websocket is None
+    # The buffered 30 ms tail goes out, then a Terminate. The connection is
+    # closed only once the server's Termination reply has arrived.
+    assert server.sent == [_pcm(30), TERMINATE]
+    assert server.connections[-1].state is State.CLOSED
+    assert "timed out waiting for termination" not in warnings.getvalue()
+    assert not any(isinstance(f, ErrorFrame) for f in up)
 
 
 # --- mode="manual" ---
@@ -1510,15 +1572,13 @@ def test_disconnect_terminates_an_open_session_before_closing():
 # assemblyai-stt-3-7-realtime-agent supports it; the server rejects other
 # models with error 3006.
 
-_MANUAL_MODEL = "assemblyai-stt-3-7-realtime-agent"
-_FORCE_ENDPOINT = json.dumps({"type": "ForceEndpoint"})
-_TERMINATE = json.dumps({"type": "Terminate"})
+MANUAL_MODEL = "assemblyai-stt-3-7-realtime-agent"
 
 
 def _manual_service(**settings) -> AssemblyAISTTService:
     return AssemblyAISTTService(
         api_key="test-key",
-        settings=AssemblyAISTTService.Settings(model=_MANUAL_MODEL, mode="manual", **settings),
+        settings=AssemblyAISTTService.Settings(model=MANUAL_MODEL, mode="manual", **settings),
     )
 
 
@@ -1570,7 +1630,7 @@ def test_mode_manual_requires_vad_force_turn_endpoint():
         AssemblyAISTTService(
             api_key="test-key",
             vad_force_turn_endpoint=False,
-            settings=AssemblyAISTTService.Settings(model=_MANUAL_MODEL, mode="manual"),
+            settings=AssemblyAISTTService.Settings(model=MANUAL_MODEL, mode="manual"),
         )
 
 
@@ -1608,7 +1668,7 @@ def test_other_modes_keep_pipecat_turn_silence(mode):
 def test_pipecat_mode_uses_manual_mode_by_default():
     query = _query(AssemblyAISTTService(api_key="test-key"))
 
-    assert query["speech_model"] == [_MANUAL_MODEL]
+    assert query["speech_model"] == [MANUAL_MODEL]
     assert query["mode"] == ["manual"]
     assert "min_turn_silence" not in query
     assert "max_turn_silence" not in query
@@ -1663,28 +1723,25 @@ def test_update_settings_ignores_switching_into_manual_mode():
     service = AssemblyAISTTService(
         api_key="test-key", settings=AssemblyAISTTService.Settings(mode="balanced")
     )
-    _, reconnects = _stub_connection(service)
 
-    changed = asyncio.run(service._update_settings(AssemblyAISTTService.Settings(mode="manual")))
+    server, _, _ = _run(service, _update(mode="manual"))
 
-    assert changed == {}
-    assert service._settings.mode == "balanced"
-    assert reconnects == []
+    assert _settings(service).mode == "balanced"
+    assert server.reconnects == 0
 
 
 def test_update_settings_does_not_enter_manual_mode_on_a_model_change():
     service = AssemblyAISTTService(
         api_key="test-key", settings=AssemblyAISTTService.Settings(model="universal-3-6-pro")
     )
-    _, reconnects = _stub_connection(service)
 
-    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(model=_MANUAL_MODEL)))
+    server, _, _ = _run(service, _update(model=MANUAL_MODEL))
 
-    query = _query(service)
-    assert query["speech_model"] == [_MANUAL_MODEL]
+    query = server.query
+    assert query["speech_model"] == [MANUAL_MODEL]
     assert "mode" not in query
     assert query["max_turn_silence"] == ["100"]
-    assert reconnects == ["disconnect", "connect"]
+    assert server.reconnects == 1
 
 
 @pytest.mark.parametrize(
@@ -1692,258 +1749,170 @@ def test_update_settings_does_not_enter_manual_mode_on_a_model_change():
 )
 def test_update_settings_leaves_manual_mode_for_a_preset(service_factory):
     service = service_factory()
-    _, reconnects = _stub_connection(service)
 
-    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(mode="balanced")))
+    server, _, _ = _run(service, _update(mode="balanced"))
 
-    query = _query(service)
+    query = server.query
     assert query["mode"] == ["balanced"]
     assert query["min_turn_silence"] == ["100"]
     assert query["max_turn_silence"] == ["100"]
-    assert reconnects == ["disconnect", "connect"]
+    assert server.reconnects == 1
 
 
 def test_update_settings_default_manual_mode_left_for_a_model_without_it():
     service = AssemblyAISTTService(api_key="test-key")
-    _, reconnects = _stub_connection(service)
 
-    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(model="universal-3-6-pro")))
+    server, _, _ = _run(service, _update(model="universal-3-6-pro"))
 
-    query = _query(service)
+    query = server.query
     assert query["speech_model"] == ["universal-3-6-pro"]
     assert "mode" not in query
     assert query["min_turn_silence"] == ["100"]
     assert query["max_turn_silence"] == ["100"]
-    assert reconnects == ["disconnect", "connect"]
+    assert server.reconnects == 1
 
 
 def test_update_settings_default_manual_mode_left_for_speaker_labels():
     service = AssemblyAISTTService(api_key="test-key")
-    _, reconnects = _stub_connection(service)
 
-    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(speaker_labels=True)))
+    server, _, _ = _run(service, _update(speaker_labels=True))
 
-    query = _query(service)
+    query = server.query
     assert query["speaker_labels"] == ["true"]
     assert "mode" not in query
     assert query["max_turn_silence"] == ["100"]
-    assert reconnects == ["disconnect", "connect"]
+    assert server.reconnects == 1
 
 
 def test_update_settings_ignores_a_model_without_explicit_manual_mode():
     """The server would reject the reconnect with mode=manual on that model."""
     service = _manual_service()
-    _, reconnects = _stub_connection(service)
 
-    changed = asyncio.run(
-        service._update_settings(AssemblyAISTTService.Settings(model="universal-3-6-pro"))
-    )
+    server, _, _ = _run(service, _update(model="universal-3-6-pro"))
 
-    assert changed == {}
-    assert service._settings.model == _MANUAL_MODEL
-    assert _query(service)["mode"] == ["manual"]
-    assert reconnects == []
+    assert _settings(service).model == MANUAL_MODEL
+    assert server.query["mode"] == ["manual"]
+    assert server.reconnects == 0
 
 
 def test_update_settings_still_switches_between_other_modes():
     service = AssemblyAISTTService(
         api_key="test-key", settings=AssemblyAISTTService.Settings(mode="balanced")
     )
-    _, reconnects = _stub_connection(service)
 
-    asyncio.run(service._update_settings(AssemblyAISTTService.Settings(mode="max_accuracy")))
+    server, _, _ = _run(service, _update(mode="max_accuracy"))
 
-    assert service._settings.mode == "max_accuracy"
-    assert reconnects == ["disconnect", "connect"]
+    assert _settings(service).mode == "max_accuracy"
+    assert server.query["mode"] == ["max_accuracy"]
+    assert server.reconnects == 1
 
 
 def test_update_settings_ignores_speaker_labels_in_manual_mode():
     service = _manual_service()
-    _, reconnects = _stub_connection(service)
 
-    changed = asyncio.run(
-        service._update_settings(AssemblyAISTTService.Settings(speaker_labels=True))
-    )
+    server, _, _ = _run(service, _update(speaker_labels=True))
 
-    assert changed == {}
-    assert service._settings.speaker_labels is None
-    assert reconnects == []
-
-
-class _RecordingWebsocket:
-    state = State.OPEN
-
-    def __init__(self):
-        self.sent: list = []
-
-    async def send(self, message):
-        self.sent.append(message)
-
-
-def _pcm(ms: int, sample: bytes = b"\1\0") -> bytes:
-    """16-bit mono audio at 16 kHz."""
-    return sample * (16 * ms)
-
-
-def _live_service(monkeypatch, *, manual: bool = True) -> tuple[AssemblyAISTTService, list]:
-    """A service set up at 16 kHz with a recording websocket, and what it sends."""
-    service = _manual_service() if manual else AssemblyAISTTService(api_key="test-key")
-    _setup_service(service, monkeypatch, 16000)
-    websocket = _RecordingWebsocket()
-    service._websocket = websocket
-
-    async def fake_push_frame(frame, direction=None):
-        pass
-
-    service.push_frame = fake_push_frame
-    return service, websocket.sent
-
-
-async def _send_audio(service: AssemblyAISTTService, audio: bytes):
-    async for _ in service.run_stt(audio):
-        pass
-
-
-async def _vad_stop(service: AssemblyAISTTService):
-    # stop_secs=0 skips the TTFB measurement, which would start a task.
-    await service.process_frame(
-        VADUserStoppedSpeakingFrame(stop_secs=0.0), FrameDirection.DOWNSTREAM
-    )
+    assert _settings(service).speaker_labels is None
+    assert server.reconnects == 0
 
 
 @pytest.mark.parametrize("manual", [True, False])
-def test_vad_stop_sends_force_endpoint_after_the_buffered_audio(monkeypatch, manual):
+def test_vad_stop_sends_force_endpoint_after_the_buffered_audio(manual):
     """The tail of the turn reaches AssemblyAI before the ForceEndpoint, so the
     final covers all of it."""
-    service, sent = _live_service(monkeypatch, manual=manual)
+    service = _manual_service() if manual else AssemblyAISTTService(api_key="test-key")
 
-    async def run():
-        await _send_audio(service, _pcm(130))  # two full 50 ms chunks and a 30 ms tail
-        await _vad_stop(service)
+    server, down, _ = _run(
+        service,
+        _audio(130),  # two full 50 ms chunks and a 30 ms tail
+        _vad_stop(),
+        force_endpoint_reply=_turn("Hello", end_of_turn=True),
+    )
 
-    asyncio.run(run())
-
-    assert [len(m) // 32 for m in sent[:3]] == [50, 50, 30]
-    assert sent[3] == _FORCE_ENDPOINT
-    assert service._finalize_requested
-
-
-def test_vad_stop_sends_force_endpoint_when_no_audio_is_left(monkeypatch):
-    service, sent = _live_service(monkeypatch)
-
-    async def run():
-        await _send_audio(service, _pcm(100))
-        await _vad_stop(service)
-
-    asyncio.run(run())
-
-    assert [len(m) // 32 for m in sent[:2]] == [50, 50]
-    assert sent[2:] == [_FORCE_ENDPOINT]
+    assert [len(m) // 32 for m in server.sent[:3]] == [50, 50, 30]
+    assert server.sent[3] == FORCE_ENDPOINT
+    # The ForceEndpoint's final is marked finalized.
+    transcriptions = [f for f in down if isinstance(f, TranscriptionFrame)]
+    assert [(f.text, f.finalized) for f in transcriptions] == [("Hello", True)]
 
 
-def test_vad_stop_holds_a_tail_under_20ms_for_the_next_chunk(monkeypatch):
+def test_vad_stop_sends_force_endpoint_when_no_audio_is_left():
+    service = _manual_service()
+
+    server, _, _ = _run(service, _audio(100), _vad_stop())
+
+    assert [len(m) // 32 for m in server.sent[:2]] == [50, 50]
+    assert server.sent[2:] == [FORCE_ENDPOINT, TERMINATE]
+
+
+def test_vad_stop_holds_a_tail_under_20ms_for_the_next_chunk():
     """AssemblyAI rejects audio chunks under 20 ms (error 3007), and a VAD stop can
     leave a shorter tail. It goes out at the start of the next chunk: padding it
     would insert audio and shift every later word timestamp."""
-    service, sent = _live_service(monkeypatch)
+    service = _manual_service()
 
-    async def run():
-        await _send_audio(service, _pcm(10, b"\1\0"))
-        await _vad_stop(service)
-        await _send_audio(service, _pcm(40, b"\2\0"))
-
-    asyncio.run(run())
+    server, _, _ = _run(service, _audio(10, b"\1\0"), _vad_stop(), _audio(40, b"\2\0"))
 
     # One full chunk: the held 10 ms, then the next 40 ms, with nothing inserted.
-    assert sent == [_FORCE_ENDPOINT, _pcm(10, b"\1\0") + _pcm(40, b"\2\0")]
+    assert server.sent == [FORCE_ENDPOINT, _pcm(10, b"\1\0") + _pcm(40, b"\2\0"), TERMINATE]
 
 
-def test_disconnect_pads_a_tail_under_20ms(monkeypatch):
+def test_disconnect_pads_a_tail_under_20ms():
     """No audio follows the last tail, so it's padded with silence instead."""
-    service, sent = _live_service(monkeypatch)
-    service._websocket.close = lambda: asyncio.sleep(0)
+    service = _manual_service()
 
-    async def fake_send(message):
-        sent.append(message)
-        if message == _TERMINATE:
-            service._termination_event.set()
+    server, _, _ = _run(service, _audio(10))
 
-    service._websocket.send = fake_send
-
-    async def run():
-        await _send_audio(service, _pcm(10))
-        await service._disconnect()
-
-    asyncio.run(run())
-
-    assert sent == [_pcm(10) + b"\0" * 320, _TERMINATE]  # 10 ms, padded to 20 ms
+    assert server.sent == [_pcm(10) + b"\0" * 320, TERMINATE]  # 10 ms, padded to 20 ms
 
 
-def _empty_final() -> TurnMessage:
+def _empty_final() -> dict[str, Any]:
     return _turn("", end_of_turn=True)
-
-
-def _handled_frames(service: AssemblyAISTTService, message: TurnMessage) -> list:
-    pushed = []
-
-    async def fake_push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    service.push_frame = fake_push_frame
-    asyncio.run(service._handle_transcription(message))
-    return pushed
 
 
 def test_empty_final_after_force_endpoint_finalizes_the_turn():
     """A ForceEndpoint with nothing to end gets an empty final. It still confirms
     the finalize, so the user turn doesn't wait out the STT timeout."""
     service = _manual_service()
-    service.request_finalize()
 
-    frames = _handled_frames(service, _empty_final())
+    _, down, _ = _run(service, _vad_stop(), force_endpoint_reply=_empty_final())
 
-    assert [type(f) for f in frames] == [TranscriptionFinalizedFrame]
+    assert [type(f) for f in down if isinstance(f, DataFrame)] == [TranscriptionFinalizedFrame]
 
 
 def test_empty_final_without_force_endpoint_pushes_nothing():
     service = _manual_service()
 
-    assert _handled_frames(service, _empty_final()) == []
+    _, down, _ = _run(service, ServerMessageFrame(_empty_final()))
+
+    assert [f for f in down if isinstance(f, DataFrame)] == []
 
 
 def test_empty_final_in_assemblyai_turn_detection_mode_pushes_nothing():
     service = AssemblyAISTTService(api_key="test-key", vad_force_turn_endpoint=False)
     service.request_finalize()
 
-    assert _handled_frames(service, _empty_final()) == []
+    _, down, _ = _run(service, ServerMessageFrame(_empty_final()))
+
+    assert [f for f in down if isinstance(f, DataFrame)] == []
 
 
-def test_error_message_parsing_and_handling():
+def _errors(service: AssemblyAISTTService, message: dict[str, Any]) -> list[ErrorFrame]:
+    """Have the server send a message and return the errors the service pushed."""
+    _, _, up = _run(service, ServerMessageFrame(message))
+    return [f for f in up if isinstance(f, ErrorFrame)]
+
+
+def test_error_message_handling():
     service = AssemblyAISTTService(api_key="test-key")
-    pushed_errors = []
 
-    async def fake_push_error(*args, **kwargs):
-        pushed_errors.append((args, kwargs))
+    errors = _errors(
+        service, {"type": "Error", "error_code": 3005, "error": "Session duration exceeded"}
+    )
 
-    service.push_error = fake_push_error
-
-    raw = {
-        "type": "Error",
-        "error_code": 3005,
-        "error": "Session duration exceeded",
-    }
-
-    parsed = service._parse_message(raw)
-    assert isinstance(parsed, ErrorMessage)
-    assert parsed.error_code == 3005
-    assert parsed.error == "Session duration exceeded"
-
-    asyncio.run(service._handle_message(raw))
-
-    assert len(pushed_errors) == 1
-    _, kwargs = pushed_errors[0]
-    assert kwargs["error_msg"] == "AssemblyAI STT error [3005]: Session duration exceeded"
-    assert kwargs["category"] == ErrorCategory.UNKNOWN
+    assert len(errors) == 1
+    assert errors[0].error.endswith("AssemblyAI STT error [3005]: Session duration exceeded")
+    assert errors[0].category == ErrorCategory.UNKNOWN
 
 
 @pytest.mark.parametrize(
@@ -1957,43 +1926,19 @@ def test_error_message_parsing_and_handling():
 )
 def test_error_message_category(code, category):
     service = AssemblyAISTTService(api_key="test-key")
-    pushed_errors = []
 
-    async def fake_push_error(*args, **kwargs):
-        pushed_errors.append((args, kwargs))
+    errors = _errors(service, {"type": "Error", "error_code": code, "error": "x"})
 
-    service.push_error = fake_push_error
-
-    asyncio.run(service._handle_message({"type": "Error", "error_code": code, "error": "x"}))
-
-    assert len(pushed_errors) == 1
-    _, kwargs = pushed_errors[0]
-    assert kwargs["error_msg"] == f"AssemblyAI STT error [{code}]: x"
-    assert kwargs["category"] == category
+    assert len(errors) == 1
+    assert errors[0].error.endswith(f"AssemblyAI STT error [{code}]: x")
+    assert errors[0].category == category
 
 
 def test_error_message_without_error_code():
     service = AssemblyAISTTService(api_key="test-key")
-    pushed_errors = []
 
-    async def fake_push_error(*args, **kwargs):
-        pushed_errors.append((args, kwargs))
+    errors = _errors(service, {"type": "Error", "error": "Generic connection problem"})
 
-    service.push_error = fake_push_error
-
-    raw = {
-        "type": "Error",
-        "error": "Generic connection problem",
-    }
-
-    parsed = service._parse_message(raw)
-    assert isinstance(parsed, ErrorMessage)
-    assert parsed.error_code is None
-    assert parsed.error == "Generic connection problem"
-
-    asyncio.run(service._handle_message(raw))
-
-    assert len(pushed_errors) == 1
-    _, kwargs = pushed_errors[0]
-    assert kwargs["error_msg"] == "AssemblyAI STT error: Generic connection problem"
-    assert kwargs["category"] == ErrorCategory.UNKNOWN
+    assert len(errors) == 1
+    assert errors[0].error.endswith("AssemblyAI STT error: Generic connection problem")
+    assert errors[0].category == ErrorCategory.UNKNOWN

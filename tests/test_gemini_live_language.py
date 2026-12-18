@@ -8,35 +8,42 @@
 
 import pytest
 
+from pipecat.frames.frames import LLMUpdateSettingsFrame
 from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
 from pipecat.transcriptions.language import Language
+from tests.gemini_live_helpers import FakeLiveAPI, LivePipeline
 
 
 def _service(**settings) -> GeminiLiveLLMService:
-    return GeminiLiveLLMService(
-        api_key="test-key", settings=GeminiLiveLLMService.Settings(**settings)
-    )
+    return FakeLiveAPI().service(settings=GeminiLiveLLMService.Settings(**settings))
+
+
+async def _updated_language(language: Language | str) -> str | None:
+    """Update a running service's language and return the language it settles on."""
+    service = _service()
+    async with LivePipeline(service).running() as pipeline:
+        await pipeline.send(
+            LLMUpdateSettingsFrame(delta=GeminiLiveLLMService.Settings(language=language))
+        )
+    assert isinstance(service.settings, GeminiLiveLLMService.Settings)
+    return service.settings.language
 
 
 def test_constructor_converts_language_to_locale_code():
     service = _service(language=Language.ES)
-    assert service._settings.language == "es-ES"
+    assert service.settings.language == "es-ES"
 
 
 def test_constructor_keeps_language_string_as_given():
     service = _service(language="es-MX")
-    assert service._settings.language == "es-MX"
+    assert service.settings.language == "es-MX"
 
 
 @pytest.mark.asyncio
 async def test_settings_update_converts_language_to_locale_code():
-    service = _service()
-    await service._update_settings(GeminiLiveLLMService.Settings(language=Language.FR))
-    assert service._settings.language == "fr-FR"
+    assert await _updated_language(Language.FR) == "fr-FR"
 
 
 @pytest.mark.asyncio
 async def test_settings_update_keeps_language_string_as_given():
-    service = _service()
-    await service._update_settings(GeminiLiveLLMService.Settings(language="fr-CA"))
-    assert service._settings.language == "fr-CA"
+    assert await _updated_language("fr-CA") == "fr-CA"

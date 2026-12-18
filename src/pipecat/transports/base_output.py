@@ -111,6 +111,9 @@ class BaseOutputTransport(FrameProcessor):
         # it.
         self._media_senders: dict[Any, BaseOutputTransport.MediaSender] = {}
 
+        if params.audio_out_skip_pacing and params.audio_out_mixer:
+            raise ValueError("`audio_out_skip_pacing` can't be combined with `audio_out_mixer`")
+
         if params.video_out_bitrate is not None:
             warn_deprecated(
                 "`TransportParams.video_out_bitrate` is deprecated since 1.1.0 and will be "

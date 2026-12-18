@@ -191,6 +191,7 @@ class CommitStrategy(StrEnum):
 
     MANUAL = "manual"
     VAD = "vad"
+    TURN_PREDICTION = "turn_prediction"
 
 
 @dataclass
@@ -231,6 +232,9 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
         no_verbatim: Whether to drop filler words, false starts and non-speech
             sounds from the transcript.
         vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
+        end_of_turn_threshold: End-of-turn confidence required to commit (0.7-0.95).
+            Only used with ``CommitStrategy.TURN_PREDICTION``. None uses the
+            ElevenLabs default of 0.9. The silence threshold remains a separate fallback.
         vad_threshold: VAD sensitivity (0.1-0.9, lower is more sensitive).
         min_speech_duration_ms: Minimum speech duration for VAD (50-2000ms).
         min_silence_duration_ms: Minimum silence duration for VAD (50-2000ms).
@@ -241,6 +245,7 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
     keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     no_verbatim: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_silence_threshold_secs: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    end_of_turn_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_speech_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_silence_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -531,15 +536,15 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
         Parameters:
             language_code: ISO-639-1 or ISO-639-3 language code. Leave None for auto-detection.
-            commit_strategy: How to segment speech - manual (Pipecat VAD) or vad (ElevenLabs VAD).
+            commit_strategy: Transcript segmentation strategy. See the service constructor.
             vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+                Used in server commit modes. None uses the ElevenLabs default.
             vad_threshold: VAD sensitivity (0.1-0.9, lower is more sensitive).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+                Used in server commit modes. None uses the ElevenLabs default.
             min_speech_duration_ms: Minimum speech duration for VAD (50-2000ms).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+                Used in server commit modes. None uses the ElevenLabs default.
             min_silence_duration_ms: Minimum silence duration for VAD (50-2000ms).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+                Used in server commit modes. None uses the ElevenLabs default.
             include_timestamps: Whether to include word-level timestamps in transcripts.
             enable_logging: Whether to enable logging on ElevenLabs' side.
             include_language_detection: Whether to include language detection in transcripts.
@@ -576,9 +581,13 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         Args:
             api_key: ElevenLabs API key for authentication.
             base_url: Base URL for ElevenLabs WebSocket API.
-            commit_strategy: How to segment speech — ``CommitStrategy.MANUAL``
-                (Pipecat VAD) or ``CommitStrategy.VAD`` (ElevenLabs VAD).
-                Defaults to ``CommitStrategy.MANUAL``.
+            commit_strategy: Transcript segmentation strategy. ``CommitStrategy.MANUAL``
+                commits on Pipecat VAD stop and is the default.
+                ``CommitStrategy.VAD`` uses ElevenLabs silence detection.
+                ``CommitStrategy.TURN_PREDICTION`` adds model-predicted commits to
+                server silence detection. Use it with ``model="scribe_v3_live"``
+                in ``settings``. Pipecat's user turn and interruption strategies
+                continue to run independently.
             model: Model ID for transcription.
 
                 .. deprecated:: 0.0.105
@@ -603,9 +612,10 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="scribe_v2_realtime",
+            model="scribe_v3_live",
             language=None,
             vad_silence_threshold_secs=None,
+            end_of_turn_threshold=None,
             vad_threshold=None,
             min_speech_duration_ms=None,
             min_silence_duration_ms=None,
@@ -856,8 +866,12 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                     f"include_language_detection={str(self._include_language_detection).lower()}"
                 )
 
-            # Add VAD parameters if using VAD commit strategy and values are specified
-            if self._commit_strategy == CommitStrategy.VAD:
+            if self._commit_strategy == CommitStrategy.TURN_PREDICTION:
+                threshold = self._settings.end_of_turn_threshold
+                if is_given(threshold) and threshold is not None:
+                    params.append(f"end_of_turn_threshold={threshold}")
+
+            if self._commit_strategy in (CommitStrategy.VAD, CommitStrategy.TURN_PREDICTION):
                 if self._settings.vad_silence_threshold_secs is not None:
                     params.append(
                         f"vad_silence_threshold_secs={self._settings.vad_silence_threshold_secs}"

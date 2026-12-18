@@ -5,6 +5,7 @@
 #
 
 import tempfile
+import textwrap
 import unittest
 import warnings
 from pathlib import Path
@@ -20,10 +21,8 @@ from pipecat.evals.scenario import (
     EvalScriptTurn,
     EvalSendAfter,
     EvalSimulationScenario,
-    _load_mapping,
     load_scenario_file,
 )
-from pipecat.evals.script import _parse_script
 
 
 def _write(yaml_text: str) -> Path:
@@ -35,8 +34,18 @@ def _write(yaml_text: str) -> Path:
 
 
 def _script(path: Path) -> EvalScriptScenario:
-    """Parse a file holding one scripted scenario's own keys at its top level."""
-    return _parse_script(_load_mapping(path), path)
+    """Load a file holding one scripted scenario's own keys at its top level.
+
+    The keys become the one entry of a ``scenarios:`` list in a file named ``t``,
+    written beside the original so relative paths resolve the same.
+    """
+    lines = textwrap.dedent(path.read_text(encoding="utf-8")).strip("\n").splitlines()
+    entry = "\n".join([f"  - {lines[0]}", *(f"    {line}" for line in lines[1:])])
+    group = path.with_name(f"{path.stem}.group.yaml")
+    group.write_text(f"name: t\nscenarios:\n{entry}\n", encoding="utf-8")
+    scenario = EvalScenarioFile.load(group).scenarios[0]
+    assert isinstance(scenario, EvalScriptScenario)
+    return scenario
 
 
 GROUP = """
@@ -288,7 +297,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
                 """
             )
         )
-        self.assertEqual(s.name, "minimal")
+        self.assertEqual(s.name, "t/minimal")
         self.assertEqual(len(s.turns), 1)
         self.assertEqual(s.turns[0].user, "hello")
         self.assertEqual(s.turns[0].expect[0].event, "user_started_speaking")

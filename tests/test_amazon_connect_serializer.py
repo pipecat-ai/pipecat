@@ -22,25 +22,26 @@ from pipecat.frames.frames import (
     FunctionCallsStartedFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
-    InputTransportMessageFrame,
     InterruptionFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
     LLMTextFrame,
     OutputAudioRawFrame,
     OutputTransportMessageFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    UserTurnResponseCancelFrame,
 )
 from pipecat.serializers.amazon_connect import (
     EXTENSION_URI,
-    TEXT_INPUT_MESSAGE_TYPE,
     ConnectA2ASerializer,
     error_message,
     finish_message,
 )
 from pipecat.services.llm_service import FunctionCallFromLLM
+from tests.frame_processor_helpers import frame_processor_setup
 
 EVENT = f"{EXTENSION_URI}/eventType"
 
@@ -103,7 +104,7 @@ def raw(frame):
 
 async def make(init, sample_rate=16000, **params):
     serializer = ConnectA2ASerializer(ConnectA2ASerializer.InputParams(**params))
-    serializer._sample_rate = sample_rate
+    await serializer.setup(frame_processor_setup(audio_in_sample_rate=sample_rate))
     reply = await first(serializer, request("INIT_SESSION", init))
     return serializer, reply
 
@@ -223,17 +224,26 @@ class TestInbound:
         assert len(frame.audio) == pytest.approx(640, abs=64)
 
     @pytest.mark.asyncio
-    async def test_chat_message_becomes_an_input_transport_message(self):
+    async def test_chat_message_becomes_a_user_message_that_runs_the_llm(self):
         serializer, _ = await make(CHAT_INIT)
         frame = await first(
             serializer, request(None, parts=[{"text": "my bill", "mediaType": "text/plain"}])
         )
-        assert isinstance(frame, InputTransportMessageFrame)
-        assert frame.message == {
-            "type": TEXT_INPUT_MESSAGE_TYPE,
-            "text": "my bill",
-            "silence": False,
-        }
+        assert isinstance(frame, LLMMessagesAppendFrame)
+        assert frame.messages == [{"role": "user", "content": "my bill"}]
+        assert frame.run_llm is True
+
+    @pytest.mark.asyncio
+    async def test_silence_becomes_the_configured_user_message(self):
+        serializer = ConnectA2ASerializer(
+            ConnectA2ASerializer.InputParams(silence_message="(still there?)")
+        )
+        await serializer.deserialize(request("INIT_SESSION", CHAT_INIT))
+        frame = await first(
+            serializer,
+            request(None, parts=[{"text": "<EMPTY_USER_INPUT>", "mediaType": "text/plain"}]),
+        )
+        assert frame.messages == [{"role": "user", "content": "(still there?)"}]
 
     @pytest.mark.asyncio
     async def test_text_event_handler_fires_for_messages_and_silence(self):
@@ -250,15 +260,6 @@ class TestInbound:
             )
         await asyncio.sleep(0.05)
         assert events == [("my bill", False), ("<EMPTY_USER_INPUT>", True)]
-
-    @pytest.mark.asyncio
-    async def test_silence_marker_is_flagged(self):
-        serializer, _ = await make(CHAT_INIT)
-        frame = await first(
-            serializer,
-            request(None, parts=[{"text": "<EMPTY_USER_INPUT>", "mediaType": "text/plain"}]),
-        )
-        assert frame.message["silence"] is True
 
     @pytest.mark.asyncio
     async def test_a_keypad_entry_becomes_one_dtmf_frame_per_key(self):
@@ -305,7 +306,7 @@ class TestInbound:
 
         assert await first(serializer, fragment(1)) is None
         frame = await first(serializer, fragment(0))
-        assert frame.message["text"] == "split across frames"
+        assert frame.messages[0]["content"] == "split across frames"
 
     @pytest.mark.asyncio
     async def test_malformed_frame_gets_a_json_rpc_error(self):
@@ -406,12 +407,21 @@ class TestVoiceOutput:
         ]
 
     @pytest.mark.asyncio
-    async def test_interruption_flushes_audio_still_playing_after_the_task_closed(self):
+    async def test_interruption_flushes_audio_still_playing_after_the_task_closed(
+        self, monkeypatch
+    ):
+        now = [1000.0]
+        monkeypatch.setattr("pipecat.serializers.amazon_connect.time.monotonic", lambda: now[0])
         serializer, _ = await make(VOICE_INIT)
         await ready(serializer)
-        await send(serializer, audio(), TTSStoppedFrame())
+        await send(serializer, audio(), TTSStoppedFrame())  # 20 ms of audio
+        now[0] += 0.01
         out = await send(serializer, InterruptionFrame())
         assert [event_of(r) for r in out] == ["INTERRUPTION"]
+
+        await send(serializer, audio(), TTSStoppedFrame())
+        now[0] += 0.05  # The audio has finished playing.
+        assert await send(serializer, InterruptionFrame()) == []
 
     @pytest.mark.asyncio
     async def test_idle_interruption_sends_nothing(self):
@@ -925,8 +935,8 @@ class TestDelegatedSession:
         serializer, _ = await make(DELEGATE_INIT)
         frame = await first(serializer, request(None, parts=[{"text": "12345"}]))
 
-        assert isinstance(frame, InputTransportMessageFrame)
-        assert frame.message["text"] == "12345"
+        assert isinstance(frame, LLMMessagesAppendFrame)
+        assert frame.messages[0]["content"] == "12345"
 
     @pytest.mark.asyncio
     async def test_finish_is_not_sent(self):
@@ -1151,7 +1161,7 @@ class TestReviewFindings:
         bad = '{"jsonrpc": "2.0", "id": 3, "method": "SendMessage", "params": [1]}'
         assert error_reason(await serializer.deserialize(bad)) == "INVALID_PARAMS"
         frame = await first(serializer, request(None, parts=[{"text": "hi"}]))
-        assert frame.message["text"] == "hi"
+        assert frame.messages[0]["content"] == "hi"
 
     @pytest.mark.asyncio
     async def test_a_new_input_rate_after_reinitialization_converts_audio(self):
@@ -1185,3 +1195,77 @@ class TestReviewFindings:
         serializer = ConnectA2ASerializer()
         reply = await first(serializer, request("INIT_SESSION", CHAT_INIT, rpc_id=0))
         assert json.loads(raw(reply))["id"] == 0
+
+    @pytest.mark.asyncio
+    async def test_malformed_audio_padding_is_answered_with_invalid_params(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        bad = request(None, parts=[{"raw": "abc", "mediaType": "audio/lpcm"}])
+        assert error_reason(await serializer.deserialize(bad)) == "INVALID_PARAMS"
+
+    @pytest.mark.asyncio
+    async def test_non_ascii_audio_is_answered_with_invalid_params_and_the_next_frame_works(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        bad = request(None, parts=[{"raw": "é", "mediaType": "audio/lpcm"}])
+        assert error_reason(await serializer.deserialize(bad)) == "INVALID_PARAMS"
+        pcm = base64.b64encode(b"\x00\x00" * 160).decode()
+        good = request(None, parts=[{"raw": pcm, "mediaType": "audio/lpcm"}])
+        assert isinstance(await first(serializer, good), InputAudioRawFrame)
+
+    @pytest.mark.asyncio
+    async def test_a_withdrawn_eager_turn_is_not_reported_as_the_customer_input(self):
+        serializer, _ = await make(CHAT_INIT)
+        await ready(serializer)
+        await send(serializer, user_turn("speculative words"), UserTurnResponseCancelFrame())
+        out = await send(serializer, LLMTextFrame("Still there?"), LLMFullResponseEndFrame())
+        assert trace_contents(out)[0] == "(no transcript)"
+
+    @pytest.mark.asyncio
+    async def test_an_eager_turn_written_after_its_cancel_is_not_reported(self):
+        serializer, _ = await make(CHAT_INIT)
+        await ready(serializer)
+        # The cancel overtakes the eager turn that waits in the output queue.
+        eager = LLMContextUserTurnFrame(
+            text="speculative words", timestamp="2026-01-01T00:00:00Z", speculation=True
+        )
+        cancel = UserTurnResponseCancelFrame()
+        await send(serializer, cancel, eager)
+        out = await send(serializer, LLMTextFrame("Still there?"), LLMFullResponseEndFrame())
+        assert trace_contents(out)[0] == "(no transcript)"
+
+        # A turn that follows the cancel is reported.
+        newer = LLMContextUserTurnFrame(
+            text="real words", timestamp="2026-01-01T00:00:00Z", speculation=True
+        )
+        await send(serializer, newer)
+        out = await send(serializer, LLMTextFrame("Hello"), LLMFullResponseEndFrame())
+        assert trace_contents(out)[0] == "real words"
+
+    @pytest.mark.asyncio
+    async def test_an_interrupted_response_trace_keeps_the_customer_input(self):
+        serializer, _ = await make(VOICE_INIT)
+        await ready(serializer)
+        await send(serializer, user_turn("my bill"), audio())
+        out = await send(serializer, InterruptionFrame())
+        assert trace_contents(out)[0] == "my bill"
+        # The input belongs to the interrupted turn only.
+        await send(serializer, audio())
+        out = await send(serializer, InterruptionFrame())
+        assert trace_contents(out)[0] == "(no transcript)"
+
+    @pytest.mark.asyncio
+    async def test_a_chat_turn_of_tool_calls_without_text_gets_a_trace_and_status(self):
+        serializer, _ = await make(CHAT_INIT)
+        await ready(serializer)
+        out = await send(
+            serializer,
+            user_turn("hang up"),
+            LLMFullResponseStartFrame(),
+            FunctionCallsStartedFrame([call("end_call", "c1")]),
+            FunctionCallInProgressFrame("end_call", "c1", {}),
+            LLMFullResponseEndFrame(),
+            FunctionCallResultFrame("end_call", "c1", {}, "ok", run_llm=False),
+        )
+        assert [event_of(r) for r in out] == ["TRACING_SPAN", "TASK_STATE_COMPLETED"]
+        assert spans_of(out)[1]["name"] == "execute_tool end_call"

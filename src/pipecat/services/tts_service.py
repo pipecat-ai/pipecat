@@ -9,7 +9,7 @@
 import asyncio
 import uuid
 from abc import abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import (
@@ -50,6 +50,7 @@ from pipecat.frames.frames import (
     TextFrame,
     TextType,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     TTSAudioRawFrame,
     TTSMetadataFrame,
     TTSSpeakFrame,
@@ -79,6 +80,7 @@ from pipecat.utils.text.base_text_filter import BaseTextFilter
 from pipecat.utils.text.pattern_pair_aggregator import PatternMatch
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 from pipecat.utils.text.skip_tags_aggregator import SkipTagsAggregator
+from pipecat.utils.text.speakers import SPEAKER_TAG, tts_speaker
 from pipecat.utils.text.transforms.pronunciations import (
     PronunciationTransform,
     pronunciation_transform,
@@ -123,12 +125,15 @@ class TTSContext:
         spoken_expression: The delivery and sounds of the words the service
             reports speaking in this context. Part of expressive conversation
             (alpha).
+        speaker: The speaker of the text being spoken in this context, for a
+            service that voices several speakers.
     """
 
     append_to_context: bool = True
     push_assistant_aggregation: bool = False
     interruptible: bool = True
     spoken_expression: SpokenExpression = field(default_factory=SpokenExpression)
+    speaker: TranscriptionSpeaker | None = None
 
 
 @dataclass
@@ -537,19 +542,53 @@ class TTSService(AIService):
     def service_metadata_frame(self) -> TTSMetadataFrame | None:
         """Build the TTS metadata frame broadcast at start.
 
-        Overrides :meth:`AIService.service_metadata_frame`. With expressive
-        conversation on, a :class:`~pipecat.frames.frames.TTSMetadataFrame`
-        carries its expression adapter's capabilities; otherwise nothing is
-        broadcast.
+        Overrides :meth:`AIService.service_metadata_frame`. A
+        :class:`~pipecat.frames.frames.TTSMetadataFrame` carries the speakers
+        the service voices, if several, and with expressive conversation on,
+        its expression adapter's capabilities.
 
         Returns:
-            The metadata frame, or None when expressive conversation is off.
+            The metadata frame, or None when there is nothing to broadcast.
         """
-        if not self._expression_formatter:
+        speakers = self.speakers
+        if not self._expression_formatter and not speakers:
             return None
-        return TTSMetadataFrame(
-            service_name=self.name, expression=self.get_expression_adapter().capabilities()
+        expression = (
+            self.get_expression_adapter().capabilities() if self._expression_formatter else None
         )
+        return TTSMetadataFrame(service_name=self.name, expression=expression, speakers=speakers)
+
+    @property
+    def speakers(self) -> list[str] | None:
+        """The names of the speakers the service voices, or None for a single voice.
+
+        A service that voices several speakers returns their names, in order.
+        The LLM is then taught to open each line with the speaker's tag, their
+        place in that order, ``<s0>`` for the first, and the service reads the
+        tag out of the text: it speaks and shows clients the text without it,
+        carries the speaker on its frames, and tells :meth:`current_speaker`
+        while it synthesizes. The speakers can change with the settings, and
+        the LLM is told when they do. Speakers need sentence text aggregation.
+
+        Returns:
+            The speakers' names, in order, or None for a single voice.
+        """
+        return None
+
+    def current_speaker(self, context_id: str) -> TranscriptionSpeaker | None:
+        """The speaker of the text being synthesized in a context.
+
+        For a service that voices several speakers, called from ``run_tts``.
+
+        Args:
+            context_id: The context the text is synthesized in.
+
+        Returns:
+            The speaker, by name and place in :attr:`speakers` (from 1), or
+            None for a service with a single voice.
+        """
+        context = self._tts_contexts.get(context_id)
+        return context.speaker if context else None
 
     async def start_tts_usage_metrics(self, text: str):
         """Record TTS usage metrics.
@@ -640,6 +679,13 @@ class TTSService(AIService):
                 [*EXPRESSION_TAGS, *own_tags],
                 aggregation_type=self._text_aggregation_mode,
                 language=self._text_aggregator.language,
+            )
+        # A sentence never ends inside a speaker tag, so sentence aggregation
+        # gives the service each tag whole.
+        if self.speakers and self._text_aggregation_mode == TextAggregationMode.TOKEN:
+            logger.warning(
+                f"{self}: speakers need sentence text aggregation; with token "
+                "aggregation, frames and the context don't carry the speaker"
             )
 
     async def start(self, frame: StartFrame):
@@ -1356,6 +1402,8 @@ class TTSService(AIService):
             sound = TTSTextFrame(text, text_type=text_type)
             sound.pts = frame.pts
             sound.context_id = frame.context_id
+            if isinstance(frame, TTSTextFrame):
+                sound.speaker = frame.speaker
             sound.will_be_spoken = True
             # The context records the sound's tag with the text around it.
             sound.append_to_context = False
@@ -1369,9 +1417,10 @@ class TTSService(AIService):
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
         """Apply a TTS settings delta.
 
-        Translates language to service-specific value before applying. With
-        expressive conversation on, broadcasts the service's metadata again
-        when the change alters what it can perform.
+        Translates language to service-specific value before applying.
+        Broadcasts the service's metadata again when the change alters the
+        speakers it voices or, with expressive conversation on, what it can
+        perform.
 
         Args:
             delta: A TTS settings delta.
@@ -1387,6 +1436,7 @@ class TTSService(AIService):
         capabilities = (
             self._expression_formatter.capabilities() if self._expression_formatter else None
         )
+        speakers = self.speakers
         changed = await super()._update_settings(delta)
 
         if is_given(language):
@@ -1394,8 +1444,17 @@ class TTSService(AIService):
             self._skipped_text_aggregator.set_language(language)
             self._text_transform_language = language
 
-        # A setting such as the model can change what the service performs.
-        if self._expression_formatter and self._expression_formatter.capabilities() != capabilities:
+        # A setting such as the model can change what the service performs, and
+        # one such as the voices the speakers it voices.
+        if self.speakers != speakers:
+            # With no speakers left, the frame still tells the LLM to stop
+            # writing their tags.
+            await self.broadcast_frame_instance(
+                self.service_metadata_frame() or TTSMetadataFrame(service_name=self.name)
+            )
+        elif (
+            self._expression_formatter and self._expression_formatter.capabilities() != capabilities
+        ):
             await self.broadcast_service_metadata()
 
         return changed
@@ -1527,7 +1586,8 @@ class TTSService(AIService):
         if self._expression_formatter and frame.text_type in _EXPRESSIVE_TEXT_TYPES:
             # Text of its own, apart from any response it is spoken in the middle of.
             self._expression_formatter.restate_delivery()
-            await self._speak_expression(text_frame, speak_context_id, whole=True)
+            for part in self._speaker_parts(text_frame, speak_context_id):
+                await self._speak_expression(part, speak_context_id, whole=True)
             self._expression_formatter.restate_delivery()
         else:
             await self._handle_aggregated_text(text_frame, speak_context_id)
@@ -1733,10 +1793,58 @@ class TTSService(AIService):
         context_id = context_id or self.create_context_id()
         if src_frame.text_type in self._skip_text_types:
             await self._push_skipped_text(src_frame, context_id)
-        elif self._expression_formatter and src_frame.text_type in _EXPRESSIVE_TEXT_TYPES:
-            await self._speak_expression(src_frame, context_id)
-        elif (text := self._trim_text(src_frame.text)) is not None:
-            await self._speak_text(src_frame, text, context_id)
+            return
+        for frame in self._speaker_parts(src_frame, context_id):
+            if self._expression_formatter and frame.text_type in _EXPRESSIVE_TEXT_TYPES:
+                await self._speak_expression(frame, context_id)
+            elif (text := self._trim_text(frame.text)) is not None:
+                await self._speak_text(frame, text, context_id)
+
+    def _speaker_parts(
+        self, src_frame: AggregatedTextFrame, context_id: str
+    ) -> Iterator[AggregatedTextFrame]:
+        """Split a unit at its speaker tags into a frame for each speaker's part.
+
+        Each part is spoken and shown without the tag, and carries its speaker,
+        which is the context's current speaker while the part is spoken. A unit
+        with no tag goes on in the speaker before it. A service with a single
+        voice gets the unit as it is.
+        """
+        speakers = self.speakers
+        if not speakers:
+            yield src_frame
+            return
+        context = self._tts_contexts.setdefault(
+            context_id, TTSContext(interruptible=src_frame.interruptible)
+        )
+        speaker = context.speaker or tts_speaker(speakers, 0)
+        text = src_frame.text
+        if not SPEAKER_TAG.search(text):
+            context.speaker = src_frame.speaker = speaker
+            yield src_frame
+            return
+        position = 0
+        for tag in [*SPEAKER_TAG.finditer(text), None]:
+            part = text[position : tag.start() if tag else len(text)]
+            if src_frame.text_type != TextType.TOKEN:
+                part = part.strip()
+            if part.strip():
+                frame = AggregatedTextFrame(part, src_frame.text_type)
+                frame.interruptible = src_frame.interruptible
+                context.speaker = frame.speaker = speaker
+                yield frame
+            if tag:
+                position = tag.end()
+                if not tag.group(1):
+                    speaker = self._tagged_speaker(int(tag.group(2)), speakers)
+        context.speaker = speaker
+
+    def _tagged_speaker(self, index: int, speakers: list[str]) -> TranscriptionSpeaker:
+        """The speaker a tag names, or the first, with a warning, for a place with none."""
+        if index >= len(speakers):
+            logger.warning(f"{self}: no speaker {index}, using {speakers[0]!r}")
+            index = 0
+        return tts_speaker(speakers, index)
 
     async def _speak_expression(
         self, src_frame: AggregatedTextFrame, context_id: str, *, whole: bool = False
@@ -1765,6 +1873,7 @@ class TTSService(AIService):
             raw_text=text,
         )
         frame.interruptible = src_frame.interruptible
+        frame.speaker = src_frame.speaker
         await self._speak_text(frame, self._trim_text(frame.text) or "", context_id, segments)
 
     async def _push_skipped_text(self, frame: AggregatedTextFrame, context_id: str):
@@ -2060,6 +2169,7 @@ class TTSService(AIService):
             text_type=src_frame.text_type,
             raw_text=src_frame.raw_text,
             segment_id=src_frame.id,
+            speaker=src_frame.speaker,
         )
         frame.will_be_spoken = True
         frame.context_id = context_id

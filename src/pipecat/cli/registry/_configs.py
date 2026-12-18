@@ -59,7 +59,7 @@ SERVICE_CONFIGS = {
     "gladia_stt": (
         "GladiaSTTService(\n"
         '        api_key=os.environ["GLADIA_API_KEY"],\n'
-        '        region=os.getenv("GLADIA_REGION")\n'
+        '        url=os.getenv("GLADIA_URL", "https://eu.api.gladia.io/v2/live")\n'
         "    )\n"
     ),
     "google_stt": 'GoogleSTTService(credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))',
@@ -204,7 +204,7 @@ SERVICE_CONFIGS = {
         "GoogleInteractionsVertexLLMService(\n"
         '        project_id=os.environ["GOOGLE_PROJECT_ID"],\n'
         '        credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),\n'
-        '        location=os.getenv("GOOGLE_LOCATION"),\n'
+        '        location=os.getenv("GOOGLE_LOCATION", "global"),\n'
         "        settings=GoogleInteractionsVertexLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "gemini-3.8-flash",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -214,7 +214,7 @@ SERVICE_CONFIGS = {
     "google_vertex_llm": (
         "GoogleVertexLLMService(\n"
         '        credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"),\n'
-        '        location=os.getenv("GOOGLE_LOCATION"),\n'
+        '        location=os.getenv("GOOGLE_LOCATION", "global"),\n'
         '        project_id=os.environ["GOOGLE_PROJECT_ID"],\n'
         "        settings=GoogleVertexLLMService.Settings(\n"
         '            model=os.getenv("GOOGLE_MODEL") or "gemini-3.8-flash",\n'
@@ -748,7 +748,7 @@ SERVICE_CONFIGS = {
         "llm = GeminiLiveLLMService(\n"
         '    api_key=os.environ["GOOGLE_API_KEY"],\n'
         "    settings=GeminiLiveLLMService.Settings(\n"
-        '        model=os.getenv("GOOGLE_MODEL") or "models/gemini-4-live",\n'
+        '        model=os.getenv("GOOGLE_MODEL") or "models/gemini-live-1",\n'
         '        voice=os.getenv("GOOGLE_VOICE_ID") or "Charon",\n'
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "    ),\n"
@@ -772,6 +772,14 @@ SERVICE_CONFIGS = {
         '    llm_model=os.getenv("INWORLD_MODEL") or "openai/gpt-4.1-mini",\n'
         '    voice=os.getenv("INWORLD_VOICE_ID") or "Clive",\n'
         "    settings=InworldRealtimeLLMService.Settings(\n"
+        '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "    ),\n"
+        ")\n"
+    ),
+    "meta_realtime": (
+        "llm = MetaRealtimeLLMService(\n"
+        '    api_key=os.environ["META_API_KEY"],\n'
+        "    settings=MetaRealtimeLLMService.Settings(\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "    ),\n"
         ")\n"
@@ -818,6 +826,14 @@ SERVICE_CONFIGS = {
         "# The Rime SDK reads RIME_API_KEY from the environment.\n"
         "llm = RimeRealtimeLLMService(\n"
         "    settings=RimeRealtimeLLMService.Settings(\n"
+        '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "    ),\n"
+        ")\n"
+    ),
+    "soniox_omnio_realtime": (
+        "llm = SonioxOmnioLLMService(\n"
+        '    api_key=os.environ["SONIOX_API_KEY"],\n'
+        "    settings=SonioxOmnioLLMService.Settings(\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "    ),\n"
         ")\n"
@@ -1090,7 +1106,7 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "AWS_VOICE_ID": "matthew",
     },
     "gemini_live_realtime": {
-        "GOOGLE_MODEL": "models/gemini-4-live",
+        "GOOGLE_MODEL": "models/gemini-live-1",
         "GOOGLE_VOICE_ID": "Charon",
     },
     "gemini_vertex_live_realtime": {

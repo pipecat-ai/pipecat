@@ -58,7 +58,8 @@ Supported transports:
 - Daily - Creates rooms and tokens, runs bot as participant
 - LiveKit - Mints room tokens, runs bot as participant
 - MOQ - Media over QUIC, connects to a MOQ relay for pub/sub streaming
-- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel
+- Telephony - Handles webhook and WebSocket connections for Twilio, Telnyx, Plivo, Exotel,
+  and Amazon Connect (WebSocket only; set AMAZON_CONNECT_A2A_API_KEY)
 - WebRTC - Provides local WebRTC interface with prebuilt UI
 
 The ``/start`` endpoint accepts::
@@ -180,7 +181,7 @@ except ImportError as e:
 load_dotenv(override=True)
 os.environ["ENV"] = "local"
 
-TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel"]
+TELEPHONY_TRANSPORTS = ["twilio", "telnyx", "plivo", "exotel", "amazon_connect"]
 TRANSPORT_ROUTE_DEPENDENCIES = {
     "daily": ("daily",),
     "livekit": ("livekit.api",),
@@ -595,7 +596,7 @@ def _print_startup_message(args: argparse.Namespace):
         else:
             print(f"   → Open: {_runner_url(args)}")
     elif args.transport in TELEPHONY_TRANSPORTS:
-        print(f"🚀 Bot ready! ({args.transport.capitalize()})")
+        print(f"🚀 Bot ready! ({args.transport.replace('_', ' ').title()})")
         if not _transport_routes_enabled(args.transport):
             print(f"   → Telephony disabled ({TRANSPORT_INSTALL_HINTS['telephony']})")
         else:
@@ -1109,6 +1110,8 @@ def _setup_unified_start_route(
             async def _bot_then_cleanup():
                 try:
                     await bot_coro
+                    # The signals are uvicorn's, which shuts the server down on them.
+                    await _wait_for_sip_call_transfers(handle_signals=False)
                 finally:
                     await _delete_provisioned_client()
 
@@ -1714,6 +1717,17 @@ def _setup_sip_routes(app: FastAPI, args: argparse.Namespace):
     if not _transport_routes_enabled("sip"):
         return
 
+    @asynccontextmanager
+    async def sip_lifespan(app: FastAPI):
+        yield
+        # Hang up the calls bots transferred before the server exits.
+        waits = list(_sip_call_transfer_waits)
+        for wait in waits:
+            wait.cancel()
+        await asyncio.gather(*waits, return_exceptions=True)
+
+    _add_lifespan_to_app(app, sip_lifespan)
+
     @app.post("/daily-sip-trunk-webhook")
     async def handle_sip_trunk_webhook(request: Request):
         try:
@@ -1765,7 +1779,13 @@ def _setup_sip_routes(app: FastAPI, args: argparse.Namespace):
             raise HTTPException(status_code=500, detail=str(e))
 
         bot_module = _get_bot_module()
-        _start_bot_session(bot_module.bot(runner_args))
+        bot_coro = bot_module.bot(runner_args)
+
+        async def _bot_then_wait():
+            await bot_coro
+            await _wait_for_sip_call_transfers(handle_signals=False)
+
+        _start_bot_session(_bot_then_wait())
         return {"status": "OK", "sessionId": session_id}
 
 
@@ -1790,7 +1810,7 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
     if not _transport_routes_enabled("telephony"):
         return
 
-    if args.transport in TELEPHONY_TRANSPORTS:
+    if args.transport in TELEPHONY_TRANSPORTS and args.transport != "amazon_connect":
         # XML response templates (Exotel doesn't use XML webhooks)
         XML_TEMPLATES = {
             "twilio": f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1827,7 +1847,35 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
                 xml_content = XML_TEMPLATES.get(args.transport, "<Response></Response>")
                 return HTMLResponse(content=xml_content, media_type="application/xml")
 
+    def _is_amazon_connect_request(websocket: WebSocket) -> bool:
+        # Connect marks its upgrade request with the A2A extensions header, which lets the
+        # runner tell it apart from other providers before the connection is accepted.
+        if args.transport == "amazon_connect":
+            return True
+        return args.transport is None and "a2a-extensions" in websocket.headers
+
+    async def _handle_amazon_connect_ws(websocket: WebSocket):
+        """Authenticate with the API key Connect sends as a bearer token, then run the bot."""
+        from pipecat.serializers.amazon_connect import EXTENSION_URI
+
+        api_key = os.environ.get("AMAZON_CONNECT_A2A_API_KEY", "")
+        bearer = websocket.headers.get("authorization", "")
+        if not api_key or not hmac.compare_digest(bearer.encode(), f"Bearer {api_key}".encode()):
+            logger.warning(
+                "Amazon Connect connection rejected: invalid bearer token"
+                if api_key
+                else "Amazon Connect connection rejected: AMAZON_CONNECT_A2A_API_KEY is not set"
+            )
+            # Closing before accepting fails the upgrade with an HTTP 403.
+            await websocket.close()
+            return
+        await websocket.accept(headers=[(b"a2a-extensions", EXTENSION_URI.encode())])
+        await _run_telephony_bot(websocket, args)
+
     async def _handle_telephony_ws(websocket: WebSocket, path_token: str | None = None):
+        if _is_amazon_connect_request(websocket):
+            await _handle_amazon_connect_ws(websocket)
+            return
         if args.ws_auth == "token":
             token = path_token or _extract_ws_token(websocket)
             if not token or not _verify_and_consume_ws_token(ws_used_tokens, token):
@@ -1841,6 +1889,8 @@ def _setup_telephony_routes(app: FastAPI, args: argparse.Namespace, ws_used_toke
             return
         await websocket.accept()
         logger.debug("WebSocket connection accepted")
+        # Admitted without Connect's bearer token, so it cannot become a Connect session.
+        websocket.state.pipecat_generic_telephony = True
         await _run_telephony_bot(websocket, args)
 
     @app.websocket("/ws")
@@ -1947,6 +1997,41 @@ async def _run_daily_direct(args: argparse.Namespace):
         await bot_module.bot(runner_args)
 
 
+# Server mode: the bot sessions waiting for a SIP call they transferred.
+# uvicorn exits by raising again the signal that stopped it, and a SIGTERM
+# then ends the process before these tasks would be cancelled, so the
+# server's shutdown cancels them first (see _setup_sip_routes): each wait
+# then hangs its calls up.
+_sip_call_transfer_waits: set[asyncio.Task] = set()
+
+
+async def _wait_for_sip_call_transfers(handle_signals: bool = True):
+    """Stay up for a call the bot transferred, which lives in this process.
+
+    Such a call is still on the bot's SIP account after the bot's pipeline
+    has ended; see :func:`pipecat.transports.sip.transport.wait_for_call_transfers`.
+
+    Args:
+        handle_signals: Whether SIGINT and SIGTERM end the call while this
+            waits. False in server mode, where the signals are uvicorn's and
+            the server's shutdown ends the call.
+    """
+    # A bot that never loaded the SIP transport has transferred nothing.
+    transport = sys.modules.get("pipecat.transports.sip.transport")
+    if transport is None:
+        return
+    if handle_signals:
+        await transport.wait_for_call_transfers()
+        return
+    task = asyncio.current_task()
+    assert task is not None  # A coroutine awaited by a task.
+    _sip_call_transfer_waits.add(task)
+    try:
+        await transport.wait_for_call_transfers(handle_signals=False)
+    finally:
+        _sip_call_transfer_waits.discard(task)
+
+
 async def _run_sip(args: argparse.Namespace):
     """Run a bot with the SIP transport immediately (no FastAPI server).
 
@@ -1994,6 +2079,7 @@ async def _run_sip(args: argparse.Namespace):
 
         try:
             await bot_module.bot(runner_args)
+            await _wait_for_sip_call_transfers()
         finally:
             await cleanup(session, config)
 

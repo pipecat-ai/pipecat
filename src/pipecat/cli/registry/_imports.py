@@ -174,6 +174,7 @@ IMPORTS = {
     "inworld_realtime": [
         "from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService"
     ],
+    "meta_realtime": ["from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService"],
     "xai_realtime": [
         "from pipecat.services.xai.realtime.events import SessionProperties",
         "from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService",
@@ -184,6 +185,9 @@ IMPORTS = {
     ],
     "openai_live_realtime": ["from pipecat.services.openai.live.llm import OpenAILiveLLMService"],
     "rime_realtime": ["from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService"],
+    "soniox_omnio_realtime": [
+        "from pipecat.services.soniox.omnio.llm import SonioxOmnioLLMService"
+    ],
     "zoom_ai_realtime": [
         "from pipecat.services.zoom_ai.realtime.llm import ZoomAIRealtimeLLMService"
     ],
