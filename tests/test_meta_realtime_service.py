@@ -723,6 +723,8 @@ async def test_an_update_that_adds_a_developer_message_at_the_end_goes_in_as_an_
         async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
             await c.wait(lambda: c.replies() >= 1)
+            # The update keeps the first reply, so it is built once the context holds it.
+            await c.wait(lambda: c.context.get_messages()[-1]["role"] == "assistant")
             note = {"role": "developer", "content": "Wish the user a good weekend."}
             await c.send(
                 LLMMessagesUpdateFrame(messages=[*c.context.get_messages(), note], run_llm=True)
