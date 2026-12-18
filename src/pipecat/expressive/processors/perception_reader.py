@@ -539,7 +539,18 @@ class PerceptionReader(FrameProcessor):
         """Push the transcriptions of the user's speech on together, once it's over and read."""
         speech_end = await self._wait_for_speech_end()
         held, self._held = self._held, []
-        heard = await self._wait(self._take_clip_reads(speech_end))
+        later_start = self._audio.started_at
+        later = (
+            speech_end is not None
+            and self._audio.ended_at not in (None, speech_end)
+            and later_start > speech_end
+        )
+        if later:
+            # A later speech started and ended during the wait: the transcriptions
+            # that came after it started wait for its release.
+            self._held = [t for t in held if t.reads.started_at >= later_start]
+            held = [t for t in held if t.reads.started_at < later_start]
+        heard = await self._wait(self._take_clip_reads(speech_end, later))
         readings = [
             self._reading({**heard, **await self._wait(transcription.reads)})
             for transcription in held
@@ -563,12 +574,17 @@ class PerceptionReader(FrameProcessor):
             await asyncio.sleep(max(0.0, speech_end + self._stt_latency - time.monotonic()))
         return speech_end
 
-    def _take_clip_reads(self, speech_end: float | None) -> "_Reads | None":
+    def _take_clip_reads(self, speech_end: float | None, later: bool) -> "_Reads | None":
         """The reads of the clips that end with the speech, if any."""
         # Reads are used once, and only for the speech their clips end with, so
         # a transcription of no new speech gets no reading.
         clip_reads, self._clip_reads = self._clip_reads, None
-        return clip_reads if clip_reads and clip_reads.started_at == speech_end else None
+        if clip_reads and clip_reads.started_at == speech_end:
+            return clip_reads
+        if later and clip_reads and clip_reads.started_at == self._audio.ended_at:
+            # A later speech's reads wait for its release.
+            self._clip_reads = clip_reads
+        return None
 
     async def _wait(self, reads: "_Reads | None") -> "_Readings":
         """What each source read, waited for up to its timeout from when the reads started."""
@@ -697,6 +713,7 @@ class _RecentSpeech:
         # The user's recent stretches of speech, the latest last.
         self._stretches: list[bytes] = []
         self._muted = False
+        self._started_at = 0.0
         # Set while the user is silent, and when they stopped speaking.
         self._ended = asyncio.Event()
         self._ended.set()
@@ -706,6 +723,11 @@ class _RecentSpeech:
     def speaking(self) -> bool:
         """Whether the user is speaking."""
         return not self._ended.is_set()
+
+    @property
+    def started_at(self) -> float:
+        """When the user's latest speech started, or 0 before they ever have."""
+        return self._started_at
 
     @property
     def ended_at(self) -> float | None:
@@ -726,6 +748,7 @@ class _RecentSpeech:
         """Mark the start of the user's speech."""
         self._segment.start()
         self._ended.clear()
+        self._started_at = time.monotonic()
         self._ended_at = None
 
     def stop(self, stop_secs: float):
