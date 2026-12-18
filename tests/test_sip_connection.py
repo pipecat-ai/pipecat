@@ -18,7 +18,9 @@ pytest.importorskip("baresip")
 
 from baresip import (  # noqa: E402
     BaresipError,
+    BridgeError,
     CallBusy,
+    CallFailed,
     CloseCause,
     Config,
     Event,
@@ -1307,3 +1309,179 @@ async def test_ua_create_failure_releases_runtime(baresip):
 
     assert baresip.runtime.closed
     assert not connection.is_connected
+
+
+async def bridged_connections(baresip) -> tuple:
+    """A connection's call and a consult connection's call, not bridged yet."""
+    caller = baresip.connection()
+    await caller.connect()
+    caller_call = await answered_outbound_call(baresip, caller)
+    target = baresip.track(caller.consult_connection())
+    await target.connect()
+    target_call = await dial(baresip, target, "sip:3003@example.com")
+    return caller, caller_call, target, target_call
+
+
+@pytest.mark.asyncio
+async def test_dial_passes_a_display_name_only_when_given(baresip):
+    connection = baresip.connection()
+    await connection.connect()
+
+    call = await dial(baresip, connection)
+    call.close()
+    await connection.dial("sip:9196@example.com", display_name="Front Desk")
+
+    assert [(d.args, d.kwargs) for d in baresip.dials] == [
+        (("sip:9196@example.com",), {"headers": None, "video": False}),
+        (
+            ("sip:9196@example.com",),
+            {"headers": None, "video": False, "display_name": "Front Desk"},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dial_lets_a_refused_display_name_through(baresip):
+    connection = baresip.connection()
+    await connection.connect()
+    baresip.fail_next("dial", ValueError("display_name must not be empty"))
+
+    with pytest.raises(ValueError, match="display_name"):
+        await connection.dial("sip:9196@example.com", display_name="")
+
+    # The failed dial leaves the connection free for the next one.
+    assert not connection.has_active_call
+    call = await dial(baresip, connection)
+    assert connection.session_id == call.session_id
+
+
+@pytest.mark.asyncio
+async def test_bridge_connects_the_two_connections_calls(baresip):
+    caller, caller_call, target, target_call = await bridged_connections(baresip)
+    assert not caller.bridged
+    assert not target.bridged
+
+    await caller.bridge(target)
+
+    (request,) = caller_call.requests_to("bridge")
+    assert request.args == (target_call,)
+    assert caller.bridged
+    assert target.bridged
+
+    await caller.unbridge()
+
+    assert len(caller_call.requests_to("unbridge")) == 1
+    assert not caller.bridged
+    assert not target.bridged
+
+
+@pytest.mark.asyncio
+async def test_bridge_needs_a_call_on_both_connections(baresip):
+    caller = baresip.connection()
+    await caller.connect()
+    caller_call = await answered_outbound_call(baresip, caller)
+    idle = baresip.track(caller.consult_connection())
+    await idle.connect()
+
+    with pytest.raises(RuntimeError, match="other SIPConnection has no active call"):
+        await caller.bridge(idle)
+    with pytest.raises(RuntimeError, match="no active call"):
+        await idle.bridge(caller)
+    # Without a call there is no bridge to end.
+    await idle.unbridge()
+
+    assert not idle.bridged
+    assert caller_call.requests_to("bridge") == []
+
+
+@pytest.mark.asyncio
+async def test_bridge_lets_the_bindings_refusal_through(baresip):
+    caller, caller_call, target, _ = await bridged_connections(baresip)
+    caller_call.fail_next("bridge", BridgeError("both calls must be established to be bridged"))
+
+    with pytest.raises(BridgeError, match="must be established"):
+        await caller.bridge(target)
+
+    assert not caller.bridged
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_call_takes_no_audio_from_the_application(baresip):
+    caller, caller_call, target, target_call = await bridged_connections(baresip)
+    await caller.bridge(target)
+
+    assert caller.write_audio(b"\x00" * 320) == 0
+    caller.flush_tx()
+    assert target.write_audio(b"\x00" * 320) == 0
+    target.flush_tx()
+
+    assert caller_call.audio.bridged_writes == 1
+    assert target_call.audio.bridged_writes == 1
+    assert caller_call.audio.writes == target_call.audio.writes == []
+    assert caller_call.audio.flushes == target_call.audio.flushes == 0
+
+
+@pytest.mark.asyncio
+async def test_a_transfer_request_on_a_bridged_call_is_refused(baresip):
+    caller, caller_call, target, _ = await bridged_connections(baresip)
+
+    # Not bridged: the request is left to the binding's own policy.
+    caller_call.fire(Event.CALL_TRANSFER, "sip:x@example.com")
+    await settle(caller, caller_call)
+    assert caller_call.requests_to("reject_transfer") == []
+
+    await caller.bridge(target)
+    caller_call.fire(Event.CALL_TRANSFER, "sip:x@example.com")
+    await wait_until(lambda: caller_call.requests_to("reject_transfer"), "the refusal")
+
+    (refusal,) = caller_call.requests_to("reject_transfer")
+    assert refusal.args == (603,)
+
+
+@pytest.mark.asyncio
+async def test_call_failed_carries_the_sip_status_the_far_end_gave(baresip):
+    connection = baresip.connection()
+    await connection.connect()
+    payloads, _ = capture(connection, "call_failed")
+
+    call = await dial(baresip, connection)
+    call.refuse(CallBusy("call failed: 486 Busy Here", status=486, reason="Busy Here"))
+    await wait_until(lambda: payloads, "the failure")
+    assert payloads == [
+        {
+            "sessionId": call.session_id,
+            "error": "CallBusy",
+            "message": "call failed: 486 Busy Here",
+            "sipStatusCode": 486,
+            "sipReasonPhrase": "Busy Here",
+        }
+    ]
+
+    # A failure with no answer from the far end has no status to carry.
+    call.close()
+    call = await dial(baresip, connection)
+    call.refuse(CallFailed("call failed: Connection refused"))
+    await wait_until(lambda: len(payloads) == 2, "the second failure")
+    assert payloads[1] == {
+        "sessionId": call.session_id,
+        "error": "CallFailed",
+        "message": "call failed: Connection refused",
+    }
+
+
+@pytest.mark.asyncio
+async def test_call_data_describes_the_active_call(baresip):
+    connection = baresip.connection()
+    await connection.connect()
+    assert connection.call_data() == {"sessionId": None, "established": False}
+
+    call = await dial(baresip, connection)
+
+    assert connection.call_data() == {
+        "sessionId": call.session_id,
+        "sipCallId": call.call_id,
+        "direction": "out",
+        "origin": "sip:1001@example.com",
+        "destination": "sip:9196@example.com",
+        "established": False,
+    }
