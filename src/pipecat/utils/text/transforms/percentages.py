@@ -17,8 +17,11 @@ from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import missing_zero
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
-# Matches integers and decimals, with optional thousand separators.
-_PERCENT_RE = re.compile(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
+# Matches integers and decimals, with optional thousand separators. The match starts
+# at the first digit of a number, and a number that follows other digits and a "." or
+# "," is the end of a number written in another format ("2,5%"), so it is left as
+# written rather than read in part.
+_PERCENT_RE = re.compile(r"(?<!\d)(?<!\d[.,])(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?\s*%")
 
 _MISSING_ZERO_RE = missing_zero(r"\s*%")
 

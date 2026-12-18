@@ -68,10 +68,12 @@ _CURRENCY_START = rf"(?:[€£¥₹\$]|(?<!\w)(?-i:{'|'.join(_CURRENCY_CODES)})\
 # unrecognised suffix ("$1.5x") is left alone instead of being read as cents.
 # The whole amount accepts Indian lakh/crore grouping ("₹1,00,000") as well as
 # thousands grouping ("$1,000,000"), and may be left out before a fraction ("$.99");
-# the lookbehind after the fraction keeps a bare symbol from matching.
+# the lookbehind after the fraction keeps a bare symbol from matching. An amount that
+# runs on into more digits after a "." or "," is written in another format
+# ("€1.250,50") and is left as written rather than read in part.
 _CURRENCY_RE = re.compile(
     rf"({_CURRENCY_START})\s*({GROUPED_DIGITS}|(?=\.\d))(?!\d)"
-    r"(?:\.(\d+))?(?<=\d)(?!\.\d)"
+    r"(?:\.(\d+))?(?<=\d)(?![.,]\d)"
     rf"(?:\s+({_SCALE_WORD}(?:\s+{_SCALE_WORD})*)\b|(k|mn|m|bn|b|tn|t|cr)\b)?(?!\w)",
     re.IGNORECASE,
 )
