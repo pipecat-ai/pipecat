@@ -1120,11 +1120,15 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(self.sent, [("delete", "item_A"), ("delete", "item_B")])
 
     # The tests from here to the next comment are about a turn the user has spoken that
-    # the context has yet to record. The scenario they guard: a function call's handler
-    # resets the context with an LLMMessagesUpdateFrame, and the model made the call the
-    # moment the user asked, without speaking first. The user's request is an item at the
-    # provider and no message in the context. Left there, the model reads the request
-    # again after the reset and makes the same call again, in a loop.
+    # the context has yet to record. It follows the conversation's last message, so an
+    # edit that removes that message deletes it too, and one that keeps that message
+    # leaves it. The scenario the deletion guards: a function call's handler resets the
+    # context, and the model made the call the moment the user asked, without speaking
+    # first. The user's request is an item at the provider and no message in the context.
+    # Left there, the model reads the request again after the reset and makes the same
+    # call again, in a loop. The scenario leaving it guards: the handler sends an update
+    # that keeps the conversation and adds a note, and the model still needs the request
+    # to answer the call's result.
 
     async def test_an_update_deletes_what_the_user_said_that_the_context_has_yet_to_record(self):
         await self._set_up()
@@ -1143,16 +1147,7 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         )
         self.assertEqual(self.warnings, [])
 
-    async def test_an_update_that_keeps_every_message_deletes_what_the_user_said_too(self):
-        await self._set_up()
-        self.context_sync.record_user_speech_provider_item("item_request")
-
-        await self._update([self.first, self.second])
-
-        self.assertEqual(self.sent, [("delete", "item_request")])
-
-    async def test_a_transform_leaves_what_the_user_said_that_the_context_has_yet_to_record(self):
-        # A transform's function never saw the turn, so nothing says it would remove it.
+    async def test_a_transform_that_removes_the_last_message_deletes_what_the_user_said_too(self):
         await self._set_up()
         self.context_sync.record_user_speech_provider_item("item_request")
 
@@ -1161,7 +1156,58 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
             FrameDirection.DOWNSTREAM,
         )
 
-        self.assertEqual(self.sent, [("delete", "item_first"), ("delete", "item_second")])
+        self.assertEqual(
+            self.sent,
+            [("delete", "item_request"), ("delete", "item_first"), ("delete", "item_second")],
+        )
+
+    async def test_an_update_that_keeps_every_message_leaves_what_the_user_said(self):
+        await self._set_up()
+        self.context_sync.record_user_speech_provider_item("item_request")
+
+        await self._update([self.first, self.second])
+
+        self.assertEqual(self.sent, [])
+
+    async def test_an_update_that_adds_a_message_at_the_end_leaves_what_the_user_said(self):
+        await self._set_up()
+        self.context_sync.record_user_speech_provider_item("item_request")
+
+        await self._update([self.first, self.second, _message("Note.", role="developer")])
+
+        self.assertEqual(self.sent, [("insert", "item_Note.", "item_second")])
+
+    async def test_an_update_that_removes_messages_from_the_front_leaves_what_the_user_said(self):
+        await self._set_up()
+        self.context_sync.record_user_speech_provider_item("item_request")
+
+        await self._update([self.second])
+
+        self.assertEqual(self.sent, [("delete", "item_first")])
+
+    async def test_a_transform_that_keeps_the_last_message_leaves_what_the_user_said(self):
+        await self._set_up()
+        self.context_sync.record_user_speech_provider_item("item_request")
+
+        await self.context_sync.handle_frame(
+            LLMMessagesTransformFrame(transform=lambda messages: messages[1:]),
+            FrameDirection.DOWNSTREAM,
+        )
+
+        self.assertEqual(self.sent, [("delete", "item_first")])
+
+    async def test_an_edit_of_a_conversation_with_no_messages_leaves_what_the_user_said(self):
+        self.context = LLMContext()
+        self._handle_edits()
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
+        self.context_sync.conversation_set_up()
+        self.context_sync.record_user_speech_provider_item("item_request")
+
+        await self._update([_message("Note.", role="developer")])
+
+        self.assertEqual(self.sent, [("insert", "item_Note.", None)])
 
     async def test_an_update_leaves_a_function_call_the_context_has_yet_to_record(self):
         # The call's result still needs the call's item to answer.
