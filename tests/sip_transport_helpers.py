@@ -95,7 +95,8 @@ class FakeAudio:
     """A call's audio taps: received PCM to read, written PCM, and stream info.
 
     ``accepts`` holds how many bytes the next writes take; a write takes all of
-    its bytes once the list is empty.
+    its bytes once the list is empty. With ``tx_holds_writes`` the bytes written
+    stay in ``tx_buffered``, as if the transmit clock had stopped.
     """
 
     active: bool = True
@@ -103,6 +104,7 @@ class FakeAudio:
     tx_sample_rate: int = 8000
     tx_channels: int = 1
     tx_buffered: int = 0
+    tx_holds_writes: bool = False
     rx_sample_rate: int = 8000
     rx_channels: int = 1
     accepts: list[int] = field(default_factory=list)
@@ -151,6 +153,8 @@ class FakeAudio:
         accepted = self.accepts.pop(0) if self.accepts else len(pcm)
         if accepted:
             self.writes.append(bytes(pcm[:accepted]))
+        if self.tx_holds_writes:
+            self.tx_buffered += accepted
         return accepted
 
     def flush_tx(self):
@@ -223,6 +227,7 @@ class FakeCall:
         self.video = FakeVideo()
         self.requests: list[Request] = []
         self.failures = Failures()
+        self.actions: dict[str, Callable[[], Awaitable[None]]] = {}
         self.listeners: list[Callable] = []
         self.dtmf_listeners: list[Callable] = []
         self.info_listeners: list[Callable] = []
@@ -240,6 +245,10 @@ class FakeCall:
     def fail_next(self, name: str, error: BaseException):
         """Raise ``error`` from the connection's next ``name`` request."""
         self.failures.fail_next(name, error)
+
+    def on_request(self, name: str, action: Callable[[], Awaitable[None]]):
+        """Run ``action`` while each of the connection's ``name`` requests is in progress."""
+        self.actions[name] = action
 
     # Stack events.
 
@@ -309,45 +318,47 @@ class FakeCall:
         self.warning_listeners.remove(listener)
 
     async def wait_established(self, *args, **kwargs):
-        self.record("wait_established", args, kwargs)
+        await self.request("wait_established", args, kwargs)
         await asyncio.shield(self.establishment())
 
     async def hangup(self, *args, **kwargs):
-        self.record("hangup", args, kwargs)
+        await self.request("hangup", args, kwargs)
         # Hanging up a call that is still ringing ends its establishment.
         if not self.establishment().done():
             self.refuse(CallFailed("hangup"))
 
     async def answer(self, *args, **kwargs):
-        self.record("answer", args, kwargs)
+        await self.request("answer", args, kwargs)
 
     async def reject(self, *args, **kwargs):
-        self.record("reject", args, kwargs)
+        await self.request("reject", args, kwargs)
 
     async def set_hangup_headers(self, *args, **kwargs):
-        self.record("set_hangup_headers", args, kwargs)
+        await self.request("set_hangup_headers", args, kwargs)
 
     async def send_dtmf(self, *args, **kwargs):
-        self.record("send_dtmf", args, kwargs)
+        await self.request("send_dtmf", args, kwargs)
 
     async def hold(self, *args, **kwargs):
-        self.record("hold", args, kwargs)
+        await self.request("hold", args, kwargs)
 
     async def resume(self, *args, **kwargs):
-        self.record("resume", args, kwargs)
+        await self.request("resume", args, kwargs)
 
     async def transfer(self, *args, **kwargs):
-        self.record("transfer", args, kwargs)
+        await self.request("transfer", args, kwargs)
 
     async def attended_transfer(self, *args, **kwargs):
-        self.record("attended_transfer", args, kwargs)
+        await self.request("attended_transfer", args, kwargs)
 
     async def set_video_direction(self, *args, **kwargs):
-        self.record("set_video_direction", args, kwargs)
+        await self.request("set_video_direction", args, kwargs)
 
-    def record(self, name: str, args: tuple, kwargs: dict):
-        """Record a request, then raise the error queued for it, if any."""
+    async def request(self, name: str, args: tuple, kwargs: dict):
+        """Record a request, run its action, then raise the error queued for it, if any."""
         self.requests.append(Request(name, args, kwargs))
+        if name in self.actions:
+            await self.actions[name]()
         self.failures.check(name)
 
     def establishment(self) -> asyncio.Future:
@@ -630,12 +641,13 @@ class SIPCall:
         """Wait until the transport has handled every call event fired so far.
 
         A SIP INFO marker travels through the same events as the rest, so it
-        needs a call that is still active; without one, only the pipeline is
-        flushed.
+        needs the transport's call to be active; without one, only the pipeline
+        is flushed.
         """
         if self.connection.has_active_call:
             marker = f"settle-{next(self.markers)}"
-            self.call.send_info(SETTLE_CONTENT_TYPE, marker.encode())
+            (call,) = [c for c in self.baresip.calls if c.session_id == self.connection.session_id]
+            call.send_info(SETTLE_CONTENT_TYPE, marker.encode())
             await wait_until(lambda: marker in self.settled, "the call events to be handled")
         await self.send()
 

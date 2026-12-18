@@ -7,6 +7,7 @@
 """Tests for the SIP transport."""
 
 import asyncio
+import itertools
 from unittest.mock import patch
 
 import numpy as np
@@ -19,6 +20,7 @@ pytest.importorskip("baresip")
 
 from baresip import CallBusy, CloseCause, Event  # noqa: E402
 
+from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
     ClientConnectedFrame,
     InputAudioRawFrame,
@@ -30,8 +32,19 @@ from pipecat.frames.frames import (  # noqa: E402
     OutputDTMFFrame,
     TTSAudioRawFrame,
 )
-from pipecat.transports.sip.transport import SIPParams, SIPTransport  # noqa: E402
-from tests.sip_transport_helpers import FakeBaresip, SIPCall, wait_until  # noqa: E402
+from pipecat.transports.sip.transport import (  # noqa: E402
+    AUDIO_IN_DISCARD_BYTES,
+    SIPOutputTransport,
+    SIPParams,
+    SIPTransport,
+)
+from tests.sip_transport_helpers import (  # noqa: E402
+    WAIT_TIMEOUT_SECS,
+    FakeBaresip,
+    FakeCall,
+    SIPCall,
+    wait_until,
+)
 
 
 @pytest_asyncio.fixture
@@ -680,6 +693,472 @@ async def test_sip_attended_transfer_setup_failure_leaves_active_call_alone(bare
         assert call.requests_to("resume") == []
 
 
+TRANSFER_EVENTS = ("on_attended_transfer_answered", "on_attended_transfer_failed")
+TARGET = "sip:9196@example.com"
+NO_TRANSFER = "no attended transfer is in progress"
+TONE = b"\x07\x00"
+
+
+class ToneMixer(BaseAudioMixer):
+    """A mixer whose sound is a constant sample, so its audio is recognisable."""
+
+    async def start(self, sample_rate: int):
+        self.sample_rate = sample_rate
+
+    async def stop(self):
+        pass
+
+    async def process_frame(self, frame):
+        pass
+
+    async def mix(self, audio: bytes) -> bytes:
+        return TONE * (len(audio) // 2)
+
+
+def transfer_call(baresip, **params) -> SIPCall:
+    """A SIPCall recording the transfer events, with 8 kHz pipeline audio."""
+    params = {"audio_in_sample_rate": 8000, "audio_out_sample_rate": 8000, **params}
+    sip = SIPCall(baresip, **params)
+    sip.record(*TRANSFER_EVENTS)
+    return sip
+
+
+async def start_transfer(sip: SIPCall, **settings) -> tuple[FakeCall, FakeCall]:
+    """Receive a call and start a steered attended transfer; returns both calls."""
+    caller = await sip.dial_in()
+    target = await start_target_call(sip, **settings)
+    return caller, target
+
+
+async def start_target_call(sip: SIPCall, **settings) -> FakeCall:
+    """Start a steered attended transfer of the current call; returns the target's call."""
+    settings = {"toEndPoint": TARGET, **settings}
+    start = sip.transport.sip_start_attended_transfer(settings)
+    # It returns while the target still rings.
+    assert await asyncio.wait_for(start, WAIT_TIMEOUT_SECS) is None
+    return sip.call
+
+
+async def answer(sip: SIPCall, target: FakeCall):
+    """Have the target answer and wait for the transport to report it."""
+    target.fire(Event.CALL_ANSWERED)
+    target.establish()
+    await wait_until(lambda: sip.recorded("on_attended_transfer_answered"), "the answer")
+
+
+def answered_data(target: FakeCall) -> dict:
+    """The call data the transfer events report for ``target``."""
+    return {"sessionId": target.session_id, "sipCallId": target.call_id, "destination": TARGET}
+
+
+patterns = itertools.count(0x20)
+
+
+async def assert_pipeline_on(sip: SIPCall, on: FakeCall, off: FakeCall):
+    """Check that the pipeline's audio is written to ``on`` and not to ``off``."""
+    frame = audio_frame(bytes([next(patterns), 0]), 160, 8000)
+    await sip.play(frame)
+    assert frame.audio in on.audio.writes
+    assert frame.audio not in off.audio.writes
+
+
+async def let_the_input_poll(call: FakeCall, polls: int = 6):
+    """Wait until the input has polled ``call`` ``polls`` more times, some 10 ms apart."""
+    reads = len(call.audio.reads) + polls
+    await wait_until(lambda: len(call.audio.reads) >= reads, "the input to poll the call")
+
+
+def tones(call: FakeCall) -> list[bytes]:
+    """The hold music chunks written to ``call``."""
+    return [w for w in call.audio.writes if w == TONE * (len(w) // 2)]
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_calls_the_target_and_stays_with_the_caller(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip, sipHeaders={"X-Case": 1234})
+        accounts = len(baresip.accounts)
+
+        (dial,) = baresip.dials
+        assert dial.args == (TARGET,)
+        assert dial.kwargs == {"headers": {"X-Case": "1234"}, "video": False}
+        await assert_pipeline_on(sip, caller, target)
+        await sip.settle()
+        assert sip.events == []
+
+        # One transfer at a time, whichever form asks.
+        busy = "an attended transfer is already in progress"
+        settings = {"toEndPoint": "sip:1@x.com"}
+        assert await sip.transport.sip_start_attended_transfer(settings) == busy
+        assert await sip.transport.sip_attended_transfer(settings) == busy
+        assert len(baresip.dials) == 1
+        assert len(baresip.accounts) == accounts
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_refuses_bad_settings_before_calling(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        await sip.dial_in()
+        accounts = len(baresip.accounts)
+
+        start = sip.transport.sip_start_attended_transfer
+        assert await start({}) == "Can't transfer SIP call if 'toEndPoint' is not set"
+        assert await start({"sessionId": "999", "toEndPoint": TARGET}) == "no such session"
+        error = await start({"toEndPoint": TARGET, "sipHeaders": {"X-Case": "1\r\n2"}})
+        assert "single line of text" in error
+        assert baresip.dials == []
+        assert len(baresip.accounts) == accounts
+
+
+@pytest.mark.asyncio
+async def test_start_attended_transfer_reports_a_call_that_cannot_be_placed(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller = await sip.dial_in()
+        baresip.fail_next("dial", RuntimeError("not connected"))
+
+        error = await sip.transport.sip_start_attended_transfer({"toEndPoint": TARGET})
+
+        assert "not connected" in error
+        assert await sip.transport.sip_brief_attended_transfer() == NO_TRANSFER
+        # A new transfer can start.
+        target = await start_target_call(sip)
+        assert len(baresip.dials) == 2
+        await assert_pipeline_on(sip, caller, target)
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_answered_is_reported_once(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+
+        target.fire(Event.CALL_ANSWERED)
+        target.fire(Event.CALL_ANSWERED)
+        await sip.settle()
+
+        assert sip.events == [("on_attended_transfer_answered", (answered_data(target),))]
+        await assert_pipeline_on(sip, caller, target)  # the bot chooses when to move
+
+
+@pytest.mark.asyncio
+async def test_brief_attended_transfer_moves_the_pipeline_to_the_target(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+        flushes = caller.audio.flushes
+
+        # Valid before the target answers.
+        assert await sip.transport.sip_brief_attended_transfer() is None
+        await assert_pipeline_on(sip, target, caller)
+        assert caller.audio.flushes == flushes + 1  # speech queued for the caller is dropped
+
+        assert await sip.transport.sip_brief_attended_transfer() is None  # already there
+        await assert_pipeline_on(sip, target, caller)
+        assert caller.audio.flushes == flushes + 1
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_steps_need_a_transfer_in_progress(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        await sip.dial_in()
+
+        assert await sip.transport.sip_brief_attended_transfer() == NO_TRANSFER
+        assert await sip.transport.sip_complete_attended_transfer() == NO_TRANSFER
+        assert await sip.transport.sip_cancel_attended_transfer() == NO_TRANSFER
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_connects_the_caller_and_the_target(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+
+        # Not before the target has answered.
+        complete = sip.transport.sip_complete_attended_transfer()
+        error = await asyncio.wait_for(complete, WAIT_TIMEOUT_SECS)
+        assert error == "the transfer target has not answered"
+        assert caller.requests_to("attended_transfer") == []
+
+        # Answered, but its call is not set up yet.
+        target.fire(Event.CALL_ANSWERED)
+        await wait_until(lambda: sip.recorded("on_attended_transfer_answered"), "the answer")
+        assert await sip.transport.sip_brief_attended_transfer() is None
+
+        async def splice():
+            # The target's call closes by protocol while the splice runs.
+            target.close("replaced")
+            await sip.settle()
+
+        caller.on_request("attended_transfer", splice)
+        complete = asyncio.create_task(sip.transport.sip_complete_attended_transfer())
+        # The connection's own watcher waits with no timeout; the transport passes one.
+        await wait_until(
+            lambda: [r for r in target.requests_to("wait_established") if r.args],
+            "the transport to wait for the target's call",
+        )
+        assert caller.requests_to("attended_transfer") == []
+        target.establish()
+        assert await complete is None
+        await sip.settle()
+
+        (splice_request,) = caller.requests_to("attended_transfer")
+        assert splice_request.args == (target,)
+        assert caller.requests_to("resume") == []
+        assert [name for name, _ in sip.events] == ["on_attended_transfer_answered"]
+        assert await sip.transport.sip_cancel_attended_transfer() == NO_TRANSFER
+        await assert_pipeline_on(sip, caller, target)
+
+
+@pytest.mark.asyncio
+async def test_complete_attended_transfer_refused_returns_to_the_caller(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+        await answer(sip, target)
+        await sip.transport.sip_brief_attended_transfer()
+        caller.fail_next("attended_transfer", RuntimeError("501 Not implemented"))
+
+        error = await sip.transport.sip_complete_attended_transfer()
+        await sip.settle()
+
+        assert "501 Not implemented" in error
+        assert len(caller.requests_to("resume")) == 1  # the splice left the caller on hold
+        assert len(target.requests_to("hangup")) == 1
+        assert await sip.transport.sip_cancel_attended_transfer() == NO_TRANSFER
+        await assert_pipeline_on(sip, caller, target)
+        # The returned error is the report; no event repeats it.
+        assert [name for name, _ in sip.events] == ["on_attended_transfer_answered"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_attended_transfer_drops_the_target_and_returns_to_the_caller(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+        await sip.transport.sip_brief_attended_transfer()
+
+        assert await sip.transport.sip_cancel_attended_transfer() is None
+        # The target's call closes because this side hung up: not a failure.
+        target.close("Rejected by user")
+        await sip.settle()
+
+        assert len(target.requests_to("hangup")) == 1
+        await assert_pipeline_on(sip, caller, target)
+        assert sip.events == []
+        # A new transfer can start, with the pipeline still on the caller.
+        target = await start_target_call(sip, toEndPoint="sip:1@x.com")
+        assert len(baresip.dials) == 2
+        await assert_pipeline_on(sip, caller, target)
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_target_not_answering_is_reported(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+
+        target.refuse(CallBusy("486 Busy Here"))
+        await wait_until(lambda: sip.recorded("on_attended_transfer_failed"), "the failure")
+        # The stack reports the same call closing afterwards.
+        target.close("486 Busy Here")
+        await sip.settle()
+
+        expected = {"sessionId": target.session_id, "errorMsg": "486 Busy Here"}
+        assert sip.events == [("on_attended_transfer_failed", (expected,))]
+        assert len(target.requests_to("hangup")) == 1
+        assert await sip.transport.sip_brief_attended_transfer() == NO_TRANSFER
+
+
+@pytest.mark.asyncio
+async def test_attended_transfer_target_hanging_up_returns_to_the_caller(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+        await answer(sip, target)
+        await sip.transport.sip_brief_attended_transfer()
+
+        target.close("Connection reset")
+        await wait_until(lambda: sip.recorded("on_attended_transfer_failed"), "the failure")
+
+        assert sip.events == [
+            ("on_attended_transfer_answered", (answered_data(target),)),
+            (
+                "on_attended_transfer_failed",
+                ({**answered_data(target), "errorMsg": "Connection reset"},),
+            ),
+        ]
+        await assert_pipeline_on(sip, caller, target)
+        assert await sip.transport.sip_brief_attended_transfer() == NO_TRANSFER
+
+
+@pytest.mark.asyncio
+async def test_caller_hanging_up_ends_the_call_to_the_transfer_target(baresip):
+    sip = transfer_call(baresip)
+    sip.record("on_dialin_stopped")
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+        await sip.transport.sip_brief_attended_transfer()
+
+        caller.close()
+        await wait_until(lambda: sip.recorded("on_dialin_stopped"), "the dial-in to stop")
+        await sip.settle()
+
+        assert len(target.requests_to("hangup")) == 1
+        assert await sip.transport.sip_brief_attended_transfer() == NO_TRANSFER
+        # The caller's own close is the report.
+        assert [name for name, _ in sip.events] == ["on_dialin_stopped"]
+
+
+@pytest.mark.asyncio
+async def test_leaving_ends_an_attended_transfer_in_progress(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        _, target = await start_transfer(sip)
+        await sip.end()
+
+    assert len(target.requests_to("hangup")) == 1
+
+
+@pytest.mark.asyncio
+async def test_hold_music_plays_only_while_the_pipeline_is_with_the_target(baresip):
+    sip = transfer_call(baresip, hold_mixer=ToneMixer())
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+        await let_the_input_poll(caller)
+        assert tones(caller) == []  # the bot is still talking to the caller
+
+        await sip.transport.sip_brief_attended_transfer()
+        await wait_until(lambda: tones(caller), "the hold music")
+        assert caller.audio.flushes == 1
+        await assert_pipeline_on(sip, target, caller)
+
+        await sip.transport.sip_cancel_attended_transfer()
+        assert caller.audio.flushes == 2  # music still queued is dropped
+        written = list(caller.audio.writes)
+        await let_the_input_poll(caller)
+        assert caller.audio.writes == written
+
+        # A transfer that ends before the pipeline moved never plays the music.
+        target = await start_target_call(sip)
+        target.refuse(CallBusy("486 Busy Here"))
+        await wait_until(lambda: sip.recorded("on_attended_transfer_failed"), "the failure")
+        await let_the_input_poll(caller)
+        assert caller.audio.writes == written
+        assert caller.audio.flushes == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("buffered, chunks", [(0, 4), (960, 1), (1280, 0)])
+async def test_hold_music_tops_up_the_callers_transmit_buffer(baresip, buffered, chunks):
+    sip = transfer_call(baresip, hold_mixer=ToneMixer())
+
+    async with sip.running():
+        caller, _ = await start_transfer(sip)
+        # 8 kHz mono: the music keeps 80 ms (1280 bytes) queued, in 20 ms chunks.
+        caller.audio.tx_buffered = buffered
+        caller.audio.tx_holds_writes = True
+
+        await sip.transport.sip_brief_attended_transfer()
+        await wait_until(lambda: len(caller.audio.writes) == chunks, "the hold music")
+        await let_the_input_poll(caller)
+
+        assert caller.audio.writes == [TONE * 160] * chunks
+
+
+@pytest.mark.asyncio
+async def test_hold_music_is_converted_to_the_callers_rate_and_channels(baresip):
+    sip = transfer_call(baresip, hold_mixer=ToneMixer())
+
+    async with sip.running():
+        caller, _ = await start_transfer(sip)
+        caller.audio.tx_sample_rate = 48000
+        caller.audio.tx_channels = 2
+        caller.audio.tx_holds_writes = True
+
+        await sip.transport.sip_brief_attended_transfer()
+        await wait_until(lambda: caller.audio.tx_buffered >= 15360, "the hold music")
+        await let_the_input_poll(caller)
+
+    # 80 ms queued at 48 kHz stereo, in 20 ms chunks.
+    assert [len(chunk) for chunk in caller.audio.writes] == [3840] * 4
+    samples = np.frombuffer(caller.audio.written, dtype=np.int16).reshape(-1, 2)
+    assert (samples[:, 0] == samples[:, 1]).all()  # mono upmixed to both channels
+
+
+@pytest.mark.asyncio
+async def test_hold_music_waits_for_a_call_that_can_take_audio(baresip):
+    sip = transfer_call(baresip, hold_mixer=ToneMixer())
+
+    async with sip.running():
+        caller, _ = await start_transfer(sip)
+        caller.audio.tx_ready = False
+
+        await sip.transport.sip_brief_attended_transfer()
+        await let_the_input_poll(caller)
+        assert caller.audio.writes == []
+
+        caller.audio.tx_ready = True
+        await wait_until(lambda: tones(caller), "the hold music")
+
+
+@pytest.mark.asyncio
+async def test_set_hold_music_starts_and_stops_the_sender(baresip):
+    sip = transfer_call(baresip, hold_mixer=ToneMixer())
+    output = sip.transport.output()
+    assert isinstance(output, SIPOutputTransport)
+
+    # Not before the transport has started the mixer.
+    await output.set_hold_music(True)
+
+    async with sip.running():
+        call = await sip.dial_in()
+        await let_the_input_poll(call)
+        assert call.audio.writes == []
+
+        await output.set_hold_music(True)
+        await output.set_hold_music(True)
+        await wait_until(lambda: tones(call), "the hold music")
+
+        await output.set_hold_music(False)
+        await output.set_hold_music(False)
+        assert call.audio.flushes == 1  # music still queued is dropped
+        written = list(call.audio.writes)
+        await let_the_input_poll(call)
+        assert call.audio.writes == written
+
+
+@pytest.mark.asyncio
+async def test_set_hold_music_without_a_mixer_plays_nothing(baresip):
+    sip = transfer_call(baresip)
+    output = sip.transport.output()
+    assert isinstance(output, SIPOutputTransport)
+
+    async with sip.running():
+        call = await sip.dial_in()
+        await output.set_hold_music(True)
+        await let_the_input_poll(call)
+
+        assert call.audio.writes == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "reason, cause, reported",
@@ -1143,6 +1622,59 @@ async def test_receive_audio_follows_a_change_of_the_call_rate(baresip):
     assert sip.errors() == []
     frames = sip.downstream.of_type(InputAudioRawFrame)
     assert all(frame.sample_rate == 16000 and len(frame.audio) > 0 for frame in frames)
+
+
+@pytest.mark.asyncio
+async def test_receive_audio_reads_the_call_the_pipeline_is_on(baresip):
+    sip = transfer_call(baresip)
+
+    def pushed():
+        return [frame.audio for frame in sip.downstream.of_type(InputAudioRawFrame)]
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+
+        # The pipeline is with the caller: the caller's audio is pushed and the
+        # target's is read and dropped.
+        target.audio.receive(b"\x02\x00" * 80)
+        await wait_until(lambda: not target.audio.received, "the target's audio to be dropped")
+        assert target.audio.reads[-1] == AUDIO_IN_DISCARD_BYTES
+        caller.audio.receive(b"\x01\x00" * 80)
+        await wait_until(pushed, "the caller's audio")
+        assert pushed() == [b"\x01\x00" * 80]
+
+        # The pipeline is with the target: the other way round.
+        await sip.transport.sip_brief_attended_transfer()
+        caller.audio.receive(b"\x01\x00" * 80)
+        await wait_until(lambda: not caller.audio.received, "the caller's audio to be dropped")
+        assert caller.audio.reads[-1] == AUDIO_IN_DISCARD_BYTES
+        target.audio.receive(b"\x02\x00" * 80)
+        await wait_until(lambda: len(pushed()) == 2, "the target's audio")
+        assert pushed() == [b"\x01\x00" * 80, b"\x02\x00" * 80]
+
+
+@pytest.mark.asyncio
+async def test_write_audio_frame_and_flush_go_to_the_call_the_pipeline_is_on(baresip):
+    sip = transfer_call(baresip)
+
+    async with sip.running():
+        caller, target = await start_transfer(sip)
+        frame = audio_frame(b"\x00\x00", 160, 8000)
+
+        await sip.play(frame)
+        assert caller.audio.writes == [frame.audio]
+        assert target.audio.writes == []
+
+        await sip.transport.sip_brief_attended_transfer()
+        await sip.play(frame)
+        assert caller.audio.writes == [frame.audio]
+        assert target.audio.writes == [frame.audio]
+
+        flushes = caller.audio.flushes
+        await sip.send(InterruptionFrame())
+        await wait_until(lambda: target.audio.flushes, "the target's buffer to be flushed")
+        assert target.audio.flushes == 1
+        assert caller.audio.flushes == flushes
 
 
 @pytest.mark.asyncio
