@@ -31,19 +31,12 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     FunctionCallCancelFrame,
-    FunctionCallResultFrame,
     InputAudioRawFrame,
     InputImageRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
-    LLMContextFrame,
-    LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
-    LLMMessagesAppendFrame,
-    LLMMessagesTransformFrame,
-    LLMMessagesUpdateFrame,
     LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
@@ -720,15 +713,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             direction: The direction of frame flow in the pipeline.
         """
         await super().process_frame(frame, direction)
+        await self._context_sync.handle_frame(frame, direction)
 
         if isinstance(frame, TranscriptionFrame):
             pass
-        elif isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context, direction)
-        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
-            self._context_sync.handle_pre_seed_context(frame)
-        elif isinstance(frame, LLMContextRealtimeMessageWrittenFrame):
-            self._context_sync.handle_message_written(frame)
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -745,12 +733,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             await self._handle_bot_stopped_speaking()
         elif isinstance(frame, SpeechControlParamsFrame):
             self._handle_speech_control_params(frame)
-        elif isinstance(frame, LLMMessagesAppendFrame):
-            await self._handle_messages_append(frame)
-        elif isinstance(frame, LLMMessagesUpdateFrame):
-            await self._handle_messages_update(frame)
-        elif isinstance(frame, LLMMessagesTransformFrame):
-            await self._handle_messages_transform(frame)
         elif isinstance(frame, LLMSetToolsFrame):
             # Continuous session: no fresh context frame per turn, so sync the
             # registered tool handlers to the new tool set here (the base service
@@ -773,15 +755,14 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             frame: The frame to push.
             direction: The direction of frame pushing.
         """
-        if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, FunctionCallResultFrame):
-                await self._handle_function_call_result(frame)
-            elif isinstance(frame, FunctionCallCancelFrame):
-                await self._handle_function_call_cancel(frame)
+        # The API hears of a cancellation only for a call it is waiting on.
+        cancels_a_closed_call = (
+            isinstance(frame, FunctionCallCancelFrame)
+            and frame.tool_call_id not in self._open_function_calls
+        )
+        if not cancels_a_closed_call:
+            await self._context_sync.handle_pushed_frame(frame, direction)
         await super().push_frame(frame, direction)
-
-    async def _handle_context(self, context: LLMContext, direction: FrameDirection):
-        await self._context_sync.handle_context(context, direction)
 
     async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
         """Start the session from its first context, as the context sync asks."""
@@ -791,20 +772,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
     async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync):
         """Create the response the context sync asks for."""
         await self._create_response()
-
-    async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
-        """Put appended messages into the conversation as items, for the model to take in.
-
-        Whether the model answers them is the aggregator's call: an append
-        that asks to run comes back to this service as the context frame the
-        assistant aggregator pushes upstream, which creates the response (see
-        :meth:`_handle_context`).
-
-        The messages are taken from this frame, not read from the context.
-        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
-        explains why.
-        """
-        await self._context_sync.handle_messages_append(frame)
 
     async def _on_context_sync_append_messages(
         self,
@@ -821,14 +788,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             return
         for message in messages:
             await self._send_message(message)
-
-    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
-        """Have the context sync carry an update's changes to the API's conversation and the context."""
-        await self._context_sync.handle_messages_update(frame)
-
-    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
-        """Have the context sync carry a transform's changes to the API's conversation and the context."""
-        await self._context_sync.handle_messages_transform(frame)
 
     async def _on_context_sync_delete_provider_item(
         self, context_sync: RealtimeContextSync, item_id: str
@@ -1555,9 +1514,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
         self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
-    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
-        await self._context_sync.handle_function_call_result(frame)
-
     async def _on_context_sync_send_function_call_result(
         self,
         context_sync: RealtimeContextSync,
@@ -1591,12 +1547,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         self._messages_added_manually[item.id] = True
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
         self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
-
-    async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
-        """Have the context sync tell the API about a cancelled call it is waiting on."""
-        if frame.tool_call_id not in self._open_function_calls:
-            return
-        await self._context_sync.handle_function_call_cancel(frame)
 
     async def _on_context_sync_cancel_function_call(
         self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
