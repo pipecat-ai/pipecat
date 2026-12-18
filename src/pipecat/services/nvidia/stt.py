@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
     StartFrame,
+    STTAudioGating,
     TranscriptionFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
@@ -490,6 +491,15 @@ class NvidiaSTTService(STTService):
             True - this service supports metrics generation.
         """
         return True
+
+    @property
+    def audio_gating(self) -> STTAudioGating:
+        """Only muted audio is gated: Riva ends utterances by hearing silence.
+
+        Returns:
+            ``STTAudioGating.MUTE``.
+        """
+        return STTAudioGating.MUTE
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta, then reconnect so the stream picks it up.

@@ -27,6 +27,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    STTAudioGating,
     STTMetadataFrame,
     TTSTextFrame,
     VADUserStartedSpeakingFrame,
@@ -506,6 +507,18 @@ class SonioxSTTService(WebsocketSTTService):
             True, as Soniox STT supports metrics generation.
         """
         return True
+
+    @property
+    def audio_gating(self) -> STTAudioGating:
+        """No gating while agent text is on, since Soniox places it by its position in the audio.
+
+        Returns:
+            ``STTAudioGating.NONE`` with agent text input or echo cancellation
+            enabled, else the default for a service with keepalive.
+        """
+        if self._agent_text_input_enabled():
+            return STTAudioGating.NONE
+        return super().audio_gating
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies in Soniox's turn-detection mode.
