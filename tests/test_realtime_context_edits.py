@@ -332,6 +332,34 @@ class ProviderRemovalTests:
         self.assertIn("What's the weather?", items)
         self.assertIn("The order has shipped.", items)
 
+    async def test_an_append_while_the_conversation_is_being_set_up_goes_in_as_an_item(self):
+        # Setting the conversation up ends with a session update. A message appended while
+        # the service is sending that update came too late for the items the set-up sent.
+        sending_session_update = asyncio.Event()
+        session_update_may_finish = asyncio.Event()
+        send = self.socket.send
+
+        async def hold_the_session_update(message: str):
+            if json.loads(message)["type"] == "session.update":
+                sending_session_update.set()
+                await session_update_may_finish.wait()
+            await send(message)
+
+        self.socket.send = hold_the_session_update
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        set_up = asyncio.create_task(self._process(LLMContextFrame(context=context)))
+        await asyncio.wait_for(sending_session_update.wait(), timeout=5)
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The order has shipped."}]
+            )
+        )
+        session_update_may_finish.set()
+        await set_up
+
+        self.assertIn("The order has shipped.", json.dumps(self._created_items()))
+
     async def test_an_update_deletes_the_item_of_a_message_it_removes(self):
         question = {"role": "user", "content": "What's the weather?"}
         (item_id,) = await self._set_up_conversation([question])
