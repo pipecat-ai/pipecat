@@ -29,12 +29,20 @@ def test_a_kind_of_llm_service_implies_its_characteristics(
     keeps_own_conversation_history,
     answers_in_audio,
 ):
+    assert kind.answers_user_turns_on_its_own is answers_user_turns_on_its_own
+    assert kind.user_transcript_can_trail_turn is user_transcript_can_trail_turn
+    assert kind.keeps_own_conversation_history is keeps_own_conversation_history
+    assert kind.answers_in_audio is answers_in_audio
+
+
+@pytest.mark.parametrize("kind", list(LLMServiceKind))
+def test_a_metadata_frame_says_what_its_kind_implies(kind):
     frame = LLMServiceMetadataFrame(service_name="llm", kind=kind)
 
-    assert frame.answers_user_turns_on_its_own is answers_user_turns_on_its_own
-    assert frame.user_transcript_can_trail_turn is user_transcript_can_trail_turn
-    assert frame.keeps_own_conversation_history is keeps_own_conversation_history
-    assert frame.answers_in_audio is answers_in_audio
+    assert frame.answers_user_turns_on_its_own is kind.answers_user_turns_on_its_own
+    assert frame.user_transcript_can_trail_turn is kind.user_transcript_can_trail_turn
+    assert frame.keeps_own_conversation_history is kind.keeps_own_conversation_history
+    assert frame.answers_in_audio is kind.answers_in_audio
 
 
 def test_an_llm_service_is_a_cascade_llm_unless_it_says_otherwise():
