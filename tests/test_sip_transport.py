@@ -2218,12 +2218,18 @@ async def test_a_queued_call_transfer_waits_a_second_at_most_for_the_speech(bare
             caller = await sip.dial_in()
             caller.audio.tx_buffered = 320  # speech that never goes out
 
+            # The clock stands still until the transport starts waiting, so the
+            # wait is timed from then, however long the frame took to get there.
+            sleeps = len(clock.pending("sleep"))
             await sip.worker.queue_frame(SIPCallTransferFrame(settings={"toEndPoint": TARGET}))
+            await wait_until(lambda: len(clock.pending("sleep")) > sleeps, "the wait to start")
+            started = clock.now
+
             await clock.run_for(AUDIO_OUT_DRAIN_SECS - 0.1)
             assert baresip.dials == []
 
             await clock.run_until(lambda: baresip.dials, "the target to be called")
-            assert clock.now == pytest.approx(AUDIO_OUT_DRAIN_SECS, abs=0.02)
+            assert clock.now - started == pytest.approx(AUDIO_OUT_DRAIN_SECS, abs=0.02)
 
 
 @pytest.mark.asyncio
