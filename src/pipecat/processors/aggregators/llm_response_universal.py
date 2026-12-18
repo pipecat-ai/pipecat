@@ -51,8 +51,8 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMContextSummaryRequestFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
@@ -1385,7 +1385,7 @@ class LLMUserAggregator(LLMContextAggregator):
         re-applying is safe.
 
         A service that keeps its own conversation history is sent the context
-        in an ``LLMContextRealtimePreSeedFrame``, on every broadcast, so that
+        in an ``LLMContextRealtimeAttachFrame``, on every broadcast, so that
         a service a ServiceSwitcher switches to gets it too.
         """
         if frame.kind is LLMServiceKind.CASCADE:
@@ -1397,7 +1397,7 @@ class LLMUserAggregator(LLMContextAggregator):
             self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
 
         if self._llm_keeps_own_conversation_history:
-            await self.push_frame(LLMContextRealtimePreSeedFrame(context=self._context))
+            await self.push_frame(LLMContextRealtimeAttachFrame(context=self._context))
 
         # Log once per session.
         if not self._realtime_metadata_handled:
@@ -3184,7 +3184,7 @@ class LLMContextAggregatorPair:
                   assistant aggregator, which records it in the context and
                   decides when the model answers it. The pair also sends
                   the service the context when the service announces itself
-                  (``LLMContextRealtimePreSeedFrame``), so that the service
+                  (``LLMContextRealtimeAttachFrame``), so that the service
                   can work out an edit that reaches it before its first
                   ``LLMContextFrame``.
 

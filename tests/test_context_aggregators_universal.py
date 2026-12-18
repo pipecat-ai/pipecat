@@ -33,8 +33,8 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -4305,12 +4305,12 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
                     frames_to_send=[announcement, announcement],
                 )
 
-                pre_seeds = [
-                    f for f in down_frames if isinstance(f, LLMContextRealtimePreSeedFrame)
+                attach_frames = [
+                    f for f in down_frames if isinstance(f, LLMContextRealtimeAttachFrame)
                 ]
-                self.assertEqual(len(pre_seeds), 2)
-                for pre_seed in pre_seeds:
-                    self.assertIs(pre_seed.context, context)
+                self.assertEqual(len(attach_frames), 2)
+                for attach_frame in attach_frames:
+                    self.assertIs(attach_frame.context, context)
                 self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
 
     async def test_only_a_service_that_keeps_its_own_conversation_is_sent_the_context(self):
@@ -4338,7 +4338,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
                 )
 
                 self.assertFalse(
-                    any(isinstance(f, LLMContextRealtimePreSeedFrame) for f in down_frames)
+                    any(isinstance(f, LLMContextRealtimeAttachFrame) for f in down_frames)
                 )
 
     async def test_audio_input_metadata_turns_on_late_transcript_handling_alone(self):
@@ -4391,7 +4391,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
 
         # The provider keeps the conversation, so the service is sent the context and
         # the context edit goes on to it unapplied.
-        self.assertTrue(any(isinstance(f, LLMContextRealtimePreSeedFrame) for f in down_frames))
+        self.assertTrue(any(isinstance(f, LLMContextRealtimeAttachFrame) for f in down_frames))
         self.assertTrue(any(isinstance(f, LLMMessagesAppendFrame) for f in down_frames))
         # The transcript is complete when the turn ends, so the stop strategy waits for
         # it and the user message is written then, ahead of any response.
