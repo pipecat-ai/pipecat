@@ -46,11 +46,7 @@ from pipecat.metrics.metrics import STTUsage
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings
-from pipecat.services.stt_idle_parking import (
-    STTIdleParkingParams,
-    _IdleParkingSupervisor,
-    _SpeechEnd,
-)
+from pipecat.services.stt_idle_parking import STTIdleParkingParams, _IdleParkingSupervisor
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language
@@ -764,19 +760,15 @@ class STTService(AIService):
             return
 
         if self._muted:
-            # Held audio was accepted before the mute, so it is still sent.
-            await self._send_held_audio()
             return
 
-        if self._idle_parker is None:
-            await self._send_audio_to_stt(frame)
+        if self._idle_parker is not None:
+            # Idle parking sends it, in order, once the connection is open.
+            if frame.audio:
+                self._idle_parker.queue_audio(frame)
             return
 
-        async with self._idle_parker.sending():
-            if frame.audio and self._idle_parker.hold(frame):
-                return
-            await self._send_held_audio()
-            await self._send_audio_to_stt(frame)
+        await self._send_audio_to_stt(frame)
 
     async def _send_audio_to_stt(self, frame: InputAudioRawFrame):
         """Resample a frame's audio and send it to the STT service."""
@@ -802,23 +794,9 @@ class STTService(AIService):
 
         await self.process_generator(self.run_stt(audio))
 
-    async def _send_held_audio(self):
-        """Send the audio idle parking held, once the connection is open.
-
-        Runs on the frame-processing task like every other send, so held audio
-        always reaches the service before the audio that came after it.
-        """
-        if self._idle_parker is None:
-            return
-        async with self._idle_parker.delivery() as (items, restarted):
-            if restarted:
-                # The audio after a reopen does not continue the audio before it.
-                await self._send_resampler.reset()
-            for item in items:
-                if isinstance(item, _SpeechEnd):
-                    await self._finalize_held_speech()
-                else:
-                    await self._send_audio_to_stt(item)
+    async def _restart_audio_stream(self):
+        """Start a new audio stream, which does not continue the audio sent before."""
+        await self._send_resampler.reset()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames, handling VAD events and audio segmentation.
@@ -829,9 +807,8 @@ class STTService(AIService):
         """
         if isinstance(frame, (EndFrame, CancelFrame)) and self._idle_parker is not None:
             if isinstance(frame, EndFrame):
-                # Transcribe the audio held for a reopening connection before ending.
+                # Transcribe the audio still queued before ending.
                 await self._idle_parker.drain()
-                await self._send_held_audio()
             # Stopped before the service's own teardown, which then has the
             # connection to itself.
             await self._stop_idle_parking()
@@ -1046,13 +1023,8 @@ class STTService(AIService):
         self._user_speaking = False
 
         if self._idle_parker is not None:
-            if self._idle_parker.holding_audio:
-                # Finalized once the held audio before it is sent.
-                self._idle_parker.note_speech_end()
-            else:
-                # The service finalizes on this frame, after all the audio.
-                self._idle_parker.note_activity()
-                await self._send_held_audio()
+            # Finalized once the audio queued before it is sent.
+            self._idle_parker.note_speech_end()
 
         # Skip TTFB measurement if stop_secs is not set
         if frame.stop_secs == 0.0:
@@ -1072,14 +1044,12 @@ class STTService(AIService):
 
     async def _handle_stt_mute(self, frame: STTMuteFrame):
         """Mute or unmute transcription."""
-        if self._idle_parker is not None:
-            if frame.mute:
-                # Audio from before the mute is still transcribed.
-                await self._send_held_audio()
-            self._idle_parker.on_mute(frame.mute)
         self._muted = frame.mute
         logger.debug(f"STT service {'muted' if frame.mute else 'unmuted'}")
-        if frame.mute:
+        if self._idle_parker is not None:
+            # Audio queued before the mute is still sent, then the stream restarts.
+            self._idle_parker.on_mute(frame.mute)
+        elif frame.mute:
             # Audio is dropped while muted, so the audio after unmuting must
             # not start with the end of the audio before.
             await self._send_resampler.reset()
@@ -1247,14 +1217,14 @@ class STTService(AIService):
         """
         return False
 
-    def _is_holding_audio(self) -> bool:
-        """Whether idle parking holds audio because the connection is not open.
+    def _is_idle_parking_on(self) -> bool:
+        """Whether idle parking sends the audio, through its queue.
 
         A service that finalizes speech on ``VADUserStoppedSpeakingFrame``
         skips it while this is True: :meth:`_finalize_held_speech` finalizes
-        once the held audio is sent.
+        once the audio queued before the frame is sent.
         """
-        return self._idle_parker is not None and self._idle_parker.holding_audio
+        return self._idle_parker is not None
 
     def _is_user_turn_open(self) -> bool:
         """Whether the provider has a user turn in progress, which keeps the connection open."""
@@ -1273,9 +1243,9 @@ class STTService(AIService):
         pass
 
     async def _finalize_held_speech(self):
-        """Finalize speech that ended while its audio was held.
+        """Finalize speech after its audio, while idle parking is on.
 
-        Called after the held audio before the ``VADUserStoppedSpeakingFrame``
+        Called once the audio queued before a ``VADUserStoppedSpeakingFrame``
         is sent, for services that finalize on that frame.
         """
         pass

@@ -629,7 +629,12 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
 
         if isinstance(frame, VADUserStartedSpeakingFrame):
             self._end_turn_on_start = False
-        elif isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
+        elif (
+            isinstance(frame, VADUserStoppedSpeakingFrame)
+            and self._vad_force_turn_endpoint
+            # With idle parking on, the finalize follows its queued audio.
+            and not self._is_idle_parking_on()
+        ):
             await self.force_end_turn()
 
     async def setup(self, setup: FrameProcessorSetup):

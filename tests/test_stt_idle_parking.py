@@ -84,6 +84,11 @@ class _ProviderTurn(SystemFrame):
     open: bool
 
 
+@dataclass
+class _Checkpoint(SystemFrame):
+    """Records what the fake has sent so far."""
+
+
 class _FakeWebsocketSTT(WebsocketSTTService):
     """A websocket STT with a fake connection that records what reaches it.
 
@@ -120,6 +125,8 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         self.sent: list[tuple[int, bytes]] = []
         self.sent_while_closed = 0
         self.turn_open = False
+        # What had been sent at each _Checkpoint.
+        self.checkpoints: list[list[tuple[int, bytes]]] = []
 
     @property
     def supports_idle_parking(self) -> bool:
@@ -172,8 +179,11 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         if isinstance(frame, _ProviderTurn):
             self.turn_open = frame.open
             return
+        if isinstance(frame, _Checkpoint):
+            self.checkpoints.append(list(self.sent))
+            return
         await super().process_frame(frame, direction)
-        if isinstance(frame, VADUserStoppedSpeakingFrame) and not self._is_holding_audio():
+        if isinstance(frame, VADUserStoppedSpeakingFrame) and not self._is_idle_parking_on():
             await self._finalize_held_speech()
 
     async def _finalize_held_speech(self):
@@ -509,6 +519,49 @@ async def test_reconnect_waits_for_the_provider_turn_to_close():
     _assert_no_errors(stt, up_frames)
     assert stt.connect_calls == 1
     assert stt.sent == [(0, _pcm_chunk(1)), (1, _pcm_chunk(2))]
+
+
+@pytest.mark.asyncio
+async def test_speech_is_sent_once_the_connection_opens_without_more_audio():
+    stt = _FakeWebsocketSTT(connect_secs=0.05, idle_parking=_params(listening_secs=1.0))
+
+    _, up_frames = await _run(
+        stt,
+        [
+            *_parked(),
+            VADUserStartedSpeakingFrame(),
+            _audio(2),
+            VADUserStoppedSpeakingFrame(),  # the connection is still opening
+            SleepFrame(0.2),  # and no more audio arrives
+            _Checkpoint(),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert [data for connection, data in stt.checkpoints[0] if connection > 0] == [
+        _pcm_chunk(2),
+        FINALIZE,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_open_keeps_all_the_speech_for_the_retry():
+    stt = _FakeWebsocketSTT(failed_connects=1, idle_parking=_params(listening_secs=1.0))
+    speech = [_audio(tag) for tag in range(2, 8)]  # longer than the pre-roll
+
+    _, up_frames = await _run(
+        stt,
+        [
+            *_parked(),
+            VADUserStartedSpeakingFrame(),
+            *speech,
+            SleepFrame(0.8),  # the first open fails; the retry follows 0.5s later
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert stt.connect_calls == 2
+    assert _sent_after_wake(stt) == [frame.audio for frame in speech]
 
 
 @pytest.mark.asyncio

@@ -699,11 +699,11 @@ class SonioxSTTService(WebsocketSTTService):
             await self._user_turn_started()
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
             # Send finalize message to Soniox so we get the final tokens asap.
-            # Audio held by idle parking is finalized once it is sent.
+            # With idle parking on, the finalize follows its queued audio.
             if (
                 self._websocket
                 and self._websocket.state is State.OPEN
-                and not self._is_holding_audio()
+                and not self._is_idle_parking_on()
             ):
                 await self._websocket.send(FINALIZE_MESSAGE)
                 logger.debug(f"Triggered finalize event on: {frame.name=}, {direction=}")
