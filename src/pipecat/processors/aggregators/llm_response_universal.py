@@ -1495,6 +1495,10 @@ class LLMUserAggregator(LLMContextAggregator):
         explains why the service takes the change from the frame, not from
         the context.
         """
+        # The frame has to reach the assistant aggregator, or the context
+        # never gets the change. On its way it can wait behind the bot's
+        # speech, where an interruption would drop it.
+        frame.interruptible = False
         await self.push_frame(frame)
 
     async def _start_controllers(self):
