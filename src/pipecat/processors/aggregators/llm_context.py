@@ -44,6 +44,9 @@ from pipecat.utils.types import NOT_GIVEN as NOT_GIVEN
 from pipecat.utils.types import NotGiven as NotGiven
 from pipecat.utils.types import is_given as is_given
 
+if TYPE_CHECKING:
+    from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
+
 # "Re-export" types from OpenAI that we're using as universal context types.
 # NOTE: these are aliased to OpenAI's for type checking, but callers should
 # treat them as LLMContext's own types — independent definitions that happen to
@@ -58,9 +61,6 @@ from pipecat.utils.types import is_given as is_given
 # module, so importing the OpenAI SDK here would put its load on the startup
 # path of pipelines that never talk to OpenAI. At runtime both are structurally
 # dicts or strings, which is all the annotations need them to be.
-if TYPE_CHECKING:
-    from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
-
 if TYPE_CHECKING:
     from openai.types.chat import (
         ChatCompletionMessageParam,
