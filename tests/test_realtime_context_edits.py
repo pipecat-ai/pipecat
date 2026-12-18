@@ -34,8 +34,8 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
@@ -222,7 +222,7 @@ class ProviderRemovalTests:
         as JSON.
         """
         for frame in (
-            LLMContextRealtimePreSeedFrame(context=context),
+            LLMContextRealtimeAttachFrame(context=context),
             edit,
             LLMContextFrame(context=context),
         ):
