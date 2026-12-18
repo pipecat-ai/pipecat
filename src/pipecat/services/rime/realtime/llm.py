@@ -46,6 +46,7 @@ from pipecat.frames.frames import (
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolChoiceFrame,
     LLMSetToolsFrame,
@@ -427,7 +428,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         """Use the existing realtime aggregation and external turn strategies."""
         return LLMServiceMetadataFrame(
             service_name=self.name,
-            is_realtime_service=True,
+            kind=LLMServiceKind.REALTIME,
             user_turn_strategies=ExternalUserTurnStrategies(),
         )
 
