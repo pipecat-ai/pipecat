@@ -379,7 +379,11 @@ class TextFrame(DataFrame):
         llm_provider_item_id: The id of the item, in the LLM provider's
             conversation, that this text is from. Set by an LLM service whose
             provider keeps the conversation as items with ids, on the user
-            transcripts and the reply text it pushes. None otherwise.
+            transcripts and the reply text it pushes. None otherwise. A
+            processor that builds new text frames from this text, as a TTS
+            service does, carries it across.
+            :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+            explains what it is for.
     """
 
     text: str

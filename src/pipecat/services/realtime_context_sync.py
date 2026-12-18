@@ -156,11 +156,21 @@ class RealtimeContextSync(BaseObject):
     each item's id on the transcripts and the text it pushes
     (``TextFrame.llm_provider_item_id``), and the aggregator that writes a
     message from them sends back an ``LLMContextRealtimeMessageWrittenFrame``
-    naming the message and its items. The service also reports the item
-    for something the user said as soon as the provider creates it
-    (:meth:`record_user_speech_provider_item`), because an
-    ``LLMMessagesUpdateFrame`` can arrive before the turn's message is
-    written, and it replaces the whole conversation, that item included.
+    naming the message and its items.
+
+    The id travels on the text because the aggregators decide how text becomes
+    messages. Several transcripts can become one message, and one reply can be
+    written as two messages when something arrives in the middle of it, such
+    as an image from the user. A message's items are the ones named by the
+    text it was written from, however that text was divided. A processor
+    between the service and an aggregator that builds new text frames from the
+    service's has to carry the id across, as ``TTSService`` does for the text
+    it speaks.
+
+    The service also reports the item for something the user said as soon as
+    the provider creates it (:meth:`record_user_speech_provider_item`),
+    because an ``LLMMessagesUpdateFrame`` can arrive before the turn's message
+    is written, and it replaces the whole conversation, that item included.
 
     The messages of a function call are written to the context by the
     assistant aggregator, so the service can't name them when it records the
