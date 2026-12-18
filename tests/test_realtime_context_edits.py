@@ -35,6 +35,7 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
+    InputImageRawFrame,
     LLMContextFrame,
     LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
@@ -338,6 +339,34 @@ class ProviderRemovalTests:
 
         self.assertIn("What's the weather?", items)
         self.assertIn("The order has shipped.", items)
+
+    async def test_an_append_while_the_conversation_is_being_set_up_goes_in_as_an_item(self):
+        # Setting the conversation up ends with a session update. A message appended while
+        # the service is sending that update came too late for the items the set-up sent.
+        sending_session_update = asyncio.Event()
+        session_update_may_finish = asyncio.Event()
+        send = self.socket.send
+
+        async def hold_the_session_update(message: str):
+            if json.loads(message)["type"] == "session.update":
+                sending_session_update.set()
+                await session_update_may_finish.wait()
+            await send(message)
+
+        self.socket.send = hold_the_session_update
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        set_up = asyncio.create_task(self._process(LLMContextFrame(context=context)))
+        await asyncio.wait_for(sending_session_update.wait(), timeout=5)
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The order has shipped."}]
+            )
+        )
+        session_update_may_finish.set()
+        await set_up
+
+        self.assertIn("The order has shipped.", json.dumps(self._created_items()))
 
     async def test_an_update_deletes_the_item_of_a_message_it_removes(self):
         question = {"role": "user", "content": "What's the weather?"}
@@ -714,6 +743,20 @@ class TestOpenAIRealtimeContextEdits(
         await self._process(LLMMessagesUpdateFrame(messages=[question]))
 
         self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
+
+    async def test_a_camera_frame_the_service_sent_is_not_taken_for_an_unrecorded_turn(self):
+        # The service sends a camera frame as a user item, and the API reports it back as
+        # added. An update that keeps the conversation must leave it where it is.
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        await self._process(InputImageRawFrame(image=bytes(12), size=(2, 2), format="RGB"))
+        (camera_item,) = self._created_items()
+        self.socket.sent.clear()
+        await self._api_reports_an_item(camera_item)
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [])
 
     async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
         await self._api_sends_reply_text("response.output_text.delta")

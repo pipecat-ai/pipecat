@@ -594,11 +594,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         return True
 
     @property
-    def _conversation_is_set_up(self) -> bool:
-        """Whether the API holds the session's conversation, so it can take changes to it."""
-        return self._api_session_ready and not self._llm_needs_conversation_setup
-
-    @property
     def _context(self) -> LLMContext | None:
         """The ``LLMContext`` the pipeline records the conversation in.
 
@@ -789,7 +784,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         Before the session's conversation is set up, nothing is sent: the setup
         sends the context sync's current context, which holds the messages.
         """
-        if not self._conversation_is_set_up:
+        if not self._context_sync.conversation_is_set_up:
             return
         for message in messages:
             await self._send_message(message)
@@ -1501,6 +1496,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                 )
             ],
         )
+
+        # The API will report the item back as added. Make sure we don't treat
+        # that as something the user said.
+        self._messages_added_manually[item.id] = True
 
         # Send the conversation item
         try:
