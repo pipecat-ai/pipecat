@@ -354,6 +354,13 @@ def record_provider_events(llm, session: Session):
         on_send_function_call_result,
         on_cancel_function_call,
     ):
+        # The sync takes a handler for these two events to mean the service can
+        # insert and delete items, so they are only recorded for a service that
+        # handles them itself.
+        if handler in (on_insert_message, on_delete_provider_item) and not sync._has_handler(
+            handler.__name__
+        ):
+            continue
         sync.add_event_handler(handler.__name__, handler)
 
 
