@@ -40,6 +40,7 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMServiceKind,
     LLMSetToolsFrame,
     LLMTextFrame,
     LLMUpdateSettingsFrame,
@@ -772,7 +773,7 @@ async def test_both_speakers_can_hold_a_turn_at_once():
 def test_metadata_frame_recommends_external_turns_without_interruptions():
     service = _make_service()
     frame = service.service_metadata_frame()
-    assert frame.is_realtime_service is False
+    assert frame.kind is LLMServiceKind.CASCADE
     assert frame.user_turn_strategies is not None
     assert frame.user_turn_strategies.enable_interruptions is False
 

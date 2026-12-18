@@ -33,6 +33,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMTextFrame,
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
@@ -949,10 +950,8 @@ async def test_transcript_is_pushed_upstream_and_not_written_to_the_context(star
 
 
 def test_audio_input_announces_an_audio_input_service():
-    metadata = _service().service_metadata_frame()
-    assert metadata.is_audio_input_service
-    assert not metadata.is_realtime_service
-    assert not _service(audio_input=False).service_metadata_frame().is_audio_input_service
+    assert _service().service_metadata_frame().kind is LLMServiceKind.AUDIO_INPUT
+    assert _service(audio_input=False).service_metadata_frame().kind is LLMServiceKind.CASCADE
 
 
 def test_reports_ttfat_in_both_modes():
