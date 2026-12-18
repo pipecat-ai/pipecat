@@ -9,7 +9,7 @@
 An :class:`EvalManifest` lists bots to spawn and the scenarios to run
 against each, scripted and simulated alike. An :class:`EvalSuite` runs
 each bot on its own port with the dev runner and drives it with the harness
-in a subprocess, several at a time. ``pipecat eval suite`` is the
+in a subprocess, several at a time. ``pipecat eval run <manifest>`` is the
 CLI in front of it; the release evals are a manifest plus that command.
 
 Manifest format (YAML)::
@@ -20,6 +20,7 @@ Manifest format (YAML)::
     record: false                 # record conversation audio
     cache_dir: null               # optional
     scenarios_dir: scenarios      # resolved relative to this manifest file
+    include_dirs: [shared]        # where an !include not beside its file is looked for
     # {python}=interpreter (default sys.executable), {bot}=bot path,
     # {port}=assigned per run by the suite runner
     spawn: "{python} {bot} --port {port}"
@@ -56,6 +57,13 @@ per scenario it holds, scripted or a simulation as each says (see
 in ``.yaml`` is a path relative to the manifest instead. A simulation runs as
 many times as its ``runs:`` says, and every run must pass.
 
+A ``bot:`` may also be a URL instead of a file: a ``ws(s)://`` endpoint the
+harness connects to, or an ``http(s)://`` session-start endpoint (such as a
+Pipecat Cloud agent's ``/start`` route, keyed by ``PIPECAT_PUBLIC_KEY``). A URL
+bot is not spawned — each run starts its own session against the deployment —
+and its ``runner_body:`` is sent as the start request's ``body`` field, so a
+deployed bot gets the same body a spawned one would.
+
 An optional ``runner_body:`` supplies runner-args data the bot would normally
 receive in a ``/start`` request body (e.g. a vision bot's image path), passed
 to it as ``--runner-body``. It holds either ``path:``, a YAML or JSON file
@@ -84,8 +92,14 @@ entries for the same bot stay separate: each keeps its place in the manifest
 order and its own cap.
 
 Manifest-relative paths (``bot``/``bots_dir``, ``scenarios_dir``,
-``runs_dir``) resolve relative to the manifest file, so a manifest is portable;
-the same values passed as CLI overrides resolve against the working directory.
+``runs_dir``, ``include_dirs``) resolve relative to the manifest file, so a
+manifest is portable; the same values passed as CLI overrides resolve against
+the working directory.
+
+``include_dirs`` is the include search path the manifest's scenario files load
+with (see :mod:`pipecat.evals.scenario`): an ``!include`` that is not beside
+its file is looked for there, in order. It lets scenarios kept in one place,
+such as a bot's own repository, include judge and user blocks kept in another.
 
 ``repeat`` (or ``--repeat``) runs every (bot, scenario) pair N times, which is how
 a flaky behavior gets measured rather than sampled: a bot that passes a scenario
@@ -100,6 +114,7 @@ import contextlib
 import json
 import os
 import shlex
+import socket
 import sys
 import time
 import traceback
@@ -279,6 +294,8 @@ def _scenario_record(run: "EvalRun", artifacts: dict) -> dict:
             for t in (result.turns if result else [])
         ],
         "bot_metrics": result.bot_metrics if result else [],
+        "function_calls": result.function_calls if result else [],
+        "bot_messages": result.bot_messages if result else [],
         "artifacts": artifacts,
     }
     if result is not None and not record["passed"]:
@@ -287,7 +304,7 @@ def _scenario_record(run: "EvalRun", artifacts: dict) -> dict:
 
 
 def _simulation_record(run: "EvalRun", artifacts: dict) -> dict:
-    """The results.jsonl record of a simulation run: how it ended, what the judge said and on what wording, each metric's score, the conversation, and for a failed run the bot's events."""
+    """The results.jsonl record of a simulation run: how it ended, what the judge said and on what wording, each metric's score, the conversation, the bot's calls and messages, and for a failed run the bot's events."""
     result = run.result if isinstance(run.result, EvalSimulationResult) else None
     record = {
         "bot": run.bot,
@@ -296,6 +313,7 @@ def _simulation_record(run: "EvalRun", artifacts: dict) -> dict:
         "kind": run.kind,
         "attempt": run.attempt,
         "success": result.success if result else "",
+        "persona_seed": result.persona_seed if result else None,
         "passed": bool(result and result.passed),
         "succeeded": bool(result and result.succeeded),
         "error": run.error or (result.error if result else None),
@@ -333,6 +351,8 @@ def _simulation_record(run: "EvalRun", artifacts: dict) -> dict:
         "duration_ms": run.duration_ms,
         "messages": result.messages if result else [],
         "bot_metrics": result.bot_metrics if result else [],
+        "function_calls": result.function_calls if result else [],
+        "bot_messages": result.bot_messages if result else [],
         "artifacts": artifacts,
     }
     if result is not None and not record["passed"]:
@@ -367,6 +387,9 @@ def _simulation_result_from_dict(data: dict) -> EvalSimulationResult:
         debug_log=data.get("debug_log", []),
         success=data.get("success", ""),
         bot_metrics=data.get("bot_metrics", []),
+        function_calls=data.get("function_calls", []),
+        bot_messages=data.get("bot_messages", []),
+        persona_seed=data.get("persona_seed"),
     )
 
 
@@ -391,7 +414,28 @@ def _result_from_dict(data: dict) -> EvalScriptResult:
         debug_log=data.get("debug_log", []),
         skipped=data.get("skipped"),
         bot_metrics=data.get("bot_metrics", []),
+        function_calls=data.get("function_calls", []),
+        bot_messages=data.get("bot_messages", []),
     )
+
+
+def is_manifest_file(path: str | Path) -> bool:
+    """Whether a YAML file is a suite manifest rather than a scenario file.
+
+    A manifest is a mapping with a top-level ``suite:`` key. A file that can't
+    be read or parsed is not a manifest, so the scenario loader reports it.
+
+    Args:
+        path: Path to a YAML file.
+
+    Returns:
+        True when the file parses to a mapping with a ``suite`` key.
+    """
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    return isinstance(data, dict) and "suite" in data
 
 
 def _resolve_scenario(name: str, base: Path, default_dir: Path) -> tuple[str, Path]:
@@ -404,6 +448,11 @@ def _resolve_scenario(name: str, base: Path, default_dir: Path) -> tuple[str, Pa
     if name.endswith(SCENARIO_SUFFIXES):
         return Path(name).stem, (base / name).resolve()
     return Path(name).name, (default_dir / f"{name}.yaml").resolve()
+
+
+def _is_bot_url(bot: str) -> bool:
+    """Whether a manifest's ``bot:`` is a URL (connected to) rather than a file (spawned)."""
+    return bot.startswith(("ws://", "wss://", "http://", "https://"))
 
 
 @dataclass
@@ -447,6 +496,7 @@ class EvalRun:
         duration_ms: Wall-clock time the run took, in milliseconds.
         loaded: The scenario, when the run was built from a loaded file;
             :meth:`load` returns it, or reads the file when it is ``None``.
+        include_dirs: The include search path :meth:`load` reads the file with.
     """
 
     bot: str
@@ -470,6 +520,7 @@ class EvalRun:
     error: str | None = None
     started_at: float | None = None
     duration_ms: int | None = None
+    include_dirs: tuple[Path, ...] = ()
 
     @property
     def label(self) -> str:
@@ -492,7 +543,7 @@ class EvalRun:
         """
         loaded = self.loaded
         if loaded is None:
-            found = EvalScenarioFile.load(self.scenario_path)[self.scenario]
+            found = EvalScenarioFile.load(self.scenario_path, self.include_dirs)[self.scenario]
             if isinstance(found, EvalRubric):
                 raise ValueError(f"{self.scenario} is a rubric, which has nothing to run")
             loaded = self.loaded = found
@@ -522,6 +573,7 @@ class _ManifestSettings:
     base_port: int
     record: bool
     cache_dir: str | None
+    include_dirs: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -544,6 +596,8 @@ class EvalManifest:
         runs_dir: Base for run output (a ``<name>/`` subdir is added), or ``None``.
         record: Whether to record conversation audio.
         cache_dir: Directory for cached synthesized user audio, or ``None``.
+        scenarios_dir: Directory scenario names resolve under; searched by
+            scenario discovery too.
     """
 
     runs: list[EvalRun]
@@ -555,6 +609,7 @@ class EvalManifest:
     runs_dir: Path | None
     record: bool
     cache_dir: str | None
+    scenarios_dir: Path = Path("scenarios")
 
     @classmethod
     def load(
@@ -571,6 +626,7 @@ class EvalManifest:
         base_port: int | None = None,
         record: bool | None = None,
         cache_dir: str | None = None,
+        include_dirs: list[str | Path] | None = None,
     ) -> "EvalManifest":
         """Parse a manifest YAML into an :class:`EvalManifest`.
 
@@ -592,6 +648,8 @@ class EvalManifest:
             base_port: Override for the first port assigned.
             record: Override for whether to record conversation audio.
             cache_dir: Override for the synthesized-audio cache directory.
+            include_dirs: Directories searched before the manifest's own
+                ``include_dirs``.
 
         Returns:
             The parsed :class:`EvalManifest`.
@@ -599,6 +657,11 @@ class EvalManifest:
         path = Path(path).resolve()
         base = path.parent
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("suite"), list):
+            raise ValueError(
+                f"{path}: a manifest needs a top-level 'suite:' list of bots and their "
+                "scenarios; a scenario file (with 'name:') runs with `pipecat eval run` directly"
+            )
         settings = cls._settings(
             data,
             base,
@@ -613,6 +676,7 @@ class EvalManifest:
             base_port=base_port,
             record=record,
             cache_dir=cache_dir,
+            include_dirs=include_dirs,
         )
         return cls(
             runs=cls._runs(data, base, path, settings),
@@ -624,6 +688,7 @@ class EvalManifest:
             runs_dir=settings.runs_dir,
             record=settings.record,
             cache_dir=settings.cache_dir,
+            scenarios_dir=settings.scenarios_dir,
         )
 
     @classmethod
@@ -643,6 +708,7 @@ class EvalManifest:
         base_port: int | None,
         record: bool | None,
         cache_dir: str | None,
+        include_dirs: list[str | Path] | None,
     ) -> "_ManifestSettings":
         """The manifest's settings with the overrides applied: an override wins, and its paths resolve against the working directory rather than the manifest's."""
 
@@ -684,6 +750,20 @@ class EvalManifest:
             ),
             record=record if record is not None else bool(data.get("record", False)),
             cache_dir=cache_dir if cache_dir is not None else data.get("cache_dir"),
+            include_dirs=cls._include_dirs(data, base, path, include_dirs),
+        )
+
+    @classmethod
+    def _include_dirs(
+        cls, data: dict, base: Path, path: Path, given: list[str | Path] | None
+    ) -> tuple[Path, ...]:
+        """The include search path: the given directories, then the manifest's ``include_dirs``."""
+        listed = data.get("include_dirs") or []
+        if not isinstance(listed, list) or not all(isinstance(d, str) for d in listed):
+            raise ValueError(f"{path}: 'include_dirs:' must be a list of directories")
+        return (
+            *(Path(d).resolve() for d in given or []),
+            *((base / d).resolve() for d in listed),
         )
 
     @classmethod
@@ -702,7 +782,8 @@ class EvalManifest:
         runs: list[EvalRun] = []
         for entry, item in enumerate(data.get("suite", [])):
             bot = str(item["bot"])
-            bot_path = (settings.bots_dir / bot).resolve()
+            bot_url = bot if _is_bot_url(bot) else None
+            bot_path = None if bot_url else (settings.bots_dir / bot).resolve()
             name = item.get("name")
             if name is not None and (not isinstance(name, str) or not name.strip()):
                 raise ValueError(f"{path}: bot {bot!r} 'name:' must be a non-empty string")
@@ -719,7 +800,10 @@ class EvalManifest:
                 # A file that fails to load still gets a run, under the
                 # manifest's name for it, so the failure is reported.
                 try:
-                    named = [(one.name, one) for one in EvalScenarioFile.load(scenario_path)]
+                    named = [
+                        (one.name, one)
+                        for one in EvalScenarioFile.load(scenario_path, settings.include_dirs)
+                    ]
                 except (ValueError, FileNotFoundError):
                     named = [(file_name, None)]
                 for run_name, one in named:
@@ -737,6 +821,7 @@ class EvalManifest:
                             scenario=run_name,
                             loaded=one,
                             bot_path=bot_path,
+                            bot_url=bot_url,
                             scenario_path=scenario_path,
                             runner_body_path=body.path,
                             runner_body=body.data,
@@ -744,7 +829,8 @@ class EvalManifest:
                             entry=entry,
                             kind=kind,
                             attempts=attempts,
-                            sweep=settings.repeat_given,
+                            sweep=settings.repeat > 1,
+                            include_dirs=settings.include_dirs,
                         )
                     )
         seen: set[tuple[str, str]] = set()
@@ -906,6 +992,128 @@ class _RunFiles:
             body=logs_dir / f"{prefix}.body.json",
             record=(record_dir / f"{prefix}.wav") if record_dir else None,
         )
+
+
+def spawn_argv(
+    spawn_template: str,
+    python: str,
+    bot_path: Path,
+    port: int,
+    runner_body_path: Path | None = None,
+) -> list[str]:
+    """Build the spawn argv, substituting ``{python}``, ``{bot}``, ``{port}`` per token.
+
+    Per-token substitution keeps a path with spaces as one entry.
+
+    Args:
+        spawn_template: Command template, e.g. :data:`DEFAULT_SPAWN`.
+        python: Interpreter substituted for ``{python}``.
+        bot_path: Bot script substituted for ``{bot}``.
+        port: Port substituted for ``{port}``.
+        runner_body_path: Body file appended as ``--runner-body`` when given.
+
+    Returns:
+        The argv list.
+    """
+    subs = {"python": python, "bot": str(bot_path), "port": str(port)}
+    argv = [tok.format(**subs) for tok in shlex.split(spawn_template)]
+    if runner_body_path is not None:
+        argv += ["--runner-body", str(runner_body_path)]
+    return argv
+
+
+# Keys loaded into the environment for the harness alone (a ``.env.eval``'s judge
+# and simulator credentials); :func:`spawn_bot` withholds them from bots.
+HARNESS_ONLY_ENV: set[str] = set()
+
+
+def _port_in_use(port: int) -> bool:
+    """Whether something already accepts connections on localhost ``port``."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.2)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+async def spawn_bot(
+    *,
+    spawn_template: str,
+    python: str,
+    bot_path: Path,
+    port: int,
+    log_path: Path,
+    runner_body_path: Path | None = None,
+    runner_body: dict | None = None,
+    body_path: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> asyncio.subprocess.Process:
+    """Start a bot with its eval transport on ``port``, its output going to ``log_path``.
+
+    A body file's directory is the bot's working directory, so relative paths
+    inside the body (an image) resolve next to the file. An inline body is
+    written to ``body_path`` first.
+
+    Args:
+        spawn_template: Command template, e.g. :data:`DEFAULT_SPAWN`.
+        python: Interpreter substituted for ``{python}``.
+        bot_path: Bot script to run.
+        port: Port the bot listens on.
+        log_path: File receiving the bot's stdout and stderr.
+        runner_body_path: Body file passed as ``--runner-body``.
+        runner_body: Inline body, written to ``body_path`` and passed as ``--runner-body``.
+        body_path: Where an inline body is written; required with ``runner_body``.
+        env: Variables overlaid on the parent environment for the bot.
+
+    Returns:
+        The bot process.
+
+    Raises:
+        OSError: ``port`` already has a listener, which would be scored in the
+            spawned bot's place.
+    """
+    if _port_in_use(port):
+        raise OSError(
+            f"port {port} already has a listener; the harness would score it instead of "
+            f"{bot_path.name} — stop it or pick another port"
+        )
+    cwd = str(runner_body_path.parent) if runner_body_path else None
+    if runner_body is not None:
+        if body_path is None:
+            raise ValueError("body_path is required with runner_body")
+        body_path.write_text(json.dumps(runner_body), encoding="utf-8")
+        runner_body_path = body_path
+    child_env = {k: v for k, v in os.environ.items() if k not in HARNESS_ONLY_ENV}
+    if env:
+        child_env.update(env)
+    with log_path.open("wb") as logf:
+        return await asyncio.create_subprocess_exec(
+            *spawn_argv(spawn_template, python, bot_path, port, runner_body_path),
+            stdout=logf,
+            stderr=asyncio.subprocess.STDOUT,
+            cwd=cwd,
+            env=child_env,
+        )
+
+
+async def stop_bot(proc: asyncio.subprocess.Process, timeout_s: float = BOT_STOP_TIMEOUT_S) -> None:
+    """Terminate a bot, and kill it if it outlives ``timeout_s``.
+
+    The bot's session ends with the harness's connection, but the dev runner
+    serving it keeps running until told to stop.
+
+    Args:
+        proc: Bot process from :func:`spawn_bot`.
+        timeout_s: Seconds to wait after terminating before killing.
+    """
+    if proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
 
 
 class EvalSuite(BaseObject):
@@ -1079,7 +1287,8 @@ class EvalSuite(BaseObject):
             run.error = self._missing_file(run)
             if run.error is not None:
                 return
-            bot = await self._spawn_bot(run, port, files)
+            if run.bot_url is None:
+                bot = await self._spawn_bot(run, port, files)
             worker = await self._run_harness(
                 run, port, files, debug=setup.debug, params=setup.params
             )
@@ -1120,7 +1329,7 @@ class EvalSuite(BaseObject):
 
     def _missing_file(self, run: EvalRun) -> str | None:
         """Why the run cannot start, when one of its files is missing."""
-        if run.bot_path is None or not run.bot_path.exists():
+        if run.bot_url is None and (run.bot_path is None or not run.bot_path.exists()):
             return f"bot not found: {run.bot_path}"
         if not run.scenario_path.exists():
             return f"{run.kind} not found: {run.scenario_path}"
@@ -1131,25 +1340,18 @@ class EvalSuite(BaseObject):
     async def _spawn_bot(
         self, run: EvalRun, port: int, files: "_RunFiles"
     ) -> asyncio.subprocess.Process:
-        """Start the bot with its eval transport on ``port``, its output going to the bot log.
-
-        A body file's directory is the bot's working directory, so relative
-        paths inside the body (an image) resolve next to the file. A body given
-        inline is written to the run's body file first.
-        """
+        """Start the bot with its eval transport on ``port``, its output going to the bot log."""
         assert run.bot_path is not None
-        cwd = str(run.runner_body_path.parent) if run.runner_body_path else None
-        body_path = run.runner_body_path
-        if run.runner_body is not None:
-            body_path = files.body
-            body_path.write_text(json.dumps(run.runner_body), encoding="utf-8")
-        with files.log.open("wb") as logf:
-            return await asyncio.create_subprocess_exec(
-                *self._spawn_argv(run.bot_path, port, body_path),
-                stdout=logf,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=cwd,
-            )
+        return await spawn_bot(
+            spawn_template=self.manifest.spawn,
+            python=self.manifest.python,
+            bot_path=run.bot_path,
+            port=port,
+            log_path=files.log,
+            runner_body_path=run.runner_body_path,
+            runner_body=run.runner_body,
+            body_path=files.body,
+        )
 
     async def _run_harness(
         self,
@@ -1165,17 +1367,25 @@ class EvalSuite(BaseObject):
         The worker gets its config as a file and writes its result as one; a
         worker that times out or exits without a result leaves ``run.error``.
         """
-        run_params = params.model_copy(
-            update={
-                "connect_timeout_s": BOT_CONNECT_TIMEOUT_S,
-                "record_path": str(files.record) if files.record else None,
-                "cache_dir": self.manifest.cache_dir,
-            }
-        )
+        update: dict = {
+            "connect_timeout_s": BOT_CONNECT_TIMEOUT_S,
+            "attempt": run.attempt,
+            "record_path": str(files.record) if files.record else None,
+            "cache_dir": self.manifest.cache_dir,
+        }
+        if run.bot_url is not None:
+            # A URL bot gets its runner body through the session-start request.
+            body = run.runner_body
+            if body is None and run.runner_body_path is not None:
+                body = yaml.safe_load(run.runner_body_path.read_text(encoding="utf-8"))
+            if body:
+                update["bot_start_body"] = body
+        run_params = params.model_copy(update=update)
         config = {
             "scenario_path": str(run.scenario_path),
             "scenario_name": run.scenario,
-            "bot_url": f"ws://localhost:{port}/ws",
+            "include_dirs": [str(d) for d in run.include_dirs],
+            "bot_url": run.bot_url or f"ws://localhost:{port}/ws",
             "params": run_params.model_dump(),
             "debug": debug,
             "logs_dir": str(files.log.parent),
@@ -1288,27 +1498,12 @@ class EvalSuite(BaseObject):
     def _spawn_argv(
         self, bot_path: Path, port: int, runner_body_path: Path | None = None
     ) -> list[str]:
-        """The spawn argv, with ``{python}``, ``{bot}``, and ``{port}`` substituted per token so a path with spaces stays one entry."""
-        subs = {"python": self.manifest.python, "bot": str(bot_path), "port": str(port)}
-        argv = [tok.format(**subs) for tok in shlex.split(self.manifest.spawn)]
-        if runner_body_path is not None:
-            argv += ["--runner-body", str(runner_body_path)]
-        return argv
+        """The spawn argv for ``bot_path`` on ``port``; see :func:`spawn_argv`."""
+        return spawn_argv(
+            self.manifest.spawn, self.manifest.python, bot_path, port, runner_body_path
+        )
 
     @staticmethod
     async def _stop_bot(proc: asyncio.subprocess.Process) -> None:
-        """Terminate the bot, and kill it if it lingers.
-
-        The bot's session ended with the harness's connection, but the dev
-        runner serving it keeps running until it is told to stop.
-        """
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=BOT_STOP_TIMEOUT_S)
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
+        """Terminate the bot, and kill it if it lingers; see :func:`stop_bot`."""
+        await stop_bot(proc)

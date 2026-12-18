@@ -18,4 +18,4 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # The suite runs from the repository root, where the judge factory
 # (evals/judges.py) resolves.
 cd "$here/../.."
-exec uv run python -m pipecat.evals suite -d "$here/manifest.yaml" "$@"
+exec uv run python -m pipecat.evals run -d "$here/manifest.yaml" "$@"

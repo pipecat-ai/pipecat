@@ -205,5 +205,60 @@ class TestEvalJudge(unittest.TestCase):
                 self.assertEqual(records, [])
 
 
+SOLO = """\
+name: solo
+scenarios:
+  - name: only
+    persona: A caller.
+    goal: Book a table.
+    success: the bot booked a table
+"""
+
+
+class TestJudgeAgainstShape(unittest.TestCase):
+    """``judge <recordings...> --against <scenario>``, the subject-first shape."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.scenario = self.base / "solo.yaml"
+        self.scenario.write_text(SOLO)
+        self.conversation = self.base / "run.conversation.json"
+        self.conversation.write_text(json.dumps(CONVERSATION))
+        self.output = self.base / "judged.jsonl"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+        logger.remove()
+        logger.add(sys.stderr)
+
+    def _judge(self, *args: str):
+        with patch("pipecat.evals.simulation_judge.EvalJudge.from_config", _FakeJudge):
+            result = CliRunner().invoke(eval_app, ["judge", *args, "-o", str(self.output)])
+        records = (
+            [json.loads(line) for line in self.output.read_text().splitlines()]
+            if self.output.exists()
+            else []
+        )
+        return result, records
+
+    def test_recordings_judged_against_scenario(self):
+        result, records = self._judge(str(self.conversation), "--against", str(self.scenario))
+        self.assertEqual(result.exit_code, 0, result.output)
+        [record] = records
+        self.assertEqual(record["conversation"], str(self.conversation))
+
+    def test_against_is_required(self):
+        result, _ = self._judge(str(self.conversation))
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("--against", result.output)
+
+    def test_scenario_file_among_recordings_is_rejected(self):
+        result, _ = self._judge(
+            str(self.conversation), str(self.scenario), "--against", str(self.scenario)
+        )
+        self.assertEqual(result.exit_code, 2, result.output)
+
+
 if __name__ == "__main__":
     unittest.main()

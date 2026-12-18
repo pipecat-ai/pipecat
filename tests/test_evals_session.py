@@ -755,7 +755,13 @@ class TestRTVIMessagesToEvents(unittest.TestCase):
             )
         )
         self.assertEqual(
-            event, {"type": "function_call", "name": "get_weather", "args": {"city": "Paris"}}
+            event,
+            {
+                "type": "function_call",
+                "name": "get_weather",
+                "args": {"city": "Paris"},
+                "tool_call_id": "c",
+            },
         )
 
     def test_tts_text_only_in_audio_mode(self):
@@ -1034,6 +1040,7 @@ class TestJudgeNoIsProvisional(unittest.IsolatedAsyncioTestCase):
             failure = await self._match(s)
         assert failure is not None
         self.assertEqual(failure.kind, "judge_no")
+        self.assertEqual(failure.said, "I like turtles.")
 
     async def test_a_failed_judge_call_is_no_verdict_at_once(self):
         # A provider out of credits, say: nothing was decided about the reply.
@@ -1044,6 +1051,7 @@ class TestJudgeNoIsProvisional(unittest.IsolatedAsyncioTestCase):
         assert failure is not None
         self.assertEqual(failure.kind, "judge_no_verdict")
         self.assertIn("judge said none: (none)", failure.reason)
+        self.assertEqual(failure.said, "I like turtles.")
 
     async def test_a_failed_judge_call_on_a_single_event_is_no_verdict(self):
         judge = _FakeJudge(["none"])
@@ -1458,6 +1466,61 @@ class TestBotSTTMustBeSegmented(unittest.TestCase):
         scenario = EvalScriptScenario(name="t", turns=[], bot_audio=True)
         with self.assertRaises(ValueError):
             EvalSession.from_scenario(scenario, "ws://localhost:0", bot_stt=_StreamingSTT())
+
+
+class TestBotHeadersReachTheTransport(unittest.IsolatedAsyncioTestCase):
+    """``bot_headers`` ride the WebSocket handshake to the bot."""
+
+    async def _headers(self, params: "EvalSessionParams | None" = None):
+        scenario = EvalScriptScenario(name="t", turns=[])
+        _, server = await _run_against_fake_bot(
+            lambda url: EvalScriptSession(scenario, url, params=params)
+        )
+        return server.headers[0]
+
+    async def test_headers_are_sent_with_the_websocket_handshake(self):
+        headers = await self._headers(EvalSessionParams(bot_headers={"Authorization": "Bearer t"}))
+        self.assertEqual(headers.get("Authorization"), "Bearer t")
+
+    async def test_no_headers_by_default(self):
+        self.assertIsNone((await self._headers()).get("Authorization"))
+
+
+class TestStartUrlResolvesBeforeConnecting(unittest.IsolatedAsyncioTestCase):
+    """A session-start bot URL becomes the session's wsUrl and token header."""
+
+    async def test_the_session_is_started_and_its_token_sent(self):
+        starts = []
+
+        def build(url):
+            async def fake_start(start_url, api_key=None, body=None):
+                starts.append((start_url, api_key))
+                return f"{url}/ws/generic/a.b", {"Authorization": "Bearer tok"}
+
+            patcher = patch("pipecat.evals.client.start_session", fake_start)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            return EvalScriptSession(
+                EvalScriptScenario(name="t", turns=[]),
+                "https://host/v1/public/my-agent/start",
+                params=EvalSessionParams(bot_start_key="pk_123"),
+            )
+
+        result, server = await _run_against_fake_bot(build)
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        # Resolved once, though the run both waits for the bot and connects to it.
+        self.assertEqual(starts, [("https://host/v1/public/my-agent/start", "pk_123")])
+        self.assertTrue(server.paths[0].startswith("/ws/generic/a.b"))
+        self.assertEqual(server.headers[0].get("Authorization"), "Bearer tok")
+
+    async def test_a_websocket_url_is_not_resolved(self):
+        with patch("pipecat.evals.client.start_session") as start:
+            result, server = await _run_against_fake_bot(
+                lambda url: EvalScriptSession(EvalScriptScenario(name="t", turns=[]), url)
+            )
+        start.assert_not_called()
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual(len(server.paths), 1)
 
 
 class TestTagBotSegmentsKeepsSpeakers(unittest.IsolatedAsyncioTestCase):
@@ -2738,6 +2801,8 @@ class _FakeRTVIServer:
         self.received: list[dict] = []
         # The path of each connection, its query string with it.
         self.paths: list[str] = []
+        # The request headers of each connection's handshake.
+        self.headers: list = []
         self.script: dict[str, list[str]] = {}
         # Sent right after bot-ready, like a bot that greets on connect.
         self.greeting: list[str] = []
@@ -2751,6 +2816,7 @@ class _FakeRTVIServer:
 
     async def _handler(self, ws):
         self.paths.append(ws.request.path)
+        self.headers.append(ws.request.headers)
         speaking = False
         async for raw in ws:
             msg = json.loads(raw)
@@ -3625,6 +3691,103 @@ class TestEvalsHarnessIntegration(unittest.IsolatedAsyncioTestCase):
             if m.get("type") == "client-message" and m["data"].get("t") == "eval-context"
         ]
         self.assertEqual(context_messages, [])
+
+    def _eval_scenario_messages(self) -> list[dict]:
+        return [
+            m["data"]["d"]
+            for m in self.server.received
+            if m.get("type") == "client-message" and m["data"].get("t") == "eval-scenario"
+        ]
+
+    async def test_bot_data_is_sent_with_the_scenario_name(self):
+        self.server.on_text("hi", _rtvi("bot-llm-started"), _rtvi("bot-llm-stopped"))
+        scenario = EvalScriptScenario(
+            name="seeded/cancel",
+            turns=[
+                EvalScriptTurn(
+                    user="hi", expect=[EvalExpectation(event="llm_started", within_ms=2000)]
+                )
+            ],
+            bot_data={"appointments": [{"id": "APT_0000", "status": "scheduled"}]},
+        )
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual(
+            self._eval_scenario_messages(),
+            [
+                {
+                    "scenario": "seeded/cancel",
+                    "bot_data": {"appointments": [{"id": "APT_0000", "status": "scheduled"}]},
+                }
+            ],
+        )
+
+    async def test_no_eval_scenario_message_without_bot_data(self):
+        self.server.on_text("hi", _rtvi("bot-llm-started"), _rtvi("bot-llm-stopped"))
+        scenario = EvalScriptScenario(
+            name="unseeded",
+            turns=[
+                EvalScriptTurn(
+                    user="hi", expect=[EvalExpectation(event="llm_started", within_ms=2000)]
+                )
+            ],
+        )
+        await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+        self.assertEqual(self._eval_scenario_messages(), [])
+
+    async def test_result_lists_the_bots_calls_with_results_and_its_messages(self):
+        self.server.on_text(
+            "cancel it",
+            _rtvi("bot-llm-started"),
+            _rtvi(
+                "llm-function-call-in-progress",
+                {
+                    "function_name": "cancel_appointment",
+                    "tool_call_id": "call_1",
+                    "arguments": {"appointment_id": "APT_0000"},
+                },
+            ),
+            _rtvi(
+                "llm-function-call-stopped",
+                {
+                    "function_name": "cancel_appointment",
+                    "tool_call_id": "call_1",
+                    "cancelled": False,
+                    "result": {"error": "Appointment 'APT_0000' not found."},
+                },
+            ),
+            _rtvi("server-message", {"type": "eval-backend-state", "appointments": []}),
+            _rtvi("bot-llm-stopped"),
+        )
+        scenario = EvalScriptScenario(
+            name="calls",
+            turns=[
+                EvalScriptTurn(
+                    user="cancel it",
+                    expect=[
+                        EvalExpectation(event="function_call_stopped", within_ms=2000),
+                        EvalExpectation(event="server_message", within_ms=2000),
+                    ],
+                )
+            ],
+        )
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        [call] = result.function_calls
+        self.assertEqual(
+            {k: v for k, v in call.items() if k != "at"},
+            {
+                "name": "cancel_appointment",
+                "args": {"appointment_id": "APT_0000"},
+                "tool_call_id": "call_1",
+                "cancelled": False,
+                "result": {"error": "Appointment 'APT_0000' not found."},
+            },
+        )
+        self.assertEqual(
+            [m["data"] for m in result.bot_messages],
+            [{"type": "eval-backend-state", "appointments": []}],
+        )
 
 
 class TestBotUnavailableBeforeReady(unittest.IsolatedAsyncioTestCase):

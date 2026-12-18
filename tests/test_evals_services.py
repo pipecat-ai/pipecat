@@ -6,12 +6,16 @@
 
 """Tests for the eval service constructors (config -> EvalJudge/CachingTTSService/STT)."""
 
+import itertools
+import json
 import os
 import unittest
+import urllib.error
+import uuid
 import warnings
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from pipecat.classifiers.base_classifier import BaseClassifier
 from pipecat.classifiers.llm.classifier import LLMClassifier
@@ -409,5 +413,184 @@ class TestPaidServicesAreDeprecated(unittest.TestCase):
             llm_service_from_config({"service": "anthropic"}, where="judge.eval")
         self.assertIn("Known: ollama.", str(cm.exception))
         with self.assertRaises(ValueError) as cm:
-            stt_service_from_config({"service": "deepgram"})
-        self.assertIn("Known: moonshine, whisper.", str(cm.exception))
+            stt_service_from_config({"service": "assemblyai"})
+        self.assertIn("Known: moonshine, whisper, deepgram.", str(cm.exception))
+
+
+class TestDeepgramEar(unittest.IsolatedAsyncioTestCase):
+    """``service: deepgram`` builds a segmented Deepgram STT for the bot's audio."""
+
+    async def test_builds_a_segmented_stt_with_the_model(self):
+        from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
+
+        with (
+            patch.dict(os.environ, {"DEEPGRAM_API_KEY": "test-key"}),
+            patch("aiohttp.ClientSession") as client_session,
+        ):
+            stt = stt_service_from_config({"service": "deepgram", "model": "nova-3"})
+            self.assertIsInstance(stt, DeepgramSegmentedSTTService)
+            self.assertEqual(stt.settings.model, "nova-3")
+            # The HTTP session waits for start (and a running loop); cleanup
+            # without one is a no-op.
+            await stt.cleanup()
+        client_session.assert_not_called()
+
+    async def test_session_outlives_start_and_closes_at_cleanup(self):
+        session = Mock(close=AsyncMock())
+        with (
+            patch.dict(os.environ, {"DEEPGRAM_API_KEY": "test-key"}),
+            patch("aiohttp.ClientSession", return_value=session) as client_session,
+            patch("pipecat.services.stt_service.SegmentedSTTService.start", new=AsyncMock()),
+        ):
+            stt = stt_service_from_config({"service": "deepgram"})
+            await stt.start(Mock())
+            client_session.assert_called_once_with()
+            session.close.assert_not_awaited()
+            await stt.cleanup()
+        session.close.assert_awaited_once()
+
+    def test_no_api_key_is_an_error(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError) as cm:
+                stt_service_from_config({"service": "deepgram"})
+        self.assertIn("DEEPGRAM_API_KEY", str(cm.exception))
+
+
+def _local_ollama() -> tuple[str, str]:
+    """A local base URL and model no other test has verified, as verified pairs are kept."""
+    return f"http://localhost:{next(_OLLAMA_PORTS)}/v1", f"model-{uuid.uuid4().hex[:8]}"
+
+
+_OLLAMA_PORTS = itertools.count(41000)
+
+
+class _OllamaAPI:
+    """Stands in for ``urllib.request.urlopen``: answers Ollama routes by path suffix.
+
+    A route mapped to ``None`` (or not mapped) is unreachable.
+    """
+
+    def __init__(self, by_suffix: dict):
+        self.by_suffix = by_suffix
+        self.urls: list[str] = []
+
+    def __call__(self, url, timeout=None):
+        self.urls.append(url)
+        for suffix, answer in self.by_suffix.items():
+            if url.endswith(suffix):
+                if callable(answer):
+                    answer = answer()
+                if answer is not None:
+                    response = MagicMock()
+                    response.__enter__.return_value = response
+                    response.read.return_value = json.dumps(answer).encode()
+                    return response
+        raise urllib.error.URLError("connection refused")
+
+
+class TestEnsureOllama(unittest.TestCase):
+    """The Ollama preflight: start a local server that is down, verify the model is pulled."""
+
+    def setUp(self):
+        from pipecat.evals import services
+
+        self.services = services
+
+    def test_a_remote_endpoint_is_left_alone(self):
+        api = _OllamaAPI({})
+        with patch("urllib.request.urlopen", side_effect=api):
+            self.services.ensure_ollama("http://judge.example.com:11434/v1", "gemma4:12b")
+        self.assertEqual(api.urls, [])
+
+    def test_a_running_server_with_the_model_checks_once(self):
+        url, model = _local_ollama()
+        api = _OllamaAPI(
+            {"/api/version": {"version": "x"}, "/api/tags": {"models": [{"name": model}]}}
+        )
+        with (
+            patch("urllib.request.urlopen", side_effect=api),
+            patch("subprocess.Popen") as popen,
+        ):
+            self.services.ensure_ollama(url, model)
+            self.services.ensure_ollama(url, model)
+        popen.assert_not_called()
+        self.assertEqual(len(api.urls), 2)  # one version + one tags; the second call is cached
+
+    def test_a_missing_model_names_the_pull_command(self):
+        url, model = _local_ollama()
+        api = _OllamaAPI({"/api/version": {"version": "x"}, "/api/tags": {"models": []}})
+        with patch("urllib.request.urlopen", side_effect=api):
+            with self.assertRaises(ValueError) as cm:
+                self.services.ensure_ollama(url, model)
+        self.assertIn(f"ollama pull {model}", str(cm.exception))
+
+    def test_an_untagged_model_matches_latest(self):
+        url, model = _local_ollama()
+        api = _OllamaAPI(
+            {
+                "/api/version": {"version": "x"},
+                "/api/tags": {"models": [{"name": f"{model}:latest"}]},
+            }
+        )
+        with patch("urllib.request.urlopen", side_effect=api):
+            self.services.ensure_ollama(url, model)
+
+    def test_no_server_and_no_binary_is_an_error(self):
+        url, model = _local_ollama()
+        with (
+            patch("urllib.request.urlopen", side_effect=_OllamaAPI({})),
+            patch("shutil.which", return_value=None),
+        ):
+            with self.assertRaises(ValueError) as cm:
+                self.services.ensure_ollama(url, model)
+        self.assertIn("ollama is not running", str(cm.exception))
+        self.assertIn("install it", str(cm.exception))
+
+    def test_a_down_server_is_started_and_left_running(self):
+        import contextlib
+        import io
+
+        url, model = _local_ollama()
+        versions = iter([None])  # down at first, up after the spawn
+
+        api = _OllamaAPI(
+            {
+                "/api/version": lambda: next(versions, {"version": "x"}),
+                "/api/tags": {"models": [{"name": model}]},
+            }
+        )
+        out = io.StringIO()
+        with (
+            patch("urllib.request.urlopen", side_effect=api),
+            patch("shutil.which", return_value="/usr/bin/ollama"),
+            patch("subprocess.Popen") as popen,
+            contextlib.redirect_stdout(out),
+        ):
+            self.services.ensure_ollama(url, model)
+        self.assertEqual(popen.call_args.args[0], ["/usr/bin/ollama", "serve"])
+        self.assertIn("started ollama serve (left running)", out.getvalue())
+
+    def test_a_spawn_that_never_answers_is_an_error(self):
+        url, model = _local_ollama()
+        with (
+            patch("urllib.request.urlopen", side_effect=_OllamaAPI({})),
+            patch("shutil.which", return_value="/usr/bin/ollama"),
+            patch("subprocess.Popen"),
+            patch.object(self.services, "OLLAMA_START_TIMEOUT_S", 0.0),
+        ):
+            with self.assertRaises(ValueError) as cm:
+                self.services.ensure_ollama(url, model)
+        self.assertIn("did not answer", str(cm.exception))
+
+    def test_ollama_service_runs_the_preflight_only_under_the_cli_flag(self):
+        from pipecat.evals.services import ollama_service
+
+        with patch.object(self.services, "ensure_ollama") as ensure:
+            ollama_service({})
+        ensure.assert_not_called()
+        with (
+            patch.object(self.services, "AUTO_START_OLLAMA", True),
+            patch.object(self.services, "ensure_ollama") as ensure,
+        ):
+            ollama_service({"model": "m"})
+        ensure.assert_called_once_with("http://localhost:11434/v1", "m")
