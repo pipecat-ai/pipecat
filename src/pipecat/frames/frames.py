@@ -2425,11 +2425,23 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
             )
 
     @property
-    def hears_user_audio(self) -> bool:
-        """Whether the service hears the user's audio itself.
+    def answers_user_turns_on_its_own(self) -> bool:
+        """Whether the service answers the user's spoken turns on its own.
 
-        The user's transcript then comes from the LLM service, and can arrive
-        after the user's turn has ended.
+        Such a service hears the user's audio itself and starts its answer
+        from it. Other services answer a turn when the user aggregator pushes
+        the ``LLMContext`` at the turn's end.
+        """
+        return self.is_realtime_service or self.is_audio_input_service
+
+    @property
+    def user_transcript_can_trail_turn(self) -> bool:
+        """Whether the user's transcript can arrive after the user's turn has ended.
+
+        The transcript then comes from the LLM service. This is a fact of its
+        own, apart from :attr:`answers_user_turns_on_its_own`: a service can
+        answer from the audio and have the transcript complete when the turn
+        ends.
         """
         return self.is_realtime_service or self.is_audio_input_service
 
