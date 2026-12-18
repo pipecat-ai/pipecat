@@ -6,6 +6,7 @@
 
 """Tests for the typed settings infrastructure in pipecat.services.settings."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qsl, urlsplit
 
