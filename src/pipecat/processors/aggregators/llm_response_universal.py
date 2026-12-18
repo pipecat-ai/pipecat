@@ -775,6 +775,9 @@ class LLMUserAggregator(LLMContextAggregator):
         # Explicit True/False force the mode on or off (legacy context writes).
         self._realtime_service_mode = _realtime_service_mode
 
+        # Set by the paired assistant half, to hear of each LLM run requested here.
+        self._on_llm_run_requested: Callable[[], None] | None = None
+
         user_turn_strategies = self._params.user_turn_strategies or UserTurnStrategies()
 
         # Deprecated path: translate filter_incomplete_user_turns into
@@ -1078,6 +1081,30 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._call_event_handler("on_user_turn_message_added", message)
 
         return aggregation
+
+    async def push_context_frame(
+        self, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ) -> LLMContextFrame:
+        """Push a context frame in the specified direction.
+
+        Args:
+            direction: The direction to push the frame (upstream or downstream).
+
+        Returns:
+            The frame pushed.
+        """
+        if direction == FrameDirection.DOWNSTREAM:
+            self._report_llm_run_requested()
+        return await super().push_context_frame(direction)
+
+    def _report_llm_run_requested(self):
+        """Tell the assistant half that a run is about to read the context as it stands.
+
+        Called before the context goes out: an update added after this may be
+        missing from the run, so it must not count as answered by it.
+        """
+        if self._on_llm_run_requested:
+            self._on_llm_run_requested()
 
     async def _run_llm(self):
         self._user_turn_answer_voided = False
@@ -1710,6 +1737,7 @@ class LLMUserAggregator(LLMContextAggregator):
         )
         perception = speculation.perception if self._expressive else None
         content = f"{format_perception(perception)} {text}" if perception else text
+        self._report_llm_run_requested()
         await self.broadcast_frame(
             LLMContextUserTurnFrame,
             text=text,
@@ -1992,8 +2020,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # re-invocation until the bot stops speaking. This flag is set to True in that case
         # so that `BotStoppedSpeakingFrame` knows to push a context frame. Multiple results
         # arriving in the same speaking window are bundled into a single deferred push.
-        # A response that starts meanwhile settles it, as it does an owed push.
+        # A run the user half requests meanwhile settles it: that run sees the context as
+        # it stands. A response that only starts meanwhile doesn't, since it may have been
+        # requested before the result arrived.
         self._push_context_on_bot_stopped_speaking: bool = False
+        if self._paired_user_aggregator is not None:
+            self._paired_user_aggregator._on_llm_run_requested = self._settle_context_push
 
         # A function call result asked to run inference and the push hasn't happened yet:
         # it was held for results still queued, or for a user who is speaking. Whichever
@@ -2120,7 +2152,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
-            self._push_context_on_bot_stopped_speaking = False
+            if self._paired_user_aggregator is None:
+                # With no user half to say when a run is requested, any response settles it.
+                self._push_context_on_bot_stopped_speaking = False
             await self._handle_llm_start(frame)
         elif isinstance(frame, LLMFullResponseEndFrame):
             await self._handle_llm_end(frame)
@@ -2299,9 +2333,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Only an upstream push runs the LLM. A downstream one, such as the record of a
         # finished assistant turn, leaves a held or owed run in place.
         if direction == FrameDirection.UPSTREAM:
-            self._push_context_on_bot_stopped_speaking = False
-            self._context_push_owed = False
+            self._settle_context_push()
         return frame
+
+    def _settle_context_push(self):
+        """Drop a held or owed push: a run that sees the context as it stands is on its way."""
+        self._push_context_on_bot_stopped_speaking = False
+        self._context_push_owed = False
 
     async def _handle_llm_run(self, frame: LLMRunFrame):
         await self.push_context_frame(FrameDirection.UPSTREAM)

@@ -18,6 +18,7 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    EagerTranscriptionFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -104,6 +105,7 @@ from pipecat.turns.user_stop import (
     SpeechTimeoutUserTurnStopStrategy,
 )
 from pipecat.turns.user_turn_strategies import (
+    EagerUserTurnStrategies,
     ExternalUserTurnStrategies,
     FilterIncompleteUserTurnStrategies,
     MergeMode,
@@ -3703,6 +3705,103 @@ def _developer_messages(context: LLMContext) -> list[str]:
         for m in context.messages
         if isinstance(m, dict) and m.get("role") == "developer"
     ]
+
+
+class RecordingLLM(FrameProcessor):
+    """Takes the place of the LLM, recording the messages each requested run sees."""
+
+    def __init__(self):
+        super().__init__()
+        self.runs: list[str] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMContextFrame):
+            self.runs.append(json.dumps(frame.context.get_messages()))
+        else:
+            await self.push_frame(frame, direction)
+
+
+class TestHeldRunBetweenPairedAggregators(unittest.IsolatedAsyncioTestCase):
+    """A run held for the bot to stop is settled by a run requested after it, and no other."""
+
+    async def _runs_seeing_the_result(
+        self, frames: list[Frame], user_params: LLMUserAggregatorParams | None = None
+    ) -> list[bool]:
+        """Send frames while the bot speaks a line that called a function, then let it stop.
+
+        Returns:
+            For each LLM run requested, whether its context holds the function's result.
+        """
+        pair = LLMContextAggregatorPair(LLMContext(), user_params=user_params)
+        llm = RecordingLLM()
+        await run_test(
+            Pipeline([pair.user(), llm, pair.assistant()]),
+            frames_to_send=[
+                BotStartedSpeakingFrame(),
+                LLMFullResponseStartFrame(),
+                TTSTextFrame("Let me check.", text_type=TextType.SENTENCE),
+                FunctionCallInProgressFrame(
+                    function_name="lookup",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+                *frames,
+                SleepFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+        )
+        return ["the answer is 42" in run for run in llm.runs]
+
+    def _result(self) -> FunctionCallResultFrame:
+        return FunctionCallResultFrame(
+            function_name="lookup", tool_call_id="1", arguments={}, result="the answer is 42"
+        )
+
+    async def test_a_response_requested_before_the_result_leaves_it_held(self):
+        """Its start waits behind the bot's audio, so it can arrive after a result it never saw."""
+        runs = await self._runs_seeing_the_result(
+            [
+                LLMRunFrame(),
+                SleepFrame(),
+                self._result(),
+                SleepFrame(),
+                LLMFullResponseStartFrame(),
+                TTSTextFrame("Sure, go ahead.", text_type=TextType.SENTENCE),
+                LLMFullResponseEndFrame(),
+            ]
+        )
+        self.assertEqual(runs, [False, True])
+
+    async def test_a_run_requested_after_the_result_settles_it(self):
+        """It counts from the request: the bot can stop before the response starts."""
+        runs = await self._runs_seeing_the_result([self._result(), SleepFrame(), LLMRunFrame()])
+        self.assertEqual(runs, [True])
+
+    async def test_a_speculative_run_requested_after_the_result_settles_it(self):
+        """A confirmed speculation is the turn's only run, and its context has the result."""
+        runs = await self._runs_seeing_the_result(
+            [
+                self._result(),
+                SleepFrame(),
+                ProposedUserStartedSpeakingFrame(),
+                SleepFrame(),
+                EagerTranscriptionFrame("and another thing", "user", "now"),
+                SleepFrame(),
+                TranscriptionFrame("and another thing", "user", "now"),
+                SleepFrame(),
+                ProposedUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=1.0),
+            ],
+            LLMUserAggregatorParams(
+                user_turn_strategies=EagerUserTurnStrategies(enable_interruptions=False)
+            ),
+        )
+        self.assertEqual(runs, [True])
 
 
 class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
