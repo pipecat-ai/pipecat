@@ -259,7 +259,7 @@ class RealtimeContextSync(BaseObject):
     handler sends what the session can take. A session that isn't set up yet
     starts from :attr:`current_context`, which holds the change.
 
-    Events triggered:
+    Event handlers available:
 
       - `on_seed_session`: The first context arrived. The service starts the
         session from :attr:`current_context`.
@@ -740,7 +740,7 @@ class RealtimeContextSync(BaseObject):
             self._check_provider_takes(
                 [message for insertion in patch.insertions for message in insertion.messages]
             )
-            item_ids = self._items_to_delete(patch, messages, item_messages)
+            item_ids = self._items_to_delete(patch, messages, kept_messages, item_messages)
             user_speech_item_ids: list[str] = []
             if isinstance(frame, LLMMessagesUpdateFrame):
                 # An update replaces the whole conversation, so it also deletes
@@ -897,6 +897,7 @@ class RealtimeContextSync(BaseObject):
         self,
         patch: LLMContextRealtimePatch,
         messages: list[LLMContextMessage],
+        kept_messages: list[LLMContextMessage],
         item_messages: dict[str, list[LLMContextMessage]],
     ) -> list[str]:
         """List the items that stand for the messages a patch removes, in the order to delete them.
@@ -904,6 +905,7 @@ class RealtimeContextSync(BaseObject):
         Args:
             patch: The patch.
             messages: The conversation's messages before the patch.
+            kept_messages: The conversation's messages that the patch keeps.
             item_messages: The messages each provider item stands for.
 
         Raises:
@@ -915,7 +917,6 @@ class RealtimeContextSync(BaseObject):
         if not self._has_handler("on_delete_provider_item"):
             raise _ConversationEditError("this service can't remove messages at the provider")
 
-        kept_messages = [m for m in messages if not _holds(patch.removals, m)]
         if self._removes_from_end_only and any(
             _holds(kept_messages, m) for m in messages[len(kept_messages) :]
         ):
