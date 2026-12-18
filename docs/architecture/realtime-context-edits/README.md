@@ -28,7 +28,9 @@ conversation is unchanged, so the model still has the earlier messages.
 
 A service only makes an edit it processes. A frame pushed from a processor placed after the
 service reaches the assistant aggregator without passing through the service, so it changes
-the `LLMContext` only, and the assistant aggregator logs a warning that says so.
+the `LLMContext` only, and the assistant aggregator logs a warning that says so. It logs the
+same warning for an edit that passed through a realtime service that doesn't use
+`RealtimeContextSync`, since such an edit carries no record of a change at the provider.
 
 ## The system message that opens a context
 

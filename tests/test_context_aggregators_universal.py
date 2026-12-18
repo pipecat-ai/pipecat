@@ -4240,7 +4240,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(context.has_applied_realtime_patch(append.realtime_patch))
 
     async def test_the_assistant_warns_about_an_edit_a_realtime_service_never_handled(self):
-        """An edit with no patch didn't pass through the service, so only the context has it."""
+        """An edit with no patch from the service is made in the context, with a warning."""
         context, pair = self._build_pair(realtime_service_mode=True)
         warnings = self._capture_context_only_warnings()
         note = {"role": "developer", "content": "The order has shipped."}
@@ -4250,7 +4250,8 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.get_messages(), [note])
         (warning,) = warnings
         self.assertIn("LLMMessagesAppendFrame", warning)
-        self.assertIn("without passing through the realtime LLM service", warning)
+        self.assertIn("carries no patch from the realtime LLM service", warning)
+        self.assertIn("RealtimeContextSync", warning)
 
     async def test_the_assistant_warns_whether_or_not_the_user_transcript_trails_the_turn(self):
         """The warning follows the service keeping its own conversation, a fact of its own."""
