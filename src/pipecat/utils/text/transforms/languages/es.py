@@ -127,10 +127,10 @@ def _feminine(one: str, other: str) -> Noun:
 
 
 class Spanish(SpokenLanguage):
-    """Spanish, which writes every category, by region."""
+    """Spanish, which writes every category but abbreviations, by region."""
 
     language = Language.ES
-    categories = frozenset(TransformCategory)
+    categories = frozenset(TransformCategory) - {TransformCategory.ABBREVIATIONS}
 
     minus = "menos"
     to = "a"
@@ -204,6 +204,13 @@ class Spanish(SpokenLanguage):
     )
 
     day_first = True
+
+    ordinal_marks = {
+        "º": Gender.MASCULINE,
+        ".º": Gender.MASCULINE,
+        "ª": Gender.FEMININE,
+        ".ª": Gender.FEMININE,
+    }
 
     def __init__(self, region: Language):
         """Initialize Spanish for one of its regions.
@@ -279,3 +286,22 @@ class Spanish(SpokenLanguage):
         """Say a date ("diez de mayo de dos mil veintitrés")."""
         day = self._first_day if date.day == 1 else self.cardinal(date.day)
         return f"{day} de {_MONTH_NAMES[date.month - 1]} de {self.cardinal(date.year)}"
+
+    def say_time(self, hour: int, minute: int) -> str:
+        """Say a clock time ("catorce y treinta", "una en punto")."""
+        # Hours are feminine, after "las horas": "la una", "las veintiuna".
+        hours = self.count(hour, Gender.FEMININE)
+        if minute == 0:
+            return f"{hours} en punto"
+        return f"{hours} y {self.cardinal(minute)}"
+
+    def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
+        """Say an ordinal in agreement with its mark ("tercera", "primer piso")."""
+        words = num2words(n, lang="es", to="ordinal")
+        if gender is Gender.FEMININE:
+            # Every word agrees: "vigésima primera".
+            return re.sub(r"o\b", "a", words)
+        if before_noun:
+            # Shortened before a masculine noun: "primer piso", "tercer puesto".
+            return re.sub(r"\b(prim|terc)ero$", r"\1er", words)
+        return words

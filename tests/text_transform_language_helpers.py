@@ -17,11 +17,14 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms import (
     VoiceFormatter,
     email_to_speech,
+    expand_abbreviations,
     expand_currency,
     expand_numbers,
+    expand_ordinals,
     expand_percentages,
     expand_units,
     normalize_dates,
+    normalize_times,
 )
 from pipecat.utils.text.transforms.languages import TransformCategory
 
@@ -36,7 +39,13 @@ TRANSFORMS = {
     "expand_units": expand_units,
     "email_to_speech": email_to_speech,
     "normalize_dates": normalize_dates,
+    "normalize_times": normalize_times,
+    "expand_ordinals": expand_ordinals,
+    "expand_abbreviations": expand_abbreviations,
     "VoiceFormatter": VoiceFormatter(),
+    "VoiceFormatter(all)": VoiceFormatter(
+        normalize_times=True, expand_ordinals=True, expand_abbreviations=True
+    ),
 }
 """Each transform a case may name."""
 

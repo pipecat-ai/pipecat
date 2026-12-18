@@ -53,6 +53,7 @@ CASES = {
         (Language.ES, "Sube un 1,10 %", "Sube un uno coma uno cero por ciento"),
     ],
     "expand_currency": [
+        (Language.ES, "Cuesta 500 US$", "Cuesta quinientos dólares"),
         # The symbol is written before or after the amount.
         (Language.ES, "Cuesta 42,50 €", "Cuesta cuarenta y dos euros con cincuenta céntimos"),
         (Language.ES, "Cuesta €42,50", "Cuesta cuarenta y dos euros con cincuenta céntimos"),
@@ -147,6 +148,20 @@ CASES = {
         (Language.ES, "El 01/01/2000", "El uno de enero de dos mil"),
         (Language.ES_MX, "El 01/01/2000", "El primero de enero de dos mil"),
         (Language.ES_AR, "El 01/01/2000", "El primero de enero de dos mil"),
+    ],
+    "normalize_times": [
+        (Language.ES, "La llamada es a las 14:30", "La llamada es a las catorce y treinta"),
+        (Language.ES, "Abre a la 1:00", "Abre a la una en punto"),
+        (Language.ES_MX, "Cierra a las 21:05", "Cierra a las veintiuna y cinco"),
+    ],
+    "expand_ordinals": [
+        (Language.ES, "Vive en el 1.º piso", "Vive en el primer piso"),
+        (Language.ES, "Llegó 1.º", "Llegó primero"),
+        (Language.ES, "Es la 3.ª vez", "Es la tercera vez"),
+        (Language.ES, "La 21.ª edición", "La vigésima primera edición"),
+    ],
+    "VoiceFormatter(all)": [
+        (Language.ES, "La 2.ª cita es a las 9:30", "La segunda cita es a las nueve y treinta"),
     ],
     "VoiceFormatter": [
         (

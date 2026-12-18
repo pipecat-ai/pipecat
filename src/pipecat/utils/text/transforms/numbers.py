@@ -13,6 +13,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import minus_before, missing_zero, say_minus
+from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -117,6 +118,6 @@ def expand_numbers(
         patterns = _patterns(spoken)
         text = patterns.missing_zero.sub("0", text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
-        return patterns.number.sub(lambda m: _num_to_words(m, spoken), text)
+        return sub_with_suffix(patterns.number, lambda m: _num_to_words(m, spoken), text, spoken)
 
     return _transform

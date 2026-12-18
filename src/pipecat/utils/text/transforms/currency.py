@@ -13,6 +13,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import alternation, minus_before, say_minus
+from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     Currency,
     SpokenLanguage,
@@ -97,9 +98,10 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     if not spoken.symbol_after:
         return _CurrencyPatterns(amount, range_, shared_symbol_range, negative, None, None, None)
 
-    # An amount written before its symbol ("42,50 €", "42,50€"). It must start a
-    # number, so no part of a longer number or a dotted sequence is read.
-    after = rf"(?:{symbols})"
+    # An amount written before its symbol or code ("42,50 €", "42,50€", "2.500 TL").
+    # It must start a number, so no part of a longer number or a dotted sequence is
+    # read. A code must end at a word boundary, so "500 TLX" isn't lira.
+    after = rf"(?:{symbols}|(?-i:{codes})(?!\w))"
     number = rf"\d[\d{g}]*(?:{d}\d+)?"
     amount_after = re.compile(
         rf"(?<![\w.,])({spoken.grouped_digits}|(?={d}\d))(?!\d)"
@@ -193,14 +195,17 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
     text = patterns.shared_symbol_range.sub(lambda m: _repeat_symbol(m, spoken), text)
     text = patterns.range.sub(lambda m: f"{m.group(1)} {spoken.to} ", text)
     text = say_minus(patterns.negative, text, spoken.minus)
-    text = patterns.amount.sub(say, text)
+    text = sub_with_suffix(patterns.amount, say, text, spoken)
     if patterns.amount_after and patterns.range_after and patterns.negative_after:
         text = patterns.range_after.sub(
             lambda m: f"{_range_start(spoken, m.group(1), m.group(2))} {spoken.to} ", text
         )
         text = say_minus(patterns.negative_after, text, spoken.minus)
-        text = patterns.amount_after.sub(
-            lambda m: _say_amount(spoken, m.group(3), m.group(1), m.group(2)), text
+        text = sub_with_suffix(
+            patterns.amount_after,
+            lambda m: _say_amount(spoken, m.group(3), m.group(1), m.group(2)),
+            text,
+            spoken,
         )
     return text
 

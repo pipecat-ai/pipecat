@@ -13,6 +13,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import alternation, missing_zero, say_minus
+from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     Noun,
     PluralCategory,
@@ -233,10 +234,10 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
     text = patterns.missing_zero.sub("0", text)
     text = patterns.range.sub(_replace_range, text)
     text = say_minus(patterns.negative, text, spoken.minus)
-    text = patterns.degree.sub(_replace_degrees, text)
-    text = patterns.rate.sub(_replace_rate, text)
-    text = patterns.unit.sub(_replace, text)
-    return patterns.ambiguous_unit.sub(_replace, text)
+    text = sub_with_suffix(patterns.degree, _replace_degrees, text, spoken)
+    text = sub_with_suffix(patterns.rate, _replace_rate, text, spoken)
+    text = sub_with_suffix(patterns.unit, _replace, text, spoken)
+    return sub_with_suffix(patterns.ambiguous_unit, _replace, text, spoken)
 
 
 async def expand_units(

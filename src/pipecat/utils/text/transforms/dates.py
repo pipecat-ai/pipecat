@@ -9,9 +9,11 @@
 import re
 from collections.abc import Callable
 from datetime import datetime
+from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -20,9 +22,17 @@ from pipecat.utils.text.transforms.languages import (
 
 # ISO dates: 2023-05-10
 _ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
-# Numeric dates: 05/10/2023 or 05-10-2023, month or day first by language (not matched
-# by ISO because ISO has 4-digit year first)
-_NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})\b")
+
+
+@cache
+def _numeric_date(separators: str) -> re.Pattern[str]:
+    """Numeric dates such as 05/10/2023, written with the language's separators.
+
+    Month or day first by language; not matched by ISO because ISO has the 4-digit
+    year first.
+    """
+    sep = f"[{re.escape(separators)}]"
+    return re.compile(rf"\b(\d{{1,2}}){sep}(\d{{1,2}}){sep}(\d{{4}})\b")
 
 
 def _replace(say: Callable[[datetime], str], year: str, month: str, day: str) -> str | None:
@@ -42,8 +52,8 @@ def _write_dates(spoken: SpokenLanguage, text: str) -> str:
         day, month = (first, second) if spoken.day_first else (second, first)
         return _replace(spoken.say_date, year, month, day) or match.group(0)
 
-    text = _ISO_DATE_RE.sub(_iso, text)
-    return _NUMERIC_DATE_RE.sub(_numeric, text)
+    text = sub_with_suffix(_ISO_DATE_RE, _iso, text, spoken)
+    return sub_with_suffix(_numeric_date(spoken.date_separators), _numeric, text, spoken)
 
 
 async def normalize_dates(

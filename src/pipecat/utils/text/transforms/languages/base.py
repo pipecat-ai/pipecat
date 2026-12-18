@@ -37,6 +37,9 @@ class TransformCategory(Enum):
     UNITS = "expand_units"
     EMAIL = "email_to_speech"
     DATES = "normalize_dates"
+    TIMES = "normalize_times"
+    ORDINALS = "expand_ordinals"
+    ABBREVIATIONS = "expand_abbreviations"
 
 
 class Gender(Enum):
@@ -75,6 +78,7 @@ class Currency(Enum):
     POUND = "pound"
     YEN = "yen"
     RUPEE = "rupee"
+    LIRA = "lira"
 
 
 class Unit(Enum):
@@ -184,6 +188,7 @@ CURRENCY_SYMBOLS: Mapping[str, Currency] = {
     "£": Currency.POUND,
     "¥": Currency.YEN,
     "₹": Currency.RUPEE,
+    "₺": Currency.LIRA,
 }
 """The currency each symbol is read as, unless a language reads it otherwise."""
 
@@ -198,11 +203,21 @@ _NEEDS: Mapping[TransformCategory, tuple[str, ...]] = {
     TransformCategory.UNITS: _NUMBER_WORDS,
     TransformCategory.EMAIL: ("email_words",),
     TransformCategory.DATES: ("day_first",),
+    TransformCategory.TIMES: (),
+    TransformCategory.ORDINALS: (),
+    TransformCategory.ABBREVIATIONS: (),
 }
 
 _SPELLS_NUMBERS = frozenset(
     {TransformCategory.NUMBERS, TransformCategory.PERCENTAGES, TransformCategory.CURRENCY}
 )
+
+# What problems() calls to check a category's method works, with its name.
+_TRIALS: Mapping[TransformCategory, tuple[str, Callable[["SpokenLanguage"], object]]] = {
+    TransformCategory.DATES: ("say_date", lambda s: s.say_date(datetime(2023, 5, 1))),
+    TransformCategory.TIMES: ("say_time", lambda s: s.say_time(14, 5)),
+    TransformCategory.ORDINALS: ("say_ordinal", lambda s: s.say_ordinal(3, None, True)),
+}
 
 _RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
 
@@ -230,7 +245,15 @@ class SpokenLanguage:
       or second is named, for rates ("km/h"). :attr:`temperature_scales` is
       optional.
     - Email: :attr:`email_words`.
-    - Dates: :attr:`day_first` and :meth:`say_date`.
+    - Dates: :attr:`day_first` and :meth:`say_date`. :attr:`date_separators` is
+      optional.
+    - Times: :meth:`say_time`. :attr:`time_separators` is optional.
+    - Ordinals: a mark in :attr:`ordinal_marks`, and :meth:`say_ordinal`.
+    - Abbreviations: an entry in :attr:`abbreviations`.
+
+    A language that writes suffixes after a number or an abbreviation ("5'te" in
+    Turkish) sets :attr:`suffix_marks` and overrides :meth:`attach_suffix`; every
+    transform then hands it what it said along with the suffix.
 
     Example::
 
@@ -275,6 +298,9 @@ class SpokenLanguage:
     percent: str
     """The word for the percent sign."""
 
+    percent_before: bool = False
+    """Whether a percentage may also be written with its sign first ("%18")."""
+
     # Currency
 
     currency_symbols: Mapping[str, Currency] = CURRENCY_SYMBOLS
@@ -300,7 +326,8 @@ class SpokenLanguage:
     """The word between an amount's units and its subunits ("and")."""
 
     symbol_after: bool = False
-    """Whether an amount may also be written before its symbol ("42,50 €")."""
+    """Whether an amount may also be written before its symbol or code ("42,50 €",
+    "2.500 TL")."""
 
     # Units
 
@@ -323,6 +350,37 @@ class SpokenLanguage:
     day_first: bool
     """Whether a numeric date puts the day before the month ("05/10/2023" is 5
     October)."""
+
+    date_separators: str = "/-"
+    """The characters that separate a numeric date's parts ("05/10/2023")."""
+
+    # Times
+
+    time_separators: str = ":"
+    """The characters that separate a clock time's hours from its minutes ("9:05")."""
+
+    # Ordinals
+
+    ordinal_marks: Mapping[str, Gender | None] = {}
+    """Each mark written right after an ordinal's digits ("rd", "º"), with the gender
+    it marks, or ``None``. A mark that ends in a period ("3.") makes an ordinal only
+    before a lowercase word ("3. taksit"), since the period may also end a
+    sentence."""
+
+    roman_ordinals: bool = False
+    """Whether a Roman numeral with a period mark is an ordinal too ("XIV. yüzyıl")."""
+
+    # Abbreviations
+
+    abbreviations: Mapping[str, str] = {}
+    """Each abbreviation, as written, with how it is said ("KDV": "katma değer
+    vergisi"). Matched case-sensitively, as a whole word."""
+
+    # Suffixes
+
+    suffix_marks: frozenset[str] = frozenset()
+    """The marks that join a suffix to a number or an abbreviation ("'" in "5'te").
+    Empty when the language writes no such suffixes."""
 
     def __init__(self, region: Language):
         """Initialize the language for one of its regions.
@@ -351,18 +409,23 @@ class SpokenLanguage:
                     found.append(f"{name} needs a name in unit_names")
                 elif _RATE_UNITS & set(self.unit_names) and not hasattr(self, "per"):
                     found.append(f"{name} needs per, since it names a time unit")
-            if category is TransformCategory.DATES:
-                found += self._failure(
-                    name, "say_date", lambda: self.say_date(datetime(2023, 5, 1))
-                )
+            if category is TransformCategory.ORDINALS and not self.ordinal_marks:
+                found.append(f"{name} needs a mark in ordinal_marks")
+            if category is TransformCategory.ABBREVIATIONS and not self.abbreviations:
+                found.append(f"{name} needs an entry in abbreviations")
+            if category in _TRIALS:
+                method, trial = _TRIALS[category]
+                found += self._failure(name, method, trial)
         if self.categories & _SPELLS_NUMBERS:
-            found += self._failure("numbers", "cardinal", lambda: self.cardinal(21))
+            found += self._failure("numbers", "cardinal", lambda s: s.cardinal(21))
         return found
 
-    def _failure(self, category: str, method: str, call: Callable[[], object]) -> list[str]:
+    def _failure(
+        self, category: str, method: str, trial: Callable[["SpokenLanguage"], object]
+    ) -> list[str]:
         """The problem a trial call of a method shows, if it fails."""
         try:
-            call()
+            trial(self)
         except NotImplementedError:
             return [f"{category} needs {method}, which isn't implemented"]
         except Exception as e:
@@ -474,7 +537,7 @@ class SpokenLanguage:
         if cents > 0:
             spoken_cents = self.count(cents, subunit.gender)
             cent = subunit.form(self.plural_category(cents))
-            return f"{result} {self.cents_joiner} {spoken_cents} {cent}"
+            return " ".join(w for w in (result, self.cents_joiner, spoken_cents, cent) if w)
         if fraction.strip("0"):
             # No whole cents but a non-zero fraction ("$0.0085"): "zero dollars" would
             # misstate the price, so read the amount as a decimal.
@@ -512,3 +575,47 @@ class SpokenLanguage:
             NotImplementedError: A language that writes dates implements it.
         """
         raise NotImplementedError(f"{type(self).__name__} doesn't say dates")
+
+    # Times
+
+    def say_time(self, hour: int, minute: int) -> str:
+        """Say a clock time ("nine oh five").
+
+        Raises:
+            NotImplementedError: A language that writes times implements it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} doesn't say times")
+
+    # Ordinals
+
+    def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
+        """Say an ordinal ("third").
+
+        Args:
+            n: The number.
+            gender: The gender its mark shows, or ``None``.
+            before_noun: Whether a word follows it, as in "3rd place", where some
+                languages shorten it ("tercer puesto").
+
+        Returns:
+            The ordinal, from num2words for the language.
+        """
+        return num2words(n, lang=self.language.value, to="ordinal")
+
+    # Suffixes
+
+    def attach_suffix(self, words: str, suffix: str) -> str:
+        """Join a suffix written after a number or an abbreviation to what was said.
+
+        Only called for a language with :attr:`suffix_marks`. A language whose
+        suffixes change with the word they follow ("TL'den" is "Türk lirasından")
+        overrides this.
+
+        Args:
+            words: What the transform said for the number or abbreviation.
+            suffix: The suffix as written, without its mark.
+
+        Returns:
+            The words with the suffix, joined to the last word.
+        """
+        return words + suffix

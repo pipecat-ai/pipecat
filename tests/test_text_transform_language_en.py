@@ -56,8 +56,22 @@ CASES = {
         (Language.EN, "On 05/10/2023", "On May 10th, twenty twenty-three"),
         (Language.EN, "On 2023-05-10", "On May 10th, twenty twenty-three"),
     ],
+    "normalize_times": [
+        (Language.EN, "The call is at 9:05", "The call is at nine oh five"),
+        (Language.EN, "Open 9:00 to 14:30", "Open nine o'clock to fourteen thirty"),
+        (Language.EN, "Lands at 14:00", "Lands at fourteen hundred"),
+        (Language.EN, "Mixed 3:1 and 25:00", "Mixed 3:1 and 25:00"),
+    ],
+    "expand_ordinals": [
+        (Language.EN, "She finished 3rd", "She finished third"),
+        (Language.EN, "The 21st century", "The twenty-first century"),
+        (Language.EN, "Room 3rds", "Room 3rds"),
+    ],
     "VoiceFormatter": [
         (Language.EN, "**15%** of $40", "fifteen percent of forty dollars"),
+    ],
+    "VoiceFormatter(all)": [
+        (Language.EN, "The 2nd call is at 9:05", "The second call is at nine oh five"),
     ],
 }
 

@@ -30,11 +30,14 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms import (
     VoiceFormatter,
     email_to_speech,
+    expand_abbreviations,
     expand_currency,
     expand_numbers,
+    expand_ordinals,
     expand_percentages,
     expand_units,
     normalize_dates,
+    normalize_times,
 )
 from pipecat.utils.text.transforms.languages import (
     Currency,
@@ -328,12 +331,15 @@ _PIECES = [
     "1,234.50", "1.234,50", "1,00,000", "-", "−", "–", " ", "%", " %", ",", ".", ":", "/",
     "x", "Q3", "$", "€", "£", "¥", "₹", "Rs ", "US$", "MX$", " €", " million", " millones",
     " mil", "k", "bn", " km", "km", " mi", " kg", "°C", " °F", "/h", " mph", "05/10/2023",
-    "2023-05-10", "01/01/2000", "ana@x.es",
+    "2023-05-10", "01/01/2000", "ana@x.es", "14:30", "9.05", "3rd", "º", ".ª", "3. ",
+    " taksit", "XIV.", "'te", "’de", "%18", " TL", "05.03.2026",
 ]  # fmt: skip
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("transform", [name for name in TRANSFORMS if name != "VoiceFormatter"])
+@pytest.mark.parametrize(
+    "transform", [name for name in TRANSFORMS if not name.startswith("VoiceFormatter")]
+)
 async def test_transforms_handle_any_text_in_every_language(transform):
     category = transform_category(transform)
     written = [
@@ -468,3 +474,101 @@ async def test_an_unregistered_language_is_no_longer_written():
     unregister_language(_Italian)
 
     assert await expand_percentages()("Il 50%", "*", Language.IT) == "Il 50%"
+
+
+# What a language can set
+#
+# A language whose words are placeholders ("<1250>"), so each test shows the
+# mechanism rather than a language's grammar.
+
+
+class _Marked(SpokenLanguage):
+    language = Language.FI
+    categories = frozenset(TransformCategory) - {TransformCategory.EMAIL}
+    decimal, group = ",", "."
+    point, minus, to = "<point>", "<minus>", "<to>"
+    percent = "<percent>"
+    percent_before = True
+    currency_codes = {"EUR": Currency.EURO}
+    currency_names = {Currency.EURO: CurrencyName(Noun("<euro>", "<euros>"), Noun("<c>", "<cs>"))}
+    cents_joiner = ""
+    symbol_after = True
+    unit_names = {Unit.KILOMETER: Noun("<km>", "<kms>")}
+    day_first = True
+    date_separators = "./"
+    time_separators = ":."
+    ordinal_marks = {".": None}
+    roman_ordinals = True
+    abbreviations = {"ALV": "<alv>"}
+    suffix_marks = frozenset({"'", "’"})
+
+    def cardinal(self, n: int) -> str:
+        return f"<{n}>"
+
+    def say_date(self, date) -> str:
+        return f"<{date.day}/{date.month}/{date.year}>"
+
+    def say_time(self, hour: int, minute: int) -> str:
+        return f"<{hour}h{minute:02}>"
+
+    def say_ordinal(self, n: int, gender, before_noun: bool) -> str:
+        return f"<{n}th{'+' if before_noun else ''}>"
+
+    def attach_suffix(self, words: str, suffix: str) -> str:
+        return f"{words}[{suffix}]"
+
+
+@pytest.fixture
+def marked():
+    register_language(_Marked)
+    yield
+    unregister_language(_Marked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transform", "written", "spoken"),
+    [
+        (expand_numbers(digit_cutoff=None), "5'te ve 7", "<5>[te] ve <7>"),
+        (expand_percentages(), "%18'i ve 5%", "<18> <percent>[i] ve <5> <percent>"),
+        (expand_currency, "1.250,75 EUR'den", "<1250> <euros> <75> <cs>[den]"),
+        (expand_currency, "5 EURX", "5 EURX"),
+        (expand_units, "5 km’de", "5 <kms>[de]"),
+        (normalize_dates, "05.03.2026'da", "<5/3/2026>[da]"),
+        (normalize_times, "14.30'da, 9:05", "<14h30>[da], <9h05>"),
+        (expand_ordinals, "3. kerta ja 4.", "<3th+> kerta ja 4."),
+        (expand_ordinals, "Sija 2. Hei", "Sija 2. Hei"),
+        (expand_ordinals, "XIV. vuosisata, IIII. kerta", "<14th+> vuosisata, IIII. kerta"),
+        (expand_abbreviations, "ALV'n ja ALVX", "<alv>[n] ja ALVX"),
+    ],
+)
+async def test_a_language_sets_how_it_writes_each_category(marked, transform, written, spoken):
+    assert await transform(written, "*", Language.FI) == spoken
+
+
+@pytest.mark.parametrize(
+    ("category", "attributes", "problem"),
+    [
+        (TransformCategory.ORDINALS, {}, "ordinals needs a mark in ordinal_marks"),
+        (TransformCategory.TIMES, {}, "times needs say_time, which isn't implemented"),
+        (TransformCategory.ABBREVIATIONS, {}, "abbreviations needs an entry in abbreviations"),
+    ],
+)
+def test_registering_checks_the_new_categories(category, attributes, problem):
+    language_class = type(
+        "_Lacking", (SpokenLanguage,), {"language": Language.FI, "categories": {category}}
+    )
+
+    with pytest.raises(ValueError, match=problem):
+        register_language(language_class)
+
+
+def test_unregistering_a_language_restores_the_one_it_replaced():
+    class _Override(Spanish):
+        percent = "por cien"
+
+    register_language(_Override)
+    assert isinstance(spoken_language(Language.ES_MX), _Override)
+
+    unregister_language(_Override)
+    assert type(spoken_language(Language.ES_MX)) is Spanish

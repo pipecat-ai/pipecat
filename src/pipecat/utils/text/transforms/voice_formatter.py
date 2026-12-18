@@ -52,6 +52,9 @@ class VoiceFormatter:
         expand_units: bool = True,
         email_to_speech: bool = True,
         normalize_dates: bool = True,
+        normalize_times: bool = False,
+        expand_ordinals: bool = False,
+        expand_abbreviations: bool = False,
         custom_replacements: list[tuple[str, str]] | None = None,
     ):
         """Initialize the voice formatter.
@@ -87,6 +90,14 @@ class VoiceFormatter:
                 default.
             normalize_dates: Expand date expressions to spoken form. Requires
                 ``num2words``.
+            normalize_times: Expand clock times to spoken form (e.g. ``"9:05"`` →
+                ``"nine oh five"``). Disabled by default.
+            expand_ordinals: Expand ordinals to spoken form (e.g. ``"3rd"`` →
+                ``"third"``, ``"3. taksit"`` → ``"üçüncü taksit"`` in Turkish).
+                Disabled by default.
+            expand_abbreviations: Expand the abbreviations the language lists
+                (e.g. ``"KDV"`` → ``"katma değer vergisi"`` in Turkish). Disabled by
+                default; a language that lists none leaves the text unchanged.
             custom_replacements: List of ``(regex_pattern, replacement)`` pairs applied
                 after all other transforms.
         """
@@ -117,6 +128,18 @@ class VoiceFormatter:
 
             self._transforms.append(_normalize_dates)
 
+        # Times run after dates, so "05.03.2026" is read whole rather than as the
+        # time "05.03".
+        if normalize_times:
+            from pipecat.utils.text.transforms.times import normalize_times as _normalize_times
+
+            self._transforms.append(_normalize_times)
+
+        if expand_ordinals:
+            from pipecat.utils.text.transforms.ordinals import expand_ordinals as _expand_ordinals
+
+            self._transforms.append(_expand_ordinals)
+
         if expand_currency:
             from pipecat.utils.text.transforms.currency import expand_currency as _expand_currency
 
@@ -137,6 +160,16 @@ class VoiceFormatter:
             from pipecat.utils.text.transforms.units import expand_units as _expand_units
 
             self._transforms.append(_expand_units)
+
+        # expand_abbreviations runs after currency and units, which read codes such
+        # as "TL" themselves, and before normalize_acronyms, which would letter-space
+        # an abbreviation such as "KDV".
+        if expand_abbreviations:
+            from pipecat.utils.text.transforms.abbreviations import (
+                expand_abbreviations as _expand_abbreviations,
+            )
+
+            self._transforms.append(_expand_abbreviations)
 
         if normalize_acronyms:
             from pipecat.utils.text.transforms.acronyms import (

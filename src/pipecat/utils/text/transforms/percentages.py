@@ -16,6 +16,7 @@ from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import grouped_digits, missing_zero
+from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -27,6 +28,7 @@ from pipecat.utils.text.transforms.text_transform import TextTransform
 @dataclass(frozen=True)
 class _PercentPatterns:
     percent: re.Pattern[str]
+    percent_first: re.Pattern[str]
     missing_zero: re.Pattern[str]
     range: re.Pattern[str]
     negative: re.Pattern[str]
@@ -44,6 +46,10 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         # rather than read from its last digits.
         percent=re.compile(
             rf"(?<!\d)(?<!\d[.,])({grouped_digits(group, lakh=False)})(?:{d}(\d+))?\s*%"
+        ),
+        # A percentage written with its sign first ("%18"), touching the number.
+        percent_first=re.compile(
+            rf"(?<![\w%])%({grouped_digits(group, lakh=False)})(?:{d}(\d+))?(?![\d{d}{g}]\d)"
         ),
         missing_zero=missing_zero(r"\s*%", decimal),
         # A range such as "5-10%" or "5 – 10%": the dash becomes the language's "to".
@@ -138,7 +144,13 @@ def _percent_transform(
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: f"{m.group(1).rstrip()} {spoken.to} ", text)
         text = patterns.negative.sub(f"{spoken.minus} ", text)
-        return patterns.percent.sub(lambda m: _percent_to_words(m, spoken), text)
+        if spoken.percent_before:
+            text = sub_with_suffix(
+                patterns.percent_first, lambda m: _percent_to_words(m, spoken), text, spoken
+            )
+        return sub_with_suffix(
+            patterns.percent, lambda m: _percent_to_words(m, spoken), text, spoken
+        )
 
     async def _transform(
         text: str, text_type: str | TextType, language: Language | str | None = None
