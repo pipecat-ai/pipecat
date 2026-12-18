@@ -431,6 +431,10 @@ class TestParseJitterBuffer(unittest.TestCase):
                 parse_jitter_buffer(spec)
 
 
+# The SIP transport's module, which a bot that uses the transport has loaded.
+SIP_TRANSPORT_MODULE = "pipecat.transports.sip.transport"
+
+
 class TestRunSip(unittest.TestCase):
     """The runner's direct SIP mode: env parsing and the cleanup-in-finally contract."""
 
@@ -504,6 +508,32 @@ class TestRunSip(unittest.TestCase):
         self.assertEqual(runner_args.jitter_buffer_mode, "adaptive")
         self.assertEqual(runner_args.jitter_buffer_ms, (20, 100))
         self.assertTrue(runner_args.handle_sigint)
+
+    def test_waits_for_a_transferred_call_before_cleaning_up(self):
+        events = []
+        bot = AsyncMock(side_effect=lambda runner_args: events.append("bot"))
+        wait = AsyncMock(side_effect=lambda **kwargs: events.append("wait"))
+        self.cleanup_mock.side_effect = lambda *args: events.append("cleanup")
+        with patch("pipecat.transports.sip.transport.wait_for_call_transfers", wait):
+            self._run_sip({}, bot)
+
+        self.assertEqual(events, ["bot", "wait", "cleanup"])
+        # The process's signals are its own here, so they end the call.
+        wait.assert_awaited_once_with()
+
+    def test_a_bot_that_never_loaded_the_sip_transport_has_nothing_to_wait_for(self):
+        bot = AsyncMock()
+        # Nor does the runner load it to find out.
+        loaded = []
+        self.cleanup_mock.side_effect = lambda *args: loaded.append(
+            SIP_TRANSPORT_MODULE in sys.modules
+        )
+        with patch.dict(sys.modules):
+            sys.modules.pop(SIP_TRANSPORT_MODULE, None)
+            self._run_sip({}, bot)
+
+        bot.assert_awaited_once()
+        self.assertEqual(loaded, [False])
 
     def test_runner_body_file_reaches_configure_and_the_bot(self):
         bot = AsyncMock()
