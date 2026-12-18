@@ -29,6 +29,7 @@ from starlette.testclient import WebSocketDisconnect
 
 from pipecat.runner import run
 from pipecat.runner.types import RunnerArguments, SIPRunnerArguments, WebSocketRunnerArguments
+from pipecat.transports.daily.utils import DailySIPClientObject
 
 try:
     import jwt as _jwt  # noqa: F401
@@ -160,6 +161,48 @@ def wait_until(condition: Callable[[], bool], timeout: float = 5.0):
         if time.monotonic() > deadline:
             raise AssertionError("timed out waiting for the condition")
         time.sleep(0.01)
+
+
+# The SIP client Daily provisions for a session without an account.
+DAILY_SIP_CLIENT = DailySIPClientObject(
+    username="pipecat-abcd1234",
+    domain="mydomain.sip-us.daily.co",
+    sip_uri="sip:pipecat-abcd1234@mydomain.sip-us.daily.co",
+    password="s3cretpass12",
+    expires_at="2026-09-18T12:00:00.000Z",
+)
+
+# How long a fake transferred call lasts unless its wait is cancelled.
+CARRIED_CALL_SECS = 10.0
+
+
+class CallTransfers:
+    """Stands in for the SIP transport's ``wait_for_call_transfers()``.
+
+    ``events`` records ``"wait"`` when the wait starts, and ``"ended"`` when
+    it is cancelled.
+
+    Args:
+        carrying: Whether a transferred call keeps the wait going until it
+            is cancelled. The call gives up after ``CARRIED_CALL_SECS`` so a
+            wait nothing cancels fails the test rather than hanging it.
+    """
+
+    def __init__(self, carrying: bool = False):
+        self.events: list[str] = []
+        self.carrying = carrying
+        self.calls: list[dict] = []
+
+    async def wait_for_call_transfers(self, **kwargs):
+        self.calls.append(kwargs)
+        self.events.append("wait")
+        if not self.carrying:
+            return
+        try:
+            await asyncio.wait_for(asyncio.Event().wait(), CARRIED_CALL_SECS)
+        except asyncio.CancelledError:
+            self.events.append("ended")
+            raise
 
 
 @dataclass
@@ -497,6 +540,75 @@ class TestSIPRoutes(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("not allowed", response.json()["detail"])
         r.bot.assert_not_called()
+
+    def test_sessions_wait_for_transferred_calls_leaving_signals_to_uvicorn(self):
+        for route, expected in SIP_SESSION_ROUTES:
+            with self.subTest(route=route):
+                transfers = CallTransfers()
+                events = self.run_sip_session(route, transfers, until=expected)
+
+                self.assertEqual(events, [*expected, "server down"])
+                self.assertEqual(transfers.calls, [{"handle_signals": False}])
+
+    def test_the_servers_shutdown_ends_the_waits_for_transferred_calls(self):
+        for route, expected in SIP_SESSION_ROUTES:
+            with self.subTest(route=route):
+                transfers = CallTransfers(carrying=True)
+                events = self.run_sip_session(route, transfers, until=["bot", "wait"])
+
+                # A provisioned client is deleted once the call has ended.
+                self.assertEqual(events, ["bot", "wait", "ended", *expected[2:], "server down"])
+                self.assertEqual(transfers.calls, [{"handle_signals": False}])
+
+    def run_sip_session(self, route: str, transfers: CallTransfers, until: list[str]) -> list[str]:
+        """Start a bot session on ``route``, then stop the server once ``until`` has happened.
+
+        ``/start`` gets no account, so it provisions a Daily SIP client.
+
+        Returns:
+            ``transfers.events``, with the bot, the deletion of a provisioned
+            client and the server's shutdown also recorded.
+        """
+        if route == "/start":
+            body = {"transport": "sip"}
+        else:
+            body = self.notification()
+        events = transfers.events
+        bot = AsyncMock(side_effect=lambda runner_args: events.append("bot"))
+        with (
+            runner("-t", "sip", module=bot_module(bot=bot), env={"DAILY_API_KEY": "key"}) as r,
+            patch("pipecat.runner.sip.DailyRESTHelper") as helper_cls,
+            patch(
+                "pipecat.transports.sip.transport.wait_for_call_transfers",
+                transfers.wait_for_call_transfers,
+            ),
+        ):
+            helper = helper_cls.return_value
+            helper.create_sip_client = AsyncMock(return_value=DAILY_SIP_CLIENT)
+            helper.delete_sip_client = AsyncMock(
+                side_effect=lambda username: events.append("cleanup")
+            )
+            lifespan = r.app.router.lifespan_context
+
+            @contextlib.asynccontextmanager
+            async def recorded_lifespan(app):
+                async with lifespan(app):
+                    yield
+                events.append("server down")
+
+            r.app.router.lifespan_context = recorded_lifespan
+            with r.client() as client:
+                self.assertEqual(client.post(route, json=body).status_code, 200)
+                wait_until(lambda: events == until)
+        return events
+
+
+# Each route that starts a SIP bot session, and what the session does after the bot:
+# /start deletes the SIP client it provisioned.
+SIP_SESSION_ROUTES = (
+    ("/daily-sip-trunk-webhook", ["bot", "wait"]),
+    ("/start", ["bot", "wait", "cleanup"]),
+)
 
 
 class TestStartupMessage(unittest.TestCase):
