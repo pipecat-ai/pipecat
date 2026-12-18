@@ -28,6 +28,7 @@ from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketCallbacks,
     FastAPIWebsocketClient,
+    FastAPIWebsocketOutputTransport,
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
@@ -427,10 +428,17 @@ async def test_terminal_frames_reach_serializer_without_sending_after_disconnect
 ):
     serializer = _CoalescingSerializer()
     serializer.serialize = AsyncMock(return_value=["shutdown"])
-    output, websocket = await _make_output(serializer)
+    websocket = FakeWebSocket()
+    params = FastAPIWebsocketParams(audio_out_enabled=True, serializer=serializer)
+    transport = FastAPIWebsocketTransport(websocket, params)  # pyright: ignore[reportArgumentType]
+    client = await _make_client(websocket, holders=0)
+    output = FastAPIWebsocketOutputTransport(transport, client, params)
+    await output.setup(frame_processor_setup(TaskManager(), audio_out_sample_rate=SAMPLE_RATE))
+    if closing:
+        await client.disconnect()
+        assert client.is_closing
     if disconnected:
         websocket.client_state = WebSocketState.DISCONNECTED
-    output._client._closing = closing
     frame = frame_type()
 
     assert not await output.write_frame(frame)
