@@ -344,6 +344,13 @@ suite:
     scenarios: [scripted/async_tool]
 
   #
+  # Client functions: the bot's client runs the function. The harness plays the
+  # client, answering the call or, to exercise the timeout, leaving it unanswered.
+  #
+  - bot: function-calling/function-calling-client.py
+    scenarios: [scripted/client_function_call]
+
+  #
   # Function calling with video: the bot calls a vision function that requests a
   # user image; the eval transport serves the scenario's `image:` for that turn.
   #
