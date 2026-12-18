@@ -460,6 +460,33 @@ class EvalFunctionCall:
         args = ", ".join(f"{k}={v!r}" for k, v in self.args.items())
         return f"{name}({args})"
 
+    def args_match(self, actual: dict | None) -> bool:
+        """Whether a call's arguments agree with every key and value this entry lists.
+
+        Values compare as JSON values, so ``true`` does not match ``1`` (Python
+        has ``True == 1``), while ``2`` still matches ``2.0``. A listed ``null``
+        also matches an argument the call left out.
+
+        Args:
+            actual: The arguments the bot sent with the call.
+
+        Returns:
+            True when the call has an equal value for every listed argument.
+        """
+        actual = actual or {}
+        return all(_json_equal(actual.get(k), v) for k, v in (self.args or {}).items())
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    """Compare two decoded JSON values, keeping booleans apart from numbers."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
 
 @dataclass
 class EvalExpectation:

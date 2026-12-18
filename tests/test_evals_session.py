@@ -1840,6 +1840,46 @@ class TestFunctionCallEval(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.kind, "no_judge")
 
 
+class TestFunctionCallArgs(unittest.IsolatedAsyncioTestCase):
+    """``args:`` matches a call's arguments as JSON values, so true is not 1."""
+
+    async def _match(self, want: dict, sent: dict):
+        s, stream = _matcher()
+        await stream.append(_call("book_table", sent))
+        exp = EvalExpectation(
+            event="function_call", calls=[EvalFunctionCall(name="book_table", args=want)]
+        )
+        return await s.match(exp, time.monotonic(), 200, 0, 0)
+
+    async def test_a_different_value_does_not_match(self):
+        for want, sent in (
+            ({"confirmed": True}, {"confirmed": 1}),
+            ({"party_size": 1}, {"party_size": True}),
+            ({"count": 0}, {"count": False}),
+            ({"sizes": [1, 2]}, {"sizes": [True, 2]}),
+            ({"guest": {"vip": True}}, {"guest": {"vip": 1}}),
+            ({"guest": {"vip": True}}, {"guest": {"vip": True, "name": "Ann"}}),
+            ({"sizes": [1, 2]}, {"sizes": [1, 2, 3]}),
+            ({"sizes": [1, 2]}, {"sizes": [2, 1]}),
+            ({"price": 1.5}, {"price": 1.25}),
+        ):
+            with self.subTest(want=want, sent=sent):
+                failure = await self._match(want, sent)
+                assert failure is not None
+                self.assertEqual(failure.kind, "function_args_mismatch")
+
+    async def test_equal_values_still_match(self):
+        for want, sent in (
+            ({"confirmed": True}, {"confirmed": True, "time": "6"}),
+            ({"party_size": 2}, {"party_size": 2.0}),
+            ({"sizes": [1, 2]}, {"sizes": [1, 2]}),
+            ({"guest": {"vip": False}}, {"guest": {"vip": False}}),
+            ({"note": None}, {}),
+        ):
+            with self.subTest(want=want, sent=sent):
+                self.assertIsNone(await self._match(want, sent))
+
+
 class TestEvaluateAggregate(unittest.IsolatedAsyncioTestCase):
     """The pass/fail/continue decision over accumulated response text."""
 
