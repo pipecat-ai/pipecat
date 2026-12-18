@@ -2355,6 +2355,77 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         assert payload is not None and payload.kind == "final"
         assert payload.tool_call_id == "1"
 
+    async def test_function_call_after_context_replace_is_delivered(self):
+        """A sync call's result still reaches the LLM when the context was replaced while it ran."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Lisbon"},
+                cancel_on_interruption=True,
+            ),
+            SleepFrame(),
+            LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Fresh start."}]),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Lisbon"},
+                result={"sky": "clear"},
+            ),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert context.messages[0] == {"role": "developer", "content": "Fresh start."}
+        assert len(context.messages) == 2
+        payload = async_tool_messages.parse_message(context.messages[-1])
+        assert payload is not None and payload.kind == "final"
+        assert payload.tool_call_id == "1"
+        assert json.loads(payload.result) == {"sky": "clear"}
+        assert not aggregator.has_function_calls_in_progress
+
+    async def test_function_call_kept_by_a_context_replace_settles_in_place(self):
+        """A replace that keeps the call's messages leaves its result to settle as usual."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        call = FunctionCallInProgressFrame(
+            function_name="get_weather",
+            tool_call_id="1",
+            arguments={"location": "Lisbon"},
+            cancel_on_interruption=True,
+        )
+        frames_to_send = [
+            call,
+            SleepFrame(),
+            LLMMessagesTransformFrame(
+                transform=lambda messages: [
+                    {"role": "developer", "content": "Fresh start."},
+                    *messages,
+                ]
+            ),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Lisbon"},
+                result={"sky": "clear"},
+                run_llm=False,
+            ),
+        ]
+        await run_test(aggregator, frames_to_send=frames_to_send, expected_down_frames=[])
+        assert context.messages[-1] == {
+            "role": "tool",
+            "content": '{"sky": "clear"}',
+            "tool_call_id": "1",
+        }
+        assert all(async_tool_messages.parse_message(m) is None for m in context.messages)
+
     async def test_intermediate_update_keeps_the_call_deferred(self):
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)
