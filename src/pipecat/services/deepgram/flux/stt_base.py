@@ -83,8 +83,8 @@ def language_to_deepgram_flux_language(language: Language) -> str:
 
     Only honored by multilingual Flux models. ``flux-general-multi-v1.5``
     supports 55 languages; ``flux-general-multi-v1.0`` accepts only de, en,
-    es, fr, hi, it, ja, nl, pt and ru, and Deepgram rejects any other hint
-    with a 400. Locale variants (e.g. ``Language.EN_GB``) fall back to the
+    es, fr, hi, it, ja, nl (including nl-BE), pt and ru, and Deepgram rejects
+    any other hint with a 400. Locale variants (e.g. ``Language.EN_GB``) fall back to the
     base code, except Chinese and Flemish, which Flux takes by region.
     """
     LANGUAGE_MAP = {

@@ -51,7 +51,13 @@ class FakeBidiClient:
 
     async def start_session(self):
         self.is_active = True
-        await self._send({"type": "Connected", "request_id": "test"})
+        await self._send(
+            {
+                "type": "Connected",
+                "request_id": "test",
+                "model_info": [{"uuid": "test", "name": "flux-general-en-v1.0"}],
+            }
+        )
 
     async def close_session(self):
         self.is_active = False
@@ -138,3 +144,29 @@ async def test_stopping_mid_turn_does_not_end_the_turn(fake_client):
     transcripts, stops = _turn_ends(down)
     assert transcripts == []
     assert stops == []
+
+
+@pytest.mark.asyncio
+async def test_the_reported_model_is_cleared_when_the_session_ends(fake_client, monkeypatch):
+    fake_client.open_turn_after = 5
+    fake_client.end_mid_turn = True
+    reported = []
+    end_turn_cut_short = DeepgramFluxSageMakerSTTService._end_turn_cut_short
+    handle_connected = DeepgramFluxSageMakerSTTService._handle_connection_established
+
+    async def record_connected(self, data):
+        await handle_connected(self, data)
+        reported.append(("connected", self.resolved_model))
+
+    async def record_session_end(self):
+        reported.append(("ended", self.resolved_model))
+        await end_turn_cut_short(self)
+
+    monkeypatch.setattr(
+        DeepgramFluxSageMakerSTTService, "_handle_connection_established", record_connected
+    )
+    monkeypatch.setattr(DeepgramFluxSageMakerSTTService, "_end_turn_cut_short", record_session_end)
+
+    await _run(seconds=0.4)
+
+    assert reported == [("connected", "flux-general-en-v1.0"), ("ended", None)]

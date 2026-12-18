@@ -371,6 +371,7 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
         finally:
             logger.debug("Response processor stopped")
+            self._resolved_model = None
             # A turn lives in one session, so it ends when the session does,
             # unless the service is stopping.
             if not self._disconnecting:

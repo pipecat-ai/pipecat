@@ -79,7 +79,12 @@ class _FakeFlux:
         index = len(self.audio_per_connection)
         self.audio_per_connection.append(0)
         if self.unconfirmed is not None and index >= self.unconfirmed:
-            await websocket.send(json.dumps({"type": "Connected", "request_id": "test"}))
+            connected = {
+                "type": "Connected",
+                "request_id": "test",
+                "model_info": [{"uuid": "test", "name": "flux-general-en-v1.0"}],
+            }
+            await websocket.send(json.dumps(connected))
         if self.stop_reading:
             websocket.transport.pause_reading()
         async for message in websocket:
@@ -198,6 +203,33 @@ async def test_a_turn_cut_short_by_a_drop_ends_with_its_transcript_so_far():
         for f in down[:first_transcript]
     )
     assert len(server.audio_per_connection) == 2
+
+
+@pytest.mark.asyncio
+async def test_the_reported_model_is_cleared_when_a_connection_drops(monkeypatch):
+    server = _FakeFlux(drop_first_after=10, drop_mid_turn=True)
+    reported = []
+    end_turn_cut_short = DeepgramFluxSTTService._end_turn_cut_short
+    handle_connected = DeepgramFluxSTTService._handle_connection_established
+
+    async def record_connected(self, data):
+        await handle_connected(self, data)
+        reported.append(("connected", self.resolved_model))
+
+    async def record_drop(self):
+        reported.append(("dropped", self.resolved_model))
+        await end_turn_cut_short(self)
+
+    monkeypatch.setattr(DeepgramFluxSTTService, "_handle_connection_established", record_connected)
+    monkeypatch.setattr(DeepgramFluxSTTService, "_end_turn_cut_short", record_drop)
+
+    await _run(server, seconds=1.0)
+
+    assert reported[:3] == [
+        ("connected", "flux-general-en-v1.0"),
+        ("dropped", None),
+        ("connected", "flux-general-en-v1.0"),
+    ]
 
 
 @pytest.mark.asyncio

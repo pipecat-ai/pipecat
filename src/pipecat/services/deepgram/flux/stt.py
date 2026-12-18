@@ -466,6 +466,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             async for message in messages:
                 await self._process_message(message)
         finally:
+            self._resolved_model = None
             # A turn lives in one connection, so it ends when the connection
             # does, unless the service is stopping.
             if not self._disconnecting:
