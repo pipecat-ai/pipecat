@@ -47,10 +47,9 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSet
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_idle_parking import (
-    _SPEECH_END,
     STTIdleParkingParams,
-    _HeldAudio,
     _IdleParkingSupervisor,
+    _SpeechEnd,
 )
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.websocket_service import WebsocketService
@@ -685,7 +684,6 @@ class STTService(AIService):
         Args:
             frame: The end frame.
         """
-        await self._stop_idle_parking()
         await super().stop(frame)
         await self._flush_stt_usage_metrics()
 
@@ -695,13 +693,13 @@ class STTService(AIService):
         Args:
             frame: The cancel frame.
         """
-        await self._stop_idle_parking()
         await super().cancel(frame)
         await self._flush_stt_usage_metrics()
 
     async def _stop_idle_parking(self):
         if self._idle_parker is not None:
             await self._idle_parker.stop()
+            self._idle_parker = None
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply an STT settings delta.
@@ -775,7 +773,7 @@ class STTService(AIService):
             return
 
         async with self._idle_parker.sending():
-            if frame.audio and self._idle_parker.hold(frame, direction):
+            if frame.audio and self._idle_parker.hold(frame):
                 return
             await self._send_held_audio()
             await self._send_audio_to_stt(frame)
@@ -817,10 +815,10 @@ class STTService(AIService):
                 # The audio after a reopen does not continue the audio before it.
                 await self._send_resampler.reset()
             for item in items:
-                if item is _SPEECH_END:
+                if isinstance(item, _SpeechEnd):
                     await self._finalize_held_speech()
-                elif isinstance(item, _HeldAudio):
-                    await self._send_audio_to_stt(item.frame)
+                else:
+                    await self._send_audio_to_stt(item)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames, handling VAD events and audio segmentation.
@@ -829,10 +827,14 @@ class STTService(AIService):
             frame: The frame to process.
             direction: The direction of frame processing.
         """
-        if isinstance(frame, EndFrame) and self._idle_parker is not None:
-            # Transcribe the audio held for a reopening connection before ending.
-            await self._idle_parker.drain()
-            await self._send_held_audio()
+        if isinstance(frame, (EndFrame, CancelFrame)) and self._idle_parker is not None:
+            if isinstance(frame, EndFrame):
+                # Transcribe the audio held for a reopening connection before ending.
+                await self._idle_parker.drain()
+                await self._send_held_audio()
+            # Stopped before the service's own teardown, which then has the
+            # connection to itself.
+            await self._stop_idle_parking()
 
         await super().process_frame(frame, direction)
 

@@ -10,6 +10,7 @@ import asyncio
 import math
 import struct
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 
 import pytest
 from pydantic import ValidationError
@@ -21,6 +22,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     STTMuteFrame,
     STTUpdateSettingsFrame,
+    SystemFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -75,6 +77,13 @@ def _parked() -> list[Frame]:
     return [STTMuteFrame(mute=True), SleepFrame(0.1), STTMuteFrame(mute=False)]
 
 
+@dataclass
+class _ProviderTurn(SystemFrame):
+    """Opens or closes the fake provider's own turn."""
+
+    open: bool
+
+
 class _FakeWebsocketSTT(WebsocketSTTService):
     """A websocket STT with a fake connection that records what reaches it.
 
@@ -110,10 +119,14 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         self.connection_languages: list = [None]
         self.sent: list[tuple[int, bytes]] = []
         self.sent_while_closed = 0
+        self.turn_open = False
 
     @property
     def supports_idle_parking(self) -> bool:
         return self.parkable
+
+    def _is_user_turn_open(self) -> bool:
+        return self.turn_open
 
     def _is_keepalive_ready(self) -> bool:
         return self.is_open
@@ -156,6 +169,9 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         return changed
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, _ProviderTurn):
+            self.turn_open = frame.open
+            return
         await super().process_frame(frame, direction)
         if isinstance(frame, VADUserStoppedSpeakingFrame) and not self._is_holding_audio():
             await self._finalize_held_speech()
@@ -471,6 +487,28 @@ async def test_reconnect_asked_of_a_parked_connection_is_not_made_of_the_next():
     _assert_no_errors(stt, up_frames)
     assert stt.connect_calls == 1
     assert stt.connection_languages[-1] is not None
+
+
+@pytest.mark.asyncio
+async def test_reconnect_waits_for_the_provider_turn_to_close():
+    stt = _FakeWebsocketSTT(idle_parking=_params(idle_secs=5.0, listening_secs=5.0))
+
+    _, up_frames = await _run(
+        stt,
+        [
+            _ProviderTurn(open=True),
+            STTUpdateSettingsFrame(delta=STTSettings(language="es")),
+            SleepFrame(0.3),
+            _audio(1),  # still on the first connection
+            _ProviderTurn(open=False),
+            SleepFrame(0.3),
+            _audio(2),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert stt.connect_calls == 1
+    assert stt.sent == [(0, _pcm_chunk(1)), (1, _pcm_chunk(2))]
 
 
 @pytest.mark.asyncio
