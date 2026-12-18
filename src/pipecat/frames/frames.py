@@ -2479,7 +2479,7 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
         is_realtime_service: Whether the broadcasting service is a realtime
             (speech-to-speech) LLM service.
 
-            .. deprecated:: 1.19.0
+            .. deprecated:: 1.20.0
                 Use ``kind`` instead: a realtime service has
                 ``LLMServiceKind.REALTIME``. To act on one thing a kind
                 implies, read the kind's property for it, such as
@@ -2505,7 +2505,7 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
                 "an LLM service has one kind"
             )
         warn_deprecated(
-            "`LLMServiceMetadataFrame(is_realtime_service=True)` is deprecated since 1.19.0 "
+            "`LLMServiceMetadataFrame(is_realtime_service=True)` is deprecated since 1.20.0 "
             "and will be removed in 2.0.0. Use `kind=LLMServiceKind.REALTIME` instead.",
             # The caller of the generated __init__ that calls __post_init__.
             stacklevel=3,
@@ -2515,7 +2515,7 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
     def __getattribute__(self, name: str) -> Any:
         if name == "is_realtime_service":
             warn_deprecated(
-                "`LLMServiceMetadataFrame.is_realtime_service` is deprecated since 1.19.0 "
+                "`LLMServiceMetadataFrame.is_realtime_service` is deprecated since 1.20.0 "
                 "and will be removed in 2.0.0. Use `LLMServiceMetadataFrame.kind` instead. "
                 "To act on one thing a kind implies, read the kind's property for it, such "
                 "as `kind.keeps_own_conversation_history`.",
