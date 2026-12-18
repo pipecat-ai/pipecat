@@ -63,6 +63,7 @@ from pipecat.frames.frames import (
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolChoiceFrame,
     LLMSetToolsFrame,
@@ -1385,7 +1386,7 @@ class LLMUserAggregator(LLMContextAggregator):
         in an ``LLMContextRealtimePreSeedFrame``, on every broadcast, so that
         a service a ServiceSwitcher switches to gets it too.
         """
-        if not (frame.is_realtime_service or frame.is_audio_input_service):
+        if frame.kind is LLMServiceKind.CASCADE:
             return
 
         if self._realtime_service_mode is None:
@@ -1400,7 +1401,7 @@ class LLMUserAggregator(LLMContextAggregator):
         if not self._realtime_metadata_handled:
             self._realtime_metadata_handled = True
             if self._realtime_service_mode is None:
-                kind = "realtime" if frame.is_realtime_service else "audio-input"
+                kind = "realtime" if frame.kind is LLMServiceKind.REALTIME else "audio-input"
                 logger.debug(
                     f"{self}: detected {kind} service `{frame.service_name}`; "
                     "auto-configured for it."
@@ -2266,9 +2267,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             # never handled; the user half owns the strategy mutations. As in
             # the user half, a cascade LLM needs no configuration, and each
             # fact is recorded on its own.
-            if self._realtime_service_mode is None and (
-                frame.is_realtime_service or frame.is_audio_input_service
-            ):
+            if self._realtime_service_mode is None and frame.kind is not LLMServiceKind.CASCADE:
                 self._llm_user_transcript_can_trail_turn = frame.user_transcript_can_trail_turn
                 self._llm_keeps_own_conversation_history = frame.keeps_own_conversation_history
                 if self._llm_user_transcript_can_trail_turn:

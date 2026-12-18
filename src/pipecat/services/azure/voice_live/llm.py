@@ -45,6 +45,7 @@ from pipecat.frames.frames import (
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -533,7 +534,7 @@ class AzureVoiceLiveLLMService(LLMService[AzureVoiceLiveLLMAdapter]):
         self._warn_if_realtime_service_emits_no_turn_frames(emits_turn_frames)
         return LLMServiceMetadataFrame(
             service_name=self.name,
-            is_realtime_service=True,
+            kind=LLMServiceKind.REALTIME,
             user_turn_strategies=ExternalUserTurnStrategies() if emits_turn_frames else None,
         )
 
