@@ -2213,10 +2213,18 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         parts = msg.server_content.model_turn.parts
         if not parts:
             return
-        part = parts[0]
 
         await self.stop_ttfb_metrics()
 
+        # Check for grounding metadata in server content
+        if msg.server_content.grounding_metadata:
+            self._accumulated_grounding_metadata = msg.server_content.grounding_metadata
+
+        for part in parts:
+            await self._handle_model_part(part)
+
+    async def _handle_model_part(self, part):
+        """Emit the frames for one part of a model turn."""
         # part.text is added when `modalities` is set to TEXT; otherwise, it's None
         text = part.text
         if text:
@@ -2239,10 +2247,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 self._search_result_buffer += text  # Also accumulate for grounding
                 frame = LLMTextFrame(text=text)
                 await self.push_frame(frame)
-
-        # Check for grounding metadata in server content
-        if msg.server_content and msg.server_content.grounding_metadata:
-            self._accumulated_grounding_metadata = msg.server_content.grounding_metadata
 
         # If we have no audio, stop here.
         # All logic below this point pertains to the AUDIO modality.
