@@ -11,9 +11,10 @@ search over the OpenAI Responses protocol, and for its Sonar chat completions
 API, which Perplexity no longer supports.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
+from urllib.parse import urlparse
 
 from openai import AsyncStream
 from openai.types.responses import (
@@ -175,7 +176,19 @@ class PerplexityAgentHttpLLMService(OpenAIResponsesHttpLLMService):
         if not _has_model_or_preset(default_settings):
             raise ValueError(_MODEL_OR_PRESET_REQUIRED)
 
-        super().__init__(api_key=api_key, base_url=base_url, settings=default_settings, **kwargs)
+        default_headers = kwargs.pop("default_headers", None)
+        if (urlparse(base_url).hostname or "").lower() == "api.perplexity.ai":
+            caller_headers: Mapping[str, str] = default_headers or {}
+            if not any(name.lower() == "x-pplx-integration" for name in caller_headers):
+                default_headers = {"X-Pplx-Integration": "pipecat", **caller_headers}
+
+        super().__init__(
+            api_key=api_key,
+            base_url=base_url,
+            settings=default_settings,
+            default_headers=default_headers,
+            **kwargs,
+        )
 
     async def _update_settings(self, delta: Settings) -> dict[str, Any]:
         """Apply a settings delta, reporting an update that leaves no model or preset.
