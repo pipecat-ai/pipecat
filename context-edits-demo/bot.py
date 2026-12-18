@@ -212,6 +212,12 @@ def expectation(edit: str, service: str) -> str:
                 'only when the bot is asked to answer. "What is my order number?" gets "I don\'t '
                 'know."'
             )
+        if service == "ultravox":
+            return (
+                'The bot says nothing. "What is my order number?" gets "I don\'t know.": '
+                "Ultravox's model reads the note as your own words, and doesn't take \"the "
+                "user's order number\" to be yours."
+            )
         expected = 'The bot says nothing. "What is my order number?" gets 4471.'
         if service == "grok":
             expected += (

@@ -96,7 +96,7 @@ whether the bot knows it tells you whether the summary reached the provider.
 |---|---|---|---|
 | 1 | Connect. | The bot says hello. | Same. |
 | 2 | Say "My dog is called Pepper." Then "My sister lives in Canada." | "Got it." twice. | Same. |
-| 3 | Press **Add a developer message, quietly**. Ask "What is my order number?" | Silence after the press, then "4471". | Same, except Nova Sonic: a warning, and "I don't know." |
+| 3 | Press **Add a developer message, quietly**. Ask "What is my order number?" | Silence after the press, then "4471". | Same, except Nova Sonic (a warning, and "I don't know.") and Ultravox (no warning, and "I don't know."). |
 | 4 | Press **Add a developer message and have the bot answer**. | The bot says your package has arrived. | Same. |
 | 5 | Press **Remove what I said about my dog**. Ask "What is my dog called?" | "I don't know." | A warning. The bot still says Pepper. |
 | 6 | Ask "Where does my sister live?" | "Canada." | "Canada." |
@@ -120,6 +120,9 @@ Grok Realtime sits between the two columns:
 
 - Inworld can call `start_over` several times in a row.
 - Ultravox speaks first on its own; the other services are asked to say hello.
+- Ultravox presents an added message to its model as your own words. The quiet developer
+  message says "the user's order number", which the model doesn't take to be yours. Its
+  conversation does hold the message: the buttons page shows it added.
 - On Ultravox the "Start the session from the context" line appears after the first
   exchange. The call is already running by then, and Ultravox takes no messages from the
   context.
