@@ -92,3 +92,18 @@ def word_before(text: str, pos: int) -> str | None:
     # A word and its space fit in the last 40 characters, so only those are searched.
     found = _WORD_BEFORE.search(text, max(0, pos - 40), pos)
     return found[1] if found else None
+
+
+SPACES = "[ \u00a0\u202f]"
+"""Regex class for the spaces that group a number's thousands ("10 000")."""
+
+NOT_AFTER_SPACE_GROUP = rf"(?!(?<=\d{SPACES})\d{{3}}(?!\d))"
+"""Lookahead: not three digits after a digit and a space, a group of thousands."""
+
+NOT_BEFORE_SPACE_GROUP = rf"(?!{SPACES}\d{{3}}(?!\d))"
+"""Lookahead: not followed by another group of thousands after a space."""
+
+
+def ungroup(number: str, group: str) -> str:
+    """The digits of a whole number, without its thousands separators or spaces."""
+    return re.sub(SPACES, "", number.replace(group, ""))

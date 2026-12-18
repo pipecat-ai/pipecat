@@ -70,6 +70,9 @@ Override a method only where the language differs from the base class's default.
 | Ordinals that agree, or shorten before a noun | `say_ordinal` |
 | A reading the language isn't sure of without a cue: "5m" before a word ("5m users"), a number after "version", an ordinal mark not before one of the nouns ordinals are written with | `is_sure`, given what was written, the word before and after, and any suffix; answer `False` only where a reading is likely wrong, citing the source of the cue |
 | Unit abbreviations of the language's own ("seg" for seconds) | `unit_abbreviations` |
+| Amounts of money grouped with spaces ("1 234,50 €"), or written with another decimal separator ("2.50 €") | `space_grouped_amounts`, `alternate_decimal` |
+| Ranges of plain numbers read only before certain nouns ("2-3 días") | `is_sure`, where `context.is_range` |
+| How an email domain's parts are said ("com") | `EmailWords(domains=...)` |
 | Suffixes after numbers or abbreviations | `suffix_marks`, and `attach_suffix` where a suffix changes with the word it follows; it is given the `Noun` it follows, so a `Noun` subclass can carry what the suffix needs (a possessive compound, say), and an abbreviation can be given as a `Noun` for the same reason |
 | A region writes or says something differently | set the attribute in `__init__`, by `region` |
 | A whole category read by the language's own library | `rewrite` |

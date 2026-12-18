@@ -15,7 +15,7 @@ differs. A language that reads a category with its own code or library overrides
 """
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 
@@ -181,6 +181,8 @@ class EmailWords:
         underscore: The word for "_" ("underscore").
         dash: The word for "-" ("dash").
         plus: The word for "+" ("plus").
+        domains: How a part of the domain is said, by the part as written in
+            lowercase ("com": "kom"). A part not listed is left as written.
     """
 
     at: str
@@ -188,6 +190,7 @@ class EmailWords:
     underscore: str
     dash: str
     plus: str
+    domains: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -200,12 +203,14 @@ class Context:
         after: The word right after it (and after its suffix), or ``None``.
         suffix: The suffix written right after it, without its mark ("n" in
             "EU:n"), or ``None``.
+        is_range: Whether it is a range ("2-3").
     """
 
     written: str
     before: str | None
     after: str | None
     suffix: str | None = None
+    is_range: bool = False
 
 
 CURRENCY_SYMBOLS: Mapping[str, Currency] = {
@@ -366,6 +371,15 @@ class SpokenLanguage:
     """Whether an amount may also be written before its symbol or code ("42,50 €",
     "500 US$")."""
 
+    space_grouped_amounts: bool = False
+    """Whether an amount of money may also group its thousands with spaces
+    ("1 234,50 €")."""
+
+    alternate_decimal: str | None = None
+    """Another decimal separator an amount of money may be written with, where it
+    can't be a thousands separator: one or two digits follow it ("2.50 €" in a
+    language that writes "2,50 €")."""
+
     # Units
 
     unit_names: Mapping[Unit, Noun] = {}
@@ -514,9 +528,11 @@ class SpokenLanguage:
         "2.10"), a written form with another common meaning ("5m" for million), or a
         rule the language's style guides give.
 
-        By default the language is sure of everything but an ordinal whose mark ends
-        in a period, which also ends sentences: that is an ordinal only before a
-        lowercase word ("3. kerta", not "... number 2. Then").
+        By default the language is sure of everything but two things. An ordinal
+        whose mark ends in a period, which also ends sentences, is an ordinal only
+        before a lowercase word ("3. kerta", not "... number 2. Then"). A range of
+        plain numbers ("2-3") is read as a range only where the language says so,
+        since a dash between numbers is often not one ("pages 2-3", "1-2-3").
 
         Args:
             category: The category the transform reads it as.
@@ -527,6 +543,8 @@ class SpokenLanguage:
         """
         if category is TransformCategory.ORDINALS and context.written.endswith("."):
             return context.after is not None and context.after[:1].islower()
+        if category is TransformCategory.NUMBERS and context.is_range:
+            return False
         return True
 
     # Numbers

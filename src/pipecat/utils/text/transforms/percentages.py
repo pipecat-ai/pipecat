@@ -15,7 +15,13 @@ from typing import overload
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
-from pipecat.utils.text.transforms._amount import grouped_digits, missing_zero, word_after
+from pipecat.utils.text.transforms._amount import (
+    NOT_AFTER_SPACE_GROUP,
+    SPACES,
+    grouped_digits,
+    missing_zero,
+    word_after,
+)
 from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
@@ -46,11 +52,13 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         # with the other language's separators ("12,5%" in English) is left whole
         # rather than read from its last digits.
         percent=re.compile(
-            rf"(?<!\d)(?<!\d[.,])({grouped_digits(group, lakh=False)})(?:{d}(\d+))?\s*%"
+            rf"(?<!\d)(?<!\d[.,]){NOT_AFTER_SPACE_GROUP}"
+            rf"({grouped_digits(group, lakh=False)})(?:{d}(\d+))?\s*%"
         ),
-        # A percentage written with its sign first ("%18"), touching the number.
+        # A percentage written with its sign first ("%18", "% 18").
         percent_first=re.compile(
-            rf"(?<![\w%])%({grouped_digits(group, lakh=False)})(?:{d}(\d+))?(?![\d{d}{g}]\d)"
+            rf"(?<![\w%])%{SPACES}?({grouped_digits(group, lakh=False)})(?:{d}(\d+))?"
+            rf"(?![\d{d}{g}]\d)"
         ),
         missing_zero=missing_zero(r"\s*%", decimal),
         # A range such as "5-10%" or "5 – 10%", the sign written after either number
@@ -58,8 +66,10 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         # ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or neither, so
         # "5% -2%" keeps its minus sign.
         range=re.compile(rf"(?<![\w.,\-–])({number})(\s*%)?(?:[-–]|\s[-–]\s)({number})(\s*%)"),
-        # A range written with the sign first ("%5-10"), touching the first number.
-        range_first=re.compile(rf"(?<![\w%])%({number})[-–]({number})(?![\d%]|[{d}{g}]\d)"),
+        # A range written with the sign first ("%5-10", "% 5-10").
+        range_first=re.compile(
+            rf"(?<![\w%])%{SPACES}?({number})[-–]({number})(?![\d%]|[{d}{g}]\d)"
+        ),
         # A minus sign in front of a percentage, not a hyphen joined to a preceding
         # word or number.
         negative=re.compile(rf"(?<![\w.,%/+])[-−](?={number}\s*%)"),
@@ -135,7 +145,9 @@ def _percent_transform(
     read_trailing_zeros: bool,
 ) -> Callable[[str, str | TextType, Language | str | None], Awaitable[str]]:
     def _sure(spoken: SpokenLanguage, match: re.Match) -> bool:
-        return is_sure_at(spoken, TransformCategory.PERCENTAGES, match.string, *match.span())
+        return is_sure_at(
+            spoken, TransformCategory.PERCENTAGES, match.string, *match.span(), is_range=True
+        )
 
     def _spell(spoken: SpokenLanguage, number: str) -> str:
         whole, _, fraction = number.replace(spoken.group, "").partition(spoken.decimal)
@@ -158,6 +170,7 @@ def _percent_transform(
             text,
             spoken,
             TransformCategory.PERCENTAGES,
+            is_range=True,
         )
 
         def dash(m: re.Match) -> str:
@@ -180,6 +193,7 @@ def _percent_transform(
             text,
             spoken,
             TransformCategory.PERCENTAGES,
+            is_range=True,
         )
         return patterns.range_first.sub(dash_first, text)
 

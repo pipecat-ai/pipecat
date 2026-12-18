@@ -19,6 +19,8 @@ from tests.text_transform_language_helpers import TRANSFORMS, case_params, categ
 
 CASES = {
     "expand_numbers": [
+        # A number grouped with spaces is left whole, not read as two.
+        (Language.ES, "Son 10 000 personas", "Son 10 000 personas"),
         (Language.ES, "Tengo 42 manzanas", "Tengo cuarenta y dos manzanas"),
         (Language.ES, "Son 1.234,5 kilos", "Son mil doscientos treinta y cuatro coma cinco kilos"),
         # Before "mil", "uno" shortens.
@@ -54,6 +56,12 @@ CASES = {
     ],
     "expand_currency": [
         (Language.ES, "Cuesta 500 US$", "Cuesta quinientos dólares"),
+        (
+            Language.ES,
+            "Cuesta 1 234,50 €",
+            "Cuesta mil doscientos treinta y cuatro euros con cincuenta céntimos",
+        ),
+        (Language.ES, "Son 10 000 €", "Son diez mil euros"),
         (Language.ES, "Recaudó 2,5 millones €", "Recaudó dos coma cinco millones de euros"),
         (Language.ES, "Recaudó 1 millón €", "Recaudó un millón de euros"),
         # The symbol is written before or after the amount.

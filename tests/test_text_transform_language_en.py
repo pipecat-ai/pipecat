@@ -27,6 +27,8 @@ CASES = {
         (Language.EN_IN, "About 1,00,000 people", "About one hundred thousand people"),
         (Language.EN, "Version 1.2.3", "Version 1.2.3"),
         (Language.EN, "Update to version 2.10", "Update to version 2.10"),
+        (Language.EN, "I have 5 100 things", "I have 5 100 things"),
+        (Language.EN, "It takes 2-3 days", "It takes two-three days"),
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (Language.EN, "Code 2030", "Code 2 0 3 0"),
@@ -40,6 +42,7 @@ CASES = {
         (Language.EN, "Up 1.10%", "Up one point one zero percent"),
     ],
     "expand_currency": [
+        (Language.EN, "Pay $10 000 now", "Pay $10 000 now"),
         (Language.EN, "It costs $42.50", "It costs forty-two dollars and fifty cents"),
         (Language.EN, "It raised $2.5bn", "It raised two point five billion dollars"),
         (Language.EN, "Only ₹5 lakhs", "Only five lakh rupees"),

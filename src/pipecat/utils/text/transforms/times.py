@@ -54,7 +54,7 @@ def _write_times(spoken: SpokenLanguage, text: str) -> str:
         word = spoken.range_word(word_after(match.string, match.end()))
         return f"{first} {word} {second}"
 
-    text = say_matches(time_range, say_range, text, spoken, TransformCategory.TIMES)
+    text = say_matches(time_range, say_range, text, spoken, TransformCategory.TIMES, is_range=True)
     return say_matches(time, say, text, spoken, TransformCategory.TIMES)
 
 

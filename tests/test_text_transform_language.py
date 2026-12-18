@@ -43,6 +43,7 @@ from pipecat.utils.text.transforms.languages import (
     Context,
     Currency,
     CurrencyName,
+    EmailWords,
     Noun,
     PluralCategory,
     Spanish,
@@ -486,7 +487,7 @@ async def test_an_unregistered_language_is_no_longer_written():
 
 class _Marked(SpokenLanguage):
     language = Language.FI
-    categories = frozenset(TransformCategory) - {TransformCategory.EMAIL}
+    categories = frozenset(TransformCategory)
     decimal, group = ",", "."
     point, minus, to = "<point>", "<minus>", "<to>"
     percent = "<percent>"
@@ -496,6 +497,9 @@ class _Marked(SpokenLanguage):
     scale_words = {"milj": "<milj>"}
     cents_joiner = ""
     symbol_after = True
+    space_grouped_amounts = True
+    alternate_decimal = "."
+    email_words = EmailWords("<at>", "<dot>", "<u>", "<dash>", "<plus>", {"com": "<com>"})
     unit_names = {
         Unit.KILOMETER: Noun("<km>", "<kms>"),
         Unit.MINUTE: Noun("<min>", "<mins>"),
@@ -534,6 +538,8 @@ class _Marked(SpokenLanguage):
         if category is TransformCategory.ORDINALS:
             return context.after in {"kerta", "vuosisata"}
         if category is TransformCategory.NUMBERS:
+            if context.is_range:
+                return context.after == "päivää"
             return context.before != "versio"
         if category is TransformCategory.TIMES and "." in context.written:
             return context.suffix is not None or context.before == "klo"
@@ -565,6 +571,20 @@ def marked():
         (expand_currency, "5 EUR'n", "<5> <euros>[n:<euro>]"),
         (expand_currency, "2,5 milj EUR", "<2> <point> <5> <milj> <euros>"),
         (expand_currency, "5 EURX", "5 EURX"),
+        (expand_currency, "1 234,50 EUR", "<1234> <euros> <50> <cs>"),
+        (expand_currency, "2.50 EUR ja 1.250 EUR", "<2> <euros> <50> <cs> ja <1250> <euros>"),
+        (
+            expand_percentages(),
+            "% 12,5 ja % 5-10",
+            "<12> <point> <5> <percent> ja <percent> <5> <to> <10>",
+        ),
+        (
+            expand_numbers(digit_cutoff=None),
+            "2-3 päivää, 2-3 kertaa",
+            "<2> <to> <3> päivää, <2>-<3> kertaa",
+        ),
+        (expand_numbers(digit_cutoff=None), "10 000 ja 5", "10 000 ja <5>"),
+        (email_to_speech, "ana@firma.com", "ana <at> firma <dot> <com>"),
         (expand_currency, "10-20 EUR between", "10 <with> <20> <euros> between"),
         (
             expand_percentages(),

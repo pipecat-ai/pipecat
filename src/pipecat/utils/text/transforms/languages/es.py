@@ -161,6 +161,8 @@ class Spanish(SpokenLanguage):
     }
     cents_joiner = "con"
     symbol_after = True
+    # Spanish style groups thousands with a space as well: "1 234,50 €".
+    space_grouped_amounts = True
 
     unit_names = {
         Unit.KILOMETER: _masculine("kilómetro", "kilómetros"),

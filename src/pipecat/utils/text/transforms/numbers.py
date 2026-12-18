@@ -12,8 +12,15 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import minus_before, missing_zero, say_minus
-from pipecat.utils.text.transforms._matches import say_matches
+from pipecat.utils.text.transforms._amount import (
+    NOT_AFTER_SPACE_GROUP,
+    NOT_BEFORE_SPACE_GROUP,
+    minus_before,
+    missing_zero,
+    say_minus,
+    word_after,
+)
+from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -27,6 +34,7 @@ _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 @dataclass(frozen=True)
 class _NumberPatterns:
     number: re.Pattern[str]
+    range: re.Pattern[str]
     missing_zero: re.Pattern[str]
 
 
@@ -40,11 +48,20 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     # convention's separators ("3.5" in Spain). A clock time ("9:05") or ratio
     # ("3:1") is not two numbers. No part of any of them matches.
     joined = re.escape("".join(dict.fromkeys("." + spoken.decimal))) + ":"
+    # A number grouped with spaces ("10 000") is left whole rather than read as two.
+    number = (
+        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
+        rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
+    )
     return _NumberPatterns(
         # An integer or a decimal, with the language's grouping ("1,000,000", and
         # in English also lakh/crore grouping, "1,00,000").
-        number=re.compile(
-            rf"(?<!\d[{joined}])\b({spoken.grouped_digits})(?:{d}(\d+))?\b(?![{joined}]\d)"
+        number=re.compile(number),
+        # Two numbers joined by a dash ("2-3 gün"), unspaced or spaced on both sides.
+        # Neither may be glued to a word or another dash ("Q3-5", "1-2-3").
+        range=re.compile(
+            rf"(?<![\w.,\-–])({spoken.grouped_digits})(?:[-–]|\s[-–]\s)"
+            rf"(?=({spoken.grouped_digits})(?![\w%\-–]|[{joined}]\d))"
         ),
         missing_zero=missing_zero(rf"\b(?![{joined}]\d)", spoken.decimal),
     )
@@ -109,6 +126,16 @@ def expand_numbers(
         # picks for it ("1.0 kilometers").
         return spoken.spell_decimal(whole, frac_str or "")
 
+    def _range(match: re.Match, spoken: SpokenLanguage) -> str:
+        # A range the language is sure of has its dash read as the range word; each
+        # number is then read on its own.
+        end = match.end(2)
+        if not is_sure_at(
+            spoken, TransformCategory.NUMBERS, match.string, match.start(), end, is_range=True
+        ):
+            return match.group(0)
+        return f"{match.group(1)} {spoken.range_word(word_after(match.string, end))} "
+
     async def _transform(
         text: str, text_type: str | TextType, language: Language | str | None = None
     ) -> str:
@@ -117,6 +144,7 @@ def expand_numbers(
     def _write(spoken: SpokenLanguage, text: str) -> str:
         patterns = _patterns(spoken)
         text = patterns.missing_zero.sub("0", text)
+        text = patterns.range.sub(lambda m: _range(m, spoken), text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
         return say_matches(
             patterns.number,

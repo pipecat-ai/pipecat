@@ -34,6 +34,7 @@ def is_sure_at(
     start: int,
     end: int,
     suffix: str | None = None,
+    is_range: bool = False,
 ) -> bool:
     """Whether the language is sure of what is written in ``text[start:end]``.
 
@@ -44,6 +45,7 @@ def is_sure_at(
         start: Where what was written starts.
         end: Where it ends, before any suffix.
         suffix: The suffix written after it, without its mark, if one is.
+        is_range: Whether it is a range.
 
     Returns:
         What :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_sure`
@@ -58,6 +60,7 @@ def is_sure_at(
         before=word_before(text, start),
         after=word_after(text, after_end),
         suffix=suffix,
+        is_range=is_range,
     )
     return spoken.is_sure(category, context)
 
@@ -68,6 +71,7 @@ def say_matches(
     text: str,
     spoken: "SpokenLanguage",
     category: "TransformCategory",
+    is_range: bool = False,
 ) -> str:
     """Replace each match of *pattern* the language is sure of with what *say* returns.
 
@@ -85,6 +89,7 @@ def say_matches(
         text: The text.
         spoken: The language of the text.
         category: The category the transform reads the matches as.
+        is_range: Whether the matches are ranges.
 
     Returns:
         The text with every match the language is sure of said.
@@ -98,7 +103,8 @@ def say_matches(
             continue
         written = suffix.match(text, match.end()) if suffix else None
         written_suffix = written.group(1) if written else None
-        if not is_sure_at(spoken, category, text, match.start(), match.end(), written_suffix):
+        start, end = match.span()
+        if not is_sure_at(spoken, category, text, start, end, written_suffix, is_range):
             continue
         words, noun = _words(say(match))
         end = match.end()

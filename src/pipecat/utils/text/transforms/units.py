@@ -255,7 +255,12 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
 
     def _replace_range(match: re.Match) -> str:
         if not is_sure_at(
-            spoken, TransformCategory.UNITS, match.string, match.start(), match.end(4)
+            spoken,
+            TransformCategory.UNITS,
+            match.string,
+            match.start(),
+            match.end(4),
+            is_range=True,
         ):
             return match.group(0)
         first_minus = f"{spoken.minus} " if match.group(1) else ""

@@ -13,9 +13,13 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import (
+    NOT_AFTER_SPACE_GROUP,
+    NOT_BEFORE_SPACE_GROUP,
+    SPACES,
     alternation,
     minus_before,
     say_minus,
+    ungroup,
     word_after,
 )
 from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
@@ -53,6 +57,16 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
     scale_word = rf"(?:{alternation(spoken.scale_words)})"
     abbreviations = alternation(spoken.scale_abbreviations)
+    # The whole part, grouped as the language groups numbers, or with spaces where
+    # it groups amounts that way ("1 234,50 €").
+    whole = spoken.grouped_digits
+    if spoken.space_grouped_amounts:
+        whole = rf"\d{{1,3}}(?:{SPACES}\d{{3}})+|{whole}"
+    # The decimal separator, or the alternate one where it can't be a thousands
+    # separator, with one or two digits after it ("2.50 €").
+    point = d
+    if spoken.alternate_decimal:
+        point = rf"(?:{d}|{re.escape(spoken.alternate_decimal)}(?=\d{{1,2}}(?!\d)))"
 
     # A currency is written as a symbol ("$5") or as a code ("Rs 5", "Rs. 5"). A code
     # must start at a word boundary so it is not read inside a word ("cars 500"); a
@@ -73,8 +87,8 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     scale = rf"\s+({scale_word}(?:\s+{scale_word})*)\b"
     abbreviation = rf"|({abbreviations})\b"
     amount = re.compile(
-        rf"({start})\s*({spoken.grouped_digits}|(?={d}\d))(?!\d)"
-        rf"(?:{d}(\d+))?(?<=\d)(?![{joined}]\d)"
+        rf"({start})\s*({whole}|(?={d}\d))(?!\d)"
+        rf"(?:{point}(\d+))?(?<=\d)(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
         rf"(?:{scale}{abbreviation})?(?!\w)",
         re.IGNORECASE,
     )
@@ -108,14 +122,14 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
 
     # An amount written before its symbol or code ("42,50 €", "42,50€", "500 US$"),
     # with any scale words between ("2,5 millones €"). It must start a number, so no
-    # part of a longer number, a dotted sequence, or a time or ratio after a colon
-    # ("14:30 €") is read. A code must end at a word boundary ("500 US$X" isn't
-    # dollars).
+    # part of a longer number, a number grouped with spaces ("10 000 €"), a dotted
+    # sequence, or a time or ratio after a colon ("14:30 €") is read. A code must
+    # end at a word boundary ("500 US$X" isn't dollars).
     after = rf"(?:{symbols}|(?-i:{codes})(?!\w))"
     number = rf"\d[\d{g}]*(?:{d}\d+)?"
     amount_after = re.compile(
-        rf"(?<![\w.,:])({spoken.grouped_digits}|(?={d}\d))(?!\d)"
-        rf"(?:{d}(\d+))?(?<=\d)(?![.,]\d)"
+        rf"(?<![\w.,:]){NOT_AFTER_SPACE_GROUP}({whole}|(?={d}\d))(?!\d)"
+        rf"(?:{point}(\d+))?(?<=\d)(?![.,]\d){NOT_BEFORE_SPACE_GROUP}"
         rf"(?:\s+(?i:({scale_word}(?:\s+{scale_word})*)))?\s?({after})"
     )
     # A range of them writes the symbol once, after the second amount ("10-20 €"):
@@ -148,7 +162,7 @@ def _say_amount(
     """Say an amount of the currency *written* ("$" or "Rs.") is, and the noun it ends with."""
     currency = spoken.currency_names[_currency_of(spoken, written)]
     # An amount without a leading zero ("$.99") has no whole part.
-    whole = int(whole_str.replace(spoken.group, "") or "0")
+    whole = int(ungroup(whole_str, spoken.group) or "0")
     if not scale:
         said = spoken.say_amount(whole, frac_str or "", currency)
     else:
@@ -173,7 +187,7 @@ def _range_start(spoken: SpokenLanguage, number: str, written: str) -> str:
     A whole number agrees with the currency where the language makes it ("una a dos
     libras"); any other number is left for the TTS service, or expand_numbers, to read.
     """
-    whole = number.replace(spoken.group, "")
+    whole = ungroup(number, spoken.group)
     if not whole.isdigit():
         return number
     noun = spoken.currency_names[_currency_of(spoken, written)].unit
@@ -182,14 +196,16 @@ def _range_start(spoken: SpokenLanguage, number: str, written: str) -> str:
 
 def _repeat_symbol(match: re.Match, spoken: SpokenLanguage) -> str:
     """Write a range with one symbol ("$10-20") in full ("$10 to $20")."""
-    if not is_sure_at(spoken, TransformCategory.CURRENCY, match.string, *match.span()):
+    if not is_sure_at(
+        spoken, TransformCategory.CURRENCY, match.string, *match.span(), is_range=True
+    ):
         return match.group(0)
     first, symbol, whole, fraction = match.group(1, 2, 3, 4)
     second, second_scale = match.group(7), match.group(8) or ""
     if not (match.group(5) or match.group(6)):
         # A range goes up: in "$99-12 month plan" the second number is not a price.
-        low = float(f"{whole.replace(spoken.group, '') or '0'}.{fraction or '0'}")
-        high = second.replace(spoken.group, "").replace(spoken.decimal, ".")
+        low = float(f"{ungroup(whole, spoken.group) or '0'}.{fraction or '0'}")
+        high = ungroup(second, spoken.group).replace(spoken.decimal, ".")
         if float(high) <= low:
             return match.group(0)
         first += second_scale
@@ -225,7 +241,9 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         # end of the match.
         second = patterns.amount.match(match.string, match.end())
         end = second.end() if second else match.end()
-        if not is_sure_at(spoken, TransformCategory.CURRENCY, match.string, match.start(), end):
+        if not is_sure_at(
+            spoken, TransformCategory.CURRENCY, match.string, match.start(), end, is_range=True
+        ):
             return match.group(0)
         return f"{match.group(1)} {spoken.range_word(word_after(match.string, end))} "
 
@@ -235,7 +253,9 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
     if patterns.amount_after and patterns.range_after and patterns.negative_after:
 
         def range_after(m: re.Match) -> str:
-            if not is_sure_at(spoken, TransformCategory.CURRENCY, m.string, m.start(), m.end(2)):
+            if not is_sure_at(
+                spoken, TransformCategory.CURRENCY, m.string, m.start(), m.end(2), is_range=True
+            ):
                 return m.group(0)
             word = spoken.range_word(word_after(m.string, m.end(2)))
             return f"{_range_start(spoken, m.group(1), m.group(3))} {word} "

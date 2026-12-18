@@ -29,7 +29,8 @@ def _email_to_spoken(match: re.Match, words: EmailWords) -> str:
         .replace("-", f" {words.dash} ")
         .replace("+", f" {words.plus} ")
     )
-    domain_spoken = domain.replace(".", f" {words.dot} ").replace("-", f" {words.dash} ")
+    parts = [words.domains.get(part.lower(), part) for part in domain.split(".")]
+    domain_spoken = f" {words.dot} ".join(parts).replace("-", f" {words.dash} ")
     return f"{local_spoken} {words.at} {domain_spoken}"
 
 
