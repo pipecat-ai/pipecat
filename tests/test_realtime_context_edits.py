@@ -36,8 +36,8 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
@@ -231,7 +231,7 @@ class ProviderRemovalTests:
         as JSON.
         """
         for frame in (
-            LLMContextRealtimePreSeedFrame(context=context),
+            LLMContextRealtimeAttachFrame(context=context),
             edit,
             LLMContextFrame(context=context),
         ):
@@ -1280,7 +1280,7 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         context = LLMContext([{"role": "user", "content": "What's the weather?"}])
 
         for frame in (
-            LLMContextRealtimePreSeedFrame(context=context),
+            LLMContextRealtimeAttachFrame(context=context),
             LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
             LLMContextFrame(context=context),
         ):
@@ -1394,7 +1394,7 @@ class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
         context = LLMContext([{"role": "user", "content": "What's the weather?"}])
 
         for frame in (
-            LLMContextRealtimePreSeedFrame(context=context),
+            LLMContextRealtimeAttachFrame(context=context),
             LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
             LLMContextFrame(context=context),
         ):
@@ -1585,7 +1585,7 @@ class TestNovaSonicContextEdits(unittest.IsolatedAsyncioTestCase):
         context = LLMContext([{"role": "user", "content": "What's the weather?"}])
 
         for frame in (
-            LLMContextRealtimePreSeedFrame(context=context),
+            LLMContextRealtimeAttachFrame(context=context),
             LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
             LLMContextFrame(context=context),
         ):
