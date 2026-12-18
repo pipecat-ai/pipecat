@@ -12,8 +12,11 @@ from datetime import datetime
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms.languages import DATES
-from pipecat.utils.text.transforms.text_transform import transform_entry
+from pipecat.utils.text.transforms.languages import (
+    SpokenLanguage,
+    TransformCategory,
+    write_in_language,
+)
 
 # ISO dates: 2023-05-10
 _ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
@@ -29,6 +32,20 @@ def _replace(say: Callable[[datetime], str], year: str, month: str, day: str) ->
         return None
 
 
+def _write_dates(spoken: SpokenLanguage, text: str) -> str:
+    def _iso(match: re.Match) -> str:
+        year, month, day = match.group(1), match.group(2), match.group(3)
+        return _replace(spoken.say_date, year, month, day) or match.group(0)
+
+    def _numeric(match: re.Match) -> str:
+        first, second, year = match.group(1), match.group(2), match.group(3)
+        day, month = (first, second) if spoken.day_first else (second, first)
+        return _replace(spoken.say_date, year, month, day) or match.group(0)
+
+    text = _ISO_DATE_RE.sub(_iso, text)
+    return _NUMERIC_DATE_RE.sub(_numeric, text)
+
+
 async def normalize_dates(
     text: str, text_type: str | TextType, language: Language | str | None = None
 ) -> str:
@@ -41,9 +58,11 @@ async def normalize_dates(
     Args:
         text: Input text possibly containing date expressions.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English and Spanish are supported; text in
-            any other language is left unchanged. ``None`` (unknown) is read as
-            English.
+        language: Language of the text. English, Spanish and any language
+            registered with
+            :func:`~pipecat.utils.text.transforms.languages.register_language` are
+            supported; text in any other language is left unchanged. ``None``
+            (unknown) is read as English.
 
     Returns:
         Text with date expressions replaced by spoken equivalents.
@@ -56,19 +75,4 @@ async def normalize_dates(
         result = await normalize_dates("La reunión es el 10/05/2023", "*", Language.ES)
         # "La reunión es el diez de mayo de dos mil veintitrés"
     """
-    found = transform_entry("normalize_dates", language, DATES)
-    if found is None:
-        return text
-    _, dates = found
-
-    def _iso(match: re.Match) -> str:
-        year, month, day = match.group(1), match.group(2), match.group(3)
-        return _replace(dates.say, year, month, day) or match.group(0)
-
-    def _numeric(match: re.Match) -> str:
-        first, second, year = match.group(1), match.group(2), match.group(3)
-        day, month = (first, second) if dates.day_first else (second, first)
-        return _replace(dates.say, year, month, day) or match.group(0)
-
-    text = _ISO_DATE_RE.sub(_iso, text)
-    return _NUMERIC_DATE_RE.sub(_numeric, text)
+    return await write_in_language(TransformCategory.DATES, text, language, _write_dates)

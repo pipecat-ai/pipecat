@@ -7,8 +7,9 @@
 """Run every language's cases for the transforms that write words.
 
 The cases live in ``tests/text_transform_cases/``, one module per language. Beyond
-them, every language a transform supports must have cases, and every transform must
-handle any text in every language and region it lists without failing.
+them, every category a registered language writes must have cases, and every
+transform must handle any text in every language and region it writes without
+failing.
 """
 
 import importlib
@@ -29,14 +30,17 @@ from pipecat.utils.text.transforms import (
     normalize_dates,
 )
 from pipecat.utils.text.transforms.languages import (
-    CURRENCY,
-    DATES,
-    EMAIL,
-    NUMBERS,
-    PERCENT,
-    UNITS,
+    Noun,
+    PluralCategory,
+    SpokenLanguage,
+    TransformCategory,
+    Unit,
+    register_language,
+    registered_languages,
+    spoken_language,
+    unregister_language,
 )
-from pipecat.utils.text.transforms.text_transform import language_entry, to_language
+from pipecat.utils.text.transforms.text_transform import to_language
 
 # Each transform a case may name.
 TRANSFORMS = {
@@ -51,15 +55,11 @@ TRANSFORMS = {
     "VoiceFormatter": VoiceFormatter(),
 }
 
-# The language table each transform reads: it supports the languages in it.
-TABLES = {
-    "expand_numbers": NUMBERS,
-    "expand_percentages": PERCENT,
-    "expand_currency": CURRENCY,
-    "expand_units": UNITS,
-    "email_to_speech": EMAIL,
-    "normalize_dates": DATES,
-}
+
+def _category(transform: str) -> TransformCategory | None:
+    """The category a transform, named as in ``TRANSFORMS``, writes, if it writes one."""
+    name = transform.split("(")[0]
+    return next((c for c in TransformCategory if c.value == name), None)
 
 
 def _base(language: Language) -> Language | None:
@@ -86,24 +86,24 @@ async def test_case(transform, language, written, spoken):
     assert await TRANSFORMS[transform](written, "*", language) == spoken
 
 
-@pytest.mark.parametrize("transform", TABLES)
-def test_every_supported_language_has_cases(transform):
+@pytest.mark.parametrize(
+    ("language_class", "category"),
+    [
+        pytest.param(language_class, category, id=f"{language_class.__name__}-{category.value}")
+        for language_class in registered_languages()
+        for category in sorted(language_class.categories, key=lambda c: c.value)
+    ],
+)
+def test_every_category_a_language_writes_has_cases(language_class, category):
     covered = {
         _base(language)
         for _, module in _case_modules()
         for name, cases in module.CASES.items()
-        if name.split("(")[0] == transform
+        if _category(name) is category
         for language, _, _ in cases
     }
-    supported = {_base(language) for language in TABLES[transform]}
 
-    assert supported <= covered, f"{transform} has no cases for {supported - covered}"
-
-
-@pytest.mark.parametrize("table", [PERCENT, CURRENCY, UNITS])
-def test_every_number_like_language_has_number_conventions(table):
-    for language in table:
-        assert language_entry(NUMBERS, language) is not None, language
+    assert _base(language_class.language) in covered
 
 
 # Text made of the pieces the transforms read, joined at random.
@@ -119,10 +119,85 @@ _PIECES = [
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transform", [name for name in TRANSFORMS if name != "VoiceFormatter"])
 async def test_transforms_handle_any_text_in_every_language(transform):
-    table = TABLES[transform.split("(")[0]]
+    category = _category(transform)
+    written = [
+        language
+        for language in Language
+        if (spoken := spoken_language(language)) and category in spoken.categories
+    ]
     rng = random.Random(0)
     texts = ["".join(rng.choices(_PIECES, k=rng.randint(1, 8))) for _ in range(300)]
 
-    for language in [None, *table]:
+    for language in [None, *written]:
         for text in texts:
             assert isinstance(await TRANSFORMS[transform](text, "*", language), str)
+
+
+# A language defined outside Pipecat
+
+
+class _Italian(SpokenLanguage):
+    language = Language.IT
+    categories = frozenset({TransformCategory.PERCENTAGES, TransformCategory.UNITS})
+    decimal, group = ",", "."
+    point, minus, to = "virgola", "meno", "a"
+    percent = "per cento"
+    unit_names = {Unit.KILOMETER: Noun("chilometro", "chilometri", few="chilometri pochi")}
+    per = "all'"
+
+    def plural_category(self, n: int, fraction: str = "") -> PluralCategory:
+        # Not Italian's rule: one that uses a third category, to check it is read.
+        if not fraction and 2 <= n <= 4:
+            return PluralCategory.FEW
+        return super().plural_category(n, fraction)
+
+    async def rewrite(self, category: TransformCategory, text: str) -> str | None:
+        if category is TransformCategory.PERCENTAGES and "%%" in text:
+            return text.replace("%%", " per mille")
+        return None
+
+
+@pytest.fixture
+def italian():
+    register_language(_Italian)
+    yield
+    unregister_language(_Italian)
+
+
+@pytest.mark.asyncio
+async def test_a_registered_language_is_written_by_the_transforms(italian):
+    assert (
+        await expand_percentages()("Il 12,5%", "*", Language.IT)
+        == "Il dodici virgola cinque per cento"
+    )
+    assert await expand_percentages()("Il 5-10%", "*", Language.IT_CH) == "Il 5 a dieci per cento"
+
+
+@pytest.mark.asyncio
+async def test_a_registered_language_names_a_noun_by_its_plural_category(italian):
+    assert await expand_units("1 km, 3 km, 7 km", "*", Language.IT) == (
+        "1 chilometro, 3 chilometri pochi, 7 chilometri"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_unit_a_language_doesnt_name_is_left_unchanged(italian):
+    assert await expand_units("5 kg, 25°C", "*", Language.IT) == "5 kg, 25°C"
+
+
+@pytest.mark.asyncio
+async def test_a_category_a_language_doesnt_write_is_left_unchanged(italian):
+    assert await expand_currency("Costa $5", "*", Language.IT) == "Costa $5"
+
+
+@pytest.mark.asyncio
+async def test_a_language_may_rewrite_a_category_with_its_own_code(italian):
+    assert await expand_percentages()("Il 5%%", "*", Language.IT) == "Il 5 per mille"
+
+
+@pytest.mark.asyncio
+async def test_an_unregistered_language_is_no_longer_written():
+    register_language(_Italian)
+    unregister_language(_Italian)
+
+    assert await expand_percentages()("Il 50%", "*", Language.IT) == "Il 50%"

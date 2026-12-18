@@ -13,9 +13,67 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import alternation, missing_zero, say_minus
-from pipecat.utils.text.transforms.languages import UNITS, number_language
-from pipecat.utils.text.transforms.languages.base import NumberLanguage, Unit, UnitLanguage
-from pipecat.utils.text.transforms.text_transform import transform_entry
+from pipecat.utils.text.transforms.languages import (
+    Noun,
+    PluralCategory,
+    SpokenLanguage,
+    TemperatureScale,
+    TransformCategory,
+    Unit,
+    write_in_language,
+)
+
+# The unit each abbreviation is written for, lowercase.
+_ABBREVIATIONS = {
+    "km": Unit.KILOMETER,
+    "kms": Unit.KILOMETER,
+    "m": Unit.METER,
+    "cm": Unit.CENTIMETER,
+    "mm": Unit.MILLIMETER,
+    "mi": Unit.MILE,
+    "ft": Unit.FOOT,
+    "in": Unit.INCH,
+    "yd": Unit.YARD,
+    "kg": Unit.KILOGRAM,
+    "kgs": Unit.KILOGRAM,
+    "g": Unit.GRAM,
+    "mg": Unit.MILLIGRAM,
+    "lb": Unit.POUND,
+    "lbs": Unit.POUND,
+    "oz": Unit.OUNCE,
+    "l": Unit.LITER,
+    "ml": Unit.MILLILITER,
+    "mph": Unit.MILES_PER_HOUR,
+    "kph": Unit.KILOMETERS_PER_HOUR,
+    "kmh": Unit.KILOMETERS_PER_HOUR,
+    "kb": Unit.KILOBYTE,
+    "mb": Unit.MEGABYTE,
+    "gb": Unit.GIGABYTE,
+    "tb": Unit.TERABYTE,
+    "hz": Unit.HERTZ,
+    "khz": Unit.KILOHERTZ,
+    "mhz": Unit.MEGAHERTZ,
+    "ghz": Unit.GIGAHERTZ,
+    "hr": Unit.HOUR,
+    "hrs": Unit.HOUR,
+    "min": Unit.MINUTE,
+    "mins": Unit.MINUTE,
+    "sec": Unit.SECOND,
+    "secs": Unit.SECOND,
+}
+
+# A time unit written after a slash makes the unit before it a rate: "km/h", "m/s",
+# "MB/s". Lowercase.
+_PER_UNITS = {
+    "h": Unit.HOUR,
+    "hr": Unit.HOUR,
+    "hour": Unit.HOUR,
+    "s": Unit.SECOND,
+    "sec": Unit.SECOND,
+    "second": Unit.SECOND,
+    "min": Unit.MINUTE,
+    "minute": Unit.MINUTE,
+}
 
 # Single-letter units that are also common English words: only expand when
 # they appear immediately after a digit with no intervening space, e.g. "5m"
@@ -57,15 +115,20 @@ class _UnitPatterns:
 
 
 @cache
-def _patterns(units: UnitLanguage, numbers: NumberLanguage) -> _UnitPatterns:
-    """Build the patterns for the quantities *units* reads, written the way *numbers* writes them."""
-    d, g = re.escape(numbers.decimal), re.escape(numbers.group)
-    all_units = alternation(units.units)
-    per_units = alternation(units.per_units)
-    ambiguous = _AMBIGUOUS_UNITS & set(units.units)
-    unambiguous_units = alternation(u for u in units.units if u not in ambiguous)
+def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
+    """Build the patterns for the quantities *numbers* names, written the way it writes them."""
+    d, g = re.escape(spoken.decimal), re.escape(spoken.group)
+    named = {a for a, unit in _ABBREVIATIONS.items() if unit in spoken.unit_names}
+    all_units = alternation(named)
+    per_units = alternation(a for a, unit in _PER_UNITS.items() if unit in spoken.unit_names)
+    ambiguous = _AMBIGUOUS_UNITS & named
+    unambiguous_units = alternation(u for u in named if u not in ambiguous)
     # Liters are also written with a capital "L".
     ambiguous_units = alternation(ambiguous | ({"L"} if "l" in ambiguous else set()))
+    # Degrees are read only by a language that names them.
+    reads_degrees = Unit.DEGREE in spoken.unit_names
+    degree = _degree_tail("[CFcf]") if reads_degrees else "(?!)"
+    degree_with_scale = _degree_tail("([CFcf])") if reads_degrees else "(?!)"
     # A number as it is written before a unit, and as part of a range.
     number = rf"\d+(?:{d}\d+)?"
     grouped = rf"\d[\d{g}]*(?:{d}\d+)?"
@@ -74,7 +137,7 @@ def _patterns(units: UnitLanguage, numbers: NumberLanguage) -> _UnitPatterns:
     # degree, a rate, an unambiguous unit, or an ambiguous unit written tight
     # against the number.
     attached = (
-        rf"(?:\s*{_degree_tail('[CFcf]')}"
+        rf"(?:\s*{degree}"
         rf"|\s*(?:{all_units})\s*/\s*(?:{per_units})\b"
         rf"|\s*(?:{unambiguous_units})\b"
         rf"|(?:{ambiguous_units})\b)"
@@ -99,8 +162,8 @@ def _patterns(units: UnitLanguage, numbers: NumberLanguage) -> _UnitPatterns:
         # Degrees: "25°C", "25°c", "72 °F", "a 90° turn". The degree sign is not a
         # word, so a TTS engine may skip it or read the scale letter on its own
         # ("twenty-five C").
-        degree=re.compile(rf"({number})\s*{_degree_tail('([CFcf])')}"),
-        missing_zero=missing_zero(attached, numbers.decimal),
+        degree=re.compile(rf"({number})\s*{degree_with_scale}"),
+        missing_zero=missing_zero(attached, spoken.decimal),
         # A range such as "5-10km" or "20 – 25°C": the dash becomes the language's
         # "to". The first number must not be glued to a word or another dash
         # ("Q3-5km", "1-2-3km"), and the dash is spaced on both sides or neither, so
@@ -119,6 +182,63 @@ def _patterns(units: UnitLanguage, numbers: NumberLanguage) -> _UnitPatterns:
     )
 
 
+def _write_units(spoken: SpokenLanguage, text: str) -> str:
+    patterns = _patterns(spoken)
+    names = spoken.unit_names
+
+    def _quantity(match: re.Match, noun: Noun) -> str:
+        # Only a bare one takes the singular; a decimal such as "1.0" reads as
+        # plural in speech. Where a number agrees with its noun, a whole number is
+        # spelled in agreement ("una milla", "doscientas millas"), unless it ends a
+        # longer number ("1.500 km") or another expression ("05/10/2023 kg").
+        number = match.group(1)
+        whole, _, fraction = number.partition(spoken.decimal)
+        name = noun.form(spoken.plural_category(int(whole), fraction))
+        if number.isdigit() and not _continues(match.string, match.start(1)):
+            number = spoken.spell_quantity(int(number), noun) or number
+        return spoken.with_noun(number, name)
+
+    def _unit_at(string: str, pos: int) -> Noun | None:
+        """The unit of the quantity written at *pos*, if one is."""
+        if patterns.degree.match(string, pos):
+            return names[Unit.DEGREE]
+        for pattern in (patterns.rate, patterns.unit, patterns.ambiguous_unit):
+            if match := pattern.match(string, pos):
+                return names[_ABBREVIATIONS[match.group(2).lower()]]
+        return None
+
+    def _replace(match: re.Match) -> str:
+        return _quantity(match, names[_ABBREVIATIONS[match.group(2).lower()]])
+
+    def _replace_degrees(match: re.Match) -> str:
+        letter = (match.group(2) or "").upper()
+        scale = spoken.temperature_scales.get(TemperatureScale(letter)) if letter else None
+        degrees = _quantity(match, names[Unit.DEGREE])
+        return f"{degrees} {scale}" if scale else degrees
+
+    def _replace_rate(match: re.Match) -> str:
+        per_unit = names[_PER_UNITS[match.group(3).lower()]].form(PluralCategory.ONE)
+        return f"{_replace(match)} {spoken.per} {per_unit}"
+
+    def _replace_range(match: re.Match) -> str:
+        first_minus = f"{spoken.minus} " if match.group(1) else ""
+        second_minus = f"{spoken.minus} " if match.group(3) else ""
+        # The first number agrees with the unit written after the second.
+        first = match.group(2).rstrip()
+        noun = _unit_at(match.string, match.end())
+        if noun and first.isdigit() and not _continues(match.string, match.start()):
+            first = spoken.spell_range_start(int(first), noun) or first
+        return f"{first_minus}{first} {spoken.to} {second_minus}"
+
+    text = patterns.missing_zero.sub("0", text)
+    text = patterns.range.sub(_replace_range, text)
+    text = say_minus(patterns.negative, text, spoken.minus)
+    text = patterns.degree.sub(_replace_degrees, text)
+    text = patterns.rate.sub(_replace_rate, text)
+    text = patterns.unit.sub(_replace, text)
+    return patterns.ambiguous_unit.sub(_replace, text)
+
+
 async def expand_units(
     text: str, text_type: str | TextType, language: Language | str | None = None
 ) -> str:
@@ -132,9 +252,11 @@ async def expand_units(
     Args:
         text: Input text possibly containing unit expressions.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English and Spanish are supported, each
-            read with its own decimal separator; text in any other language is left
-            unchanged. ``None`` (unknown) is read as English.
+        language: Language of the text. English, Spanish and any language
+            registered with
+            :func:`~pipecat.utils.text.transforms.languages.register_language` are
+            supported, each read with its own decimal separator; text in any other
+            language is left unchanged. ``None`` (unknown) is read as English.
 
     Returns:
         Text with unit abbreviations replaced by spoken equivalents.
@@ -153,58 +275,4 @@ async def expand_units(
         result = await expand_units("Corre 200 mi", "*", Language.ES)
         # "Corre doscientas millas"
     """
-    found = transform_entry("expand_units", language, UNITS)
-    if found is None:
-        return text
-    language, words = found
-    numbers = number_language(language)
-    patterns = _patterns(words, numbers)
-
-    def _quantity(match: re.Match, unit: Unit) -> str:
-        # Only a bare "1" takes the singular; a decimal such as "1.0" reads as
-        # plural in speech. Where a number agrees with its noun, a whole number is
-        # spelled in agreement ("una milla", "doscientas millas"), unless it ends a
-        # longer number ("1.500 km") or another expression ("05/10/2023 kg").
-        number = match.group(1)
-        name = unit.singular if number == "1" else unit.plural
-        if not _continues(match.string, match.start(1)):
-            number = numbers.spell_for_noun(number, unit.feminine)
-        return numbers.with_noun(number, name)
-
-    def _unit_at(string: str, pos: int) -> Unit | None:
-        """The unit of the quantity written at *pos*, if one is."""
-        if patterns.degree.match(string, pos):
-            return words.degree
-        for pattern in (patterns.rate, patterns.unit, patterns.ambiguous_unit):
-            if match := pattern.match(string, pos):
-                return words.units[match.group(2).lower()]
-        return None
-
-    def _replace(match: re.Match) -> str:
-        return _quantity(match, words.units[match.group(2).lower()])
-
-    def _replace_degrees(match: re.Match) -> str:
-        scale = words.degree_scales.get((match.group(2) or "").upper())
-        degrees = _quantity(match, words.degree)
-        return f"{degrees} {scale}" if scale else degrees
-
-    def _replace_rate(match: re.Match) -> str:
-        return f"{_replace(match)} {words.per} {words.per_units[match.group(3).lower()]}"
-
-    def _replace_range(match: re.Match) -> str:
-        first_minus = f"{numbers.minus} " if match.group(1) else ""
-        second_minus = f"{numbers.minus} " if match.group(3) else ""
-        # The first number agrees with the unit written after the second.
-        first = match.group(2).rstrip()
-        unit = _unit_at(match.string, match.end())
-        if unit and not _continues(match.string, match.start()):
-            first = numbers.spell_range_start(first, unit.feminine)
-        return f"{first_minus}{first} {numbers.to} {second_minus}"
-
-    text = patterns.missing_zero.sub("0", text)
-    text = patterns.range.sub(_replace_range, text)
-    text = say_minus(patterns.negative, text, numbers.minus)
-    text = patterns.degree.sub(_replace_degrees, text)
-    text = patterns.rate.sub(_replace_rate, text)
-    text = patterns.unit.sub(_replace, text)
-    return patterns.ambiguous_unit.sub(_replace, text)
+    return await write_in_language(TransformCategory.UNITS, text, language, _write_units)

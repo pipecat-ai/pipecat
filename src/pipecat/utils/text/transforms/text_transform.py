@@ -11,8 +11,6 @@ import weakref
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import TypeVar
 
-from loguru import logger
-
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.base_text_aggregator import TextType
 
@@ -127,38 +125,3 @@ def language_entry(table: Mapping[Language, T], language: Language) -> T | None:
         return table[language]
     base = _base_language(language)
     return table.get(base) if base is not None else None
-
-
-_warned: set[tuple[str, str]] = set()
-
-
-def transform_entry(
-    name: str, language: Language | str | None, table: Mapping[Language, T]
-) -> tuple[Language, T] | None:
-    """Find what a transform needs to write text in a language.
-
-    The entry is looked up as :func:`language_entry` does, so a region uses its own
-    entry or its base language's. Text whose language is unknown (``None``) is
-    written in English. The first time a transform is given a language with no
-    entry, a warning naming it is logged.
-
-    Args:
-        name: The transform's name, for the warning.
-        language: The language of the text, or ``None`` when unknown. A language
-            code is read as the :class:`Language` it names.
-        table: The transform's entries, by language.
-
-    Returns:
-        The language to write the text in and its entry, or ``None`` to leave the
-        text unchanged.
-    """
-    found = to_language(language) if language is not None else Language.EN
-    if found is not None:
-        entry = language_entry(table, found)
-        if entry is not None:
-            return found, entry
-    code = language.value if isinstance(language, Language) else str(language)
-    if (name, code) not in _warned:
-        _warned.add((name, code))
-        logger.warning(f"{name} doesn't support {code}; leaving the text unchanged")
-    return None

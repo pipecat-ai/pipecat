@@ -13,246 +13,94 @@ the peso is the currency.
 """
 
 import re
+from dataclasses import replace
 from datetime import datetime
 
 from num2words import num2words
 
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages.base import (
+    CURRENCY_SYMBOLS,
     Currency,
-    CurrencyLanguage,
-    DateLanguage,
+    CurrencyName,
     EmailWords,
-    NumberLanguage,
+    Gender,
+    Noun,
+    PluralCategory,
+    SpokenLanguage,
+    TemperatureScale,
+    TransformCategory,
     Unit,
-    UnitLanguage,
-)
-
-# Numbers
-
-
-def _cardinal(n: int) -> str:
-    # num2words writes "veintiuno mil" and "treinta y uno millones"; before "mil"
-    # and the large scales the number shortens ("veintiún mil", "treinta y un millones").
-    words = num2words(n, lang="es")
-    words = re.sub(r"veintiuno(?= (?:mil|millones|billones)\b)", "veintiún", words)
-    return re.sub(r"uno(?= (?:mil|millones|billones)\b)", "un", words)
-
-
-def _count(n: int, feminine: bool) -> str:
-    """Spell *n* as it is said before a noun ("un euro", "veintiuna libras")."""
-    words = _cardinal(n)
-    # Only the part after the millions agrees with the noun; the millions are
-    # masculine ("doscientos millones de libras", "un millón doscientas mil libras").
-    millions = re.match(r"(.*\b(?:millón|millones|billón|billones))(.*)$", words)
-    head, tail = millions.groups() if millions else ("", words)
-    if feminine:
-        tail = re.sub(r"uno\b", "una", tail).replace("ientos", "ientas")
-    else:
-        tail = re.sub(r"uno\b", "un", re.sub(r"veintiuno\b", "veintiún", tail))
-    return head + tail
-
-
-_LARGE_SCALES = frozenset({"millón", "millones", "billón", "billones"})
-
-_DECIMAL_COMMA = NumberLanguage(
-    cardinal=_cardinal,
-    count=_count,
-    decimal=",",
-    group=".",
-    point="coma",
-    minus="menos",
-    to="a",
-    agrees_with_noun=True,
-    of="de",
-    large_scales=_LARGE_SCALES,
-)
-
-_DECIMAL_POINT = NumberLanguage(
-    cardinal=_cardinal,
-    count=_count,
-    decimal=".",
-    group=",",
-    point="punto",
-    minus="menos",
-    to="a",
-    agrees_with_noun=True,
-    of="de",
-    large_scales=_LARGE_SCALES,
 )
 
 # Regions not listed write a decimal comma, as Spain does.
-_DECIMAL_POINT_REGIONS = (
-    Language.ES_419,
-    Language.ES_CU,
-    Language.ES_DO,
-    Language.ES_GT,
-    Language.ES_HN,
-    Language.ES_MX,
-    Language.ES_NI,
-    Language.ES_PA,
-    Language.ES_PE,
-    Language.ES_PR,
-    Language.ES_SV,
-    Language.ES_US,
-)
-
-NUMBERS = {
-    Language.ES: _DECIMAL_COMMA,
-    **dict.fromkeys(_DECIMAL_POINT_REGIONS, _DECIMAL_POINT),
-}
-
-# Percentages
-
-PERCENT = {Language.ES: "por ciento"}
-
-# Email addresses
-
-EMAIL = {
-    Language.ES: EmailWords(
-        at="arroba", dot="punto", underscore="guion bajo", dash="guion", plus="más"
-    ),
-}
-
-# Currency
-
-_DOLLAR = Currency("dólar", "dólares", "centavo", "centavos")
-_PESO = Currency("peso", "pesos", "centavo", "centavos")
-
-_CURRENCIES = {
-    "$": _DOLLAR,
-    "US$": _DOLLAR,
-    "MX$": _PESO,
-    "€": Currency("euro", "euros", "céntimo", "céntimos"),
-    "£": Currency("libra", "libras", "penique", "peniques", feminine=True),
-    "¥": Currency("yen", "yenes"),
-    "₹": Currency("rupia", "rupias", "paisa", "paisas", feminine=True),
-}
-
-_SCALE_WORDS = {
-    "mil": "mil",
-    "millón": "millón",
-    "millon": "millón",
-    "millones": "millones",
-    "billón": "billón",
-    "billon": "billón",
-    "billones": "billones",
-}
-
-_SINGULAR_SCALES = {"millones": "millón", "billones": "billón"}
-
-# The symbol is written before the amount ("$42.50") or after it ("42,50 €").
-_DOLLAR_CURRENCY = CurrencyLanguage(
-    currencies=_CURRENCIES,
-    codes=frozenset({"US$", "MX$"}),
-    scale_words=_SCALE_WORDS,
-    cents_joiner="con",
-    symbol_after=True,
-    singular_scales=_SINGULAR_SCALES,
-    scales_without_one=frozenset({"mil"}),
+_DECIMAL_POINT_REGIONS = frozenset(
+    {
+        Language.ES_419,
+        Language.ES_CU,
+        Language.ES_DO,
+        Language.ES_GT,
+        Language.ES_HN,
+        Language.ES_MX,
+        Language.ES_NI,
+        Language.ES_PA,
+        Language.ES_PE,
+        Language.ES_PR,
+        Language.ES_SV,
+        Language.ES_US,
+    }
 )
 
 # Where "$" is the peso rather than the dollar, and "US$" is the dollar.
-_PESO_CURRENCY = CurrencyLanguage(
-    currencies={**_CURRENCIES, "$": _PESO},
-    codes=_DOLLAR_CURRENCY.codes,
-    scale_words=_SCALE_WORDS,
-    cents_joiner="con",
-    symbol_after=True,
-    singular_scales=_SINGULAR_SCALES,
-    scales_without_one=frozenset({"mil"}),
+_PESO_REGIONS = frozenset(
+    {
+        Language.ES_AR,
+        Language.ES_CL,
+        Language.ES_CO,
+        Language.ES_CU,
+        Language.ES_DO,
+        Language.ES_MX,
+        Language.ES_UY,
+    }
 )
 
-_PESO_REGIONS = (
-    Language.ES_AR,
-    Language.ES_CL,
-    Language.ES_CO,
-    Language.ES_CU,
-    Language.ES_DO,
-    Language.ES_MX,
-    Language.ES_UY,
+# Spain says the first of the month "uno"; Latin America "primero".
+_LATIN_AMERICA = frozenset(
+    {
+        Language.ES_419,
+        Language.ES_AR,
+        Language.ES_BO,
+        Language.ES_CL,
+        Language.ES_CO,
+        Language.ES_CR,
+        Language.ES_CU,
+        Language.ES_DO,
+        Language.ES_EC,
+        Language.ES_GT,
+        Language.ES_HN,
+        Language.ES_MX,
+        Language.ES_NI,
+        Language.ES_PA,
+        Language.ES_PE,
+        Language.ES_PR,
+        Language.ES_PY,
+        Language.ES_SV,
+        Language.ES_US,
+        Language.ES_UY,
+        Language.ES_VE,
+    }
 )
 
-CURRENCY = {
-    Language.ES: _DOLLAR_CURRENCY,
-    **dict.fromkeys(_PESO_REGIONS, _PESO_CURRENCY),
-}
+# A number that ends in one of these takes "de" before its noun ("un millón de
+# euros"), and is masculine whatever the noun ("doscientos millones de libras").
+_LARGE_SCALES = frozenset({"millón", "millones", "billón", "billones"})
 
-# Units
+# The singular of each plural scale, said after an amount of one ("$1 millones" is
+# "un millón de dólares").
+_SINGULAR_SCALES = {"millones": "millón", "billones": "billón"}
 
-
-def _masculine(singular: str, plural: str) -> Unit:
-    return Unit(singular, plural)
-
-
-def _feminine(singular: str, plural: str) -> Unit:
-    return Unit(singular, plural, feminine=True)
-
-
-_KILOMETER = _masculine("kilómetro", "kilómetros")
-_KILOGRAM = _masculine("kilogramo", "kilogramos")
-_POUND = _feminine("libra", "libras")
-_KILOMETERS_PER_HOUR = _masculine("kilómetro por hora", "kilómetros por hora")
-_HOUR = _feminine("hora", "horas")
-_MINUTE = _masculine("minuto", "minutos")
-_SECOND = _masculine("segundo", "segundos")
-
-UNITS = {
-    Language.ES: UnitLanguage(
-        units={
-            "km": _KILOMETER,
-            "kms": _KILOMETER,
-            "m": _masculine("metro", "metros"),
-            "cm": _masculine("centímetro", "centímetros"),
-            "mm": _masculine("milímetro", "milímetros"),
-            "mi": _feminine("milla", "millas"),
-            "ft": _masculine("pie", "pies"),
-            "in": _feminine("pulgada", "pulgadas"),
-            "yd": _feminine("yarda", "yardas"),
-            "kg": _KILOGRAM,
-            "kgs": _KILOGRAM,
-            "g": _masculine("gramo", "gramos"),
-            "mg": _masculine("miligramo", "miligramos"),
-            "lb": _POUND,
-            "lbs": _POUND,
-            "oz": _feminine("onza", "onzas"),
-            "l": _masculine("litro", "litros"),
-            "ml": _masculine("mililitro", "mililitros"),
-            "mph": _feminine("milla por hora", "millas por hora"),
-            "kph": _KILOMETERS_PER_HOUR,
-            "kmh": _KILOMETERS_PER_HOUR,
-            "gb": _masculine("gigabyte", "gigabytes"),
-            "mb": _masculine("megabyte", "megabytes"),
-            "kb": _masculine("kilobyte", "kilobytes"),
-            "tb": _masculine("terabyte", "terabytes"),
-            "hz": _masculine("hercio", "hercios"),
-            "khz": _masculine("kilohercio", "kilohercios"),
-            "mhz": _masculine("megahercio", "megahercios"),
-            "ghz": _masculine("gigahercio", "gigahercios"),
-            "hr": _HOUR,
-            "hrs": _HOUR,
-            "min": _MINUTE,
-            "mins": _MINUTE,
-            "sec": _SECOND,
-            "secs": _SECOND,
-        },
-        per_units={
-            "h": "hora",
-            "hr": "hora",
-            "hour": "hora",
-            "s": "segundo",
-            "sec": "segundo",
-            "second": "segundo",
-            "min": "minuto",
-            "minute": "minuto",
-        },
-        per="por",
-        degree=_masculine("grado", "grados"),
-        degree_scales={"C": "Celsius", "F": "Fahrenheit"},
-    ),
-}
-
-# Dates
+# Said without a number when the amount is one ("$1 mil" is "mil dólares").
+_SCALES_WITHOUT_ONE = frozenset({"mil"})
 
 _MONTH_NAMES = (
     "enero",
@@ -270,47 +118,164 @@ _MONTH_NAMES = (
 )
 
 
-def _date(first_day: str) -> DateLanguage:
-    """Say a date in Spanish ("diez de mayo de dos mil veintitrés").
-
-    Args:
-        first_day: How the first of the month is said: "uno" in Spain, "primero" in
-            Latin America.
-    """
-
-    def say(dt: datetime) -> str:
-        day = first_day if dt.day == 1 else _cardinal(dt.day)
-        return f"{day} de {_MONTH_NAMES[dt.month - 1]} de {_cardinal(dt.year)}"
-
-    return DateLanguage(day_first=True, say=say)
+def _masculine(one: str, other: str) -> Noun:
+    return Noun(one, other, Gender.MASCULINE)
 
 
-_LATIN_AMERICA = (
-    Language.ES_419,
-    Language.ES_AR,
-    Language.ES_BO,
-    Language.ES_CL,
-    Language.ES_CO,
-    Language.ES_CR,
-    Language.ES_CU,
-    Language.ES_DO,
-    Language.ES_EC,
-    Language.ES_GT,
-    Language.ES_HN,
-    Language.ES_MX,
-    Language.ES_NI,
-    Language.ES_PA,
-    Language.ES_PE,
-    Language.ES_PR,
-    Language.ES_PY,
-    Language.ES_SV,
-    Language.ES_US,
-    Language.ES_UY,
-    Language.ES_VE,
-)
+def _feminine(one: str, other: str) -> Noun:
+    return Noun(one, other, Gender.FEMININE)
 
-# Spain says the first of the month "uno"; Latin America "primero".
-DATES = {
-    Language.ES: _date("uno"),
-    **dict.fromkeys(_LATIN_AMERICA, _date("primero")),
-}
+
+class Spanish(SpokenLanguage):
+    """Spanish, which writes every category, by region."""
+
+    language = Language.ES
+    categories = frozenset(TransformCategory)
+
+    minus = "menos"
+    to = "a"
+
+    percent = "por ciento"
+
+    currency_codes = {"US$": Currency.DOLLAR, "MX$": Currency.PESO}
+    currency_names = {
+        Currency.DOLLAR: CurrencyName(
+            _masculine("dólar", "dólares"), _masculine("centavo", "centavos")
+        ),
+        Currency.PESO: CurrencyName(_masculine("peso", "pesos"), _masculine("centavo", "centavos")),
+        Currency.EURO: CurrencyName(_masculine("euro", "euros"), _masculine("céntimo", "céntimos")),
+        Currency.POUND: CurrencyName(
+            _feminine("libra", "libras"), _masculine("penique", "peniques")
+        ),
+        Currency.YEN: CurrencyName(_masculine("yen", "yenes")),
+        Currency.RUPEE: CurrencyName(_feminine("rupia", "rupias"), _masculine("paisa", "paisas")),
+    }
+    scale_words = {
+        "mil": "mil",
+        "millón": "millón",
+        "millon": "millón",
+        "millones": "millones",
+        "billón": "billón",
+        "billon": "billón",
+        "billones": "billones",
+    }
+    cents_joiner = "con"
+    symbol_after = True
+
+    unit_names = {
+        Unit.KILOMETER: _masculine("kilómetro", "kilómetros"),
+        Unit.METER: _masculine("metro", "metros"),
+        Unit.CENTIMETER: _masculine("centímetro", "centímetros"),
+        Unit.MILLIMETER: _masculine("milímetro", "milímetros"),
+        Unit.MILE: _feminine("milla", "millas"),
+        Unit.FOOT: _masculine("pie", "pies"),
+        Unit.INCH: _feminine("pulgada", "pulgadas"),
+        Unit.YARD: _feminine("yarda", "yardas"),
+        Unit.KILOGRAM: _masculine("kilogramo", "kilogramos"),
+        Unit.GRAM: _masculine("gramo", "gramos"),
+        Unit.MILLIGRAM: _masculine("miligramo", "miligramos"),
+        Unit.POUND: _feminine("libra", "libras"),
+        Unit.OUNCE: _feminine("onza", "onzas"),
+        Unit.LITER: _masculine("litro", "litros"),
+        Unit.MILLILITER: _masculine("mililitro", "mililitros"),
+        Unit.MILES_PER_HOUR: _feminine("milla por hora", "millas por hora"),
+        Unit.KILOMETERS_PER_HOUR: _masculine("kilómetro por hora", "kilómetros por hora"),
+        Unit.KILOBYTE: _masculine("kilobyte", "kilobytes"),
+        Unit.MEGABYTE: _masculine("megabyte", "megabytes"),
+        Unit.GIGABYTE: _masculine("gigabyte", "gigabytes"),
+        Unit.TERABYTE: _masculine("terabyte", "terabytes"),
+        Unit.HERTZ: _masculine("hercio", "hercios"),
+        Unit.KILOHERTZ: _masculine("kilohercio", "kilohercios"),
+        Unit.MEGAHERTZ: _masculine("megahercio", "megahercios"),
+        Unit.GIGAHERTZ: _masculine("gigahercio", "gigahercios"),
+        Unit.HOUR: _feminine("hora", "horas"),
+        Unit.MINUTE: _masculine("minuto", "minutos"),
+        Unit.SECOND: _masculine("segundo", "segundos"),
+        Unit.DEGREE: _masculine("grado", "grados"),
+    }
+    per = "por"
+    temperature_scales = {
+        TemperatureScale.CELSIUS: "Celsius",
+        TemperatureScale.FAHRENHEIT: "Fahrenheit",
+    }
+
+    email_words = EmailWords(
+        at="arroba", dot="punto", underscore="guion bajo", dash="guion", plus="más"
+    )
+
+    day_first = True
+
+    def __init__(self, region: Language):
+        """Initialize Spanish for one of its regions.
+
+        Args:
+            region: ``Language.ES`` or one of its regional variants.
+        """
+        super().__init__(region)
+        if region in _DECIMAL_POINT_REGIONS:
+            self.decimal, self.group, self.point = ".", ",", "punto"
+        else:
+            self.decimal, self.group, self.point = ",", ".", "coma"
+        if region in _PESO_REGIONS:
+            self.currency_symbols = {**CURRENCY_SYMBOLS, "$": Currency.PESO}
+        self._first_day = "primero" if region in _LATIN_AMERICA else "uno"
+
+    def cardinal(self, n: int) -> str:
+        """Spell a whole number ("veintiún mil")."""
+        # num2words writes "veintiuno mil" and "treinta y uno millones"; before "mil"
+        # and the large scales the number shortens ("veintiún mil", "treinta y un millones").
+        words = num2words(n, lang="es")
+        words = re.sub(r"veintiuno(?= (?:mil|millones|billones)\b)", "veintiún", words)
+        return re.sub(r"uno(?= (?:mil|millones|billones)\b)", "un", words)
+
+    def count(self, n: int, gender: Gender | None) -> str:
+        """Spell a number as it is said before a noun ("un euro", "veintiuna libras")."""
+        words = self.cardinal(n)
+        # Only the part after the millions agrees with the noun; the millions are
+        # masculine ("doscientos millones de libras", "un millón doscientas mil libras").
+        millions = re.match(r"(.*\b(?:millón|millones|billón|billones))(.*)$", words)
+        head, tail = millions.groups() if millions else ("", words)
+        if gender is Gender.FEMININE:
+            tail = re.sub(r"uno\b", "una", tail).replace("ientos", "ientas")
+        else:
+            tail = re.sub(r"uno\b", "un", re.sub(r"veintiuno\b", "veintiún", tail))
+        return head + tail
+
+    def with_noun(self, number: str, noun: str) -> str:
+        """Put a number before its noun, with "de" after a large scale ("un millón de euros")."""
+        if number.rpartition(" ")[2] in _LARGE_SCALES:
+            return f"{number} de {noun}"
+        return f"{number} {noun}"
+
+    def spell_quantity(self, n: int, noun: Noun) -> str:
+        """Spell a number in agreement with its unit ("una milla", "doscientas millas")."""
+        return self.count(n, noun.gender)
+
+    def spell_range_start(self, n: int, noun: Noun) -> str:
+        """Spell a range's first number in agreement with the noun after the second.
+
+        A masculine number keeps its full form, since its noun doesn't follow it
+        ("uno a dos kilómetros", "una a dos millas").
+        """
+        return self.count(n, noun.gender) if noun.gender is Gender.FEMININE else self.cardinal(n)
+
+    def say_scaled_amount(
+        self, whole: int, fraction: str, scale: list[str], currency: CurrencyName
+    ) -> str:
+        """Say an amount written with scale words ("dos coma cinco millones de dólares")."""
+        if whole == 1 and not fraction:
+            # A range writes its scale once and shares it ("$1-2 millones"), so an
+            # amount of one may carry a plural scale.
+            scale = [_SINGULAR_SCALES.get(scale[0], scale[0]), *scale[1:]]
+            if scale[0] in _SCALES_WITHOUT_ONE:
+                return self.with_noun(" ".join(scale), currency.unit.form(PluralCategory.OTHER))
+        if scale[-1] in _LARGE_SCALES:
+            # A large scale comes between the number and the noun, so the number
+            # agrees with the scale ("doscientos millones de libras").
+            currency = replace(currency, unit=replace(currency.unit, gender=Gender.MASCULINE))
+        return super().say_scaled_amount(whole, fraction, scale, currency)
+
+    def say_date(self, date: datetime) -> str:
+        """Say a date ("diez de mayo de dos mil veintitrés")."""
+        day = self._first_day if date.day == 1 else self.cardinal(date.day)
+        return f"{day} de {_MONTH_NAMES[date.month - 1]} de {self.cardinal(date.year)}"

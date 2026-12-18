@@ -6,70 +6,62 @@
 
 """The languages the transforms that write words support.
 
-Each language is one module here (``en.py``, ``es.py``) that fills in the tables in
-:mod:`~pipecat.utils.text.transforms.languages.base`, one per transform. A transform
-supports the languages that fill in its table. To add a language, write its module
-and list it in ``_LANGUAGE_MODULES``.
+Each language is a :class:`SpokenLanguage` subclass, registered with
+:func:`register_language`. English (``en.py``) and Spanish (``es.py``) are
+registered here; a language defined elsewhere registers the same way, and the
+transforms then write it::
+
+    from pipecat.utils.text.transforms.languages import SpokenLanguage, register_language
+
+    class Italian(SpokenLanguage):
+        ...
+
+    register_language(Italian)
 """
 
-from types import ModuleType
-from typing import Any
-
-from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms.languages import en, es
 from pipecat.utils.text.transforms.languages.base import (
-    CurrencyLanguage,
-    DateLanguage,
+    CURRENCY_SYMBOLS,
+    Currency,
+    CurrencyName,
     EmailWords,
-    NumberLanguage,
-    UnitLanguage,
+    Gender,
+    Noun,
+    PluralCategory,
+    SpokenLanguage,
+    TemperatureScale,
+    TransformCategory,
+    Unit,
 )
-from pipecat.utils.text.transforms.text_transform import language_entry
+from pipecat.utils.text.transforms.languages.en import English
+from pipecat.utils.text.transforms.languages.es import Spanish
+from pipecat.utils.text.transforms.languages.registry import (
+    register_language,
+    registered_languages,
+    spoken_language,
+    unregister_language,
+    write_in_language,
+)
 
-_LANGUAGE_MODULES: tuple[ModuleType, ...] = (en, es)
+register_language(English)
+register_language(Spanish)
 
-
-def _merge(table: str) -> dict[Language, Any]:
-    """Merge one table from every language module that fills it in."""
-    merged: dict[Language, Any] = {}
-    for module in _LANGUAGE_MODULES:
-        merged.update(getattr(module, table, {}))
-    return merged
-
-
-NUMBERS: dict[Language, NumberLanguage] = _merge("NUMBERS")
-"""How each language writes numbers and says them, for every number-like transform."""
-
-PERCENT: dict[Language, str] = _merge("PERCENT")
-"""The word for the percent sign, for ``expand_percentages``."""
-
-EMAIL: dict[Language, EmailWords] = _merge("EMAIL")
-"""The words for an email address's symbols, for ``email_to_speech``."""
-
-CURRENCY: dict[Language, CurrencyLanguage] = _merge("CURRENCY")
-"""The currencies and their names, for ``expand_currency``."""
-
-UNITS: dict[Language, UnitLanguage] = _merge("UNITS")
-"""The units and their names, for ``expand_units``."""
-
-DATES: dict[Language, DateLanguage] = _merge("DATES")
-"""How numeric dates are written and dates said, for ``normalize_dates``."""
-
-
-def number_language(language: Language) -> NumberLanguage:
-    """How a language writes numbers, its region's if it has its own.
-
-    Args:
-        language: A language a number-like transform supports.
-
-    Returns:
-        The language's number conventions.
-
-    Raises:
-        LookupError: If no language module fills in numbers for it. Every language
-            a number-like transform supports does.
-    """
-    numbers = language_entry(NUMBERS, language)
-    if numbers is None:
-        raise LookupError(f"No number conventions for {language.value}")
-    return numbers
+__all__ = [
+    "CURRENCY_SYMBOLS",
+    "Currency",
+    "CurrencyName",
+    "EmailWords",
+    "English",
+    "Gender",
+    "Noun",
+    "PluralCategory",
+    "Spanish",
+    "SpokenLanguage",
+    "TemperatureScale",
+    "TransformCategory",
+    "Unit",
+    "register_language",
+    "registered_languages",
+    "spoken_language",
+    "unregister_language",
+    "write_in_language",
+]

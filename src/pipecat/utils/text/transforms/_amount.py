@@ -11,8 +11,11 @@ from collections.abc import Iterable
 
 
 def alternation(words: Iterable[str]) -> str:
-    """Join words into a regex alternation, longest first so prefixes don't win."""
-    return "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+    """Join words into a regex alternation, longest first so prefixes don't win.
+
+    With no words, the alternation never matches.
+    """
+    return "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)) or "(?!)"
 
 
 def grouped_digits(group: str, lakh: bool) -> str:

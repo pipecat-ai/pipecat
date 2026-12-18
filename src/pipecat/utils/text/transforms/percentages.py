@@ -16,9 +16,12 @@ from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import grouped_digits, missing_zero
-from pipecat.utils.text.transforms.languages import PERCENT, number_language
-from pipecat.utils.text.transforms.languages.base import NumberLanguage
-from pipecat.utils.text.transforms.text_transform import TextTransform, transform_entry
+from pipecat.utils.text.transforms.languages import (
+    SpokenLanguage,
+    TransformCategory,
+    write_in_language,
+)
+from pipecat.utils.text.transforms.text_transform import TextTransform
 
 
 @dataclass(frozen=True)
@@ -75,7 +78,9 @@ def expand_percentages(
     fraction is read one digit at a time, like ``expand_numbers``, so every
     written digit is spoken (``"1.10%"`` becomes ``"one point one zero percent"``).
 
-    The transform writes English and Spanish, each read with its own separators:
+    The transform writes English, Spanish and any language registered with
+    :func:`~pipecat.utils.text.transforms.languages.register_language`, each read
+    with its own separators:
     ``"12,5 %"`` in Spanish is ``"doce coma cinco por ciento"``, and in Mexican
     Spanish, which writes a decimal point, ``"12.5 %"`` is ``"doce punto cinco por
     ciento"``. Text in any other language is left unchanged, and text whose
@@ -120,26 +125,24 @@ def expand_percentages(
 def _percent_transform(
     read_trailing_zeros: bool,
 ) -> Callable[[str, str | TextType, Language | str | None], Awaitable[str]]:
-    def _percent_to_words(match: re.Match, numbers: NumberLanguage, percent: str) -> str:
-        whole = int(match.group(1).replace(numbers.group, ""))
+    def _percent_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
+        whole = int(match.group(1).replace(spoken.group, ""))
         # By default a decimal is read as a quantity, without its trailing zeros.
         fraction = match.group(2) or ""
         if not read_trailing_zeros:
             fraction = fraction.rstrip("0")
-        return f"{numbers.spell_decimal(whole, fraction)} {percent}"
+        return spoken.say_percent(whole, fraction)
+
+    def _write(spoken: SpokenLanguage, text: str) -> str:
+        patterns = _patterns(spoken.decimal, spoken.group)
+        text = patterns.missing_zero.sub("0", text)
+        text = patterns.range.sub(lambda m: f"{m.group(1).rstrip()} {spoken.to} ", text)
+        text = patterns.negative.sub(f"{spoken.minus} ", text)
+        return patterns.percent.sub(lambda m: _percent_to_words(m, spoken), text)
 
     async def _transform(
         text: str, text_type: str | TextType, language: Language | str | None = None
     ) -> str:
-        found = transform_entry("expand_percentages", language, PERCENT)
-        if found is None:
-            return text
-        language, percent = found
-        numbers = number_language(language)
-        patterns = _patterns(numbers.decimal, numbers.group)
-        text = patterns.missing_zero.sub("0", text)
-        text = patterns.range.sub(lambda m: f"{m.group(1).rstrip()} {numbers.to} ", text)
-        text = patterns.negative.sub(f"{numbers.minus} ", text)
-        return patterns.percent.sub(lambda m: _percent_to_words(m, numbers, percent), text)
+        return await write_in_language(TransformCategory.PERCENTAGES, text, language, _write)
 
     return _transform

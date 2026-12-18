@@ -13,9 +13,12 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import minus_before, missing_zero, say_minus
-from pipecat.utils.text.transforms.languages import NUMBERS
-from pipecat.utils.text.transforms.languages.base import NumberLanguage
-from pipecat.utils.text.transforms.text_transform import TextTransform, transform_entry
+from pipecat.utils.text.transforms.languages import (
+    SpokenLanguage,
+    TransformCategory,
+    write_in_language,
+)
+from pipecat.utils.text.transforms.text_transform import TextTransform
 
 _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 
@@ -27,22 +30,22 @@ class _NumberPatterns:
 
 
 @cache
-def _patterns(numbers: NumberLanguage) -> _NumberPatterns:
+def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     """Build the patterns for numbers written the way *numbers* writes them."""
-    d = re.escape(numbers.decimal)
+    d = re.escape(spoken.decimal)
     # A dot next to a number continues it in every language, and so does the
     # language's decimal separator: a dotted sequence such as a version ("1.2.3") or
     # an IP address is not a decimal, and neither is a number written with the other
     # convention's separators ("3.5" in Spain). A clock time ("9:05") or ratio
     # ("3:1") is not two numbers. No part of any of them matches.
-    joined = re.escape("".join(dict.fromkeys("." + numbers.decimal))) + ":"
+    joined = re.escape("".join(dict.fromkeys("." + spoken.decimal))) + ":"
     return _NumberPatterns(
         # An integer or a decimal, with the language's grouping ("1,000,000", and
         # in English also lakh/crore grouping, "1,00,000").
         number=re.compile(
-            rf"(?<!\d[{joined}])\b({numbers.grouped_digits})(?:{d}(\d+))?\b(?![{joined}]\d)"
+            rf"(?<!\d[{joined}])\b({spoken.grouped_digits})(?:{d}(\d+))?\b(?![{joined}]\d)"
         ),
-        missing_zero=missing_zero(rf"\b(?![{joined}]\d)", numbers.decimal),
+        missing_zero=missing_zero(rf"\b(?![{joined}]\d)", spoken.decimal),
     )
 
 
@@ -57,7 +60,9 @@ def expand_numbers(
     quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None`` to expand all
     numbers as words regardless of magnitude.
 
-    The transform writes English and Spanish, each read with its own separators:
+    The transform writes English, Spanish and any language registered with
+    :func:`~pipecat.utils.text.transforms.languages.register_language`, each read
+    with its own separators:
     ``"1.234,5"`` in Spanish is ``"mil doscientos treinta y cuatro coma cinco"``.
     Text in any other language is left unchanged, and text whose language is
     unknown is read as English. A number is spelled on its own, without knowing the
@@ -85,8 +90,8 @@ def expand_numbers(
         # "Room forty-two has one thousand, two hundred and thirty-four seats and opens in 2 0 2 6"
     """
 
-    def _num_to_words(match: re.Match, numbers: NumberLanguage) -> str:
-        whole_str = match.group(1).replace(numbers.group, "")
+    def _num_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
+        whole_str = match.group(1).replace(spoken.group, "")
         frac_str = match.group(2)
         whole = int(whole_str)
         # Thousand separators mark a quantity ("5,000 people"), never an ID or a year.
@@ -95,24 +100,23 @@ def expand_numbers(
         if digit_cutoff is not None and whole > digit_cutoff and not grouped:
             result = " ".join(whole_str)
             if frac_str:
-                result += f" {numbers.point} " + " ".join(frac_str)
+                result += f" {spoken.point} " + " ".join(frac_str)
             return result
 
         # Reading the fraction one digit at a time keeps trailing zeros audible,
         # which also keeps a decimal agreeing with the plural unit expand_units
         # picks for it ("1.0 kilometers").
-        return numbers.spell_decimal(whole, frac_str or "")
+        return spoken.spell_decimal(whole, frac_str or "")
 
     async def _transform(
         text: str, text_type: str | TextType, language: Language | str | None = None
     ) -> str:
-        found = transform_entry("expand_numbers", language, NUMBERS)
-        if found is None:
-            return text
-        _, numbers = found
-        patterns = _patterns(numbers)
+        return await write_in_language(TransformCategory.NUMBERS, text, language, _write)
+
+    def _write(spoken: SpokenLanguage, text: str) -> str:
+        patterns = _patterns(spoken)
         text = patterns.missing_zero.sub("0", text)
-        text = say_minus(_NEGATIVE_NUMBER_RE, text, numbers.minus)
-        return patterns.number.sub(lambda m: _num_to_words(m, numbers), text)
+        text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
+        return patterns.number.sub(lambda m: _num_to_words(m, spoken), text)
 
     return _transform
