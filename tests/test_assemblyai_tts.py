@@ -11,6 +11,7 @@ import base64
 import json
 import re
 import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -35,6 +36,7 @@ from pipecat.services.assemblyai.tts import AssemblyAITTSService
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+from tests.websocket_service_helpers import FakeClock, ModuleAsyncio, ServiceRun, wait_until
 
 # 80 ms of 24 kHz 16-bit mono audio per Audio frame, two frames per request.
 AUDIO_CHUNK = b"\x01\x02" * 1920
@@ -834,14 +836,26 @@ async def test_begin_limits_size_generate_messages():
 
 
 @pytest.mark.asyncio
-async def test_idle_session_is_kept_alive(monkeypatch):
-    """An idle session sends KeepAlive, since the server closes sessions that go quiet."""
-    monkeypatch.setattr(assemblyai_tts, "_KEEPALIVE_INTERVAL_S", 0.1)
+async def test_idle_session_is_kept_alive():
+    """An idle session sends KeepAlive every 30 seconds, since the server closes
+    sessions that go quiet."""
     captured: dict = {"messages": []}
-    async with serve(_server(captured), "127.0.0.1", 0) as server:
-        await run_test(_service(server), frames_to_send=[SleepFrame(sleep=0.35)])
+    # The keepalive loop of the TTS base class keeps time on the clock.
+    clock = FakeClock()
+    with patch("pipecat.services.tts_service.asyncio", ModuleAsyncio(clock)):
+        async with serve(_server(captured), "127.0.0.1", 0) as server:
+            async with ServiceRun(_service(server)).running():
+                for count in (1, 2):
+                    timer = await clock.wait_for("sleep")
+                    assert timer.delay == 30.0
+                    assert _sent(captured, "KeepAlive") == [{"type": "KeepAlive"}] * (count - 1)
+                    clock.advance(30.0)
+                    await wait_until(
+                        lambda count=count: len(_sent(captured, "KeepAlive")) == count,
+                        f"{count} KeepAlives",
+                    )
 
-    assert len(_sent(captured, "KeepAlive")) >= 2
+    assert captured["messages"] == [{"type": "KeepAlive"}] * 2
 
 
 @pytest.mark.asyncio

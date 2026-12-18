@@ -41,6 +41,7 @@ from pipecat.serializers.amazon_connect import (
     finish_message,
 )
 from pipecat.services.llm_service import FunctionCallFromLLM
+from tests.frame_processor_helpers import frame_processor_setup
 
 EVENT = f"{EXTENSION_URI}/eventType"
 
@@ -103,7 +104,7 @@ def raw(frame):
 
 async def make(init, sample_rate=16000, **params):
     serializer = ConnectA2ASerializer(ConnectA2ASerializer.InputParams(**params))
-    serializer._sample_rate = sample_rate
+    await serializer.setup(frame_processor_setup(audio_in_sample_rate=sample_rate))
     reply = await first(serializer, request("INIT_SESSION", init))
     return serializer, reply
 
