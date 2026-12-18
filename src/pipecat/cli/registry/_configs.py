@@ -65,6 +65,7 @@ SERVICE_CONFIGS = {
     "google_stt": 'GoogleSTTService(credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))',
     "gradium_stt": 'GradiumSTTService(api_key=os.environ["GRADIUM_API_KEY"])',
     "groq_stt": 'GroqSTTService(api_key=os.environ["GROQ_API_KEY"])',
+    "inworld_stt": 'InworldSTTService(api_key=os.environ["INWORLD_API_KEY"])',
     "meta_stt": 'MetaSTTService(api_key=os.environ["META_API_KEY"])',
     "mistral_stt": 'MistralSTTService(api_key=os.getenv("MISTRAL_API_KEY"))',
     "nvidia_stt": 'NvidiaSTTService(api_key=os.getenv("NVIDIA_API_KEY"))',
