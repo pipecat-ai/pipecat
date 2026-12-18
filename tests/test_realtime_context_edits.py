@@ -1406,13 +1406,28 @@ class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("What's the weather?", turns)
 
     async def test_an_update_that_asks_to_run_is_answered_when_the_aggregator_asks(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        context = LLMContext([question])
+        await self._start_session(context)
+        note = {"role": "user", "content": "And tomorrow?"}
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note], run_llm=True))
+        self.session.sent.clear()
+
+        await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.session.client_contents(), [{"turn_complete": True}])
+
+    async def test_an_update_that_changes_the_context_only_is_not_answered(self):
+        """The Live API can't remove a message, so the session has nothing new to answer."""
         context = LLMContext([{"role": "user", "content": "What's the weather?"}])
         await self._start_session(context)
         await self._process(LLMMessagesUpdateFrame(messages=[], run_llm=True))
 
         await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
 
-        self.assertEqual(self.session.client_contents(), [{"turn_complete": True}])
+        self.assertEqual(self.session.client_contents(), [])
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
 
 
 class FakeBedrockStream:
