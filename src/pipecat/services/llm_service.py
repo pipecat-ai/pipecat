@@ -752,10 +752,11 @@ class LLMService(AIService, Generic[TAdapter]):
 
         The base returns a plain frame, for a cascade LLM. Realtime
         (speech-to-speech) subclasses override this to set
-        ``is_realtime_service=True`` and, when their turns are provider-driven,
-        recommend ``ExternalUserTurnStrategies`` via ``user_turn_strategies``.
-        A subclass that hears the user's audio itself and is otherwise a
-        cascade LLM sets ``is_audio_input_service=True``.
+        ``kind=LLMServiceKind.REALTIME`` and, when their turns are
+        provider-driven, recommend ``ExternalUserTurnStrategies`` via
+        ``user_turn_strategies``. A subclass that hears the user's audio
+        itself and is otherwise a cascade LLM sets
+        ``kind=LLMServiceKind.AUDIO_INPUT``.
         """
         return LLMServiceMetadataFrame(service_name=self.name)
 

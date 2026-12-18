@@ -44,6 +44,7 @@ from pipecat.frames.frames import (
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -3970,6 +3971,17 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._pair_announces(pair), (True, False))
 
 
+class _OnTimeTranscriptRealtimeMetadataFrame(LLMServiceMetadataFrame):
+    """A realtime service whose transcript of the user is complete when the turn ends.
+
+    No kind of service implies this combination, so the frame states it itself.
+    """
+
+    @property
+    def user_transcript_can_trail_turn(self) -> bool:
+        return False
+
+
 class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
     """End-to-end tests for the trailing-write realtime mode."""
 
@@ -4048,7 +4060,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=recommended,
                 ),
                 _transcription(),
@@ -4071,7 +4083,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         started, _ = await _run_user_turns(
             pair.user(),
             [
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                ),
                 UserStartedSpeakingFrame(),
                 SleepFrame(),
                 VADUserStartedSpeakingFrame(),
@@ -4096,7 +4110,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=ExternalUserTurnStrategies(),
                 ),
                 UserStartedSpeakingFrame(),
@@ -4280,7 +4294,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_realtime_service_is_sent_the_context_each_time_it_announces_itself(self):
         announcement = LLMServiceMetadataFrame(
-            service_name="FakeRealtimeLLM", is_realtime_service=True
+            service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
         )
         for realtime_service_mode in (None, True):
             with self.subTest(realtime_service_mode=realtime_service_mode):
@@ -4304,13 +4318,15 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             "an audio-input service": (
                 None,
                 LLMServiceMetadataFrame(
-                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                    service_name="FakeAudioInputLLM", kind=LLMServiceKind.AUDIO_INPUT
                 ),
             ),
             "a cascade LLM": (None, LLMServiceMetadataFrame(service_name="FakeLLM")),
             "a realtime service with realtime mode off": (
                 False,
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                ),
             ),
         }
         for case, (realtime_service_mode, announcement) in cases.items():
@@ -4335,7 +4351,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeAudioInputLLM",
-                    is_audio_input_service=True,
+                    kind=LLMServiceKind.AUDIO_INPUT,
                     user_turn_strategies=recommended,
                 ),
                 _transcription(),
@@ -4352,6 +4368,36 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         # context edit itself.
         self.assertIn(note, context.get_messages())
 
+    async def test_own_conversation_metadata_turns_on_context_edit_forwarding_alone(self):
+        context, pair = self._build_pair()
+        recommended = ExternalUserTurnStrategies()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        down_frames, _ = await run_test(
+            Pipeline([pair.user()]),
+            frames_to_send=[
+                _OnTimeTranscriptRealtimeMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    kind=LLMServiceKind.REALTIME,
+                    user_turn_strategies=recommended,
+                ),
+                UserStartedSpeakingFrame(),
+                _transcription("Hello!"),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+                LLMMessagesAppendFrame(messages=[note]),
+            ],
+        )
+
+        # The provider keeps the conversation, so the service is sent the context and
+        # the context edit goes on to it unapplied.
+        self.assertTrue(any(isinstance(f, LLMContextRealtimePreSeedFrame) for f in down_frames))
+        self.assertTrue(any(isinstance(f, LLMMessagesAppendFrame) for f in down_frames))
+        # The transcript is complete when the turn ends, so the stop strategy waits for
+        # it and the user message is written then, ahead of any response.
+        self.assertTrue(recommended.stop[0].wait_for_transcript)
+        self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello!"}])
+
     async def test_an_audio_input_service_gets_the_user_message_when_its_response_starts(self):
         context, pair = self._build_pair()
 
@@ -4359,7 +4405,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             Pipeline([pair.user(), pair.assistant()]),
             frames_to_send=[
                 LLMServiceMetadataFrame(
-                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                    service_name="FakeAudioInputLLM", kind=LLMServiceKind.AUDIO_INPUT
                 ),
                 TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
                 SleepFrame(),
@@ -4385,7 +4431,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             Pipeline([pair.user()]),
             frames_to_send=[
                 LLMServiceMetadataFrame(
-                    service_name="FakeAudioInputLLM", is_audio_input_service=True
+                    service_name="FakeAudioInputLLM", kind=LLMServiceKind.AUDIO_INPUT
                 ),
                 LLMMessagesUpdateFrame(messages=[fresh]),
                 LLMMessagesTransformFrame(transform=lambda messages: [*messages, note]),
@@ -4475,7 +4521,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         started, _ = await _run_user_turns(
             pair.user(),
             [
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                ),
                 *self._trailing_write_frames(),
             ],
             pipeline=Pipeline([pair.user(), pair.assistant()]),
@@ -4499,7 +4547,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=recommended,
                 ),
                 UserStartedSpeakingFrame(),
@@ -4524,12 +4572,12 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=first,
                 ),
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=second,
                 ),
                 UserStartedSpeakingFrame(),
@@ -4549,7 +4597,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         _, up_frames = await run_test(
             assistant,
             frames_to_send=[
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True)
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                )
             ],
         )
         errors = [f for f in up_frames if isinstance(f, ErrorFrame)]

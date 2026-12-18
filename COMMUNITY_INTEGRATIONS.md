@@ -424,7 +424,12 @@ The base `ServiceMetadataFrame` carries:
 Subtypes add fields for their service kind:
 
 - **`STTMetadataFrame`** — `ttfs_p99_latency`, the 99th-percentile time from end-of-speech to final transcript, which turn strategies use to tune their timing.
-- **`LLMServiceMetadataFrame`** — `is_realtime_service`, flagging a realtime (speech-to-speech) LLM so the context aggregator auto-enables realtime mode.
+- **`LLMServiceMetadataFrame`** — `kind`, an `LLMServiceKind` saying which kind of LLM service this is, so the context aggregators configure themselves for it:
+  - `LLMServiceKind.CASCADE` (the default) — a text LLM, which answers from the `LLMContext` at the end of the user's turn.
+  - `LLMServiceKind.REALTIME` — a realtime (speech-to-speech) LLM, whose provider keeps its own copy of the conversation.
+  - `LLMServiceKind.AUDIO_INPUT` — an LLM that hears the user's audio itself, in place of an STT service, and is otherwise a cascade LLM.
+
+  `is_realtime_service=True` is the deprecated way to say `kind=LLMServiceKind.REALTIME`.
 
 The base `STTService` and `LLMService` already return a sensible frame, so most services need nothing here. Override `service_metadata_frame()` — calling `super()` and adjusting the frame — only when your service has something extra to declare, e.g. an STT that detects turns server-side:
 

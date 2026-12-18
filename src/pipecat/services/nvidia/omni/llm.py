@@ -56,6 +56,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     StartFrame,
     TranscriptionFrame,
@@ -289,7 +290,7 @@ class NvidiaOmniLLMService(NvidiaLLMService):
         """
         if not self._audio_input:
             return super().service_metadata_frame()
-        return LLMServiceMetadataFrame(service_name=self.name, is_audio_input_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.AUDIO_INPUT)
 
     async def start(self, frame: StartFrame):
         """Start the service.
