@@ -187,11 +187,10 @@ class RealtimeContextSync(BaseObject):
     both: the messages the service has handled and recorded no item for, and
     the messages such a patch added. Removing one changes nothing at the
     provider, and a message added after one goes after the item before it.
-    (Two groups of messages that a patch adds on either side of such a
-    message go after the same item, so the provider gets them in the opposite
-    order.) Any other message this class knows no item for, such as one that
-    code wrote straight into the ``LLMContext``, is different: its item may
-    exist, so a patch that touches it isn't made.
+    Messages that a patch adds on either side of such a message go after that
+    same item, in the context's order. Any other message this class knows no
+    item for, such as one that code wrote straight into the ``LLMContext``, is
+    different: its item may exist, so a patch that touches it isn't made.
 
     A system message at the start of the context is a deprecated way to give
     a session its instructions, which ``system_instruction`` on the LLM
@@ -791,7 +790,16 @@ class RealtimeContextSync(BaseObject):
             await self._call_event_handler("on_delete_provider_item", item_id)
             del self._provider_items[item_id]
         self._deleted_user_speech_item_ids.update(user_speech_item_ids)
-        for insertion, previous_item_id in zip(insertions, previous_item_ids):
+        # Where the messages inserted after each item end. Two insertions on
+        # either side of a message the service made no item for are both to
+        # follow the item before that message. The second one follows the
+        # first one's last item, so the provider gets them in the context's
+        # order.
+        end_of_insertions_after: dict[str | None, str | None] = {}
+        for insertion, insert_after_item_id in zip(insertions, previous_item_ids):
+            previous_item_id = end_of_insertions_after.get(
+                insert_after_item_id, insert_after_item_id
+            )
             for message in insertion.messages:
                 await self._call_event_handler("on_insert_message", message, previous_item_id)
                 # The next message of the group follows this one's item. A
@@ -800,6 +808,7 @@ class RealtimeContextSync(BaseObject):
                 if item_id is None:
                     self._messages_without_provider_item.append(message)
                 previous_item_id = item_id or previous_item_id
+            end_of_insertions_after[insert_after_item_id] = previous_item_id
         if appended_messages:
             await self._append_messages(appended_messages, frame.run_llm)
 
