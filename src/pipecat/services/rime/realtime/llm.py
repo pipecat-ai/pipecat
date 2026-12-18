@@ -39,8 +39,6 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
-    LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
@@ -554,18 +552,14 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             await super().process_frame(frame, direction)
             if isinstance(frame, LLMContextFrame):
                 await self._handle_context(frame, direction)
-            elif isinstance(frame, LLMContextRealtimePreSeedFrame):
-                self._context_sync.handle_pre_seed_context(frame)
-                await self.push_frame(frame, direction)
-            elif isinstance(frame, LLMContextRealtimeMessageWrittenFrame):
-                self._context_sync.handle_message_written(frame)
-                await self.push_frame(frame, direction)
-            elif isinstance(frame, LLMMessagesAppendFrame):
-                await self._context_sync.handle_messages_append(frame)
-                await self.push_frame(frame, direction)
             elif isinstance(frame, (LLMMessagesUpdateFrame, LLMMessagesTransformFrame)):
-                await self._handle_messages_edit(frame)
-                await self.push_frame(frame, direction)
+                await self._handle_messages_edit(frame, direction)
+            else:
+                await self._context_sync.handle_frame(frame, direction)
+
+            if isinstance(frame, LLMContextFrame):
+                # The context sync has taken it in, and it goes no further.
+                pass
             elif isinstance(frame, LLMSetToolChoiceFrame):
                 await self._enqueue(_Operation(tool_choice=frame.tool_choice))
                 await self.push_frame(frame, direction)
@@ -615,7 +609,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         await self._enqueue(
             _Operation(tools=frame.context.tools, tool_choice=frame.context.tool_choice)
         )
-        await self._context_sync.handle_context(frame.context, direction)
+        await self._context_sync.handle_frame(frame, direction)
 
     async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync) -> None:
         """Open the conversation with the context's messages, as the context sync asks.
@@ -691,7 +685,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         self._owed_audio_response = not self._skip_tts
 
     async def _handle_messages_edit(
-        self, frame: LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+        self, frame: LLMMessagesUpdateFrame | LLMMessagesTransformFrame, direction: FrameDirection
     ) -> None:
         """Have the context sync make an update's or a transform's changes in Prism's history.
 
@@ -703,10 +697,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         if frame.realtime_patch is not None:
             # Handled on an earlier pass through the service.
             return
-        if isinstance(frame, LLMMessagesUpdateFrame):
-            await self._context_sync.handle_messages_update(frame)
-        else:
-            await self._context_sync.handle_messages_transform(frame)
+        await self._context_sync.handle_frame(frame, direction)
         if self._context is None:
             # The opening writes the context sync's current context, which
             # holds the edit, and Prism replies to it.
@@ -1404,17 +1395,20 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         The frames travel on to the assistant aggregator, which records them in
         the context and decides when Prism should reply.
         """
-        if (
-            direction == FrameDirection.DOWNSTREAM
-            and isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame))
-            and frame.tool_call_id in self._calls
-            and not self._calls[frame.tool_call_id].final
-        ):
-            if isinstance(frame, FunctionCallResultFrame):
-                await self._context_sync.handle_function_call_result(frame)
-            else:
-                await self._context_sync.handle_function_call_cancel(frame)
+        if not self._keeps_from_context_sync(frame):
+            await self._context_sync.handle_pushed_frame(frame, direction)
         await super().push_frame(frame, direction)
+
+    def _keeps_from_context_sync(self, frame: Frame) -> bool:
+        """Whether a function call's frame stays out of Prism's history.
+
+        Prism hears of a result or a cancellation only for a call it still
+        has open.
+        """
+        if not isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame)):
+            return False
+        call = self._calls.get(frame.tool_call_id)
+        return call is None or call.final
 
     async def _on_context_sync_send_function_call_result(
         self,
