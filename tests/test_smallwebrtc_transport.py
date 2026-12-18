@@ -489,8 +489,8 @@ class TestStereoOutputTrack(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first.layout.name, "stereo")
         self.assertEqual(second.layout.name, "stereo")
-        self.assertEqual(first.samples_per_channel, 160)
-        self.assertEqual(second.samples_per_channel, 160)
+        self.assertEqual(first.samples, 160)
+        self.assertEqual(second.samples, 160)
         self.assertEqual((first.pts, second.pts), (0, 160))
         self.assertTrue(write.result())
 
