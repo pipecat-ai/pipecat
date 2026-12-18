@@ -3970,6 +3970,17 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._pair_announces(pair), (True, False))
 
 
+class _OnTimeTranscriptRealtimeMetadataFrame(LLMServiceMetadataFrame):
+    """A realtime service whose transcript of the user is complete when the turn ends.
+
+    No kind of service implies this combination, so the frame states it itself.
+    """
+
+    @property
+    def user_transcript_can_trail_turn(self) -> bool:
+        return False
+
+
 class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
     """End-to-end tests for the trailing-write realtime mode."""
 
@@ -4238,6 +4249,25 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertIn("LLMMessagesAppendFrame", warning)
         self.assertIn("without passing through the realtime LLM service", warning)
 
+    async def test_the_assistant_warns_whether_or_not_the_user_transcript_trails_the_turn(self):
+        """The warning follows the service keeping its own conversation, a fact of its own."""
+        context, pair = self._build_pair()
+        warnings = self._capture_context_only_warnings()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        await run_test(
+            pair.assistant(),
+            frames_to_send=[
+                _OnTimeTranscriptRealtimeMetadataFrame(
+                    service_name="FakeRealtimeLLM", is_realtime_service=True
+                ),
+                LLMMessagesAppendFrame(messages=[note]),
+            ],
+        )
+
+        self.assertEqual(context.get_messages(), [note])
+        self.assertEqual(len(warnings), 1)
+
     async def test_the_assistant_applies_an_edit_with_no_patch_quietly_with_a_cascade_llm(self):
         context, pair = self._build_pair()
         warnings = self._capture_context_only_warnings()
@@ -4385,6 +4415,36 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         # The service reads the context on each run, so the user aggregator applies a
         # context edit itself.
         self.assertIn(note, context.get_messages())
+
+    async def test_own_conversation_metadata_turns_on_context_edit_forwarding_alone(self):
+        context, pair = self._build_pair()
+        recommended = ExternalUserTurnStrategies()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        down_frames, _ = await run_test(
+            Pipeline([pair.user()]),
+            frames_to_send=[
+                _OnTimeTranscriptRealtimeMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    is_realtime_service=True,
+                    user_turn_strategies=recommended,
+                ),
+                UserStartedSpeakingFrame(),
+                _transcription("Hello!"),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+                LLMMessagesAppendFrame(messages=[note]),
+            ],
+        )
+
+        # The provider keeps the conversation, so the service is sent the context and
+        # the context edit goes on to it unapplied.
+        self.assertTrue(any(isinstance(f, LLMContextRealtimePreSeedFrame) for f in down_frames))
+        self.assertTrue(any(isinstance(f, LLMMessagesAppendFrame) for f in down_frames))
+        # The transcript is complete when the turn ends, so the stop strategy waits for
+        # it and the user message is written then, ahead of any response.
+        self.assertTrue(recommended.stop[0].wait_for_transcript)
+        self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello!"}])
 
     async def test_an_audio_input_service_gets_the_user_message_when_its_response_starts(self):
         context, pair = self._build_pair()
