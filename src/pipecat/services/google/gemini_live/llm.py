@@ -35,14 +35,12 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
-    FunctionCallCancelFrame,
     FunctionCallResultFrame,
     InputAudioRawFrame,
     InputImageRawFrame,
     InputTextRawFrame,
     InterruptionFrame,
     LLMContextFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
@@ -1117,31 +1115,26 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             frame: The frame to push.
             direction: The direction of frame pushing.
         """
-        if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, FunctionCallResultFrame):
-                await self._handle_function_call_result(frame)
-            elif isinstance(frame, FunctionCallCancelFrame):
-                await self._handle_function_call_cancel(frame)
+        if not self._keeps_from_context_sync(frame, direction):
+            await self._context_sync.handle_pushed_frame(frame, direction)
         await super().push_frame(frame, direction)
 
-    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
-        """Have the context sync send a function call's result to the API.
+    def _keeps_from_context_sync(self, frame: Frame, direction: FrameDirection) -> bool:
+        """Whether a function call's frame stays out of the session's conversation.
 
         An intermediate result is dropped on a model that takes one result
         per call (see :attr:`accepts_intermediate_function_call_results`).
         """
+        if direction != FrameDirection.DOWNSTREAM or not isinstance(frame, FunctionCallResultFrame):
+            return False
         is_final = frame.properties.is_final if frame.properties else True
-        if not is_final and not self.accepts_intermediate_function_call_results:
-            logger.warning(
-                f"{self}: {self._settings.model} takes one result per function call; "
-                f"dropping the intermediate result for {frame.function_name}"
-            )
-            return
-        await self._context_sync.handle_function_call_result(frame)
-
-    async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
-        """Have the context sync tell the API about a cancelled function call."""
-        await self._context_sync.handle_function_call_cancel(frame)
+        if is_final or self.accepts_intermediate_function_call_results:
+            return False
+        logger.warning(
+            f"{self}: {self._settings.model} takes one result per function call; "
+            f"dropping the intermediate result for {frame.function_name}"
+        )
+        return True
 
     async def _on_context_sync_send_function_call_result(
         self,
@@ -1205,13 +1198,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         await super().process_frame(frame, direction)
 
+        if isinstance(frame, LLMContextFrame):
+            await self._warn_if_async_tools_unsupported(frame.context)
+        await self._context_sync.handle_frame(frame, direction)
+
         if isinstance(frame, TranscriptionFrame):
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context, direction)
-        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
-            self._context_sync.handle_pre_seed_context(frame)
-            await self.push_frame(frame, direction)
+            # The context sync has taken it in, and it goes no further.
+            pass
         elif isinstance(frame, InputTextRawFrame):
             await self._send_user_text(frame.text)
             await self.push_frame(frame, direction)
@@ -1239,15 +1234,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         elif isinstance(frame, SpeechControlParamsFrame):
             self._handle_speech_control_params(frame)
             await self.push_frame(frame, direction)
-        elif isinstance(frame, LLMMessagesAppendFrame):
-            await self._handle_messages_append(frame)
-            await self.push_frame(frame, direction)
-        elif isinstance(frame, LLMMessagesUpdateFrame):
-            await self._handle_messages_update(frame)
-            await self.push_frame(frame, direction)
-        elif isinstance(frame, LLMMessagesTransformFrame):
-            await self._handle_messages_transform(frame)
-            await self.push_frame(frame, direction)
         elif isinstance(frame, LLMSetToolsFrame):
             # TODO: implement runtime tool updates for Gemini Live.
             pass
@@ -1258,20 +1244,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     def _service_tools(self) -> "ToolsSchema | list[Any] | None":
         """Return the tools configured via ``tools=`` at construction, if any."""
         return self._tools_from_init
-
-    async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
-        """Put appended messages into the session, for the model to take in.
-
-        Whether the model answers them is the aggregator's call: an append
-        that asks to run comes back to this service as the context frame the
-        assistant aggregator pushes upstream, which completes the turn (see
-        :meth:`_handle_context`).
-
-        The messages are taken from this frame, not read from the context.
-        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
-        explains why.
-        """
-        await self._context_sync.handle_messages_append(frame)
 
     async def _on_context_sync_append_messages(
         self,
@@ -1307,24 +1279,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         except Exception as e:
             await self._handle_send_error(e)
 
-    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
-        """Have the context sync carry an update's changes to the session and the context.
-
-        The API only adds to the end of the session's conversation. The context
-        sync hands this service the messages an update adds at the end as
-        appended ones. An update that removes a message, or adds one anywhere
-        else, changes the context only, and the context sync logs a warning
-        that says so.
-        """
-        await self._context_sync.handle_messages_update(frame)
-
-    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
-        """Have the context sync carry a transform's changes to the session and the context.
-
-        As for an update (see :meth:`_handle_messages_update`).
-        """
-        await self._context_sync.handle_messages_transform(frame)
-
     async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync):
         """Complete the turn, as the context sync asks."""
         await self._complete_turn()
@@ -1343,12 +1297,6 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 await self._session.send_realtime_input(text=" ")
         except Exception as e:
             await self._handle_send_error(e)
-
-    async def _handle_context(
-        self, context: LLMContext, direction: FrameDirection = FrameDirection.DOWNSTREAM
-    ):
-        await self._warn_if_async_tools_unsupported(context)
-        await self._context_sync.handle_context(context, direction)
 
     async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
         """Start the session from its first context, as the context sync asks."""
@@ -2264,8 +2212,8 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             await self._create_initial_response(for_reconnect=True)
         else:
             # Initial connection: session is ready before context has
-            # arrived. Nothing to do — _handle_context will call
-            # _create_initial_response when the context arrives.
+            # arrived. Nothing to do — _on_context_sync_seed_session will
+            # call _create_initial_response when the context arrives.
             pass
 
     async def _handle_msg_model_turn(self, msg: LiveServerMessage):
