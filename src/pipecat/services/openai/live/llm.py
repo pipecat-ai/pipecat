@@ -434,10 +434,11 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Recommend external turn strategies, resolved from the API's projected turns.
 
-        ``is_realtime_service`` is left off on purpose: the aggregators'
-        realtime mode defers the user-message write until the assistant
-        responds, to absorb late transcripts, and here that would place a
-        delegation's tool calls ahead of the user message that caused them.
+        The frame's ``kind`` is left as a cascade LLM's on purpose: for a
+        realtime service the aggregators defer the user-message write until
+        the assistant responds, to absorb late transcripts, and here that
+        would place a delegation's tool calls ahead of the user message that
+        caused them.
         """
         return LLMServiceMetadataFrame(
             service_name=self.name,
