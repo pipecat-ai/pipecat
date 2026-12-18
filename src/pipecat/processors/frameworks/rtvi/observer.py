@@ -383,6 +383,11 @@ class RTVIObserver(BaseObserver):
         return self._client_is_at_least([2, 3, 0])
 
     @property
+    def _client_supports_bot_speakers(self) -> bool:
+        """Return True when the connected client supports the speaker of bot output (2.5.0+)."""
+        return self._client_is_at_least([2, 5, 0])
+
+    @property
     def _client_supports_raw_text(self) -> bool:
         """Return True when the connected client supports the raw text messages (2.2.0+)."""
         return self._client_is_at_least([2, 2, 0])
@@ -970,9 +975,16 @@ class RTVIObserver(BaseObserver):
                         remaining_text=remaining,
                     ),
                     delivery=frame.delivery,
+                    speaker=self._bot_speaker(frame),
                 )
             )
             await self.send_rtvi_message(message)
+
+    def _bot_speaker(
+        self, frame: AggregatedTextFrame | AggregatedTextProgressFrame
+    ) -> TranscriptionSpeaker | None:
+        """The speaker who says the frame's text, for a client that supports it."""
+        return frame.speaker if self._client_supports_bot_speakers else None
 
     def _forget_interrupted_segments(self):
         """Forget the skipped segments an interruption cut off."""
@@ -1072,6 +1084,7 @@ class RTVIObserver(BaseObserver):
                 spoken_status=spoken_status,
                 spoken_progress=progress,
                 delivery=frame.delivery if isinstance(frame, TTSTextFrame) else None,
+                speaker=self._bot_speaker(frame),
             )
             message = RTVI.BotOutputMessage(data=data)
             await self.send_rtvi_message(message)

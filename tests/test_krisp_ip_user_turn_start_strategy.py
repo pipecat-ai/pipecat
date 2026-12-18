@@ -4,374 +4,290 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import contextlib
 import os
-import sys
-import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 
-# Mock krisp_audio before any pipecat import that loads krisp_instance / VIVA IP strategy
-mock_krisp_audio = MagicMock()
-mock_krisp_audio.SamplingRate.Sr8000Hz = 8000
-mock_krisp_audio.SamplingRate.Sr16000Hz = 16000
-mock_krisp_audio.SamplingRate.Sr24000Hz = 24000
-mock_krisp_audio.SamplingRate.Sr32000Hz = 32000
-mock_krisp_audio.SamplingRate.Sr44100Hz = 44100
-mock_krisp_audio.SamplingRate.Sr48000Hz = 48000
-mock_krisp_audio.FrameDuration.Fd10ms = "10ms"
-mock_krisp_audio.FrameDuration.Fd15ms = "15ms"
-mock_krisp_audio.FrameDuration.Fd20ms = "20ms"
-mock_krisp_audio.FrameDuration.Fd30ms = "30ms"
-mock_krisp_audio.FrameDuration.Fd32ms = "32ms"
+# First: it imports Pipecat's Krisp modules with a stand-in krisp_audio.
+from tests.krisp_helpers import install_fake_krisp, model_file  # isort: split
 
-sys.modules["krisp_audio"] = mock_krisp_audio
-
-mock_pipecat_krisp = MagicMock()
-sys.modules["pipecat_ai_krisp"] = mock_pipecat_krisp
-sys.modules["pipecat_ai_krisp.audio"] = MagicMock()
-sys.modules["pipecat_ai_krisp.audio.krisp_processor"] = MagicMock()
-
-# The version patch is scoped to just the import so it doesn't leak across the
-# test session and corrupt importlib.metadata.version for other tests
-# (e.g. transformers' import-time dependency checks).
-with patch("importlib.metadata.version", return_value="0.0.0-dev"):
-    from pipecat.audio import krisp_instance
-    from pipecat.frames.frames import (
-        BotStartedSpeakingFrame,
-        BotStoppedSpeakingFrame,
-        InputAudioRawFrame,
-        TranscriptionFrame,
-        VADUserStartedSpeakingFrame,
-        VADUserStoppedSpeakingFrame,
-    )
-    from pipecat.turns.user_start import BaseUserTurnStartStrategy
-    from pipecat.turns.user_start.krisp_viva_ip_user_turn_start_strategy import (
-        KrispVivaIPUserTurnStartStrategy,
-    )
-    from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
-    from pipecat.turns.user_turn_controller import UserTurnController
-    from pipecat.turns.user_turn_strategies import UserTurnStrategies
-    from pipecat.utils.asyncio.task_manager import TaskManager
-    from tests.frame_processor_helpers import frame_processor_setup
-
-STRATEGY_MODULE = "pipecat.turns.user_start.krisp_viva_ip_user_turn_start_strategy"
+from pipecat.audio.krisp_instance import krisp_sdk_ip_accepts_bot_speaking
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    InputAudioRawFrame,
+    TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.turns.user_start import BaseUserTurnStartStrategy
+from pipecat.turns.user_start.krisp_viva_ip_user_turn_start_strategy import (
+    KrispVivaIPUserTurnStartStrategy,
+)
+from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
+from pipecat.turns.user_turn_controller import UserTurnController
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
-def _int16_silence(num_samples: int) -> bytes:
-    return np.zeros(num_samples, dtype=np.int16).tobytes()
+def _samples(num_samples: int, start: int = 0) -> np.ndarray:
+    """Distinct int16 samples, so a test can tell which ones were processed."""
+    return (np.arange(start, start + num_samples) % 20000 - 10000).astype(np.int16)
+
+
+def _audio_frame(samples: np.ndarray | None = None, sample_rate: int = 16000):
+    """An audio frame, by default one 20 ms IP frame at 16 kHz."""
+    if samples is None:
+        samples = _samples(sample_rate // 50)
+    return InputAudioRawFrame(audio=samples.tobytes(), sample_rate=sample_rate, num_channels=1)
+
+
+def _as_float(samples: np.ndarray) -> np.ndarray:
+    return samples.astype(np.float32) / 32768.0
 
 
 class TestKrispVivaIPUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
-    """Tests for KrispVivaIPUserTurnStartStrategy with mocked krisp_audio."""
+    """Tests for KrispVivaIPUserTurnStartStrategy on a fake Krisp SDK."""
 
     def setUp(self):
-        self.temp_model_file = tempfile.NamedTemporaryFile(suffix=".kef", delete=False)
-        self.temp_model_file.write(b"dummy")
-        self.temp_model_file.close()
-        self.model_path = self.temp_model_file.name
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.model_path = stack.enter_context(model_file())
+        self.krisp, self.sdk_manager = stack.enter_context(install_fake_krisp(version=(1, 14, 0)))
 
-        self.mock_krisp_audio = mock_krisp_audio
-        self.mock_krisp_audio.reset_mock()
-        self.mock_krisp_audio.ModelInfo.reset_mock()
-        self.mock_krisp_audio.IpSessionConfig.reset_mock()
-        self.mock_krisp_audio.IpFloat.reset_mock()
+    def ip_calls(self) -> list[tuple]:
+        """Every IP process() call, across sessions."""
+        return [call for session in self.krisp.sessions_of("ip") for call in session.calls]
 
-        self.mock_model_info = MagicMock()
-        self.mock_krisp_audio.ModelInfo.return_value = self.mock_model_info
+    def set_probability(self, probability: float):
+        self.krisp.probabilities["ip"] = probability
 
-        self.mock_ip_cfg = MagicMock()
-        self.mock_krisp_audio.IpSessionConfig.return_value = self.mock_ip_cfg
+    def use_old_sdk(self):
+        """Make the SDK an older one, whose IP process() takes no bot-speaking flag."""
+        self.krisp.version = (1, 13, 3)
 
-        self.mock_ip_session = MagicMock()
-        self.mock_krisp_audio.IpFloat.create.return_value = self.mock_ip_session
-
-        self.krisp_patch = patch(f"{STRATEGY_MODULE}.krisp_audio", self.mock_krisp_audio)
-        self.krisp_patch.start()
-
-        self.ip_accepts_bot_speaking_patcher = patch(
-            f"{STRATEGY_MODULE}.krisp_sdk_ip_accepts_bot_speaking"
-        )
-        self.mock_ip_accepts_bot_speaking = self.ip_accepts_bot_speaking_patcher.start()
-        self.mock_ip_accepts_bot_speaking.return_value = True
-
-        self.sdk_patcher = patch(f"{STRATEGY_MODULE}.KrispVivaSDKManager")
-        self.mock_sdk_manager = self.sdk_patcher.start()
-        self.mock_sdk_manager.acquire = MagicMock()
-        self.mock_sdk_manager.release = MagicMock()
-
-    def tearDown(self):
-        self.krisp_patch.stop()
-        self.ip_accepts_bot_speaking_patcher.stop()
-        self.sdk_patcher.stop()
-        if os.path.exists(self.model_path):
-            os.unlink(self.model_path)
-
-    def _make_strategy(self, *, threshold: float = 0.5, frame_duration_ms: int = 20):
-        return KrispVivaIPUserTurnStartStrategy(
+    def make_strategy(
+        self, *, threshold: float = 0.5, frame_duration_ms: int = 20
+    ) -> KrispVivaIPUserTurnStartStrategy:
+        strategy = KrispVivaIPUserTurnStartStrategy(
             model_path=self.model_path,
             threshold=threshold,
             frame_duration_ms=frame_duration_ms,
             api_key="test-key",
         )
+        self.addAsyncCleanup(strategy.cleanup)
+        return strategy
 
-    def _audio_frame(
-        self, sample_rate: int = 16000, frame_duration_ms: int = 20, num_samples: int | None = None
-    ):
-        samples = (
-            num_samples if num_samples is not None else int(sample_rate * frame_duration_ms / 1000)
-        )
-        return InputAudioRawFrame(
-            audio=_int16_silence(samples),
-            sample_rate=sample_rate,
-            num_channels=1,
-        )
+    def count_turns(self, strategy: KrispVivaIPUserTurnStartStrategy) -> list:
+        """Record every user turn the strategy starts."""
+        turns = []
 
-    async def test_interruption_detected_emits_turn_and_stop(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.87)
+        @strategy.event_handler("on_user_turn_started")
+        async def on_user_turn_started(strategy, params):
+            turns.append(params)
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            fired = False
+        return turns
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal fired
-                fired = True
+    async def test_interruption_detected_emits_turn(self):
+        self.set_probability(0.87)
+        strategy = self.make_strategy(threshold=0.5)
+        turns = self.count_turns(strategy)
 
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        self.assertEqual(len(turns), 0)
+        samples = _samples(320)
+        await strategy.process_frame(_audio_frame(samples))
 
-            self.assertTrue(fired)
-            self.mock_ip_session.process.assert_called()
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(len(turns), 1)
+        [(frame, speech_active, bot_speaking)] = self.ip_calls()
+        np.testing.assert_array_equal(frame, _as_float(samples))
+        self.assertEqual((speech_active, bot_speaking), (True, True))
 
-    async def test_backchannel_suppressed_no_event_continue(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.23)
+    async def test_session_configuration(self):
+        """The session uses the model, the audio's sample rate and the frame duration."""
+        strategy = self.make_strategy(frame_duration_ms=10)
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            fired = False
+        await strategy.process_frame(_audio_frame(_samples(480), sample_rate=48000))
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal fired
-                fired = True
+        [session] = self.krisp.sessions_of("ip")
+        self.assertEqual(session.model_path, self.model_path)
+        self.assertEqual(session.sample_rate, 48000)
+        self.assertEqual(session.frame_duration, 10)
+        self.assertEqual([len(frame) for frame in session.frames], [480])
 
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
+    async def test_session_recreated_on_sample_rate_change(self):
+        """Audio at a new sample rate gets a new session; the same rate keeps it."""
+        strategy = self.make_strategy()
 
-            self.assertFalse(fired)
-        finally:
-            await strategy.cleanup()
+        await strategy.process_frame(_audio_frame(_samples(320), sample_rate=16000))
+        await strategy.process_frame(_audio_frame(_samples(320), sample_rate=16000))
+        await strategy.process_frame(_audio_frame(_samples(960), sample_rate=48000))
+
+        first, second = self.krisp.sessions_of("ip")
+        self.assertEqual((first.sample_rate, second.sample_rate), (16000, 48000))
+        self.assertEqual((len(first.calls), len(second.calls)), (2, 1))
+        self.assertTrue(first.released)
+
+    async def test_backchannel_suppressed(self):
+        self.set_probability(0.23)
+        strategy = self.make_strategy(threshold=0.5)
+        turns = self.count_turns(strategy)
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+
+        self.assertEqual(turns, [])
+        self.assertEqual(len(self.ip_calls()), 1)
 
     async def test_reset_on_vad_stopped_clears_state(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        self.set_probability(0.1)
+        strategy = self.make_strategy(threshold=0.5)
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-            self.mock_ip_session.process.reset_mock()
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        # A high probability no longer starts a turn: the user stopped speaking.
+        self.set_probability(0.99)
+        await strategy.process_frame(_audio_frame())
 
-            await strategy.process_frame(VADUserStoppedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-
-            # process() is still called (continuous state), but with speech_active=False
-            self.mock_ip_session.process.assert_called()
-            args = self.mock_ip_session.process.call_args[0]
-            self.assertFalse(args[1])  # speech_active should be False
-        finally:
-            await strategy.cleanup()
+        # process() is still called (continuous state), but with speech inactive.
+        self.assertEqual([call[1] for call in self.ip_calls()], [True, False])
+        self.assertEqual(turns, [])
 
     async def test_reset_on_bot_stopped_clears_state(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        self.set_probability(0.1)
+        strategy = self.make_strategy(threshold=0.5)
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-            self.mock_ip_session.process.reset_mock()
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+        await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(len(turns), 1)
+        # The user turn controller resets the strategy once the turn starts.
+        await strategy.handle_user_turn_started()
+        self.set_probability(0.99)
+        await strategy.process_frame(_audio_frame())
 
-            await strategy.process_frame(BotStoppedSpeakingFrame())
-            # The user turn controller resets the strategy once the turn starts.
-            await strategy.handle_user_turn_started()
-            await strategy.process_frame(self._audio_frame())
-
-            # process() is still called (continuous state), but with speech_active=False
-            self.mock_ip_session.process.assert_called()
-            args = self.mock_ip_session.process.call_args[0]
-            self.assertFalse(args[1])  # speech_active should be False
-        finally:
-            await strategy.cleanup()
+        self.assertEqual([call[1] for call in self.ip_calls()], [True, False])
+        self.assertEqual(len(turns), 1)
 
     async def test_no_op_before_vad_start(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.99)
+        self.set_probability(0.99)
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy()
-        try:
-            await strategy.process_frame(self._audio_frame())
-            # process() is called (continuous state) even before VAD start,
-            # but _speech_active=False prevents triggering despite high prob
-            self.mock_ip_session.process.assert_called()
-            args = self.mock_ip_session.process.call_args[0]
-            self.assertFalse(args[1])  # speech_active should be False
-        finally:
-            await strategy.cleanup()
+        await strategy.process_frame(_audio_frame())
+
+        # process() is called (continuous state) even before VAD start, but a
+        # high probability doesn't start a turn without speech.
+        self.assertEqual([call[1:] for call in self.ip_calls()], [(False, False)])
+        self.assertEqual(turns, [])
 
     async def test_bot_speaking_flag_is_forwarded_to_model(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        self.set_probability(0.1)
+        strategy = self.make_strategy()
 
-        strategy = self._make_strategy()
-        try:
-            await strategy.process_frame(self._audio_frame())
-            self.assertFalse(self.mock_ip_session.process.call_args[0][2])
+        await strategy.process_frame(_audio_frame())
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+        await strategy.process_frame(BotStoppedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
 
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-            self.assertTrue(self.mock_ip_session.process.call_args[0][2])
-
-            await strategy.process_frame(BotStoppedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-            self.assertFalse(self.mock_ip_session.process.call_args[0][2])
-        finally:
-            await strategy.cleanup()
+        self.assertEqual([call[2] for call in self.ip_calls()], [False, True, False])
 
     async def test_vad_start_while_bot_silent_triggers_turn_immediately(self):
-        strategy = self._make_strategy()
-        try:
-            fired = False
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal fired
-                fired = True
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
 
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-
-            self.assertTrue(fired)
-            self.mock_ip_session.process.assert_not_called()
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(self.ip_calls(), [])
 
     async def test_silent_bot_turn_does_not_trigger_twice(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.99)
+        self.set_probability(0.99)
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy()
-        try:
-            count = 0
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal count
-                count += 1
-
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-
-            self.assertEqual(count, 1)
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(len(turns), 1)
 
     async def test_old_ip_api_calls_process_without_bot_speaking(self):
-        self.mock_ip_accepts_bot_speaking.return_value = False
-        self.mock_ip_session.process = MagicMock(return_value=0.0)
+        self.use_old_sdk()
+        strategy = self.make_strategy()
 
-        strategy = self._make_strategy()
-        try:
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
 
-            args = self.mock_ip_session.process.call_args.args
-            self.assertEqual(len(args), 2)
-            self.assertTrue(args[1])
-        finally:
-            await strategy.cleanup()
+        [call] = self.ip_calls()
+        self.assertEqual(len(call), 2)
+        self.assertTrue(call[1])
 
     async def test_old_ip_api_silent_bot_still_classifies_with_model(self):
-        self.mock_ip_accepts_bot_speaking.return_value = False
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        self.use_old_sdk()
+        self.set_probability(0.1)
+        strategy = self.make_strategy(threshold=0.5)
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            fired = False
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        self.assertEqual(turns, [])
+        await strategy.process_frame(_audio_frame())
+        self.assertEqual(turns, [])
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal fired
-                fired = True
-
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            self.assertFalse(fired)
-            await strategy.process_frame(self._audio_frame())
-            self.assertFalse(fired)
-
-            self.mock_ip_session.process = MagicMock(return_value=0.9)
-            await strategy.process_frame(self._audio_frame())
-            self.assertTrue(fired)
-        finally:
-            await strategy.cleanup()
+        self.set_probability(0.9)
+        await strategy.process_frame(_audio_frame())
+        self.assertEqual(len(turns), 1)
 
     async def test_old_ip_api_bot_stop_only_resets(self):
-        self.mock_ip_accepts_bot_speaking.return_value = False
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        self.use_old_sdk()
+        self.set_probability(0.1)
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy()
-        try:
-            fired = False
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(BotStoppedSpeakingFrame())
+        self.assertEqual(turns, [])
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal fired
-                fired = True
-
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(BotStoppedSpeakingFrame())
-            self.assertFalse(fired)
-        finally:
-            await strategy.cleanup()
+        # The reset ended the speech: a high probability no longer starts a turn.
+        self.set_probability(0.9)
+        await strategy.process_frame(_audio_frame())
+        self.assertEqual(turns, [])
+        self.assertEqual([call[1] for call in self.ip_calls()], [False])
 
     async def test_new_ip_api_version_gate(self):
         for version, expected in [((1, 13, 3), False), ((1, 14, 0), True), ((2, 0, 0), True)]:
             with self.subTest(version=version):
-                sdk_version = MagicMock(major=version[0], minor=version[1], patch=version[2])
-                with patch.object(
-                    krisp_instance.krisp_audio, "getVersion", return_value=sdk_version
-                ):
-                    self.assertEqual(krisp_instance.krisp_sdk_ip_accepts_bot_speaking(), expected)
+                self.krisp.version = version
+                self.assertEqual(krisp_sdk_ip_accepts_bot_speaking(), expected)
 
     async def test_bot_stops_while_user_still_speaking_triggers_turn(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        self.set_probability(0.1)
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy()
-        try:
-            count = 0
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+        self.assertEqual(turns, [])
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal count
-                count += 1
+        await strategy.process_frame(BotStoppedSpeakingFrame())
 
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-            self.assertEqual(count, 0)
-
-            await strategy.process_frame(BotStoppedSpeakingFrame())
-
-            self.assertEqual(count, 1)
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(len(turns), 1)
 
     async def test_bot_stopped_reaches_strategies_after_it(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        self.set_probability(0.1)
         seen = []
 
         class RecordingStrategy(BaseUserTurnStartStrategy):
@@ -380,140 +296,139 @@ class TestKrispVivaIPUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
 
         controller = UserTurnController(
             user_turn_strategies=UserTurnStrategies(
-                start=[self._make_strategy(), RecordingStrategy()],
+                start=[self.make_strategy(), RecordingStrategy()],
                 stop=[ExternalUserTurnStopStrategy()],
             )
         )
         await controller.setup(frame_processor_setup(TaskManager()))
         await controller.start()
-        try:
-            turns = 0
+        self.addAsyncCleanup(controller.cleanup)
+        turns = 0
 
-            @controller.event_handler("on_user_turn_started")
-            async def on_user_turn_started(controller, strategy, params):
-                nonlocal turns
-                turns += 1
+        @controller.event_handler("on_user_turn_started")
+        async def on_user_turn_started(controller, strategy, params):
+            nonlocal turns
+            turns += 1
 
-            await controller.process_frame(BotStartedSpeakingFrame())
-            await controller.process_frame(VADUserStartedSpeakingFrame())
-            await controller.process_frame(self._audio_frame())
-            bot_stopped = BotStoppedSpeakingFrame()
-            await controller.process_frame(bot_stopped)
+        await controller.process_frame(BotStartedSpeakingFrame())
+        await controller.process_frame(VADUserStartedSpeakingFrame())
+        await controller.process_frame(_audio_frame())
+        bot_stopped = BotStoppedSpeakingFrame()
+        await controller.process_frame(bot_stopped)
 
-            self.assertEqual(turns, 1)
-            self.assertIn(bot_stopped, seen)
-        finally:
-            await controller.cleanup()
+        self.assertEqual(turns, 1)
+        self.assertIn(bot_stopped, seen)
 
     async def test_bot_stops_after_interruption_does_not_trigger_twice(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.9)
+        self.set_probability(0.9)
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy()
-        try:
-            count = 0
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+        await strategy.process_frame(BotStoppedSpeakingFrame())
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal count
-                count += 1
-
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-            await strategy.process_frame(BotStoppedSpeakingFrame())
-
-            self.assertEqual(count, 1)
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(len(turns), 1)
 
     async def test_bot_stops_without_user_speech_does_not_trigger(self):
-        strategy = self._make_strategy()
-        try:
-            fired = False
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal fired
-                fired = True
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(BotStoppedSpeakingFrame())
 
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(BotStoppedSpeakingFrame())
-            self.assertFalse(fired)
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(turns, [])
 
     async def test_decision_sticks_no_double_trigger(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.9)
+        self.set_probability(0.9)
+        strategy = self.make_strategy(threshold=0.5)
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            count = 0
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+        await strategy.process_frame(_audio_frame())
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal count
-                count += 1
+        self.assertEqual(len(turns), 1)
 
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-            await strategy.process_frame(self._audio_frame())
+    async def test_buffers_audio_short_of_a_frame(self):
+        """Audio short of an IP frame waits for the rest; the remainder starts the next."""
+        strategy = self.make_strategy()
+        samples = _samples(800)
 
-            self.assertEqual(count, 1)
-        finally:
-            await strategy.cleanup()
+        await strategy.process_frame(_audio_frame(samples[:100]))
+        self.assertEqual(self.ip_calls(), [])
+        await strategy.process_frame(_audio_frame(samples[100:500]))
+        await strategy.process_frame(_audio_frame(samples[500:]))
+
+        frames = [call[0] for call in self.ip_calls()]
+        self.assertEqual(len(frames), 2)
+        np.testing.assert_array_equal(frames[0], _as_float(samples[:320]))
+        np.testing.assert_array_equal(frames[1], _as_float(samples[320:640]))
 
     async def test_reset_clears_audio_buffer(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        """Audio short of a frame when the user stops speaking is dropped."""
+        self.set_probability(0.1)
+        strategy = self.make_strategy(threshold=0.5)
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            # Feed a partial frame (smaller than samples_per_frame) so it stays in buffer
-            await strategy.process_frame(self._audio_frame(num_samples=10))
-            self.assertGreater(len(strategy._audio_buffer), 0)
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame(_samples(10)))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        samples = _samples(320, start=5000)
+        await strategy.process_frame(_audio_frame(samples))
 
-            await strategy.process_frame(VADUserStoppedSpeakingFrame())
-            self.assertEqual(len(strategy._audio_buffer), 0)
-        finally:
-            await strategy.cleanup()
+        [call] = self.ip_calls()
+        np.testing.assert_array_equal(call[0], _as_float(samples))
+
+    async def test_handle_user_turn_started_clears_audio_buffer(self):
+        """Audio short of a frame when a turn starts is dropped, and speech ends."""
+        self.set_probability(0.1)
+        strategy = self.make_strategy(threshold=0.5)
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame(_samples(10)))
+
+        await strategy.handle_user_turn_started()
+
+        samples = _samples(320, start=5000)
+        await strategy.process_frame(_audio_frame(samples))
+        [call] = self.ip_calls()
+        np.testing.assert_array_equal(call[0], _as_float(samples))
+        self.assertFalse(call[1])
 
     async def test_unrelated_frames_continue(self):
-        strategy = self._make_strategy()
-        try:
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(TranscriptionFrame(text="hi", user_id="", timestamp=""))
-        finally:
-            await strategy.cleanup()
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
 
-    async def test_handle_user_turn_started_clears_state(self):
-        self.mock_ip_session.process = MagicMock(return_value=0.1)
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(TranscriptionFrame(text="hi", user_id="", timestamp=""))
 
-        strategy = self._make_strategy(threshold=0.5)
-        try:
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame(num_samples=10))
-            self.assertTrue(strategy._speech_active)
-            self.assertGreater(len(strategy._audio_buffer), 0)
+        self.assertEqual(turns, [])
+        self.assertEqual(self.krisp.sessions, [])
 
-            await strategy.handle_user_turn_started()
+    async def test_init_acquires_sdk_with_api_key(self):
+        self.make_strategy()
 
-            self.assertFalse(strategy._speech_active)
-            self.assertEqual(len(strategy._audio_buffer), 0)
-            self.assertFalse(strategy._decision_made)
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
+        self.assertEqual([init[:2] for init in self.krisp.global_inits], [("", "test-key")])
 
     async def test_cleanup_releases_sdk(self):
-        strategy = self._make_strategy()
+        self.sdk_manager.acquire()
+        strategy = self.make_strategy()
+        await strategy.process_frame(_audio_frame())
 
         await strategy.cleanup()
 
-        self.mock_sdk_manager.release.assert_called_once()
-        self.assertIsNone(strategy._ip_session)
-        self.assertFalse(strategy._sdk_acquired)
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
+        [session] = self.krisp.sessions_of("ip")
+        self.assertTrue(session.released)
+
+        # A second cleanup doesn't release a reference the strategy no longer holds.
+        await strategy.cleanup()
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
 
     def test_init_raises_if_no_model_path(self):
         # Cleared, since the constructor falls back to KRISP_VIVA_IP_MODEL_PATH
@@ -521,55 +436,56 @@ class TestKrispVivaIPUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ValueError):
                 KrispVivaIPUserTurnStartStrategy(api_key="test-key")
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
 
     def test_init_raises_if_wrong_extension(self):
         with self.assertRaises(ValueError):
             KrispVivaIPUserTurnStartStrategy(model_path="/some/model.bin", api_key="test-key")
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
 
     def test_init_raises_if_file_not_found(self):
         with self.assertRaises(FileNotFoundError):
             KrispVivaIPUserTurnStartStrategy(
                 model_path="/nonexistent/model.kef", api_key="test-key"
             )
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
 
     def test_init_raises_if_sdk_fails(self):
-        self.mock_sdk_manager.acquire.side_effect = RuntimeError("SDK error")
-        with self.assertRaises(RuntimeError):
+        self.krisp.init_error = RuntimeError("SDK error")
+        with self.assertRaisesRegex(RuntimeError, "SDK error"):
             KrispVivaIPUserTurnStartStrategy(model_path=self.model_path, api_key="test-key")
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
 
-    def test_init_uses_env_var_for_model_path(self):
+    async def test_init_uses_env_var_for_model_path(self):
         with patch.dict(os.environ, {"KRISP_VIVA_IP_MODEL_PATH": self.model_path}):
             strategy = KrispVivaIPUserTurnStartStrategy(api_key="test-key")
-            self.assertEqual(strategy._model_path, self.model_path)
+        self.addAsyncCleanup(strategy.cleanup)
+
+        await strategy.process_frame(_audio_frame())
+
+        self.assertEqual(self.krisp.sessions_of("ip")[0].model_path, self.model_path)
 
     async def test_vad_stopped_when_speech_inactive_is_no_op(self):
-        strategy = self._make_strategy()
-        try:
-            await strategy.process_frame(VADUserStoppedSpeakingFrame())
-            self.assertFalse(strategy._speech_active)
-        finally:
-            await strategy.cleanup()
+        strategy = self.make_strategy()
+        turns = self.count_turns(strategy)
+
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
+
+        self.assertEqual(turns, [])
+        self.assertEqual([call[1] for call in self.ip_calls()], [False])
 
     async def test_interruption_at_exact_threshold_triggers(self):
         threshold = 0.5
-        self.mock_ip_session.process = MagicMock(return_value=threshold)
+        self.set_probability(threshold)
+        strategy = self.make_strategy(threshold=threshold)
+        turns = self.count_turns(strategy)
 
-        strategy = self._make_strategy(threshold=threshold)
-        try:
-            fired = False
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(_audio_frame())
 
-            @strategy.event_handler("on_user_turn_started")
-            async def on_user_turn_started(strategy, params):
-                nonlocal fired
-                fired = True
-
-            await strategy.process_frame(BotStartedSpeakingFrame())
-            await strategy.process_frame(VADUserStartedSpeakingFrame())
-            await strategy.process_frame(self._audio_frame())
-
-            self.assertTrue(fired)
-        finally:
-            await strategy.cleanup()
+        self.assertEqual(len(turns), 1)
 
 
 if __name__ == "__main__":

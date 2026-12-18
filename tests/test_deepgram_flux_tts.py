@@ -10,7 +10,7 @@ import asyncio
 import json
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -43,11 +43,12 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
-from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService, DeepgramFluxTTSSettings
-from pipecat.services.tts_service import TextAggregationMode, TTSService
+from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.workers.runner import WorkerRunner
+from tests.websocket_service_helpers import FakeClock, ModuleAsyncio, wait_until
 
 AUDIO_CHUNK_1 = b"\x00\x01" * 512
 AUDIO_CHUNK_2 = b"\x02\x03" * 512
@@ -85,6 +86,7 @@ def _flux_server_handler(
         captured["request_path"] = ws.request.path
         captured.setdefault("request_paths", []).append(ws.request.path)
         captured["auth_header"] = ws.request.headers.get("Authorization")
+        captured["socket"] = ws
 
         try:
             async for raw in ws:
@@ -617,38 +619,123 @@ async def test_flux_tts_flush_settles_when_flux_ignores_the_interrupt():
     assert 0.05 < result["waited"] < 0.4
 
 
+class _FlushProbeRecorder(FrameProcessor):
+    """Records the speech and the flushes that reach it on their first leg down."""
+
+    def __init__(self):
+        super().__init__()
+        self.audio = b""
+        self.words: list[str] = []
+        self.flush_ids: list[int] = []
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, TTSAudioRawFrame):
+                self.audio += frame.audio
+            elif isinstance(frame, TTSTextFrame):
+                self.words.append(frame.text)
+            elif isinstance(frame, PipelineFlushFrame) and not frame.returning:
+                self.flush_ids.append(frame.flush_id)
+        await self.push_frame(frame, direction)
+
+
 @pytest.mark.asyncio
 async def test_flux_tts_flush_held_while_releasing_stays_held():
-    """A probe held while earlier ones are being released waits for its own release.
+    """A flush held while earlier ones are being released waits for its own release.
 
-    The second probe has to arrive inside the release's await, which no
-    sequence of frames reproduces reliably, so the test drives the hold directly.
+    The second barge-in has to land while the first hold's timer is being
+    cancelled, so the test makes it land there, from inside ``cancel_task``.
+    The hold's timer and the playout clock run on a fake clock.
     """
-    tts_service = DeepgramFluxTTSService(api_key="test-key", sample_rate=24000)
-    first, second = PipelineFlushFrame(), PipelineFlushFrame()
-    timer = asyncio.get_running_loop().create_future()
+    captured: dict = {"messages": []}
+    clock = FakeClock()
+    module = "pipecat.services.deepgram.flux.tts_base"
+    flushes: list[asyncio.Task] = []
 
-    def create_task(coroutine, name=None):
-        coroutine.close()
-        return timer
+    async with serve(
+        _flux_server_handler(captured, last_chunk=LONG_AUDIO), "127.0.0.1", 0
+    ) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
+        tts_service = DeepgramFluxTTSService(
+            api_key="test-key", url=f"ws://{host}:{port}/v2/speak", sample_rate=24000
+        )
+        send_text, recorder = _SendText(), _FlushProbeRecorder()
+        worker = PipelineWorker(
+            Pipeline([send_text, tts_service, recorder]), cancel_on_idle_timeout=False
+        )
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        started = asyncio.Event()
+        worker.event_handler("on_pipeline_started")(lambda *_: started.set())
 
-    async def cancel_task(task, timeout=None):
-        # A second barge-in's flush arrives while the first hold's timer is cancelled.
-        tts_service._hold_flush_probe(second)
-        await asyncio.sleep(0)
+        def barge_in() -> asyncio.Task:
+            # Each barge-in comes 100 ms of playback after the last.
+            clock.advance(0.1)
+            flushes.append(asyncio.create_task(send_text.interrupt_and_flush()))
+            return flushes[-1]
 
-    with (
-        patch.object(TTSService, "push_frame", new=AsyncMock()) as push,
-        patch.object(tts_service, "create_task", side_effect=create_task),
-        patch.object(tts_service, "cancel_task", side_effect=cancel_task),
-    ):
-        tts_service._hold_flush_probe(first)
-        await tts_service._release_flush_probes()
+        def interrupts() -> list[dict]:
+            return [m for m in captured["messages"] if m.get("type") == "Interrupt"]
 
-    assert [call.args[0] for call in push.call_args_list] == [first]
-    assert tts_service._held_flush_probes == [second]
-    assert tts_service._flush_hold_task is timer
-    timer.cancel()
+        cancel_task = tts_service.cancel_task
+
+        async def barge_in_while_releasing(task, *args, **kwargs):
+            if len(flushes) == 1:
+                barge_in()
+                # Held: its Interrupt is out, and its hold timer waits beside the first's.
+                await wait_until(lambda: len(interrupts()) == 2, "the second Interrupt")
+                await wait_until(lambda: len(clock.pending("sleep")) == 2, "the second hold")
+            return await cancel_task(task, *args, **kwargs)
+
+        async def drive():
+            await started.wait()
+            await worker.queue_frame(TTSSpeakFrame("Hello from Flux."))
+            await wait_until(
+                lambda: recorder.audio == AUDIO_CHUNK_1 + LONG_AUDIO and recorder.words,
+                "the speech",
+            )
+            first = barge_in()
+            await wait_until(lambda: clock.pending("sleep"), "the first hold")
+            assert [timer.delay for timer in clock.pending("sleep")] == [0.5]
+            assert recorder.flush_ids == []
+
+            # Flux ignores the first Interrupt, which releases the first flush.
+            with patch.object(tts_service, "cancel_task", side_effect=barge_in_while_releasing):
+                await captured["socket"].send(
+                    json.dumps({"type": "Warning", "code": "NO_ACTIVE_SPEECH"})
+                )
+                assert await first
+                [second] = flushes[1:]
+                assert len(recorder.flush_ids) == 1
+                assert not second.done()
+                # The second flush has its own hold timer.
+                assert [timer.delay for timer in clock.pending("sleep")] == [0.5]
+
+                # Flux answers the second Interrupt, which releases the second flush.
+                await captured["socket"].send(json.dumps(_SPEECH_INTERRUPTED))
+                assert await second
+                assert len(recorder.flush_ids) == 2
+                assert clock.pending("sleep") == []
+
+            await worker.queue_frame(EndFrame())
+
+        with (
+            patch(f"{module}.asyncio", ModuleAsyncio(clock)),
+            patch(f"{module}.monotonic", clock.monotonic),
+        ):
+            run = asyncio.create_task(runner.run())
+            try:
+                await asyncio.wait_for(drive(), timeout=10)
+            finally:
+                if not run.done():
+                    await worker.cancel()
+                await asyncio.wait_for(run, timeout=5)
+                await asyncio.wait_for(asyncio.gather(*flushes, return_exceptions=True), 5)
+
+    assert [m["type"] for m in captured["messages"]] == ["Speak", "Flush", "Interrupt", "Interrupt"]
+    # 100 and 200 ms of playback; the first rounds down to whole milliseconds.
+    assert [m["playback_offset"]["value"] for m in interrupts()] == [99, 200]
 
 
 @pytest.mark.asyncio
