@@ -1139,7 +1139,7 @@
       "subject": "LLMServiceMetadataFrame.is_realtime_service",
       "module": "pipecat.frames.frames",
       "kind": "parameter",
-      "deprecated_in": "1.19.0",
+      "deprecated_in": "1.20.0",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "kind",
