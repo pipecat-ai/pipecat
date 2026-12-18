@@ -5,6 +5,7 @@
 #
 
 import unittest
+from importlib import resources
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,8 +13,8 @@ import numpy as np
 import soundfile as sf
 import soxr
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADState
+from pipecat.audio.vad.silero import SileroOnnxModel, SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams, VADState
 
 SAMPLE_RATE = 16000
 # 8 kHz is phone bandwidth.
@@ -23,6 +24,45 @@ FRAME_SECS = 0.02
 # Synthesized (Kokoro) speech with every pause removed, so a VAD listening to
 # it should never report the speaker stopping.
 SPEECH_PATH = Path(__file__).parent / "assets" / "continuous_speech_16k.wav"
+MODEL_PATH = str(resources.files("pipecat.audio.vad.data").joinpath("silero_vad.onnx"))
+
+
+class RecordingSileroModel(SileroOnnxModel):
+    """The Silero model, recording the audio it scores and the analyzer's resets.
+
+    The model also resets its own state, passing a batch size, when it first
+    scores audio; those resets aren't recorded.
+    """
+
+    def __init__(self, path, force_onnx_cpu=True):
+        self.inputs: list[np.ndarray] = []
+        self.on_reset = None
+        super().__init__(path, force_onnx_cpu)
+
+    def __call__(self, x, sr: int) -> np.ndarray:
+        self.inputs.append(np.array(x))
+        return super().__call__(x, sr)
+
+    def reset_states(self, *args, **kwargs):
+        if not args and not kwargs and self.on_reset:
+            self.on_reset()
+        super().reset_states(*args, **kwargs)
+
+
+def recording_analyzer(
+    sample_rate: int, params: VADParams | None = None
+) -> tuple[SileroVADAnalyzer, RecordingSileroModel]:
+    """An analyzer whose model is a ``RecordingSileroModel``."""
+    models = []
+
+    def create_model(path, force_onnx_cpu=True):
+        models.append(RecordingSileroModel(path, force_onnx_cpu))
+        return models[-1]
+
+    with patch("pipecat.audio.vad.silero.SileroOnnxModel", create_model):
+        analyzer = SileroVADAnalyzer(sample_rate=sample_rate, params=params)
+    analyzer.set_sample_rate(sample_rate)
+    return analyzer, models[0]
 
 
 class TestSileroVAD(unittest.TestCase):
@@ -31,9 +71,7 @@ class TestSileroVAD(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # Loading the ONNX model once is enough; it's reused across tests.
-        cls.analyzer = SileroVADAnalyzer(sample_rate=16000)
-        cls.analyzer.set_sample_rate(16000)
-        cls.model = cls.analyzer._model
+        cls.analyzer, cls.model = recording_analyzer(16000)
 
     def test_too_many_dimensions_raises_value_error(self):
         """A >2-D input must raise a descriptive ValueError, not AttributeError.
@@ -41,9 +79,10 @@ class TestSileroVAD(unittest.TestCase):
         The error message previously called ``x.dim()`` (a PyTorch method) on a
         NumPy array, which raised ``AttributeError`` and masked the real error.
         """
+        model = SileroOnnxModel(MODEL_PATH)
         bad_input = np.zeros((1, 1, 512), dtype=np.float32)
         with self.assertRaises(ValueError) as ctx:
-            self.model(bad_input, 16000)
+            model(bad_input, 16000)
         # The dimension count should be interpolated into the message.
         self.assertIn("3", str(ctx.exception))
 
@@ -57,32 +96,14 @@ class TestSileroVAD(unittest.TestCase):
         self.assertLess(confidence, 0.5)
 
     def test_voice_confidence_conversion_matches_expected(self):
-        """The int16->float32 conversion feeds the model the expected values.
+        """The model gets the int16 buffer as float32 samples from -1 to 1."""
+        samples = np.zeros(512, dtype=np.int16)
+        samples[:4] = [0, 16384, -32768, 32767]
 
-        Confirms the simplified single-conversion path (no redundant
-        ``np.frombuffer`` on an already-converted array) produces the same
-        normalized float32 samples the model is expected to receive.
-        """
-        samples = np.array([0, 16384, -32768, 32767], dtype=np.int16)
-        buffer = samples.tobytes()
-
-        captured = {}
-        original_model = self.analyzer._model
-
-        def capturing_model(audio_float32, sample_rate):
-            captured["audio"] = audio_float32
-            # Pad to a valid frame so the underlying model doesn't complain.
-            padded = np.zeros(512, dtype=np.float32)
-            return original_model(padded, sample_rate)
-
-        self.analyzer._model = capturing_model
-        try:
-            self.analyzer.voice_confidence(buffer)
-        finally:
-            self.analyzer._model = original_model
+        self.analyzer.voice_confidence(samples.tobytes())
 
         expected = samples.astype(np.float32) / 32768.0
-        np.testing.assert_array_equal(captured["audio"], expected)
+        np.testing.assert_array_equal(self.model.inputs[-1], expected)
 
 
 class TestSileroVADLongStreams(unittest.IsolatedAsyncioTestCase):
@@ -102,26 +123,15 @@ class TestSileroVADLongStreams(unittest.IsolatedAsyncioTestCase):
         self.rng = np.random.default_rng(0)
         self.start_stream(SAMPLE_RATE)
 
-    def start_stream(self, sample_rate: int):
+    def start_stream(self, sample_rate: int, params: VADParams | None = None):
         """Start a fresh analyzer, like a new audio stream."""
         self.sample_rate = sample_rate
-        self.analyzer = SileroVADAnalyzer(sample_rate=sample_rate)
-        self.analyzer.set_sample_rate(sample_rate)
+        self.analyzer, model = recording_analyzer(sample_rate, params)
         self.position = 0.0
         self.reset_positions: list[float] = []
 
-        # Record where in the audio the analyzer resets the model. The model
-        # also calls reset_states(batch_size) itself to initialize its state;
-        # those calls carry an argument and aren't the analyzer's resets.
-        model = self.analyzer._model
-        reset_states = model.reset_states
-
-        def record_reset(*args, **kwargs):
-            if not args and not kwargs:
-                self.reset_positions.append(self.position)
-            reset_states(*args, **kwargs)
-
-        model.reset_states = record_reset
+        # Record where in the audio the analyzer resets the model.
+        model.on_reset = lambda: self.reset_positions.append(self.position)
 
     def noise(self, seconds: float, std: float) -> np.ndarray:
         return self.rng.normal(0, std, int(seconds * SAMPLE_RATE))
@@ -268,6 +278,21 @@ class TestSileroVADLongStreams(unittest.IsolatedAsyncioTestCase):
         during_speech = [p for p in self.reset_positions if speech_start <= p <= speech_end]
         self.assertEqual(during_speech, [], "model was reset during speech")
         self.assertTrue(any(p > speech_end for p in self.reset_positions))
+
+    async def test_model_is_never_reset_in_a_pause_while_speaking(self):
+        """A pause shorter than ``stop_secs`` is still speech, so it gets no reset."""
+        self.start_stream(SAMPLE_RATE, VADParams(stop_secs=0.8))
+        speech_start = 3.0
+        parts = [self.noise(speech_start, 60)]
+        segment = int(2.5 * SAMPLE_RATE)
+        for start in range(0, len(self.speech) - segment, segment):
+            parts += [self.speech[start : start + segment], self.noise(0.4, 60)]
+
+        states = await self.analyze(np.concatenate(parts))
+
+        self.assertNotIn(VADState.QUIET, states[int(speech_start / FRAME_SECS) + 50 :])
+        during_speech = [p for p in self.reset_positions if p >= speech_start]
+        self.assertEqual(during_speech, [], "model was reset in a pause")
 
 
 if __name__ == "__main__":

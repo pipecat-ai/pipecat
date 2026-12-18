@@ -18,7 +18,9 @@ import pytest
 # The service raises ImportError (not ModuleNotFoundError) when its extra is absent.
 pytest.importorskip("pipecat.services.whisper.stt", exc_type=ImportError)
 
+from pipecat.frames.frames import ErrorFrame, STTUpdateSettingsFrame  # noqa: E402
 from pipecat.services.whisper.stt import WhisperSTTService  # noqa: E402
+from pipecat.tests.utils import run_test  # noqa: E402
 from pipecat.transcriptions.language import Language  # noqa: E402
 
 
@@ -40,29 +42,29 @@ def test_english_only_model_rejects_another_language():
 
 def test_multilingual_model_accepts_the_language():
     service = _build(["en", "es", "zh"], model="large-v3-turbo", language=Language.ES)
-    assert service._settings.language == "es"
+    assert service.settings.language == "es"
 
 
 def test_english_only_model_without_a_language_is_fine():
     """The default pairing — an English-only model left at its English default."""
     service = _build(["en"], model="distil-medium.en")
-    assert service._settings.language == "en"
+    assert service.settings.language == "en"
 
 
 def test_no_language_means_auto_detect_on_a_multilingual_model():
     """``language=None`` hands language detection to Whisper rather than naming one."""
     service = _build(["en", "es", "zh"], model="small", language=None)
-    assert service._settings.language is None
+    assert service.settings.language is None
 
 
 def test_no_language_means_auto_detect_on_an_english_only_model():
     service = _build(["en"], model="distil-medium.en", language=None)
-    assert service._settings.language is None
+    assert service.settings.language is None
 
 
 def test_model_that_does_not_publish_languages_is_not_second_guessed():
     service = _build(None, model="custom", language=Language.ES)
-    assert service._settings.language == "es"
+    assert service.settings.language == "es"
 
 
 @pytest.mark.parametrize("model", [None, ""], ids=["none", "blank"])
@@ -84,9 +86,13 @@ async def test_mlx_accepts_a_runtime_language_change():
     from pipecat.services.whisper.stt import WhisperSTTServiceMLX
 
     service = WhisperSTTServiceMLX()
-    service.push_error = MagicMock()
 
-    changed = await service._update_settings(WhisperSTTServiceMLX.Settings(language=Language.FR))
+    _, received_up = await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(delta=WhisperSTTServiceMLX.Settings(language=Language.FR))
+        ],
+    )
 
-    assert "language" in changed
-    service.push_error.assert_not_called()
+    assert service.settings.language == "fr"
+    assert not any(isinstance(frame, ErrorFrame) for frame in received_up)

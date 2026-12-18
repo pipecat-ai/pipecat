@@ -25,12 +25,14 @@ what it reports. A model the provider has retired fails as an error from the ser
 update the model named in the case.
 """
 
+import contextlib
 import importlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from dotenv import dotenv_values
@@ -312,24 +314,33 @@ CASES = [
 ]
 
 
-def _record_google_totals(service: LLMService) -> list[int]:
-    """Record the totals Google reports as GoogleLLMService streams a response."""
-    totals: list[int] = []
-    stream_content = service._stream_content  # type: ignore[attr-defined]
+@contextlib.contextmanager
+def _recording_google_totals(totals: list[int]):
+    """Have the Google clients built inside record the totals each streamed chunk reports."""
+    from google import genai
 
-    async def recording_stream(context):
-        stream = await stream_content(context)
+    make_client = genai.Client
 
-        async def chunks():
-            async for chunk in stream:
-                if chunk.usage_metadata and chunk.usage_metadata.total_token_count:
-                    totals.append(chunk.usage_metadata.total_token_count)
-                yield chunk
+    def recording_client(*args, **kwargs):
+        client = make_client(*args, **kwargs)
+        stream_content = client.aio.models.generate_content_stream
 
-        return chunks()
+        async def recording_stream(*args, **kwargs):
+            stream = await stream_content(*args, **kwargs)
 
-    service._stream_content = recording_stream  # type: ignore[attr-defined]
-    return totals
+            async def chunks():
+                async for chunk in stream:
+                    if chunk.usage_metadata and chunk.usage_metadata.total_token_count:
+                        totals.append(chunk.usage_metadata.total_token_count)
+                    yield chunk
+
+            return chunks()
+
+        client.aio.models.generate_content_stream = recording_stream
+        return client
+
+    with patch("google.genai.Client", recording_client):
+        yield
 
 
 async def _reported_usage(case: _Case) -> tuple[list[LLMTokenUsage], list[int]]:
@@ -339,8 +350,12 @@ async def _reported_usage(case: _Case) -> tuple[list[LLMTokenUsage], list[int]]:
         The usage the service reported, and the totals the provider reported
         when the case checks them.
     """
-    service = case.make()
-    provider_totals = _record_google_totals(service) if case.checks_provider_total else []
+    provider_totals: list[int] = []
+    if case.checks_provider_total:
+        with _recording_google_totals(provider_totals):
+            service = case.make()
+    else:
+        service = case.make()
     context = LLMContext(messages=[{"role": "user", "content": case.prompt}])
     if case.tools:
         context.set_tools(ToolsSchema(standard_tools=[], custom_tools=case.tools))

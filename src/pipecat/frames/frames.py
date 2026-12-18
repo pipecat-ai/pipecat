@@ -497,12 +497,16 @@ class AggregatedTextFrame(TextFrame):
             None for ordinary sentence aggregations.
         will_be_spoken: Whether the TTS service will speak this frame. Set to ``True``
             by the TTS service just before synthesis. Defaults to ``False``.
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers: their name and their place in the service's
+            speakers. None for a single voice.
     """
 
     text_type: TextType | str
     context_id: str | None = None
     raw_text: str | None = None
     will_be_spoken: bool = field(default=False, init=False)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -579,6 +583,8 @@ class AggregatedTextProgressFrame(DataFrame):
         remaining_text: Text not yet spoken in this slot.
         delivery: The delivery of the word just spoken, which changes within the
             text where its delivery does. Part of expressive conversation (alpha).
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers.
     """
 
     segment_id: int
@@ -588,6 +594,7 @@ class AggregatedTextProgressFrame(DataFrame):
     accumulated_text: str
     remaining_text: str
     delivery: list[str] | None = field(default=None, kw_only=True)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -615,20 +622,25 @@ class AggregatedTextProgressFrame(DataFrame):
 
 @dataclass(frozen=True)
 class TranscriptionSpeaker:
-    """A speaker an STT service's diarization told apart in a transcription stream.
+    """A speaker: a user an STT service's diarization told apart, or a voice of the bot.
 
-    Labels are opaque and provider-specific. Numbers count speakers in the order
-    they first appeared in the STT service's session, so they read the same
-    whatever labels the provider uses. Both only hold within that session: a
-    provider that restarts its labels (e.g. after a reconnect) may give a known
-    label, and so its number, to a different person, and services that diarize
-    each speech segment separately don't keep labels across segments.
+    For a transcription, labels are opaque and provider-specific. Numbers count
+    speakers in the order they first appeared in the STT service's session, so
+    they read the same whatever labels the provider uses. Both only hold within
+    that session: a provider that restarts its labels (e.g. after a reconnect)
+    may give a known label, and so its number, to a different person, and
+    services that diarize each speech segment separately don't keep labels
+    across segments.
+
+    For the bot's speech, from a TTS service that voices several speakers, the
+    label is the speaker's name and the number their place among the service's
+    speakers.
 
     Parameters:
-        label: The provider's label for the speaker (e.g. ``"A"``, ``"S1"``,
-            ``"2"``).
-        number: The speaker's place in the order speakers first appeared,
-            starting at ``1``.
+        label: The provider's label for a transcribed speaker (e.g. ``"A"``,
+            ``"S1"``, ``"2"``), or the name of one of the bot's speakers.
+        number: The speaker's place, starting at ``1``: in the order transcribed
+            speakers first appeared, or among the bot's speakers.
     """
 
     label: str
@@ -1970,6 +1982,25 @@ class FunctionCallCancelFrame(SystemFrame):
 
 
 @dataclass
+class ClientFunctionCallResultFrame(SystemFrame):
+    """The client's result for a function call it executes.
+
+    Answers a call whose :class:`FunctionCallInProgressFrame` has
+    ``client_function`` set. Pushed toward the LLM service by whatever received
+    the client's answer. The service settles the call with ``result`` only if
+    ``tool_call_id`` is a client function call it is still waiting on; any other
+    result is ignored, so a client can't answer a call the server runs.
+
+    Parameters:
+        tool_call_id: Identifier of the call this result answers.
+        result: The function's result.
+    """
+
+    tool_call_id: str
+    result: Any
+
+
+@dataclass
 class STTMuteFrame(SystemFrame):
     """Frame to mute/unmute the Speech-to-Text service.
 
@@ -2322,9 +2353,12 @@ class TTSMetadataFrame(ServiceMetadataFrame):
     Parameters:
         expression: The expression tags the service can perform, or None when
             it performs none. Part of expressive conversation (alpha).
+        speakers: The names of the speakers the service voices, for a service
+            that voices several, or None for a single voice.
     """
 
     expression: ExpressionCapabilities | None = None
+    speakers: list[str] | None = None
 
 
 @dataclass
@@ -2893,6 +2927,12 @@ class FunctionCallInProgressFrame(ControlFrame):
         group_id: Identifier shared by all function calls originating from the
             same LLM response batch. Used to determine when the last call in a
             group completes so the LLM can be triggered exactly once.
+        client_function: Whether the client executes the call: the function
+            was registered with
+            :meth:`~pipecat.services.llm_service.LLMService.register_client_function`.
+            Whatever speaks the client's protocol sends the client the call's
+            name, id and arguments, and returns its answer as a
+            :class:`ClientFunctionCallResultFrame`.
     """
 
     interruptible: bool = field(default=False, init=False)
@@ -2902,6 +2942,7 @@ class FunctionCallInProgressFrame(ControlFrame):
     arguments: Any
     cancel_on_interruption: bool = False
     group_id: str | None = None
+    client_function: bool = False
 
 
 @dataclass

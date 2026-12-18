@@ -304,15 +304,13 @@ class WebsocketClientInputTransport(BaseInputTransport):
         """
         if not self._params.serializer:
             return
-        frame = await self._params.serializer.deserialize(message)
-        if not frame:
-            return
-        if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
-            await self.push_audio_frame(frame)
-        elif isinstance(frame, InputTransportMessageFrame):
-            await self._push_transport_message(frame)
-        else:
-            await self.push_frame(frame)
+        for frame in await self._params.serializer.deserialize(message):
+            if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
+                await self.push_audio_frame(frame)
+            elif isinstance(frame, InputTransportMessageFrame):
+                await self._push_transport_message(frame)
+            else:
+                await self.push_frame(frame)
 
     async def _push_transport_message(self, frame: InputTransportMessageFrame):
         """Hand a message from the server to the pipeline, in both directions.
@@ -480,6 +478,8 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
 
     async def _write_audio_sleep(self):
         """Simulate audio playback timing with sleep delays."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)

@@ -14,6 +14,7 @@ from loguru import logger
 from pydantic import BaseModel
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -27,6 +28,8 @@ from pipecat.services.deepgram.flux.stt_base import (
 )
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.utils.deprecation import deprecated
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 # Re-export for backward compatibility
 __all__ = [
@@ -126,6 +129,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
         vad_force_turn_endpoint: bool = False,
         watchdog_min_timeout: float = 0.5,
         enable_eager_end_of_turn: bool = False,
+        connection_timeout: float = 10.0,
         settings: Settings | None = None,
         **kwargs,
     ):
@@ -174,6 +178,8 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
                 withdraws. Turning it on sets ``eager_eot_threshold`` to 0.5
                 when the settings leave it unset, since Flux reports no
                 prediction without it.
+            connection_timeout: Seconds to wait for Flux to confirm a new
+                connection before treating it as failed. Defaults to 10.0.
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
             **kwargs: Additional arguments passed to the parent classes.
@@ -258,6 +264,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             vad_force_turn_endpoint=vad_force_turn_endpoint,
             watchdog_min_timeout=watchdog_min_timeout,
             enable_eager_end_of_turn=enable_eager_end_of_turn,
+            connection_timeout=connection_timeout,
             settings=default_settings,
             sample_rate=sample_rate,
             **kwargs,
@@ -339,6 +346,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             websocket = await self._websocket_connect(
                 f"{self._url}?{self._build_query_string()}",
                 additional_headers={"Authorization": f"Token {self._api_key}"},
+                user_agent_header=USER_AGENT,
             )
             self._websocket = websocket
 
@@ -436,7 +444,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
 
         Raises:
             ConnectionError: If ``Connected`` doesn't arrive within
-                ``_CONNECTION_TIMEOUT``. Flux refuses unsupported settings with
+                ``connection_timeout``. Flux refuses unsupported settings with
                 an HTTP 400 during the handshake, so a connection that opens
                 but never confirms is retried like a dropped one.
         """
@@ -445,7 +453,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             messages,
             self._connection_established_event,
             self._process_message,
-            self._CONNECTION_TIMEOUT,
+            self._connection_timeout,
         ):
             # Closed before confirming; the receive loop treats it as a drop.
             return
