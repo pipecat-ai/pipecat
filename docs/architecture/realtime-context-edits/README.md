@@ -42,8 +42,8 @@ start of the context is a deprecated way to give them, and each service handles 
 context a session starts from as follows:
 
 - OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure Voice Live, Grok
-  Realtime, Gemini Live and Nova Sonic make it the session's instructions when the service has
-  no `system_instruction`, and no part of the provider's conversation.
+  Realtime, Gemini Live, Nova Sonic and Meta Muse Realtime make it the session's instructions
+  when the service has no `system_instruction`, and no part of the provider's conversation.
 - Rime Prism adds it to Prism's history as a system item.
 - Ultravox starts a call without the context's messages.
 
@@ -83,6 +83,7 @@ Once a session is running, every service treats an edit the same way:
 | Gemini Live on Vertex AI (`GeminiLiveVertexLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | No | No | Yes | As Gemini Live. |
 | Nova Sonic (`AWSNovaSonicLLMService`) | Only when the append asks the model to answer (`run_llm=True`) | "system"/"developer" becomes "user"; an "assistant" message can't be added | No | No | As for appending messages | Nova Sonic only adds to the end of its conversation. Its model doesn't take in a message sent without asking it to answer, and doesn't use an assistant message sent once a session has started. |
 | Ultravox (`UltravoxRealtimeLLMService`) | Yes | "system"/"developer" becomes "user"; an "assistant" message can't be added | No | No | Yes | Ultravox only adds to the end of a call's conversation, and takes text from the user's side only. |
+| Meta Muse Realtime (`MetaRealtimeLLMService`) | Only "system" and "developer" messages | "system"/"developer" becomes "developer"; a "user" or an "assistant" message can't be added | No | No | As for appending messages | Muse Realtime Voice only adds to the end of a session's conversation, and takes developer instructions there: the user's turns arrive as speech. A new session starts from the context's history, so an edit that changed the `LLMContext` only reaches the model then. |
 
 ## Notes for every service
 
@@ -124,12 +125,14 @@ reason.
   - Why: a realtime service gets audio, and images where its provider takes them, as frames
     while a session runs. Converting a context message's image and audio parts to a provider's
     items isn't built.
-- **A function call that a frame adds, on three services.**
+- **A function call that a frame adds, on four services.**
   - What happens: Gemini Live, Nova Sonic and Ultravox add no call to the provider's
-    conversation, and send the result's text as text from the user's side. The other services
-    add an item for the call and an item for its result.
-  - Why: whether each of the three APIs takes a function call from the client once a session
-    has started is unchecked.
+    conversation, and send the result's text as text from the user's side. On Meta Muse
+    Realtime a frame that adds a call changes the `LLMContext` only, since the call is an
+    assistant message. The other services add an item for the call and an item for its
+    result.
+  - Why: whether each of the first three APIs takes a function call from the client once a
+    session has started is unchecked. Meta's API takes developer instructions only.
 - **A function call that is still running when a session starts.**
   - What happens: on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime and
     Grok Realtime, the call's result goes into the conversation as a message about the call,
