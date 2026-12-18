@@ -811,10 +811,10 @@ class LLMUserAggregator(LLMContextAggregator):
         #   itself and starts its answer from it, so the end of a user turn
         #   doesn't run the LLM, and an empty transcript doesn't mean the
         #   model missed the speech.
-        # - user_transcript_can_trail_turn: the user's transcript can arrive
-        #   after the turn has ended. The user message is then written when
-        #   the assistant response starts, and turn strategies don't wait for
-        #   a transcript.
+        # - user_transcript_can_arrive_after_turn_end: the user's transcript
+        #   can arrive after the turn has ended. The user message is then
+        #   written when the assistant response starts, and turn strategies
+        #   don't wait for a transcript.
         # - keeps_own_conversation_history: the service's provider keeps its
         #   own copy of the conversation, so a context edit (an
         #   LLMMessagesAppendFrame, LLMMessagesUpdateFrame or
@@ -858,7 +858,7 @@ class LLMUserAggregator(LLMContextAggregator):
         # it's auto-configured (the default), the mutation is deferred to
         # _handle_llm_service_metadata, which also applies it on top of any
         # service-recommended external strategies.
-        if self._llm_kind.user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             self._apply_realtime_mode_strategy_mutations(
                 user_turn_strategies,
                 are_user_provided_custom_strategies=self._params.user_turn_strategies is not None,
@@ -1150,7 +1150,7 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._start_controllers()
 
     async def _stop(self, frame: EndFrame):
-        if self._llm_kind.user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             # Realtime mode: cancel any pending deferred handoff flush
             # and commit trailing user content directly. The
             # on_user_turn_stopped event already fired (if turn frames
@@ -1163,7 +1163,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
     async def _cancel(self, frame: CancelFrame):
         # See _stop — same realtime-mode vs cascade dispatch.
-        if self._llm_kind.user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             await self._cancel_realtime_handoff_flush_task()
             await self.push_aggregation()
         else:
@@ -1375,9 +1375,10 @@ class LLMUserAggregator(LLMContextAggregator):
         service, record the service's kind when the user left
         ``realtime_service_mode`` unset (``None``); an
         explicit ``True``/``False`` is honored as-is (``False`` opts out
-        silently). When the user's transcript can trail the turn, strip
-        transcript dependence from the active strategies — including any
-        external strategies ``_handle_service_metadata`` just adopted.
+        silently). When the user's transcript can arrive after the turn's
+        end, strip transcript dependence from the active strategies —
+        including any external strategies ``_handle_service_metadata`` just
+        adopted.
 
         The strategy mutation re-runs on every broadcast (so a re-adopted
         recommendation is re-mutated, e.g. after a ServiceSwitcher switch); only
@@ -1412,7 +1413,7 @@ class LLMUserAggregator(LLMContextAggregator):
         if self._llm_kind.answers_user_turns_on_its_own:
             self._disable_empty_user_turn_recovery()
 
-        if self._llm_kind.user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             strategies = self._user_turn_controller.user_turn_strategies
             self._apply_realtime_mode_strategy_mutations(
                 strategies,
@@ -1494,6 +1495,10 @@ class LLMUserAggregator(LLMContextAggregator):
         explains why the service takes the change from the frame, not from
         the context.
         """
+        # The frame has to reach the assistant aggregator, or the context
+        # never gets the change. On its way it can wait behind the bot's
+        # speech, where an interruption would drop it.
+        frame.interruptible = False
         await self.push_frame(frame)
 
     async def _start_controllers(self):
@@ -1816,7 +1821,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
         await self._user_idle_controller.process_frame(UserStoppedSpeakingFrame())
 
-        if self._llm_kind.user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             # Realtime mode: the user message isn't finalized at
             # turn-stop time — the assistant response start is the
             # effective end-of-turn signal, and the user message is
@@ -2270,7 +2275,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             # half, a cascade LLM needs no configuration.
             if self._realtime_service_mode is None and frame.kind is not LLMServiceKind.CASCADE:
                 self._llm_kind = frame.kind
-                if self._llm_kind.user_transcript_can_trail_turn:
+                if self._llm_kind.user_transcript_can_arrive_after_turn_end:
                     # The trailing flush needs the back-reference to the user
                     # half (always wired by the pair — this surfaces
                     # unsupported direct construction instead of silently
@@ -2299,11 +2304,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self._summarizer.process_frame(frame)
 
     async def _start(self, frame: StartFrame):
-        if self._llm_kind.user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             self._require_paired_user_aggregator()
 
     def _require_paired_user_aggregator(self):
-        """Raise if the user's transcript can trail the turn and no user aggregator is paired.
+        """Raise if the transcript can arrive after the turn's end with no user aggregator paired.
 
         The assistant half then needs a back-reference to the user half so it
         can flush the user message on ``LLMFullResponseStartFrame``. The pair
@@ -2338,12 +2343,14 @@ class LLMAssistantAggregator(LLMContextAggregator):
         return aggregation
 
     async def _add_aggregation_to_context(self) -> str:
-        """Commit the held assistant aggregation as a context message, pushing no frames.
+        """Commit the held assistant aggregation as a context message, mid-turn.
 
         For flushes in the middle of an open assistant turn (a user file or
         image arriving mid-reply), where the downstream context and timestamp
         frames — and push_context_frame()'s side effects — belong to the
-        turn's real end, not to this commit.
+        turn's real end, not to this commit. It pushes none of them. A
+        realtime LLM service is still told which of its provider's items the
+        message was written from (``LLMContextRealtimeMessageWrittenFrame``).
 
         Returns:
             The committed aggregation, or an empty string if none was held.
@@ -2820,7 +2827,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Realtime mode treats LLMFullResponseStartFrame as the user
         # turn's end signal for context-writing purposes — see
         # _realtime_handle_llm_start.
-        if self._llm_kind.user_transcript_can_trail_turn:
+        if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             await self._realtime_handle_llm_start()
             return
         await self._trigger_assistant_turn_started()
@@ -2845,7 +2852,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # the user message now so it precedes the assistant message in
         # context.
         if (
-            self._llm_kind.user_transcript_can_trail_turn
+            self._llm_kind.user_transcript_can_arrive_after_turn_end
             and self._paired_user_aggregator is not None
         ):
             await self._paired_user_aggregator._realtime_handoff_flush_immediate()
