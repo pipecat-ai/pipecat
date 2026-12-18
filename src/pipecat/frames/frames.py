@@ -2442,7 +2442,7 @@ class LLMServiceKind(Enum):
         return self in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
 
     @property
-    def user_transcript_can_trail_turn(self) -> bool:
+    def user_transcript_can_arrive_after_turn_end(self) -> bool:
         """Whether the user's transcript can arrive after the user's turn has ended.
 
         The transcript then comes from the LLM service. This is a fact of its

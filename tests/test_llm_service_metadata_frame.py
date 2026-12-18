@@ -14,7 +14,7 @@ from pipecat.tests.utils import run_test
 
 
 @pytest.mark.parametrize(
-    "kind, answers_user_turns_on_its_own, user_transcript_can_trail_turn, "
+    "kind, answers_user_turns_on_its_own, user_transcript_can_arrive_after_turn_end, "
     "keeps_own_conversation_history, answers_in_audio",
     [
         (LLMServiceKind.CASCADE, False, False, False, False),
@@ -25,12 +25,14 @@ from pipecat.tests.utils import run_test
 def test_a_kind_of_llm_service_implies_its_characteristics(
     kind,
     answers_user_turns_on_its_own,
-    user_transcript_can_trail_turn,
+    user_transcript_can_arrive_after_turn_end,
     keeps_own_conversation_history,
     answers_in_audio,
 ):
     assert kind.answers_user_turns_on_its_own is answers_user_turns_on_its_own
-    assert kind.user_transcript_can_trail_turn is user_transcript_can_trail_turn
+    assert (
+        kind.user_transcript_can_arrive_after_turn_end is user_transcript_can_arrive_after_turn_end
+    )
     assert kind.keeps_own_conversation_history is keeps_own_conversation_history
     assert kind.answers_in_audio is answers_in_audio
 
