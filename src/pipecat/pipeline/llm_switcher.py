@@ -13,6 +13,7 @@ from loguru import logger
 from pipecat.adapters.llm.schemas.direct_function import DirectFunction
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientFunctionCallResultFrame,
     EndFrame,
     Frame,
     FunctionCallsStartedFrame,
@@ -100,10 +101,26 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         With ``retry_on_failover``, it also keeps the request being answered,
         until an interruption or the end of the pipeline makes it outdated.
 
+        A client's answer to a client function call goes to the LLM that made
+        the call, which may no longer be the active one if the switcher failed
+        over while the call waited for the client.
+
         Args:
             frame: The frame to process.
             direction: The direction of frame flow.
         """
+        if isinstance(frame, ClientFunctionCallResultFrame):
+            caller = next(
+                (
+                    llm
+                    for llm in self.llms
+                    if llm._awaits_client_function_result(frame.tool_call_id)
+                ),
+                None,
+            )
+            if caller is not None and caller is not self.active_llm:
+                await caller.queue_frame(frame, direction)
+                return
         if self._retry_on_failover:
             if self._requests.should_drop_retry(frame):
                 return
