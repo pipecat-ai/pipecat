@@ -65,8 +65,9 @@ class ConnectorContext:
         frontend_kind: The kind of LLM service the frontend is. A connector
             asks it what it needs to know. With a kind whose transcript of the
             user can arrive after the user's turn has ended
-            (``user_transcript_can_trail_turn``), the frontend's context can
-            lag the audio, which changes how a delegation words its request.
+            (``user_transcript_can_arrive_after_turn_end``), the frontend's
+            context can lag the audio, which changes how a delegation words
+            its request.
     """
 
     backend_name: str
@@ -190,14 +191,16 @@ class BackendConnector:
                 and the strategy reads that context.
         """
         self._context = context
-        context_can_lag_audio = context.frontend_kind.user_transcript_can_trail_turn
+        context_may_lack_latest_user_turn = (
+            context.frontend_kind.user_transcript_can_arrive_after_turn_end
+        )
         if self._request_strategy is None:
             self._request_strategy = (
                 ExplicitBackendRequestStrategy()
-                if context_can_lag_audio
+                if context_may_lack_latest_user_turn
                 else TranscriptBackendRequestStrategy()
             )
-        if context_can_lag_audio and self._request_strategy.requires_context:
+        if context_may_lack_latest_user_turn and self._request_strategy.requires_context:
             raise ValueError(
                 f"{type(self._request_strategy).__name__} reads the conversation from the "
                 "frontend's context, which can lag the user's audio on a frontend that hears "

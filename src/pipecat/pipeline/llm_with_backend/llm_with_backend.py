@@ -103,7 +103,7 @@ class LLMWithBackend(Pipeline):
             )
         )
         if predictive_delegation is not None:
-            if frontend_kind.user_transcript_can_trail_turn:
+            if frontend_kind.user_transcript_can_arrive_after_turn_end:
                 raise ValueError(
                     "Predictive delegation needs a frontend that takes the user's turn as text: "
                     "one that hears the user's audio itself replies before the turn's transcript "
