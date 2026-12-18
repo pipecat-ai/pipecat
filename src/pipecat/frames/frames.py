@@ -25,7 +25,8 @@ import asyncio
 import time
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -2392,37 +2393,86 @@ class STTMetadataFrame(ServiceMetadataFrame):
     ttfs_p99_latency: float
 
 
+class LLMServiceKind(Enum):
+    """The kind of an LLM service, which says how it takes part in a conversation.
+
+    ``CASCADE`` is a text LLM. It answers when the user aggregator pushes the
+    ``LLMContext`` at the end of the user's turn, and reads the whole
+    conversation from it. (Example: ``OpenAILLMService``)
+
+    ``AUDIO_INPUT`` hears the user's audio itself, in place of an STT service,
+    and is otherwise a cascade LLM. Each time it runs, it reads the
+    conversation so far from the ``LLMContext`` and adds the user's current
+    turn as audio it buffered. It transcribes that turn in the same request
+    that answers it, so the transcript reaches the ``LLMContext`` after the
+    turn has ended. The ``LLMContext`` then holds every turn but the one being
+    answered, which the service holds itself. It answers in text. (Example:
+    ``NvidiaOmniLLMService`` in audio input mode)
+
+    ``REALTIME`` is a speech-to-speech service. Its provider hears the user's
+    audio, answers in audio, and keeps its own copy of the conversation, which
+    starts from the ``LLMContext``. (Example: ``OpenAIRealtimeLLMService``)
+    """
+
+    CASCADE = "cascade"
+    AUDIO_INPUT = "audio_input"
+    REALTIME = "realtime"
+
+
 @dataclass
 class LLMServiceMetadataFrame(ServiceMetadataFrame):
     """Metadata broadcast by an LLM service at pipeline start.
 
-    An LLM service says which kind it is with ``is_realtime_service`` or
-    ``is_audio_input_service``. A cascade LLM, which takes the user's turn as
-    text from the ``LLMContext``, sets neither. The properties say what a
-    kind implies.
+    An LLM service says which kind it is with ``kind``. The properties say
+    what a kind implies.
 
     Parameters:
         is_realtime_service: Whether the broadcasting service is a realtime
             (speech-to-speech) LLM service.
-        is_audio_input_service: Whether the broadcasting service is an
-            audio-input LLM service: it hears the user's audio itself, in
-            place of an STT service, and is otherwise a cascade LLM. It reads
-            the ``LLMContext`` each time it runs, and it answers in text.
+
+            .. deprecated:: 1.19.0
+                Use ``kind`` instead: a realtime service has
+                ``LLMServiceKind.REALTIME``. To act on one thing a kind
+                implies, read the property for it, such as
+                :attr:`keeps_own_conversation_history`. Will be removed in 2.0.0.
+
+        kind: The kind of the broadcasting service.
     """
 
-    # The two flags name kinds of service, so at most one is set, and the
-    # properties below derive what a kind implies. The kinds are flags, with
-    # no flag of its own for each characteristic, because is_realtime_service
-    # is older than the distinction between its characteristics.
-    is_realtime_service: bool = False
-    is_audio_input_service: bool = False
+    # An init-only argument, so that code that copies a frame field by field,
+    # as FrameProcessor.broadcast_frame_instance() does, neither reads it nor
+    # passes it on. __getattribute__ answers a read of it from ``kind``.
+    is_realtime_service: InitVar[bool] = False
+    kind: LLMServiceKind = field(default=LLMServiceKind.CASCADE, kw_only=True)
 
-    def __post_init__(self):
+    def __post_init__(self, is_realtime_service: bool):
         super().__post_init__()
-        if self.is_realtime_service and self.is_audio_input_service:
+        if not is_realtime_service:
+            return
+        if self.kind is LLMServiceKind.AUDIO_INPUT:
             raise ValueError(
-                "An LLM service is a realtime service or an audio-input service, not both"
+                "is_realtime_service=True contradicts kind=LLMServiceKind.AUDIO_INPUT: "
+                "an LLM service has one kind"
             )
+        warn_deprecated(
+            "`LLMServiceMetadataFrame(is_realtime_service=True)` is deprecated since 1.19.0 "
+            "and will be removed in 2.0.0. Use `kind=LLMServiceKind.REALTIME` instead.",
+            # The caller of the generated __init__ that calls __post_init__.
+            stacklevel=3,
+        )
+        self.kind = LLMServiceKind.REALTIME
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "is_realtime_service":
+            warn_deprecated(
+                "`LLMServiceMetadataFrame.is_realtime_service` is deprecated since 1.19.0 "
+                "and will be removed in 2.0.0. Use `LLMServiceMetadataFrame.kind` instead. "
+                "To act on one thing a kind implies, read the property for it, such as "
+                "`keeps_own_conversation_history`.",
+                stacklevel=2,
+            )
+            return object.__getattribute__(self, "kind") is LLMServiceKind.REALTIME
+        return object.__getattribute__(self, name)
 
     @property
     def answers_user_turns_on_its_own(self) -> bool:
@@ -2432,7 +2482,7 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
         from it. Other services answer a turn when the user aggregator pushes
         the ``LLMContext`` at the turn's end.
         """
-        return self.is_realtime_service or self.is_audio_input_service
+        return self.kind in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
 
     @property
     def user_transcript_can_trail_turn(self) -> bool:
@@ -2443,7 +2493,7 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
         answer from the audio and have the transcript complete when the turn
         ends.
         """
-        return self.is_realtime_service or self.is_audio_input_service
+        return self.kind in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
 
     @property
     def keeps_own_conversation_history(self) -> bool:
@@ -2453,12 +2503,12 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
         provider keeps the conversation from there. Other services read the
         ``LLMContext`` each time they run.
         """
-        return self.is_realtime_service
+        return self.kind is LLMServiceKind.REALTIME
 
     @property
     def answers_in_audio(self) -> bool:
         """Whether the service answers in audio, where other services answer in text."""
-        return self.is_realtime_service
+        return self.kind is LLMServiceKind.REALTIME
 
 
 @dataclass
