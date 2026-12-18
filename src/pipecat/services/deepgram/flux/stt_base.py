@@ -26,6 +26,7 @@ from pipecat.frames.frames import (
     ProposedUserStoppedSpeakingFrame,
     STTMetadataFrame,
     TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -332,6 +333,10 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         self._last_stt_time: float | None = None
         self._watchdog_task: asyncio.Task | None = None
         self._user_is_speaking = False
+        # Set when a VAD stop's audio reached Flux before Flux started the turn
+        # it belongs to (see _finalize_held_speech), so the turn ends as soon
+        # as it starts.
+        self._end_turn_on_start = False
         self._last_audio_chunk_duration: float = 0.0
         # The turn so far, from its latest Update, for a turn whose connection
         # closes before EndOfTurn (see _end_turn_cut_short).
@@ -357,6 +362,37 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
     def supports_ttfs(self) -> bool:
         """Whether TTFS applies: only when VAD, not Flux, marks the end of speech."""
         return self._vad_force_turn_endpoint
+
+    @property
+    def supports_idle_parking(self) -> bool:
+        """Whether the Flux connection can be parked while idle.
+
+        Returns:
+            True, as a Flux connection can be closed and opened again on demand.
+        """
+        return True
+
+    def _is_user_turn_open(self) -> bool:
+        return self._user_is_speaking
+
+    async def _park_connection(self):
+        self._end_turn_on_start = False
+        await self._disconnect()
+
+    async def _wake_connection(self):
+        await self._connect()
+        await self._await_connection_established()
+
+    async def _close_turn_on_park(self):
+        await self._end_turn_cut_short()
+
+    async def _finalize_held_speech(self):
+        if not self._vad_force_turn_endpoint:
+            return
+        if self._user_is_speaking:
+            await self.force_end_turn()
+        else:
+            self._end_turn_on_start = True
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Recommend turn strategies that leave turn detection to Flux.
@@ -591,7 +627,14 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         """
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
+        if isinstance(frame, VADUserStartedSpeakingFrame):
+            self._end_turn_on_start = False
+        elif (
+            isinstance(frame, VADUserStoppedSpeakingFrame)
+            and self._vad_force_turn_endpoint
+            # With idle parking on, the finalize follows its queued audio.
+            and not self._is_idle_parking_on()
+        ):
             await self.force_end_turn()
 
     async def setup(self, setup: FrameProcessorSetup):
@@ -940,6 +983,9 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         await self._call_event_handler("on_start_of_turn", transcript)
         if transcript:
             logger.trace(f"Start of turn transcript: {transcript}")
+        if self._end_turn_on_start:
+            self._end_turn_on_start = False
+            await self.force_end_turn()
 
     async def _handle_turn_resumed(self, event: str):
         """Handle TurnResumed events from Deepgram Flux.
