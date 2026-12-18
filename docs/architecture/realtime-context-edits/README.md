@@ -189,6 +189,16 @@ reason.
     provider gets them in the opposite order.
   - Why: a message with no item holds no place at the provider, so `RealtimeContextSync` puts
     what follows it after the nearest earlier item. Ordering two such groups isn't built.
+- **A processor that rebuilds a service's text.**
+  - What happens: a processor between the realtime service and an LLM aggregator that builds
+    new text frames from the service's, such as a text filter, leaves the message written from
+    that text with no provider item unless it copies `llm_provider_item_id` to the frames it
+    builds. An edit that removes that message, or adds one right after it, then changes the
+    `LLMContext` only.
+  - Why: `RealtimeContextSync` learns which provider item a spoken message stands for from the
+    id on the text the message was written from. `TTSService` carries the id across for the
+    text it speaks, which covers a realtime service that outputs text for a TTS service; any
+    other processor that builds text frames has to do the same.
 - **A message in a provider's own format.**
   - What happens: no service sends an `LLMSpecificMessage` that a frame adds. OpenAI Realtime,
     Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure Voice Live and Grok Realtime
