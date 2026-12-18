@@ -741,9 +741,11 @@ class TestOpenAIRealtimeContextEdits(
 
     async def test_a_camera_frame_the_service_sent_is_not_taken_for_an_unrecorded_turn(self):
         # The service sends a camera frame as a user item, and the API reports it back as
-        # added. An update that keeps the conversation must leave it where it is.
+        # added. An update that removes the conversation's last message deletes what the
+        # user said that the context has yet to record, and must leave the camera frame.
         question = {"role": "user", "content": "What's the weather?"}
-        await self._set_up_conversation([question])
+        answer = {"role": "assistant", "content": "It's sunny."}
+        _, answer_item_id = await self._set_up_conversation([question, answer])
         await self._process(InputImageRawFrame(image=bytes(12), size=(2, 2), format="RGB"))
         (camera_item,) = self._created_items()
         self.socket.sent.clear()
@@ -751,7 +753,7 @@ class TestOpenAIRealtimeContextEdits(
 
         await self._process(LLMMessagesUpdateFrame(messages=[question]))
 
-        self.assertEqual(self._deleted_item_ids(), [])
+        self.assertEqual(self._deleted_item_ids(), [answer_item_id])
 
     async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
         await self._api_sends_reply_text("response.output_text.delta")
