@@ -401,6 +401,11 @@ class RealtimeContextSync(BaseObject):
         """Whether the provider holds content it hasn't answered yet."""
         return self._has_unanswered_content
 
+    @property
+    def conversation_is_set_up(self) -> bool:
+        """Whether the provider holds the conversation, so the service can make changes to it."""
+        return self._conversation_set_up
+
     def response_started(self):
         """Record that the provider started a response.
 
