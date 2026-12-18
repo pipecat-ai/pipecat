@@ -18,6 +18,7 @@ from pipecat.utils.string import (
     SENTENCE_ENDING_PUNCTUATION,
     is_closing_punctuation,
     match_endofsentence,
+    open_emphasis_runs,
 )
 from pipecat.utils.text.base_text_aggregator import Aggregation, BaseTextAggregator, TextType
 
@@ -169,10 +170,9 @@ class SimpleTextAggregator(BaseTextAggregator):
     def _advance_lookahead(self, char: str, *, is_punctuation: bool) -> bool:
         """Advance the pending candidate and decide whether to check its boundary.
 
-        Check once at the first non-whitespace character, then once more when
-        the following word ends. Closing quotes and brackets right after the
-        punctuation belong to the pending sentence, so the check waits for the
-        character after them. Opening quotes or symbols do not start a word.
+        Check once at the first non-whitespace character after any closing
+        quotes, brackets or Markdown markers, then once more when the following
+        word ends. Opening quotes or symbols do not start a word.
 
         If the first tokenizer check finds no boundary::
 
@@ -199,6 +199,13 @@ class SimpleTextAggregator(BaseTextAggregator):
                 # sentence (German »Hallo«), so only an adjacent one is skipped.
                 closes = is_closing_punctuation(char) and not self._text[-2:-1].isspace()
                 if char.isspace() or is_punctuation or closes:
+                    return False
+                # Wait for the rest of a closing marker ("**Hi!**") while a span is open.
+                if (
+                    char in "*_"
+                    and not self._text[-2:-1].isspace()
+                    and open_emphasis_runs(self._text[:-1])
+                ):
                     return False
                 self._lookahead_state = (
                     _LookaheadState.IN_WORD if char.isalnum() else _LookaheadState.AWAITING_WORD

@@ -74,6 +74,7 @@ def language_to_rime_v1_language(language: Language) -> str:
         Language.HI: "hi",
         Language.IT: "it",
         Language.JA: "ja",
+        Language.NL: "nl",
         Language.PT: "pt",
     }
     return resolve_language(language, LANGUAGE_MAP)
@@ -209,7 +210,9 @@ class RimeV1TTSService(WebsocketTTSService):
 
         # Keep spelled-out text in one aggregate so a split never breaks a tag.
         self._text_aggregator = SkipTagsAggregator(
-            [("spell(", ")")], aggregation_type=self._text_aggregation_mode
+            [("spell(", ")")],
+            aggregation_type=self._text_aggregation_mode,
+            language=self._text_aggregator.language,
         )
 
         self._api_key = api_key
@@ -498,7 +501,9 @@ class RimeV1TTSService(WebsocketTTSService):
         if self._is_streaming_tokens:
             return [text]
         aggregator = SkipTagsAggregator(
-            [("spell(", ")")], aggregation_type=TextAggregationMode.SENTENCE
+            [("spell(", ")")],
+            aggregation_type=TextAggregationMode.SENTENCE,
+            language=self.text_aggregation_language,
         )
         sentences = [
             self._prepare_text_for_tts(aggregate.text)

@@ -44,7 +44,7 @@ _IMAGES_HEADER = "TypeSafe-Danger-Zone-Images"
 #: Where the API is served.
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
 #: The Jev model to ask. Pinned so thresholds tuned against it hold.
-DEFAULT_MODEL = "jev-1.13.0"
+DEFAULT_MODEL = "jev-1.16.0"
 #: Seconds to wait for a reply before giving up.
 DEFAULT_TIMEOUT = 10.0
 

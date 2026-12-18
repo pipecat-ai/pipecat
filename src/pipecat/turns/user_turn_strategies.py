@@ -30,7 +30,7 @@ from pipecat.turns.user_stop import (
     LLMTurnCompletionUserTurnStopStrategy,
     TurnAnalyzerUserTurnStopStrategy,
 )
-from pipecat.turns.user_turn_completion_mixin import UserTurnCompletionConfig
+from pipecat.turns.user_turn_completion import UserTurnCompletionConfig
 
 _S = TypeVar("_S")
 
@@ -139,6 +139,11 @@ class UserTurnStrategies:
         if not self.stop:
             self.stop = default_user_turn_stop_strategies()
 
+    @property
+    def requires_vad(self) -> bool:
+        """Whether any start or stop strategy needs voice activity detection."""
+        return any(s.requires_vad for s in [*(self.start or []), *(self.stop or [])])
+
     def merge_with(
         self, recommended: "UserTurnStrategies | None", params: UserTurnStrategiesParams
     ) -> "UserTurnStrategies":
@@ -236,11 +241,12 @@ class FilterIncompleteUserTurnStrategies(UserTurnStrategies):
     recommends instead, such as an STT service's own turn detection.
 
     Parameters:
-        config: Optional configuration applied to the LLM via the
-            ``filter_incomplete_user_turns`` setting. Customizes the
+        config: Optional configuration of the LLM's
+            :class:`~pipecat.turns.user_stop.llm_turn_completion.llm_extension.LLMTurnCompletionLLMExtension`.
+            Customizes the
             turn-completion instructions, incomplete-turn timeouts, and
             re-prompts. If None, defaults from
-            :class:`~pipecat.turns.user_turn_completion_mixin.UserTurnCompletionConfig`
+            :class:`~pipecat.turns.user_turn_completion.UserTurnCompletionConfig`
             are used.
 
     Example::

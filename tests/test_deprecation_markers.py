@@ -19,6 +19,7 @@ still emit ``DeprecationWarning`` without warning at import time.
 
 import inspect
 import json
+import re
 import subprocess
 import sys
 import warnings
@@ -52,6 +53,8 @@ from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
 from pipecat.utils.deprecation import renamed_init_field, warn_deprecated_read  # noqa: E402
 
 SRC_ROOT = Path(__file__).parent.parent / "src" / "pipecat"
+#: A release version, as ``removals.json`` records it.
+VERSION_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
 _SCAN = dscan.scan_source(SRC_ROOT)
 
 
@@ -281,12 +284,13 @@ def test_external_user_turn_completion_stop_strategy_warns():
 def test_no_deprecation_warnings_at_import_time():
     """Importing the modules with deprecated shims must not emit a pipecat DeprecationWarning.
 
-    Guards the suppression of @deprecated subclassing warnings for the task frame
-    aliases defined inside pipecat.frames.frames, and the deprecated stop
-    strategies in pipecat.turns.user_stop. Done in a subprocess for a
+    Guards against @deprecated subclassing warnings from the task frame aliases
+    in pipecat.frames.frames, the deprecated stop strategies in
+    pipecat.turns.user_stop, and the deprecated TTS base classes in
+    pipecat.services.tts_service. Done in a subprocess for a
     fresh import, and filtered to pipecat's own deprecations (the canonical
-    "... is deprecated since X.Y.Z ..." message) so unrelated stdlib warnings —
-    e.g. ``audioop`` on Python 3.12 — don't trip it.
+    "... is deprecated since X.Y.Z ..." message) so unrelated stdlib and
+    third-party warnings don't trip it.
     """
     script = (
         "import sys, warnings\n"
@@ -296,7 +300,8 @@ def test_no_deprecation_warnings_at_import_time():
         "    import pipecat.pipeline.worker\n"
         "    import pipecat.pipeline.runner\n"
         "    import pipecat.turns.user_stop\n"
-        "bad = [str(w.message) for w in caught\n"
+        "    import pipecat.services.tts_service\n"
+        "bad =[str(w.message) for w in caught\n"
         "       if issubclass(w.category, DeprecationWarning)\n"
         "       and ' is deprecated since ' in str(w.message)]\n"
         "if bad:\n"
@@ -477,7 +482,7 @@ def test_removals_registry_schema_is_valid():
         assert "location" not in rec  # dropped — points at source that's gone
         assert rec["subject"] and rec["subject"] not in seen, f"duplicate {rec['subject']!r}"
         seen.add(rec["subject"])
-        assert drem._VERSION_RE.match(rec["removed_in"]), rec["removed_in"]
+        assert VERSION_RE.match(rec["removed_in"]), rec["removed_in"]
 
 
 def test_compute_removals_detects_disappeared_symbol():
@@ -526,3 +531,180 @@ def test_compute_removals_records_actual_vs_announced_version():
     removals = drem.compute_removals(prev, current, "2.1.0", [])  # slipped past 2.0.0
     assert removals[0]["removed_in"] == "2.1.0"
     assert removals[0]["announced_removed_in"] == "2.0.0"
+
+
+# --- Undeprecated moves/removals ----------------------------------------------
+#
+# compute_removals only sees subjects deprecated in the previous release, so an
+# alpha feature moved outright is invisible to it. The generator drafts records
+# for those straight into removals.json (deprecated_in null); a person reviews
+# them in the release PR, and a rerun never overwrites an existing record.
+
+
+def _draft(subject, **overrides):
+    rec = {
+        "subject": subject,
+        "module": "pipecat.old",
+        "kind": "class",
+        "deprecated_in": None,
+        "removed_in": "2.0.0",
+        "announced_removed_in": None,
+        "relation": "move",
+        "replacement": "pipecat.new.Thing",
+        "message": f"`{subject}` moved to `pipecat.new` in 2.0.0.",
+    }
+    rec.update(overrides)
+    return rec
+
+
+def test_add_drafts_appends_new_subjects_sorted():
+    existing = [_draft("Zed", removed_in="1.0.0")]
+    merged = drem.add_drafts(existing, [_draft("Moved")])
+    assert [r["subject"] for r in merged] == ["Zed", "Moved"]  # 1.0.0 sorts before 2.0.0
+
+
+def test_add_drafts_never_overwrites_an_existing_record():
+    detected = _draft("Moved", deprecated_in="1.0.0", message="detected")
+    merged = drem.add_drafts([detected], [_draft("Moved")])
+    assert merged == [detected]
+
+
+def test_hand_edited_draft_survives_a_rerun():
+    """The release PR flow: draft, a reviewer edits it, the script runs again."""
+    draft = _draft("Moved")
+    first = drem.add_drafts([], [draft])
+    edited = [dict(first[0], replacement="pipecat.better.Thing", message="fixed by reviewer")]
+    # Rerun: compute_removals starts from the file on disk, the guard re-drafts only
+    # modules with no record, and add_drafts keeps whatever is already recorded.
+    rerun = drem.compute_removals(None, _dep_registry(), "2.0.0", edited)
+    assert drem.unrecorded_vanished_modules({"pipecat.old"}, set(), rerun) == []
+    assert drem.add_drafts(rerun, [draft]) == edited
+
+
+def test_deleted_draft_is_redrafted_on_rerun():
+    """A draft a reviewer removes is not recorded, so the next run drafts it again."""
+    draft = _draft("Moved")
+    assert drem.unrecorded_vanished_modules({"pipecat.old"}, set(), []) == ["pipecat.old"]
+    assert drem.add_drafts([], [draft]) == [draft]
+
+
+def test_committed_removals_drafts_are_reviewed_records():
+    """Records with deprecated_in null are reviewed drafts: each needs a message, and a
+    replacement unless it is a plain deletion."""
+    doc = json.loads(drem.REMOVALS_PATH.read_text(encoding="utf-8"))
+    drafts = [r for r in doc["removals"] if r["deprecated_in"] is None]
+    assert drafts  # the 1.16.0 tone move
+    for rec in drafts:
+        assert rec["message"], rec["subject"]
+        assert rec["replacement"] or rec["relation"] == "none", rec["subject"]
+
+
+def _source_tree(monkeypatch, root: Path, files: dict[str, str]):
+    """Make ``files``, by path under ``src/pipecat``, the tree the removals script reads."""
+    for name, source in files.items():
+        path = root / "src" / "pipecat" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(drem, "REPO_ROOT", root)
+    monkeypatch.setattr(drem, "SOURCE_ROOT", root / "src" / "pipecat")
+
+
+def test_modules_in_tree_skips_private_modules(monkeypatch, tmp_path):
+    _source_tree(
+        monkeypatch,
+        tmp_path,
+        {
+            "processors/tone/__init__.py": "",
+            "processors/tone/reader/model.py": "",
+            "processors/tone/_models.py": "",
+            "_private/thing.py": "",
+        },
+    )
+    assert drem.modules_in_tree() == {
+        "pipecat.processors.tone",
+        "pipecat.processors.tone.reader.model",
+    }
+
+
+def test_vanished_module_without_record_is_flagged():
+    prev = {"pipecat.a", "pipecat.old", "pipecat.old.sub"}
+    assert drem.unrecorded_vanished_modules(prev, {"pipecat.a"}, []) == [
+        "pipecat.old",
+        "pipecat.old.sub",
+    ]
+
+
+def test_vanished_module_is_accounted_for_by_a_package_record_or_module_field():
+    prev = {"pipecat.a", "pipecat.old", "pipecat.old.sub", "pipecat.gone"}
+    current = {"pipecat.a"}
+    records = [
+        _draft("pipecat.old", module="pipecat.old", kind="module"),  # package + children
+        _draft("Gone", module="pipecat.gone"),  # named by `module`
+    ]
+    assert drem.unrecorded_vanished_modules(prev, current, records) == []
+
+
+def test_modules_still_present_are_not_flagged():
+    modules = {"pipecat.a", "pipecat.b"}
+    assert drem.unrecorded_vanished_modules(modules, set(modules), []) == []
+
+
+# --- Drafting removals automatically ---------------------------------------
+
+
+def test_tree_index_finds_public_classes_and_exported_names(monkeypatch, tmp_path):
+    src = "from .a import Foo as Bar, Baz\n__all__ = ['Qux']\nclass Public: ...\nclass _Private: ...\n"
+    _source_tree(
+        monkeypatch, tmp_path, {"pkg/__init__.py": src, "broken/__init__.py": "def broken("}
+    )
+    homes, reexports = drem.tree_index()
+    assert dict(homes) == {"Public": ["pipecat.pkg"]}
+    assert reexports == {"pipecat.pkg": {"Bar", "Baz", "Qux"}, "pipecat.broken": set()}
+
+
+def test_draft_names_the_shortest_reexporting_package():
+    drafts = drem.draft_removals(
+        vanished=["pkg.a.b.impl"],
+        old_classes={"pkg.a.b.impl": ["Thing", "Other"]},
+        homes={},
+        reexports={},
+        version="2.0.0",
+        old_reexports={"pkg.a": {"Thing"}, "pkg.a.b": {"Thing"}, "pkg": set()},
+    )
+    modules = {d["subject"]: d["module"] for d in drafts if d["kind"] == "class"}
+    assert modules == {"Thing": "pkg.a", "Other": "pkg.a.b.impl"}
+
+
+def test_draft_removals_tracks_classes_by_name():
+    drafts = drem.draft_removals(
+        vanished=["pkg.old", "pkg.old.impl"],
+        old_classes={"pkg.old": [], "pkg.old.impl": ["Moved", "Deleted", "Ambiguous"]},
+        homes={"Moved": ["pkg.new.impl"], "Ambiguous": ["pkg.x", "pkg.y"]},
+        reexports={"pkg.new": {"Moved"}},
+        version="2.0.0",
+        old_reexports={"pkg.old": {"Moved"}},
+    )
+    by = {d["subject"]: d for d in drafts}
+    assert set(by) == {"pkg.old", "Moved", "Deleted"}  # ambiguous is left for a human
+    assert by["Moved"]["module"] == "pkg.old"  # the public path users imported from
+    assert by["Moved"]["replacement"] == "pkg.new.Moved"  # re-exported home, not pkg.new.impl
+    assert (by["Deleted"]["relation"], by["Deleted"]["replacement"]) == ("none", "")
+    assert by["pkg.old"]["kind"] == "module" and by["pkg.old"]["replacement"] == "pkg.new"
+    assert all(d["removed_in"] == "2.0.0" and d["deprecated_in"] is None for d in drafts)
+
+
+def test_draft_removals_one_module_record_per_package_root():
+    drafts = drem.draft_removals(["pkg.old", "pkg.old.a", "pkg.old.b"], {}, {}, {}, "2.0.0")
+    assert [d["subject"] for d in drafts] == ["pkg.old"]
+    assert drafts[0]["relation"] == "none"
+
+
+def test_drafted_records_have_the_removals_schema_and_merge_into_the_registry():
+    drafts = drem.draft_removals(
+        ["pkg.old"], {"pkg.old": ["Moved", "Gone"]}, {"Moved": ["pkg.new"]}, {}, "2.0.0"
+    )
+    assert all(set(d) == _REMOVAL_FIELDS for d in drafts)
+    # a deletion (relation none) may have no replacement
+    assert all(d["message"] for d in drafts)
+    merged = drem.add_drafts(drem.compute_removals(None, _dep_registry(), "2.0.0", []), drafts)
+    assert {r["subject"] for r in merged} == {d["subject"] for d in drafts}

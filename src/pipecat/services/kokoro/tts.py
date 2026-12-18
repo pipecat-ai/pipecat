@@ -15,7 +15,6 @@ import numpy as np
 from loguru import logger
 from pydantic import BaseModel
 
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -47,11 +46,20 @@ def _download_file(url: str, dest: Path):
     """Download a file from a URL to a destination path."""
     logger.debug(f"Downloading {url} to {dest}...")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    resp = requests.get(url, stream=True, timeout=300)
-    resp.raise_for_status()
-    with open(dest, "wb") as f:
-        for chunk in resp.iter_content(chunk_size=8192):
-            f.write(chunk)
+    # Download to a temporary file and move it into place only once it is
+    # complete, so an interrupted download never leaves a partial file at
+    # ``dest`` that later runs would take as a cached model.
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        resp = requests.get(url, stream=True, timeout=300)
+        resp.raise_for_status()
+        with open(tmp, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=8192):
+                f.write(chunk)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     logger.debug(f"Downloaded {dest}")
 
 
@@ -215,8 +223,6 @@ class KokoroTTSService(TTSService):
         if voice not in self._kokoro.voices:
             raise ValueError(f"Kokoro TTS voice '{voice}' is not in the voices file")
 
-        self._resampler = create_stream_resampler()
-
     def can_generate_metrics(self) -> bool:
         """Indicate that this service supports TTFB and usage metrics."""
         return True
@@ -255,13 +261,10 @@ class KokoroTTSService(TTSService):
                 await self.stop_ttfb_metrics()
 
                 audio_int16 = (samples * 32767).astype(np.int16).tobytes()
-                audio_data = await self._resampler.resample(
-                    audio_int16, sample_rate, self.sample_rate
-                )
 
                 yield TTSAudioRawFrame(
-                    audio=audio_data,
-                    sample_rate=self.sample_rate,
+                    audio=audio_int16,
+                    sample_rate=sample_rate,
                     num_channels=1,
                     context_id=context_id,
                 )

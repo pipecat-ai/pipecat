@@ -67,6 +67,7 @@ from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
+from pipecat.utils.tracing.service_decorators import traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 from . import events
@@ -183,6 +184,7 @@ class GrokRealtimeLLMSettings(LLMSettings):
         return instance
 
 
+@traced_realtime_llm
 class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
     """Grok Realtime Voice Agent LLM service providing real-time audio and text communication.
 
@@ -657,7 +659,11 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         answers the call, unless a reconnect has left the API without the id to
         answer, in which case it goes in as a message too.
         """
-        result = json.dumps(frame.result, ensure_ascii=False) if frame.result else "COMPLETED"
+        result = (
+            json.dumps(frame.result, ensure_ascii=False)
+            if frame.result is not None
+            else "COMPLETED"
+        )
         is_final = frame.properties.is_final if frame.properties else True
 
         if not is_final:
@@ -683,11 +689,17 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
 
     async def _send_message_item(self, text: str, role: str = "user"):
         """Put text into the conversation for the model to take in, without answering it."""
+        # An assistant message's text is output_text. Any other message's is
+        # input_text.
+        content_type = "output_text" if role == "assistant" else "input_text"
         item = events.ConversationItem(
             type="message",
             role=role,  # type: ignore[arg-type]
-            content=[events.ItemContent(type="input_text", text=text)],
+            content=[events.ItemContent(type=content_type, text=text)],
         )
+        # The API will report the item back as added. Make sure we don't treat
+        # that as the model starting a response.
+        self._messages_added_manually[item.id] = True
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
 
     async def _handle_context(self, context: LLMContext, direction: FrameDirection):
@@ -714,6 +726,9 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         :meth:`_handle_context`). Before the session's conversation is set up,
         nothing is sent: the setup sends the context, which the aggregator
         records the messages in.
+
+        The messages are taken from this frame, not read from the context.
+        ``LLMUserAggregator._realtime_handle_messages_append`` explains why.
         """
         if not self._api_session_ready or self._llm_needs_conversation_setup:
             return

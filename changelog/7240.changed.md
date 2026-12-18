@@ -1,0 +1,1 @@
+- `OpenAILiveLLMService` now defaults to `gpt-live-1.1`, OpenAI's replacement for the deprecated `gpt-live-1`, which shuts down on June 1, 2027.
