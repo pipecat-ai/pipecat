@@ -898,6 +898,9 @@ class LLMUserAggregator(LLMContextAggregator):
             self._params.vad_analyzer is None and user_turn_strategies.requires_vad
         )
         self._vad_active = True
+        # Our own analyzer's announcements also come back through
+        # process_frame; only another one means a VAD runs upstream.
+        self._own_vad_announcement_ids: set[int] = set()
         if self._params.vad_analyzer:
             self._vad_controller = self._create_vad_controller(self._params.vad_analyzer)
 
@@ -1009,7 +1012,9 @@ class LLMUserAggregator(LLMContextAggregator):
             await self._handle_service_metadata(frame)
             await self.push_frame(frame, direction)
         elif isinstance(frame, SpeechControlParamsFrame):
-            if frame.vad_params and direction == FrameDirection.DOWNSTREAM:
+            if frame.id in self._own_vad_announcement_ids:
+                self._own_vad_announcement_ids.discard(frame.id)
+            elif frame.vad_params and direction == FrameDirection.DOWNSTREAM:
                 self._disable_default_vad()
             await self.push_frame(frame, direction)
         elif isinstance(frame, ProposedUserStartedSpeakingFrame):
@@ -1573,6 +1578,8 @@ class LLMUserAggregator(LLMContextAggregator):
         upstream_frame = frame_cls(**kwargs)
         downstream_frame.broadcast_sibling_id = upstream_frame.id
         upstream_frame.broadcast_sibling_id = downstream_frame.id
+        if isinstance(downstream_frame, SpeechControlParamsFrame) and downstream_frame.vad_params:
+            self._own_vad_announcement_ids.add(downstream_frame.id)
         await self.queue_frame(downstream_frame)
         await self.push_frame(upstream_frame, FrameDirection.UPSTREAM)
 

@@ -84,6 +84,12 @@ class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
         # The analyzer announced its params on start, then stopped handling frames.
         self.assertEqual(vad_params_announced(down), [SileroVADAnalyzer().params])
 
+    async def test_default_vad_keeps_running_after_its_own_announcement(self):
+        aggregator = LLMUserAggregator(LLMContext())
+        update = VADParamsUpdateFrame(params=VADParams(stop_secs=0.3))
+        down, _ = await run_test(Pipeline([aggregator]), frames_to_send=[update])
+        self.assertEqual(vad_params_announced(down), [SileroVADAnalyzer().params, update.params])
+
     async def test_default_vad_stops_when_a_vad_processor_runs_upstream(self):
         vad_processor = VADProcessor(vad_analyzer=SileroVADAnalyzer())
         aggregator = LLMUserAggregator(LLMContext())
