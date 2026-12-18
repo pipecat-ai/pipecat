@@ -577,6 +577,11 @@ class TestFoldPreservesLength(unittest.TestCase):
         # "İ".lower() is "i" + COMBINING DOT ABOVE; folding must not inherit that.
         self.assertEqual(fold_for_matching("\u0130"), "i")
 
+    def test_greek_final_sigma_folds_to_medial_sigma(self):
+        self.assertEqual(fold_for_matching("Σ"), "σ")
+        self.assertEqual(fold_for_matching("ς"), "σ")
+        self.assertEqual(fold_for_matching("ΟΔΟΣ"), fold_for_matching("οδος"))
+
     def test_fold_is_narrow(self):
         """Only the listed variants change -- no blanket Unicode compatibility folding.
 
