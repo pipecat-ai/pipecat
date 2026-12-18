@@ -660,7 +660,7 @@ class LLMService(AIService, Generic[TAdapter]):
             True if this service reports TTFAT.
         """
         if self._reports_ttfat is None:
-            self._reports_ttfat = not self.service_metadata_frame().answers_in_audio
+            self._reports_ttfat = not self.service_metadata_frame().kind.answers_in_audio
         return self._reports_ttfat
 
     @property

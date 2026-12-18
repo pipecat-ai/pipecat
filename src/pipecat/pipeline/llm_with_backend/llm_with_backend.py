@@ -95,19 +95,19 @@ class LLMWithBackend(Pipeline):
         self._frontend = frontend
         self._backend = backend
         self._connector = connector or BackendConnector()
-        frontend_is_realtime = frontend.service_metadata_frame().user_transcript_can_trail_turn
+        frontend_kind = frontend.service_metadata_frame().kind
         self._connector.bind(
             ConnectorContext(
                 backend_name=backend if isinstance(backend, str) else backend.name,
-                frontend_is_realtime=frontend_is_realtime,
+                frontend_kind=frontend_kind,
             )
         )
         if predictive_delegation is not None:
-            if frontend_is_realtime:
+            if frontend_kind.user_transcript_can_trail_turn:
                 raise ValueError(
-                    "Predictive delegation needs a text frontend: a speech-to-speech frontend "
-                    "replies to the user's audio before the turn's transcript reaches its "
-                    "context, so there is no turn to classify in time."
+                    "Predictive delegation needs a frontend that takes the user's turn as text: "
+                    "one that hears the user's audio itself replies before the turn's transcript "
+                    "reaches its context, so there is no turn to classify in time."
                 )
             if self._connector.request_strategy.delegate_needs_arguments:
                 raise ValueError(
