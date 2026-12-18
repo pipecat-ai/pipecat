@@ -409,6 +409,21 @@ class TestPatternPairAggregator(unittest.IsolatedAsyncioTestCase):
         result = await self.aggregator.flush()
         self.assertEqual(result.text, "Hello  there.")
 
+    async def test_keep_pattern_closing_right_after_a_removed_pattern(self):
+        note_handler = AsyncMock()
+        self.aggregator.add_pattern(
+            type="note", start_pattern="[", end_pattern="]", action=MatchAction.KEEP
+        )
+        self.aggregator.on_pattern_match("note", note_handler)
+
+        text = "Hello [aside <test>x</test>] there."
+        results = [result async for result in self.aggregator.aggregate(text)]
+        self.assertEqual(results, [])
+        result = await self.aggregator.flush()
+        self.assertEqual(result.text, "Hello [aside ] there.")
+        note_handler.assert_awaited_once()
+        self.assertEqual(note_handler.await_args[0][0].text, "aside")
+
 
 class TestPatternPairAggregatorTokenMode(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
