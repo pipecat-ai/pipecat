@@ -9,7 +9,9 @@ import io
 import json
 import os
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -47,12 +49,39 @@ USAGE = {"input_tokens": 12, "output_tokens": 0}
 NOUL = {"answer": {"type": "noul", "instructions": "?"}}
 
 
-def _client(handler: Callable[[httpx.Request], httpx.Response], **kwargs) -> NemotronDecisionClient:
+class FakeHttpx:
+    """The ``httpx`` module, with every client it makes answered by a handler.
+
+    Records the arguments and the client of each ``AsyncClient`` it makes.
+    """
+
+    def __init__(self, handler: Callable):
+        self.transport = httpx.MockTransport(handler)
+        self.made: list[tuple[dict, httpx.AsyncClient]] = []
+
+    def __getattr__(self, name: str):
+        return getattr(httpx, name)
+
+    def AsyncClient(self, **kwargs) -> httpx.AsyncClient:
+        """Make a real client that sends its requests to the handler."""
+        client = httpx.AsyncClient(**kwargs, transport=self.transport)
+        self.made.append((kwargs, client))
+        return client
+
+
+@contextmanager
+def _served_by(handler: Callable) -> Iterator[FakeHttpx]:
+    """Answer with ``handler`` the requests of the clients made inside the block."""
+    fake = FakeHttpx(handler)
+    with patch("pipecat.classifiers.nvidia.nemotron_decision.client.httpx", fake):
+        yield fake
+
+
+def _client(handler: Callable, **kwargs) -> NemotronDecisionClient:
     """A client whose requests ``handler`` answers instead of the server."""
     kwargs.setdefault("api_key", "key")
-    client = NemotronDecisionClient(**kwargs)
-    client._http._transport = httpx.MockTransport(handler)
-    return client
+    with _served_by(handler):
+        return NemotronDecisionClient(**kwargs)
 
 
 def _reply(answers: dict, usage: dict | None = USAGE) -> httpx.Response:
@@ -383,13 +412,11 @@ class TestNemotronDecisionClient:
 
     @pytest.mark.asyncio
     async def test_a_slow_server_is_an_error_within_the_timeout(self):
-        class SlowTransport(httpx.AsyncBaseTransport):
-            async def handle_async_request(self, request):
-                await asyncio.sleep(5)
-                return _reply({"answer": _noul(0.5)})
+        async def handler(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(5)
+            return _reply({"answer": _noul(0.5)})
 
-        client = NemotronDecisionClient(api_key="key", timeout=0.05)
-        client._http._transport = SlowTransport()
+        client = _client(handler, timeout=0.05)
 
         with pytest.raises(ClassifierError, match=r"did not answer within 0.05s"):
             await asyncio.wait_for(client.ask("a", NOUL), 1)
@@ -446,22 +473,28 @@ class TestNemotronDecisionClient:
 
     @pytest.mark.asyncio
     async def test_close_releases_the_connection_pool(self):
-        seen = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen.append(request.url.path)
-            return _models(request)
-
-        client = _client(handler)
+        with _served_by(_models) as http:
+            client = NemotronDecisionClient(api_key="key")
         await client.connect()
         await client.close()
-        assert client._http.is_closed
 
-    def test_keeps_idle_connections_open_between_questions(self):
-        client = NemotronDecisionClient(api_key="key")
-        pool = client._http._transport._pool
-        assert pool._keepalive_expiry == 240.0
-        assert pool._http2
+        [(_, made)] = http.made
+        assert made.is_closed
+
+    @pytest.mark.asyncio
+    async def test_keeps_idle_connections_open_between_questions(self):
+        with _served_by(_models) as http:
+            client = NemotronDecisionClient(api_key="key", timeout=4)
+
+        [(kwargs, _)] = http.made
+        assert kwargs == {
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "headers": {"Authorization": "Bearer key"},
+            "timeout": 4,
+            "http2": True,
+            "limits": httpx.Limits(keepalive_expiry=240.0),
+        }
+        await client.close()
 
 
 class TestNemotronDecisionClassifier:
@@ -954,37 +987,69 @@ class TestNemotronDecisionClassifier:
         with pytest.raises(ValueError, match="API key"):
             NemotronDecisionClassifier()
 
-    def test_a_self_hosted_server_needs_no_api_key(self):
-        classifier = NemotronDecisionClassifier(base_url="http://localhost:8000/v1")
-        assert str(classifier.client._http.base_url) == "http://localhost:8000/v1/"
-        assert "Authorization" not in classifier.client._http.headers
+    @pytest.mark.asyncio
+    async def test_a_self_hosted_server_needs_no_api_key(self):
+        seen = []
 
-    def test_a_client_of_its_own_takes_the_model_base_url_and_timeout(self):
-        classifier = NemotronDecisionClassifier(
-            api_key="key",
-            model="nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
-            base_url="https://api.deepinfra.com/v1",
-            timeout=3,
-        )
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Authorization")))
+            return _models(request)
+
+        with _served_by(handler):
+            classifier = NemotronDecisionClassifier(base_url="http://localhost:8000/v1")
+        await classifier.client.connect()
+
+        assert seen == [("http://localhost:8000/v1/models", None)]
+        await classifier.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_a_client_of_its_own_takes_the_model_base_url_and_timeout(self):
+        seen = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), json.loads(request.content)["model"]))
+            await asyncio.sleep(5)
+            return _reply({"answer": _noul(0.5)})
+
+        with _served_by(handler) as http:
+            classifier = NemotronDecisionClassifier(
+                api_key="key",
+                model="nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+                base_url="https://api.deepinfra.com/v1",
+                timeout=0.05,
+            )
 
         assert classifier.model == "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
-        assert str(classifier.client._http.base_url) == "https://api.deepinfra.com/v1/"
-        assert classifier.client._timeout == 3
-        assert classifier.client._http.timeout.read == 3
+        [(kwargs, _)] = http.made
+        assert kwargs["timeout"] == 0.05
+        with pytest.raises(ClassifierError, match=r"did not answer within 0.05s"):
+            await asyncio.wait_for(
+                classifier.yes_no("x", {"answer": YesNoQuestion(instructions="?")}), 1
+            )
+        assert seen == [
+            (
+                "https://api.deepinfra.com/v1/systemone",
+                "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+            )
+        ]
+        await classifier.cleanup()
 
     def test_the_default_model_is_nemotron_decision(self):
         assert NemotronDecisionClassifier(api_key="key").model == "nvidia/nemotron-3.5-decision-8b"
 
     @pytest.mark.asyncio
     async def test_cleanup_closes_only_an_owned_client(self):
-        owned = NemotronDecisionClassifier(api_key="key")
-        await owned.cleanup()
-        assert owned.client._http.is_closed
+        with _served_by(_models) as http:
+            owned = NemotronDecisionClassifier(api_key="key")
+            shared = NemotronDecisionClient(api_key="key")
+        [(_, owned_http), (_, shared_http)] = http.made
 
-        shared = NemotronDecisionClient(api_key="key")
+        await owned.cleanup()
+        assert owned_http.is_closed
+
         classifier = NemotronDecisionClassifier(client=shared)
         await classifier.cleanup()
-        assert not shared._http.is_closed
+        assert not shared_http.is_closed
         await shared.close()
 
     @pytest.mark.asyncio
@@ -1436,25 +1501,43 @@ class TestNemotronDecisionJudge:
         judges = pytest.importorskip("evals.judges")
         return judges.nemotron_classifier
 
-    def test_asks_nvidias_api_catalog_with_the_key_from_the_env(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_asks_nvidias_api_catalog_with_the_key_from_the_env(self, monkeypatch):
         monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-key")
-        classifier = self._factory()({})
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Authorization")))
+            return _models(request)
+
+        with _served_by(handler):
+            classifier = self._factory()({})
+        await classifier.client.connect()
 
         assert classifier.model == DEFAULT_MODEL
-        assert str(classifier.client._http.base_url) == "https://integrate.api.nvidia.com/v1/"
-        assert classifier.client._http.headers["Authorization"] == "Bearer nvapi-key"
+        assert seen == [("https://integrate.api.nvidia.com/v1/models", "Bearer nvapi-key")]
+        await classifier.cleanup()
 
     def test_needs_a_key_for_nvidias_api_catalog(self, monkeypatch):
         monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
         with pytest.raises(ValueError, match="set NVIDIA_API_KEY"):
             self._factory()({})
 
-    def test_a_self_hosted_endpoint_needs_no_key(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_a_self_hosted_endpoint_needs_no_key(self, monkeypatch):
         monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
-        classifier = self._factory()(
-            {"endpoint": "http://localhost:30000/v1/", "model": "nemotron-decision"}
-        )
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Authorization")))
+            return _models(request)
+
+        with _served_by(handler):
+            classifier = self._factory()(
+                {"endpoint": "http://localhost:30000/v1/", "model": "nemotron-decision"}
+            )
+        await classifier.client.connect()
 
         assert classifier.model == "nemotron-decision"
-        assert str(classifier.client._http.base_url) == "http://localhost:30000/v1/"
-        assert "Authorization" not in classifier.client._http.headers
+        assert seen == [("http://localhost:30000/v1/models", None)]
+        await classifier.cleanup()
