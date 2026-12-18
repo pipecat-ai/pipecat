@@ -964,6 +964,35 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         self.socket.sent.clear()
         return item_id
 
+    async def test_an_append_while_the_conversation_is_being_set_up_goes_in_as_an_item(self):
+        # Setting the conversation up ends with a session update. A message appended while
+        # the service is sending that update came too late for the items the set-up sent.
+        sending_session_update = asyncio.Event()
+        session_update_may_finish = asyncio.Event()
+        send = self.socket.send
+
+        async def hold_the_session_update(message: str):
+            if json.loads(message)["type"] == "session.update":
+                sending_session_update.set()
+                await session_update_may_finish.wait()
+            await send(message)
+
+        self.socket.send = hold_the_session_update
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        set_up = asyncio.create_task(self._process(LLMContextFrame(context=context)))
+        await asyncio.wait_for(sending_session_update.wait(), timeout=5)
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The order has shipped."}]
+            )
+        )
+        session_update_may_finish.set()
+        await set_up
+
+        created_items = [e["item"] for e in self._sent() if e["type"] == "conversation.item.create"]
+        self.assertIn("The order has shipped.", json.dumps(created_items))
+
     async def test_an_update_removes_what_the_user_said_before_the_context_records_it(self):
         # A function call's handler resets the context with an update, and the model made
         # the call the moment the user asked, without speaking first. The user's request is
