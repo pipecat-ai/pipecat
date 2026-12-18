@@ -19,12 +19,21 @@ class BookIn(Node):
     class Settings(NodeSettings):
         turnaround_days: int = setting(3, title="Days a repair takes", min=1)
 
-    @function(edge=True, label="booked", save=["bike", "ready_in"])
+    @function(
+        edge=True,
+        label="booked",
+        save={
+            "bike": "The bike as the caller described it.",
+            "ready_in": "Days until collection.",
+        },
+    )
     async def book_in(flow_manager: Any, settings: Settings, bike: str, problem: str):
         return {"bike": bike, "problem": problem, "ready_in": settings.turnaround_days}
 ```
 
 `LookUpRepair` has no function for the LLM: its `on_enter` hook looks the repair up as the call arrives and leaves by one of two outcomes, `found` or `not_found`. Where each function, transition and outcome leads is the graph's to say, with its wires.
+
+The lookup declares its required read with `@state_access(reads=["caller_phone"])`. Only `found` saves the record, with `save=Result("repair", schema=Repair)`. The catalog describes `repair.bike` and `repair.status` for editors. Call `analyze_state(document, REGISTRY)` to check when those values can be used.
 
 ## Register them
 

@@ -53,6 +53,7 @@ the :class:`~pipecat.flows.FlowNode`'s ``parent``, whose subflow is
 Importing :mod:`pipecat.flows` doesn't import this package.
 """
 
+from pipecat.flows.graph.analysis import StateReport, StateWarning, analyze_state
 from pipecat.flows.graph.core import (
     EndNode,
     FlowConfigNode,
@@ -78,6 +79,13 @@ from pipecat.flows.graph.node import (
     transition,
 )
 from pipecat.flows.graph.registry import NodeCatalog, NodeRegistry
+from pipecat.flows.graph.state import (
+    Result,
+    StateDependency,
+    StateField,
+    StateVariable,
+    state_access,
+)
 
 __all__ = [
     # Declaring node types
@@ -91,6 +99,11 @@ __all__ = [
     "outcome",
     "on_enter",
     "on_leave",
+    "state_access",
+    "StateField",
+    "StateVariable",
+    "StateDependency",
+    "Result",
     # Core node types
     "StartNode",
     "FlowConfigNode",
@@ -106,6 +119,9 @@ __all__ = [
     "GraphDocument",
     "GraphIssue",
     "validate_graph",
+    "StateReport",
+    "StateWarning",
+    "analyze_state",
     "export_flow_config",
     # Errors
     "GraphError",

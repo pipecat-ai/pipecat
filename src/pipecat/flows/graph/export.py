@@ -24,6 +24,7 @@ from pipecat.flows.graph.core import SubflowNode
 from pipecat.flows.graph.document import GraphDocument, GraphError, GraphIssue, _parse
 from pipecat.flows.graph.node import _NAME, Node, NodeSettings, _Function, _Outcome, _render
 from pipecat.flows.graph.registry import NodeRegistry, _NodeTypes, _offered, _Resolved
+from pipecat.flows.graph.state import _StateIndex
 
 # The exit of an entry node, which leads to a graph's first node.
 _NEXT = "next"
@@ -127,7 +128,7 @@ def _rules(document: GraphDocument, view: _NodeTypes) -> list[GraphIssue]:
         for key, graph in document.subflows.items()
     }
     globals_ = set(view.global_functions())
-    state = tuple(view.state())
+    state = view.state()
     for key, graph in [(None, document.flow), *document.subflows.items()]:
         issues.extend(_GraphRules(graph, key, view, returns, globals_, state).issues())
     return issues
@@ -151,7 +152,7 @@ class _GraphRules:
         view: _NodeTypes,
         subflows: Mapping[str, bool],
         globals_: Collection[str],
-        state: Collection[str],
+        state: _StateIndex,
     ):
         self._graph = graph
         self._subflow = subflow
@@ -232,15 +233,19 @@ class _GraphRules:
         ):
             issue("missing_subflow", f"runs subflow {resolved.subflow!r}, which the document lacks")
         if _sure(resolved):
-            known = (*self._state, *resolved.own_state)
             for path in resolved.state:
-                if not any(path == key or path.startswith(f"{key}.") for key in known):
+                implicit = any(
+                    path == key or path.startswith(f"{key}.") for key in resolved.own_state
+                )
+                if not self._state.knows(path) and (not implicit or self._state.excludes(path)):
                     issue(
                         "unknown_state",
-                        f"names {{{{ {path} }}}} in a prompt, state that is none of the "
-                        "registry's inputs or state, that no function or exit saves, and "
-                        "that its type's own prompts don't name",
+                        f"names {{{{ {path} }}}} in a prompt, which has no declared state source",
                     )
+            for source, access in resolved.handlers:
+                for path in access.reads:
+                    if not self._state.knows(path):
+                        issue("unknown_state", f"{source} reads undeclared state {path!r}")
 
     def _check_wire(self, wire: GraphDocument.Wire) -> None:
         def issue(code: str, message: str) -> None:

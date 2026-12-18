@@ -8,9 +8,9 @@
 
 import functools
 import inspect
-import re
 import typing
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
@@ -29,6 +29,7 @@ from pipecat.flows.graph.core import (
     TaskNode,
 )
 from pipecat.flows.graph.node import (
+    _PROMPTS,
     Node,
     NodeDeclarationError,
     NodeDisplay,
@@ -41,10 +42,21 @@ from pipecat.flows.graph.node import (
     _FunctionKind,
     _Kind,
     _misread,
+    _Outcome,
     _problems,
     _reads,
     _settings_named,
     function,
+)
+from pipecat.flows.graph.state import (
+    StateDependency,
+    StateField,
+    StateVariable,
+    _Access,
+    _access,
+    _described,
+    _Fields,
+    _StateIndex,
 )
 from pipecat.flows.types import FlowsDirectFunctionWrapper
 
@@ -69,10 +81,6 @@ _KIND_EXITS: dict[str, tuple[_Exit, ...]] = {
     "subflow": (_Exit(RETURN, required=False),),
     "boundary": (),
 }
-
-# What a ``{{ key }}`` placeholder can name: a key of a manager's state, or a
-# path into a mapping held under one.
-_STATE_PATH = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 
 _ExitSetting = Literal["transitions", "functions"]
 
@@ -108,6 +116,9 @@ class NodeCatalog(BaseModel):
         state: The state the bot's code sets during a call, in a hook, an
             action or a function, written as ``inputs`` are. A graph's
             prompts can name it too, at a node it is set before.
+        state_fields: When any source declares field or dependency metadata,
+            all known paths with descriptions, shapes and sources.
+        access: Dependencies declared by handlers, keyed by source.
     """
 
     class Exit(BaseModel):
@@ -190,6 +201,8 @@ class NodeCatalog(BaseModel):
                 each ``tts_say`` action it declares. Each is as written,
                 ``{{ settings.name }}`` and all, so an editor fills a
                 node's settings into it to find the state it names.
+            prompt_fields: Editable prompts and the local settings each can
+                interpolate. An empty list means only state can be inserted.
         """
 
         type: str
@@ -201,6 +214,7 @@ class NodeCatalog(BaseModel):
         exit_settings: dict[str, _ExitSetting] = Field(default_factory=dict)
         functions: list["NodeCatalog.Function"] = Field(default_factory=list)
         texts: list[str] = Field(default_factory=list)
+        prompt_fields: dict[str, list[str]] | None = None
 
     format: Literal["1"] = "1"
     node_types: list[NodeType]
@@ -209,6 +223,8 @@ class NodeCatalog(BaseModel):
     actions: list[Action] = Field(default_factory=list)
     inputs: dict[str, str] = Field(default_factory=dict)
     state: dict[str, str] = Field(default_factory=dict)
+    state_fields: dict[str, StateVariable] | None = None
+    access: dict[str, StateDependency] | None = None
 
 
 class NodeRegistry(Mapping[str, Callable[..., Any]]):
@@ -240,8 +256,8 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
         functions: Sequence[_Code | _Function] = (),
         actions: Sequence[Callable[..., Any]] = (),
         global_functions: Sequence[_Code | _Function] = (),
-        inputs: Mapping[str, str] | None = None,
-        state: Mapping[str, str] | None = None,
+        inputs: _Fields | None = None,
+        state: _Fields | None = None,
     ):
         """Gather and check the node types and the code behind them.
 
@@ -257,10 +273,12 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
                 type's settings.
             inputs: The state the bot's code sets before a flow starts, each
                 a key or a path into a mapping under one, such as
-                ``order.size``, with its description. A graph's prompts may
+                ``order.size``, with a description or :class:`StateField`.
+                A graph's prompts may
                 name them, and a ``FlowConfig``'s ``inputs`` are their keys.
-            state: The state the bot's code sets during a call, in a hook,
-                an action or a function that writes ``flow_manager.state``,
+            state: State supplied externally during a call, such as from
+                application events. Prefer :func:`state_access` for handlers.
+                Each entry is
                 written as ``inputs`` are. A graph's prompts may name it, and
                 it isn't in a ``FlowConfig``'s ``inputs``, as it isn't set
                 when a flow starts. Flows still fails to enter a node whose
@@ -275,8 +293,10 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
         self._tools = _declared(functions, "function")
         self._globals = _declared(global_functions, "global function")
         self._actions = _actions(actions)
-        self._inputs = MappingProxyType(_inputs(inputs or {}, "input"))
-        self._state = MappingProxyType(_inputs(state or {}, "state"))
+        required = _described(inputs or {}, "input")
+        external = _described(state or {}, "state")
+        self._inputs = MappingProxyType({k: v.description for k, v in required.items()})
+        self._state = MappingProxyType({k: v.description for k, v in external.items()})
         if both := sorted(set(self._inputs) & set(self._state)):
             raise NodeDeclarationError(
                 f"{', '.join(both)} is both an input, set before a flow starts, and state set "
@@ -285,7 +305,41 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
         self._handlers = MappingProxyType(
             _handlers(self._types, self._tools, self._globals, self._actions)
         )
+        self._index = _StateIndex()
+        self._index.add("input", required)
+        self._index.add("external", external)
+        self._extended = any(
+            isinstance(v, StateField) for v in (*(inputs or {}).values(), *(state or {}).values())
+        )
+        for source, declaration in self._declarations():
+            fields = dict.fromkeys(declaration.save, StateField())
+            if declaration.save_as:
+                fields[declaration.save_as] = StateField()
+            fields.update(declaration.outputs)
+            self._extended |= bool(declaration.outputs)
+            self._index.add(source, fields)
+            if isinstance(declaration, _Function):
+                self._index.handler(source, _access(declaration.implementation))
+        for name, action in self._actions.items():
+            self._index.handler(f"action.{name}", _access(action))
+        for cls in self._types.values():
+            self._index.handler(f"node.{cls.type}", cls._state_access())
+            for hook in cls.hooks:
+                self._index.handler(
+                    f"node.{cls.type}.hook.{hook.name}", _access(hook.implementation)
+                )
         self._view = _RegistryNodeTypes(self)
+
+    def _declarations(self) -> Iterator[tuple[str, _Function | _Outcome]]:
+        for name, tool in self._tools.items():
+            yield f"function.{name}", tool
+        for name, tool in self._globals.items():
+            yield f"global.{name}", tool
+        for cls in self._types.values():
+            for offer in cls.functions:
+                yield f"node.{cls.type}.function.{offer.name}", offer
+            for exit in cls.outcomes:
+                yield f"node.{cls.type}.outcome.{exit.name}", exit
 
     @property
     def node_types(self) -> Mapping[str, type[Node]]:
@@ -315,6 +369,10 @@ class NodeRegistry(Mapping[str, Callable[..., Any]]):
             ],
             inputs=dict(self._inputs),
             state=dict(self._state),
+            state_fields=deepcopy(self._index.fields)
+            if self._extended or self._index.access
+            else None,
+            access=deepcopy(self._index.access) or None,
         )
 
     def __getitem__(self, name: str) -> Callable[..., Any]:
@@ -404,24 +462,6 @@ def _actions(listed: Sequence[Any]) -> dict[str, Callable[..., Any]]:
             raise NodeDeclarationError(f"two actions are called {name!r}")
         actions[name] = action
     return actions
-
-
-def _inputs(inputs: Mapping[str, str], what: str) -> dict[str, str]:
-    """``inputs`` or ``state``, checked: each a path a prompt can name, with its description."""
-    for key, text in inputs.items():
-        if (
-            not isinstance(key, str)
-            or not _STATE_PATH.fullmatch(key)
-            or key.partition(".")[0] == "settings"
-        ):
-            raise NodeDeclarationError(
-                f"{what} {key!r} isn't state a prompt can name: a key, or keys joined by dots, "
-                "each letters, digits and underscores, not starting with a digit, and not "
-                "under 'settings', which names a node's settings"
-            )
-        if not isinstance(text, str):
-            raise NodeDeclarationError(f"{what} {key!r} is described by a string")
-    return dict(inputs)
 
 
 def _handlers(
@@ -575,6 +615,20 @@ def _exits(cls: type[Node], offered: Sequence[_Function] | None = None) -> tuple
     return (*(e for f in functions for e in f.exits), *(o.exit for o in cls.outcomes))
 
 
+def _prompt_fields(cls: type[Node]) -> dict[str, list[str]] | None:
+    if issubclass(cls, FlowConfigNode):
+        return {field: [] for field in (*_PROMPTS, "pre_actions", "post_actions")}
+    if issubclass(cls, TaskNode):
+        return {"task": [], "role": []}
+    if issubclass(cls, EndNode):
+        return {"text": []}
+    if not cls._prompts_as_settings:
+        return None
+    fields = cls.Settings.model_fields
+    names = [name for name in fields if name not in _PROMPTS]
+    return {name: names for name in _PROMPTS if name in fields} or None
+
+
 def _node_type_item(cls: type[Node], tools: Mapping[str, _Function]) -> NodeCatalog.NodeType:
     """A node type's catalog item."""
     return NodeCatalog.NodeType(
@@ -587,6 +641,7 @@ def _node_type_item(cls: type[Node], tools: Mapping[str, _Function]) -> NodeCata
         exit_settings=_exit_settings(cls.Settings),
         functions=[_function_item(f, tools) for f in cls.functions],
         texts=_own_texts(cls),
+        prompt_fields=_prompt_fields(cls),
     )
 
 
@@ -638,6 +693,8 @@ class _Resolved:
         state: The state the node's prompts name, its settings filled in.
         own_state: The state the node type's own prompts name, which its
             code is relied on to set.
+        handlers: Dependencies in execution order.
+        offers: Resolved declarations including the node's save policy.
     """
 
     kind: _Kind
@@ -649,6 +706,8 @@ class _Resolved:
     subflow: str | None = None
     state: tuple[str, ...] = ()
     own_state: tuple[str, ...] = ()
+    handlers: tuple[tuple[str, _Access], ...] = ()
+    offers: tuple[_Function, ...] = ()
 
 
 # The graph rules read node types only through this.
@@ -661,7 +720,7 @@ class _NodeTypes(Protocol):
         """The names of the functions offered at every node."""
         ...
 
-    def state(self) -> Collection[str]:
+    def state(self) -> _StateIndex:
         """The state a prompt can name at any node: keys, and paths under them."""
         ...
 
@@ -671,7 +730,6 @@ class _RegistryNodeTypes:
 
     def __init__(self, registry: NodeRegistry):
         self._registry = registry
-        self._state: tuple[str, ...] | None = None
 
     def resolve(self, node_type: str, settings: Mapping[str, Any]) -> _Resolved | None:
         registry = self._registry
@@ -719,31 +777,39 @@ class _RegistryNodeTypes:
             unknown_actions=tuple(_unknown_actions(actions, registry._actions)),
             state=tuple(node_placeholders(fields)),
             own_state=_own_state(cls),
+            offers=tuple(offered),
+            handlers=tuple(_handlers_used(registry, cls, offered, fields)),
         )
 
     def global_functions(self) -> Collection[str]:
         return self._registry._globals.keys()
 
-    def state(self) -> Collection[str]:
-        # The inputs and state, and every key a function or exit of the registry keeps.
-        if self._state is None:
-            registry = self._registry
-            kept = [
-                *registry._tools.values(),
-                *registry._globals.values(),
-                *(d for cls in registry._types.values() for d in (*cls.functions, *cls.outcomes)),
-            ]
-            self._state = tuple(
-                dict.fromkeys(
-                    [
-                        *registry.inputs,
-                        *registry.state,
-                        *(key for d in kept for key in d.save),
-                        *(d.save_as for d in kept if d.save_as),
-                    ]
-                )
-            )
-        return self._state
+    def state(self) -> _StateIndex:
+        return self._registry._index
+
+
+def _handlers_used(
+    registry: NodeRegistry, cls: type[Node], offered: Sequence[_Function], fields: Mapping[str, Any]
+) -> Iterator[tuple[str, _Access]]:
+    """Dependencies in call order. Leave hooks can supply later handlers, after prompt filling."""
+    for phase in ("pre_actions", "enter", "function", "post_actions", "leave"):
+        if phase in ("pre_actions", "post_actions"):
+            for action in fields[phase]:
+                name = action.get("handler")
+                if name in registry._actions:
+                    yield f"{phase}.{name}", _access(registry._actions[name])
+        elif phase == "function":
+            for f in (*offered, *registry._globals.values()):
+                if f.kind != "transition_only":
+                    tool = f if f.implementation else registry._tools.get(f.name)
+                    if tool:
+                        yield f"function.{f.name}", _access(tool.implementation)
+        else:
+            if phase == "enter":
+                yield "enter", cls._state_access()
+            for hook in cls.hooks:
+                if hook.when == phase:
+                    yield f"{phase}.{hook.name}", _access(hook.implementation)
 
 
 def _own_texts(cls: type[Node]) -> list[str]:

@@ -132,9 +132,8 @@ class GraphIssue(BaseModel):
         not_started         a start's "next" isn't wired
         initial_node        a start leads straight to a "return" node
         unwired_exit        an exit that has to be wired isn't
-        unknown_state       a node's prompt names state that no input or state
-                            of the registry declares, no function or exit
-                            saves, and its type's own prompts don't name
+        unknown_state       an unknown prompt or required handler path,
+                            including children excluded by a closed schema
         not_runnable        Flows refuses what the graph exports to
 
     Every issue blocks exporting the graph.

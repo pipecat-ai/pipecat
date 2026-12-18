@@ -41,8 +41,10 @@ from pydantic import (
 )
 from pydantic_core import ErrorDetails, PydanticCustomError, PydanticUndefined
 
-from pipecat.flows import FlowConfig, FlowError, FlowNode, NodeData
+from pipecat.flows import FlowConfig, FlowNode, NodeData
 from pipecat.flows.config import case_key
+from pipecat.flows.graph.state import NodeDeclarationError as NodeDeclarationError
+from pipecat.flows.graph.state import StateField, _Access, _Save, _saving
 from pipecat.flows.types import FlowsDirectFunctionWrapper
 
 # What a node type, and a graph's node and subflow, can be called.
@@ -67,10 +69,6 @@ _Code = Callable[..., Awaitable[Any]]
 _Kind = Literal["entry", "node", "subflow", "boundary"]
 _FunctionKind = Literal["node", "edge", "branch", "transition_only"]
 _Model = TypeVar("_Model", bound=BaseModel)
-
-
-class NodeDeclarationError(FlowError, TypeError):
-    """Raised at import when a node type or one of its declarations is wrong."""
 
 
 class NodeDisplay(BaseModel):
@@ -252,6 +250,7 @@ class _Function:
     default: str | None = None
     save: tuple[str, ...] = ()
     save_as: str | None = None
+    outputs: tuple[tuple[str, StateField], ...] = ()
 
     @property
     def exits(self) -> tuple[_Exit, ...]:
@@ -280,6 +279,7 @@ class _Outcome:
     later: bool = False
     save: tuple[str, ...] = ()
     save_as: str | None = None
+    outputs: tuple[tuple[str, StateField], ...] = ()
 
     @property
     def exit(self) -> _Exit:
@@ -336,7 +336,7 @@ def function(
     field: str | None = None,
     cases: Mapping[Any, str] | None = None,
     default: str | None = None,
-    save: Sequence[str] = (),
+    save: _Save = (),
     save_as: str | None = None,
 ) -> _Function: ...
 
@@ -349,7 +349,7 @@ def function(
     field: str | None = None,
     cases: Mapping[Any, str] | None = None,
     default: str | None = None,
-    save: Sequence[str] = (),
+    save: _Save = (),
     save_as: str | None = None,
 ) -> _PendingFunction: ...
 
@@ -364,7 +364,7 @@ def function(
     field: str | None = None,
     cases: Mapping[Any, str] | None = None,
     default: str | None = None,
-    save: Sequence[str] = (),
+    save: _Save = (),
     save_as: str | None = None,
 ) -> _Function | _PendingFunction:
     """Declare a function a node offers: a Flows direct function the LLM calls.
@@ -402,8 +402,9 @@ def function(
         field: The field of the result a branch picks its case by.
         cases: A branch's cases: each value's exit label, by value.
         default: The label of a branch's exit for any other value.
-        save: Fields of the result to keep in state under their own names, as
-            Flows' ``save``.
+        save: Result fields to keep under their own names, as a mapping of names
+            to descriptions or :class:`StateField` values, or a list of names.
+            Use :class:`Result` to keep the whole value under a single name.
         save_as: A state key to keep the whole result under.
 
     Returns:
@@ -459,7 +460,7 @@ def outcome(
     *,
     label: str | None = None,
     later: bool = False,
-    save: Sequence[str] = (),
+    save: _Save = (),
     save_as: str | None = None,
 ) -> _Outcome:
     """Declare a way out of a node that its own code takes, not the LLM.
@@ -491,8 +492,9 @@ def outcome(
         label: The label of its exit.
         later: Whether code can take it after the flow has left the node, as
             Flows' ``later``.
-        save: Fields of the result it is taken with to keep in state under
-            their own names, as Flows' ``save``.
+        save: Result fields to keep under their own names, as a mapping of names
+            to descriptions or :class:`StateField` values, or a list of names.
+            Use :class:`Result` to keep the whole value under a single name.
         save_as: A state key to keep the whole result under.
 
     Returns:
@@ -503,8 +505,11 @@ def outcome(
     """
     what = f"outcome {name!r}"
     _check_name(name, what)
+    save, save_as, outputs = _saving(save, save_as, what)
     way_out = _flows(FlowConfig.Exit, {"later": later, "save": save, "save_as": save_as}, what)
-    return _Outcome(name, label, way_out.later, tuple(way_out.save), way_out.save_as)
+    return _Outcome(
+        name, label, way_out.later, tuple(way_out.save), way_out.save_as, tuple(outputs.items())
+    )
 
 
 def on_enter(hook: _Code | staticmethod | classmethod) -> _Hook:
@@ -619,6 +624,11 @@ class Node:
     # whose prompts are written from settings they declare themselves.
     _prompts_as_settings: ClassVar[bool] = True
 
+    @classmethod
+    def _state_access(cls) -> _Access:
+        """Dependencies of built-in node code outside its decorated handlers."""
+        return _Access()
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Gather the node type's declarations and check it."""
         super().__init_subclass__(**kwargs)
@@ -679,13 +689,19 @@ def _declare_function(
     field: str | None,
     cases: Mapping[Any, str] | None,
     default: str | None,
-    save: Sequence[str],
+    save: _Save,
     save_as: str | None,
 ) -> _Function:
     what = f"function {name!r}"
     _check_name(name, what)
+    save, save_as, outputs = _saving(save, save_as, what)
     entry = _flows(FlowConfig.Function, {"name": name, "save": save, "save_as": save_as}, what)
-    common = {"implementation": code, "save": tuple(entry.save), "save_as": entry.save_as}
+    common = {
+        "implementation": code,
+        "save": tuple(entry.save),
+        "save_as": entry.save_as,
+        "outputs": tuple(outputs.items()),
+    }
     if field is None and cases is None and default is None:
         if label is not None and not edge:
             raise NodeDeclarationError(f"{what}: label= labels an edge's exit; add edge=True")

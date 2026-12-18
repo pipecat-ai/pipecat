@@ -6,7 +6,7 @@
 
 """Write ``src/pipecat/flows/graph/graph.schema.json``, for editors and tools to vendor.
 
-It describes ``GraphDocument``, ``NodeCatalog`` and ``GraphIssue`` under
+It describes ``GraphDocument``, ``NodeCatalog`` ``GraphIssue`` and ``StateReport`` under
 ``$defs``, the models' docstrings as descriptions.
 ``tests/test_flows_graph_schema.py`` fails when it drifts from the models::
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 from pydantic.json_schema import models_json_schema
 
-from pipecat.flows.graph import GraphDocument, GraphIssue, NodeCatalog
+from pipecat.flows.graph import GraphDocument, GraphIssue, NodeCatalog, StateReport
 
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "src/pipecat/flows/graph/graph.schema.json"
 
@@ -30,7 +30,7 @@ MODELS = (GraphDocument, NodeCatalog, GraphIssue)
 
 def render_schema() -> str:
     """The schema file's content."""
-    _, schema = models_json_schema([(model, "validation") for model in MODELS])
+    _, schema = models_json_schema([(model, "validation") for model in (*MODELS, StateReport)])
     schema = {
         "$schema": JSON_SCHEMA_DIALECT,
         "title": "pipecat.flows.graph formats",
