@@ -28,7 +28,7 @@ from pipecat.flows import (
     NodeEntered,
     flows_tool_options,
 )
-from pipecat.frames.frames import LLMUpdateSettingsFrame
+from pipecat.frames.frames import BotStoppedSpeakingFrame, LLMUpdateSettingsFrame
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from tests.flows_test_helpers import (
@@ -1127,6 +1127,7 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
     async def test_entering_a_node_leaves_it_unshared(self):
         for render in (False, True):
             with self.subTest(render_placeholders=render):
+                kitchen_checks.clear()
                 flow_manager = self.make_manager(make_flow(config()))
                 node: NodeConfig = {
                     "name": "shared",
@@ -1139,10 +1140,18 @@ class TestWithFlowManager(unittest.IsolatedAsyncioTestCase):
 
                 message = node["task_messages"][0]
                 self.assertFalse(any(m is message for m in self.queued_messages()))
-                deferred = flow_manager._action_manager._deferred_post_actions
-                self.assertEqual(len(deferred), 1)
-                self.assertIsNot(deferred, node["post_actions"])
-                self.assertFalse(any(a is node["post_actions"][0] for a in deferred))
+                # Editing the node in place leaves the post-actions deferred on entry as they were.
+                action = node["post_actions"][0]
+                action["channel"] = "#edited"
+                node["post_actions"].append({"type": "function", "handler": check_kitchen_status})
+                self.assertEqual(kitchen_checks, [])
+                await self.mock_worker.on_frame_reached_downstream(
+                    self.mock_worker, BotStoppedSpeakingFrame()
+                )
+                self.assertEqual(
+                    kitchen_checks, [{"type": "function", "handler": check_kitchen_status}]
+                )
+                self.assertIsNot(kitchen_checks[0], action)
 
     async def test_contract_violation_reaches_llm_as_error(self):
         flow = make_flow(single_node({"name": "returns_bare"}))

@@ -50,6 +50,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
     StartFrame,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
@@ -448,10 +449,14 @@ async def _run_session(client_version: str, params: RTVIObserverParams = _EVERYT
         await session.push(TTSStartedFrame())
         await session.push(BotStartedSpeakingFrame())
         await session.push(TTSAudioRawFrame(audio=b"\1\0" * 160, sample_rate=16000, num_channels=1))
-        spoken = AggregatedTextFrame("It's sunny.", TextType.SENTENCE)
+        # A bot that speaks with several voices says who speaks each segment.
+        speaker = TranscriptionSpeaker(label="Harper", number=1)
+        spoken = AggregatedTextFrame("It's sunny.", TextType.SENTENCE, speaker=speaker)
         spoken.will_be_spoken = True
         await session.push(spoken, source=session.output)
-        await session.push(TTSTextFrame("It's sunny.", TextType.SENTENCE), source=session.output)
+        await session.push(
+            TTSTextFrame("It's sunny.", TextType.SENTENCE, speaker=speaker), source=session.output
+        )
         await session.push(InterruptionFrame())
         await session.push(BotStoppedSpeakingFrame())
         await session.push(TTSStoppedFrame())

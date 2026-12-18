@@ -830,6 +830,14 @@ SERVICE_CONFIGS = {
         "    ),\n"
         ")\n"
     ),
+    "soniox_omnio_realtime": (
+        "llm = SonioxOmnioLLMService(\n"
+        '    api_key=os.environ["SONIOX_API_KEY"],\n'
+        "    settings=SonioxOmnioLLMService.Settings(\n"
+        '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "    ),\n"
+        ")\n"
+    ),
     "zoom_ai_realtime": (
         "llm = ZoomAIRealtimeLLMService(\n"
         '    api_key=os.environ["ZOOM_AI_API_KEY"],\n'

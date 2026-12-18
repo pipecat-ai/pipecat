@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     TTSAudioRawFrame,
     TTSTextFrame,
     UserBackchannelFrame,
@@ -407,6 +408,38 @@ class TestRTVIObserverSegments(unittest.IsolatedAsyncioTestCase):
             [(data.spoken_status, data.delivery) for data in self._sent_outputs()],
             [("new", None), ("in-progress", ["calm"]), ("completed", ["excited", "emphasis"])],
         )
+
+    async def _speak_as_nolan(self):
+        nolan = TranscriptionSpeaker(label="Nolan", number=2)
+        segment = self._segment("I did.", TextType.SENTENCE)
+        segment.speaker = nolan
+        progress = self._progress(segment, "I did.", "")
+        progress.speaker = nolan
+        await self._push(segment)
+        await self._push(self._word("I did.", segment))
+        await self._push(progress)
+        return nolan
+
+    async def test_every_message_of_a_segment_carries_its_speaker(self):
+        nolan = await self._speak_as_nolan()
+
+        self.assertEqual(
+            [(data.spoken_status, data.speaker) for data in self._sent_outputs()],
+            [("new", nolan), ("completed", nolan)],
+        )
+
+    async def test_the_speaker_is_kept_from_older_clients(self):
+        await self._use_observer(client_version=[2, 4, 0])
+        await self._speak_as_nolan()
+
+        outputs = [
+            call.args[0].model_dump(exclude_none=True)["data"]
+            for call in self.observer.send_rtvi_message.await_args_list
+            if isinstance(call.args[0], RTVI.BotOutputMessage)
+        ]
+        self.assertEqual(len(outputs), 2)
+        for data in outputs:
+            self.assertNotIn("speaker", data)
 
     async def test_an_expression_sound_is_a_segment_of_its_own_once_performed(self):
         laugh = TTSTextFrame("laugh", TextType.EXPRESSION_SOUND, context_id="turn")
