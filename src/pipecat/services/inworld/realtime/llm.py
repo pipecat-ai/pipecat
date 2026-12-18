@@ -1123,7 +1123,7 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         transcript = evt.transcript.strip() if evt.transcript else ""
         if transcript:
             frame = TranscriptionFrame(transcript, "", time_now_iso8601(), result=evt)
-            frame.realtime_provider_item_id = evt.item_id
+            frame.llm_provider_item_id = evt.item_id
             await self.push_frame(frame, FrameDirection.UPSTREAM)
 
     async def _handle_evt_response_done(self, evt):
@@ -1169,13 +1169,13 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         # to avoid duplication since the realtime API manages its own context).
         llm_text_frame = LLMTextFrame(text)
         llm_text_frame.append_to_context = False
-        llm_text_frame.realtime_provider_item_id = item_id
+        llm_text_frame.llm_provider_item_id = item_id
         await self.push_frame(llm_text_frame)
 
         # Push TTSTextFrame for output aggregation
         tts_text_frame = TTSTextFrame(text, text_type=TextType.SENTENCE)
         tts_text_frame.includes_inter_frame_spaces = True
-        tts_text_frame.realtime_provider_item_id = item_id
+        tts_text_frame.llm_provider_item_id = item_id
         await self.push_frame(tts_text_frame)
 
     async def _handle_evt_function_call_arguments_done(self, evt):
