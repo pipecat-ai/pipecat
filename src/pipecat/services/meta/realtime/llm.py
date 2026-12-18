@@ -14,11 +14,10 @@ events are described in :mod:`pipecat.services.meta.realtime.events`.
 import asyncio
 import base64
 import json
-import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from loguru import logger
 from websockets.asyncio.client import ClientConnection
@@ -57,7 +56,6 @@ from pipecat.frames.frames import (
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
-    LLMStandardMessage,
     standard_message_text,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -72,15 +70,8 @@ from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
-from pipecat.workers.llm.backend_llm_worker import (
-    BackendError,
-    BackendIdle,
-    BackendLLMWorker,
-    BackendOutput,
-    BackendToolCall,
-    _BackendSession,
-    _render_transcript_request,
-)
+from pipecat.workers.llm.backend_llm_worker import BackendLLMWorker
+from pipecat.workers.llm.client_delegation import _chunk_text, _ClientDelegations
 
 META_REALTIME_WS_URL = "wss://api.meta.ai/v1/voice/realtime"
 META_REALTIME_MODEL = "muse-realtime-voice-1.0"
@@ -114,9 +105,6 @@ _MAX_APPEND_BYTES = 16384
 # instead, in real time, until the user's audio resumes.
 _IDLE_SILENCE_AFTER_SECS = 30.0
 _SILENCE_CHUNK_SECS = 0.1
-
-#: How long a client delegation waits for the session with the backend to open.
-BACKEND_ATTACH_TIMEOUT_SECS = 5.0
 
 # One conversation item takes 1,024 tokens of text. A backend's output is split
 # into items measured against a lower budget, since what counts them is an estimate.
@@ -235,21 +223,6 @@ class ClientDelegation:
 
     backend: BackendLLMWorker | str
     timeout_secs: float = 120.0
-
-
-@dataclass
-class _DelegationInProgress:
-    """A client delegation the backend is working on.
-
-    Parameters:
-        id: The delegation's id, which its results name.
-        answered: Whether the backend has sent a spoken output for it yet.
-        timeout_task: The task that abandons it if the backend takes too long.
-    """
-
-    id: str
-    answered: bool = False
-    timeout_task: asyncio.Task | None = None
 
 
 def _validate_settings(settings: LLMSettings) -> None:
@@ -541,18 +514,17 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._warned_delegation_instructions_unused = False
         self._warned_audio_dropped = False
 
-        # Client delegation: the conversation not yet sent to the backend,
-        # whether the backend has had a delegation before, the session with
-        # it, the delegation it is working on and the ones waiting their turn.
-        self._transcript_fragments: list[dict[str, str]] = []
-        self._delegated_before = False
-        self._backend_session: _BackendSession | None = None
-        self._backend_session_task: asyncio.Task | None = None
-        # Set while the session with the backend is open, so a delegation
-        # that starts just after attaching waits for it.
-        self._backend_attached = asyncio.Event()
-        self._current_delegation: _DelegationInProgress | None = None
-        self._queued_delegations: deque[tuple[str, str]] = deque()
+        # Client delegation: the delegations run through the backend worker.
+        self._client_delegations = (
+            _ClientDelegations(
+                self,
+                backend=delegation.backend,
+                timeout_secs=delegation.timeout_secs,
+                deliver=self._send_delegation_output,
+            )
+            if isinstance(delegation, ClientDelegation)
+            else None
+        )
 
         # Responses delegation: each unanswered call's delegation, the
         # delegations whose step is still announcing calls (until its
@@ -675,7 +647,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await super().cleanup()
         self._closing = True
         await self._disconnect()
-        await self._detach_backend()
+        if self._client_delegations is not None:
+            await self._client_delegations.detach()
 
     async def _update_settings(self, delta: Settings) -> dict[str, Any]:
         """Apply a settings delta, opening a new session if the session's settings changed.
@@ -996,165 +969,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     # client delegation
     #
 
-    def _remember_fragment(self, role: Literal["user", "assistant"], delta: str):
-        """Keep a transcript fragment for the next client delegation.
-
-        Consecutive fragments from the same speaker are joined as they arrive,
-        giving the backend whole utterances to read. Deltas carry their own
-        leading spaces, so they concatenate into the original text unaltered.
-        """
-        if not isinstance(self._delegation, ClientDelegation):
-            return
-        fragments = self._transcript_fragments
-        if fragments and fragments[-1]["role"] == role:
-            fragments[-1]["content"] += delta
-        elif delta.strip():
-            fragments.append({"role": role, "content": delta.lstrip()})
-
-    def _take_transcript(self) -> list[LLMStandardMessage]:
-        """Take the conversation recorded since the previous delegation."""
-        taken, self._transcript_fragments = self._transcript_fragments, []
-        return [
-            cast(LLMStandardMessage, {"role": f["role"], "content": f["content"].strip()})
-            for f in taken
-            if f["content"].strip()
-        ]
-
-    async def _run_backend_session(self):
-        """Hold the session with the backend, passing what it produces to the voice model."""
-        config = self._delegation
-        assert isinstance(config, ClientDelegation)
-        backend_name = config.backend if isinstance(config.backend, str) else config.backend.name
-        try:
-            async with _BackendSession(
-                self.pipeline_worker, backend_name, timeout_secs=config.timeout_secs
-            ) as session:
-                self._backend_session = session
-                self._backend_attached.set()
-                async for event in session:
-                    await self._on_backend_event(event)
-                if not session.detached:
-                    logger.warning(f"{self}: backend '{backend_name}' went away")
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.error(f"{self}: the session with backend '{backend_name}' failed: {e}")
-        finally:
-            self._backend_attached.clear()
-            self._backend_session = None
-
-    async def _on_backend_event(
-        self, event: BackendOutput | BackendToolCall | BackendIdle | BackendError
-    ):
-        current = self._current_delegation
-        if isinstance(event, BackendToolCall):
-            # Reported to clients as ExternalFunctionCall frames.
-            await self.push_frame(event.to_frame())
-        elif isinstance(event, BackendOutput):
-            if not event.text:
-                return
-            if current is not None and event.prefers_spoken:
-                current.answered = True
-            await self._send_delegation_output(
-                current.id if current else None, event.text, spoken=event.prefers_spoken
-            )
-        elif isinstance(event, BackendError):
-            if current is not None:
-                logger.warning(f"{self}: delegation {current.id} failed: {event.error}")
-                await self._send_delegation_output(
-                    current.id, "The delegated work could not be completed.", spoken=True
-                )
-                await self.push_error(error_msg=f"Delegation {current.id} failed: {event.error}")
-                await self._finish_delegation()
-        elif isinstance(event, BackendIdle):
-            if current is not None:
-                if not current.answered:
-                    # The voice model has told the user it's on it, so a run
-                    # that produced nothing spoken still gets a word back.
-                    logger.warning(f"{self}: delegation {current.id} produced no spoken output")
-                    await self._send_delegation_output(
-                        current.id, "The delegated work finished without an answer.", spoken=True
-                    )
-                await self._finish_delegation()
-
-    async def _start_delegation(self, delegation_id: str, request: str):
-        config = self._delegation
-        assert isinstance(config, ClientDelegation)
-        current = self._current_delegation = _DelegationInProgress(id=delegation_id)
-        current.timeout_task = self.create_task(
-            self._delegation_timeout(current, config.timeout_secs),
-            f"delegation_timeout:{delegation_id}",
-        )
-        try:
-            async with asyncio.timeout(BACKEND_ATTACH_TIMEOUT_SECS):
-                await self._backend_attached.wait()
-            session = self._backend_session
-            if session is None:
-                raise RuntimeError("the backend is not attached")
-            await session.send(request)
-        except Exception as e:
-            logger.warning(f"{self}: delegation {delegation_id} failed: {e}")
-            await self._send_delegation_output(
-                delegation_id, "The delegated work could not be completed.", spoken=True
-            )
-            await self.push_error(error_msg=f"Delegation {delegation_id} failed: {e}", exception=e)
-            await self._finish_delegation()
-
-    async def _finish_delegation(self):
-        """Close the delegation in progress and start the next one waiting, if any."""
-        current = self._current_delegation
-        self._current_delegation = None
-        if current is not None and current.timeout_task is not None:
-            if current.timeout_task is not asyncio.current_task():
-                await self.cancel_task(current.timeout_task)
-            current.timeout_task = None
-        if self._queued_delegations:
-            delegation_id, request = self._queued_delegations.popleft()
-            await self._start_delegation(delegation_id, request)
-
-    async def _delegation_timeout(self, current: _DelegationInProgress, timeout_secs: float):
-        await asyncio.sleep(timeout_secs)
-        if self._current_delegation is not current:
-            return
-        logger.warning(f"{self}: delegation {current.id} timed out; abandoning it")
-        current.timeout_task = None
-        # The backend may still be at work on it. Detaching stops that work, so
-        # none of it is reported under a later delegation.
-        await self._detach_backend()
-        await self._attach_backend()
-        await self._send_delegation_output(
-            current.id, "The delegated work could not be completed.", spoken=True
-        )
-        await self._finish_delegation()
-
-    async def _abandon_delegations(self):
-        """Drop the delegation in progress and the ones waiting: the session they belong to is over.
-
-        The backend is detached, which stops its work; the next session
-        attaches again.
-        """
-        self._queued_delegations.clear()
-        current = self._current_delegation
-        self._current_delegation = None
-        if current is not None and current.timeout_task is not None:
-            await self.cancel_task(current.timeout_task)
-            current.timeout_task = None
-        await self._detach_backend()
-
-    async def _attach_backend(self):
-        """Open the session with the backend, when client delegation is configured and none is open."""
-        if isinstance(self._delegation, ClientDelegation) and self._backend_session_task is None:
-            self._backend_session_task = self.create_task(
-                self._run_backend_session(), "backend_session"
-            )
-
-    async def _detach_backend(self):
-        """Close the session with the backend, which stops its work."""
-        if self._backend_session_task is not None:
-            await self.cancel_task(self._backend_session_task)
-            self._backend_session_task = None
-
-    async def _send_delegation_output(self, delegation_id: str | None, text: str, *, spoken: bool):
+    async def _send_delegation_output(self, delegation_id: str | None, text: str, spoken: bool):
         """Give the voice model what the backend produced, for it to tell the user or keep in mind.
 
         What the backend wants heard is the delegation's result, followed by a
@@ -1452,7 +1267,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             if history and history[-1].role in ("user", "developer"):
                 self._response_pending = True
         self._receive_task = self.create_task(self._receive_task_handler(websocket), "receive")
-        await self._attach_backend()
+        if self._client_delegations is not None:
+            await self._client_delegations.attach()
         self._last_user_audio_at = time.monotonic()
         self._idle_task = self.create_task(self._idle_task_handler(websocket), "idle-silence")
         logger.debug(f"{self}: connected to Muse Realtime Voice")
@@ -1508,7 +1324,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             logger.debug(f"{self}: error while disconnecting: {e}")
         finally:
             self._reset_session_state()
-            await self._abandon_delegations()
+            if self._client_delegations is not None:
+                await self._client_delegations.abandon()
             if self._closing:
                 self._pending_audio.clear()
                 self._response_pending = False
@@ -1585,7 +1402,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await self._end_response()
         await self.stop_all_metrics()
         self._reset_session_state()
-        await self._abandon_delegations()
+        if self._client_delegations is not None:
+            await self._client_delegations.abandon()
 
         closed = f"{websocket.close_code} {websocket.close_reason}".strip()
         result = self._session_failures.record(time.monotonic() - self._session_opened_at)
@@ -1620,7 +1438,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
         elif isinstance(event, events.InputAudioTranscriptionDeltaEvent):
             if event.delta:
-                self._remember_fragment("user", event.delta)
+                if self._client_delegations is not None:
+                    self._client_delegations.remember("user", event.delta)
                 await self.push_frame(
                     InterimTranscriptionFrame(event.delta, "", time_now_iso8601(), result=event),
                     FrameDirection.UPSTREAM,
@@ -1649,7 +1468,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             await self._handle_audio_delta(event)
         elif isinstance(event, events.ResponseOutputAudioTranscriptDeltaEvent):
             if event.delta and not self._interrupted(event.response_id):
-                self._remember_fragment("assistant", event.delta)
+                if self._client_delegations is not None:
+                    self._client_delegations.remember("assistant", event.delta)
                 await self._push_output_transcript(event.delta)
         elif isinstance(event, events.ResponseDoneEvent):
             await self._handle_response_done(event)
@@ -1743,24 +1563,10 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
     async def _handle_delegation_created(self, event: events.ConversationDelegationCreatedEvent):
         logger.debug(f"{self}: delegation {event.delegation_id} created")
         await self._call_event_handler("on_delegation_created", event)
-        if not isinstance(self._delegation, ClientDelegation):
-            # With Responses delegation the event only reports the handoff:
-            # the backend calls the functions it needs itself.
-            return
-        # The backend is handed the conversation since the last delegation
-        # and works out the request from it. The transcript is taken now, so
-        # a delegation that waits its turn still reads what prompted it.
-        request = _render_transcript_request(
-            self._take_transcript(), first=not self._delegated_before
-        )
-        self._delegated_before = True
-        if self._current_delegation is None:
-            await self._start_delegation(event.delegation_id, request)
-        else:
-            logger.debug(
-                f"{self}: delegation {event.delegation_id} waits for the backend to finish"
-            )
-            self._queued_delegations.append((event.delegation_id, request))
+        # With Responses delegation the event only reports the handoff: the
+        # backend calls the functions it needs itself.
+        if self._client_delegations is not None:
+            await self._client_delegations.delegate(event.delegation_id)
 
     async def _handle_delegation_response_done(self, event: events.DelegationResponseDoneEvent):
         delegation_id = event.delegation_id
@@ -1821,82 +1627,3 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await self.push_error(
             error_msg=f"Muse Realtime Voice error ({error.type}): {error.message}"
         )
-
-
-# Chinese and Japanese end sentences with full-width marks and write no space
-# after them, so those are boundaries on their own.
-_CJK_SENTENCE_ENDINGS = "。！？"
-_SENTENCE_BOUNDARY = re.compile(rf"(?<=[.!?])\s+|(?<=[{_CJK_SENTENCE_ENDINGS}])\s*|\n+")
-
-
-def _estimated_tokens(text: str) -> int:
-    """Estimate how many tokens a piece of text costs.
-
-    A byte-pair encoding packs about four characters of ASCII into a token.
-    Other scripts cost more per character — CJK runs close to one token each —
-    so anything outside ASCII is counted whole.
-    """
-    return (_token_quarters(text) + 3) // 4
-
-
-def _token_quarters(text: str) -> int:
-    """Return a text's cost in quarter-tokens: one for an ASCII character, four for any other."""
-    return sum(1 if char.isascii() else 4 for char in text)
-
-
-def _split_at_token_limit(text: str, token_limit: int) -> tuple[str, str]:
-    """Split off the longest prefix of ``text`` that fits ``token_limit``.
-
-    The cut lands on the last space within the limit, so words stay whole.
-    """
-    budget = token_limit * 4
-    end = len(text)
-    cost = 0
-    for index, char in enumerate(text):
-        cost += _token_quarters(char)
-        if cost > budget:
-            end = max(index, 1)
-            break
-    space = text.rfind(" ", 0, end)
-    if space > 0:
-        end = space
-    return text[:end].strip(), text[end:].strip()
-
-
-def _chunk_text(text: str, token_limit: int) -> list[str]:
-    """Split text into chunks of at most ``token_limit`` estimated tokens.
-
-    Chunks break on sentence boundaries; a sentence longer than the limit is
-    split at a space.
-    """
-    text = text.strip()
-    if not text:
-        return []
-    if _estimated_tokens(text) <= token_limit:
-        return [text]
-
-    chunks: list[str] = []
-    current = ""
-
-    def flush():
-        nonlocal current
-        if current:
-            chunks.append(current)
-            current = ""
-
-    for piece in _SENTENCE_BOUNDARY.split(text):
-        piece = piece.strip()
-        while _estimated_tokens(piece) > token_limit:
-            head, piece = _split_at_token_limit(piece, token_limit)
-            flush()
-            chunks.append(head)
-        if not piece:
-            continue
-        # Rejoin with the space a Latin sentence break consumed; CJK sentences
-        # were never separated by one.
-        separator = "" if current.endswith(tuple(_CJK_SENTENCE_ENDINGS)) else " "
-        if current and _estimated_tokens(f"{current}{separator}{piece}") > token_limit:
-            flush()
-        current = f"{current}{separator}{piece}".strip()
-    flush()
-    return chunks
