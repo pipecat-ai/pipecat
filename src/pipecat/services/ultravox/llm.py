@@ -33,18 +33,12 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
-    FunctionCallCancelFrame,
-    FunctionCallResultFrame,
     InputAudioRawFrame,
     InputTextRawFrame,
     InterruptionFrame,
     LLMContextFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
-    LLMMessagesAppendFrame,
-    LLMMessagesTransformFrame,
-    LLMMessagesUpdateFrame,
     LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMTextFrame,
@@ -529,19 +523,8 @@ class UltravoxRealtimeLLMService(LLMService):
             frame: The frame to push.
             direction: The direction of frame pushing.
         """
-        if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, FunctionCallResultFrame):
-                await self._handle_function_call_result(frame)
-            elif isinstance(frame, FunctionCallCancelFrame):
-                await self._handle_function_call_cancel(frame)
+        await self._context_sync.handle_pushed_frame(frame, direction)
         await super().push_frame(frame, direction)
-
-    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
-        await self._context_sync.handle_function_call_result(frame)
-
-    async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
-        """Have the context sync tell Ultravox about a cancelled function call."""
-        await self._context_sync.handle_function_call_cancel(frame)
 
     async def _on_context_sync_send_function_call_result(
         self,
@@ -603,21 +586,13 @@ class UltravoxRealtimeLLMService(LLMService):
             direction: The frame processing direction.
         """
         await super().process_frame(frame, direction)
+        await self._context_sync.handle_frame(frame, direction)
 
         if isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context, direction)
-        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
-            self._context_sync.handle_pre_seed_context(frame)
-            await self.push_frame(frame, direction)
-        elif isinstance(frame, LLMMessagesAppendFrame):
-            await self._handle_messages_append(frame)
-            await self.push_frame(frame, direction)
-        elif isinstance(frame, LLMMessagesUpdateFrame):
-            await self._handle_messages_update(frame)
-            await self.push_frame(frame, direction)
-        elif isinstance(frame, LLMMessagesTransformFrame):
-            await self._handle_messages_transform(frame)
-            await self.push_frame(frame, direction)
+            # Ultravox holds the conversation itself, so a context frame
+            # neither starts the call nor asks for a response. The context
+            # sync works each context edit out from it.
+            pass
         elif isinstance(frame, InterruptionFrame):
             await self.stop_all_metrics()
             await self.push_frame(frame, direction)
@@ -632,23 +607,6 @@ class UltravoxRealtimeLLMService(LLMService):
             await self.push_frame(frame, direction)
         else:
             await self.push_frame(frame, direction)
-
-    async def _handle_context(self, context: LLMContext, direction: FrameDirection):
-        """Hand the context to the context sync, which works each context edit out from it.
-
-        Ultravox holds the conversation itself, so a context frame neither
-        starts the call nor asks for a response.
-        """
-        await self._context_sync.handle_context(context, direction)
-
-    async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
-        """Put appended messages into the call as user-side text, for the model to take in.
-
-        The messages are taken from this frame, not read from the context.
-        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
-        explains why.
-        """
-        await self._context_sync.handle_messages_append(frame)
 
     async def _on_context_sync_append_messages(
         self,
@@ -669,24 +627,6 @@ class UltravoxRealtimeLLMService(LLMService):
                 await self._send_user_text(
                     text, urgency="soon" if run_llm else "later", recorded_in_context=True
                 )
-
-    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
-        """Have the context sync carry an update's changes to the call and the context.
-
-        Ultravox only adds to the end of the call's conversation. The context
-        sync hands this service the messages an update adds at the end as
-        appended ones. An update that removes a message, or adds one anywhere
-        else, changes the context only, and the context sync logs a warning
-        that says so.
-        """
-        await self._context_sync.handle_messages_update(frame)
-
-    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
-        """Have the context sync carry a transform's changes to the call and the context.
-
-        As for an update (see :meth:`_handle_messages_update`).
-        """
-        await self._context_sync.handle_messages_transform(frame)
 
     async def _send_async_tool_result(self, tool_call_id: str, result: str):
         """Deliver an async tool's actual result as user-side text.
