@@ -21,6 +21,7 @@ OLD_PREFIX = "pipecat.adapters."
 ADDED_AFTER_MOVE = {
     "pipecat.adapters.llm.services.gemini_interactions_adapter",
     "pipecat.adapters.llm.services.meta_realtime_adapter",
+    "pipecat.adapters.llm.services.soniox_omnio_adapter",
 }
 
 

@@ -505,12 +505,16 @@ class AggregatedTextFrame(TextFrame):
             None for ordinary sentence aggregations.
         will_be_spoken: Whether the TTS service will speak this frame. Set to ``True``
             by the TTS service just before synthesis. Defaults to ``False``.
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers: their name and their place in the service's
+            speakers. None for a single voice.
     """
 
     text_type: TextType | str
     context_id: str | None = None
     raw_text: str | None = None
     will_be_spoken: bool = field(default=False, init=False)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -587,6 +591,8 @@ class AggregatedTextProgressFrame(DataFrame):
         remaining_text: Text not yet spoken in this slot.
         delivery: The delivery of the word just spoken, which changes within the
             text where its delivery does. Part of expressive conversation (alpha).
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers.
     """
 
     segment_id: int
@@ -596,6 +602,7 @@ class AggregatedTextProgressFrame(DataFrame):
     accumulated_text: str
     remaining_text: str
     delivery: list[str] | None = field(default=None, kw_only=True)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -623,20 +630,25 @@ class AggregatedTextProgressFrame(DataFrame):
 
 @dataclass(frozen=True)
 class TranscriptionSpeaker:
-    """A speaker an STT service's diarization told apart in a transcription stream.
+    """A speaker: a user an STT service's diarization told apart, or a voice of the bot.
 
-    Labels are opaque and provider-specific. Numbers count speakers in the order
-    they first appeared in the STT service's session, so they read the same
-    whatever labels the provider uses. Both only hold within that session: a
-    provider that restarts its labels (e.g. after a reconnect) may give a known
-    label, and so its number, to a different person, and services that diarize
-    each speech segment separately don't keep labels across segments.
+    For a transcription, labels are opaque and provider-specific. Numbers count
+    speakers in the order they first appeared in the STT service's session, so
+    they read the same whatever labels the provider uses. Both only hold within
+    that session: a provider that restarts its labels (e.g. after a reconnect)
+    may give a known label, and so its number, to a different person, and
+    services that diarize each speech segment separately don't keep labels
+    across segments.
+
+    For the bot's speech, from a TTS service that voices several speakers, the
+    label is the speaker's name and the number their place among the service's
+    speakers.
 
     Parameters:
-        label: The provider's label for the speaker (e.g. ``"A"``, ``"S1"``,
-            ``"2"``).
-        number: The speaker's place in the order speakers first appeared,
-            starting at ``1``.
+        label: The provider's label for a transcribed speaker (e.g. ``"A"``,
+            ``"S1"``, ``"2"``), or the name of one of the bot's speakers.
+        number: The speaker's place, starting at ``1``: in the order transcribed
+            speakers first appeared, or among the bot's speakers.
     """
 
     label: str
@@ -2518,9 +2530,12 @@ class TTSMetadataFrame(ServiceMetadataFrame):
     Parameters:
         expression: The expression tags the service can perform, or None when
             it performs none. Part of expressive conversation (alpha).
+        speakers: The names of the speakers the service voices, for a service
+            that voices several, or None for a single voice.
     """
 
     expression: ExpressionCapabilities | None = None
+    speakers: list[str] | None = None
 
 
 @dataclass
