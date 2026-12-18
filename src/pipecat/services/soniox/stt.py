@@ -583,6 +583,11 @@ class SonioxSTTService(WebsocketSTTService):
                 pass
         await self._disconnect()
 
+    async def _close_turn_on_park(self):
+        # The session usually closes the turn as it ends; this covers one that
+        # didn't end in time.
+        await self._user_turn_stopped()
+
     async def _finalize_held_speech(self):
         if (
             self._vad_force_turn_endpoint
