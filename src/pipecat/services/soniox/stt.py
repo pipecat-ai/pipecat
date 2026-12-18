@@ -62,6 +62,9 @@ _VERSIONED_MODEL = re.compile(r"stt-rt-v(\d+)")
 # The first real-time model version that accepts agent text input.
 _AGENT_TEXT_INPUT_MIN_VERSION = 6
 
+# Longest a park waits for Soniox to send the final tokens of the ended session.
+_PARK_DRAIN_TIMEOUT_SECS = 2.0
+
 
 class SonioxContextGeneralItem(BaseModel):
     """Represents a key-value pair for structured general context information."""
@@ -549,6 +552,45 @@ class SonioxSTTService(WebsocketSTTService):
         self._user_turn_open = False
         await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
 
+    @property
+    def supports_idle_parking(self) -> bool:
+        """Whether the Soniox session can be parked while idle.
+
+        Not while agent text input or echo cancellation is on: the bot's text
+        belongs to the session it was sent to, so a new session would lose it.
+
+        Returns:
+            True unless agent text input is enabled.
+        """
+        return not self._agent_text_input_enabled()
+
+    def _is_user_turn_open(self) -> bool:
+        return self._user_turn_open
+
+    async def _park_connection(self):
+        """End the session, wait for its final tokens, then disconnect."""
+        receive_task = self._receive_task
+        # Set first, so the receive loop doesn't reconnect when the session ends.
+        self._disconnecting = True
+        await self._send_stop_recording()
+        if receive_task and not receive_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(receive_task), _PARK_DRAIN_TIMEOUT_SECS)
+            except TimeoutError:
+                logger.debug(f"{self}: Soniox did not end the session in time")
+            except Exception:
+                # The receive loop reports its own errors.
+                pass
+        await self._disconnect()
+
+    async def _finalize_held_speech(self):
+        if (
+            self._vad_force_turn_endpoint
+            and self._websocket
+            and self._websocket.state is State.OPEN
+        ):
+            await self._websocket.send(FINALIZE_MESSAGE)
+
     async def _update_settings(self, delta: Settings) -> dict[str, Any]:
         """Apply settings delta and reconnect if anything changed.
 
@@ -652,7 +694,12 @@ class SonioxSTTService(WebsocketSTTService):
             await self._user_turn_started()
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
             # Send finalize message to Soniox so we get the final tokens asap.
-            if self._websocket and self._websocket.state is State.OPEN:
+            # Audio held by idle parking is finalized once it is sent.
+            if (
+                self._websocket
+                and self._websocket.state is State.OPEN
+                and not self._is_holding_audio()
+            ):
                 await self._websocket.send(FINALIZE_MESSAGE)
                 logger.debug(f"Triggered finalize event on: {frame.name=}, {direction=}")
 
