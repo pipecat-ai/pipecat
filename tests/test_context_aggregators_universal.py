@@ -6,9 +6,11 @@
 
 import asyncio
 import contextlib
+import functools
 import io
 import json
 import unittest
+from dataclasses import dataclass
 
 from loguru import logger
 
@@ -18,6 +20,7 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    DataFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -90,7 +93,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     UserTurnStoppedMessage,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.turns.empty_user_turn import DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
 from pipecat.turns.user_mute import (
     FirstSpeechUserMuteStrategy,
@@ -2579,6 +2582,26 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert len(context.get_messages()) == 2
 
+    async def test_a_transform_that_raises_releases_the_run_an_earlier_append_asked_for(self):
+        """The append waits for the transform queued behind it, which then fails."""
+
+        def raising_transform(messages):
+            raise ValueError("The transform failed.")
+
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        note = {"role": "developer", "content": "Note."}
+        frames_to_send = [
+            LLMMessagesAppendFrame(messages=[note], run_llm=True),
+            LLMMessagesTransformFrame(transform=raising_transform),
+            SleepFrame(),
+        ]
+        _, up_frames = await run_test(aggregator, frames_to_send=frames_to_send)
+
+        self.assertEqual(context.get_messages(), [note])
+        self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
+        self.assertEqual(len([f for f in up_frames if isinstance(f, ErrorFrame)]), 1)
+
     async def test_appends_queued_together_run_inference_once(self):
         """A burst of messages is one run, whatever the last one asks."""
         aggregator = LLMAssistantAggregator(LLMContext())
@@ -2643,6 +2666,44 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_down_frames=[UserStartedSpeakingFrame],
             expected_up_frames=[],
         )
+
+    async def test_function_call_cancel_run_llm_with_a_quiet_edit_queued_behind_it(self):
+        """The cancellation's run goes out with an edit that asks for none itself.
+
+        The cancellation is a system frame, so it is handled while the edit
+        still waits in the aggregator's queue.
+        """
+        for queued_edit in (
+            LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Note."}]),
+            LLMMessagesTransformFrame(transform=lambda messages: messages),
+            LLMMessagesAppendFrame(messages=[{"role": "developer", "content": "Note."}]),
+        ):
+            with self.subTest(queued_edit=type(queued_edit).__name__):
+                aggregator = _ParkableAssistantAggregator(LLMContext())
+                frames_to_send = [
+                    FunctionCallInProgressFrame(
+                        function_name="get_weather",
+                        tool_call_id="1",
+                        arguments={"location": "Los Angeles"},
+                        cancel_on_interruption=False,
+                    ),
+                    SleepFrame(),
+                    _ParkFrame(),
+                    WaitUntilFrame(condition=aggregator.parked.is_set),
+                    queued_edit,
+                    WaitUntilFrame(
+                        condition=functools.partial(aggregator.has_queued_frame, type(queued_edit))
+                    ),
+                    FunctionCallCancelFrame(
+                        function_name="get_weather", tool_call_id="1", run_llm=True
+                    ),
+                    WaitUntilFrame(condition=aggregator.cancellation_handled.is_set),
+                    WaitUntilFrame(condition=aggregator.resume),
+                    SleepFrame(),
+                ]
+                _, up_frames = await run_test(aggregator, frames_to_send=frames_to_send)
+
+                self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
 
     async def test_function_call_cancel_run_llm_waits_for_group(self):
         """Inference runs once, on whichever call in the group settles last."""
@@ -4568,6 +4629,37 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@dataclass
+class _ParkFrame(DataFrame):
+    """Parks a `_ParkableAssistantAggregator` when it is processed."""
+
+
+class _ParkableAssistantAggregator(LLMAssistantAggregator):
+    """Stops processing queued frames at a `_ParkFrame`, until a test resumes it.
+
+    Frames sent meanwhile wait in its queue, and system frames are still
+    handled, so a test can have a system frame overtake a queued frame.
+    """
+
+    def __init__(self, context: LLMContext):
+        super().__init__(context)
+        self.parked = asyncio.Event()
+        self.cancellation_handled = asyncio.Event()
+        self._resumed = asyncio.Event()
+
+    def resume(self) -> bool:
+        self._resumed.set()
+        return True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, _ParkFrame):
+            self.parked.set()
+            await self._resumed.wait()
+        await super().process_frame(frame, direction)
+        if isinstance(frame, FunctionCallCancelFrame):
+            self.cancellation_handled.set()
 
 
 class _QueueCapturingAssistantAggregator(LLMAssistantAggregator):
