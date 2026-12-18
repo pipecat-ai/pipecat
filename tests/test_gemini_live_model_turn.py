@@ -15,14 +15,10 @@ async def test_model_turn_processes_audio_after_a_thought_part():
     async with pipeline.running():
         await live.connected()
         thought = Part(thought=True, text="Thinking...")
-        audio = Part(
-            inline_data=Blob(data=b"\0\0" * 2400, mime_type="audio/pcm;rate=24000")
-        )
+        audio = Part(inline_data=Blob(data=b"\0\0" * 2400, mime_type="audio/pcm;rate=24000"))
         live.session.deliver(
             LiveServerMessage(
-                server_content=LiveServerContent(
-                    model_turn=Content(parts=[thought, audio])
-                )
+                server_content=LiveServerContent(model_turn=Content(parts=[thought, audio]))
             )
         )
         await wait_until(
