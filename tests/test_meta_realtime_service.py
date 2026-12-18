@@ -27,6 +27,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesUpdateFrame,
     LLMRunFrame,
     LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
@@ -204,7 +205,7 @@ async def test_parallel_function_calls_are_all_answered_before_the_next_step():
     assert len(peer.events("delegation.item.create")) == 2
     assert len(peer.events("delegation.response.create")) == 1
     assert peer.placeholder_outputs == 0
-    assert "The tool returned forecast 1; forecast 2." in c.bot_text()
+    assert 'The tool returned "forecast 1"; "forecast 2".' in c.bot_text()
     assert not peer.errors and not c.errors()
 
 
@@ -225,7 +226,7 @@ async def test_the_next_step_waits_until_muse_has_announced_every_call():
 
     assert len(peer.events("delegation.response.create")) == 1
     assert peer.placeholder_outputs == 0
-    assert "The tool returned sunny; sunny." in c.bot_text()
+    assert 'The tool returned "sunny"; "sunny".' in c.bot_text()
     assert not peer.errors and not c.errors()
 
 
@@ -627,10 +628,10 @@ async def test_a_failed_session_is_retried(fast_retries):
 
 
 @pytest.mark.asyncio
-async def test_appended_user_and_assistant_messages_reach_the_next_session():
+async def test_appended_user_and_assistant_messages_reach_the_next_session(log_lines):
     # The server takes no user or assistant text during a session: the messages
-    # stay in the context, with no new session just for them, and the next
-    # session preseeds them.
+    # stay in the context, with a warning and no new session just for them, and
+    # the next session preseeds them.
     async with running_peer() as peer:
         llm = service(peer, voice="first")
         async with Conversation(llm, opening_context()) as c:
@@ -660,11 +661,16 @@ async def test_appended_user_and_assistant_messages_reach_the_next_session():
         {"role": "user", "text": "My name is Ada."},
         {"role": "assistant", "text": "Nice to meet you, Ada."},
     ]
+    assert len(_context_only_warnings(log_lines)) == 1
     assert not peer.errors and not c.errors()
 
 
+def _context_only_warnings(log_lines: list[str]) -> list[str]:
+    return [line for line in log_lines if "changes the context only" in line]
+
+
 @pytest.mark.asyncio
-async def test_a_typed_user_message_that_asks_for_a_reply_is_a_non_fatal_error():
+async def test_a_typed_user_message_changes_the_context_only_and_gets_no_reply(log_lines):
     async with running_peer() as peer:
         async with Conversation(service(peer), opening_context()) as c:
             await c.send(LLMRunFrame())
@@ -674,21 +680,82 @@ async def test_a_typed_user_message_that_asks_for_a_reply_is_a_non_fatal_error()
                     messages=[{"role": "user", "content": "Tell me a joke."}], run_llm=True
                 )
             )
-            await c.wait(lambda: c.errors())
+            await c.wait(lambda: ("user", "Tell me a joke.") in c.messages())
             await asyncio.sleep(0.3)
             assert c.replies() == 1
             # Spoken turns still work.
             await c.speak()
             await c.wait(lambda: c.replies() >= 2)
 
-    error = c.errors()[0]
-    assert "takes the user's turns as speech" in error.error
-    assert not error.fatal
-    assert c.llm.is_usable
+    (warning,) = _context_only_warnings(log_lines)
+    assert "can't add a user message" in warning
     # The text never reached the server, as an item or as an instruction.
     sent = json.dumps(peer.received)
     assert "Tell me a joke." not in sent
-    assert not peer.errors
+    assert not c.errors() and not peer.errors
+
+
+@pytest.mark.asyncio
+async def test_an_append_with_a_user_message_among_others_sends_none_of_them(log_lines):
+    async with running_peer() as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: c.replies() >= 1)
+            await c.send(
+                LLMMessagesAppendFrame(
+                    messages=[
+                        {"role": "developer", "content": "Mention that it's Friday."},
+                        {"role": "user", "content": "Tell me a joke."},
+                    ]
+                )
+            )
+            await c.wait(lambda: ("user", "Tell me a joke.") in c.messages())
+            await asyncio.sleep(0.2)
+
+    assert len(_context_only_warnings(log_lines)) == 1
+    assert not peer.events("conversation.item.create")
+    assert not c.errors() and not peer.errors
+
+
+@pytest.mark.asyncio
+async def test_an_update_that_adds_a_developer_message_at_the_end_goes_in_as_an_instruction():
+    async with running_peer() as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: c.replies() >= 1)
+            note = {"role": "developer", "content": "Wish the user a good weekend."}
+            await c.send(
+                LLMMessagesUpdateFrame(messages=[*c.context.get_messages(), note], run_llm=True)
+            )
+            await c.wait(lambda: c.replies() >= 2)
+
+    (item,) = [e["item"] for e in peer.events("conversation.item.create")]
+    assert (item["role"], item["content"][0]["text"]) == (
+        "developer",
+        "Wish the user a good weekend.",
+    )
+    assert "Following instructions: Wish the user a good weekend." in c.bot_text()
+    assert not c.errors() and not peer.errors
+
+
+@pytest.mark.asyncio
+async def test_an_update_that_removes_a_message_changes_the_context_only(log_lines):
+    async with running_peer() as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: ("assistant", GREETING) in c.messages())
+            summary = {"role": "developer", "content": "The user was greeted."}
+            await c.send(LLMMessagesUpdateFrame(messages=[summary], run_llm=True))
+            await c.wait(lambda: c.messages() == [("developer", "The user was greeted.")])
+            await asyncio.sleep(0.3)
+            # The server's conversation is as it was, so there is nothing new to reply to.
+            assert c.replies() == 1
+
+    (warning,) = _context_only_warnings(log_lines)
+    assert "can't remove messages" in warning
+    assert not peer.events("conversation.item.create")
+    assert len(peer.handshakes) == 1
+    assert not c.errors() and not peer.errors
 
 
 @pytest.mark.asyncio
@@ -1067,9 +1134,9 @@ async def test_function_results_go_to_their_delegation_and_step_it_once_all_are_
             # In the order Muse made the calls, whatever order the results came in.
             assert outputs() == [
                 ("c1", '{"t": 1}'),
-                ("c2", "done"),
-                ("c3", "early"),
-                ("c4", "late"),
+                ("c2", '"done"'),
+                ("c3", '"early"'),
+                ("c4", '"late"'),
             ]
             # The step names no delegation: the server matches the results to their calls.
             assert peer.events("delegation.response.create") == [
@@ -1094,7 +1161,7 @@ async def test_function_results_go_to_their_delegation_and_step_it_once_all_are_
             answer["c7"].set()
             await c.wait(lambda: len(peer.events("delegation.response.create")) == 2)
 
-    assert outputs()[4:] == [("c7", "next")]
+    assert outputs()[4:] == [("c7", '"next"')]
 
 
 @pytest.mark.asyncio
