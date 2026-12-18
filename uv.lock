@@ -910,7 +910,7 @@ name = "build"
 version = "1.4.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "os_name == 'nt'" },
+    { name = "colorama", marker = "os_name == 'nt' and sys_platform != 'darwin'" },
     { name = "packaging" },
     { name = "pyproject-hooks" },
 ]
@@ -6459,7 +6459,7 @@ requires-dist = [
     { name = "pipecat-ai", extras = ["typesafe"], marker = "extra == 'jev'" },
     { name = "pipecat-ai", extras = ["webrtc"], marker = "extra == 'webrtc-video'" },
     { name = "pipecat-ai-context-hub", marker = "extra == 'cli'", specifier = ">=0.9.0,<1" },
-    { name = "pipecat-ai-prebuilt", marker = "extra == 'runner'", specifier = ">=1.6.0" },
+    { name = "pipecat-ai-prebuilt", marker = "extra == 'runner'", specifier = ">=1.7.0" },
     { name = "pipecat-resampler", specifier = ">=0.2.0,<1" },
     { name = "piper-tts", marker = "extra == 'piper'", specifier = ">=1.9.0,<2" },
     { name = "pocket-tts", marker = "extra == 'pocket-tts'", specifier = ">=2.1.0,<3" },
@@ -6565,14 +6565,15 @@ wheels = [
 
 [[package]]
 name = "pipecat-ai-prebuilt"
-version = "1.6.0"
+version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastapi", extra = ["all"] },
+    { name = "starlette" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c9/1b/1c14585a64d6f48518c30176ac899ae8a0c5641477f08667fd2d54204838/pipecat_ai_prebuilt-1.6.0.tar.gz", hash = "sha256:c1f1bd35f3c73ec855254630bb56bc51f0c4fcbeb2d0345ae96fb60c235c2f46", size = 1002192, upload-time = "2026-12-10T17:49:43.115Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/92/a1/afde5ac683728300f9f241a57cb0fe9017bb5658ed4c9f1537c510627449/pipecat_ai_prebuilt-1.7.0.tar.gz", hash = "sha256:ddd5ff7686ecd5461d0e6ac36303f25eb12ad3d552ea373bc0ebc64553cd373c", size = 1005169, upload-time = "2026-12-18T20:38:33.785Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b2/f0/140a916e33af87654be0694298896c2230c7a0973f72a6eb210dad36f3d9/pipecat_ai_prebuilt-1.6.0-py3-none-any.whl", hash = "sha256:024afb66653c3fb1a2144f84469b5e9187432c6a78d188e7906bdea97f840b88", size = 1007165, upload-time = "2026-12-10T17:49:40.964Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/8a/dd159e4dd61cd1719eff65a8b8f64d3f8f7a105a8a1c45d75cb6bf9d7ab6/pipecat_ai_prebuilt-1.7.0-py3-none-any.whl", hash = "sha256:2352b5575c2fdd475bd8151f95120c70bf61f6856a84aac0cbb584b88368b80e", size = 1009994, upload-time = "2026-12-18T20:38:32.287Z" },
 ]
 
 [[package]]
