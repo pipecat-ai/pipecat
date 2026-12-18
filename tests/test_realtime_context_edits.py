@@ -432,15 +432,15 @@ class ProviderRemovalTests:
         await self._api_transcribes_the_user("item_user", "What's the weather?")
 
         (transcription,) = self._pushed(TranscriptionFrame)
-        self.assertEqual(transcription.realtime_provider_item_id, "item_user")
+        self.assertEqual(transcription.llm_provider_item_id, "item_user")
 
     async def test_the_text_of_a_spoken_reply_names_the_item_the_api_holds_it_in(self):
         await self._api_sends_reply_text(self.audio_transcript_delta_event_type)
 
         (llm_text,) = self._pushed(LLMTextFrame)
         (tts_text,) = self._pushed(TTSTextFrame)
-        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
-        self.assertEqual(tts_text.realtime_provider_item_id, "item_reply")
+        self.assertEqual(llm_text.llm_provider_item_id, "item_reply")
+        self.assertEqual(tts_text.llm_provider_item_id, "item_reply")
 
     async def test_an_update_removes_what_the_user_said_before_the_context_records_it(self):
         # A function call's handler resets the context with an update, and the model made
@@ -741,7 +741,7 @@ class AzureVoiceLiveContextEditTests(ProviderRemovalTests, SetUpItemPerMessageTe
         await self._api_sends_reply_text("response.text.delta")
 
         (llm_text,) = self._pushed(LLMTextFrame)
-        self.assertEqual(llm_text.realtime_provider_item_id, "item_reply")
+        self.assertEqual(llm_text.llm_provider_item_id, "item_reply")
 
 
 class TestAzureVoiceLiveContextEdits(

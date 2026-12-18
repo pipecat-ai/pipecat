@@ -4326,7 +4326,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
 
         def stamped(frame, item_id):
             if provider_item_ids:
-                frame.realtime_provider_item_id = item_id
+                frame.llm_provider_item_id = item_id
             return frame
 
         reply = TTSTextFrame("It's sunny.", text_type=TextType.SENTENCE)
