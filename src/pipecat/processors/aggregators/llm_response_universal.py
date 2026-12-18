@@ -2413,7 +2413,16 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
             self._warn_if_no_patch_from_realtime_service(frame)
-            self.transform_messages(frame.transform)
+            try:
+                self.transform_messages(frame.transform)
+            except Exception:
+                # The app's function raised, so this transform changes nothing
+                # and asks for nothing. An LLM run that an earlier frame asked
+                # for may have waited for this transform to be recorded first,
+                # as an append with run_llm=True queued just ahead of it does.
+                # That run still has to go out.
+                await self._push_context_when_its_turn(run_llm=False)
+                raise
         await self._push_context_when_its_turn(frame.run_llm)
 
     def _warn_if_no_patch_from_realtime_service(
@@ -2754,6 +2763,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if group_id and self._has_pending_siblings(group_id, frame.tool_call_id):
             return
 
+        # The run is owed from here on. With a context edit or a result queued
+        # behind this cancellation, the push waits for that frame, and one that
+        # asks for no run itself, such as an LLMMessagesUpdateFrame with
+        # run_llm=False, then makes the push this cancellation is owed.
+        self._context_push_owed = True
         await self._maybe_push_context()
 
     async def _handle_user_image_frame(self, frame: UserImageRawFrame):

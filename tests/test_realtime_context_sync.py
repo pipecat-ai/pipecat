@@ -725,6 +725,52 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
         self.assertEqual(self.sent, [("insert", "item_A", "item_first")])
 
+    def _provider_items_after_the_edits(self, items: list[str]) -> list[str]:
+        """Replay what the handlers were asked to do on a provider's list of items."""
+        items = list(items)
+        for action, item_id, *rest in self.sent:
+            if action == "delete":
+                items.remove(item_id)
+            else:
+                (previous_item_id,) = rest
+                index = items.index(previous_item_id) + 1 if previous_item_id else 0
+                items.insert(index, item_id)
+        return items
+
+    async def test_messages_added_on_either_side_of_one_with_no_item_keep_their_order(self):
+        """Both insertions follow the same item, and the second follows the first's item."""
+        self._handle_edits()
+        empty = _message("", role="assistant")
+        self.context.set_messages([self.first, empty, self.second])
+        await self._set_up(handle_edits=False)
+
+        await self._update([self.first, _message("A"), empty, _message("B"), self.second])
+
+        self.assertEqual(
+            self.sent, [("insert", "item_A", "item_first"), ("insert", "item_B", "item_A")]
+        )
+        self.assertEqual(
+            self._provider_items_after_the_edits(["item_first", "item_second"]),
+            ["item_first", "item_A", "item_B", "item_second"],
+        )
+        self.assertEqual(self.warnings, [])
+
+    async def test_messages_added_around_an_opening_one_with_no_item_keep_their_order(self):
+        self._handle_edits()
+        empty = _message("", role="assistant")
+        self.context.set_messages([empty, self.first, self.second])
+        await self._set_up(handle_edits=False)
+
+        await self._update(
+            [_message("A"), _message("B"), empty, _message("C"), self.first, self.second]
+        )
+
+        self.assertEqual(
+            self._provider_items_after_the_edits(["item_first", "item_second"]),
+            ["item_A", "item_B", "item_C", "item_first", "item_second"],
+        )
+        self.assertEqual(self.warnings, [])
+
     async def test_an_inserted_message_the_service_makes_no_item_for_can_be_removed(self):
         async def insert_nothing(context_sync, message, previous_item_id):
             self.sent.append(("insert", message["content"]))
