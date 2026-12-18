@@ -78,6 +78,7 @@ from pipecat.frames.frames import (
     TextFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     TranslationFrame,
     TTSStartedFrame,
     TTSTextFrame,
@@ -138,6 +139,7 @@ from pipecat.utils.context.llm_context_summarization import (
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 from pipecat.utils.text.base_text_aggregator import TextType
+from pipecat.utils.text.speakers import speaker_index, speaker_tag
 from pipecat.utils.time import time_now_iso8601
 
 
@@ -2086,6 +2088,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._thought_append_to_context = False
         self._thought_llm: str = ""
         self._thought_aggregation: list[TextPartForConcatenation] = []
+        # The speaker of the text aggregated last, for a TTS service that voices
+        # several speakers.
+        self._aggregation_speaker: TranscriptionSpeaker | None = None
         self._thought_start_time: str = ""
 
         # Context summarization — always create the summarizer so that manually
@@ -2155,6 +2160,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
     async def reset(self):
         """Reset the aggregation state."""
         await super().reset()
+        self._aggregation_speaker = None
         await self._reset_thought_aggregation()  # Just to be safe
 
     async def _reset_thought_aggregation(self):
@@ -2877,6 +2883,17 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if len(text) == 0:
             return
 
+        # A TTS service that voices several speakers takes each speaker's tag
+        # out of the text it speaks; it is written back where the speaker
+        # changes, so the LLM reads who said what.
+        if (
+            isinstance(frame, AggregatedTextFrame)
+            and frame.speaker
+            and frame.speaker != self._aggregation_speaker
+        ):
+            text = speaker_tag(speaker_index(frame.speaker)) + text
+            self._aggregation_speaker = frame.speaker
+
         self._aggregation.append(
             TextPartForConcatenation(
                 text, includes_inter_part_spaces=frame.includes_inter_frame_spaces
@@ -2918,6 +2935,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if frame.kind == "silent":
             self._aggregation = []
             self._aggregation_provider_item_ids = []
+            self._aggregation_speaker = None
 
     async def _handle_thought_start(self, frame: LLMThoughtStartFrame):
         await self._reset_thought_aggregation()

@@ -37,8 +37,6 @@ from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import (
     FunctionCallParams,
-    FunctionCallRegistryItem,
-    FunctionCallRunnerItem,
     LLMService,
 )
 from pipecat.services.settings import LLMSettings
@@ -77,6 +75,13 @@ class MockLLMService(LLMService):
         self._setup = frame_processor_setup(
             pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None)
         )
+
+
+async def _wait_until(predicate, timeout: float = 5):
+    """Wait for ``predicate`` to hold, failing if it doesn't in time."""
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.005)
 
 
 async def _set_up(service: LLMService):
@@ -891,36 +896,47 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         """
         service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
         cancelled = []
+        entered = asyncio.Event()
+        timed_out = asyncio.Event()
+        create_task = service.create_task
+        held_back = []
 
         @service.event_handler("on_function_calls_cancelled")
         async def on_cancelled(service, function_calls):
             cancelled.extend(f.tool_call_id for f in function_calls)
 
-        async def quick(params: FunctionCallParams):
-            pass
+        async def finish(params: FunctionCallParams):
+            entered.set()
+            await timed_out.wait()
+            await params.result_callback({"ok": True})
 
-        service.register_function("quick", quick)
-        runner_item = FunctionCallRunnerItem(
-            registry_item=FunctionCallRegistryItem(
-                function_name="quick", handler=quick, cancel_on_interruption=True
-            ),
-            function_name="quick",
-            tool_call_id="call_1",
-            arguments={},
-            context=LLMContext(),
-            in_progress_sent=True,
+        def hold_back_cancellation(coroutine, *args, **kwargs):
+            """Run the deadline's cancellation only once the handler has finished."""
+            if held_back:
+                return create_task(coroutine, *args, **kwargs)
+
+            async def once_the_handler_is_gone():
+                await _wait_until(lambda: service.running_function_calls() == [])
+                await coroutine
+
+            held_back.append(coroutine)
+            timed_out.set()
+            return create_task(once_the_handler_is_gone(), *args, **kwargs)
+
+        service.register_function("finish", finish)
+        await self._run_call(service, "finish")
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        # The deadline is armed before the handler starts, so the next task the
+        # service creates is the one cancelling the call.
+        with patch.object(service, "create_task", side_effect=hold_back_cancellation):
+            await _wait_until(lambda: cancelled == ["call_1"])
+
+        self.assertEqual(
+            [type(frame) for frame in frames],
+            [FunctionCallsStartedFrame, FunctionCallInProgressFrame, FunctionCallCancelFrame],
         )
-
-        # No task is tracked for this call, exactly as when the handler beat
-        # the timeout to the finish.
-        self.assertEqual(service.running_function_calls(), [])
-        await service._timeout_function_call(runner_item)
-        # Event handlers run in their own task.
-        await asyncio.sleep(self.TIMEOUT)
-
-        self.assertEqual([type(frame) for frame in frames], [FunctionCallCancelFrame])
+        self.assertEqual(frames[-1].tool_call_id, "call_1")
         self.assertTrue(frames[-1].run_llm)
-        self.assertEqual(cancelled, ["call_1"])
 
     async def test_cancelling_the_sequential_runner_cancels_its_call(self):
         """A runner going away takes the call it was running with it."""
