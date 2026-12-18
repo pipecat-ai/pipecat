@@ -2473,8 +2473,7 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
     """Metadata broadcast by an LLM service at pipeline start.
 
     An LLM service says which kind it is with ``kind``. What a kind implies
-    is in :class:`LLMServiceKind`'s properties, which this frame also has for
-    its own kind.
+    is in :class:`LLMServiceKind`'s properties.
 
     Parameters:
         is_realtime_service: Whether the broadcasting service is a realtime
@@ -2483,8 +2482,9 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
             .. deprecated:: 1.19.0
                 Use ``kind`` instead: a realtime service has
                 ``LLMServiceKind.REALTIME``. To act on one thing a kind
-                implies, read the property for it, such as
-                :attr:`keeps_own_conversation_history`. Will be removed in 2.0.0.
+                implies, read the kind's property for it, such as
+                :attr:`LLMServiceKind.keeps_own_conversation_history`. Will be
+                removed in 2.0.0.
 
         kind: The kind of the broadcasting service.
     """
@@ -2517,32 +2517,12 @@ class LLMServiceMetadataFrame(ServiceMetadataFrame):
             warn_deprecated(
                 "`LLMServiceMetadataFrame.is_realtime_service` is deprecated since 1.19.0 "
                 "and will be removed in 2.0.0. Use `LLMServiceMetadataFrame.kind` instead. "
-                "To act on one thing a kind implies, read the property for it, such as "
-                "`keeps_own_conversation_history`.",
+                "To act on one thing a kind implies, read the kind's property for it, such "
+                "as `kind.keeps_own_conversation_history`.",
                 stacklevel=2,
             )
             return object.__getattribute__(self, "kind") is LLMServiceKind.REALTIME
         return object.__getattribute__(self, name)
-
-    @property
-    def answers_user_turns_on_its_own(self) -> bool:
-        """:attr:`LLMServiceKind.answers_user_turns_on_its_own` of the service's kind."""
-        return self.kind.answers_user_turns_on_its_own
-
-    @property
-    def user_transcript_can_trail_turn(self) -> bool:
-        """:attr:`LLMServiceKind.user_transcript_can_trail_turn` of the service's kind."""
-        return self.kind.user_transcript_can_trail_turn
-
-    @property
-    def keeps_own_conversation_history(self) -> bool:
-        """:attr:`LLMServiceKind.keeps_own_conversation_history` of the service's kind."""
-        return self.kind.keeps_own_conversation_history
-
-    @property
-    def answers_in_audio(self) -> bool:
-        """:attr:`LLMServiceKind.answers_in_audio` of the service's kind."""
-        return self.kind.answers_in_audio
 
 
 @dataclass
