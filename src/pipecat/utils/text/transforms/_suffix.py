@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from pipecat.utils.text.transforms._amount import alternation
 
 if TYPE_CHECKING:
-    from pipecat.utils.text.transforms.languages.base import SpokenLanguage
+    from pipecat.utils.text.transforms.languages.base import Noun, SpokenLanguage
 
 
 @cache
@@ -25,7 +25,7 @@ def _suffix_pattern(marks: frozenset[str]) -> re.Pattern[str]:
 
 def sub_with_suffix(
     pattern: re.Pattern[str],
-    say: Callable[[re.Match], str],
+    say: "Callable[[re.Match], str | tuple[str, Noun | None]]",
     text: str,
     spoken: "SpokenLanguage",
 ) -> str:
@@ -38,7 +38,8 @@ def sub_with_suffix(
 
     Args:
         pattern: What to replace.
-        say: Says a match.
+        say: Says a match: the words, or the words and the noun they end with,
+            which is given to ``attach_suffix``.
         text: The text.
         spoken: The language of the text.
 
@@ -46,7 +47,7 @@ def sub_with_suffix(
         The text with every match said.
     """
     if not spoken.suffix_marks:
-        return pattern.sub(say, text)
+        return pattern.sub(lambda m: _words(say(m))[0], text)
     suffix = _suffix_pattern(spoken.suffix_marks)
     parts: list[str] = []
     pos = 0
@@ -54,12 +55,16 @@ def sub_with_suffix(
         if match.start() < pos:
             # Inside a suffix already joined to the match before.
             continue
-        words = say(match)
+        words, noun = _words(say(match))
         end = match.end()
         if words != match.group(0) and (written := suffix.match(text, end)):
-            words = spoken.attach_suffix(words, written.group(1))
+            words = spoken.attach_suffix(words, written.group(1), noun)
             end = written.end()
         parts += [text[pos : match.start()], words]
         pos = end
     parts.append(text[pos:])
     return "".join(parts)
+
+
+def _words(said: "str | tuple[str, Noun | None]") -> "tuple[str, Noun | None]":
+    return said if isinstance(said, tuple) else (said, None)

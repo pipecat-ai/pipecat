@@ -26,7 +26,7 @@ _ROMAN_NUMERALS = [
 ]  # fmt: skip
 
 # The word after an ordinal, if one follows it.
-_NEXT_WORD = re.compile(r"\s+([^\W\d_])")
+_NEXT_WORD = re.compile(r"\s+([^\W\d_]+)")
 
 
 def _roman(numeral: str) -> int | None:
@@ -58,10 +58,9 @@ def _write_ordinals(spoken: SpokenLanguage, text: str) -> str:
     digits, roman = _patterns(spoken)
 
     def say(match: re.Match, n: int | None, mark: str) -> str:
-        following = _NEXT_WORD.match(match.string, match.end())
-        # A period also ends sentences: it makes an ordinal only before a
-        # lowercase word ("3. taksit", not "Sıra 2. Peki?").
-        if n is None or (mark.endswith(".") and not (following and following[1].islower())):
+        found = _NEXT_WORD.match(match.string, match.end())
+        following = found[1] if found else None
+        if n is None or not spoken.is_ordinal(mark, following):
             return match.group(0)
         return spoken.say_ordinal(n, spoken.ordinal_marks[mark], following is not None)
 
@@ -79,7 +78,9 @@ async def expand_ordinals(
     An ordinal is a number followed by a mark the language writes it with:
     ``"3rd"`` in English, ``"3.º"`` or ``"3.ª"`` in Spanish, ``"3."`` in Turkish.
     A mark that ends in a period makes an ordinal only before a lowercase word, so
-    a number that ends a sentence is left as written.
+    a number that ends a sentence is left as written; a language can narrow when a
+    mark makes an ordinal with
+    :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_ordinal`.
 
     Args:
         text: Input text possibly containing ordinals.

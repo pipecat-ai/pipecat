@@ -16,6 +16,9 @@ from pipecat.utils.text.transforms._amount import alternation, minus_before, say
 from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     Currency,
+    CurrencyName,
+    Noun,
+    PluralCategory,
     SpokenLanguage,
     TransformCategory,
     write_in_language,
@@ -98,14 +101,17 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     if not spoken.symbol_after:
         return _CurrencyPatterns(amount, range_, shared_symbol_range, negative, None, None, None)
 
-    # An amount written before its symbol or code ("42,50 €", "42,50€", "2.500 TL").
-    # It must start a number, so no part of a longer number or a dotted sequence is
-    # read. A code must end at a word boundary, so "500 TLX" isn't lira.
+    # An amount written before its symbol or code ("42,50 €", "42,50€", "2.500 TL"),
+    # with any scale words between ("2,5 milyon TL"). It must start a number, so no
+    # part of a longer number or a dotted sequence is read. A code must end at a word
+    # boundary, so "500 TLX" isn't lira, and a number after a colon is part of a time
+    # or a ratio ("14:30 €").
     after = rf"(?:{symbols}|(?-i:{codes})(?!\w))"
     number = rf"\d[\d{g}]*(?:{d}\d+)?"
     amount_after = re.compile(
-        rf"(?<![\w.,])({spoken.grouped_digits}|(?={d}\d))(?!\d)"
-        rf"(?:{d}(\d+))?(?<=\d)(?![.,]\d)\s?({after})"
+        rf"(?<![\w.,:])({spoken.grouped_digits}|(?={d}\d))(?!\d)"
+        rf"(?:{d}(\d+))?(?<=\d)(?![.,]\d)"
+        rf"(?:\s+(?i:({scale_word}(?:\s+{scale_word})*)))?\s?({after})"
     )
     # A range of them writes the symbol once, after the second amount ("10-20 €"):
     # the dash becomes the language's "to". The symbol is captured, so the first
@@ -130,18 +136,27 @@ def _say_amount(
     whole_str: str,
     frac_str: str | None,
     scale: str | None = None,
-) -> str:
-    """Say an amount of the currency *written* ("$" or "Rs.") is."""
+) -> tuple[str, Noun]:
+    """Say an amount of the currency *written* ("$" or "Rs.") is, and the noun it ends with."""
     currency = spoken.currency_names[_currency_of(spoken, written)]
     # An amount without a leading zero ("$.99") has no whole part.
     whole = int(whole_str.replace(spoken.group, "") or "0")
     if not scale:
-        return spoken.say_amount(whole, frac_str or "", currency)
-    # IGNORECASE also matches look-alike letters ("thouſand"), which are read as
-    # written.
-    scales = {**spoken.scale_words, **spoken.scale_abbreviations}
-    words = [scales.get(word, word) for word in scale.lower().split()]
-    return spoken.say_scaled_amount(whole, (frac_str or "").rstrip("0"), words, currency)
+        said = spoken.say_amount(whole, frac_str or "", currency)
+    else:
+        # IGNORECASE also matches look-alike letters ("thouſand"), which are read as
+        # written.
+        scales = {**spoken.scale_words, **spoken.scale_abbreviations}
+        words = [scales.get(word, word) for word in scale.lower().split()]
+        said = spoken.say_scaled_amount(whole, (frac_str or "").rstrip("0"), words, currency)
+    return said, _last_noun(said, currency)
+
+
+def _last_noun(said: str, currency: CurrencyName) -> Noun:
+    """The noun an amount ends with: its subunit when cents are said, else its unit."""
+    subunit = currency.subunit
+    forms = [subunit.form(c) for c in PluralCategory] if subunit else []
+    return subunit if subunit and said.endswith(tuple(forms)) else currency.unit
 
 
 def _range_start(spoken: SpokenLanguage, number: str, written: str) -> str:
@@ -187,10 +202,10 @@ def _keep_code_apart(match: re.Match, spoken: str) -> str:
 def _write_currency(spoken: SpokenLanguage, text: str) -> str:
     patterns = _patterns(spoken)
 
-    def say(match: re.Match) -> str:
+    def say(match: re.Match) -> tuple[str, Noun]:
         scale = match.group(4) or match.group(5)
-        spoken_amount = _say_amount(spoken, match.group(1), match.group(2), match.group(3), scale)
-        return _keep_code_apart(match, spoken_amount)
+        said, noun = _say_amount(spoken, match.group(1), match.group(2), match.group(3), scale)
+        return _keep_code_apart(match, said), noun
 
     text = patterns.shared_symbol_range.sub(lambda m: _repeat_symbol(m, spoken), text)
     text = patterns.range.sub(lambda m: f"{m.group(1)} {spoken.to} ", text)
@@ -203,7 +218,7 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         text = say_minus(patterns.negative_after, text, spoken.minus)
         text = sub_with_suffix(
             patterns.amount_after,
-            lambda m: _say_amount(spoken, m.group(3), m.group(1), m.group(2)),
+            lambda m: _say_amount(spoken, m.group(4), m.group(1), m.group(2), m.group(3)),
             text,
             spoken,
         )

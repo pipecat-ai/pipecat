@@ -54,6 +54,8 @@ CASES = {
     ],
     "expand_currency": [
         (Language.ES, "Cuesta 500 US$", "Cuesta quinientos dólares"),
+        (Language.ES, "Recaudó 2,5 millones €", "Recaudó dos coma cinco millones de euros"),
+        (Language.ES, "Recaudó 1 millón €", "Recaudó un millón de euros"),
         # The symbol is written before or after the amount.
         (Language.ES, "Cuesta 42,50 €", "Cuesta cuarenta y dos euros con cincuenta céntimos"),
         (Language.ES, "Cuesta €42,50", "Cuesta cuarenta y dos euros con cincuenta céntimos"),

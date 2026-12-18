@@ -59,14 +59,16 @@ Override a method only where the language differs from the base class's default.
 | Need | Override |
 |---|---|
 | Number words, where num2words is wrong or missing | `cardinal` |
-| A number agrees with its noun ("una libra") | `count`, and `spell_quantity` to spell numbers before units |
+| A number agrees with its noun ("una libra") | `count`, and `spell_quantity` to spell numbers before units, decimals included |
 | More plural forms than one and other | `plural_category`, with `Noun(few=..., many=...)` |
 | A word between a number and its noun ("un millón de euros") | `with_noun` |
 | A range's first number differs ("una a dos millas") | `spell_range_start` |
 | Amounts with scale words ("2 millones") | `say_scaled_amount` |
 | Word order of a percentage ("yüzde on sekiz") | `say_percent` |
 | Ordinals that agree, or shorten before a noun | `say_ordinal` |
-| Suffixes after numbers or abbreviations | `suffix_marks`, and `attach_suffix` where a suffix changes with the word it follows |
+| An ordinal mark that is only an ordinal before certain words ("3. taksit", not "2026. yıl") | `is_ordinal` |
+| Unit abbreviations of the language's own ("dk", "sa") | `unit_abbreviations` |
+| Suffixes after numbers or abbreviations | `suffix_marks`, and `attach_suffix` where a suffix changes with the word it follows; it is given the `Noun` it follows, so a `Noun` subclass can carry what the suffix needs (a possessive compound, say), and an abbreviation can be given as a `Noun` for the same reason |
 | A region writes or says something differently | set the attribute in `__init__`, by `region` |
 | A whole category read by the language's own library | `rewrite` |
 
@@ -81,7 +83,9 @@ Add it next to English and Spanish in `languages/__init__.py`: import the class,
 Before writing cases, run the transforms on a few sentences of the kind an LLM writes in the language, through `VoiceFormatter` with every option on:
 
 ```python
-VoiceFormatter(normalize_times=True, expand_ordinals=True, expand_abbreviations=True)
+VoiceFormatter(
+    expand_numbers=True, normalize_times=True, expand_ordinals=True, expand_abbreviations=True
+)
 ```
 
 Read each output aloud as a native speaker would hear it. Fix what sounds wrong in the class, not in the cases.

@@ -254,9 +254,12 @@ class Spanish(SpokenLanguage):
             return f"{number} de {noun}"
         return f"{number} {noun}"
 
-    def spell_quantity(self, n: int, noun: Noun) -> str:
-        """Spell a number in agreement with its unit ("una milla", "doscientas millas")."""
-        return self.count(n, noun.gender)
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str | None:
+        """Spell a whole number in agreement with its unit ("una milla", "doscientas millas").
+
+        A decimal is kept for the TTS service to read.
+        """
+        return None if fraction else self.count(whole, noun.gender)
 
     def spell_range_start(self, n: int, noun: Noun) -> str:
         """Spell a range's first number in agreement with the noun after the second.

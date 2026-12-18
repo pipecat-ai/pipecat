@@ -491,15 +491,23 @@ class _Marked(SpokenLanguage):
     percent_before = True
     currency_codes = {"EUR": Currency.EURO}
     currency_names = {Currency.EURO: CurrencyName(Noun("<euro>", "<euros>"), Noun("<c>", "<cs>"))}
+    scale_words = {"milj": "<milj>"}
     cents_joiner = ""
     symbol_after = True
-    unit_names = {Unit.KILOMETER: Noun("<km>", "<kms>")}
+    unit_names = {
+        Unit.KILOMETER: Noun("<km>", "<kms>"),
+        Unit.MINUTE: Noun("<min>", "<mins>"),
+        Unit.VOLT: Noun("<v>", "<vs>"),
+        Unit.KILOWATT_HOUR: Noun("<kwh>", "<kwhs>"),
+    }
+    unit_abbreviations = {"dk": Unit.MINUTE}
+    per = "<per>"
     day_first = True
     date_separators = "./"
     time_separators = ":."
     ordinal_marks = {".": None}
     roman_ordinals = True
-    abbreviations = {"ALV": "<alv>"}
+    abbreviations = {"ALV": Noun("<alv>", "<alvs>"), "EU": "<eu>"}
     suffix_marks = frozenset({"'", "’"})
 
     def cardinal(self, n: int) -> str:
@@ -511,11 +519,17 @@ class _Marked(SpokenLanguage):
     def say_time(self, hour: int, minute: int) -> str:
         return f"<{hour}h{minute:02}>"
 
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str:
+        return f"<{whole},{fraction}>" if fraction else f"<{whole}>"
+
+    def is_ordinal(self, mark: str, following: str | None) -> bool:
+        return following in {"kerta", "vuosisata"}
+
     def say_ordinal(self, n: int, gender, before_noun: bool) -> str:
         return f"<{n}th{'+' if before_noun else ''}>"
 
-    def attach_suffix(self, words: str, suffix: str) -> str:
-        return f"{words}[{suffix}]"
+    def attach_suffix(self, words: str, suffix: str, noun: Noun | None) -> str:
+        return f"{words}[{suffix}:{noun.one if noun else ''}]"
 
 
 @pytest.fixture
@@ -529,17 +543,21 @@ def marked():
 @pytest.mark.parametrize(
     ("transform", "written", "spoken"),
     [
-        (expand_numbers(digit_cutoff=None), "5'te ve 7", "<5>[te] ve <7>"),
-        (expand_percentages(), "%18'i ve 5%", "<18> <percent>[i] ve <5> <percent>"),
-        (expand_currency, "1.250,75 EUR'den", "<1250> <euros> <75> <cs>[den]"),
+        (expand_numbers(digit_cutoff=None), "5'te ve 7", "<5>[te:] ve <7>"),
+        (expand_percentages(), "%18'i ve 5%", "<18> <percent>[i:] ve <5> <percent>"),
+        (expand_currency, "1.250,75 EUR'den", "<1250> <euros> <75> <cs>[den:<c>]"),
+        (expand_currency, "5 EUR'n", "<5> <euros>[n:<euro>]"),
+        (expand_currency, "2,5 milj EUR", "<2> <point> <5> <milj> <euros>"),
         (expand_currency, "5 EURX", "5 EURX"),
-        (expand_units, "5 km’de", "5 <kms>[de]"),
-        (normalize_dates, "05.03.2026'da", "<5/3/2026>[da]"),
-        (normalize_times, "14.30'da, 9:05", "<14h30>[da], <9h05>"),
-        (expand_ordinals, "3. kerta ja 4.", "<3th+> kerta ja 4."),
+        (expand_units, "5 km’de ja 2,5 km", "<5> <kms>[de:<km>] ja <2,5> <kms>"),
+        (expand_units, "5 dk, 5 km/dk", "<5> <mins>, <5> <kms> <per> <min>"),
+        (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, 5 V ja <5> <kwhs>"),
+        (normalize_dates, "05.03.2026'da", "<5/3/2026>[da:]"),
+        (normalize_times, "14.30'da, 9:05", "<14h30>[da:], <9h05>"),
+        (expand_ordinals, "3. kerta ja 4. talo", "<3th+> kerta ja 4. talo"),
         (expand_ordinals, "Sija 2. Hei", "Sija 2. Hei"),
         (expand_ordinals, "XIV. vuosisata, IIII. kerta", "<14th+> vuosisata, IIII. kerta"),
-        (expand_abbreviations, "ALV'n ja ALVX", "<alv>[n] ja ALVX"),
+        (expand_abbreviations, "ALV'n, EU'n ja ALVX", "<alv>[n:<alv>], <eu>[n:] ja ALVX"),
     ],
 )
 async def test_a_language_sets_how_it_writes_each_category(marked, transform, written, spoken):

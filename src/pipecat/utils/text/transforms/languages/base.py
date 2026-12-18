@@ -112,7 +112,15 @@ class Unit(Enum):
     HOUR = "hour"
     MINUTE = "minute"
     SECOND = "second"
+    MILLISECOND = "millisecond"
     DEGREE = "degree"
+    VOLT = "volt"
+    KILOWATT = "kilowatt"
+    KILOWATT_HOUR = "kilowatt_hour"
+    SQUARE_CENTIMETER = "square_centimeter"
+    SQUARE_METER = "square_meter"
+    SQUARE_KILOMETER = "square_kilometer"
+    CUBIC_METER = "cubic_meter"
 
 
 class TemperatureScale(Enum):
@@ -323,7 +331,8 @@ class SpokenLanguage:
     with how each is said."""
 
     cents_joiner: str
-    """The word between an amount's units and its subunits ("and")."""
+    """The word between an amount's units and its subunits ("and"), or ``""`` for
+    none."""
 
     symbol_after: bool = False
     """Whether an amount may also be written before its symbol or code ("42,50 €",
@@ -335,8 +344,13 @@ class SpokenLanguage:
     """How the language names each unit it reads. A unit without a name is left
     unchanged."""
 
+    unit_abbreviations: Mapping[str, Unit] = {}
+    """Abbreviations the language writes for units, beyond the ones every language
+    shares ("km", "kg", "°C"), lowercase: "dk" for minutes in Turkish. An
+    abbreviation for an hour, minute or second also ends a rate ("km/sa")."""
+
     per: str
-    """The word that joins a rate's units ("per")."""
+    """The word that joins a rate's units ("per"), or ``""`` for none."""
 
     temperature_scales: Mapping[TemperatureScale, str] = {}
     """How each temperature scale is said after "degrees"."""
@@ -372,9 +386,10 @@ class SpokenLanguage:
 
     # Abbreviations
 
-    abbreviations: Mapping[str, str] = {}
+    abbreviations: Mapping[str, str | Noun] = {}
     """Each abbreviation, as written, with how it is said ("KDV": "katma değer
-    vergisi"). Matched case-sensitively, as a whole word."""
+    vergisi"). Matched case-sensitively, as a whole word. A :class:`Noun` is said in
+    its :attr:`~Noun.one` form, and is what :meth:`attach_suffix` is given."""
 
     # Suffixes
 
@@ -491,11 +506,21 @@ class SpokenLanguage:
         """Put a number, spelled or as written, before its noun."""
         return f"{number} {noun}"
 
-    def spell_quantity(self, n: int, noun: Noun) -> str | None:
-        """Spell a whole number written in digits before a unit, or ``None`` to keep the digits.
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str | None:
+        """Spell a number written before a unit, or ``None`` to keep its digits.
 
         Keeps the digits for the TTS service to read; a language where a number
-        agrees with its noun spells it in agreement ("doscientas millas").
+        agrees with its noun spells it in agreement ("doscientas millas"), and one
+        that spells every number before a unit spells decimals too ("iki virgül beş
+        kilometre").
+
+        Args:
+            whole: The number's whole part.
+            fraction: The digits written after its decimal separator, or ``""``.
+            noun: The unit.
+
+        Returns:
+            The spelled number, or ``None``.
         """
         return None
 
@@ -588,6 +613,25 @@ class SpokenLanguage:
 
     # Ordinals
 
+    def is_ordinal(self, mark: str, following: str | None) -> bool:
+        """Whether a number with an ordinal mark is an ordinal, given the word after it.
+
+        A mark that ends in a period also ends sentences, so it makes an ordinal only
+        before a lowercase word ("3. taksit", not "Sıra 2. Peki?"); any other mark
+        always does. A language can narrow this, for example to the nouns an
+        ordinal is written before.
+
+        Args:
+            mark: The mark, as in :attr:`ordinal_marks`.
+            following: The word right after the mark, or ``None``.
+
+        Returns:
+            Whether to say the number as an ordinal.
+        """
+        if not mark.endswith("."):
+            return True
+        return following is not None and following[:1].islower()
+
     def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
         """Say an ordinal ("third").
 
@@ -604,16 +648,20 @@ class SpokenLanguage:
 
     # Suffixes
 
-    def attach_suffix(self, words: str, suffix: str) -> str:
+    def attach_suffix(self, words: str, suffix: str, noun: Noun | None) -> str:
         """Join a suffix written after a number or an abbreviation to what was said.
 
         Only called for a language with :attr:`suffix_marks`. A language whose
         suffixes change with the word they follow ("TL'den" is "Türk lirasından")
-        overrides this.
+        overrides this; a subclass of :class:`Noun` can carry what it needs to know
+        about each noun.
 
         Args:
             words: What the transform said for the number or abbreviation.
             suffix: The suffix as written, without its mark.
+            noun: The noun *words* end with (a unit, a currency or its subunit, or
+                an abbreviation given as a :class:`Noun`), or ``None`` when they
+                end with a number.
 
         Returns:
             The words with the suffix, joined to the last word.

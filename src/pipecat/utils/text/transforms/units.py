@@ -61,6 +61,14 @@ _ABBREVIATIONS = {
     "mins": Unit.MINUTE,
     "sec": Unit.SECOND,
     "secs": Unit.SECOND,
+    "ms": Unit.MILLISECOND,
+    "v": Unit.VOLT,
+    "kw": Unit.KILOWATT,
+    "kwh": Unit.KILOWATT_HOUR,
+    "cm²": Unit.SQUARE_CENTIMETER,
+    "m²": Unit.SQUARE_METER,
+    "km²": Unit.SQUARE_KILOMETER,
+    "m³": Unit.CUBIC_METER,
 }
 
 # A time unit written after a slash makes the unit before it a rate: "km/h", "m/s",
@@ -76,10 +84,13 @@ _PER_UNITS = {
     "minute": Unit.MINUTE,
 }
 
-# Single-letter units that are also common English words: only expand when
-# they appear immediately after a digit with no intervening space, e.g. "5m"
-# but not "1 m people" (where "m" is a word) or "1 in 5" (preposition).
-_AMBIGUOUS_UNITS = {"in", "m", "g", "l"}
+_RATE_DENOMINATORS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
+
+# Units written with a letter or word that is also a common word, with how each is
+# written: only expanded right after a digit, as written, so "5m" but not "1 m
+# people" (where "m" is a word) or "1 in 5" (a preposition). Liters are also written
+# "L", and volts only "V".
+_AMBIGUOUS_UNITS = {"in": ("in",), "m": ("m",), "g": ("g",), "l": ("l", "L"), "v": ("V",)}
 
 
 def _degree_tail(scale: str) -> str:
@@ -116,16 +127,28 @@ class _UnitPatterns:
 
 
 @cache
+def _written_units(spoken: SpokenLanguage) -> tuple[dict[str, Unit], dict[str, Unit]]:
+    """The unit each abbreviation is written for, and each one that ends a rate.
+
+    The language's own abbreviations join the shared ones, and its abbreviations for
+    an hour, minute or second also end a rate ("km/sa").
+    """
+    units = {**_ABBREVIATIONS, **spoken.unit_abbreviations}
+    rates = {a: u for a, u in spoken.unit_abbreviations.items() if u in _RATE_DENOMINATORS}
+    return units, {**_PER_UNITS, **rates}
+
+
+@cache
 def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
-    """Build the patterns for the quantities *numbers* names, written the way it writes them."""
+    """Build the patterns for the quantities *spoken* names, written the way it writes them."""
     d, g = re.escape(spoken.decimal), re.escape(spoken.group)
-    named = {a for a, unit in _ABBREVIATIONS.items() if unit in spoken.unit_names}
+    units, rates = _written_units(spoken)
+    named = {a for a, unit in units.items() if unit in spoken.unit_names}
     all_units = alternation(named)
-    per_units = alternation(a for a, unit in _PER_UNITS.items() if unit in spoken.unit_names)
-    ambiguous = _AMBIGUOUS_UNITS & named
+    per_units = alternation(a for a, unit in rates.items() if unit in spoken.unit_names)
+    ambiguous = named & set(_AMBIGUOUS_UNITS)
     unambiguous_units = alternation(u for u in named if u not in ambiguous)
-    # Liters are also written with a capital "L".
-    ambiguous_units = alternation(ambiguous | ({"L"} if "l" in ambiguous else set()))
+    ambiguous_units = alternation(w for a in ambiguous for w in _AMBIGUOUS_UNITS[a])
     # Degrees are read only by a language that names them.
     reads_degrees = Unit.DEGREE in spoken.unit_names
     degree = _degree_tail("[CFcf]") if reads_degrees else "(?!)"
@@ -185,19 +208,20 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
 
 def _write_units(spoken: SpokenLanguage, text: str) -> str:
     patterns = _patterns(spoken)
+    units, rates = _written_units(spoken)
     names = spoken.unit_names
 
-    def _quantity(match: re.Match, noun: Noun) -> str:
+    def _quantity(match: re.Match, noun: Noun) -> tuple[str, Noun]:
         # Only a bare one takes the singular; a decimal such as "1.0" reads as
-        # plural in speech. Where a number agrees with its noun, a whole number is
-        # spelled in agreement ("una milla", "doscientas millas"), unless it ends a
-        # longer number ("1.500 km") or another expression ("05/10/2023 kg").
+        # plural in speech. The language may spell the number ("una milla",
+        # "iki virgül beş kilometre"), unless it ends a longer number ("1.500 km")
+        # or another expression ("05/10/2023 kg").
         number = match.group(1)
         whole, _, fraction = number.partition(spoken.decimal)
         name = noun.form(spoken.plural_category(int(whole), fraction))
-        if number.isdigit() and not _continues(match.string, match.start(1)):
-            number = spoken.spell_quantity(int(number), noun) or number
-        return spoken.with_noun(number, name)
+        if not _continues(match.string, match.start(1)):
+            number = spoken.spell_quantity(int(whole), fraction, noun) or number
+        return spoken.with_noun(number, name), noun
 
     def _unit_at(string: str, pos: int) -> Noun | None:
         """The unit of the quantity written at *pos*, if one is."""
@@ -205,21 +229,24 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
             return names[Unit.DEGREE]
         for pattern in (patterns.rate, patterns.unit, patterns.ambiguous_unit):
             if match := pattern.match(string, pos):
-                return names[_ABBREVIATIONS[match.group(2).lower()]]
+                return names[units[match.group(2).lower()]]
         return None
 
-    def _replace(match: re.Match) -> str:
-        return _quantity(match, names[_ABBREVIATIONS[match.group(2).lower()]])
+    def _replace(match: re.Match) -> tuple[str, Noun]:
+        return _quantity(match, names[units[match.group(2).lower()]])
 
-    def _replace_degrees(match: re.Match) -> str:
+    def _replace_degrees(match: re.Match) -> tuple[str, Noun | None]:
         letter = (match.group(2) or "").upper()
         scale = spoken.temperature_scales.get(TemperatureScale(letter)) if letter else None
-        degrees = _quantity(match, names[Unit.DEGREE])
-        return f"{degrees} {scale}" if scale else degrees
+        degrees, noun = _quantity(match, names[Unit.DEGREE])
+        # The scale's name ends what was said, and is no noun the language named.
+        return (f"{degrees} {scale}", None) if scale else (degrees, noun)
 
-    def _replace_rate(match: re.Match) -> str:
-        per_unit = names[_PER_UNITS[match.group(3).lower()]].form(PluralCategory.ONE)
-        return f"{_replace(match)} {spoken.per} {per_unit}"
+    def _replace_rate(match: re.Match) -> tuple[str, Noun]:
+        per_unit = names[rates[match.group(3).lower()]]
+        quantity, _ = _replace(match)
+        words = (quantity, spoken.per, per_unit.form(PluralCategory.ONE))
+        return " ".join(w for w in words if w), per_unit
 
     def _replace_range(match: re.Match) -> str:
         first_minus = f"{spoken.minus} " if match.group(1) else ""

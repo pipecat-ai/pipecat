@@ -14,6 +14,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import alternation
 from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
+    Noun,
     SpokenLanguage,
     TransformCategory,
     write_in_language,
@@ -27,7 +28,11 @@ def _pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
 
 
 def _write_abbreviations(spoken: SpokenLanguage, text: str) -> str:
-    return sub_with_suffix(_pattern(spoken), lambda m: spoken.abbreviations[m[0]], text, spoken)
+    def say(match: re.Match) -> tuple[str, Noun | None]:
+        said = spoken.abbreviations[match[0]]
+        return (said.one, said) if isinstance(said, Noun) else (said, None)
+
+    return sub_with_suffix(_pattern(spoken), say, text, spoken)
 
 
 async def expand_abbreviations(
