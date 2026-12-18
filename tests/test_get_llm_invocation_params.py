@@ -75,8 +75,10 @@ import subprocess
 import sys
 import unittest
 import warnings
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from anthropic import NOT_GIVEN as ANTHROPIC_NOT_GIVEN
 from google.genai.types import Content, FunctionCall, FunctionResponse, Part
 from openai._types import NotGiven as OpenAINotGiven
 
@@ -86,14 +88,12 @@ from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
 from pipecat.adapters.llm.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter
 from pipecat.adapters.llm.services.azure_voice_live_adapter import AzureVoiceLiveLLMAdapter
-from pipecat.adapters.llm.services.bedrock_adapter import (
-    AWSBedrockLLMAdapter,
-    _sanitize_bedrock_document_name,
-)
+from pipecat.adapters.llm.services.bedrock_adapter import AWSBedrockLLMAdapter
 from pipecat.adapters.llm.services.deepseek_adapter import DeepSeekLLMAdapter
 from pipecat.adapters.llm.services.gemini_adapter import (
     GeminiLLMAdapter,
     gemini_text_bookmark_matches,
+    gemini_thought_signature_message,
 )
 from pipecat.adapters.llm.services.gemini_live_adapter import GeminiLiveLLMAdapter
 from pipecat.adapters.llm.services.grok_realtime_adapter import GrokRealtimeLLMAdapter
@@ -107,7 +107,19 @@ from pipecat.processors.aggregators.llm_context import (
     LLMSpecificMessage,
     LLMStandardMessage,
 )
-from pipecat.utils.deprecation import _warned_sites
+from pipecat.utils.file_resolver import FileResolver
+
+
+class _CachedBytesResolver(FileResolver):
+    """A file resolver whose cache holds `data` for `url`."""
+
+    def __init__(self, url: str, data: bytes):
+        super().__init__()
+        self.url = url
+        self.data = data
+
+    def cached_bytes(self, url: str) -> bytes | None:
+        return self.data if url == self.url else super().cached_bytes(url)
 
 
 class TestOpenAIGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
@@ -769,12 +781,9 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         conversational turn; using it must take precedence over decoding
         the data URL.
         """
-        from pipecat.utils.file_resolver import FileResolver
-
         data_url = "data:application/pdf;base64,aGVsbG8="
         cached = b"cached raw bytes"
-        resolver = FileResolver()
-        resolver._bytes_cache[data_url] = cached
+        resolver = _CachedBytesResolver(data_url, cached)
         messages = [
             {
                 "role": "user",
@@ -962,7 +971,7 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         # Second message (developer) should be converted to user in Google format
         self.assertEqual(params["messages"][1].role, "user")
 
-    # --- _merge_parallel_tool_calls_for_thinking ---
+    # --- merging parallel tool calls for thinking ---
     #
     # With thinking enabled, a batch of parallel tool calls arrives split across
     # separate messages (each call, then its response). The adapter regroups
@@ -991,11 +1000,22 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    def _thought_signature_dict(self, call_id):
-        """Build a thought_signature dict bookmarked to a function call."""
-        return {"signature": f"sig-{call_id}", "bookmark": {"function_call": call_id}}
+    def _thought_signature(self, call_id):
+        """Build a thought signature message bookmarked to a function call."""
+        return gemini_thought_signature_message(f"sig-{call_id}", {"function_call": call_id})
 
-    def test_merge_parallel_interleaved_calls_and_responses(self):
+    async def _convert(self, thought_signature_dicts, messages):
+        """Convert Gemini messages and their thought signatures, as stored in a context."""
+        context = LLMContext(
+            messages=[
+                self.adapter.create_llm_specific_message(m)
+                for m in [*messages, *thought_signature_dicts]
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(context)
+        return params["messages"]
+
+    async def test_merge_parallel_interleaved_calls_and_responses(self):
         """Parallel calls interleaved with responses merge into one model and one user turn."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -1003,15 +1023,13 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             self._tool_call_message("c2"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual([p.function_call.id for p in result[0].parts], ["c1", "c2"])
         self.assertEqual([p.function_response.id for p in result[1].parts], ["c1", "c2"])
 
-    def test_merge_batch_ordered_calls_and_responses(self):
+    async def test_merge_batch_ordered_calls_and_responses(self):
         """Calls grouped first, then responses, still merge into matching turns."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -1019,15 +1037,13 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             self._tool_response_message("c1"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual([p.function_call.id for p in result[0].parts], ["c1", "c2"])
         self.assertEqual([p.function_response.id for p in result[1].parts], ["c1", "c2"])
 
-    def test_merge_three_parallel_calls(self):
+    async def test_merge_three_parallel_calls(self):
         """Three parallel calls merge into a single model turn and user turn."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -1037,29 +1053,25 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             self._tool_call_message("c3"),
             self._tool_response_message("c3"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual(len(result[0].parts), 3)
         self.assertEqual(len(result[1].parts), 3)
 
-    def test_merge_single_call_unchanged(self):
+    async def test_merge_single_call_unchanged(self):
         """A lone signed call and its response pass through as-is."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
             self._tool_response_message("c1"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([m.role for m in result], ["model", "user"])
         self.assertEqual(len(result[0].parts), 1)
         self.assertEqual(len(result[1].parts), 1)
 
-    def test_merge_sequential_calls_with_signatures_not_merged(self):
+    async def test_merge_sequential_calls_with_signatures_not_merged(self):
         """Sequential calls (each with its own signature) stay in separate turns."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -1067,14 +1079,14 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             self._tool_call_message("c2", signature="sig-c2"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1"), self._thought_signature_dict("c2")], messages
+        result = await self._convert(
+            [self._thought_signature("c1"), self._thought_signature("c2")], messages
         )
 
         self.assertEqual([m.role for m in result], ["model", "user", "model", "user"])
         self.assertTrue(all(len(m.parts) == 1 for m in result))
 
-    def test_merge_mixed_parallel_and_sequential_groups(self):
+    async def test_merge_mixed_parallel_and_sequential_groups(self):
         """A parallel group followed by a sequential call are grouped independently."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -1084,14 +1096,14 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             self._tool_call_message("c3", signature="sig-c3"),
             self._tool_response_message("c3"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1"), self._thought_signature_dict("c3")], messages
+        result = await self._convert(
+            [self._thought_signature("c1"), self._thought_signature("c3")], messages
         )
 
         self.assertEqual([m.role for m in result], ["model", "user", "model", "user"])
         self.assertEqual([len(m.parts) for m in result], [2, 2, 1, 1])
 
-    def test_merge_collects_interleaved_non_tool_message(self):
+    async def test_merge_collects_interleaved_non_tool_message(self):
         """A non-tool message inside a group is collected and re-emitted after it."""
         text_message = Content(role="model", parts=[Part(text="thinking out loud")])
         messages = [
@@ -1101,9 +1113,7 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             self._tool_call_message("c2"),
             self._tool_response_message("c2"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
+        result = await self._convert([self._thought_signature("c1")], messages)
 
         # Both calls still merge (and both responses), and the interleaved text
         # is preserved after the merged group rather than stopping the merge.
@@ -1112,21 +1122,21 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p.function_response.id for p in result[1].parts], ["c1", "c2"])
         self.assertEqual(result[2].parts[0].text, "thinking out loud")
 
-    def test_merge_no_thought_signatures_unchanged(self):
+    async def test_merge_no_thought_signatures_unchanged(self):
         """Without any function-call thought signatures, messages pass through unchanged."""
         messages = [
             self._tool_call_message("c1"),
             self._tool_response_message("c1"),
         ]
-        result = self.adapter._merge_parallel_tool_calls_for_thinking([], messages)
+        result = await self._convert([], messages)
 
         self.assertEqual(len(result), 2)
 
-    def test_merge_empty_messages(self):
+    async def test_merge_empty_messages(self):
         """An empty message list returns empty."""
-        self.assertEqual(self.adapter._merge_parallel_tool_calls_for_thinking([], []), [])
+        self.assertEqual(await self._convert([], []), [])
 
-    # --- _add_placeholder_thought_signatures ---
+    # --- placeholder thought signatures ---
     #
     # Gemini 3 rejects function calls without a thought signature, so calls
     # another provider produced get the placeholder Google documents for them.
@@ -1156,7 +1166,7 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call_part.function_call.id, "call_1")
         self.assertEqual(call_part.thought_signature, self.PLACEHOLDER)
 
-    def test_signed_parallel_group_left_unsigned_after_first_call(self):
+    async def test_signed_parallel_group_left_unsigned_after_first_call(self):
         """A parallel batch keeps Gemini's shape: the first call signed, the rest unsigned."""
         messages = [
             self._tool_call_message("c1", signature="sig-c1"),
@@ -1164,21 +1174,20 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
             self._tool_call_message("c2"),
             self._tool_response_message("c2"),
         ]
-        messages = self.adapter._merge_parallel_tool_calls_for_thinking(
-            [self._thought_signature_dict("c1")], messages
-        )
-        self.adapter._add_placeholder_thought_signatures(messages)
+        messages = await self._convert([self._thought_signature("c1")], messages)
 
         self.assertEqual([p.thought_signature for p in messages[0].parts], ["sig-c1", None])
 
-    def test_placeholder_skips_text_and_user_parts(self):
+    async def test_placeholder_skips_text_and_user_parts(self):
         """Text parts and user turns never receive a signature."""
-        messages = [
-            Content(role="user", parts=[Part(text="Hi")]),
-            Content(role="model", parts=[Part(text="Hello")]),
-            self._tool_response_message("c1"),
-        ]
-        self.adapter._add_placeholder_thought_signatures(messages)
+        messages = await self._convert(
+            [],
+            [
+                Content(role="user", parts=[Part(text="Hi")]),
+                Content(role="model", parts=[Part(text="Hello")]),
+                self._tool_response_message("c1"),
+            ],
+        )
 
         self.assertTrue(all(p.thought_signature is None for m in messages for p in m.parts))
 
@@ -2186,12 +2195,9 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         conversational turn; using it must take precedence over decoding
         the data URL.
         """
-        from pipecat.utils.file_resolver import FileResolver
-
         data_url = "data:application/pdf;base64,aGVsbG8="
         cached = b"cached raw bytes"
-        resolver = FileResolver()
-        resolver._bytes_cache[data_url] = cached
+        resolver = _CachedBytesResolver(data_url, cached)
         message = {
             "role": "user",
             "content": [
@@ -2727,27 +2733,46 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reasoning, {"text": "Let me check.", "signature": "..."})
 
 
-class TestSanitizeBedrockDocumentName(unittest.TestCase):
-    """Tests for bedrock_adapter._sanitize_bedrock_document_name."""
+class TestSanitizeBedrockDocumentName(unittest.IsolatedAsyncioTestCase):
+    """Tests for the document names the Bedrock adapter sends for a file."""
 
-    def test_dot_and_underscore_replaced_with_whitespace(self):
-        self.assertEqual(_sanitize_bedrock_document_name("my_notes.pdf"), "my notes pdf")
+    async def _document_name(self, filename: str) -> str:
+        message = {
+            "role": "user",
+            "content": [
+                {
+                    "type": "file_url",
+                    "file": {
+                        "url": "s3://bucket/file.pdf",
+                        "filename": filename,
+                        "mime_type": "application/pdf",
+                    },
+                },
+            ],
+        }
+        params = await AWSBedrockLLMAdapter().get_llm_invocation_params(
+            LLMContext(messages=[message])
+        )
+        return params["messages"][0]["content"][0]["document"]["name"]
 
-    def test_allowed_characters_preserved(self):
+    async def test_dot_and_underscore_replaced_with_whitespace(self):
+        self.assertEqual(await self._document_name("my_notes.pdf"), "my notes pdf")
+
+    async def test_allowed_characters_preserved(self):
         self.assertEqual(
-            _sanitize_bedrock_document_name("Report (v2) [final] - draft"),
+            await self._document_name("Report (v2) [final] - draft"),
             "Report (v2) [final] - draft",
         )
 
-    def test_consecutive_whitespace_collapsed(self):
-        self.assertEqual(_sanitize_bedrock_document_name("weird   spacing"), "weird spacing")
+    async def test_consecutive_whitespace_collapsed(self):
+        self.assertEqual(await self._document_name("weird   spacing"), "weird spacing")
 
-    def test_leading_and_trailing_whitespace_stripped(self):
-        self.assertEqual(_sanitize_bedrock_document_name("  notes.txt  "), "notes txt")
+    async def test_leading_and_trailing_whitespace_stripped(self):
+        self.assertEqual(await self._document_name("  notes.txt  "), "notes txt")
 
-    def test_empty_or_fully_disallowed_name_falls_back_to_document(self):
-        self.assertEqual(_sanitize_bedrock_document_name(""), "document")
-        self.assertEqual(_sanitize_bedrock_document_name("..."), "document")
+    async def test_empty_or_fully_disallowed_name_falls_back_to_document(self):
+        self.assertEqual(await self._document_name(""), "document")
+        self.assertEqual(await self._document_name("..."), "document")
 
 
 class TestPerplexityGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
@@ -3937,136 +3962,170 @@ class TestAWSNovaSonicGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "Be concise.")
 
 
-class TestBaseLLMAdapterHelpers(unittest.TestCase):
-    """Tests for the shared helper methods on BaseLLMAdapter."""
+class TestInitialSystemMessage(unittest.IsolatedAsyncioTestCase):
+    """How an initial context system message and ``system_instruction`` combine.
 
-    def setUp(self):
-        # Use OpenAILLMAdapter as a concrete implementation for testing the base helpers
-        self.adapter = OpenAILLMAdapter()
+    Anthropic takes the system prompt as a separate parameter, so the context's
+    initial system message is extracted from the messages. OpenAI keeps it in
+    the messages.
+    """
 
-    def test_extract_system_message(self):
+    async def _anthropic(self, messages, system_instruction=None):
+        return await AnthropicLLMAdapter().get_llm_invocation_params(
+            LLMContext(messages=messages),
+            system_instruction=system_instruction,
+            enable_prompt_caching=False,
+        )
+
+    async def _openai(self, messages, system_instruction=None):
+        return await OpenAILLMAdapter().get_llm_invocation_params(
+            LLMContext(messages=messages),
+            system_instruction=system_instruction,
+            convert_developer_to_user=False,
+        )
+
+    async def test_extract_system_message(self):
         """System message is extracted from messages[0]."""
-        messages = [
-            {"role": "system", "content": "Be helpful."},
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+        params = await self._anthropic(
+            [
+                {"role": "system", "content": "Be helpful."},
+                {"role": "user", "content": "Hello"},
+            ]
+        )
 
-        self.assertEqual(content, "Be helpful.")
-        self.assertEqual(len(messages), 1)  # popped
+        self.assertEqual(params["system"], "Be helpful.")
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Hello"}])
 
-    def test_extract_developer_not_extracted(self):
-        """Developer message is not extracted by _extract_initial_system."""
-        messages = [
-            {"role": "developer", "content": "Context."},
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+    async def test_extract_developer_not_extracted(self):
+        """Developer message is not extracted; it is sent as user content."""
+        params = await self._anthropic(
+            [
+                {"role": "developer", "content": "Context."},
+                {"role": "user", "content": "Hello"},
+            ]
+        )
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 2)  # not popped
-        self.assertEqual(messages[0]["role"], "developer")  # unchanged
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"][0]["role"], "user")
+        self.assertEqual(params["messages"][0]["content"][0]["text"], "Context.")
 
-    def test_developer_with_system_instruction_not_extracted(self):
-        """Developer message with system_instruction is not handled by _extract_initial_system."""
-        messages = [
-            {"role": "developer", "content": "Context."},
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction="Be helpful.")
+    async def test_developer_with_system_instruction_not_extracted(self):
+        """Developer message with system_instruction stays in the messages."""
+        params = await self._anthropic(
+            [
+                {"role": "developer", "content": "Context."},
+                {"role": "user", "content": "Hello"},
+            ],
+            system_instruction="Be helpful.",
+        )
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 2)  # not popped
-        self.assertEqual(messages[0]["role"], "developer")  # unchanged by helper
+        self.assertEqual(params["system"], "Be helpful.")
+        self.assertEqual(params["messages"][0]["content"][0]["text"], "Context.")
 
-    def test_single_system_message_becomes_user(self):
+    async def test_single_system_message_becomes_user(self):
         """Single system message is converted to user instead of extracting (empty prevention)."""
-        messages = [
-            {"role": "system", "content": "Be helpful."},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+        params = await self._anthropic([{"role": "system", "content": "Be helpful."}])
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 1)  # not popped
-        self.assertEqual(messages[0]["role"], "user")
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Be helpful."}])
 
-    def test_single_system_message_with_system_instruction_warns(self):
+    async def test_single_system_message_with_system_instruction_warns(self):
         """Single system message + system_instruction still warns even though content isn't extracted."""
-        messages = [
-            {"role": "system", "content": "Be helpful."},
-        ]
-
-        adapter = OpenAILLMAdapter()
         with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
-            content = adapter._extract_initial_system(messages, system_instruction="Be concise.")
+            params = await self._anthropic(
+                [{"role": "system", "content": "Be helpful."}], system_instruction="Be concise."
+            )
             mock_logger.warning.assert_called_once()
 
-        self.assertIsNone(content)
-        self.assertEqual(messages[0]["role"], "user")
+        self.assertEqual(params["system"], "Be concise.")
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Be helpful."}])
 
-    def test_non_system_message_ignored(self):
+    async def test_non_system_message_ignored(self):
         """Non-system/developer first message is ignored."""
-        messages = [
-            {"role": "user", "content": "Hello"},
-        ]
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+        params = await self._anthropic([{"role": "user", "content": "Hello"}])
 
-        self.assertIsNone(content)
-        self.assertEqual(len(messages), 1)
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"], [{"role": "user", "content": "Hello"}])
 
-    def test_empty_messages(self):
-        """Empty messages list returns None."""
-        messages = []
-        content = self.adapter._extract_initial_system(messages, system_instruction=None)
+    async def test_empty_messages(self):
+        """Empty messages give no system prompt."""
+        params = await self._anthropic([])
 
-        self.assertIsNone(content)
+        self.assertIs(params["system"], ANTHROPIC_NOT_GIVEN)
+        self.assertEqual(params["messages"], [])
 
-    def test_resolve_both_system_discard(self):
-        """Resolve with discard=True: system_instruction wins, warns."""
+    async def test_resolve_both_system_discard(self):
+        """A separate system prompt: system_instruction wins, warns."""
         with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
-            result = self.adapter._resolve_system_instruction(
-                "from context", "from settings", discard_context_system=True
+            params = await self._anthropic(
+                [
+                    {"role": "system", "content": "from context"},
+                    {"role": "user", "content": "Hello"},
+                ],
+                system_instruction="from settings",
             )
             mock_logger.warning.assert_called_once()
             self.assertIn("is not sent to the model", mock_logger.warning.call_args[0][0])
 
-        self.assertEqual(result, "from settings")
+        self.assertEqual(params["system"], "from settings")
 
-    def test_resolve_both_system_keep(self):
-        """Resolve with discard=False: warns but returns system_instruction."""
+    async def test_resolve_both_system_keep(self):
+        """An inline system prompt: warns but keeps both, system_instruction first."""
         with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
-            result = self.adapter._resolve_system_instruction(
-                "from context", "from settings", discard_context_system=False
+            params = await self._openai(
+                [
+                    {"role": "system", "content": "from context"},
+                    {"role": "user", "content": "Hello"},
+                ],
+                system_instruction="from settings",
             )
             mock_logger.warning.assert_called_once()
 
-        self.assertEqual(result, "from settings")
+        self.assertEqual(
+            params["messages"][:2],
+            [
+                {"role": "system", "content": "from settings"},
+                {"role": "system", "content": "from context"},
+            ],
+        )
 
-    def test_resolve_only_system_instruction(self):
-        """Only system_instruction: returns it, no warning."""
+    async def test_resolve_only_system_instruction(self):
+        """Only system_instruction: it is used, no warning."""
         with patch("pipecat.adapters.llm.base_llm_adapter.logger") as mock_logger:
-            result = self.adapter._resolve_system_instruction(
-                None, "from settings", discard_context_system=True
+            params = await self._anthropic(
+                [{"role": "user", "content": "Hello"}], system_instruction="from settings"
             )
             mock_logger.warning.assert_not_called()
 
-        self.assertEqual(result, "from settings")
+        self.assertEqual(params["system"], "from settings")
 
-    def test_resolve_only_context_system_discard(self):
-        """Only context system (discard=True): returns it."""
-        result = self.adapter._resolve_system_instruction(
-            "from context", None, discard_context_system=True
+    async def test_resolve_only_context_system_discard(self):
+        """Only context system, sent separately: it becomes the system prompt."""
+        params = await self._anthropic(
+            [
+                {"role": "system", "content": "from context"},
+                {"role": "user", "content": "Hello"},
+            ]
         )
 
-        self.assertEqual(result, "from context")
+        self.assertEqual(params["system"], "from context")
 
-    def test_resolve_only_context_system_keep(self):
-        """Only context system (discard=False): returns None (already in messages)."""
-        result = self.adapter._resolve_system_instruction(
-            "from context", None, discard_context_system=False
+    async def test_resolve_only_context_system_keep(self):
+        """Only context system, sent inline: nothing is prepended (already in messages)."""
+        params = await self._openai(
+            [
+                {"role": "system", "content": "from context"},
+                {"role": "user", "content": "Hello"},
+            ]
         )
 
-        self.assertIsNone(result)
+        self.assertEqual(
+            params["messages"],
+            [
+                {"role": "system", "content": "from context"},
+                {"role": "user", "content": "Hello"},
+            ],
+        )
 
 
 class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
@@ -4078,21 +4137,57 @@ class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
     frozen legacy set that still supports prefill.
     """
 
-    def _anthropic(self, **settings):
+    def _context(self):
+        """A context ending with an assistant message."""
+        return LLMContext(
+            messages=[
+                {"role": "user", "content": "Hold on a second."},
+                {"role": "assistant", "content": "◐"},
+            ]
+        )
+
+    async def _anthropic_request(self, context=None, *, service_class=None, **settings) -> list:
+        """The messages an Anthropic service sends for `context`, by default `_context()`."""
         from pipecat.services.anthropic.llm import AnthropicLLMService
 
-        return AnthropicLLMService(
-            api_key="test-key", settings=AnthropicLLMService.Settings(**settings)
+        service_class = service_class or AnthropicLLMService
+        client = AsyncMock()
+        client.beta.messages.create.return_value = MagicMock(content=[])
+        service = service_class(
+            api_key="test-key", client=client, settings=service_class.Settings(**settings)
         )
+        await service.run_inference(context or self._context())
+        return client.beta.messages.create.call_args.kwargs["messages"]
 
-    def _bedrock(self, **settings):
+    async def _bedrock_request(self, **settings) -> list:
+        """The messages a Bedrock service sends for `_context()`."""
         from pipecat.services.aws.llm import AWSBedrockLLMService
 
-        return AWSBedrockLLMService(
-            aws_region="us-east-1", settings=AWSBedrockLLMService.Settings(**settings)
-        )
+        client = AsyncMock()
+        client.converse.return_value = {"output": {"message": {"content": []}}}
+        session = MagicMock()
+        session.create_client.return_value.__aenter__.return_value = client
+        with patch("aiobotocore.session.get_session", return_value=session):
+            service = AWSBedrockLLMService(
+                aws_region="us-east-1", settings=AWSBedrockLLMService.Settings(**settings)
+            )
+        await service.run_inference(self._context())
+        return client.converse.call_args.kwargs["messages"]
 
-    def test_anthropic_no_prefill_models_inject(self):
+    async def _google_request(self, context=None, **settings) -> list:
+        """The contents a Google service sends for `context`, by default `_context()`."""
+        from pipecat.services.google.llm import GoogleLLMService
+
+        client = AsyncMock()
+        client.aio.models.generate_content.return_value = MagicMock(candidates=[])
+        with patch("google.genai.Client", return_value=client):
+            service = GoogleLLMService(
+                api_key="test-key", settings=GoogleLLMService.Settings(**settings)
+            )
+        await service.run_inference(context or self._context())
+        return client.aio.models.generate_content.call_args.kwargs["contents"]
+
+    async def test_anthropic_no_prefill_models_inject(self):
         """Models without prefill support — including unknown future ones — inject."""
         for model in (
             "claude-sonnet-4-6",
@@ -4100,10 +4195,10 @@ class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
             "claude-opus-4-8",
             "claude-sonnet-5",  # hypothetical future model: must default to inject
         ):
-            service = self._anthropic(model=model)
-            self.assertTrue(service._should_inject_trailing_user_message(), model)
+            messages = await self._anthropic_request(model=model)
+            self.assertEqual(messages[-1]["role"], "user", model)
 
-    def test_anthropic_legacy_prefill_models_do_not_inject(self):
+    async def test_anthropic_legacy_prefill_models_do_not_inject(self):
         """Models known to support prefill are left untouched."""
         for model in (
             "claude-haiku-4-5-20251001",
@@ -4111,51 +4206,38 @@ class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
             "claude-opus-4-1",
             "claude-3-7-sonnet-latest",
         ):
-            service = self._anthropic(model=model)
-            self.assertFalse(service._should_inject_trailing_user_message(), model)
+            messages = await self._anthropic_request(model=model)
+            self.assertEqual(messages[-1]["role"], "assistant", model)
 
-    def test_prefill_patterns_overridable_by_subclass(self):
+    async def test_prefill_patterns_overridable_by_subclass(self):
         """Deployments with exotic model naming can override the pattern set."""
         from pipecat.services.anthropic.llm import AnthropicLLMService
 
         class CustomService(AnthropicLLMService):
             _PREFILL_SUPPORTED_PATTERNS = ("my-claude-proxy",)
 
-        service = CustomService(
-            api_key="test-key", settings=CustomService.Settings(model="my-claude-proxy-v2")
+        messages = await self._anthropic_request(
+            service_class=CustomService, model="my-claude-proxy-v2"
         )
-        self.assertFalse(service._should_inject_trailing_user_message())
+        self.assertEqual(messages[-1]["role"], "assistant")
 
     async def test_anthropic_invocation_params_append_trailing_user(self):
         """A trailing assistant message gets a user message appended, request-only."""
-        service = self._anthropic(model="claude-sonnet-4-6")
-        context = LLMContext(
-            messages=[
-                {"role": "user", "content": "Hold on a second."},
-                {"role": "assistant", "content": "◐"},
-            ]
-        )
-        params = await service._get_llm_invocation_params(context)
+        context = self._context()
+        messages = await self._anthropic_request(context, model="claude-sonnet-4-6")
 
-        self.assertEqual(params["messages"][-1]["role"], "user")
-        self.assertEqual(params["messages"][-1]["content"], [{"type": "text", "text": "."}])
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertEqual(messages[-1]["content"], [{"type": "text", "text": "."}])
         # The stored context is never mutated — the fix applies to the request only.
         self.assertEqual(context.messages[-1]["role"], "assistant")
 
     async def test_anthropic_invocation_params_untouched_when_prefill_supported(self):
         """Legacy prefill-supporting models keep the trailing assistant message."""
-        service = self._anthropic(model="claude-haiku-4-5")
-        context = LLMContext(
-            messages=[
-                {"role": "user", "content": "Hold on a second."},
-                {"role": "assistant", "content": "◐"},
-            ]
-        )
-        params = await service._get_llm_invocation_params(context)
+        messages = await self._anthropic_request(model="claude-haiku-4-5")
 
-        self.assertEqual(params["messages"][-1]["role"], "assistant")
+        self.assertEqual(messages[-1]["role"], "assistant")
 
-    def test_bedrock_gate_by_model(self):
+    async def test_bedrock_gate_by_model(self):
         """Bedrock IDs match by substring; non-Claude models never inject."""
         cases = {
             "us.anthropic.claude-sonnet-4-6-v1:0": True,
@@ -4165,15 +4247,10 @@ class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
             "amazon.nova-pro-v1:0": False,
         }
         for model, expected in cases.items():
-            service = self._bedrock(model=model)
-            self.assertEqual(service._should_inject_trailing_user_message(), expected, model)
+            messages = await self._bedrock_request(model=model)
+            self.assertEqual(messages[-1]["role"] == "user", expected, model)
 
-    def _google(self, **settings):
-        from pipecat.services.google.llm import GoogleLLMService
-
-        return GoogleLLMService(api_key="test-key", settings=GoogleLLMService.Settings(**settings))
-
-    def test_google_gate_by_model(self):
+    async def test_google_gate_by_model(self):
         """Gemini models not known to continue a trailing model turn, including future ones, inject."""
         cases = {
             "gemini-3.6-flash": True,
@@ -4194,93 +4271,84 @@ class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
             "gemini-pro-latest": False,
         }
         for model, expected in cases.items():
-            service = self._google(model=model)
-            self.assertEqual(service._should_inject_trailing_user_message(), expected, model)
+            contents = await self._google_request(model=model)
+            self.assertEqual(contents[-1].role == "user", expected, model)
 
     async def test_google_stream_params_append_trailing_user(self):
         """A trailing model turn gets a user turn appended, request-only."""
-        from unittest.mock import AsyncMock
+        context = self._context()
+        contents = await self._google_request(context, model="gemini-3.6-flash")
 
-        service = self._google(model="gemini-3.6-flash")
-        service._client = AsyncMock()
-        context = LLMContext(
-            messages=[
-                {"role": "user", "content": "What's the weather?"},
-                {"role": "assistant", "content": "Let me check on that."},
-            ]
-        )
-        adapter = service.get_llm_adapter()
-        params = await adapter.get_llm_invocation_params(
-            context,
-            ensure_last_message_is_user=service._should_inject_trailing_user_message(),
-        )
-
-        self.assertEqual(params["messages"][-1].role, "user")
-        self.assertEqual(params["messages"][-1].parts[0].text, ".")
+        self.assertEqual(contents[-1].role, "user")
+        self.assertEqual(contents[-1].parts[0].text, ".")
         self.assertEqual(context.messages[-1]["role"], "assistant")
+
+
+def _context_with_system_message():
+    return LLMContext(
+        messages=[
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Hello"},
+        ]
+    )
+
+
+async def _invoke_with_context_system_message(adapter, system_instruction):
+    if isinstance(adapter, OpenAILLMAdapter):
+        return await adapter.get_llm_invocation_params(
+            _context_with_system_message(),
+            system_instruction=system_instruction,
+            convert_developer_to_user=False,
+        )
+    if isinstance(adapter, AnthropicLLMAdapter):
+        return await adapter.get_llm_invocation_params(
+            _context_with_system_message(),
+            system_instruction=system_instruction,
+            enable_prompt_caching=False,
+        )
+    return await adapter.get_llm_invocation_params(
+        _context_with_system_message(), system_instruction=system_instruction
+    )
+
+
+# Every adapter warns from the same line, so each runs as its own test, which
+# starts from an empty record of warned sites.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system_instruction", [None, "Be concise."])
+@pytest.mark.parametrize(
+    "adapter_class",
+    [
+        OpenAILLMAdapter,
+        OpenAIResponsesLLMAdapter,
+        AnthropicLLMAdapter,
+        GeminiLLMAdapter,
+        GeminiLiveLLMAdapter,
+        AWSBedrockLLMAdapter,
+        AWSNovaSonicLLMAdapter,
+        OpenAIRealtimeLLMAdapter,
+        GrokRealtimeLLMAdapter,
+    ],
+)
+async def test_every_adapter_warns_about_a_context_system_message(
+    adapter_class, system_instruction
+):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await _invoke_with_context_system_message(adapter_class(), system_instruction)
+    messages = [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert messages, "expected a DeprecationWarning"
+    assert "system_instruction" in messages[0]
 
 
 class TestContextSystemMessageDeprecation(unittest.IsolatedAsyncioTestCase):
     """Every adapter warns when the system prompt is carried in the context."""
 
-    def _context(self):
-        return LLMContext(
-            messages=[
-                {"role": "system", "content": "You are helpful."},
-                {"role": "user", "content": "Hello"},
-            ]
-        )
-
-    async def _invoke(self, adapter, system_instruction):
-        if isinstance(adapter, OpenAILLMAdapter):
-            return await adapter.get_llm_invocation_params(
-                self._context(),
-                system_instruction=system_instruction,
-                convert_developer_to_user=False,
-            )
-        if isinstance(adapter, AnthropicLLMAdapter):
-            return await adapter.get_llm_invocation_params(
-                self._context(),
-                system_instruction=system_instruction,
-                enable_prompt_caching=False,
-            )
-        return await adapter.get_llm_invocation_params(
-            self._context(), system_instruction=system_instruction
-        )
-
-    async def test_every_adapter_warns_with_or_without_system_instruction(self):
-        adapters = [
-            OpenAILLMAdapter,
-            OpenAIResponsesLLMAdapter,
-            AnthropicLLMAdapter,
-            GeminiLLMAdapter,
-            GeminiLiveLLMAdapter,
-            AWSBedrockLLMAdapter,
-            AWSNovaSonicLLMAdapter,
-            OpenAIRealtimeLLMAdapter,
-            GrokRealtimeLLMAdapter,
-        ]
-        for cls in adapters:
-            for system_instruction in (None, "Be concise."):
-                with self.subTest(adapter=cls.__name__, system_instruction=system_instruction):
-                    # Every adapter warns from the same line, so start each one
-                    # from an empty record of warned sites.
-                    _warned_sites.clear()
-                    with warnings.catch_warnings(record=True) as caught:
-                        warnings.simplefilter("always")
-                        await self._invoke(cls(), system_instruction)
-                    messages = [
-                        str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)
-                    ]
-                    self.assertTrue(messages, "expected a DeprecationWarning")
-                    self.assertIn("system_instruction", messages[0])
-
     async def test_warns_once_per_adapter(self):
         adapter = OpenAILLMAdapter()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            await self._invoke(adapter, None)
-            await self._invoke(adapter, None)
+            await _invoke_with_context_system_message(adapter, None)
+            await _invoke_with_context_system_message(adapter, None)
         deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
         self.assertEqual(len(deprecations), 1)
 

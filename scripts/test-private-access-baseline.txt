@@ -1,0 +1,2 @@
+# Private accesses the tests still make; see scripts/check-test-private-access.py.
+# Only shrinks: fix tests, then run the script with --update.

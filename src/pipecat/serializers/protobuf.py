@@ -110,24 +110,24 @@ class ProtobufFrameSerializer(FrameSerializer):
 
         return [proto_frame.SerializeToString()]
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserialize Protocol Buffer binary data to a frame.
 
         Args:
             data: Binary protobuf data to deserialize.
 
         Returns:
-            Deserialized frame instance, or None if deserialization fails.
+            The deserialized frame, or an empty list if deserialization fails.
         """
         try:
             proto = frame_protos.Frame.FromString(data)  # type: ignore[attr-defined]
         except DecodeError as e:
             logger.error(f"Unable to deserialize Protobuf frame: {e}")
-            return None
+            return []
         which = proto.WhichOneof("frame")
         if which not in self.DESERIALIZABLE_FIELDS:
             logger.error("Unable to deserialize a valid frame")
-            return None
+            return []
 
         class_name = self.DESERIALIZABLE_FIELDS[which]
         args = getattr(proto, which)
@@ -154,7 +154,7 @@ class ProtobufFrameSerializer(FrameSerializer):
                 logger.debug(f"ProtobufFrameSerializer: Transport message {instance}")
             except Exception as e:
                 logger.error(f"Error parsing MessageFrame data: {e}")
-                return None
+                return []
         else:
             # Normal deserialization, create the instance
             instance = class_name(**args_dict)
@@ -167,4 +167,4 @@ class ProtobufFrameSerializer(FrameSerializer):
         if pts is not None:
             instance.pts = pts
 
-        return instance
+        return [instance]

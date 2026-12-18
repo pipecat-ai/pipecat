@@ -64,6 +64,7 @@ jobs:
             --extra speechmatics \
             --extra tracing \
             --extra typesafe \
+            --extra webrtc \
             --extra websocket
 
       - name: Test with pytest

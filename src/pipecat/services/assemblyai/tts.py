@@ -32,10 +32,10 @@ from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import is_given
 
-# Audrey, a voice from AssemblyAI's public voice library. Spoken when no voice
-# is set and the language is English or not set; in another language the
+# Montgomery, a voice from AssemblyAI's public voice library. Spoken when no
+# voice is set and the language is English or not set; in another language the
 # server picks that language's default voice.
-_DEFAULT_VOICE_ID = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"
+_DEFAULT_VOICE_ID = "aai-montgomery"
 
 # Languages written without spaces between words. Their WordBoundaries list a
 # unit per Han or kana character, so word frames carry the text's own spacing.
@@ -125,7 +125,7 @@ class AssemblyAITTSSettings(TTSSettings):
 
     ``voice`` is the API's ``voice_id``: any voice by its ID, an AssemblyAI
     voice by its library slug, such as ``aai-jane``, or a cloned voice by the
-    slug the AssemblyAI dashboard shows. Unset, the voice is Audrey
+    slug the AssemblyAI dashboard shows. Unset, the voice is Montgomery
     (``_DEFAULT_VOICE_ID``) when ``language`` is English or unset, and
     otherwise the server's default voice for that language.
 
@@ -181,7 +181,7 @@ class AssemblyAITTSService(WebsocketTTSService):
 
     Example::
 
-        # Speaks in Audrey, the default voice.
+        # Speaks in Montgomery, the default voice.
         tts = AssemblyAITTSService(api_key=os.getenv("ASSEMBLYAI_API_KEY"))
 
         # Another voice, by its ID: Keegan.

@@ -270,17 +270,15 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
                 if not self._params.serializer:
                     continue
 
-                frame = await self._params.serializer.deserialize(message)
-
-                if not frame:
-                    continue
-
-                if isinstance(frame, InputAudioRawFrame):
-                    await self.push_audio_frame(frame)
-                elif isinstance(frame, InputTransportMessageFrame):
-                    await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-                else:
-                    await self.push_frame(frame)
+                for frame in await self._params.serializer.deserialize(message):
+                    if isinstance(frame, InputAudioRawFrame):
+                        await self.push_audio_frame(frame)
+                    elif isinstance(frame, InputTransportMessageFrame):
+                        await self.broadcast_frame(
+                            InputTransportMessageFrame, message=frame.message
+                        )
+                    else:
+                        await self.push_frame(frame)
         except websockets.ConnectionClosed:
             # The client closed the connection (clean or abrupt). Normal end of a
             # session, not an error.
@@ -514,6 +512,8 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
     async def _write_audio_sleep(self):
         """Simulate audio device timing by sleeping between audio chunks."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)

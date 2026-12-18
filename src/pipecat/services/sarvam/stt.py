@@ -1215,10 +1215,6 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
     Settings = SarvamRealtimeSTTSettings
     _settings: Settings
 
-    # How long to wait for the server's ``session.begin`` after the handshake
-    # before treating the connection as failed.
-    _CONNECTION_TIMEOUT = 10.0
-
     def __init__(
         self,
         *,
@@ -1232,6 +1228,7 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
         settings: Settings | None = None,
         should_interrupt: bool = True,
         ttfs_p99_latency: float | None = SARVAM_REALTIME_TTFS_P99,
+        connection_timeout: float = 10.0,
         **kwargs,
     ):
         """Initialize Sarvam realtime STT.
@@ -1260,6 +1257,9 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
                 user-supplied ``user_turn_strategies`` overrides the recommendation
                 and this setting with it. Defaults to True.
             ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
+            connection_timeout: Seconds to wait for the server's ``session.begin``
+                after the handshake before treating the connection as failed.
+                Defaults to 10.0.
             **kwargs: Additional arguments passed to :class:`WebsocketSTTService`.
         """
         settings_fields = {setting.name for setting in fields(self.Settings)}
@@ -1302,6 +1302,7 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
         self._return_timestamps = return_timestamps
         self._prefix_padding_ms = prefix_padding_ms
         self._should_interrupt = should_interrupt
+        self._connection_timeout = connection_timeout
         self._receive_task: asyncio.Task | None = None
         self._connection_established_event = asyncio.Event()
         self._audio_buffer = bytearray()
@@ -1518,7 +1519,7 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
 
         Raises:
             ConnectionError: If ``session.begin`` doesn't arrive within
-                ``_CONNECTION_TIMEOUT``.
+                ``connection_timeout``.
             ConnectionClosedError: If the connection closes with an error. A
                 close rejecting the connection's settings is also reported as
                 a permanent invalid-request error, so it isn't retried.
@@ -1531,7 +1532,7 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
                 messages,
                 self._connection_established_event,
                 self._process_message,
-                self._CONNECTION_TIMEOUT,
+                self._connection_timeout,
             ):
                 # Closed before confirming; the receive loop treats it as a drop.
                 return
