@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
+import click
 import typer
 import yaml
 from dotenv import dotenv_values, find_dotenv, load_dotenv
@@ -35,6 +36,7 @@ from rich.live import Live
 from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
+from typer.core import TyperGroup
 
 from pipecat.evals import authoring as eval_authoring
 from pipecat.evals import services as eval_services
@@ -134,10 +136,24 @@ def _with_said(reason: str, said: str) -> str:
     return f'"{said}" — {reason}' if said else reason
 
 
+# The order `--help` lists the subcommands in: the workflow's, not definition order.
+_COMMAND_ORDER = ("init", "run", "judge", "convert", "compare", "list", "suite")
+
+
+class _OrderedGroup(TyperGroup):
+    """A command group whose ``--help`` lists subcommands in :data:`_COMMAND_ORDER`."""
+
+    def list_commands(self, ctx: click.Context) -> list[str]:
+        order = {name: i for i, name in enumerate(_COMMAND_ORDER)}
+        commands = super().list_commands(ctx)
+        return sorted(commands, key=lambda name: (order.get(name, len(order)), name))
+
+
 eval_app = typer.Typer(
     name="eval",
     help="Run behavioral evals against a Pipecat bot",
     no_args_is_help=True,
+    cls=_OrderedGroup,
 )
 
 
@@ -1679,7 +1695,7 @@ def compare(
     ),
     include_dir: list[Path] = _INCLUDE_DIR_OPTION,
 ) -> None:
-    """Run the same scenarios against two or more variants.
+    """Run the same scenarios against two or more bot variants.
 
     The subject form lists the variants first: ``compare bot.py
     prod-call.conversation.json --against <scenario>``. A bot file is
@@ -1875,7 +1891,7 @@ def list_scenarios(
     ),
     include_dir: list[Path] = _INCLUDE_DIR_OPTION,
 ) -> None:
-    """List the scenario files ``pipecat eval run`` accepts.
+    """List the scenario files `pipecat eval run` accepts.
 
     Prints one line per file: the kinds it holds (``scripted``, ``simulation``,
     or ``rubric``, which only ``pipecat eval judge`` uses) and its path. A file
