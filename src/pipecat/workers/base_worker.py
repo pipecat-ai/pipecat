@@ -1112,9 +1112,8 @@ class BaseWorker(BaseObject, BusSubscriber):
         )
         loop = asyncio.get_running_loop()
         started = loop.time()
-        all_ready = await self._wait_workers_ready(worker_names)
         try:
-            await asyncio.wait_for(all_ready, timeout=group_params.timeout)
+            await self._wait_workers_ready(worker_names, group_params.timeout)
         except TimeoutError:
             raise JobGroupError("workers not ready within timeout")
 
@@ -1578,29 +1577,33 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         return group
 
-    async def _wait_workers_ready(self, worker_names: list[str]) -> asyncio.Future:
-        """Return a future that resolves when all named workers are ready.
-
-        Callers can race the returned future against a timeout or group
-        done signal.
+    async def _wait_workers_ready(self, worker_names: list[str], timeout: float | None) -> None:
+        """Wait until all named workers are ready, for at most ``timeout`` seconds if set.
 
         Raises:
             RuntimeError: If the registry is not available.
+            TimeoutError: If the workers are not all ready in time.
         """
-        if not self._registry:
+        registry = self._registry
+        if not registry:
             raise RuntimeError(f"Worker '{self}': registry not available")
 
-        ready_events: dict[str, asyncio.Event] = {}
-        for name in worker_names:
-            event = asyncio.Event()
-            ready_events[name] = event
+        watches = []
+        try:
+            for name in worker_names:
+                event = asyncio.Event()
 
-            async def _on_ready(data, ev=event):
-                ev.set()
+                async def _on_ready(data, ev=event):
+                    ev.set()
 
-            await self._registry.watch(name, _on_ready)
+                watches.append((name, _on_ready, event))
+                await registry.watch(name, _on_ready)
 
-        return asyncio.ensure_future(asyncio.gather(*(ev.wait() for ev in ready_events.values())))
+            ready = asyncio.gather(*(ev.wait() for _, _, ev in watches))
+            await asyncio.wait_for(ready, timeout=timeout)
+        finally:
+            for name, handler, _ in watches:
+                await registry.unwatch(name, handler)
 
     async def _send_job_request(
         self,

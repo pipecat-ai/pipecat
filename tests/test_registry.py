@@ -164,6 +164,47 @@ class TestTaskRegistry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(received), 1)
         self.assertIs(received[0], data)
 
+    async def test_unwatched_handler_does_not_fire(self):
+        """An unwatched handler doesn't fire, and unwatching what isn't watched is a no-op."""
+        received_a = []
+        received_b = []
+
+        async def handler_a(task_data):
+            received_a.append(task_data)
+
+        async def handler_b(task_data):
+            received_b.append(task_data)
+
+        await self.registry.watch("greeter", handler_a)
+        await self.registry.watch("greeter", handler_b)
+        await self.registry.unwatch("greeter", handler_a)
+        await self.registry.unwatch("greeter", handler_a)
+        await self.registry.unwatch("support", handler_b)
+
+        data = WorkerReadyData(worker_name="greeter", runner="runner_a")
+        await self.registry.register(data)
+
+        self.assertEqual(received_a, [])
+        self.assertEqual(len(received_b), 1)
+
+    async def test_handler_unwatching_itself_does_not_skip_the_next(self):
+        """A handler that unwatches while being notified doesn't stop the next one firing."""
+        received = []
+
+        async def once(task_data):
+            await self.registry.unwatch("greeter", once)
+
+        async def handler(task_data):
+            received.append(task_data)
+
+        await self.registry.watch("greeter", once)
+        await self.registry.watch("greeter", handler)
+
+        data = WorkerReadyData(worker_name="greeter", runner="runner_a")
+        await self.registry.register(data)
+
+        self.assertEqual(len(received), 1)
+
     async def test_runner_name_property(self):
         """runner_name returns the name passed at construction."""
         self.assertEqual(self.registry.runner_name, "runner_a")
