@@ -36,13 +36,10 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
-    FunctionCallCancelFrame,
     FunctionCallFromLLM,
-    FunctionCallResultFrame,
     InputAudioRawFrame,
     InterruptionFrame,
     LLMContextFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
@@ -660,19 +657,8 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             frame: The frame to push.
             direction: The direction of frame pushing.
         """
-        if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, FunctionCallResultFrame):
-                await self._handle_function_call_result(frame)
-            elif isinstance(frame, FunctionCallCancelFrame):
-                await self._handle_function_call_cancel(frame)
+        await self._context_sync.handle_pushed_frame(frame, direction)
         await super().push_frame(frame, direction)
-
-    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
-        await self._context_sync.handle_function_call_result(frame)
-
-    async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
-        """Have the context sync tell Nova Sonic about a cancelled function call."""
-        await self._context_sync.handle_function_call_cancel(frame)
 
     async def _on_context_sync_send_function_call_result(
         self,
@@ -726,35 +712,17 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         """
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context, direction)
-        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
-            self._context_sync.handle_pre_seed_context(frame)
-        elif isinstance(frame, InputAudioRawFrame):
+        # A context frame that arrives while the service is disconnecting is
+        # left alone.
+        if not (isinstance(frame, LLMContextFrame) and self._disconnecting):
+            await self._context_sync.handle_frame(frame, direction)
+
+        if isinstance(frame, InputAudioRawFrame):
             await self._handle_input_audio_frame(frame)
         elif isinstance(frame, InterruptionFrame):
             await self._handle_interruption_frame()
-        elif isinstance(frame, LLMMessagesAppendFrame):
-            await self._handle_messages_append(frame)
-        elif isinstance(frame, LLMMessagesUpdateFrame):
-            await self._handle_messages_update(frame)
-        elif isinstance(frame, LLMMessagesTransformFrame):
-            await self._handle_messages_transform(frame)
 
         await self.push_frame(frame, direction)
-
-    async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
-        """Put appended messages into the session as text, for the model to take in.
-
-        Interactive text when the append asks to run, which the model answers
-        as it would the user speaking; plain text otherwise, which it takes in
-        without answering.
-
-        The messages are taken from this frame, not read from the context.
-        :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
-        explains why.
-        """
-        await self._context_sync.handle_messages_append(frame)
 
     async def _on_context_sync_append_messages(
         self,
@@ -769,6 +737,10 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         message goes in as user text, and the context sync hands this service
         no assistant message.
 
+        The text is interactive when the append asks to run, which the model
+        answers as it would the user speaking, and plain otherwise, which it
+        takes in without answering.
+
         Before the session is set up, nothing is sent: the setup sends the
         context sync's current context, which holds the messages.
         """
@@ -778,29 +750,6 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             text = standard_message_text(message)
             if text:
                 await self._send_text_event(text=text, role=Role.USER, interactive=bool(run_llm))
-
-    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
-        """Have the context sync carry an update's changes to the session and the context.
-
-        Nova Sonic only adds to the end of the session's conversation. The context
-        sync hands this service the messages an update adds at the end as
-        appended ones. An update that removes a message, or adds one anywhere
-        else, changes the context only, and the context sync logs a warning
-        that says so.
-        """
-        await self._context_sync.handle_messages_update(frame)
-
-    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
-        """Have the context sync carry a transform's changes to the session and the context.
-
-        As for an update (see :meth:`_handle_messages_update`).
-        """
-        await self._context_sync.handle_messages_transform(frame)
-
-    async def _handle_context(self, context: LLMContext, direction: FrameDirection):
-        if self._disconnecting:
-            return
-        await self._context_sync.handle_context(context, direction)
 
     async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
         """Finish connecting now that the session's first context is here, as the context sync asks."""
