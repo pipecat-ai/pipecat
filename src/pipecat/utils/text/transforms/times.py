@@ -11,6 +11,7 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms._amount import word_after
 from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
@@ -20,24 +21,41 @@ from pipecat.utils.text.transforms.languages import (
 
 
 @cache
-def _time_pattern(separators: str) -> re.Pattern[str]:
-    """A clock time ("9:05", "14:30"), written with the language's separators.
+def _patterns(separators: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """A clock time ("9:05", "14:30"), and a range of two, written with these separators.
 
     Hours and minutes stand alone: no part of a longer number, a date ("05.03.2026")
-    or a ratio with more parts ("1:2:3") is read.
+    or a ratio with more parts ("1:2:3") is read. A range's dash is unspaced or
+    spaced on both sides ("13:00-17:00", "13:00 - 17:00").
     """
-    sep = f"[{re.escape(separators)}]"
-    return re.compile(rf"(?<![\w.,:])(\d{{1,2}}){sep}(\d{{2}})(?![\w:]|[.,]\d)")
+    time = rf"(\d{{1,2}})[{re.escape(separators)}](\d{{2}})"
+    before, after = r"(?<![\w.,:])", r"(?![\w:]|[.,]\d)"
+    return (
+        re.compile(before + time + after),
+        re.compile(before + time + r"(?:[-–]|\s[-–]\s)" + time + after),
+    )
 
 
 def _write_times(spoken: SpokenLanguage, text: str) -> str:
-    def say(match: re.Match) -> str:
-        hour, minute = int(match.group(1)), int(match.group(2))
-        if hour > 23 or minute > 59:
-            return match.group(0)
-        return spoken.say_time(hour, minute)
+    time, time_range = _patterns(spoken.time_separators)
 
-    return sub_with_suffix(_time_pattern(spoken.time_separators), say, text, spoken)
+    def said(hour: str, minute: str) -> str | None:
+        h, m = int(hour), int(minute)
+        return spoken.say_time(h, m) if h <= 23 and m <= 59 else None
+
+    def say(match: re.Match) -> str:
+        return said(match[1], match[2]) or match.group(0)
+
+    def say_range(match: re.Match) -> str:
+        # A range with a time that isn't one is left for each time to be read alone.
+        first, second = said(match[1], match[2]), said(match[3], match[4])
+        if first is None or second is None:
+            return match.group(0)
+        word = spoken.range_word(word_after(match.string, match.end()))
+        return f"{first} {word} {second}"
+
+    text = sub_with_suffix(time_range, say_range, text, spoken)
+    return sub_with_suffix(time, say, text, spoken)
 
 
 async def normalize_times(
@@ -46,7 +64,9 @@ async def normalize_times(
     """Expand clock times to their spoken form.
 
     A time is hours and two-digit minutes, from ``0:00`` to ``23:59``, joined by a
-    separator the language writes (``":"``, and ``"."`` in Turkish).
+    separator the language writes (``":"``, and ``"."`` in Turkish). Two times
+    joined by a dash are a range, its dash read as the language's range word
+    (``"9:00-17:00"`` is ``"nine o'clock to seventeen hundred"``).
 
     Args:
         text: Input text possibly containing clock times.

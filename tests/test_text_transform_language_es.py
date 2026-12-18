@@ -155,6 +155,7 @@ CASES = {
         (Language.ES, "La llamada es a las 14:30", "La llamada es a las catorce y treinta"),
         (Language.ES, "Abre a la 1:00", "Abre a la una en punto"),
         (Language.ES_MX, "Cierra a las 21:05", "Cierra a las veintiuna y cinco"),
+        (Language.ES, "Abre de 9:00 - 17:30", "Abre de nueve en punto a diecisiete y treinta"),
     ],
     "expand_ordinals": [
         (Language.ES, "Vive en el 1.º piso", "Vive en el primer piso"),

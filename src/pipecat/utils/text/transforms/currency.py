@@ -12,7 +12,12 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import alternation, minus_before, say_minus
+from pipecat.utils.text.transforms._amount import (
+    alternation,
+    minus_before,
+    say_minus,
+    word_after,
+)
 from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     Currency,
@@ -114,9 +119,12 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
         rf"(?:\s+(?i:({scale_word}(?:\s+{scale_word})*)))?\s?({after})"
     )
     # A range of them writes the symbol once, after the second amount ("10-20 €"):
-    # the dash becomes the language's "to". The symbol is captured, so the first
-    # number can agree with the currency.
-    range_after = re.compile(rf"(?<![\w.,\-–])({number})(?:[-–]|\s[-–]\s)(?={number}\s?({after}))")
+    # the dash becomes the language's range word. The second amount and its symbol
+    # are captured, so the first number can agree with the currency and the word
+    # after the range is found.
+    range_after = re.compile(
+        rf"(?<![\w.,\-–])({number})(?:[-–]|\s[-–]\s)(?=({number}\s?({after})))"
+    )
     negative_after = minus_before(rf"{number}\s?{after}")
     return _CurrencyPatterns(
         amount, range_, shared_symbol_range, negative, amount_after, range_after, negative_after
@@ -185,7 +193,8 @@ def _repeat_symbol(match: re.Match, spoken: SpokenLanguage) -> str:
         first += second_scale
     elif not second_scale:
         return match.group(0)
-    return f"{first} {spoken.to} {symbol}{second}{second_scale}"
+    word = spoken.range_word(word_after(match.string, match.end()))
+    return f"{first} {word} {symbol}{second}{second_scale}"
 
 
 def _keep_code_apart(match: re.Match, spoken: str) -> str:
@@ -208,12 +217,24 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         return _keep_code_apart(match, said), noun
 
     text = patterns.shared_symbol_range.sub(lambda m: _repeat_symbol(m, spoken), text)
-    text = patterns.range.sub(lambda m: f"{m.group(1)} {spoken.to} ", text)
+
+    def range_word(match: re.Match) -> str:
+        # The word after the range follows the second amount, which starts at the
+        # end of the match.
+        second = patterns.amount.match(match.string, match.end())
+        following = word_after(match.string, second.end() if second else match.end())
+        return f"{match.group(1)} {spoken.range_word(following)} "
+
+    text = patterns.range.sub(range_word, text)
     text = say_minus(patterns.negative, text, spoken.minus)
     text = sub_with_suffix(patterns.amount, say, text, spoken)
     if patterns.amount_after and patterns.range_after and patterns.negative_after:
         text = patterns.range_after.sub(
-            lambda m: f"{_range_start(spoken, m.group(1), m.group(2))} {spoken.to} ", text
+            lambda m: (
+                f"{_range_start(spoken, m.group(1), m.group(3))} "
+                f"{spoken.range_word(word_after(m.string, m.end(2)))} "
+            ),
+            text,
         )
         text = say_minus(patterns.negative_after, text, spoken.minus)
         text = sub_with_suffix(

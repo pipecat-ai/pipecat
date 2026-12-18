@@ -11,7 +11,7 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import alternation
+from pipecat.utils.text.transforms._amount import alternation, word_after
 from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
@@ -24,9 +24,6 @@ _ROMAN_NUMERALS = [
     (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
     (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
 ]  # fmt: skip
-
-# The word after an ordinal, if one follows it.
-_NEXT_WORD = re.compile(r"\s+([^\W\d_]+)")
 
 
 def _roman(numeral: str) -> int | None:
@@ -58,8 +55,7 @@ def _write_ordinals(spoken: SpokenLanguage, text: str) -> str:
     digits, roman = _patterns(spoken)
 
     def say(match: re.Match, n: int | None, mark: str) -> str:
-        found = _NEXT_WORD.match(match.string, match.end())
-        following = found[1] if found else None
+        following = word_after(match.string, match.end())
         if n is None or not spoken.is_ordinal(mark, following):
             return match.group(0)
         return spoken.say_ordinal(n, spoken.ordinal_marks[mark], following is not None)

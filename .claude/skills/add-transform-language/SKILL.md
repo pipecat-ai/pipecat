@@ -63,6 +63,8 @@ Override a method only where the language differs from the base class's default.
 | More plural forms than one and other | `plural_category`, with `Noun(few=..., many=...)` |
 | A word between a number and its noun ("un millón de euros") | `with_noun` |
 | A range's first number differs ("una a dos millas") | `spell_range_start` |
+| A range's word depends on what follows it ("on üç ile on yedi arası") | `range_word` |
+| A range of percentages said whole ("yüzde beş ila on") | `say_percent_range` |
 | Amounts with scale words ("2 millones") | `say_scaled_amount` |
 | Word order of a percentage ("yüzde on sekiz") | `say_percent` |
 | Ordinals that agree, or shorten before a noun | `say_ordinal` |

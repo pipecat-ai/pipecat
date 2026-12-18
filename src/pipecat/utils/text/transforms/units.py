@@ -12,7 +12,12 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import alternation, missing_zero, say_minus
+from pipecat.utils.text.transforms._amount import (
+    alternation,
+    missing_zero,
+    say_minus,
+    word_after,
+)
 from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     Noun,
@@ -197,7 +202,7 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
         # leaves the sign behind.
         range=re.compile(
             r"(?<![\w.,\-–−])(?:([-−])\s*)?(" + grouped + attached + r"?)"
-            r"(?:[-–]|\s[-–]\s)(?:([-−])\s*)?(?=" + quantity + r")"
+            r"(?:[-–]|\s[-–]\s)(?:([-−])\s*)?(?=(" + quantity + r"))"
         ),
         # A minus sign in front of a unit quantity, not a hyphen joined to a
         # preceding word or number. Like the percentage transform, also exclude + and
@@ -256,7 +261,8 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         noun = _unit_at(match.string, match.end())
         if noun and first.isdigit() and not _continues(match.string, match.start()):
             first = spoken.spell_range_start(int(first), noun) or first
-        return f"{first_minus}{first} {spoken.to} {second_minus}"
+        word = spoken.range_word(word_after(match.string, match.end(4)))
+        return f"{first_minus}{first} {word} {second_minus}"
 
     text = patterns.missing_zero.sub("0", text)
     text = patterns.range.sub(_replace_range, text)

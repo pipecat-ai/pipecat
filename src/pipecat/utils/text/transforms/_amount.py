@@ -73,3 +73,12 @@ def missing_zero(amount_end: str, decimal: str) -> re.Pattern[str]:
     """
     d = re.escape(decimal)
     return re.compile(rf"(?<![\w{d}])(?={d}\d+{amount_end})")
+
+
+_WORD_AFTER = re.compile(r"\s+([^\W\d_]+)")
+
+
+def word_after(text: str, pos: int) -> str | None:
+    """The word that follows *pos* after whitespace ("arası" in "13:00-17:00 arası"), if one does."""
+    found = _WORD_AFTER.match(text, pos)
+    return found[1] if found else None

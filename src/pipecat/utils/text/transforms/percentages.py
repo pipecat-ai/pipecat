@@ -15,7 +15,7 @@ from typing import overload
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import warn_deprecated
-from pipecat.utils.text.transforms._amount import grouped_digits, missing_zero
+from pipecat.utils.text.transforms._amount import grouped_digits, missing_zero, word_after
 from pipecat.utils.text.transforms._suffix import sub_with_suffix
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
@@ -31,6 +31,7 @@ class _PercentPatterns:
     percent_first: re.Pattern[str]
     missing_zero: re.Pattern[str]
     range: re.Pattern[str]
+    range_first: re.Pattern[str]
     negative: re.Pattern[str]
 
 
@@ -52,11 +53,13 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
             rf"(?<![\w%])%({grouped_digits(group, lakh=False)})(?:{d}(\d+))?(?![\d{d}{g}]\d)"
         ),
         missing_zero=missing_zero(r"\s*%", decimal),
-        # A range such as "5-10%" or "5 – 10%": the dash becomes the language's "to".
-        # The first number must not be glued to a word or another dash ("Q3-5%",
-        # "1-2-3%"), and the dash is spaced on both sides or neither, so "5% -2%"
-        # keeps its minus sign.
-        range=re.compile(rf"(?<![\w.,\-–])({number}\s*%?)(?:[-–]|\s[-–]\s)(?={number}\s*%)"),
+        # A range such as "5-10%" or "5 – 10%", the sign written after either number
+        # or both. The first number must not be glued to a word or another dash
+        # ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or neither, so
+        # "5% -2%" keeps its minus sign.
+        range=re.compile(rf"(?<![\w.,\-–])({number})(\s*%)?(?:[-–]|\s[-–]\s)({number})(\s*%)"),
+        # A range written with the sign first ("%5-10"), touching the first number.
+        range_first=re.compile(rf"(?<![\w%])%({number})[-–]({number})(?![\d%]|[{d}{g}]\d)"),
         # A minus sign in front of a percentage, not a hyphen joined to a preceding
         # word or number.
         negative=re.compile(rf"(?<![\w.,%/+])[-−](?={number}\s*%)"),
@@ -131,6 +134,41 @@ def expand_percentages(
 def _percent_transform(
     read_trailing_zeros: bool,
 ) -> Callable[[str, str | TextType, Language | str | None], Awaitable[str]]:
+    def _spell(spoken: SpokenLanguage, number: str) -> str:
+        whole, _, fraction = number.replace(spoken.group, "").partition(spoken.decimal)
+        if not read_trailing_zeros:
+            fraction = fraction.rstrip("0")
+        return spoken.spell_decimal(int(whole), fraction)
+
+    def _say_range(match: re.Match, spoken: SpokenLanguage, low: str, high: str) -> str:
+        """Say a range whole, as the language says it, or leave it as written."""
+        word = spoken.range_word(word_after(match.string, match.end()))
+        said = spoken.say_percent_range(_spell(spoken, low), _spell(spoken, high), word)
+        return match.group(0) if said is None else said
+
+    def _write_ranges(spoken: SpokenLanguage, patterns: _PercentPatterns, text: str) -> str:
+        # A range the language says whole is said first; any other is read as any
+        # range is: its dash as the range word, then each percentage on its own.
+        text = sub_with_suffix(
+            patterns.range, lambda m: _say_range(m, spoken, m[1], m[3]), text, spoken
+        )
+        text = patterns.range.sub(
+            lambda m: (
+                f"{(m[1] + (m[2] or '')).rstrip()} "
+                f"{spoken.range_word(word_after(m.string, m.end()))} {m[3]}{m[4]}"
+            ),
+            text,
+        )
+        if not spoken.percent_before:
+            return text
+        text = sub_with_suffix(
+            patterns.range_first, lambda m: _say_range(m, spoken, m[1], m[2]), text, spoken
+        )
+        return patterns.range_first.sub(
+            lambda m: f"%{m[1]} {spoken.range_word(word_after(m.string, m.end()))} %{m[2]}",
+            text,
+        )
+
     def _percent_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
         whole = int(match.group(1).replace(spoken.group, ""))
         # By default a decimal is read as a quantity, without its trailing zeros.
@@ -142,7 +180,7 @@ def _percent_transform(
     def _write(spoken: SpokenLanguage, text: str) -> str:
         patterns = _patterns(spoken.decimal, spoken.group)
         text = patterns.missing_zero.sub("0", text)
-        text = patterns.range.sub(lambda m: f"{m.group(1).rstrip()} {spoken.to} ", text)
+        text = _write_ranges(spoken, patterns, text)
         text = patterns.negative.sub(f"{spoken.minus} ", text)
         if spoken.percent_before:
             text = sub_with_suffix(

@@ -211,7 +211,7 @@ _NEEDS: Mapping[TransformCategory, tuple[str, ...]] = {
     TransformCategory.UNITS: _NUMBER_WORDS,
     TransformCategory.EMAIL: ("email_words",),
     TransformCategory.DATES: ("day_first",),
-    TransformCategory.TIMES: (),
+    TransformCategory.TIMES: ("to",),
     TransformCategory.ORDINALS: (),
     TransformCategory.ABBREVIATIONS: (),
 }
@@ -228,6 +228,16 @@ _TRIALS: Mapping[TransformCategory, tuple[str, Callable[["SpokenLanguage"], obje
 }
 
 _RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
+
+# The categories that read ranges ("5-10 km"), which call range_word().
+_READS_RANGES = frozenset(
+    {
+        TransformCategory.PERCENTAGES,
+        TransformCategory.CURRENCY,
+        TransformCategory.UNITS,
+        TransformCategory.TIMES,
+    }
+)
 
 
 class SpokenLanguage:
@@ -255,7 +265,7 @@ class SpokenLanguage:
     - Email: :attr:`email_words`.
     - Dates: :attr:`day_first` and :meth:`say_date`. :attr:`date_separators` is
       optional.
-    - Times: :meth:`say_time`. :attr:`time_separators` is optional.
+    - Times: :attr:`to` and :meth:`say_time`. :attr:`time_separators` is optional.
     - Ordinals: a mark in :attr:`ordinal_marks`, and :meth:`say_ordinal`.
     - Abbreviations: an entry in :attr:`abbreviations`.
 
@@ -299,7 +309,7 @@ class SpokenLanguage:
     """The word for a minus sign."""
 
     to: str
-    """The word a range's dash is read as."""
+    """The word a range's dash is read as, unless :meth:`range_word` chooses another."""
 
     # Percentages
 
@@ -431,6 +441,8 @@ class SpokenLanguage:
             if category in _TRIALS:
                 method, trial = _TRIALS[category]
                 found += self._failure(name, method, trial)
+        if self.categories & _READS_RANGES:
+            found += self._failure("ranges", "range_word", lambda s: s.range_word(None))
         if self.categories & _SPELLS_NUMBERS:
             found += self._failure("numbers", "cardinal", lambda s: s.cardinal(21))
         return found
@@ -532,11 +544,43 @@ class SpokenLanguage:
         """
         return None
 
+    def range_word(self, following: str | None) -> str:
+        """The word a range's dash is read as ("5-10 km" is "5 to 10 km").
+
+        Every transform that reads ranges asks for it. A language whose word depends
+        on what follows the range overrides this ("on üç ile on yedi arası", but
+        "on ila on beş kilometre").
+
+        Args:
+            following: The word right after the range, or ``None``.
+
+        Returns:
+            :attr:`to`.
+        """
+        return self.to
+
     # Percentages
 
     def say_percent(self, whole: int, fraction: str) -> str:
         """Say a percentage, given its whole part and the fraction digits to read."""
         return f"{self.spell_decimal(whole, fraction)} {self.percent}"
+
+    def say_percent_range(self, low: str, high: str, word: str) -> str | None:
+        """Say a range of percentages ("5-10%", "%5-10") whole, or ``None``.
+
+        With ``None``, the range is read as the transform reads any range: its dash
+        as *word*, and each percentage on its own. A language that says the percent
+        word once overrides this ("yüzde beş ila on").
+
+        Args:
+            low: The first number, spelled ("beş").
+            high: The second number, spelled ("on").
+            word: The range's word, from :meth:`range_word`.
+
+        Returns:
+            The spoken range, or ``None``.
+        """
+        return None
 
     # Currency
 

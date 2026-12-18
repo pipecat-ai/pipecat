@@ -332,7 +332,8 @@ _PIECES = [
     "x", "Q3", "$", "€", "£", "¥", "₹", "Rs ", "US$", "MX$", " €", " million", " millones",
     " mil", "k", "bn", " km", "km", " mi", " kg", "°C", " °F", "/h", " mph", "05/10/2023",
     "2023-05-10", "01/01/2000", "ana@x.es", "14:30", "9.05", "3rd", "º", ".ª", "3. ",
-    " taksit", "XIV.", "'te", "’de", "%18", " TL", "05.03.2026",
+    " taksit", "XIV.", "'te", "’de", "%18", " TL", "05.03.2026", "13:00-17:00", "%5-10",
+    " arası", " - ",
 ]  # fmt: skip
 
 
@@ -522,6 +523,12 @@ class _Marked(SpokenLanguage):
     def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str:
         return f"<{whole},{fraction}>" if fraction else f"<{whole}>"
 
+    def range_word(self, following: str | None) -> str:
+        return "<with>" if following == "between" else self.to
+
+    def say_percent_range(self, low: str, high: str, word: str) -> str:
+        return f"{self.percent} {low} {word} {high}"
+
     def is_ordinal(self, mark: str, following: str | None) -> bool:
         return following in {"kerta", "vuosisata"}
 
@@ -549,6 +556,17 @@ def marked():
         (expand_currency, "5 EUR'n", "<5> <euros>[n:<euro>]"),
         (expand_currency, "2,5 milj EUR", "<2> <point> <5> <milj> <euros>"),
         (expand_currency, "5 EURX", "5 EURX"),
+        (expand_currency, "10-20 EUR between", "10 <with> <20> <euros> between"),
+        (
+            expand_percentages(),
+            "%5-10 ja 5-10%",
+            "<percent> <5> <to> <10> ja <percent> <5> <to> <10>",
+        ),
+        (expand_percentages(), "5 - 10 % between", "<percent> <5> <with> <10> between"),
+        (expand_units, "10-15 km between", "10 <with> <15> <kms> between"),
+        (normalize_times, "13:00-17:00 between", "<13h00> <with> <17h00> between"),
+        (normalize_times, "13.00 - 17.30'da", "<13h00> <to> <17h30>[da:]"),
+        (normalize_times, "25:00-17:00", "25:00-<17h00>"),
         (expand_units, "5 km’de ja 2,5 km", "<5> <kms>[de:<km>] ja <2,5> <kms>"),
         (expand_units, "5 dk, 5 km/dk", "<5> <mins>, <5> <kms> <per> <min>"),
         (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, 5 V ja <5> <kwhs>"),
