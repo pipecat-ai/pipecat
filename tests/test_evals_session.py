@@ -1468,51 +1468,59 @@ class TestBotSTTMustBeSegmented(unittest.TestCase):
             EvalSession.from_scenario(scenario, "ws://localhost:0", bot_stt=_StreamingSTT())
 
 
-class TestBotHeadersReachTheTransport(unittest.TestCase):
+class TestBotHeadersReachTheTransport(unittest.IsolatedAsyncioTestCase):
     """``bot_headers`` ride the WebSocket handshake to the bot."""
 
-    def test_headers_are_passed_to_the_websocket_params(self):
-        client = EvalClient(
-            "ws://localhost:0",
-            stream=_stream(),
-            trace=EvalTrace(),
-            session_params=EvalSessionParams(bot_headers={"Authorization": "Bearer t"}),
+    async def _headers(self, params: "EvalSessionParams | None" = None):
+        scenario = EvalScriptScenario(name="t", turns=[])
+        _, server = await _run_against_fake_bot(
+            lambda url: EvalScriptSession(scenario, url, params=params)
         )
-        transport = client._transport()
-        self.assertEqual(transport._params.additional_headers, {"Authorization": "Bearer t"})
+        return server.headers[0]
 
-    def test_no_headers_by_default(self):
-        client = EvalClient("ws://localhost:0", stream=_stream(), trace=EvalTrace())
-        self.assertIsNone(client._transport()._params.additional_headers)
+    async def test_headers_are_sent_with_the_websocket_handshake(self):
+        headers = await self._headers(EvalSessionParams(bot_headers={"Authorization": "Bearer t"}))
+        self.assertEqual(headers.get("Authorization"), "Bearer t")
+
+    async def test_no_headers_by_default(self):
+        self.assertIsNone((await self._headers()).get("Authorization"))
 
 
 class TestStartUrlResolvesBeforeConnecting(unittest.IsolatedAsyncioTestCase):
     """A session-start bot URL becomes the session's wsUrl and token header."""
 
     async def test_the_session_is_started_and_its_token_sent(self):
-        client = EvalClient(
-            "https://host/v1/public/my-agent/start",
-            stream=_stream(),
-            trace=EvalTrace(),
-            session_params=EvalSessionParams(bot_start_key="pk_123"),
-        )
+        starts = []
 
-        async def fake_start(url, api_key=None, body=None):
-            self.assertEqual(url, "https://host/v1/public/my-agent/start")
-            self.assertEqual(api_key, "pk_123")
-            return "wss://host/ws/generic/a.b", {"Authorization": "Bearer tok"}
+        def build(url):
+            async def fake_start(start_url, api_key=None, body=None):
+                starts.append((start_url, api_key))
+                return f"{url}/ws/generic/a.b", {"Authorization": "Bearer tok"}
 
-        with patch("pipecat.evals.client.start_session", fake_start):
-            await client._resolve_start_url()
-        self.assertTrue(client._connect_url().startswith("wss://host/ws/generic/a.b"))
-        transport = client._transport()
-        self.assertEqual(transport._params.additional_headers, {"Authorization": "Bearer tok"})
+            patcher = patch("pipecat.evals.client.start_session", fake_start)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            return EvalScriptSession(
+                EvalScriptScenario(name="t", turns=[]),
+                "https://host/v1/public/my-agent/start",
+                params=EvalSessionParams(bot_start_key="pk_123"),
+            )
+
+        result, server = await _run_against_fake_bot(build)
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        # Resolved once, though the run both waits for the bot and connects to it.
+        self.assertEqual(starts, [("https://host/v1/public/my-agent/start", "pk_123")])
+        self.assertTrue(server.paths[0].startswith("/ws/generic/a.b"))
+        self.assertEqual(server.headers[0].get("Authorization"), "Bearer tok")
 
     async def test_a_websocket_url_is_not_resolved(self):
-        client = EvalClient("ws://localhost:0", stream=_stream(), trace=EvalTrace())
         with patch("pipecat.evals.client.start_session") as start:
-            await client._resolve_start_url()
+            result, server = await _run_against_fake_bot(
+                lambda url: EvalScriptSession(EvalScriptScenario(name="t", turns=[]), url)
+            )
         start.assert_not_called()
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual(len(server.paths), 1)
 
 
 class TestTagBotSegmentsKeepsSpeakers(unittest.IsolatedAsyncioTestCase):
@@ -2793,6 +2801,8 @@ class _FakeRTVIServer:
         self.received: list[dict] = []
         # The path of each connection, its query string with it.
         self.paths: list[str] = []
+        # The request headers of each connection's handshake.
+        self.headers: list = []
         self.script: dict[str, list[str]] = {}
         # Sent right after bot-ready, like a bot that greets on connect.
         self.greeting: list[str] = []
@@ -2806,6 +2816,7 @@ class _FakeRTVIServer:
 
     async def _handler(self, ws):
         self.paths.append(ws.request.path)
+        self.headers.append(ws.request.headers)
         speaking = False
         async for raw in ws:
             msg = json.loads(raw)

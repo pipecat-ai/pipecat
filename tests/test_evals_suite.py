@@ -36,7 +36,6 @@ from pipecat.evals.suite import (
     EvalManifest,
     EvalRun,
     EvalSuite,
-    _append_result,
     capture_pipeline_logs,
     is_manifest_file,
 )
@@ -1280,24 +1279,18 @@ class TestScenarioRecords(unittest.IsolatedAsyncioTestCase):
             [{"at": 1.2, "data": {"ttfb": [{"processor": "STT#0", "value": 0.31}]}}],
         )
 
-    def test_results_jsonl_record_keeps_the_bots_calls_and_messages_of_a_passed_run(self):
+    async def test_results_jsonl_record_keeps_the_bots_calls_and_messages_of_a_passed_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            run = EvalRun(
-                bot="voice/x.py",
-                scenario="greet",
-                scenario_path=base / "greet.yaml",
-                status="done",
-                result=self._result(),
+            [record] = await _run_with_results(
+                base, [self._run(base)], {"greet": _worker_json(self._result())}
             )
-            _append_result(base / "results.jsonl", run, "voice_x.py__greet", base, None)
-            record = json.loads((base / "results.jsonl").read_text())
-            self.assertTrue(record["passed"])
-            self.assertEqual(record["function_calls"][0]["result"], {"status": "cancelled"})
-            self.assertEqual(
-                record["bot_messages"],
-                [{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
-            )
+        self.assertTrue(record["passed"])
+        self.assertEqual(record["function_calls"][0]["result"], {"status": "cancelled"})
+        self.assertEqual(
+            record["bot_messages"],
+            [{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
+        )
 
 
 def _simulation_run(base: Path, scenario: str = "book", **kwargs) -> EvalRun:
@@ -1357,11 +1350,13 @@ class TestSimulationRecords(unittest.IsolatedAsyncioTestCase):
                 }
             ],
             bot_messages=[{"at": 1.0, "data": {"type": "eval-backend-state", "appointments": []}}],
+            persona_seed=42,
         )
         with tempfile.TemporaryDirectory() as tmp:
             run = _simulation_run(Path(tmp))
-            await _run_with_results(Path(tmp), [run], {"book": _worker_json(result)})
+            [record] = await _run_with_results(Path(tmp), [run], {"book": _worker_json(result)})
         self.assertEqual(run.result, result)
+        self.assertEqual(record["persona_seed"], 42)
 
     async def test_a_failed_runs_kind_is_saved_and_read_back(self):
         result = EvalSimulationResult(

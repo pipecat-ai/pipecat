@@ -381,15 +381,15 @@ class TestDraftingLLM(_TmpDir):
 
     def test_default(self):
         llm = drafting_llm()
-        self.assertEqual(llm._settings.model, "gemma4:12b")
-        self.assertEqual(llm._settings.extra, {"reasoning_effort": "high"})
+        self.assertEqual(llm.settings.model, "gemma4:12b")
+        self.assertEqual(llm.settings.extra, {"reasoning_effort": "high"})
 
     def test_eval_block(self):
         path = self.write(
             "name: j\njudge:\n  eval:\n    service: ollama\n    model: m1\n"
             "scenarios:\n  - name: a\n    turns: []\n"
         )
-        self.assertEqual(drafting_llm(path)._settings.model, "m1")
+        self.assertEqual(drafting_llm(path).settings.model, "m1")
 
     def test_explainer_preferred(self):
         path = self.write(
@@ -397,7 +397,7 @@ class TestDraftingLLM(_TmpDir):
             "        factory: tests.test_evals_authoring.make_classifier\n"
             "        explainer:\n          service: ollama\n          model: m2\n"
         )
-        self.assertEqual(drafting_llm(path)._settings.model, "m2")
+        self.assertEqual(drafting_llm(path).settings.model, "m2")
 
     def test_classifier_factory_is_clear_error(self):
         path = self.write(
@@ -503,6 +503,7 @@ class TestSimulationChecks(unittest.IsolatedAsyncioTestCase):
 
 class TestPersonaInstruction(unittest.TestCase):
     def test_the_caller_is_told_never_to_invent_details(self):
-        from pipecat.evals.persona import _INSTRUCTION_TEMPLATE
+        from pipecat.evals.persona import EvalPersona
 
-        self.assertIn("never make one up", _INSTRUCTION_TEMPLATE)
+        persona = EvalPersona("Jane, a regular.", "Move her haircut.", llm=FakeLLM())
+        self.assertIn("never make one up", persona.instruction)

@@ -6,17 +6,18 @@
 
 """Tests for ``pipecat eval run``'s manifest detection, ``-r`` against a fixed bot, and ``suite``."""
 
+import contextlib
 import tempfile
 import unittest
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from typer.testing import CliRunner
 
-from pipecat.cli.commands.eval import _log_stem, _repeat_runs, eval_app
+from pipecat.cli.commands.eval import eval_app
 from pipecat.evals.results import EvalScriptResult, EvalSimulationResult
-from pipecat.evals.scenario import EvalKind
 from pipecat.evals.suite import EvalRun
 
 SCENARIO = "name: s\nscenarios:\n  - name: a\n    turns: []\n  - name: b\n    turns: []\n"
@@ -42,42 +43,87 @@ class _Dir(unittest.TestCase):
         self._tmp.cleanup()
 
     def invoke(self, *args: str):
-        return CliRunner().invoke(eval_app, list(args))
+        with contextlib.chdir(self.base):
+            return CliRunner().invoke(eval_app, list(args))
 
 
-class TestRunDetectsManifest(_Dir):
+class _ManifestHarness(_Dir):
+    """Runs ``pipecat eval run|suite <manifest>`` with a stand-in manifest and suite.
+
+    ``self.load`` is the manifest's ``load`` mock, ``self.filters`` the kwargs the
+    suite was filtered with, and ``self.suite_runs`` the args and kwargs of each
+    suite run. The suite's runs are ``self.runs``, already finished.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.runs = [self.finished("s/a", passed=True)]
+        self.filters: list[dict] = []
+        self.suite_runs: list[tuple] = []
+
+    def finished(self, scenario: str, *, passed: bool) -> EvalRun:
+        run = EvalRun(bot="bot.py", scenario=scenario, scenario_path=self.scenario)
+        run.result = EvalScriptResult(scenario_name=scenario, passed=passed)
+        run.status = "done"
+        return run
+
+    def invoke(self, *args: str):
+        harness = self
+
+        class _Suite:
+            def __init__(self, manifest):
+                self.runs = harness.runs
+
+            def filter(self, **kwargs):
+                harness.filters.append(kwargs)
+                return self.runs
+
+            def add_event_handler(self, name, handler):
+                pass
+
+            async def run(self, *args, **kwargs):
+                harness.suite_runs.append((args, kwargs))
+
+        with (
+            mock.patch("pipecat.cli.commands.eval.EvalManifest") as manifest,
+            mock.patch("pipecat.cli.commands.eval.EvalSuite", _Suite),
+        ):
+            manifest.load.side_effect = lambda path, **kwargs: SimpleNamespace(
+                runs_dir=kwargs["runs_dir"], record=False, concurrency=1
+            )
+            self.load = manifest.load
+            return super().invoke(*args)
+
+
+class TestRunDetectsManifest(_ManifestHarness):
     def test_a_manifest_runs_as_a_suite(self):
-        with mock.patch("pipecat.cli.commands.eval._run_manifest", return_value=0) as run:
-            result = self.invoke("run", str(self.manifest), "-p", "bot", "-r", "3", "-t", "5")
+        result = self.invoke("run", str(self.manifest), "-p", "bot", "-r", "3", "-t", "5")
         self.assertEqual(result.exit_code, 0, result.output)
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], self.manifest)
-        kwargs = run.call_args.kwargs
-        self.assertEqual(kwargs["pattern"], "bot")
-        self.assertEqual(kwargs["repeat"], 3)
-        self.assertEqual(kwargs["timeout"], 5)
+        self.load.assert_called_once()
+        self.assertEqual(self.load.call_args.args[0], self.manifest)
+        self.assertEqual(self.load.call_args.kwargs["repeat"], 3)
+        self.assertEqual(self.filters, [{"pattern": "bot", "scenario": None, "kind": None}])
+        [(_, kwargs)] = self.suite_runs
+        self.assertEqual(kwargs["params"].default_timeout_ms, 5000)
 
     def test_runs_dir_and_name_still_reach_the_manifest(self):
-        with mock.patch("pipecat.cli.commands.eval._run_manifest", return_value=0) as run:
-            result = self.invoke(
-                "run", str(self.manifest), "--runs-dir", "out", "--name", "nightly"
-            )
+        result = self.invoke("run", str(self.manifest), "--runs-dir", "out", "--name", "nightly")
         self.assertEqual(result.exit_code, 0, result.output)
-        kwargs = run.call_args.kwargs
-        self.assertEqual(kwargs["runs_dir"], Path("out"))
-        self.assertEqual(kwargs["name"], "nightly")
+        self.assertEqual(self.load.call_args.kwargs["runs_dir"], Path("out"))
+        [(args, kwargs)] = self.suite_runs
+        self.assertEqual(Path(args[0]), Path("out/nightly/logs"))
+        self.assertEqual(Path(kwargs["results_path"]), Path("out/nightly/results.jsonl"))
 
     def test_the_manifest_exit_code_is_the_commands(self):
-        with mock.patch("pipecat.cli.commands.eval._run_manifest", return_value=1):
-            result = self.invoke("run", str(self.manifest))
+        self.runs = [self.finished("s/a", passed=False)]
+        result = self.invoke("run", str(self.manifest))
         self.assertEqual(result.exit_code, 1, result.output)
 
     def test_a_manifest_mixed_with_scenarios_is_rejected(self):
-        with mock.patch("pipecat.cli.commands.eval._run_manifest") as run:
-            result = self.invoke("run", str(self.manifest), str(self.scenario))
+        result = self.invoke("run", str(self.manifest), str(self.scenario))
         self.assertEqual(result.exit_code, 2, result.output)
         self.assertIn("manifest", result.output)
-        run.assert_not_called()
+        self.load.assert_not_called()
 
     def test_manifest_only_flags_are_rejected_with_scenarios(self):
         for flag, value in (
@@ -97,87 +143,115 @@ class TestRunDetectsManifest(_Dir):
         self.assertIn("subject", result.output)
 
     def test_scenario_only_flags_are_rejected_with_a_manifest(self):
-        with mock.patch("pipecat.cli.commands.eval._run_manifest") as run:
-            result = self.invoke("run", str(self.manifest), "--bot-url", "ws://x/ws")
+        result = self.invoke("run", str(self.manifest), "--bot-url", "ws://x/ws")
         self.assertEqual(result.exit_code, 2, result.output)
         self.assertIn("--bot-url", result.output)
-        run.assert_not_called()
-
-
-def _run(kind: EvalKind = EvalKind.SCRIPT, **kwargs) -> EvalRun:
-    fields = {"bot": "ws://bot", "scenario": "s/a", "scenario_path": Path("s.yaml"), **kwargs}
-    return EvalRun(kind=kind, **fields)
+        self.load.assert_not_called()
 
 
 class TestRepeatAgainstAFixedBot(_Dir):
-    def test_runs_expand_attempt_major(self):
-        runs = _repeat_runs([_run(), _run(scenario="s/b")], 3)
-        self.assertEqual(len(runs), 6)
+    """``run <scenario> -r N``: each scenario runs N times against the same bot."""
+
+    def setUp(self):
+        super().setUp()
+        self.logs = self.base / "logs"
+        # (scenario, attempt) of every session started, in order.
+        self.started: list[tuple[str, int]] = []
+
+    def run_cmd(self, *args: str, fails=lambda scenario, attempt: False):
+        """Invoke ``pipecat eval run`` with stand-in sessions.
+
+        A session fails when ``fails(scenario, attempt)``, and passes otherwise.
+        """
+        started = self.started
+
+        class _Session:
+            @classmethod
+            def from_scenario(cls, scenario, bot_url, *, params, **kwargs):
+                started.append((scenario.name, params.attempt))
+                session = cls()
+                session.passed = not fails(scenario.name, params.attempt)
+                session.simulation = hasattr(scenario, "persona")
+                return session
+
+            def add_event_handler(self, name, handler):
+                pass
+
+            async def run(self):
+                if self.simulation:
+                    return EvalSimulationResult(simulation_name="sim", succeeded=self.passed)
+                return EvalScriptResult(scenario_name="s", passed=self.passed, debug_log=["t"])
+
+        with mock.patch("pipecat.cli.commands.eval.EvalSession", _Session):
+            return self.invoke("run", *args, "--logs-dir", str(self.logs))
+
+    def log_files(self, suffix: str) -> list[str]:
+        return sorted(p.name.removesuffix(suffix) for p in self.logs.glob(f"*{suffix}"))
+
+    def test_runs_expand_attempt_major_with_numbered_logs(self):
+        result = self.run_cmd(str(self.scenario), "-r", "3")
+        self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(
-            [(r.scenario, r.attempt) for r in runs],
+            self.started,
             [("s/a", 1), ("s/b", 1), ("s/a", 2), ("s/b", 2), ("s/a", 3), ("s/b", 3)],
         )
-        self.assertTrue(all(r.attempts == 3 and r.sweep for r in runs))
+        self.assertEqual(
+            self.log_files(".eval.log"),
+            [f"s__{s}__{n:03d}" for s in "ab" for n in (1, 2, 3)],
+        )
 
-    def test_a_simulation_runs_repeat_times_instead_of_its_own_runs(self):
-        runs = _repeat_runs([_run(EvalKind.SIMULATION, attempts=5)], 2)
-        self.assertEqual([r.attempt for r in runs], [1, 2])
-        self.assertTrue(all(r.attempts == 2 and r.sweep for r in runs))
-
-    def test_a_file_that_failed_to_load_stays_one_failing_run(self):
-        broken = _run(status="done", error="failed to load: x")
-        runs = _repeat_runs([broken, _run(scenario="s/b")], 2)
-        self.assertEqual([r.scenario for r in runs], ["s/a", "s/b", "s/b"])
-        self.assertEqual(runs[0].attempts, 1)
-        self.assertFalse(runs[0].sweep)
-
-    def test_no_repeat_leaves_runs_alone(self):
-        runs = [_run()]
-        self.assertIs(_repeat_runs(runs, None), runs)
-
-    def test_attempt_logs_are_numbered(self):
-        self.assertEqual(_log_stem(_run()), "s__a")
-        self.assertEqual(_log_stem(_run(attempt=2, attempts=3)), "s__a__002")
+    def test_without_repeat_each_scenario_runs_once_with_plain_logs(self):
+        result = self.run_cmd(str(self.scenario))
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.started, [("s/a", 1), ("s/b", 1)])
+        self.assertEqual(self.log_files(".eval.log"), ["s__a", "s__b"])
 
     def test_a_repeated_run_reports_rates_and_failures_are_data(self):
-        async def fake_execute(run, **kwargs):
-            # Attempt 2 of s/b fails; everything else passes.
-            passed = not (run.scenario == "s/b" and run.attempt == 2)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=passed)
-            run.status = "done"
-
-        with mock.patch("pipecat.cli.commands.eval._execute_scenario", fake_execute):
-            result = self.invoke("run", str(self.scenario), "-r", "2", "--logs-dir", str(self.base))
+        result = self.run_cmd(
+            str(self.scenario), "-r", "2", fails=lambda s, attempt: s == "s/b" and attempt == 2
+        )
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("s/b #2", result.output)
         self.assertIn("3/4 passed", result.output)
         self.assertNotIn("results.jsonl", result.output)
 
-    def test_a_simulation_repeats_against_a_fixed_bot(self):
-        seen: list[tuple[int, int]] = []
+    def test_a_single_attempt_failure_is_a_verdict(self):
+        result = self.run_cmd(str(self.scenario), "-r", "1", fails=lambda s, attempt: s == "s/b")
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(self.log_files(".eval.log"), ["s__a", "s__b"])
 
-        async def fake_execute(run, **kwargs):
-            seen.append((run.attempt, run.attempts))
-            run.result = EvalSimulationResult(simulation_name=run.scenario, succeeded=True)
-            run.status = "done"
-
-        with mock.patch("pipecat.cli.commands.eval._execute_scenario", fake_execute):
-            result = self.invoke(
-                "run", str(self.simulation), "-r", "3", "--logs-dir", str(self.base)
-            )
+    def test_a_simulation_repeats_instead_of_its_own_runs(self):
+        result = self.run_cmd(
+            str(self.simulation), "-r", "3", fails=lambda s, attempt: attempt == 1
+        )
+        # The sweep measures a rate, so a failed attempt is data, not a break.
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(seen, [(1, 3), (2, 3), (3, 3)])
+        self.assertEqual(self.started, [("sim/book", 1), ("sim/book", 2), ("sim/book", 3)])
+        self.assertEqual(
+            self.log_files(".conversation.json"),
+            ["sim__book__001", "sim__book__002", "sim__book__003"],
+        )
+
+    def test_a_file_that_failed_to_load_stays_one_failing_run(self):
+        broken = self.base / "broken.yaml"
+        broken.write_text("name: broken\nscenarios: [\n")
+        result = self.run_cmd(str(broken), str(self.scenario), "-r", "2")
+        # Every attempt that ran passed; the load failure is not a sweep, so it breaks.
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertEqual(self.started, [("s/a", 1), ("s/b", 1), ("s/a", 2), ("s/b", 2)])
+        self.assertIn("broken #1", result.output)
+        self.assertNotIn("broken #2", result.output)
+        self.assertIn("4/5 passed", result.output)
 
 
-class TestSuiteCommand(_Dir):
+class TestSuiteCommand(_ManifestHarness):
     def test_suite_forwards_to_run_without_warning(self):
-        with mock.patch("pipecat.cli.commands.eval._run_manifest", return_value=0) as run:
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                result = self.invoke("suite", str(self.manifest), "-s", "a")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = self.invoke("suite", str(self.manifest), "-s", "a")
         self.assertEqual(result.exit_code, 0, result.output)
-        run.assert_called_once()
-        self.assertEqual(run.call_args.kwargs["scenario"], "a")
+        self.load.assert_called_once()
+        self.assertEqual(self.filters[0]["scenario"], "a")
         self.assertEqual([str(w.message) for w in caught if w.category is DeprecationWarning], [])
 
 

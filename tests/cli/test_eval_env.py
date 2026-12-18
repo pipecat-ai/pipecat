@@ -17,7 +17,15 @@ from unittest import mock
 
 from typer.testing import CliRunner
 
-from pipecat.cli.commands.eval import _eval_callback, eval_app
+from pipecat.cli.commands.eval import eval_app
+
+
+def _invoke_any_subcommand() -> None:
+    """Run an eval subcommand, so the setup every subcommand shares runs first.
+
+    A missing manifest stops the subcommand itself right after.
+    """
+    CliRunner().invoke(eval_app, ["suite", "missing.yaml"])
 
 
 class TestEvalLoadsDotenv(unittest.TestCase):
@@ -43,8 +51,7 @@ class TestEvalLoadsDotenv(unittest.TestCase):
             "pipecat.cli.commands.eval.load_dotenv",
             side_effect=lambda path, **kw: calls.append((path, kw)) or True,
         ):
-            # Any subcommand loads it first; a missing manifest stops there.
-            CliRunner().invoke(eval_app, ["suite", "missing.yaml"])
+            _invoke_any_subcommand()
         self.assertEqual(len(calls), 1)
         path, kwargs = calls[0]
         self.assertEqual(Path(path).resolve(), self.base / ".env")
@@ -57,7 +64,7 @@ class TestEvalLoadsDotenv(unittest.TestCase):
             "pipecat.cli.commands.eval.load_dotenv",
             side_effect=lambda path, **kw: calls.append((path, kw)) or True,
         ):
-            _eval_callback()
+            _invoke_any_subcommand()
         self.assertEqual(
             [Path(path).resolve() for path, _ in calls],
             [self.base / ".env.eval", self.base / ".env"],
@@ -86,16 +93,16 @@ class TestEvalPutsCwdOnSysPath(unittest.TestCase):
 
     def test_cwd_is_prepended_and_a_factory_module_there_imports(self):
         Path("eval_env_factory_mod.py").write_text("MARK = 'here'\n")
-        _eval_callback()
+        _invoke_any_subcommand()
         self.assertEqual(sys.path[0], self.cwd)
         self.assertEqual(importlib.import_module("eval_env_factory_mod").MARK, "here")
 
     def test_cwd_already_present_is_not_duplicated(self):
         sys.path.insert(0, self.cwd)
-        _eval_callback()
+        _invoke_any_subcommand()
         self.assertEqual(sys.path.count(self.cwd), 1)
 
     def test_empty_string_entry_counts_as_cwd(self):
         sys.path.insert(0, "")
-        _eval_callback()
+        _invoke_any_subcommand()
         self.assertNotIn(self.cwd, sys.path)

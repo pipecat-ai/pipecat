@@ -6,19 +6,23 @@
 
 """Tests for ``pipecat eval compare``: running scenarios against several bot variants."""
 
-import asyncio
 import contextlib
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import typer
+from rich.console import Console
 from typer.testing import CliRunner
 
 from pipecat.cli.commands import eval as eval_cmd
 from pipecat.cli.commands.eval import eval_app
-from pipecat.evals.results import EvalScriptResult, EvalSimulationResult
+from pipecat.evals.judge import JudgeVerdict
+from pipecat.evals.results import EvalScriptResult
+from pipecat.evals.simulation_judge import EvalSimulationJudgement
 from pipecat.evals.suite import DEFAULT_BASE_PORT
 
 SCENARIO = "name: s\nscenarios:\n  - name: a\n    turns: []\n  - name: b\n    turns: []\n"
@@ -439,31 +443,49 @@ class TestCompare(_CompareHarness):
         self.assertEqual(len({s.url for s in _FakeSession.created}), 3)
 
     def test_parallel_uses_dashboard_in_a_terminal(self):
-        runs = eval_cmd._build_scenario_runs([self.scenario], "ws://x/ws", name="old")
-        console = mock.Mock(is_terminal=True)
+        shown: list = []
+
+        class _Live:
+            def __init__(self, renderable, **kwargs):
+                shown.append(renderable)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return None
+
+        class _Terminal(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        args = [
+            "compare",
+            str(self.scenario),
+            "--bot",
+            f"{self.bot_a}:old",
+            "--bot",
+            f"{self.bot_b}:new",
+            "--parallel",
+            "--logs-dir",
+            str(self.logs),
+        ]
         with (
             mock.patch.object(eval_cmd, "spawn_bot", self.spawn),
             mock.patch.object(eval_cmd, "stop_bot", self.stop),
             mock.patch.object(eval_cmd, "EvalSession", _FakeSession),
-            mock.patch.object(eval_cmd, "_console", console),
-            mock.patch.object(eval_cmd, "Live", lambda *a, **k: contextlib.nullcontext()),
-            mock.patch.object(eval_cmd, "_EvalDashboard", wraps=eval_cmd._EvalDashboard) as dash,
+            mock.patch.object(eval_cmd, "Live", _Live),
+            contextlib.redirect_stdout(_Terminal()),
         ):
-            variant = eval_cmd._CompareVariant(bot=self.bot_a, label="old", port=7999)
-            asyncio.run(
-                eval_cmd._run_compare_parallel(
-                    [(variant, runs)],
-                    record=False,
-                    record_dir="rec",
-                    params=eval_cmd.EvalSessionParams(),
-                    logs_dir=str(self.logs),
-                    debug=False,
-                    started=0.0,
-                    verbose=False,
-                )
-            )
-        dash.assert_called_once()
-        self.assertTrue(all(r.status == "done" for r in runs))
+            exit_code = typer.main.get_command(eval_app).main(args, standalone_mode=False)
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(_FakeSession.created), 4)
+        [dashboard] = shown
+        rendered = io.StringIO()
+        Console(file=rendered, width=120, color_system=None).print(dashboard)
+        # Every variant's runs are on the one dashboard, finished.
+        for row in ("old s/a", "old s/b", "new s/a", "new s/b"):
+            self.assertIn(row, " ".join(rendered.getvalue().split()))
 
 
 SIM_SCENARIO = (
@@ -485,16 +507,27 @@ class TestCompareSubjects(_CompareHarness):
         self.sim.write_text(SIM_SCENARIO)
         self.recording = self.base / "prod.conversation.json"
         self.recording.write_text('[{"role": "user", "content": "hi"}]')
-        self.judged = EvalSimulationResult(
-            simulation_name="order/sim", succeeded=True, success="the caller learned the status"
+
+    def invoke_subjects(self, *args: str):
+        """Invoke ``compare`` with a judge that finds every conversation met its goal.
+
+        Returns the CLI result and the judge's ``judge`` mock, awaited once per
+        conversation judged.
+        """
+        judge = mock.AsyncMock(
+            return_value=EvalSimulationJudgement(
+                goal=JudgeVerdict(verdict="yes", reason="judged", raw_response=""), metrics=[]
+            )
         )
 
-    def invoke_subjects(self, *args: str, judged=None):
-        with mock.patch.object(
-            eval_cmd,
-            "_judge_conversation",
-            mock.AsyncMock(return_value=judged or self.judged),
-        ) as judge:
+        class _Judge:
+            def __init__(self, simulation, **kwargs):
+                pass
+
+            async def judge(self, messages):
+                return await judge(messages)
+
+        with mock.patch.object(eval_cmd, "EvalSimulationJudge", _Judge):
             result = self.invoke(*args)
         return result, judge
 

@@ -7,18 +7,15 @@
 """The pre-run warning for a bot a nearby manifest never pairs with a tool-using scenario."""
 
 import contextlib
-import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from pipecat.cli.commands.eval import (
-    _build_selected_runs,
-    _expected_call_names,
-    _nearest_manifest,
-    _select_scenarios,
-    _warn_unregistered_tools,
-)
+from typer.testing import CliRunner
+
+from pipecat.cli.commands.eval import eval_app
+from pipecat.evals.results import EvalScriptResult
 
 TOOL_SCENARIO = """\
 name: s
@@ -67,22 +64,46 @@ class TestWarnUnregisteredTools(unittest.TestCase):
         self._tmp.cleanup()
 
     def _warn(self, scenario: str, bot: str) -> str:
-        runs = _build_selected_runs(_select_scenarios([Path("scenarios") / scenario]), "ws://x")
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            _warn_unregistered_tools(runs, Path(bot))
-        return out.getvalue()
+        """The tool warning ``pipecat eval run <bot> --against scenarios/<scenario>`` prints.
 
-    def test_expected_call_names_are_deduped_in_order(self):
-        runs = _build_selected_runs(_select_scenarios([Path("scenarios/s.yaml")]), "ws://x")
-        self.assertEqual(
-            _expected_call_names(runs[0].loaded), ["get_current_weather", "get_forecast"]
-        )
+        The bot is never spawned; every scenario passes.
+        """
+        (self.base / bot).parent.mkdir(parents=True, exist_ok=True)
+        (self.base / bot).touch()
+
+        class _Session:
+            def __init__(self, loaded):
+                self.loaded = loaded
+
+            @classmethod
+            def from_scenario(cls, loaded, url, **kwargs):
+                return cls(loaded)
+
+            def add_event_handler(self, name, handler):
+                pass
+
+            async def run(self):
+                return EvalScriptResult(scenario_name=self.loaded.name, passed=True)
+
+        with (
+            mock.patch("pipecat.cli.commands.eval.spawn_bot", mock.AsyncMock()),
+            mock.patch("pipecat.cli.commands.eval.stop_bot", mock.AsyncMock()),
+            mock.patch("pipecat.cli.commands.eval.EvalSession", _Session),
+        ):
+            result = CliRunner().invoke(
+                eval_app,
+                ["run", bot, "--against", f"scenarios/{scenario}", "--logs-dir", "logs"],
+                catch_exceptions=False,
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        return "".join(line + "\n" for line in result.output.splitlines() if "may not" in line)
 
     def test_no_manifest_nearby_is_silent(self):
         self.assertEqual(self._warn("s.yaml", "wrong_bot.py"), "")
 
     def test_an_unpaired_bot_warns(self):
+        # The manifest sits a directory above the scenario, and the warning
+        # names each expected call once, in the order the turns expect them.
         (self.base / "manifest.yaml").write_text(MANIFEST)
         self.assertEqual(
             self._warn("s.yaml", "wrong_bot.py"),
@@ -97,12 +118,6 @@ class TestWarnUnregisteredTools(unittest.TestCase):
     def test_a_scenario_without_calls_is_silent(self):
         (self.base / "manifest.yaml").write_text(MANIFEST)
         self.assertEqual(self._warn("p.yaml", "wrong_bot.py"), "")
-
-    def test_the_manifest_is_found_up_from_the_scenario(self):
-        (self.base / "manifest.yaml").write_text(MANIFEST)
-        self.assertEqual(
-            _nearest_manifest(self.base / "scenarios" / "s.yaml"), self.base / "manifest.yaml"
-        )
 
     def test_a_broken_manifest_warns_about_nothing(self):
         (self.base / "manifest.yaml").write_text("suite:\n  - bot: [not a mapping\n")

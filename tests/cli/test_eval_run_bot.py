@@ -6,10 +6,13 @@
 
 """Tests for ``pipecat eval run --bot``: spawning one bot for the scenarios."""
 
+import contextlib
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from typer.testing import CliRunner
@@ -19,6 +22,10 @@ from pipecat.evals.results import EvalScriptResult
 from pipecat.evals.suite import DEFAULT_BASE_PORT, DEFAULT_SPAWN
 
 SCENARIO = "name: s\nscenarios:\n  - name: a\n    turns: []\n"
+
+
+class _Interrupted(BaseException):
+    """Escapes the harness's per-scenario error handling, as a cancellation would."""
 
 
 class _RunBotHarness(unittest.TestCase):
@@ -33,23 +40,46 @@ class _RunBotHarness(unittest.TestCase):
         self.proc = object()
         self.spawn = mock.AsyncMock(return_value=self.proc)
         self.stop = mock.AsyncMock()
-        self.seen: list = []
+        # Every session started: its scenario, the bot URL, and its params.
+        self.seen: list[SimpleNamespace] = []
 
     def tearDown(self):
         self._tmp.cleanup()
 
-    def invoke(self, *args: str, execute=None):
-        async def passing(run, **kwargs):
-            self.seen.append(run)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
+    def invoke(self, *args: str, error: BaseException | None = None, logs_dir: bool = True):
+        """Invoke ``pipecat eval run`` with stand-in bots and sessions, from the temp dir.
 
+        Each session passes and leaves a decision trace, or raises ``error`` as it runs.
+        ``logs_dir`` adds ``--logs-dir``.
+        """
+        seen = self.seen
+
+        class _Session:
+            @classmethod
+            def from_scenario(cls, scenario, bot_url, *, params, **kwargs):
+                seen.append(SimpleNamespace(scenario=scenario, bot_url=bot_url, params=params))
+                return cls()
+
+            def add_event_handler(self, name, handler):
+                pass
+
+            async def run(self):
+                if error:
+                    raise error
+                return EvalScriptResult(scenario_name="a", passed=True, debug_log=["trace"])
+
+        extra = ["--logs-dir", str(self.logs)] if logs_dir else []
         with (
             mock.patch("pipecat.cli.commands.eval.spawn_bot", self.spawn),
             mock.patch("pipecat.cli.commands.eval.stop_bot", self.stop),
-            mock.patch("pipecat.cli.commands.eval._execute_scenario", execute or passing),
+            mock.patch("pipecat.cli.commands.eval.EvalSession", _Session),
+            contextlib.chdir(self.base),
         ):
-            return CliRunner().invoke(eval_app, ["run", *args, "--logs-dir", str(self.logs)])
+            return CliRunner().invoke(eval_app, ["run", *args, *extra])
+
+    def assert_result_line(self, output: str, label: str):
+        """Assert ``output`` has the passing result line for ``s/a`` under ``label``."""
+        self.assertRegex(output, rf"(?m)^\s+\S+ {re.escape(label)} s/a ")
 
 
 class TestRunBot(_RunBotHarness):
@@ -84,7 +114,7 @@ class TestRunBot(_RunBotHarness):
         self.assertEqual(kwargs["log_path"], self.logs / "my_bot.log")
         self.assertIsNone(kwargs["runner_body_path"])
         self.assertEqual([r.bot_url for r in self.seen], [f"ws://localhost:{DEFAULT_BASE_PORT}/ws"])
-        self.assertEqual(self.seen[0].label, "my_bot")
+        self.assert_result_line(result.output, "my_bot")
         self.stop.assert_awaited_once_with(self.proc)
 
     def test_port_and_runner_body_are_passed(self):
@@ -99,12 +129,15 @@ class TestRunBot(_RunBotHarness):
         self.assertEqual(kwargs["runner_body_path"], body)
         self.assertEqual(self.seen[0].bot_url, "ws://localhost:7988/ws")
 
-    def test_bot_is_stopped_when_a_scenario_raises(self):
-        async def boom(run, **kwargs):
-            raise RuntimeError("boom")
+    def test_bot_is_stopped_when_a_scenario_errors(self):
+        result = self.invoke(str(self.scenario), "--bot", str(self.bot), error=RuntimeError("boom"))
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("RuntimeError: boom", result.output)
+        self.stop.assert_awaited_once_with(self.proc)
 
-        result = self.invoke(str(self.scenario), "--bot", str(self.bot), execute=boom)
-        self.assertNotEqual(result.exit_code, 0)
+    def test_bot_is_stopped_when_the_run_is_interrupted(self):
+        with self.assertRaises(_Interrupted):
+            self.invoke(str(self.scenario), "--bot", str(self.bot), error=_Interrupted())
         self.stop.assert_awaited_once_with(self.proc)
 
     def test_bot_token_and_bot_key_need_bot_url(self):
@@ -116,39 +149,21 @@ class TestRunBot(_RunBotHarness):
         self.spawn.assert_not_called()
 
     def test_bot_key_reaches_the_session_params(self):
-        captured = {}
-
-        async def capture(run, **kwargs):
-            self.seen.append(run)
-            captured.update(kwargs)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
-
         result = self.invoke(
             str(self.scenario),
             "--bot-url",
             "https://host/v1/public/my-agent/start",
             "--bot-key",
             "pk_123",
-            execute=capture,
         )
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(captured["params"].bot_start_key, "pk_123")
+        self.assertEqual(self.seen[0].params.bot_start_key, "pk_123")
         self.assertEqual([r.bot_url for r in self.seen], ["https://host/v1/public/my-agent/start"])
 
     def test_bot_token_is_sent_as_an_authorization_header(self):
-        captured = {}
-
-        async def capture(run, **kwargs):
-            captured.update(kwargs)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
-
-        result = self.invoke(
-            str(self.scenario), "--bot-url", "wss://x/ws", "--bot-token", "tok", execute=capture
-        )
+        result = self.invoke(str(self.scenario), "--bot-url", "wss://x/ws", "--bot-token", "tok")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(captured["params"].bot_headers, {"Authorization": "Bearer tok"})
+        self.assertEqual(self.seen[0].params.bot_headers, {"Authorization": "Bearer tok"})
 
     def test_bot_token_over_a_remote_ws_url_is_refused(self):
         result = self.invoke(str(self.scenario), "--bot-url", "ws://x/ws", "--bot-token", "tok")
@@ -156,116 +171,62 @@ class TestRunBot(_RunBotHarness):
         self.assertIn("cleartext", result.output)
 
     def test_bot_token_over_a_local_ws_url_is_fine(self):
-        captured = {}
+        result = self.invoke(
+            str(self.scenario), "--bot-url", "ws://localhost:7860/ws", "--bot-token", "tok"
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(self.seen[0].params.bot_headers, {"Authorization": "Bearer tok"})
 
-        async def capture(run, **kwargs):
-            captured.update(kwargs)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
+    def test_no_headers_without_bot_token(self):
+        result = self.invoke(str(self.scenario), "--bot-url", "ws://x/ws")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIsNone(self.seen[0].params.bot_headers)
 
+    def test_logs_and_recordings_default_under_eval_runs(self):
+        result = self.invoke(
+            str(self.scenario), "--bot-url", "ws://x/ws", "--record", logs_dir=False
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        # <eval-runs>/<timestamp>/{logs,recordings}
+        [run_dir] = (self.base / "eval-runs").iterdir()
+        self.assertTrue((run_dir / "logs" / "s__a.eval.log").is_file())
+        self.assertEqual(
+            Path(self.seen[0].params.record_path),
+            Path("eval-runs") / run_dir.name / "recordings" / "s__a.wav",
+        )
+
+    def test_name_sets_the_run_subdir(self):
         result = self.invoke(
             str(self.scenario),
             "--bot-url",
-            "ws://localhost:7860/ws",
-            "--bot-token",
-            "tok",
-            execute=capture,
+            "ws://x/ws",
+            "--record",
+            "--runs-dir",
+            "out",
+            "--name",
+            "nightly",
+            logs_dir=False,
         )
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(captured["params"].bot_headers, {"Authorization": "Bearer tok"})
-
-    def test_no_headers_without_bot_token(self):
-        captured = {}
-
-        async def capture(run, **kwargs):
-            captured.update(kwargs)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
-
-        result = self.invoke(str(self.scenario), "--bot-url", "ws://x/ws", execute=capture)
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIsNone(captured["params"].bot_headers)
-
-    def test_logs_and_recordings_default_under_eval_runs(self):
-        captured = {}
-
-        async def capture(run, **kwargs):
-            captured.update(kwargs)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
-
-        with (
-            mock.patch("pipecat.cli.commands.eval.spawn_bot", self.spawn),
-            mock.patch("pipecat.cli.commands.eval.stop_bot", self.stop),
-            mock.patch("pipecat.cli.commands.eval._execute_scenario", capture),
-        ):
-            result = CliRunner().invoke(
-                eval_app, ["run", str(self.scenario), "--bot-url", "ws://x/ws"]
-            )
-        self.assertEqual(result.exit_code, 0, result.output)
-        logs = Path(captured["logs_dir"])
-        recordings = Path(captured["record_dir"])
-        # <eval-runs>/<timestamp>/{logs,recordings}
-        self.assertEqual(logs.name, "logs")
-        self.assertEqual(recordings.name, "recordings")
-        self.assertEqual(logs.parent, recordings.parent)
-        self.assertEqual(logs.parent.parent.name, "eval-runs")
-
-    def test_name_sets_the_run_subdir(self):
-        captured = {}
-
-        async def capture(run, **kwargs):
-            captured.update(kwargs)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
-
-        with (
-            mock.patch("pipecat.cli.commands.eval.spawn_bot", self.spawn),
-            mock.patch("pipecat.cli.commands.eval.stop_bot", self.stop),
-            mock.patch("pipecat.cli.commands.eval._execute_scenario", capture),
-        ):
-            result = CliRunner().invoke(
-                eval_app,
-                [
-                    "run",
-                    str(self.scenario),
-                    "--bot-url",
-                    "ws://x/ws",
-                    "--runs-dir",
-                    "out",
-                    "--name",
-                    "nightly",
-                ],
-            )
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(Path(captured["logs_dir"]), Path("out/nightly/logs"))
-        self.assertEqual(Path(captured["record_dir"]), Path("out/nightly/recordings"))
+        self.assertTrue((self.base / "out" / "nightly" / "logs" / "s__a.eval.log").is_file())
+        self.assertEqual(
+            Path(self.seen[0].params.record_path), Path("out/nightly/recordings/s__a.wav")
+        )
 
     def test_logs_dir_override_still_wins(self):
-        captured = {}
-
-        async def capture(run, **kwargs):
-            captured.update(kwargs)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
-
-        with (
-            mock.patch("pipecat.cli.commands.eval.spawn_bot", self.spawn),
-            mock.patch("pipecat.cli.commands.eval.stop_bot", self.stop),
-            mock.patch("pipecat.cli.commands.eval._execute_scenario", capture),
-        ):
-            result = CliRunner().invoke(
-                eval_app,
-                ["run", str(self.scenario), "--bot-url", "ws://x/ws", "--logs-dir", "/tmp/mine"],
-            )
+        mine = self.base / "mine"
+        result = self.invoke(
+            str(self.scenario), "--bot-url", "ws://x/ws", "--logs-dir", str(mine), logs_dir=False
+        )
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(captured["logs_dir"], "/tmp/mine")
+        self.assertTrue((mine / "s__a.eval.log").is_file())
+        self.assertFalse((self.base / "eval-runs").exists())
 
     def test_bot_url_mode_spawns_nothing(self):
         result = self.invoke(str(self.scenario), "--bot-url", "ws://x/ws")
         self.assertEqual(result.exit_code, 0, result.output)
         self.spawn.assert_not_called()
-        self.assertEqual(self.seen[0].label, "ws://x/ws")
+        self.assert_result_line(result.output, "ws://x/ws")
 
 
 class TestRunSubjectForm(_RunBotHarness):
@@ -275,7 +236,7 @@ class TestRunSubjectForm(_RunBotHarness):
         result = self.invoke(str(self.bot), "--against", str(self.scenario))
         self.assertEqual(result.exit_code, 0, result.output)
         self.spawn.assert_awaited_once()
-        self.assertEqual([run.scenario for run in self.seen], ["s/a"])
+        self.assertEqual([run.scenario.name for run in self.seen], ["s/a"])
 
     def test_url_subject_connects(self):
         url = "ws://localhost:9999/ws"

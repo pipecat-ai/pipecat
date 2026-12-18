@@ -16,7 +16,8 @@ import yaml
 from typer.testing import CliRunner
 
 from pipecat.cli.commands.eval import eval_app
-from pipecat.evals.results import EvalSimulationResult
+from pipecat.evals.judge import JudgeVerdict
+from pipecat.evals.simulation_judge import EvalSimulationJudgement
 
 CONVERSATION = [
     {"role": "assistant", "content": "Hi, how can I help?"},
@@ -241,12 +242,25 @@ class TestRunRecordingSubject(unittest.TestCase):
         self._tmp.cleanup()
 
     def invoke(self, *args, succeeded=True):
-        judged = EvalSimulationResult(
-            simulation_name="order/sim", succeeded=succeeded, success="the bot books Friday"
+        judge = mock.AsyncMock(
+            return_value=EvalSimulationJudgement(
+                goal=JudgeVerdict(
+                    verdict="yes" if succeeded else "no", reason="judged", raw_response=""
+                ),
+                metrics=[],
+            )
         )
-        with mock.patch(
-            "pipecat.cli.commands.eval._judge_conversation", mock.AsyncMock(return_value=judged)
-        ) as judge:
+
+        class _Judge:
+            """Stand-in for EvalSimulationJudge, deciding every conversation the same way."""
+
+            def __init__(self, simulation, **kwargs):
+                pass
+
+            async def judge(self, messages):
+                return await judge(messages)
+
+        with mock.patch("pipecat.cli.commands.eval.EvalSimulationJudge", _Judge):
             result = CliRunner().invoke(eval_app, ["run", *args])
         return result, judge
 

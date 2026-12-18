@@ -109,23 +109,37 @@ class TestRunByName(_InTmpCwd):
         self.seen: list = []
 
     def invoke(self, *args: str):
-        async def passing(run, **kwargs):
-            self.seen.append(run)
-            run.result = EvalScriptResult(scenario_name=run.scenario, passed=True)
-            run.status = "done"
+        seen = self.seen
 
-        with mock.patch("pipecat.cli.commands.eval._execute_scenario", passing):
+        class _Session:
+            """Stand-in for EvalSession: records each scenario started and passes it."""
+
+            def __init__(self, loaded):
+                self.loaded = loaded
+
+            @classmethod
+            def from_scenario(cls, loaded, url, **kwargs):
+                seen.append(loaded.name)
+                return cls(loaded)
+
+            def add_event_handler(self, name, handler):
+                pass
+
+            async def run(self):
+                return EvalScriptResult(scenario_name=self.loaded.name, passed=True)
+
+        with mock.patch("pipecat.cli.commands.eval.EvalSession", _Session):
             return CliRunner().invoke(eval_app, ["run", *args, "--logs-dir", "logs"])
 
     def test_file_name_runs_every_scenario(self):
         result = self.invoke("greeting")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual([r.scenario for r in self.seen], ["greeting/hello", "greeting/bye"])
+        self.assertEqual(self.seen, ["greeting/hello", "greeting/bye"])
 
     def test_file_slash_scenario_runs_one(self):
         result = self.invoke("greeting/bye")
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual([r.scenario for r in self.seen], ["greeting/bye"])
+        self.assertEqual(self.seen, ["greeting/bye"])
 
     def test_ambiguous_name(self):
         self.write("evals/more/greeting.yaml", SCRIPTED.replace("greeting", "other"))

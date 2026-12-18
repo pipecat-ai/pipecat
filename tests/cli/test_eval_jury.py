@@ -14,8 +14,8 @@ from unittest import mock
 
 from typer.testing import CliRunner
 
-from pipecat.cli.commands import eval as eval_cmd
 from pipecat.cli.commands.eval import eval_app
+from pipecat.evals.results import EvalScriptResult
 from pipecat.evals.scenario import JURY_FILE, jury_search_paths
 
 AUDIO_SCENARIO = """\
@@ -52,6 +52,24 @@ transcription:
 MANIFEST = "suite:\n  - bot: bot.py\n    scenarios: [s]\n"
 
 
+def _session_class(started: list):
+    """A stand-in for ``EvalSession`` that appends each scenario it is started with."""
+
+    class _Session:
+        @classmethod
+        def from_scenario(cls, scenario, bot_url, **kwargs):
+            started.append(scenario)
+            return cls()
+
+        def add_event_handler(self, name, handler):
+            pass
+
+        async def run(self):
+            return EvalScriptResult(scenario_name="a", passed=True)
+
+    return _Session
+
+
 class _Dir(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -69,14 +87,22 @@ class _Dir(unittest.TestCase):
         os.chdir(self._cwd)
         self._tmp.cleanup()
 
-    def run_cmd(self, *args: str):
+    def invoke(self, *args: str):
+        """Invoke ``pipecat eval`` with stand-in sessions and bots.
+
+        Returns the CLI result and the scenarios the sessions were started with.
+        """
+        started: list = []
         with (
-            mock.patch.object(eval_cmd, "_run_scenarios_all", mock.AsyncMock()) as run_all,
-            mock.patch.object(eval_cmd, "_finalize_evals", return_value=0),
+            mock.patch("pipecat.cli.commands.eval.EvalSession", _session_class(started)),
+            mock.patch("pipecat.cli.commands.eval.spawn_bot", mock.AsyncMock()),
+            mock.patch("pipecat.cli.commands.eval.stop_bot", mock.AsyncMock()),
         ):
-            result = CliRunner().invoke(eval_app, ["run", *args])
-        runs = run_all.call_args.args[0] if run_all.call_args else []
-        return result, runs
+            result = CliRunner().invoke(eval_app, [*args, "--logs-dir", str(self.base / "logs")])
+        return result, started
+
+    def run_cmd(self, *args: str):
+        return self.invoke("run", *args)
 
 
 class TestJurySearchPaths(_Dir):
@@ -101,7 +127,7 @@ class TestRunJury(_Dir):
         (self.base / "evals" / JURY_FILE).write_text(JURY)
         result, runs = self.run_cmd(str(self.audio), "--jury")
         self.assertEqual(result.exit_code, 0, result.output)
-        loaded = runs[0].loaded
+        loaded = runs[0]
         self.assertEqual([ear["service"] for ear in loaded.transcriber], ["moonshine", "deepgram"])
         self.assertEqual(loaded.judge, {"service": "ollama"})
         self.assertIn("moonshine/small-streaming + deepgram/nova-3", result.output)
@@ -111,7 +137,7 @@ class TestRunJury(_Dir):
         (self.sub / JURY_FILE).write_text(JURY)
         result, runs = self.run_cmd(str(self.audio))
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(runs[0].loaded.transcriber, {"service": "moonshine"})
+        self.assertEqual(runs[0].transcriber, {"service": "moonshine"})
 
     def test_no_jury_file_says_so_and_runs_unchanged(self):
         result, runs = self.run_cmd(str(self.audio), "--jury")
@@ -119,14 +145,14 @@ class TestRunJury(_Dir):
         self.assertIn("--jury: no jury file found (searched", result.output)
         self.assertIn(str(self.sub / JURY_FILE), result.output)
         self.assertIn("with its own judge", result.output)
-        self.assertEqual(runs[0].loaded.transcriber, {"service": "moonshine"})
+        self.assertEqual(runs[0].transcriber, {"service": "moonshine"})
 
     def test_a_text_scenario_keeps_its_judge(self):
         (self.sub / JURY_FILE).write_text(JURY)
         result, runs = self.run_cmd(str(self.text), "--jury")
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertIn("judges the bot's text, not its audio", result.output)
-        self.assertIsNone(runs[0].loaded.transcriber)
+        self.assertIsNone(runs[0].transcriber)
 
     def test_a_text_jury_file_is_an_error(self):
         (self.sub / JURY_FILE).write_text("modality: text\n")
@@ -155,21 +181,13 @@ class TestCompareJury(_Dir):
             bot = self.base / f"{name}.py"
             bot.write_text("")
             bots += ["--bot", str(bot)]
-        with (
-            mock.patch.object(eval_cmd, "_run_compare_sequential", mock.AsyncMock()) as seq,
-            mock.patch.object(eval_cmd, "_finalize_evals", return_value=0),
-        ):
-            result = CliRunner().invoke(
-                eval_app, ["compare", str(self.audio), str(self.text), *bots, "--jury"]
-            )
-        self.assertIn(result.exit_code, (0, 1), result.output)
+        result, _ = self.invoke("compare", str(self.audio), str(self.text), *bots, "--jury")
+        self.assertEqual(result.exit_code, 0, result.output)
         self.assertEqual(result.output.count("--jury: no jury file found"), 1)
         (self.sub / JURY_FILE).write_text(JURY)
-        with (
-            mock.patch.object(eval_cmd, "_run_compare_sequential", mock.AsyncMock()) as seq,
-            mock.patch.object(eval_cmd, "_finalize_evals", return_value=0),
-        ):
-            result = CliRunner().invoke(eval_app, ["compare", str(self.audio), *bots, "--jury"])
-        variant_runs = seq.call_args.args[0]
-        for _, runs in variant_runs:
-            self.assertIsInstance(runs[0].loaded.transcriber, list)
+        result, started = self.invoke("compare", str(self.audio), *bots, "--jury")
+        self.assertEqual(result.exit_code, 0, result.output)
+        # One session per variant, each judged by the jury's two ears.
+        self.assertEqual(len(started), 2)
+        for scenario in started:
+            self.assertIsInstance(scenario.transcriber, list)
