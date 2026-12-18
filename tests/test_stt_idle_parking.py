@@ -599,6 +599,28 @@ async def test_reconnect_is_not_held_off_by_audio_that_keeps_arriving():
 
 
 @pytest.mark.asyncio
+async def test_speech_is_finalized_on_the_connection_that_heard_it():
+    stt = _FakeWebsocketSTT(send_secs=0.05, idle_parking=_params(listening_secs=5.0))
+    speech = [_audio(tag) for tag in range(1, 4)]
+
+    _, up_frames = await _run(
+        stt,
+        [
+            VADUserStartedSpeakingFrame(),
+            *speech,
+            STTUpdateSettingsFrame(delta=STTSettings(language="es")),  # deferred
+            SleepFrame(0.05),
+            VADUserStoppedSpeakingFrame(),  # while the speech is still being sent
+            UserStoppedSpeakingFrame(),  # the reconnect is now due
+            SleepFrame(0.4),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert stt.sent == [*((0, frame.audio) for frame in speech), (0, FINALIZE)]
+
+
+@pytest.mark.asyncio
 async def test_failed_queued_finalize_is_reported_upstream():
     stt = _FakeWebsocketSTT(
         finalize_error=RuntimeError("finalize failed"),
@@ -618,7 +640,13 @@ async def test_failed_queued_finalize_is_reported_upstream():
 @pytest.mark.asyncio
 async def test_speech_after_an_unmute_mid_speech_is_kept_whole():
     stt = _FakeWebsocketSTT(idle_parking=_params(preroll_secs=0.1))
-    speech = [_audio(tag) for tag in range(2, 10)]  # longer than the pre-roll
+    # The first frame alone, like the rest together, is longer than the pre-roll.
+    long_frame = InputAudioRawFrame(
+        audio=b"".join(_pcm_chunk(tag) for tag in range(2, 8)),
+        sample_rate=SAMPLE_RATE,
+        num_channels=1,
+    )
+    speech = [long_frame, *(_audio(tag) for tag in range(8, 14))]
 
     _, up_frames = await _run(
         stt,

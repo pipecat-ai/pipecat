@@ -17,6 +17,7 @@ import asyncio
 import math
 import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import replace
 from enum import Enum, auto
 from typing import Protocol
@@ -164,6 +165,13 @@ class _AudioQueue:
             self._secs += _frame_secs(item)
             self._trim(_MAX_HELD_SECS if self._owed else self._preroll_secs)
 
+    def take_leading_markers(self) -> list[_Marker]:
+        """Remove and return the markers before any audio, which end audio already sent."""
+        markers = []
+        while self._items and isinstance(self._items[0], _Marker):
+            markers.append(self._items.popleft())
+        return markers
+
     def take(self) -> list[_Queued]:
         """Remove and return everything queued."""
         items = list(self._items)
@@ -281,14 +289,18 @@ class _IdleParkingSupervisor:
 
     def queue_audio(self, frame: InputAudioRawFrame):
         """Queue an audio frame to be sent once the connection is open."""
+        speaking = self._service._user_speaking and not self._service.is_muted
+        if speaking and not self._queue.owed:
+            # Owed before it is queued, so none of it is trimmed to the pre-roll.
+            self.note_activity()
         self._enqueue(frame)
-        if not self._queue.owed and not self._service.is_muted:
-            # Audio is speech, and so owed, from the moment it is queued: while
-            # the user is speaking, or once it holds the start of speech.
-            if self._service._user_speaking or (
-                self._params.wake_on_speech_onset and self._queue.has_speech_onset(frame)
-            ):
-                self.note_activity()
+        if (
+            self._params.wake_on_speech_onset
+            and not self._queue.owed
+            and not self._service.is_muted
+            and self._queue.has_speech_onset(frame)
+        ):
+            self.note_activity()
         self._changed.set()
 
     def note_activity(self):
@@ -435,8 +447,15 @@ class _IdleParkingSupervisor:
         Stopping after one batch lets a due reconnect run between batches,
         however steadily audio arrives, and never in the middle of one.
         """
+        await self._send(self._queue.take())
+        if self._queue:
+            self._changed.set()
+        else:
+            self._sent.set()
+
+    async def _send(self, items: Sequence[_Queued]):
         service = self._service
-        for item in self._queue.take():
+        for item in items:
             try:
                 if item is _Marker.SPEECH_END:
                     await service._finalize_held_speech()
@@ -446,10 +465,6 @@ class _IdleParkingSupervisor:
                     await service._send_audio_to_stt(item)
             except Exception as e:
                 await service.push_error(f"Error sending queued audio: {e}", e)
-        if self._queue:
-            self._changed.set()
-        else:
-            self._sent.set()
 
     async def _park(self):
         logger.debug(f"{self._service}: parking the idle connection")
@@ -464,6 +479,11 @@ class _IdleParkingSupervisor:
     async def _reconnect(self):
         logger.debug(f"{self._service}: reconnecting")
         self._reconnect_connection = None
+        # Markers queued while their audio was being sent end that audio, so
+        # they go to the connection that heard it.
+        await self._send(self._queue.take_leading_markers())
+        if not self._queue:
+            self._sent.set()
         self._open = False
         await self._close_connection()
         await self._reopen()

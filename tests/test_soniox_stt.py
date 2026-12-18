@@ -1306,3 +1306,21 @@ async def test_mute_park_closes_the_turn_when_the_session_does_not_end_in_time(s
 
     assert soniox.connection.closed
     assert run.turn_frames().count(ProposedUserStoppedSpeakingFrame) == 1
+
+
+@pytest.mark.asyncio
+async def test_idle_park_keeps_a_turn_opened_while_the_session_ends(soniox):
+    service = _service(
+        vad_force_turn_endpoint=False,
+        settings=SonioxSTTSettings(enable_agent_text_input=False),
+        idle_parking=STTIdleParkingParams(listening_secs=0.05, wake_on_bot_stopped_speaking=False),
+    )
+    async with _running(service) as run:
+        ending = soniox.connection
+        await _wait_until(lambda: "" in ending.sent)  # parking ends the idle session
+        await run.send(VADUserStartedSpeakingFrame())  # new speech, for the next session
+        await run.wait_for(ProposedUserStartedSpeakingFrame)
+        ending.reply(tokens=[], finished=True)
+        await _wait_until(lambda: len(soniox.connections) == 2)  # woken for the speech
+
+    assert run.turn_frames() == [VADUserStartedSpeakingFrame, ProposedUserStartedSpeakingFrame]
