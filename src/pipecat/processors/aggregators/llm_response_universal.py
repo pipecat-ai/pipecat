@@ -649,7 +649,7 @@ class LLMContextAggregator(FrameProcessor):
 
     def _aggregate_provider_item(self, frame: TextFrame):
         """Note the provider item a realtime LLM service says an aggregated frame's text is from."""
-        item_id = frame.realtime_provider_item_id
+        item_id = frame.llm_provider_item_id
         if item_id and item_id not in self._aggregation_provider_item_ids:
             self._aggregation_provider_item_ids.append(item_id)
 

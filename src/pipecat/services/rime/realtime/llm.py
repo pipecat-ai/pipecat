@@ -1198,7 +1198,7 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                 self._transcripts[payload.item_id] = text
             cls = TranscriptionFrame if final else InterimTranscriptionFrame
             transcription = cls(text=text, user_id="", timestamp=time_now_iso8601())
-            transcription.realtime_provider_item_id = payload.item_id
+            transcription.llm_provider_item_id = payload.item_id
             await self.broadcast_frame_instance(transcription)
         elif isinstance(payload, r.TranscriptFailed):
             self._transcripts.pop(payload.item_id, None)
@@ -1266,12 +1266,12 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
                     raise RuntimeError("Prism output text retention limit exceeded")
                 text = LLMTextFrame(payload.delta)
                 text.append_to_context = False
-                text.realtime_provider_item_id = payload.output.item_id
+                text.llm_provider_item_id = payload.output.item_id
                 await self.push_frame(text)
             elif isinstance(payload, r.TextDone):
                 output.text = payload.text
                 spoken = TTSTextFrame(payload.text, text_type=TextType.SENTENCE)
-                spoken.realtime_provider_item_id = payload.output.item_id
+                spoken.llm_provider_item_id = payload.output.item_id
                 await self.push_frame(spoken)
             elif isinstance(payload, r.AudioDelta):
                 if response.audio_response:
