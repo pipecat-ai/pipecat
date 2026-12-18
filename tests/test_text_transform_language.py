@@ -4,7 +4,13 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for how text transforms are given the language of the text."""
+"""Tests for how text transforms are given the language of the text, and write it.
+
+What each language says is tested in its own file, ``test_text_transform_language_<code>.py``.
+"""
+
+import importlib.util
+import random
 
 import pytest
 from loguru import logger
@@ -30,6 +36,20 @@ from pipecat.utils.text.transforms import (
     expand_units,
     normalize_dates,
 )
+from pipecat.utils.text.transforms.languages import (
+    Currency,
+    CurrencyName,
+    Noun,
+    PluralCategory,
+    Spanish,
+    SpokenLanguage,
+    TransformCategory,
+    Unit,
+    register_language,
+    registered_languages,
+    spoken_language,
+    unregister_language,
+)
 from pipecat.utils.text.transforms.text_transform import (
     apply_text_transform,
     language_entry,
@@ -37,6 +57,7 @@ from pipecat.utils.text.transforms.text_transform import (
 )
 from tests.test_stt_service import _make_capturing_service, pushed_frames  # noqa: F401
 from tests.test_tts_expression import EXPRESSIVE, PushTextTTSService, record_requests
+from tests.text_transform_language_helpers import TRANSFORMS, transform_category
 
 # Each word-writing transform, with text it rewrites in English.
 WORD_TRANSFORMS = [
@@ -289,3 +310,161 @@ async def test_llm_text_processor_keeps_a_code_that_names_no_language():
     # Kept as given, so the built-in transforms leave the text unchanged rather
     # than reading it as English.
     assert seen and set(seen) == {"xx-YY"}
+
+
+# Every language
+
+
+@pytest.mark.parametrize("language_class", registered_languages(), ids=lambda c: c.language.value)
+def test_every_built_in_language_has_its_own_test_file(language_class):
+    name = f"tests.test_text_transform_language_{language_class.language.value}"
+
+    assert importlib.util.find_spec(name) is not None, f"{name} is missing"
+
+
+# Text made of the pieces the transforms read, joined at random.
+_PIECES = [
+    "5", "10", "21", "200", "1", "2023", "3.5", "3,5", "1,000", "1.000", ".5", ",5",
+    "1,234.50", "1.234,50", "1,00,000", "-", "−", "–", " ", "%", " %", ",", ".", ":", "/",
+    "x", "Q3", "$", "€", "£", "¥", "₹", "Rs ", "US$", "MX$", " €", " million", " millones",
+    " mil", "k", "bn", " km", "km", " mi", " kg", "°C", " °F", "/h", " mph", "05/10/2023",
+    "2023-05-10", "01/01/2000", "ana@x.es",
+]  # fmt: skip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transform", [name for name in TRANSFORMS if name != "VoiceFormatter"])
+async def test_transforms_handle_any_text_in_every_language(transform):
+    category = transform_category(transform)
+    written = [
+        language
+        for language in Language
+        if (spoken := spoken_language(language)) and category in spoken.categories
+    ]
+    rng = random.Random(0)
+    texts = ["".join(rng.choices(_PIECES, k=rng.randint(1, 8))) for _ in range(300)]
+
+    for language in [None, *written]:
+        for text in texts:
+            assert isinstance(await TRANSFORMS[transform](text, "*", language), str)
+
+
+# Registering a language
+
+
+class _Incomplete(SpokenLanguage):
+    language = Language.IT
+    categories = frozenset(
+        {TransformCategory.CURRENCY, TransformCategory.UNITS, TransformCategory.DATES}
+    )
+    decimal, group = ",", "."
+    point, minus, to = "virgola", "meno", "a"
+    currency_names = {Currency.EURO: CurrencyName(Noun("euro", "euro"))}
+    unit_names = {Unit.HOUR: Noun("ora", "ore")}
+
+
+def test_registering_an_incomplete_language_says_what_it_lacks():
+    with pytest.raises(ValueError) as error:
+        register_language(_Incomplete)
+
+    assert str(error.value) == (
+        "Can't register _Incomplete: currency needs cents_joiner; units needs per, since it "
+        "names a time unit; dates needs day_first; dates needs say_date, which isn't implemented"
+    )
+    assert spoken_language(Language.IT) is None
+
+
+class _Swahili(SpokenLanguage):
+    language = Language.SW
+    categories = frozenset({TransformCategory.PERCENTAGES})
+    decimal, group = ".", ","
+    point, minus, to = "nukta", "toa", "hadi"
+    percent = "asilimia"
+
+
+def test_registering_a_language_needs_number_words_for_it():
+    # num2words doesn't write Swahili, so the language must spell numbers itself.
+    with pytest.raises(ValueError, match="numbers needs cardinal, which isn't implemented"):
+        register_language(_Swahili)
+
+
+class _MexicoWithoutPoint(Spanish):
+    def __init__(self, region: Language):
+        super().__init__(region)
+        if region is Language.ES_MX:
+            del self.point
+
+
+def test_registering_names_the_regions_a_problem_is_in():
+    with pytest.raises(ValueError, match=r"numbers needs point \(in es-MX\)"):
+        register_language(_MexicoWithoutPoint)
+
+
+# A language defined outside Pipecat
+
+
+class _Italian(SpokenLanguage):
+    language = Language.IT
+    categories = frozenset({TransformCategory.PERCENTAGES, TransformCategory.UNITS})
+    decimal, group = ",", "."
+    point, minus, to = "virgola", "meno", "a"
+    percent = "per cento"
+    unit_names = {Unit.KILOMETER: Noun("chilometro", "chilometri", few="chilometri pochi")}
+    per = "all'"
+
+    def plural_category(self, n: int, fraction: str = "") -> PluralCategory:
+        # Not Italian's rule: one that uses a third category, to check it is read.
+        if not fraction and 2 <= n <= 4:
+            return PluralCategory.FEW
+        return super().plural_category(n, fraction)
+
+    async def rewrite(self, category: TransformCategory, text: str) -> str | None:
+        if category is TransformCategory.PERCENTAGES and "%%" in text:
+            return text.replace("%%", " per mille")
+        return None
+
+
+@pytest.fixture
+def italian():
+    register_language(_Italian)
+    yield
+    unregister_language(_Italian)
+
+
+@pytest.mark.asyncio
+async def test_a_registered_language_is_written_by_the_transforms(italian):
+    assert (
+        await expand_percentages()("Il 12,5%", "*", Language.IT)
+        == "Il dodici virgola cinque per cento"
+    )
+    assert await expand_percentages()("Il 5-10%", "*", Language.IT_CH) == "Il 5 a dieci per cento"
+
+
+@pytest.mark.asyncio
+async def test_a_registered_language_names_a_noun_by_its_plural_category(italian):
+    assert await expand_units("1 km, 3 km, 7 km", "*", Language.IT) == (
+        "1 chilometro, 3 chilometri pochi, 7 chilometri"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_unit_a_language_doesnt_name_is_left_unchanged(italian):
+    assert await expand_units("5 kg, 25°C", "*", Language.IT) == "5 kg, 25°C"
+
+
+@pytest.mark.asyncio
+async def test_a_category_a_language_doesnt_write_is_left_unchanged(italian):
+    assert await expand_currency("Costa $5", "*", Language.IT) == "Costa $5"
+
+
+@pytest.mark.asyncio
+async def test_a_language_may_rewrite_a_category_with_its_own_code(italian):
+    assert await expand_percentages()("Il 5%%", "*", Language.IT) == "Il 5 per mille"
+
+
+@pytest.mark.asyncio
+async def test_an_unregistered_language_is_no_longer_written():
+    register_language(_Italian)
+    unregister_language(_Italian)
+
+    assert await expand_percentages()("Il 50%", "*", Language.IT) == "Il 50%"
