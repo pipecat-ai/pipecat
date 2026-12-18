@@ -22,8 +22,8 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
@@ -86,11 +86,11 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fired, [("on_seed_session",)])
         self.assertIs(self.context_sync.recorded_context, context)
 
-    async def test_a_pre_seed_context_leaves_the_session_for_the_first_context_to_seed(self):
+    async def test_an_attached_context_leaves_the_session_for_the_first_context_to_seed(self):
         context = LLMContext()
 
         await self.context_sync.handle_frame(
-            LLMContextRealtimePreSeedFrame(context=context), FrameDirection.DOWNSTREAM
+            LLMContextRealtimeAttachFrame(context=context), FrameDirection.DOWNSTREAM
         )
 
         self.assertEqual(self.fired, [])
@@ -319,9 +319,9 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
             LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
         )
 
-    async def _pre_seed(self):
+    async def _attach_context(self):
         await self.context_sync.handle_frame(
-            LLMContextRealtimePreSeedFrame(context=self.context),
+            LLMContextRealtimeAttachFrame(context=self.context),
             FrameDirection.DOWNSTREAM,
         )
 
@@ -383,10 +383,10 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(transform.realtime_patch)
         self.assertTrue(update.interruptible)
 
-    async def test_an_update_before_the_session_is_seeded_is_worked_out_from_the_pre_seed_context(
+    async def test_an_update_before_the_session_is_seeded_is_worked_out_from_the_attached_context(
         self,
     ):
-        await self._pre_seed()
+        await self._attach_context()
         fresh = _message("Start over.")
         note = _message("The order has shipped.", role="developer")
 
@@ -400,7 +400,7 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.get_messages(), [fresh, note])
 
     async def test_a_session_is_seeded_from_the_context_plus_the_edits_before_it(self):
-        await self._pre_seed()
+        await self._attach_context()
         fresh = _message("Start over.")
         note = _message("The order has shipped.", role="developer")
         await self._update([fresh])
