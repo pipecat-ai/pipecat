@@ -112,7 +112,9 @@ further keys.
 
 The harness adds events of its own to the stream: ``bot_ended``
 when the bot closes the connection; ``harness_error``, with ``text``, the
-error, when the harness's pipeline reports one; and in a simulation
+error, when the harness's pipeline reports one; ``client_function_result``,
+with ``name``, ``tool_call_id`` and ``result``, when it answers the bot's call to
+one of the scenario's ``client_functions``; and in a simulation
 ``persona_turn``, with ``text``, the words sent to the bot, and ``end_call``,
 with ``text``, ``success`` and ``reason``, when the persona hangs up. A run's
 result keeps them all, in arrival order, as ``events_seen``, apart from
