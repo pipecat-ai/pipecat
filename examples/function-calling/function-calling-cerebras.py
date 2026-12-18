@@ -80,7 +80,6 @@ Start by asking me for my location. Then, use 'get_current_weather' to give me a
         await tts.queue_frame(TTSSpeakFrame("Let me check on that."))
 
     context = LLMContext(tools=[get_current_weather, get_restaurant_recommendation])
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
@@ -124,7 +123,6 @@ Start by asking me for my location. Then, use 'get_current_weather' to give me a
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

@@ -7,14 +7,16 @@
 """Tests for the wire sample rates of the telephony serializers."""
 
 import base64
+import inspect
 import json
 import unittest
 import warnings
 
 import numpy as np
+import pytest
 
 from pipecat.audio import g711
-from pipecat.frames.frames import InterruptionFrame, OutputAudioRawFrame
+from pipecat.frames.frames import InputAudioRawFrame, InterruptionFrame, OutputAudioRawFrame
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.exotel import ExotelFrameSerializer
 from pipecat.serializers.genesys import GenesysAudioHookSerializer
@@ -22,7 +24,6 @@ from pipecat.serializers.plivo import PlivoFrameSerializer
 from pipecat.serializers.telnyx import TelnyxFrameSerializer
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.serializers.vonage import VonageFrameSerializer
-from pipecat.utils import deprecation
 from tests.frame_processor_helpers import frame_processor_setup
 
 # Each serializer, its deprecated wire rate field, and its default wire rate.
@@ -38,7 +39,6 @@ PROVIDERS = [
 
 def deprecations_while(build):
     """What `build` returns, and the deprecation warnings it raised."""
-    deprecation._warned_sites.clear()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         result = build()
@@ -60,43 +60,67 @@ class TestWireRates(unittest.TestCase):
         self.assertIsNone(params.audio_out_sample_rate)
 
 
-class TestDeprecatedRateFields(unittest.TestCase):
-    def test_the_provider_rate_sets_both_wire_rates(self):
-        for cls, field, _ in PROVIDERS:
-            with self.subTest(serializer=cls.__name__):
-                params, messages = deprecations_while(
-                    lambda cls=cls, field=field: cls.InputParams(**{field: 16000})
-                )
+# A deprecation warns once per call site, and conftest.py clears that record
+# before each test, so each case below is a test of its own.
 
-                self.assertEqual(params.audio_in_sample_rate, 16000)
-                self.assertEqual(params.audio_out_sample_rate, 16000)
-                self.assertTrue([m for m in messages if f".InputParams.{field}`" in m])
 
-    def test_a_wire_rate_given_alongside_wins(self):
-        params, _ = deprecations_while(
-            lambda: TwilioFrameSerializer.InputParams(
-                twilio_sample_rate=16000, audio_out_sample_rate=8000
-            )
+@pytest.mark.parametrize(
+    "cls,field",
+    [(cls, field) for cls, field, _ in PROVIDERS],
+    ids=lambda p: getattr(p, "__name__", p),
+)
+def test_the_provider_rate_sets_both_wire_rates(cls, field):
+    params, messages = deprecations_while(lambda: cls.InputParams(**{field: 16000}))
+
+    assert params.audio_in_sample_rate == 16000
+    assert params.audio_out_sample_rate == 16000
+    assert [m for m in messages if f".InputParams.{field}`" in m]
+
+
+def test_a_wire_rate_given_alongside_wins():
+    params, _ = deprecations_while(
+        lambda: TwilioFrameSerializer.InputParams(
+            twilio_sample_rate=16000, audio_out_sample_rate=8000
         )
+    )
 
-        self.assertEqual(params.audio_in_sample_rate, 16000)
-        self.assertEqual(params.audio_out_sample_rate, 8000)
+    assert params.audio_in_sample_rate == 16000
+    assert params.audio_out_sample_rate == 8000
 
-    def test_sample_rate_warns(self):
-        for cls, _, _ in PROVIDERS:
-            with self.subTest(serializer=cls.__name__):
-                _, messages = deprecations_while(lambda cls=cls: cls.InputParams(sample_rate=16000))
 
-                self.assertTrue([m for m in messages if ".InputParams.sample_rate`" in m])
+@pytest.mark.parametrize("cls", [cls for cls, _, _ in PROVIDERS], ids=lambda cls: cls.__name__)
+def test_sample_rate_warns(cls):
+    _, messages = deprecations_while(lambda: cls.InputParams(sample_rate=16000))
 
-    def test_resampler_clear_after_secs_warns(self):
-        for cls in (FrameSerializer, TwilioFrameSerializer):
-            with self.subTest(params=cls.__name__):
-                _, messages = deprecations_while(
-                    lambda cls=cls: cls.InputParams(resampler_clear_after_secs=0.5)
-                )
+    assert [m for m in messages if ".InputParams.sample_rate`" in m]
 
-                self.assertTrue([m for m in messages if "resampler_clear_after_secs" in m])
+
+@pytest.mark.parametrize(
+    "cls", [FrameSerializer, TwilioFrameSerializer], ids=lambda cls: cls.__name__
+)
+def test_resampler_clear_after_secs_warns(cls):
+    _, messages = deprecations_while(lambda: cls.InputParams(resampler_clear_after_secs=0.5))
+
+    assert [m for m in messages if "resampler_clear_after_secs" in m]
+
+
+@pytest.mark.parametrize(
+    "cls,field",
+    [(cls, field) for cls, field, _ in PROVIDERS]
+    + [(cls, "sample_rate") for cls, _, _ in PROVIDERS]
+    + [(FrameSerializer, "resampler_clear_after_secs")],
+    ids=lambda p: getattr(p, "__name__", p),
+)
+def test_warnings_name_the_line_that_sets_the_field(cls, field):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        cls.InputParams(**{field: 16000})
+        lineno = inspect.currentframe().f_lineno - 1
+    warned = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+    assert warned
+    for warning in warned:
+        assert (warning.filename, warning.lineno) == (__file__, lineno)
 
 
 class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
@@ -114,8 +138,7 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         """μ-law bytes sent for `CHUNKS` copies of `frame`: one per 8 kHz sample."""
         total = 0
         for _ in range(self.CHUNKS):
-            message = await self.serializer.serialize(frame)
-            if message:
+            for message in await self.serializer.serialize(frame):
                 total += len(base64.b64decode(json.loads(message)["media"]["payload"]))
         return total
 
@@ -137,14 +160,21 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         payload = base64.b64encode(b"\x7f" * 160).decode()
         message = json.dumps({"event": "media", "media": {"payload": payload}})
 
-        frames = [await self.serializer.deserialize(message) for _ in range(self.CHUNKS)]
-        frames = [frame for frame in frames if frame is not None]
+        frames = [
+            frame
+            for _ in range(self.CHUNKS)
+            for frame in await self.serializer.deserialize(message)
+        ]
 
         self.assertTrue(frames)
         self.assertEqual({frame.sample_rate for frame in frames}, {16000})
         received = sum(len(frame.audio) // 2 for frame in frames)
         self.assertGreater(received, 0.9 * self.CHUNKS * 320)
         self.assertLessEqual(received, self.CHUNKS * 320)
+
+    async def test_input_audio_is_not_sent(self):
+        frame = InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+        self.assertEqual(await self.serializer.serialize(frame), [])
 
     async def test_an_interruption_discards_the_cut_off_audio(self):
         loud = OutputAudioRawFrame(audio=b"\x00\x40" * 480, sample_rate=24000, num_channels=1)
@@ -153,8 +183,9 @@ class TestTwilioWireAudio(unittest.IsolatedAsyncioTestCase):
         await self.serializer.serialize(InterruptionFrame())
 
         silence = OutputAudioRawFrame(audio=b"\x00\x00" * 480, sample_rate=24000, num_channels=1)
-        message = None
-        while not message:
-            message = await self.serializer.serialize(silence)
+        messages = []
+        while not messages:
+            messages = await self.serializer.serialize(silence)
+        [message] = messages
         decoded = g711.ulaw_to_pcm(base64.b64decode(json.loads(message)["media"]["payload"]))
         self.assertLess(np.abs(np.frombuffer(decoded, dtype=np.int16)).max(), 100)

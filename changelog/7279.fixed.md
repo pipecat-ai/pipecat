@@ -1,0 +1,1 @@
+- Fixed `PiperTTSService` emitting a `DeprecationWarning` on import with piper-tts 1.9, which renamed its package from `piper` to `piper_tts`. Pipecat now imports `piper_tts` and requires `piper-tts>=1.9.0`.

@@ -59,7 +59,7 @@ suite:
   - bot: voice/voice-deepgram.py
     scenarios: [scripted/capital_question]
   - bot: voice/voice-deepgram-flux.py
-    scenarios: [scripted/capital_question]
+    scenarios: [scripted/capital_question, scripted/interruption_spoken_text]
   - bot: voice/voice-deepgram-flux-eager.py
     scenarios: [scripted/capital_question, scripted/filter_incomplete_turns]
   - bot: voice/voice-deepgram-flux-manual.py
@@ -205,6 +205,8 @@ suite:
   - bot: realtime/realtime-grok.py
     scenarios: [scripted/weather_function_call_audio]
   - bot: realtime/realtime-inworld.py
+    scenarios: [scripted/weather_function_call_audio]
+  - bot: realtime/realtime-meta-responses-delegation.py
     scenarios: [scripted/weather_function_call_audio]
   - bot: realtime/realtime-openai.py
     scenarios: [scripted/weather_function_call_audio]
@@ -554,6 +556,8 @@ suite:
     scenarios: [scripted/expressive_conversation]
   - bot: expressive-conversation/expressive-conversation-gemini.py
     scenarios: [scripted/expressive_conversation]
+  - bot: expressive-conversation/expressive-conversation-gradium.py
+    scenarios: [scripted/expressive_conversation, scripted/interruption]
   - bot: expressive-conversation/expressive-conversation-inworld.py
     scenarios: [scripted/expressive_conversation]
   - bot: expressive-conversation/expressive-conversation-minimax.py

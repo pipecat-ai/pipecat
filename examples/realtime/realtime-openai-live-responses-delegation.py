@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with Responses delegation.
+"""OpenAI Live (gpt-live-1.1) with Responses delegation.
 
 The live model handles the spoken conversation and hands work that needs tools
 or careful reasoning to an OpenAI-hosted Responses model. The backend's
@@ -172,7 +172,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

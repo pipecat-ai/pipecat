@@ -12,41 +12,17 @@ Source: scripts/cli/imports/import_generator.py
 # Import statements mapping for services and transports
 IMPORTS = {
     # Transports - WebRTC
-    "daily": ["from pipecat.transports.daily.transport import DailyParams"],
-    "livekit": ["from pipecat.transports.livekit.transport import LiveKitParams"],
-    "smallwebrtc": ["from pipecat.transports.base_transport import TransportParams"],
-    "websocket": [
-        "from pipecat.serializers.protobuf import ProtobufFrameSerializer",
-        "from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams",
-    ],
     # Transports - Telephony
     "twilio": [
-        "from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams",
         "import aiohttp",
         "from pydantic import BaseModel",
     ],
-    "twilio_daily_sip_dialin": [
-        "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
-        "from server_utils import AgentRequest",
-        "from twilio.rest import Client",
-    ],
-    "twilio_daily_sip_dialout": [
-        "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
-        "from server_utils import AgentRequest, DialoutSettings",
-        "from typing import Any",
-    ],
-    "daily_pstn_dialin": [
-        "from pipecat.transports.daily.transport import DailyParams",
-        "from pipecat.runner.types import DailyDialinRequest",
-    ],
+    "daily_pstn_dialin": ["from pipecat.runner.types import DailyDialinRequest"],
     "daily_pstn_dialout": [
         "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
         "from server_utils import AgentRequest, DialoutSettings",
         "from typing import Any",
     ],
-    "telnyx": ["from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams"],
-    "plivo": ["from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams"],
-    "exotel": ["from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams"],
     # STT Services
     "assemblyai_stt": ["from pipecat.services.assemblyai.stt import AssemblyAISTTService"],
     "aws_transcribe_stt": ["from pipecat.services.aws.stt import AWSTranscribeSTTService"],
@@ -198,6 +174,7 @@ IMPORTS = {
     "inworld_realtime": [
         "from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService"
     ],
+    "meta_realtime": ["from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService"],
     "xai_realtime": [
         "from pipecat.services.xai.realtime.events import SessionProperties",
         "from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService",
@@ -208,6 +185,9 @@ IMPORTS = {
     ],
     "openai_live_realtime": ["from pipecat.services.openai.live.llm import OpenAILiveLLMService"],
     "rime_realtime": ["from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService"],
+    "soniox_omnio_realtime": [
+        "from pipecat.services.soniox.omnio.llm import SonioxOmnioLLMService"
+    ],
     "zoom_ai_realtime": [
         "from pipecat.services.zoom_ai.realtime.llm import ZoomAIRealtimeLLMService"
     ],
@@ -255,7 +235,6 @@ FEATURE_IMPORTS = {
     "llm_run_frame": ["from pipecat.frames.frames import LLMRunFrame"],
     "observability": ["from pipecat_whisker import WhiskerObserver"],
     "create_transport": ["from pipecat.runner.utils import create_transport"],
-    "eval": ["from pipecat.evals.transport import EvalTransportParams"],
     "video_in_sources": ["from pipecat.transports.base_transport import VideoInSourceParams"],
 }
 

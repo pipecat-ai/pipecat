@@ -71,7 +71,6 @@ Just respond with short sentences when you are carrying out tool calls.
         messages=[{"role": "user", "content": "Please introduce yourself."}],
         tools=await mcp.tools(),
     )
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
@@ -112,7 +111,6 @@ Just respond with short sentences when you are carrying out tool calls.
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

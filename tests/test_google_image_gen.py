@@ -7,7 +7,7 @@
 """Tests for GoogleImageGenService response handling."""
 
 import io
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from google.genai import types
@@ -33,13 +33,15 @@ def _image_part(mode: str = "RGB") -> types.Part:
     return types.Part(inline_data=types.Blob(data=_png_bytes(mode), mime_type="image/png"))
 
 
-def _service(responses: list[types.GenerateContentResponse], **settings) -> GoogleImageGenService:
-    service = GoogleImageGenService(
-        api_key="test-key", settings=GoogleImageGenService.Settings(**settings)
-    )
-    service._client = MagicMock()
-    service._client.aio.models.generate_content = AsyncMock(side_effect=responses)
-    return service
+def _service(responses: list, **settings) -> tuple[GoogleImageGenService, AsyncMock]:
+    """A service whose client answers with `responses`; returns it and the request mock."""
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(side_effect=responses)
+    with patch("google.genai.Client", return_value=client):
+        service = GoogleImageGenService(
+            api_key="test-key", settings=GoogleImageGenService.Settings(**settings)
+        )
+    return service, client.aio.models.generate_content
 
 
 async def _frames(service: GoogleImageGenService) -> list:
@@ -49,7 +51,7 @@ async def _frames(service: GoogleImageGenService) -> list:
 @pytest.mark.asyncio
 async def test_emits_inline_image():
     """The image part of a Gemini response becomes an RGB image frame."""
-    service = _service([_response([types.Part(text="Here you go."), _image_part()])])
+    service, _ = _service([_response([types.Part(text="Here you go."), _image_part()])])
 
     frames = await _frames(service)
 
@@ -65,7 +67,7 @@ async def test_emits_inline_image():
 @pytest.mark.asyncio
 async def test_converts_alpha_images_to_rgb():
     """Images with an alpha channel are emitted as RGB."""
-    service = _service([_response([_image_part("RGBA")])])
+    service, _ = _service([_response([_image_part("RGBA")])])
 
     frames = await _frames(service)
 
@@ -76,12 +78,11 @@ async def test_converts_alpha_images_to_rgb():
 @pytest.mark.asyncio
 async def test_requests_one_image_per_call():
     """number_of_images makes that many requests, each asking for an image."""
-    service = _service([_response([_image_part()]) for _ in range(3)], number_of_images=3)
+    service, generate = _service([_response([_image_part()]) for _ in range(3)], number_of_images=3)
 
     frames = await _frames(service)
 
     assert len(frames) == 3
-    generate = service._client.aio.models.generate_content
     assert generate.call_count == 3
     kwargs = generate.call_args.kwargs
     assert kwargs["model"] == "gemini-3.1-flash-image"
@@ -94,18 +95,18 @@ async def test_requests_one_image_per_call():
 @pytest.mark.asyncio
 async def test_sends_image_size():
     """image_size reaches the request's image config."""
-    service = _service([_response([_image_part()])], image_size="2K")
+    service, generate = _service([_response([_image_part()])], image_size="2K")
 
     await _frames(service)
 
-    kwargs = service._client.aio.models.generate_content.call_args.kwargs
+    kwargs = generate.call_args.kwargs
     assert kwargs["config"].image_config.image_size == "2K"
 
 
 @pytest.mark.asyncio
 async def test_reports_error_when_response_has_no_image():
     """A response without an image part, such as a safety block, yields an error."""
-    service = _service([_response([types.Part(text="I can't draw that.")])])
+    service, _ = _service([_response([types.Part(text="I can't draw that.")])])
 
     frames = await _frames(service)
 
@@ -116,7 +117,7 @@ async def test_reports_error_when_response_has_no_image():
 @pytest.mark.asyncio
 async def test_reports_api_errors():
     """An exception from the API is reported as an error frame."""
-    service = _service([RuntimeError("boom")])
+    service, _ = _service([RuntimeError("boom")])
 
     frames = await _frames(service)
 

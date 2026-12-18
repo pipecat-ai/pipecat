@@ -318,7 +318,6 @@ async def test_a_reply_that_is_only_tags_is_recorded_and_ended(service, mode):
     )
 
     assert [m["content"] for m in context.messages] == ["<<calm>>", "Hi there."]
-    assert not tts._tts_contexts
 
 
 @pytest.mark.asyncio

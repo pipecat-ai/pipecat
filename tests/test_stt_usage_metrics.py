@@ -7,14 +7,16 @@
 """Tests for STT usage metrics accounting and emission."""
 
 from collections.abc import AsyncGenerator
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from websockets.protocol import State
 
 from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     MetricsFrame,
+    StartFrame,
     STTMetadataFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
@@ -25,7 +27,7 @@ from pipecat.processors.metrics.frame_processor_metrics import FrameProcessorMet
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import STTService, WebsocketSTTService
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -46,17 +48,43 @@ class FakeSTTService(STTService):
         yield None
 
 
+class BillingSTTService(FakeSTTService):
+    """STT service that reports usage, twice, on its second audio frame."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.audio_frames = 0
+
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
+        self.audio_frames += 1
+        if self.audio_frames == 2:
+            await self.emit_stt_usage_metrics()
+            await self.emit_stt_usage_metrics()
+        yield None
+
+
 class FakeWebsocketSTTService(WebsocketSTTService):
     """Websocket STT service using the default silence keepalive."""
 
+    def __init__(self, **kwargs):
+        super().__init__(keepalive_timeout=0.01, keepalive_interval=0.01, **kwargs)
+
     def can_generate_metrics(self) -> bool:
         return True
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        await self._connect()
+
+    async def _connect(self):
+        await super()._connect()
+        await self._connect_websocket()
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         yield None
 
     async def _connect_websocket(self):
-        pass
+        self._websocket = MagicMock(state=State.OPEN, send=AsyncMock(), close=AsyncMock())
 
     async def _disconnect_websocket(self):
         pass
@@ -72,12 +100,14 @@ def _audio_frame(seconds: float) -> InputAudioRawFrame:
     )
 
 
-def _make_service(cls=FakeSTTService, *, usage_enabled=True):
-    """Create a service ready for direct-call tests (no StartFrame)."""
-    service = cls(sample_rate=SAMPLE_RATE)
-    service._sample_rate = SAMPLE_RATE
-    service._setup = frame_processor_setup(TaskManager(), enable_usage_metrics=usage_enabled)
-    return service
+def _usage_seconds(frames) -> list[float]:
+    return [
+        data.value.audio_seconds
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, STTUsageMetricsData)
+    ]
 
 
 @pytest.mark.asyncio
@@ -97,34 +127,30 @@ async def test_collector_returns_stt_usage_metrics_frame():
 
 @pytest.mark.asyncio
 async def test_emit_reports_accumulated_audio_and_resets():
-    service = _make_service()
-    pushed = []
-    service.push_frame = AsyncMock(side_effect=lambda f, *args: pushed.append(f))
+    service = BillingSTTService(sample_rate=SAMPLE_RATE)
 
-    service._record_stt_audio_usage(b"\x00" * (SAMPLE_RATE * 2))  # 1s
-    service._record_stt_audio_usage(b"\x00" * SAMPLE_RATE)  # 0.5s
-    await service.emit_stt_usage_metrics()
+    received_down, _ = await run_test(
+        service,
+        frames_to_send=[_audio_frame(1.0), _audio_frame(0.5)],
+        pipeline_params=PipelineParams(enable_metrics=False, enable_usage_metrics=True),
+    )
 
-    assert len(pushed) == 1
-    usage = pushed[0].data[0].value
-    assert usage.audio_seconds == pytest.approx(1.5)
-
-    # Pending was consumed: a second emit with no new audio is a no-op.
-    await service.emit_stt_usage_metrics()
-    assert len(pushed) == 1
+    # Pending was consumed: the second emit, and the flush at stop, have no
+    # new audio to report.
+    assert _usage_seconds(received_down) == [pytest.approx(1.5)]
 
 
 @pytest.mark.asyncio
-async def test_emit_gated_off_pushes_nothing_but_resets_pending():
-    service = _make_service(usage_enabled=False)
-    pushed = []
-    service.push_frame = AsyncMock(side_effect=lambda f, *args: pushed.append(f))
+async def test_emit_gated_off_pushes_nothing():
+    service = BillingSTTService(sample_rate=SAMPLE_RATE)
 
-    service._record_stt_audio_usage(b"\x00" * (SAMPLE_RATE * 2))
-    await service.emit_stt_usage_metrics()
+    received_down, _ = await run_test(
+        service,
+        frames_to_send=[_audio_frame(1.0), _audio_frame(0.5)],
+        pipeline_params=PipelineParams(enable_metrics=False, enable_usage_metrics=False),
+    )
 
-    assert pushed == []
-    assert service._stt_usage_pending_seconds == 0.0
+    assert _usage_seconds(received_down) == []
 
 
 @pytest.mark.asyncio
@@ -162,87 +188,109 @@ async def test_usage_metrics_disabled_by_default():
 
 @pytest.mark.asyncio
 async def test_default_keepalive_silence_counts_toward_usage():
-    service = _make_service(FakeWebsocketSTTService)
-    service._websocket = AsyncMock()
+    service = FakeWebsocketSTTService(sample_rate=SAMPLE_RATE)
 
-    silence = b"\x00" * SAMPLE_RATE  # 0.5s at 16kHz mono 16-bit
-    await service._send_keepalive(silence)
+    received_down, _ = await run_test(
+        service,
+        frames_to_send=[SleepFrame(sleep=0.2)],
+        pipeline_params=PipelineParams(enable_metrics=False, enable_usage_metrics=True),
+    )
 
-    assert service._stt_usage_pending_seconds == pytest.approx(0.5)
+    # No audio was sent, so all usage is keepalive silence, 100 ms at a time.
+    (seconds,) = _usage_seconds(received_down)
+    assert seconds > 0
+    assert seconds / 0.1 == pytest.approx(round(seconds / 0.1))
 
 
 try:
-    import opentelemetry  # noqa: F401
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     HAS_OPENTELEMETRY = True
 except ImportError:
     HAS_OPENTELEMETRY = False
 
 
-class _FakeSpan:
-    def __init__(self):
-        self.attributes = {}
-        self.ended = False
-
-    def set_attribute(self, key, value):
-        self.attributes[key] = value
-
-    def end(self, end_time=None):
-        self.ended = True
-
-
-@pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not installed")
-def test_add_stt_usage_to_span_sets_attributes():
-    from pipecat.utils.tracing.service_decorators import _add_stt_usage_to_span
-
-    span = _FakeSpan()
-    _add_stt_usage_to_span(span, STTUsage(audio_seconds=1.5))
-    assert span.attributes == {"metrics.audio_seconds": 1.5}
+@pytest.fixture
+def span_exporter():
+    """Export the spans the services finish to memory."""
+    exporter = InMemorySpanExporter()
+    processor = SimpleSpanProcessor(exporter)
+    existing = trace.get_tracer_provider()
+    if isinstance(existing, TracerProvider):
+        existing.add_span_processor(processor)
+    else:
+        provider = TracerProvider()
+        provider.add_span_processor(processor)
+        trace.set_tracer_provider(provider)
+    yield exporter
+    processor.shutdown()
 
 
-@pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not installed")
-@pytest.mark.asyncio
-async def test_traced_stt_accumulates_pending_usage_for_span():
-    # SonioxSTTService is decorated with @traced_stt, so its
-    # start_stt_usage_metrics is wrapped to accumulate usage into the STT
-    # span state (attached to the span when it closes).
-    from pipecat.services.soniox.stt import SonioxSTTService
-
-    service = SonioxSTTService(api_key="test-key")
-    service._tracing_enabled = True
-
-    await service.start_stt_usage_metrics(STTUsage(audio_seconds=1.0))
-    await service.start_stt_usage_metrics(STTUsage(audio_seconds=0.5))
-
-    pending = service._stt_span_state["pending_usage"]
-    assert pending.audio_seconds == pytest.approx(1.5)
-
-
-@pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not installed")
-@pytest.mark.asyncio
-async def test_traced_stt_closes_the_span_on_a_finalization_without_text(monkeypatch):
-    """The text opened the span; its finalization arrives later, as a frame of its own."""
-    from pipecat.services.deepgram.stt import DeepgramSTTService
+@pytest.fixture
+def no_push(monkeypatch):
+    """Push frames nowhere, so a service is driven by direct calls."""
 
     async def fake_push_frame(self, frame, direction=None):
         pass
 
     monkeypatch.setattr(AIService, "push_frame", fake_push_frame)
 
-    service = DeepgramSTTService(api_key="test-key")
-    service._tracing_enabled = True
+
+async def _traced(service: STTService) -> STTService:
+    await service.setup(
+        frame_processor_setup(TaskManager(), enable_tracing=True, enable_usage_metrics=True)
+    )
+    return service
+
+
+def _stt_spans(exporter) -> list:
+    return [span for span in exporter.get_finished_spans() if span.name == "stt"]
+
+
+@pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not installed")
+@pytest.mark.asyncio
+async def test_traced_stt_adds_accumulated_usage_to_the_span(span_exporter, no_push):
+    # SonioxSTTService is decorated with @traced_stt, so its
+    # start_stt_usage_metrics is wrapped to accumulate usage into the STT
+    # span, where it is attached when the span closes.
+    from pipecat.services.soniox.stt import SonioxSTTService
+
+    service = await _traced(SonioxSTTService(api_key="test-key"))
+
     await service.start_stt_usage_metrics(STTUsage(audio_seconds=1.0))
-    span = _FakeSpan()
-    state = service._stt_span_state
-    state["span"] = span
+    await service.start_stt_usage_metrics(STTUsage(audio_seconds=0.5))
+    await service.push_frame(
+        TranscriptionFrame(text="Hi.", user_id="", timestamp="now", finalized=True)
+    )
+
+    (span,) = _stt_spans(span_exporter)
+    assert span.attributes["metrics.audio_seconds"] == pytest.approx(1.5)
+
+
+@pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not installed")
+@pytest.mark.asyncio
+async def test_traced_stt_closes_the_span_on_a_finalization_without_text(span_exporter, no_push):
+    """The text opened the span; its finalization arrives later, as a frame of its own."""
+    from pipecat.services.deepgram.stt import DeepgramSTTService
+
+    service = await _traced(DeepgramSTTService(api_key="test-key"))
+    await service.start_stt_usage_metrics(STTUsage(audio_seconds=1.0))
 
     await service.push_frame(TranscriptionFrame(text="Hi.", user_id="", timestamp="now"))
-    assert not span.ended
+    assert _stt_spans(span_exporter) == []
 
     await service.push_frame(TranscriptionFinalizedFrame())
 
-    assert span.ended
+    (span,) = _stt_spans(span_exporter)
     assert span.attributes["is_final"] is True
     assert span.attributes["transcript"] == "Hi."
     assert span.attributes["metrics.audio_seconds"] == 1.0
-    assert state["span"] is None
+
+    # The span is closed, so the next transcript opens a span of its own.
+    await service.push_frame(
+        TranscriptionFrame(text="Bye.", user_id="", timestamp="now", finalized=True)
+    )
+    assert [span.attributes["transcript"] for span in _stt_spans(span_exporter)] == ["Hi.", "Bye."]

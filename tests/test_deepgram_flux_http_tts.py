@@ -137,7 +137,7 @@ async def test_flux_http_tts_settings_update_applies_to_the_next_request(aiohttp
             base_url=str(client.make_url("")).rstrip("/"),
             sample_rate=24000,
         )
-        assert tts_service._settings.model == "flux-heather-en"
+        assert tts_service.settings.model == "flux-heather-en"
 
         await run_test(
             tts_service,
@@ -157,7 +157,7 @@ async def test_flux_http_tts_settings_update_applies_to_the_next_request(aiohttp
     assert "speed" not in captured[0]["query"]
     assert captured[1]["query"]["speed"] == "0.9"
     # Deepgram's `model` parameter is the voice, so metrics report the new voice.
-    assert tts_service._settings.model == "flux-anjali-hi"
+    assert tts_service.settings.model == "flux-anjali-hi"
 
 
 @pytest.mark.asyncio

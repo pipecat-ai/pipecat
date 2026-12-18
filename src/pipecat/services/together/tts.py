@@ -107,8 +107,8 @@ class TogetherTTSService(WebsocketTTSService):
         tts = TogetherTTSService(
             api_key="your-api-key",
             settings=TogetherTTSService.Settings(
-                voice="tara",
-                model="canopylabs/orpheus-3b-0.1-ft",
+                voice="ryan",
+                model="Qwen/Qwen3-TTS-12Hz-1.7B",
             ),
         )
     """

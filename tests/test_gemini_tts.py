@@ -18,6 +18,7 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.google.tts import GeminiTTSService
@@ -96,8 +97,7 @@ async def test_genai_backend_success(mock_genai_client_class):
         ),
     )
 
-    assert tts._use_genai
-    assert tts._api_key == "test-api-key"
+    assert mock_genai_client_class.call_args.kwargs["api_key"] == "test-api-key"
 
     # Run test pipeline
     frames_to_send = [
@@ -123,9 +123,12 @@ async def test_genai_backend_success(mock_genai_client_class):
         assert a_frame.sample_rate == 24000
 
 
+@patch("google.genai.Client")
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
 @patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")
-def test_env_var_does_not_select_genai_backend(mock_gcp_client_class, mock_from_info):
+def test_env_var_does_not_select_genai_backend(
+    mock_gcp_client_class, mock_from_info, mock_genai_client_class
+):
     """GOOGLE_API_KEY in the env must not flip a credentialed service onto GenAI.
 
     The env var is commonly set for other Google services (e.g. the LLM), so it
@@ -134,49 +137,50 @@ def test_env_var_does_not_select_genai_backend(mock_gcp_client_class, mock_from_
     mock_from_info.return_value = MagicMock()
 
     with patch.dict(os.environ, {"GOOGLE_API_KEY": "env-key"}):
-        tts = GeminiTTSService(credentials='{"type": "service_account"}')
+        GeminiTTSService(credentials='{"type": "service_account"}')
 
-    assert not tts._use_genai
-    # The key is only resolved for the GenAI backend; on GCP it stays unset.
-    assert tts._api_key is None
+    mock_gcp_client_class.assert_called_once()
+    mock_genai_client_class.assert_not_called()
 
 
 @patch("google.genai.Client")
 def test_use_genai_true_resolves_env_api_key(mock_genai_client_class):
     """``use_genai=True`` selects GenAI and resolves the key from the env."""
     with patch.dict(os.environ, {"GOOGLE_API_KEY": "env-key"}):
-        tts = GeminiTTSService(use_genai=True)
+        GeminiTTSService(use_genai=True)
 
-    assert tts._use_genai
-    assert tts._api_key == "env-key"
+    assert mock_genai_client_class.call_args.kwargs["api_key"] == "env-key"
 
 
+@patch("google.genai.Client")
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
 @patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")
-def test_use_genai_false_overrides_api_key(mock_gcp_client_class, mock_from_info):
+def test_use_genai_false_overrides_api_key(
+    mock_gcp_client_class, mock_from_info, mock_genai_client_class
+):
     """An explicit ``use_genai=False`` wins even when an ``api_key`` is passed."""
     mock_from_info.return_value = MagicMock()
 
-    tts = GeminiTTSService(
+    GeminiTTSService(
         use_genai=False,
         api_key="explicit-key",
         credentials='{"type": "service_account"}',
     )
 
-    assert not tts._use_genai
-    assert tts._api_key is None
+    mock_gcp_client_class.assert_called_once()
+    mock_genai_client_class.assert_not_called()
 
 
 @pytest.mark.asyncio
 @patch("google.genai.Client")
-async def test_close_client_closes_genai_session(mock_genai_client_class):
-    """The GenAI client's async session is closed; the GCP path is a no-op."""
+async def test_stop_closes_genai_session(mock_genai_client_class):
+    """The GenAI client's async session is closed when the service stops."""
     mock_client = MagicMock()
     mock_client.aio.aclose = AsyncMock()
     mock_genai_client_class.return_value = mock_client
 
     tts = GeminiTTSService(api_key="test-api-key")
-    await tts._close_client()
+    await run_test(tts, frames_to_send=[])
 
     mock_client.aio.aclose.assert_awaited_once()
 
@@ -247,7 +251,12 @@ async def test_update_settings_warns_for_unsupported_genai_prompt(
     )
     mock_logger.reset_mock()
 
-    await tts._update_settings(GeminiTTSService.Settings(prompt="Now use a style"))
+    await run_test(
+        tts,
+        frames_to_send=[
+            TTSUpdateSettingsFrame(delta=GeminiTTSService.Settings(prompt="Now use a style"))
+        ],
+    )
 
     warnings = " ".join(str(call.args[0]) for call in mock_logger.warning.call_args_list)
     assert "Prompt" in warnings
@@ -266,7 +275,12 @@ async def test_update_settings_no_prompt_warning_on_genai_38(mock_logger, mock_g
     )
     mock_logger.reset_mock()
 
-    await tts._update_settings(GeminiTTSService.Settings(prompt="Now use a style"))
+    await run_test(
+        tts,
+        frames_to_send=[
+            TTSUpdateSettingsFrame(delta=GeminiTTSService.Settings(prompt="Now use a style"))
+        ],
+    )
 
     warnings = " ".join(str(call.args[0]) for call in mock_logger.warning.call_args_list)
     assert "Prompt" not in warnings
@@ -279,7 +293,7 @@ def test_default_model_on_genai_backend(mock_genai_client_class):
 
     tts = GeminiTTSService(api_key="test-api-key")
 
-    assert tts._settings.model == "gemini-3.8-flash-lite-tts"
+    assert tts.settings.model == "gemini-3.8-flash-lite-tts"
 
 
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
@@ -290,7 +304,7 @@ def test_default_model_on_gcp_backend(mock_gcp_client_class, mock_from_info):
 
     tts = GeminiTTSService(credentials='{"type": "service_account"}')
 
-    assert tts._settings.model == "gemini-3.1-flash-tts-preview"
+    assert tts.settings.model == "gemini-3.1-flash-tts-preview"
 
 
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
@@ -345,8 +359,6 @@ async def test_gcp_backend_success(mock_gcp_client_class, mock_from_info):
         ),
     )
 
-    assert not tts._use_genai
-
     # Run test pipeline
     frames_to_send = [
         TTSSpeakFrame(text="Hello world."),
@@ -367,6 +379,7 @@ async def test_gcp_backend_success(mock_gcp_client_class, mock_from_info):
 
     audio_frames = [f for f in down_frames if isinstance(f, TTSAudioRawFrame)]
     assert len(audio_frames) >= 1
+    mock_streaming_synthesize.assert_awaited_once()
 
 
 @requires_speech_metadata

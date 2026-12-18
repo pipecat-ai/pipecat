@@ -80,7 +80,7 @@ All data flows as **Frame** objects through a pipeline of **FrameProcessors**:
 
 - **Services** (`src/pipecat/services/`): 60+ AI provider integrations (STT, TTS, LLM, etc.). Extend base classes: `AIService`, `LLMService`, `STTService`, `TTSService`, `VisionService`.
 
-- **Serializers** (`src/pipecat/serializers/`): Convert frames to/from wire formats for WebSocket transports. `FrameSerializer` base class defines `serialize()` and `deserialize()`. Telephony serializers (Twilio, Plivo, Vonage, Telnyx, Exotel, Genesys) handle provider-specific protocols and audio encoding (e.g., μ-law).
+- **Serializers** (`src/pipecat/serializers/`): Convert frames to/from wire formats for WebSocket transports. `FrameSerializer` base class defines `serialize()` and `deserialize()`. Telephony serializers (Twilio, Plivo, Vonage, Telnyx, Exotel, Genesys, Amazon Connect) handle provider-specific protocols and audio encoding (e.g., μ-law).
 
 - **RTVI** (`src/pipecat/processors/frameworks/rtvi/`): Real-Time Voice Interface protocol bridging clients and the pipeline. `RTVIProcessor` handles incoming client messages (text input, audio, DTMF keypresses, function call results). `RTVIObserver` converts pipeline frames to outgoing messages: user/bot speaking events, transcriptions, LLM/TTS lifecycle, function calls, metrics, and audio levels. The protocol's specification lives in `rtvi/spec/`: a change to what the server sends or accepts goes in `MESSAGES` there too, and a released version's wire format never changes — see `rtvi/spec/README.md`.
 
@@ -213,6 +213,8 @@ This applies to everything that documents the code — comments, docstrings, com
 
 ## Service Implementation
 
+Before writing a new service, plan it with the `pipecat-architecture` skill (`.claude/skills/pipecat-architecture/SKILL.md`, `new <what to build>`): it picks the base class, lists what the base already handles so the service doesn't rebuild it or keep its own copy of that state, and names the sibling services to follow.
+
 When adding a new service:
 
 1. Extend the appropriate base class (`STTService`, `TTSService`, `LLMService`, etc.)
@@ -237,6 +239,10 @@ A TTS service performs expressive conversation's tags through an expression adap
 ## Testing
 
 **Unit tests.** Test utilities live in `src/pipecat/tests/utils.py`. Use `run_test()` to send frames through a pipeline and assert expected output frames in each direction. Use `SleepFrame(sleep=N)` to add delays between frames.
+
+**Tests use the public API.** A test that reads private state or patches private methods checks how the code works rather than what it does, and breaks when the internals change. So a test reads and sets state only through public classes, methods, events and frames: no `obj._x`, no private import from `pipecat`, no patching a private method or attribute. A test's own subclass may still use its base class's protected members through `self`. Don't make something public only so a test can reach it; test the behavior it produces instead. `scripts/check-test-private-access.py` enforces this (pre-commit and CI) against `scripts/test-private-access-baseline.txt`, the accesses that predate the rule, which can only shrink: after removing some, run the script with `--update`.
+
+To test code that talks to something outside (an SDK client, a WebSocket, an HTTP session), fake that thing and put the fake in at the public name the module imports, such as `pipecat.transports.daily.transport.CallClient`, or pass it to the constructor. The fake records what it is asked to do and fires the outside's events the way the real one does, from another thread if the real one does. Run the code in a pipeline, with `run_test()` or a `PipelineWorker`, and drive it with frames, public methods and the fake's events. Then check the frames it pushes, the events it emits (`add_event_handler`) and what the fake received. For timing, patch the module's `time` or `asyncio` with a fake clock rather than a private constant, and wait for a condition rather than a fixed sleep. To check that something did not happen, let the pipeline drain first (`flush_pipeline()`).
 
 **Behavioral evals.** `pipecat.evals` (`src/pipecat/evals/`) drives a *real bot* end-to-end and checks its behavior — use it to confirm a feature works (interruptions, function calls, vision, multi-turn, transcription, DTMF) rather than only checking frame plumbing. A **scenario** is one such check: a conversation to hold with the bot and how to decide whether the bot behaved properly. A YAML file lists one or more under `scenarios:`, each with a `name:`, and any scenario key at the file's top level is the default for all of them (a scenario that sets the same key replaces it whole). Each runs on its own, against its own bot, named `<file>/<scenario>`. The harness connects to the bot's **eval transport** as an RTVI client, plays the user's side (synthesizing audio in audio mode), and judges the bot's side.
 
