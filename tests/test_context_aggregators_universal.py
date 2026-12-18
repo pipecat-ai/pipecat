@@ -4267,6 +4267,34 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
         self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello."}])
 
+    async def test_an_edit_on_its_way_to_the_assistant_aggregator_survives_an_interruption(self):
+        """An edit waiting in a processor's queue, as behind the bot's speech, isn't dropped."""
+        fresh = {"role": "developer", "content": "Start over."}
+        for edit in (
+            LLMMessagesAppendFrame(messages=[fresh]),
+            LLMMessagesUpdateFrame(messages=[fresh]),
+            LLMMessagesTransformFrame(transform=lambda messages: [fresh]),
+        ):
+            with self.subTest(edit=type(edit).__name__):
+                context, pair = self._build_pair(realtime_service_mode=True)
+                busy = _ParkingProcessor()
+
+                await run_test(
+                    Pipeline([pair.user(), busy, pair.assistant()]),
+                    frames_to_send=[
+                        _ParkFrame(),
+                        WaitUntilFrame(condition=busy.parked.is_set),
+                        edit,
+                        WaitUntilFrame(
+                            condition=functools.partial(busy.has_queued_frame, type(edit))
+                        ),
+                        InterruptionFrame(),
+                        SleepFrame(),
+                    ],
+                )
+
+                self.assertEqual(context.get_messages(), [fresh])
+
     async def test_the_assistant_applies_the_patch_a_frame_carries(self):
         """The patch keeps a reply the context gained after the service handled the update."""
         context, pair = self._build_pair(realtime_service_mode=True)
@@ -4634,6 +4662,21 @@ if __name__ == "__main__":
 @dataclass
 class _ParkFrame(DataFrame):
     """Parks a `_ParkableAssistantAggregator` when it is processed."""
+
+
+class _ParkingProcessor(FrameProcessor):
+    """Stops at a `_ParkFrame` until an interruption, so frames sent meanwhile wait in its queue."""
+
+    def __init__(self):
+        super().__init__()
+        self.parked = asyncio.Event()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, _ParkFrame):
+            self.parked.set()
+            await asyncio.Event().wait()
+        await self.push_frame(frame, direction)
 
 
 class _ParkableAssistantAggregator(LLMAssistantAggregator):
