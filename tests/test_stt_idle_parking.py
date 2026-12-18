@@ -103,6 +103,7 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         disconnect_secs: float = 0.0,
         send_secs: float = 0.0,
         failed_connects: int = 0,
+        finalize_error: Exception | None = None,
         parkable: bool = True,
         **kwargs,
     ):
@@ -113,6 +114,7 @@ class _FakeWebsocketSTT(WebsocketSTTService):
         self.disconnect_secs = disconnect_secs
         self.send_secs = send_secs
         self.failed_connects = failed_connects
+        self.finalize_error = finalize_error
         self.parkable = parkable
         # The connection made at pipeline start, already open.
         self.connection = 0
@@ -187,6 +189,8 @@ class _FakeWebsocketSTT(WebsocketSTTService):
             await self._finalize_held_speech()
 
     async def _finalize_held_speech(self):
+        if self.finalize_error:
+            raise self.finalize_error
         self._record(FINALIZE)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
@@ -562,6 +566,53 @@ async def test_failed_open_keeps_all_the_speech_for_the_retry():
     _assert_no_errors(stt, up_frames)
     assert stt.connect_calls == 2
     assert _sent_after_wake(stt) == [frame.audio for frame in speech]
+
+
+@pytest.mark.asyncio
+async def test_end_frame_waits_for_audio_that_is_being_sent():
+    stt = _FakeWebsocketSTT(send_secs=0.1, idle_parking=_params(listening_secs=5.0))
+
+    _, up_frames = await _run(stt, [_audio(1)])  # still being sent at the EndFrame
+
+    _assert_no_errors(stt, up_frames)
+    assert stt.sent == [(0, _pcm_chunk(1))]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_is_not_held_off_by_audio_that_keeps_arriving():
+    stt = _FakeWebsocketSTT(send_secs=0.05, idle_parking=_params(idle_secs=5.0, listening_secs=5.0))
+    audio = [_audio(tag) for tag in range(1, 16)]
+    steady = [frame for chunk in audio for frame in (chunk, SleepFrame(0.02))]
+
+    _, up_frames = await _run(
+        stt,
+        [
+            STTUpdateSettingsFrame(delta=STTSettings(language="es")),
+            *steady,  # arrives faster than it is sent
+            _Checkpoint(),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert any(connection == 1 for connection, _ in stt.checkpoints[0])
+    assert [data for _, data in stt.sent] == [frame.audio for frame in audio]
+
+
+@pytest.mark.asyncio
+async def test_failed_queued_finalize_is_reported_upstream():
+    stt = _FakeWebsocketSTT(
+        finalize_error=RuntimeError("finalize failed"),
+        idle_parking=_params(listening_secs=5.0),
+    )
+
+    _, up_frames = await _run(
+        stt, [VADUserStartedSpeakingFrame(), _audio(1), VADUserStoppedSpeakingFrame()]
+    )
+
+    errors = [f for f in up_frames if isinstance(f, ErrorFrame)]
+    assert len(errors) == 1
+    assert "finalize failed" in errors[0].error
+    assert stt.sent == [(0, _pcm_chunk(1))]
 
 
 @pytest.mark.asyncio

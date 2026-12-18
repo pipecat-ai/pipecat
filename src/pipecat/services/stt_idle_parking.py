@@ -102,6 +102,8 @@ class _ParkableService(Protocol):
 
     async def _restart_audio_stream(self): ...
 
+    async def push_error(self, error_msg: str, exception: Exception | None = None): ...
+
     def create_task(self, coroutine, name: str | None = None) -> asyncio.Task: ...
 
     async def cancel_task(self, task: asyncio.Task, timeout: float | None = None): ...
@@ -249,6 +251,7 @@ class _IdleParkingSupervisor:
         self._retry_at = 0.0
         self._retry_secs = _FIRST_RETRY_SECS
         self._changed = asyncio.Event()
+        # Set while nothing queued is waiting to be sent or being sent.
         self._sent = asyncio.Event()
         self._sent.set()
         self._task: asyncio.Task | None = None
@@ -265,6 +268,7 @@ class _IdleParkingSupervisor:
             await self._service.cancel_task(self._task)
             self._task = None
         self._queue.clear()
+        self._sent.set()
 
     async def drain(self):
         """Wait, briefly, until the audio owed to the provider has been sent."""
@@ -277,8 +281,7 @@ class _IdleParkingSupervisor:
 
     def queue_audio(self, frame: InputAudioRawFrame):
         """Queue an audio frame to be sent once the connection is open."""
-        self._queue.append(frame)
-        self._sent.clear()
+        self._enqueue(frame)
         if (
             self._params.wake_on_speech_onset
             and not self._queue.owed
@@ -309,8 +312,7 @@ class _IdleParkingSupervisor:
         """Report the user stopped speaking, finalized after the audio queued before."""
         self.note_activity()
         if self._open or self._queue:
-            self._queue.append(_Marker.SPEECH_END)
-            self._sent.clear()
+            self._enqueue(_Marker.SPEECH_END)
 
     def on_bot_speaking(self, speaking: bool):
         """Report the bot started or stopped speaking."""
@@ -329,9 +331,10 @@ class _IdleParkingSupervisor:
         self._muted_at = time.monotonic() if muted else None
         if muted:
             if self._queue.owed:
-                self._queue.append(_Marker.STREAM_BREAK)
+                self._enqueue(_Marker.STREAM_BREAK)
             else:
                 self._queue.clear()
+                self._sent.set()
         self._changed.set()
 
     def on_settings_changed(self):
@@ -352,9 +355,14 @@ class _IdleParkingSupervisor:
         """Have the supervisor check the connection now."""
         self._changed.set()
 
+    def _enqueue(self, item: _Queued):
+        self._queue.append(item)
+        self._sent.clear()
+
     @property
     def _owes_audio(self) -> bool:
-        return self._queue.owed and bool(self._queue)
+        """Whether owed audio is queued or still being sent."""
+        return self._queue.owed and not self._sent.is_set()
 
     def _wanted_until(self) -> float:
         """When the connection stops being wanted, or infinity while it is in use."""
@@ -422,19 +430,26 @@ class _IdleParkingSupervisor:
             await self._reconnect()
 
     async def _send_queued(self):
+        """Send what is queued now; audio queued meanwhile waits for the next step.
+
+        Stopping after one batch lets a due reconnect run between batches,
+        however steadily audio arrives, and never in the middle of one.
+        """
         service = self._service
-        while self._queue:
-            for item in self._queue.take():
-                try:
-                    if item is _Marker.SPEECH_END:
-                        await service._finalize_held_speech()
-                    elif item is _Marker.STREAM_BREAK:
-                        await service._restart_audio_stream()
-                    else:
-                        await service._send_audio_to_stt(item)
-                except Exception as e:
-                    logger.warning(f"{service}: error sending queued audio: {e}")
-        self._sent.set()
+        for item in self._queue.take():
+            try:
+                if item is _Marker.SPEECH_END:
+                    await service._finalize_held_speech()
+                elif item is _Marker.STREAM_BREAK:
+                    await service._restart_audio_stream()
+                else:
+                    await service._send_audio_to_stt(item)
+            except Exception as e:
+                await service.push_error(f"Error sending queued audio: {e}", e)
+        if self._queue:
+            self._changed.set()
+        else:
+            self._sent.set()
 
     async def _park(self):
         logger.debug(f"{self._service}: parking the idle connection")
