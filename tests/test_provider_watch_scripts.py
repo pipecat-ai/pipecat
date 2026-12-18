@@ -64,6 +64,7 @@ class TestInventory:
             ("cartesia/tts", "CartesiaTTSService", True),
             ("deepgram/stt", "DeepgramSTTService", True),
             ("google/realtime", "GeminiLiveLLMService", True),
+            ("google/gemini_live_interactions-realtime", "GeminiLiveInteractionsLLMService", True),
             ("openai/live-realtime", "OpenAILiveLLMService", True),
             ("azure/voice_live-realtime", "AzureVoiceLiveLLMService", True),
             ("groq/llm", "GroqLLMService", True),
