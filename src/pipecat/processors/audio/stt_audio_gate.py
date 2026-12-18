@@ -1,0 +1,266 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Gate that decides which input audio an STT service transcribes.
+
+An :class:`STTAudioGate` sits before the STT service (or before a
+``ServiceSwitcher`` of STT services). Every audio frame still flows through
+it, so processors after the STT service, such as a VAD in the user
+aggregator, turn analyzers and recorders, keep receiving all the audio. The
+gate only marks the frames the STT service should not transcribe:
+
+- while the user is muted (``UserMuteStartedFrame`` / ``UserMuteStoppedFrame``);
+- while local VAD reports silence (between ``VADUserStoppedSpeakingFrame`` and
+  ``VADUserStartedSpeakingFrame``).
+
+VAD confirms speech only after ``VADParams.start_secs`` of it, so the gate
+keeps the most recent silent audio as pre-roll and releases it to the STT
+service in an :class:`~pipecat.frames.frames.STTReleasedAudioFrame` when
+speech starts, so the speech onset is transcribed.
+
+The gate withholds audio only as far as the STT service allows, as stated by
+the ``audio_gating`` of the ``STTMetadataFrame`` it broadcasts. A service that
+does its own server-side turn detection is gated only while the user is muted.
+Until both the STT metadata and the VAD parameters are known, the gate passes
+all audio to the STT service.
+"""
+
+from collections import deque
+
+from loguru import logger
+
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    SpeechControlParamsFrame,
+    STTAudioGating,
+    STTMetadataFrame,
+    STTReleasedAudioFrame,
+    UserMuteStartedFrame,
+    UserMuteStoppedFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+    mark_stt_audio_gated,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+
+
+class _PrerollBuffer:
+    """The most recent audio frames, covering at least a given duration."""
+
+    def __init__(self):
+        self._frames: deque[InputAudioRawFrame] = deque()
+        self._duration = 0.0
+        self._limit = 0.0
+
+    def __bool__(self) -> bool:
+        return bool(self._frames)
+
+    def resize(self, secs: float):
+        """Keep at least ``secs`` of audio from now on."""
+        self._limit = secs
+        self._trim()
+
+    def append(self, frame: InputAudioRawFrame):
+        """Add the newest frame, dropping the oldest ones no longer needed."""
+        if not frame.audio or frame.sample_rate <= 0:
+            return
+        self._frames.append(frame)
+        self._duration += frame.num_frames / frame.sample_rate
+        self._trim()
+
+    def drain(self) -> list[InputAudioRawFrame]:
+        """Return the buffered frames, oldest first, and empty the buffer."""
+        frames = list(self._frames)
+        self.clear()
+        return frames
+
+    def clear(self):
+        """Discard all buffered frames."""
+        self._frames.clear()
+        self._duration = 0.0
+
+    def _trim(self):
+        # Drop the oldest frames while the rest still cover the limit, so the
+        # buffer never falls short of it.
+        while self._frames:
+            head = self._frames[0]
+            head_duration = head.num_frames / head.sample_rate
+            # Tolerance for the float sum of chunk durations.
+            if self._duration - head_duration < self._limit - 1e-9:
+                break
+            self._frames.popleft()
+            self._duration -= head_duration
+
+
+class STTAudioGate(FrameProcessor):
+    """Withholds silence and muted audio from the STT service after it.
+
+    Place it before the STT service. It follows the VAD the pipeline already
+    runs, wherever it is: usually the user aggregator's, which runs by default
+    and reports speech from after the STT service, or a ``VADProcessor``
+    before the gate. It needs no VAD of its own. Without VAD parameters the
+    gate never withholds silence.
+
+    The pre-roll released at speech start covers the VAD start delay plus a
+    margin: ``VADParams.start_secs + preroll_margin_secs``, following any VAD
+    parameter update, unless ``preroll_secs`` fixes it.
+
+    Limits:
+
+    - Place it directly before the STT service, or before a
+      ``ServiceSwitcher``. Not inside one branch of a ``ParallelPipeline``:
+      the gate marks the audio frames themselves, which the other branches
+      share, so their STT services would skip that audio too.
+    - It follows user mute (``UserMuteStartedFrame`` /
+      ``UserMuteStoppedFrame``), not ``STTMuteFrame``. After an
+      ``STTMuteFrame`` unmute, the pre-roll released at the next speech start
+      can include audio from while the STT service was muted.
+
+    Example::
+
+        pipeline = Pipeline([
+            transport.input(),
+            STTAudioGate(),
+            stt,
+            user_aggregator,  # Its VAD drives the gate.
+            ...
+        ])
+    """
+
+    def __init__(
+        self,
+        *,
+        gate_silence: bool = True,
+        gate_muted: bool = True,
+        preroll_margin_secs: float = 0.3,
+        preroll_secs: float | None = None,
+        **kwargs,
+    ):
+        """Initialize the gate.
+
+        Args:
+            gate_silence: Whether to withhold audio while VAD reports silence.
+                Defaults to True.
+            gate_muted: Whether to withhold audio while the user is muted.
+                Defaults to True.
+            preroll_margin_secs: Seconds of pre-roll on top of the VAD
+                ``start_secs``, covering speech the VAD missed and the delay
+                before its frames reach the gate. Defaults to 0.3.
+            preroll_secs: Fixed pre-roll in seconds, ignoring the VAD
+                parameters and ``preroll_margin_secs``. Defaults to None.
+            **kwargs: Additional arguments passed to the parent class.
+        """
+        super().__init__(**kwargs)
+        if preroll_margin_secs < 0:
+            raise ValueError("preroll_margin_secs must be >= 0")
+        if preroll_secs is not None and preroll_secs < 0:
+            raise ValueError("preroll_secs must be >= 0")
+
+        self._gate_silence = gate_silence
+        self._gate_muted = gate_muted
+        self._preroll_margin_secs = preroll_margin_secs
+        self._preroll_secs = preroll_secs
+
+        self._stt_gating = STTAudioGating.NONE
+        self._stt_known = False
+        self._stt_server_turns = False
+        self._vad_params: VADParams | None = None
+
+        self._user_speaking = False
+        self._user_muted = False
+
+        self._preroll = _PrerollBuffer()
+        self._preroll.resize(self._preroll_duration())
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Mark audio the STT service should not transcribe and track gate state.
+
+        Args:
+            frame: The frame to process.
+            direction: The direction of frame flow in the pipeline.
+        """
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, InputAudioRawFrame) and direction == FrameDirection.DOWNSTREAM:
+            self._handle_audio(frame)
+        elif isinstance(frame, VADUserStartedSpeakingFrame):
+            await self._handle_speech_started()
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._user_speaking = False
+        elif isinstance(frame, UserMuteStartedFrame):
+            self._user_muted = True
+            self._preroll.clear()
+        elif isinstance(frame, UserMuteStoppedFrame):
+            self._user_muted = False
+        elif isinstance(frame, SpeechControlParamsFrame) and frame.vad_params is not None:
+            self._vad_params = frame.vad_params
+            self._preroll.resize(self._preroll_duration())
+        elif isinstance(frame, STTMetadataFrame) and direction == FrameDirection.UPSTREAM:
+            # Only the metadata of an STT service after the gate describes the
+            # service whose audio the gate decides.
+            await self._update_stt_metadata(frame)
+
+        await self.push_frame(frame, direction)
+
+    def _gating_silence(self) -> bool:
+        return (
+            self._gate_silence
+            and self._stt_gating == STTAudioGating.FULL
+            and not self._stt_server_turns
+            and self._vad_params is not None
+        )
+
+    def _gating_muted(self) -> bool:
+        return self._gate_muted and self._stt_gating.allows(STTAudioGating.MUTE)
+
+    def _preroll_duration(self) -> float:
+        if self._preroll_secs is not None:
+            return self._preroll_secs
+        start_secs = self._vad_params.start_secs if self._vad_params else 0.0
+        return start_secs + self._preroll_margin_secs
+
+    def _handle_audio(self, frame: InputAudioRawFrame):
+        if self._user_muted and self._gating_muted():
+            mark_stt_audio_gated(frame, STTAudioGating.MUTE)
+        elif not self._user_speaking and self._gating_silence():
+            mark_stt_audio_gated(frame, STTAudioGating.FULL)
+            self._preroll.append(frame)
+
+    async def _handle_speech_started(self):
+        # Several VAD sources may report the same speech; act on the first.
+        if self._user_speaking:
+            return
+        self._user_speaking = True
+        frames = self._preroll.drain()
+        if frames and not (self._user_muted and self._gating_muted()):
+            await self.push_frame(STTReleasedAudioFrame(frames=frames))
+
+    async def _update_stt_metadata(self, frame: STTMetadataFrame):
+        gating = frame.audio_gating
+        server_turns = frame.user_turn_strategies is not None
+        changed = (
+            not self._stt_known
+            or gating != self._stt_gating
+            or server_turns != self._stt_server_turns
+        )
+        self._stt_known = True
+        self._stt_gating = gating
+        self._stt_server_turns = server_turns
+        if not self._gating_silence():
+            # The STT skipped the audio kept so far, and nothing will release it
+            # once silence is no longer gated, so release it now: it may hold
+            # the start of speech.
+            frames = self._preroll.drain()
+            if frames:
+                await self.push_frame(STTReleasedAudioFrame(frames=frames))
+        if changed:
+            logger.debug(
+                f"{self}: {frame.service_name} allows audio gating '{gating}'"
+                f"{' with server-side turn detection' if server_turns else ''}; "
+                f"gating silence: {self._gating_silence()}, gating muted: {self._gating_muted()}"
+            )

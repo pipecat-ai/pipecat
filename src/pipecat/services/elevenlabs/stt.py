@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InterimTranscriptionFrame,
+    STTAudioGating,
     TranscriptionFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -653,6 +654,18 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             True, as ElevenLabs Realtime STT service supports metrics generation.
         """
         return True
+
+    @property
+    def audio_gating(self) -> STTAudioGating:
+        """Full gating with manual commits; server commit modes need to hear silence.
+
+        Returns:
+            The default for a service with keepalive with ``CommitStrategy.MANUAL``,
+            else ``STTAudioGating.MUTE``.
+        """
+        if self._commit_strategy == CommitStrategy.MANUAL:
+            return super().audio_gating
+        return STTAudioGating.MUTE
 
     def language_to_service_language(self, language: Language) -> str | None:
         """Convert a Language enum to ElevenLabs service-specific language code.
