@@ -1136,6 +1136,17 @@
       "location": "pipecat/frames/frames.py"
     },
     {
+      "subject": "LLMServiceMetadataFrame.is_realtime_service",
+      "module": "pipecat.frames.frames",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "kind",
+      "message": "Use ``kind`` instead: a realtime service has ``LLMServiceKind.REALTIME``. To act on one thing a kind implies, read the property for it, such as :attr:`keeps_own_conversation_history`. Will be removed in 2.0.0.",
+      "location": "pipecat/frames/frames.py"
+    },
+    {
       "subject": "ServiceUpdateSettingsFrame.settings",
       "module": "pipecat.frames.frames",
       "kind": "parameter",
