@@ -183,28 +183,28 @@ class ServiceRegistry:
             # Bots build transports with create_transport(), which needs no transport
             # imports; only the hand-built Daily flows import Daily classes.
             client_package="@pipecat-ai/daily-transport",
-            client_package_version="^1.6.9",
+            client_package_version="^1.9.0",
         ),
         ServiceDefinition(
             value="livekit",
             label="LiveKit (WebRTC)",
             package="pipecat-ai[livekit]",
             client_package="@pipecat-ai/livekit-transport",
-            client_package_version="^1.0.0",
+            client_package_version="^1.2.1",
         ),
         ServiceDefinition(
             value="smallwebrtc",
             label="SmallWebRTC",
             package="pipecat-ai[webrtc]",
             client_package="@pipecat-ai/small-webrtc-transport",
-            client_package_version="^1.10.8",
+            client_package_version="^1.12.1",
         ),
         ServiceDefinition(
             value="websocket",
             label="WebSocket",
             package="pipecat-ai[websocket]",
             client_package="@pipecat-ai/websocket-transport",
-            client_package_version="^1.7.2",
+            client_package_version="^1.9.1",
         ),
     ]
 
