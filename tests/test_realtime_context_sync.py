@@ -1265,6 +1265,50 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.warnings, [])
         self.assertEqual(len(frame.realtime_patch.insertions), 1)
 
+    async def _responses_requested_by_a_context_frame(self) -> int:
+        """Count the responses asked for when the assistant aggregator asks the model to answer."""
+        requests: list[str] = []
+
+        async def request_response(context_sync):
+            requests.append("on_request_response")
+
+        self.context_sync.add_event_handler("on_request_response", request_response)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.UPSTREAM
+        )
+        return len(requests)
+
+    async def test_an_update_the_provider_takes_is_answered_when_it_asks_to_run(self):
+        await self._set_up()
+
+        await self._update([self.first, self.second, _message("C")], run_llm=True)
+
+        self.assertEqual(self.warnings, [])
+        self.assertEqual(await self._responses_requested_by_a_context_frame(), 1)
+
+    async def test_an_update_that_changes_the_context_only_asks_for_no_response(self):
+        """The provider has nothing new to answer, whatever the update's run_llm says."""
+        await self._set_up()
+
+        await self._update([self.first], run_llm=True)
+
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
+        self.assertFalse(self.context_sync.has_unanswered_content)
+        self.assertEqual(await self._responses_requested_by_a_context_frame(), 0)
+
+    async def test_a_transform_that_changes_the_context_only_asks_for_no_response(self):
+        await self._set_up()
+
+        await self.context_sync.handle_frame(
+            LLMMessagesTransformFrame(transform=lambda messages: messages[:1], run_llm=True),
+            FrameDirection.DOWNSTREAM,
+        )
+
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
+        self.assertEqual(await self._responses_requested_by_a_context_frame(), 0)
+
     async def test_a_message_an_earlier_update_added_to_the_context_only_can_be_removed(self):
         await self._set_up(deletes_items=True)
         added = _message("C")
@@ -1532,6 +1576,29 @@ class RealtimeContextSyncRolesTheProviderCannotAddTests(unittest.IsolatedAsyncio
         self.assertEqual(sent, [note])
         (warning,) = self.warnings
         self.assertIn("can't add a user message", warning)
+
+    async def test_an_append_the_provider_does_not_take_asks_for_no_response(self):
+        """The provider has nothing new to answer, whatever the append's run_llm says."""
+        await self._set_up()
+        requests: list[str] = []
+
+        async def request_response(context_sync):
+            requests.append("on_request_response")
+
+        self.context_sync.add_event_handler("on_request_response", request_response)
+
+        await self.context_sync.handle_frame(
+            LLMMessagesAppendFrame(
+                messages=[_message("It's sunny.", role="assistant")], run_llm=True
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.UPSTREAM
+        )
+
+        self.assertFalse(self.context_sync.has_unanswered_content)
+        self.assertEqual(requests, [])
 
     async def test_an_append_with_an_assistant_message_among_others_sends_none_of_them(self):
         await self._set_up()
