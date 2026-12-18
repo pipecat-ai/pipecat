@@ -2908,7 +2908,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         runs inference; the result still settles in place. Other calls'
         placeholders, results, and deferred messages are ignored too. A
         placeholder that is no longer in the context, because the context was
-        rebuilt while the call ran, also defers.
+        replaced while the call ran, also defers, for a synchronous call
+        (``cancel_on_interruption=True``) as for an async one: there is no
+        tool message left to put the result in.
 
         Args:
             in_progress_frame: The call's in-progress frame.
@@ -2916,9 +2918,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         Returns:
             True when the result goes into a developer message.
         """
-        if in_progress_frame.cancel_on_interruption:
-            return False
         tool_call_id = in_progress_frame.tool_call_id
+        if in_progress_frame.cancel_on_interruption:
+            return not self._has_function_call_placeholder(tool_call_id)
         after_placeholder = False
         for message in self._context.messages:
             if isinstance(message, LLMSpecificMessage):
@@ -2938,6 +2940,15 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 continue
             return True
         return not after_placeholder
+
+    def _has_function_call_placeholder(self, tool_call_id: str) -> bool:
+        """Whether the context still holds the tool message a call's result goes into."""
+        return any(
+            not isinstance(message, LLMSpecificMessage)
+            and message.get("role") == "tool"
+            and message.get("tool_call_id") == tool_call_id
+            for message in self._context.messages
+        )
 
     def _update_function_call_result(self, function_name: str, tool_call_id: str, result: Any):
         for message in self._context.get_messages():
