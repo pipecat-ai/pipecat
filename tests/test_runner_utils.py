@@ -382,27 +382,34 @@ class TestAmazonConnect(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(call_data.is_delegated, delegated)
 
     async def _create(self, audio: bool):
+        """Create the transport; also return the params it was built with."""
         ws = MagicMock()
         ws.iter_text.return_value = MockAsyncIterator([_connect_init_message(audio=audio)])
         ws.headers = {"traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"}
         ws.send_text = AsyncMock()
         args = WebSocketRunnerArguments(websocket=ws)
 
-        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
-
-        transport = await create_transport(
-            args, {"amazon_connect": lambda: FastAPIWebsocketParams()}
+        from pipecat.transports.websocket.fastapi import (
+            FastAPIWebsocketParams,
+            FastAPIWebsocketTransport,
         )
-        return ws, args, transport
+
+        with patch(
+            "pipecat.transports.websocket.fastapi.FastAPIWebsocketTransport",
+            wraps=FastAPIWebsocketTransport,
+        ) as transport_cls:
+            transport = await create_transport(
+                args, {"amazon_connect": lambda: FastAPIWebsocketParams()}
+            )
+        return ws, args, transport, transport_cls.call_args.kwargs["params"]
 
     async def test_create_transport_answers_init_and_configures_voice(self):
-        ws, args, transport = await self._create(audio=True)
+        ws, args, transport, params = await self._create(audio=True)
 
         reply = json.loads(ws.send_text.await_args.args[0])
         self.assertEqual(reply["id"], "1")
         self.assertEqual(args.transport_type, "amazon_connect")
         self.assertTrue(transport.serializer.is_audio_session)
-        params = transport.input()._params
         self.assertTrue(params.audio_in_enabled and params.audio_out_enabled)
         self.assertFalse(params.audio_out_auto_silence)
         self.assertTrue(params.audio_out_skip_pacing)
@@ -435,10 +442,9 @@ class TestAmazonConnect(unittest.IsolatedAsyncioTestCase):
         self.assertIn("INVALID_PARAMS", ws.send_text.await_args.args[0])
 
     async def test_create_transport_disables_audio_for_chat(self):
-        _, _, transport = await self._create(audio=False)
+        _, _, transport, params = await self._create(audio=False)
 
         self.assertFalse(transport.serializer.is_audio_session)
-        params = transport.input()._params
         self.assertFalse(params.audio_in_enabled or params.audio_out_enabled)
 
 

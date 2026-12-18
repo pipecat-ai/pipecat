@@ -392,7 +392,7 @@ def concatenate_aggregated_text(text_parts: list[TextPartForConcatenation]) -> s
 # Japanese kana, Thai). A word boundary can't be required next to them: in
 # "你好小助手今天天气怎么样" there is no boundary between "手" and "今", because both
 # are word characters.
-_UNSPACED_SCRIPT_CHAR_RE = re.compile(
+UNSPACED_SCRIPT_CHAR_RE = re.compile(
     r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]"
 )
 
@@ -413,6 +413,6 @@ def compile_phrase_pattern(phrase: str) -> re.Pattern:
     """
     words = phrase.split()
     body = r"\s*".join(re.escape(word) for word in words)
-    start = "" if words and _UNSPACED_SCRIPT_CHAR_RE.match(words[0][0]) else r"\b"
-    end = "" if words and _UNSPACED_SCRIPT_CHAR_RE.match(words[-1][-1]) else r"\b"
+    start = "" if words and UNSPACED_SCRIPT_CHAR_RE.match(words[0][0]) else r"\b"
+    end = "" if words and UNSPACED_SCRIPT_CHAR_RE.match(words[-1][-1]) else r"\b"
     return re.compile(start + body + end, re.IGNORECASE)

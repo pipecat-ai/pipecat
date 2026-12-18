@@ -96,6 +96,18 @@ class TestStripCompleteMarkupHelper(unittest.TestCase):
     def test_strip_complete_markup_strips_minimax_pause_tag(self):
         self.assertEqual(strip_complete_markup("Sure <#0.5#> one moment"), "Sure  one moment")
 
+    def test_strip_complete_markup_strips_gradium_markup(self):
+        self.assertEqual(
+            strip_complete_markup("<[happy]>So <**>what<**>? <[[oh·no]]> Yes."),
+            "So what?  Yes.",
+        )
+
+    def test_strip_complete_markup_strips_a_single_word_tag_of_any_shape(self):
+        self.assertEqual(strip_complete_markup("Wait <%pause%> now"), "Wait  now")
+
+    def test_strip_complete_markup_keeps_a_bracket_led_phrase(self):
+        self.assertEqual(strip_complete_markup("x <[1] and y> z"), "x <[1] and y> z")
+
     def test_strip_complete_markup_strips_closing_tag_and_comment(self):
         self.assertEqual(strip_complete_markup("a <!-- note --> b </spell>"), "a  b ")
 
