@@ -238,7 +238,10 @@ class RealtimeContextSync(BaseObject):
     to ask for it, as it does in a cascade pipeline: when the frame reaches
     it, it pushes an ``LLMContextFrame`` upstream. In a realtime pipeline the
     provider already has the change by then, so that frame just means
-    "respond now", and this class fires ``on_request_response``.
+    "respond now", and this class fires ``on_request_response``. A change
+    that the provider doesn't take, and that changes the ``LLMContext`` only,
+    leaves the provider nothing new to answer, so this class asks for no
+    response to it.
 
     The assistant aggregator's timing applies as usual:
 
@@ -595,7 +598,7 @@ class RealtimeContextSync(BaseObject):
             self._warn_context_only(frame, e)
         else:
             await self._append_messages(frame.messages, frame.run_llm)
-        self._has_unanswered_content = True
+            self._has_unanswered_content = True
 
     async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
         """Work out which messages an update removes and adds, for the context to apply.
@@ -614,8 +617,8 @@ class RealtimeContextSync(BaseObject):
         messages = self._current_messages(context)
         patch = LLMContextRealtimePatch.from_diff(messages, frame.messages)
         self._attach_patch(frame, patch)
-        await self._edit_conversation(frame, patch, messages)
-        self._has_unanswered_content = True
+        if await self._edit_conversation(frame, patch, messages):
+            self._has_unanswered_content = True
 
     async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
         """Work out which messages a transform removes and adds, for the context to apply.
@@ -635,8 +638,8 @@ class RealtimeContextSync(BaseObject):
         new_messages = frame.transform(copy.deepcopy(messages))
         patch = LLMContextRealtimePatch.from_diff(messages, new_messages)
         self._attach_patch(frame, patch)
-        await self._edit_conversation(frame, patch, messages)
-        self._has_unanswered_content = True
+        if await self._edit_conversation(frame, patch, messages):
+            self._has_unanswered_content = True
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
         """Send the provider a result from one of the service's function calls.
@@ -702,18 +705,23 @@ class RealtimeContextSync(BaseObject):
         frame: LLMMessagesUpdateFrame | LLMMessagesTransformFrame,
         patch: LLMContextRealtimePatch,
         messages: list[LLMContextMessage],
-    ):
+    ) -> bool:
         """Make a patch in the provider's conversation, whole or not at all.
 
         Args:
             frame: The update or transform the patch is for.
             patch: The patch.
             messages: The conversation's messages before the patch.
+
+        Returns:
+            Whether the provider's conversation has the patch's change, or will
+            have it once the service sets the conversation up. False when the
+            patch changes the context only.
         """
         if not self._conversation_set_up:
             # The service sets the conversation up from current_context, which
             # holds the patch's change.
-            return
+            return True
 
         kept_messages = [m for m in messages if not _holds(patch.removals, m)]
         # A system message the patch puts at the start of the context gets no
@@ -776,7 +784,7 @@ class RealtimeContextSync(BaseObject):
                 message for insertion in patch.insertions for message in insertion.messages
             ]
             self._messages_without_provider_item.extend(added_messages)
-            return
+            return False
         finally:
             # The context loses the patch's removals either way.
             self._messages_without_provider_item = [
@@ -814,6 +822,7 @@ class RealtimeContextSync(BaseObject):
             end_of_insertions_after[insert_after_item_id] = previous_item_id
         if appended_messages:
             await self._append_messages(appended_messages, frame.run_llm)
+        return True
 
     async def _append_messages(self, messages: list[LLMContextMessage], run_llm: bool | None):
         """Have the service add messages to the end of the provider's conversation."""
