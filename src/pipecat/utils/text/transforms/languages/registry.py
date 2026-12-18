@@ -26,15 +26,38 @@ def register_language(language_class: type[SpokenLanguage]) -> type[SpokenLangua
     regions, unless a region is registered on its own. Registering a class for a
     language already registered replaces it.
 
+    Each region is checked for what the categories the class claims need (see
+    :meth:`SpokenLanguage.problems`), so a missing piece fails here rather than
+    when text reaches it.
+
     Args:
         language_class: The language.
 
     Returns:
         The language, so this can decorate its class.
+
+    Raises:
+        ValueError: If a region lacks something a category it claims needs.
     """
+    regions = _regions(language_class.language)
+    problems: dict[str, list[str]] = {}
+    for region in regions:
+        for problem in language_class(region).problems():
+            problems.setdefault(problem, []).append(region.value)
+    if problems:
+        # A problem is said once, with the regions it is in unless it is in all.
+        lines = [
+            p if len(r) == len(regions) else f"{p} (in {', '.join(r)})" for p, r in problems.items()
+        ]
+        raise ValueError(f"Can't register {language_class.__name__}: {'; '.join(lines)}")
     _registered[language_class.language] = language_class
     _instances.clear()
     return language_class
+
+
+def _regions(language: Language) -> list[Language]:
+    """A language and its regional variants (``Language.ES`` and ``Language.ES_MX``)."""
+    return [r for r in Language if r is language or r.value.split("-")[0] == language.value]
 
 
 def unregister_language(language_class: type[SpokenLanguage]) -> None:

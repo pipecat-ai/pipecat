@@ -14,7 +14,7 @@ differs. A language that reads a category with its own code or library overrides
 :meth:`SpokenLanguage.rewrite` instead.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -188,6 +188,25 @@ CURRENCY_SYMBOLS: Mapping[str, Currency] = {
 """The currency each symbol is read as, unless a language reads it otherwise."""
 
 
+_NUMBER_WORDS = ("decimal", "group", "point", "minus", "to")
+
+# What each category needs, beyond the names and methods problems() checks itself.
+_NEEDS: Mapping[TransformCategory, tuple[str, ...]] = {
+    TransformCategory.NUMBERS: _NUMBER_WORDS,
+    TransformCategory.PERCENTAGES: (*_NUMBER_WORDS, "percent"),
+    TransformCategory.CURRENCY: (*_NUMBER_WORDS, "cents_joiner"),
+    TransformCategory.UNITS: _NUMBER_WORDS,
+    TransformCategory.EMAIL: ("email_words",),
+    TransformCategory.DATES: ("day_first",),
+}
+
+_SPELLS_NUMBERS = frozenset(
+    {TransformCategory.NUMBERS, TransformCategory.PERCENTAGES, TransformCategory.CURRENCY}
+)
+
+_RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
+
+
 class SpokenLanguage:
     """A language the transforms that write words can write.
 
@@ -197,14 +216,19 @@ class SpokenLanguage:
     transforms create one instance per region, given as *region*, so a subclass
     can set attributes in ``__init__`` that differ by region.
 
-    Attributes a category reads:
+    What a category needs, which
+    :func:`~pipecat.utils.text.transforms.languages.register_language` checks in
+    every region (see :meth:`problems`):
 
-    - Every category but email: :attr:`decimal`, :attr:`group`, :attr:`point`,
-      :attr:`minus` and :attr:`to`.
+    - Numbers, percentages, currency and units: :attr:`decimal`, :attr:`group`,
+      :attr:`point`, :attr:`minus` and :attr:`to`, and number words from
+      :meth:`cardinal`.
     - Percentages: :attr:`percent`.
-    - Currency: :attr:`currency_names`, :attr:`scale_words` and
-      :attr:`cents_joiner`.
-    - Units: :attr:`unit_names`, :attr:`per` and :attr:`temperature_scales`.
+    - Currency: a name in :attr:`currency_names`, and :attr:`cents_joiner`.
+      :attr:`scale_words` is optional.
+    - Units: a name in :attr:`unit_names`, and :attr:`per` when an hour, minute
+      or second is named, for rates ("km/h"). :attr:`temperature_scales` is
+      optional.
     - Email: :attr:`email_words`.
     - Dates: :attr:`day_first` and :meth:`say_date`.
 
@@ -308,6 +332,42 @@ class SpokenLanguage:
                 regional variants (``Language.ES_MX`` for ``Language.ES``).
         """
         self.region = region
+
+    def problems(self) -> list[str]:
+        """What the language lacks to write the categories it claims, in this region.
+
+        Returns:
+            One line per missing piece ("units needs per"), or an empty list when
+            nothing is missing.
+        """
+        found = []
+        for category in sorted(self.categories, key=lambda c: c.value):
+            name = category.name.lower()
+            found += [f"{name} needs {a}" for a in _NEEDS[category] if not hasattr(self, a)]
+            if category is TransformCategory.CURRENCY and not self.currency_names:
+                found.append(f"{name} needs a name in currency_names")
+            if category is TransformCategory.UNITS:
+                if not self.unit_names:
+                    found.append(f"{name} needs a name in unit_names")
+                elif _RATE_UNITS & set(self.unit_names) and not hasattr(self, "per"):
+                    found.append(f"{name} needs per, since it names a time unit")
+            if category is TransformCategory.DATES:
+                found += self._failure(
+                    name, "say_date", lambda: self.say_date(datetime(2023, 5, 1))
+                )
+        if self.categories & _SPELLS_NUMBERS:
+            found += self._failure("numbers", "cardinal", lambda: self.cardinal(21))
+        return found
+
+    def _failure(self, category: str, method: str, call: Callable[[], object]) -> list[str]:
+        """The problem a trial call of a method shows, if it fails."""
+        try:
+            call()
+        except NotImplementedError:
+            return [f"{category} needs {method}, which isn't implemented"]
+        except Exception as e:
+            return [f"{category} needs a working {method}: {type(e).__name__}: {e}"]
+        return []
 
     @property
     def grouped_digits(self) -> str:
