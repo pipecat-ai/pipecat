@@ -616,6 +616,25 @@ async def test_failed_queued_finalize_is_reported_upstream():
 
 
 @pytest.mark.asyncio
+async def test_speech_after_an_unmute_mid_speech_is_kept_whole():
+    stt = _FakeWebsocketSTT(idle_parking=_params(preroll_secs=0.1))
+    speech = [_audio(tag) for tag in range(2, 10)]  # longer than the pre-roll
+
+    _, up_frames = await _run(
+        stt,
+        [
+            VADUserStartedSpeakingFrame(),
+            *_parked(),  # still speaking when unmuted
+            *speech,
+            SleepFrame(0.1),
+        ],
+    )
+
+    _assert_no_errors(stt, up_frames)
+    assert _sent_after_wake(stt) == [frame.audio for frame in speech]
+
+
+@pytest.mark.asyncio
 async def test_failed_open_stays_parked_then_retries_with_the_held_audio():
     stt = _FakeWebsocketSTT(failed_connects=1, idle_parking=_params(listening_secs=1.0))
 

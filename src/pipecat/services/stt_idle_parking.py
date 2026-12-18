@@ -282,13 +282,13 @@ class _IdleParkingSupervisor:
     def queue_audio(self, frame: InputAudioRawFrame):
         """Queue an audio frame to be sent once the connection is open."""
         self._enqueue(frame)
-        if (
-            self._params.wake_on_speech_onset
-            and not self._queue.owed
-            and not self._service.is_muted
-            and self._queue.has_speech_onset(frame)
-        ):
-            self.note_activity()
+        if not self._queue.owed and not self._service.is_muted:
+            # Audio is speech, and so owed, from the moment it is queued: while
+            # the user is speaking, or once it holds the start of speech.
+            if self._service._user_speaking or (
+                self._params.wake_on_speech_onset and self._queue.has_speech_onset(frame)
+            ):
+                self.note_activity()
         self._changed.set()
 
     def note_activity(self):
