@@ -14,8 +14,10 @@ import json
 from loguru import logger
 
 from pipecat.frames.frames import (
+    Frame,
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
+    LLMContextFrame,
     LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
@@ -77,14 +79,20 @@ class RealtimeContextSync(BaseObject):
     heard as speech and which ones the app added. An
     ``LLMMessagesAppendFrame`` holds only what the app added.
 
-    How a service uses this class: the service creates one and hands it each
-    frame that changes the conversation, as the frame passes:
+    How a service uses this class: the service creates one and hands it
+    every frame, and this class acts on the ones that change the
+    conversation:
 
-    - ``LLMContextFrame``, ``LLMMessagesAppendFrame``,
-      ``LLMMessagesUpdateFrame`` and ``LLMMessagesTransformFrame``, from
-      ``process_frame``.
-    - Its own ``FunctionCallResultFrame`` and ``FunctionCallCancelFrame``
-      travelling downstream, from ``push_frame``.
+    - From ``process_frame``, the service hands over each frame it processes
+      (:meth:`handle_frame`). This class acts on ``LLMContextFrame``,
+      ``LLMMessagesAppendFrame``, ``LLMMessagesUpdateFrame`` and
+      ``LLMMessagesTransformFrame``, and on the two frames described below
+      that the aggregators send it, ``LLMContextRealtimePreSeedFrame`` and
+      ``LLMContextRealtimeMessageWrittenFrame``.
+    - From ``push_frame``, the service hands over each frame it pushes
+      (:meth:`handle_pushed_frame`). This class acts on the service's own
+      ``FunctionCallResultFrame`` and ``FunctionCallCancelFrame`` travelling
+      downstream.
 
     The service then passes the frame on. The assistant aggregator records
     the change in the ``LLMContext`` and decides when the model answers it.
@@ -148,7 +156,7 @@ class RealtimeContextSync(BaseObject):
     (``TextFrame.realtime_provider_item_id``), and the aggregator that writes
     a message from them sends back an
     ``LLMContextRealtimeMessageWrittenFrame`` naming the message and its
-    items (:meth:`handle_message_written`). The service also reports the item
+    items. The service also reports the item
     for something the user said as soon as the provider creates it
     (:meth:`record_user_speech_provider_item`), because an
     ``LLMMessagesUpdateFrame`` can arrive before the turn's message is
@@ -450,8 +458,9 @@ class RealtimeContextSync(BaseObject):
 
         The provider creates the item when the user stops speaking. An
         aggregator writes the turn's message to the context later, once the
-        transcript has arrived, and :meth:`handle_message_written` then says
-        which message the item stands for. A service whose provider deletes
+        transcript has arrived, and an
+        ``LLMContextRealtimeMessageWrittenFrame`` then says which message the
+        item stands for. A service whose provider deletes
         items calls this when the provider reports the item, so that an
         ``LLMMessagesUpdateFrame`` that arrives in between deletes it with
         the rest of the conversation.
@@ -468,7 +477,49 @@ class RealtimeContextSync(BaseObject):
         """
         self._provider_items.setdefault(item_id, [])
 
-    def handle_message_written(self, frame: LLMContextRealtimeMessageWrittenFrame):
+    async def handle_frame(self, frame: Frame, direction: FrameDirection):
+        """Act on a frame the service is processing, if it changes the conversation.
+
+        The service calls this from its ``process_frame()`` for every frame,
+        after ``super().process_frame()`` and before it pushes the frame on.
+
+        Args:
+            frame: The frame the service is processing.
+            direction: The direction the frame is travelling.
+        """
+        if isinstance(frame, LLMContextFrame):
+            await self._handle_context(frame.context, direction)
+        elif isinstance(frame, LLMContextRealtimePreSeedFrame):
+            self._handle_pre_seed_context(frame)
+        elif isinstance(frame, LLMContextRealtimeMessageWrittenFrame):
+            self._handle_message_written(frame)
+        elif isinstance(frame, LLMMessagesAppendFrame):
+            await self._handle_messages_append(frame)
+        elif isinstance(frame, LLMMessagesUpdateFrame):
+            await self._handle_messages_update(frame)
+        elif isinstance(frame, LLMMessagesTransformFrame):
+            await self._handle_messages_transform(frame)
+
+    async def handle_pushed_frame(self, frame: Frame, direction: FrameDirection):
+        """Act on a frame the service is pushing, if it is a function call's outcome.
+
+        The service calls this from its ``push_frame()`` for every frame,
+        before ``super().push_frame()``. The base service broadcasts a
+        function call's result or cancellation in both directions, and this
+        acts on the copy travelling downstream.
+
+        Args:
+            frame: The frame the service is pushing.
+            direction: The direction the frame is travelling.
+        """
+        if direction != FrameDirection.DOWNSTREAM:
+            return
+        if isinstance(frame, FunctionCallResultFrame):
+            await self._handle_function_call_result(frame)
+        elif isinstance(frame, FunctionCallCancelFrame):
+            await self._handle_function_call_cancel(frame)
+
+    def _handle_message_written(self, frame: LLMContextRealtimeMessageWrittenFrame):
         """Record the provider items a message was written from.
 
         An LLM aggregator writes what the user or the bot said to the context
@@ -492,18 +543,18 @@ class RealtimeContextSync(BaseObject):
             if len(deleted_item_ids) == len(set(frame.provider_item_ids)):
                 self._messages_without_provider_item.append(frame.message)
 
-    def handle_pre_seed_context(self, frame: LLMContextRealtimePreSeedFrame):
+    def _handle_pre_seed_context(self, frame: LLMContextRealtimePreSeedFrame):
         """Keep the context the user aggregator sends ahead of the session's first context frame.
 
-        Until the session is seeded, :meth:`handle_messages_update` and
-        :meth:`handle_messages_transform` work each change out from it.
+        Until the session is seeded, :meth:`_handle_messages_update` and
+        :meth:`_handle_messages_transform` work each change out from it.
 
         Args:
             frame: The frame passing through the service.
         """
         self._pre_seed_context = frame.context
 
-    async def handle_context(self, context: LLMContext, direction: FrameDirection):
+    async def _handle_context(self, context: LLMContext, direction: FrameDirection):
         """Seed the session from its first context, or request a response.
 
         A context frame travelling upstream comes from the assistant
@@ -522,11 +573,11 @@ class RealtimeContextSync(BaseObject):
         if direction == FrameDirection.UPSTREAM and self._has_unanswered_content:
             await self._call_event_handler("on_request_response")
 
-    async def handle_messages_append(self, frame: LLMMessagesAppendFrame):
+    async def _handle_messages_append(self, frame: LLMMessagesAppendFrame):
         """Add appended messages to the provider's conversation, without asking for an answer.
 
         If the append asks to run, the assistant aggregator pushes a context
-        frame upstream when it is the model's turn, and :meth:`handle_context`
+        frame upstream when it is the model's turn, and :meth:`_handle_context`
         requests the response then.
 
         Args:
@@ -544,7 +595,7 @@ class RealtimeContextSync(BaseObject):
             await self._append_messages(frame.messages, frame.run_llm)
         self._has_unanswered_content = True
 
-    async def handle_messages_update(self, frame: LLMMessagesUpdateFrame):
+    async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
         """Work out which messages an update removes and adds, for the context to apply.
 
         Before the session is seeded, the change is worked out from the
@@ -564,7 +615,7 @@ class RealtimeContextSync(BaseObject):
         await self._edit_conversation(frame, patch, messages)
         self._has_unanswered_content = True
 
-    async def handle_messages_transform(self, frame: LLMMessagesTransformFrame):
+    async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
         """Work out which messages a transform removes and adds, for the context to apply.
 
         Before the session is seeded, the change is worked out from the
@@ -585,7 +636,7 @@ class RealtimeContextSync(BaseObject):
         await self._edit_conversation(frame, patch, messages)
         self._has_unanswered_content = True
 
-    async def handle_function_call_result(self, frame: FunctionCallResultFrame):
+    async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
         """Send the provider a result from one of the service's function calls.
 
         Args:
@@ -607,7 +658,7 @@ class RealtimeContextSync(BaseObject):
         if not self._function_call_results_trigger_response:
             self._has_unanswered_content = True
 
-    async def handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
+    async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
         """Tell the provider a function call was cancelled, so it stops waiting for a result.
 
         A cancellation is content for the model to answer, as a result is. A
