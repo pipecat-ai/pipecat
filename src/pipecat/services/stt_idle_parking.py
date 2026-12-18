@@ -17,6 +17,7 @@ supervisor works out whether the connection should be open.
 """
 
 import asyncio
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, replace
@@ -105,12 +106,17 @@ class _SpeechEnd:
     """Marks where in the held audio the user stopped speaking."""
 
 
-SPEECH_END = _SpeechEnd()
+_SPEECH_END = _SpeechEnd()
 
 
 @dataclass
-class HeldAudio:
-    """An audio frame held while the connection is not open."""
+class _HeldAudio:
+    """An audio frame held while the connection is not open.
+
+    Parameters:
+        frame: The held audio frame.
+        direction: The direction the frame arrived in.
+    """
 
     frame: InputAudioRawFrame
     direction: FrameDirection
@@ -125,7 +131,7 @@ class _HeldAudioBuffer:
     """Audio and speech ends held in arrival order, the oldest audio dropped first."""
 
     def __init__(self):
-        self._items: deque[HeldAudio | _SpeechEnd] = deque()
+        self._items: deque[_HeldAudio | _SpeechEnd] = deque()
         self._secs = 0.0
 
     def __bool__(self) -> bool:
@@ -133,13 +139,13 @@ class _HeldAudioBuffer:
 
     def append_audio(self, frame: InputAudioRawFrame, direction: FrameDirection, max_secs: float):
         """Hold a frame, then drop the oldest audio past ``max_secs``."""
-        self._items.append(HeldAudio(frame, direction))
+        self._items.append(_HeldAudio(frame, direction))
         self._secs += _frame_secs(frame)
         self.trim(max_secs)
 
     def append_speech_end(self):
         """Mark that the user stopped speaking after the audio held so far."""
-        self._items.append(SPEECH_END)
+        self._items.append(_SPEECH_END)
 
     def trim(self, max_secs: float):
         """Drop the oldest audio until no more than ``max_secs`` is held."""
@@ -151,7 +157,7 @@ class _HeldAudioBuffer:
             excess = self._secs - max_secs
             oldest_secs = _frame_secs(oldest.frame)
             if oldest_secs > excess:
-                self._items[0] = HeldAudio(self._tail(oldest.frame, excess), oldest.direction)
+                self._items[0] = _HeldAudio(self._tail(oldest.frame, excess), oldest.direction)
                 self._secs -= oldest_secs - _frame_secs(self._items[0].frame)
                 break
             self._items.popleft()
@@ -160,7 +166,7 @@ class _HeldAudioBuffer:
         while self._items and isinstance(self._items[0], _SpeechEnd):
             self._items.popleft()
 
-    def take(self) -> list[HeldAudio | _SpeechEnd]:
+    def take(self) -> list[_HeldAudio | _SpeechEnd]:
         """Remove and return everything held."""
         items = list(self._items)
         self.clear()
@@ -176,7 +182,7 @@ class _HeldAudioBuffer:
         pcm = b"".join(
             item.frame.audio
             for item in self._items
-            if isinstance(item, HeldAudio)
+            if isinstance(item, _HeldAudio)
             and item.frame.sample_rate == frame.sample_rate
             and item.frame.num_channels == frame.num_channels
         )
@@ -196,7 +202,7 @@ class _ConnectionState(Enum):
     PARKED = auto()
 
 
-class IdleParkingSupervisor:
+class _IdleParkingSupervisor:
     """Owns an STT service's connection and parks it while nobody talks.
 
     Only the supervisor task opens and closes the connection, one step at a
@@ -285,7 +291,7 @@ class IdleParkingSupervisor:
             self.note_activity()
         return True
 
-    def take_held(self) -> tuple[list[HeldAudio | _SpeechEnd], bool]:
+    def take_held(self) -> tuple[list[_HeldAudio | _SpeechEnd], bool]:
         """Take the held audio once the connection is open.
 
         Returns:
@@ -346,33 +352,29 @@ class IdleParkingSupervisor:
         """Have the supervisor check the connection now."""
         self._changed.set()
 
-    def _wanted(self, now: float) -> bool:
+    def _wanted_until(self, now: float) -> float:
+        """When the connection stops being wanted, or infinity while it is in use."""
         service = self._service
         if not service.supports_idle_parking:
-            return True
+            return math.inf
         if service.is_muted and self._muted_at is not None:
-            return now - self._muted_at < self._params.mute_secs
+            return self._muted_at + self._params.mute_secs
         if service._user_speaking or service._is_user_turn_open():
-            return True
+            return math.inf
         window = self._params.idle_secs if self._bot_speaking else self._params.listening_secs
-        return now - self._last_activity < window
+        return self._last_activity + window
+
+    def _wanted(self, now: float) -> bool:
+        return now < self._wanted_until(now)
 
     def _seconds_until_check(self, now: float) -> float | None:
-        state = self._state
-        if state is _ConnectionState.PARKED:
+        if self._state is _ConnectionState.PARKED:
             return max(0.0, self._retry_at - now) if self._wanted(now) else None
-        if state is not _ConnectionState.OPEN:
+        if self._state is not _ConnectionState.OPEN:
             return None
-        if self._reconnect_requested:
-            return _POLL_SECS
-        if not self._service.supports_idle_parking:
-            return None
-        if self._service.is_muted and self._muted_at is not None:
-            return max(0.0, self._muted_at + self._params.mute_secs - now)
-        if self._service._user_speaking or self._service._is_user_turn_open():
-            return _POLL_SECS
-        window = self._params.idle_secs if self._bot_speaking else self._params.listening_secs
-        return max(0.0, self._last_activity + window - now)
+        # Polled as well, since no event reports a provider's turn closing or
+        # the user's turn ending for a deferred reconnect.
+        return min(_POLL_SECS, max(0.0, self._wanted_until(now) - now))
 
     async def _run(self):
         while True:

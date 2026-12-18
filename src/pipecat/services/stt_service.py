@@ -47,10 +47,10 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSet
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_idle_parking import (
-    SPEECH_END,
-    HeldAudio,
-    IdleParkingSupervisor,
+    _SPEECH_END,
     STTIdleParkingParams,
+    _HeldAudio,
+    _IdleParkingSupervisor,
 )
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.websocket_service import WebsocketService
@@ -264,7 +264,7 @@ class STTService(AIService):
 
         # Owns the connection when idle parking is on (see start()).
         self._idle_parking = idle_parking
-        self._idle_parker: IdleParkingSupervisor | None = None
+        self._idle_parker: _IdleParkingSupervisor | None = None
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -668,7 +668,7 @@ class STTService(AIService):
         if not self.supports_idle_parking:
             logger.warning(f"{self}: idle parking is not supported, so it stays off")
             return
-        self._idle_parker = IdleParkingSupervisor(self, self._idle_parking)
+        self._idle_parker = _IdleParkingSupervisor(self, self._idle_parking)
         self._idle_parker.start()
 
     async def cleanup(self):
@@ -812,9 +812,9 @@ class STTService(AIService):
             # The audio after a reopen does not continue the audio before it.
             await self._send_resampler.reset()
         for item in items:
-            if item is SPEECH_END:
+            if item is _SPEECH_END:
                 await self._finalize_held_speech()
-            elif isinstance(item, HeldAudio) and not self._muted:
+            elif isinstance(item, _HeldAudio) and not self._muted:
                 await self._send_audio_to_stt(item.frame)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):

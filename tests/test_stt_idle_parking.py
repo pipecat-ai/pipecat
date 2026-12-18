@@ -70,6 +70,11 @@ def _params(**overrides) -> STTIdleParkingParams:
     return STTIdleParkingParams(**values)
 
 
+def _parked() -> list[Frame]:
+    """Frames that park the connection: a mute long enough to park, then an unmute."""
+    return [STTMuteFrame(mute=True), SleepFrame(0.1), STTMuteFrame(mute=False)]
+
+
 class _FakeWebsocketSTT(WebsocketSTTService):
     """A websocket STT with a fake connection that records what reaches it.
 
@@ -218,9 +223,7 @@ async def test_speech_opens_the_connection_and_sends_the_preroll_first():
         stt,
         [
             BotStartedSpeakingFrame(),
-            STTMuteFrame(mute=True),
-            SleepFrame(0.1),  # parks after mute_secs
-            STTMuteFrame(mute=False),
+            *_parked(),
             _audio(2),
             _audio(3),
             VADUserStartedSpeakingFrame(),
@@ -264,9 +267,7 @@ async def test_settings_changed_while_opening_reopen_before_any_audio_is_sent():
     _, up_frames = await _run(
         stt,
         [
-            STTMuteFrame(mute=True),
-            SleepFrame(0.1),  # parked
-            STTMuteFrame(mute=False),
+            *_parked(),
             _audio(2),
             VADUserStartedSpeakingFrame(),
             SleepFrame(0.02),  # the first connection is still opening
@@ -324,9 +325,7 @@ async def test_speech_end_while_opening_is_finalized_after_its_audio():
     _, up_frames = await _run(
         stt,
         [
-            STTMuteFrame(mute=True),
-            SleepFrame(0.1),
-            STTMuteFrame(mute=False),
+            *_parked(),
             VADUserStartedSpeakingFrame(),
             _audio(2),
             VADUserStoppedSpeakingFrame(),  # the connection is still opening
@@ -346,9 +345,7 @@ async def test_failed_open_stays_parked_then_retries_with_the_held_audio():
     _, up_frames = await _run(
         stt,
         [
-            STTMuteFrame(mute=True),
-            SleepFrame(0.1),
-            STTMuteFrame(mute=False),
+            *_parked(),
             _audio(2),
             VADUserStartedSpeakingFrame(),
             SleepFrame(0.8),  # the first open fails; the retry follows 0.5s later
@@ -368,9 +365,7 @@ async def test_end_frame_waits_for_a_reopening_connection_to_send_held_audio():
     _, up_frames = await _run(
         stt,
         [
-            STTMuteFrame(mute=True),
-            SleepFrame(0.1),
-            STTMuteFrame(mute=False),
+            *_parked(),
             VADUserStartedSpeakingFrame(),
             _audio(2),
         ],
@@ -388,9 +383,7 @@ async def test_speech_onset_in_the_audio_opens_the_connection_without_vad():
     _, up_frames = await _run(
         stt,
         [
-            STTMuteFrame(mute=True),
-            SleepFrame(0.1),
-            STTMuteFrame(mute=False),
+            *_parked(),
             *voiced,
             SleepFrame(0.05),
             _audio(3),
