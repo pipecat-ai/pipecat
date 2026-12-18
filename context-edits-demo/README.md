@@ -44,6 +44,7 @@ marks each service whose keys aren't set.
 | Gemini Live | `GOOGLE_API_KEY` |
 | Nova Sonic | `AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_REGION`; `AWS_SESSION_TOKEN` if your credentials have one |
 | Ultravox | `ULTRAVOX_API_KEY` |
+| Meta Muse Realtime | `META_API_KEY` |
 
 ## What the bot does
 
@@ -91,7 +92,7 @@ the old history. The page then marks the `LLMContext` as out of step with the pr
 Don't tell the bot your favorite color: the summary is the only place it's mentioned, so
 whether the bot knows it tells you whether the summary reached the provider.
 
-| # | Do this | Services that edit in place | Gemini Live, Nova Sonic, Ultravox |
+| # | Do this | Services that edit in place | Gemini Live, Nova Sonic, Ultravox, Meta Muse Realtime |
 |---|---|---|---|
 | 1 | Connect. | The bot says hello. | Same. |
 | 2 | Say "My dog is called Pepper." Then "My sister lives in Canada." | "Got it." twice. | Same. |

@@ -72,6 +72,7 @@ SERVICES = {
     "gemini": "Gemini Live",
     "nova": "Nova Sonic",
     "ultravox": "Ultravox",
+    "meta": "Meta Muse Realtime",
 }
 
 # The environment variables each service can't start without.
@@ -87,10 +88,11 @@ SERVICE_KEYS = {
     "gemini": ["GOOGLE_API_KEY"],
     "nova": ["AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_REGION"],
     "ultravox": ["ULTRAVOX_API_KEY"],
+    "meta": ["META_API_KEY"],
 }
 
 # These only add to the end of the provider's conversation.
-ADDS_AT_THE_END_ONLY = {"gemini", "nova", "ultravox"}
+ADDS_AT_THE_END_ONLY = {"gemini", "nova", "ultravox", "meta"}
 
 INSTRUCTION = """You are a voice assistant in a memory test. Follow these rules exactly.
 - Keep every reply to one short sentence, in English.
@@ -678,6 +680,14 @@ def build(service: str, session_holder: dict):
             one_shot_selected_tools=schemas,
         )
         return llm, LLMContext([])
+    if service == "meta":
+        from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService
+
+        llm = MetaRealtimeLLMService(
+            api_key=os.environ["META_API_KEY"],
+            settings=MetaRealtimeLLMService.Settings(system_instruction=INSTRUCTION),
+        )
+        return llm, LLMContext(opening, functions)
     raise ValueError(service)
 
 
