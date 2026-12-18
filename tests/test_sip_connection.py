@@ -653,6 +653,31 @@ async def test_connect_requires_answered_and_audio_rtp(baresip, events):
 
 
 @pytest.mark.asyncio
+async def test_call_answered_fires_when_the_far_end_answers(baresip):
+    # The far end's answer is reported at once, before any audio arrives.
+    connection = baresip.connection()
+    await connection.connect()
+    payloads, answered = capture(connection, "call_answered")
+    established_payloads, _ = capture(connection, "call_established")
+
+    call = await dial(baresip, connection)
+    call.fire(Event.CALL_ANSWERED)
+
+    await asyncio.wait_for(answered.wait(), 5)
+    assert payloads == [
+        {
+            "sessionId": call.session_id,
+            "sipCallId": call.call_id,
+            "direction": "out",
+            "origin": "sip:1001@example.com",
+            "destination": "sip:9196@example.com",
+        }
+    ]
+    await settle(connection, call)
+    assert established_payloads == []
+
+
+@pytest.mark.asyncio
 async def test_close_before_connect_reports_not_established(baresip):
     # A call that never reaches media-up reports established=False on close
     # (and never emitted call_established).
