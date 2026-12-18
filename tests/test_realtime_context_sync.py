@@ -21,11 +21,13 @@ from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
+    LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
+    TextFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -70,26 +72,34 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def _seed(self, context: LLMContext | None = None) -> LLMContext:
         context = context or LLMContext()
-        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
         self.fired.clear()
         return context
 
     async def test_the_first_context_seeds_the_session(self):
         context = LLMContext()
-        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
         self.assertEqual(self.fired, [("on_seed_session",)])
         self.assertIs(self.context_sync.recorded_context, context)
 
-    async def test_a_pre_seed_context_leaves_the_session_for_the_first_context_to_seed(self):
+    async def test_an_attached_context_leaves_the_session_for_the_first_context_to_seed(self):
         context = LLMContext()
 
-        self.context_sync.handle_pre_seed_context(LLMContextRealtimePreSeedFrame(context=context))
+        await self.context_sync.handle_frame(
+            LLMContextRealtimeAttachFrame(context=context), FrameDirection.DOWNSTREAM
+        )
 
         self.assertEqual(self.fired, [])
         self.assertIsNone(self.context_sync.recorded_context)
         self.assertIsNone(self.context_sync.current_context)
 
-        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
 
         self.assertEqual(self.fired, [("on_seed_session",)])
 
@@ -97,53 +107,89 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         # The provider gets a result from its FunctionCallResultFrame. A tool
         # message in the context is the record of one, whoever wrote it.
         context = LLMContext([_tool_result("call_1", "sunny")])
-        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
         self.assertEqual(self.fired, [("on_seed_session",)])
 
         context.add_message(_tool_result("call_2", "rainy"))
         context.add_message(async_tool_messages.build_final_result_message("call_3", "done"))
-        await self.context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.UPSTREAM
+        )
         self.assertEqual(self.fired, [("on_seed_session",)])
         self.assertFalse(self.context_sync.has_unanswered_content)
 
     async def test_a_later_context_with_nothing_delivered_requests_no_response(self):
         context = await self._seed()
-        await self.context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.UPSTREAM
+        )
         self.assertEqual(self.fired, [])
 
     async def test_an_append_is_added_and_answered_when_the_aggregator_asks(self):
         context = await self._seed()
         messages = [{"role": "developer", "content": "The order has shipped."}]
-        await self.context_sync.handle_messages_append(
-            LLMMessagesAppendFrame(messages, run_llm=True)
+        await self.context_sync.handle_frame(
+            LLMMessagesAppendFrame(messages, run_llm=True),
+            FrameDirection.DOWNSTREAM,
         )
         self.assertEqual(self.fired, [("on_append_messages", messages, True)])
-        await self.context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.UPSTREAM
+        )
         self.assertEqual(self.fired[-1], ("on_request_response",))
 
     async def test_a_context_travelling_downstream_requests_no_response(self):
         context = await self._seed()
-        await self.context_sync.handle_messages_append(
-            LLMMessagesAppendFrame([{"role": "developer", "content": "Note."}])
+        await self.context_sync.handle_frame(
+            LLMMessagesAppendFrame([{"role": "developer", "content": "Note."}]),
+            FrameDirection.DOWNSTREAM,
         )
         self.fired.clear()
-        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
         self.assertEqual(self.fired, [])
         self.assertTrue(self.context_sync.has_unanswered_content)
 
     async def test_a_response_starting_takes_in_what_was_delivered(self):
         context = await self._seed()
-        await self.context_sync.handle_messages_append(
-            LLMMessagesAppendFrame([{"role": "developer", "content": "Note."}])
+        await self.context_sync.handle_frame(
+            LLMMessagesAppendFrame([{"role": "developer", "content": "Note."}]),
+            FrameDirection.DOWNSTREAM,
         )
         self.context_sync.response_started()
         self.fired.clear()
-        await self.context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.UPSTREAM
+        )
         self.assertEqual(self.fired, [])
+
+    async def test_the_upstream_copy_of_a_function_call_result_is_left_alone(self):
+        """A result is broadcast both ways, and the provider gets it once."""
+        await self._seed()
+        await self.context_sync.handle_pushed_frame(_result_frame(), FrameDirection.UPSTREAM)
+        self.assertEqual(self.fired, [])
+        self.assertFalse(self.context_sync.has_unanswered_content)
+
+    async def test_each_entry_point_acts_on_its_own_frames_only(self):
+        """A service hands every frame to both entry points, whatever the frame is."""
+        await self._seed()
+        append = LLMMessagesAppendFrame([{"role": "developer", "content": "Note."}])
+
+        await self.context_sync.handle_frame(_result_frame(), FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(TextFrame(text="Hi"), FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_pushed_frame(append, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_pushed_frame(TextFrame(text="Hi"), FrameDirection.DOWNSTREAM)
+
+        self.assertEqual(self.fired, [])
+        self.assertIsNone(append.realtime_patch)
+        self.assertFalse(self.context_sync.has_unanswered_content)
 
     async def test_a_function_call_result_is_sent_and_is_unanswered_content(self):
         await self._seed()
-        await self.context_sync.handle_function_call_result(_result_frame())
+        await self.context_sync.handle_pushed_frame(_result_frame(), FrameDirection.DOWNSTREAM)
         self.assertEqual(
             self.fired,
             [("on_send_function_call_result", "call_1", '{"temperature": 75}', True, True)],
@@ -152,10 +198,11 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_function_call_with_no_result_is_sent_as_completed(self):
         await self._seed()
-        await self.context_sync.handle_function_call_result(
+        await self.context_sync.handle_pushed_frame(
             FunctionCallResultFrame(
                 function_name="get_weather", tool_call_id="call_1", arguments={}, result=None
-            )
+            ),
+            FrameDirection.DOWNSTREAM,
         )
         self.assertEqual(
             self.fired, [("on_send_function_call_result", "call_1", "COMPLETED", True, True)]
@@ -183,8 +230,9 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
             (False, True, True),
         ]:
             self.fired.clear()
-            await self.context_sync.handle_function_call_result(
-                frame(run_llm=run_llm, properties_run_llm=properties_run_llm)
+            await self.context_sync.handle_pushed_frame(
+                frame(run_llm=run_llm, properties_run_llm=properties_run_llm),
+                FrameDirection.DOWNSTREAM,
             )
             self.assertEqual(
                 self.fired,
@@ -193,7 +241,9 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_intermediate_result_is_sent_and_is_unanswered_content(self):
         await self._seed()
-        await self.context_sync.handle_function_call_result(_result_frame(is_final=False))
+        await self.context_sync.handle_pushed_frame(
+            _result_frame(is_final=False), FrameDirection.DOWNSTREAM
+        )
         self.assertEqual(
             self.fired,
             [("on_send_function_call_result", "call_1", '{"temperature": 75}', False, True)],
@@ -202,11 +252,13 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_result_is_answered_when_the_aggregator_asks(self):
         context = await self._seed()
-        await self.context_sync.handle_function_call_result(_result_frame())
+        await self.context_sync.handle_pushed_frame(_result_frame(), FrameDirection.DOWNSTREAM)
         self.fired.clear()
         # The assistant aggregator records the result, then asks for a response.
         context.add_message(_tool_result("call_1", '{"temperature": 75}'))
-        await self.context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.UPSTREAM
+        )
         self.assertEqual(self.fired, [("on_request_response",)])
 
     async def test_a_result_that_triggers_a_response_is_not_unanswered_content(self):
@@ -214,30 +266,34 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
             service_name="RealtimeService#0", function_call_results_trigger_response=True
         )
         context = LLMContext()
-        await context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+        await context_sync.handle_frame(LLMContextFrame(context=context), FrameDirection.DOWNSTREAM)
 
-        await context_sync.handle_function_call_result(_result_frame())
+        await context_sync.handle_pushed_frame(_result_frame(), FrameDirection.DOWNSTREAM)
         self.assertFalse(context_sync.has_unanswered_content)
 
     async def test_a_cancelled_call_is_reported_and_is_unanswered_content(self):
         await self._seed()
-        await self.context_sync.handle_function_call_cancel(
-            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="call_1")
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="call_1"),
+            FrameDirection.DOWNSTREAM,
         )
         self.assertEqual(self.fired, [("on_cancel_function_call", "call_1", False)])
         self.assertTrue(self.context_sync.has_unanswered_content)
 
     async def test_a_call_cancelled_by_its_timeout_is_answered_when_asked(self):
         context = await self._seed()
-        await self.context_sync.handle_function_call_cancel(
+        await self.context_sync.handle_pushed_frame(
             FunctionCallCancelFrame(
                 function_name="get_weather", tool_call_id="call_1", run_llm=True
-            )
+            ),
+            FrameDirection.DOWNSTREAM,
         )
         self.assertEqual(self.fired, [("on_cancel_function_call", "call_1", True)])
         self.fired.clear()
         # The assistant aggregator asks, as the cancellation's run_llm tells it to.
-        await self.context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.UPSTREAM
+        )
         self.assertEqual(self.fired, [("on_request_response",)])
 
 
@@ -259,21 +315,24 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
         self.context = LLMContext([self.first, self.second])
 
     async def _seed(self):
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
 
-    def _pre_seed(self):
-        self.context_sync.handle_pre_seed_context(
-            LLMContextRealtimePreSeedFrame(context=self.context)
+    async def _attach_context(self):
+        await self.context_sync.handle_frame(
+            LLMContextRealtimeAttachFrame(context=self.context),
+            FrameDirection.DOWNSTREAM,
         )
 
     async def _update(self, messages) -> LLMMessagesUpdateFrame:
         frame = LLMMessagesUpdateFrame(messages=messages)
-        await self.context_sync.handle_messages_update(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
         return frame
 
     async def _append(self, messages) -> LLMMessagesAppendFrame:
         frame = LLMMessagesAppendFrame(messages=messages)
-        await self.context_sync.handle_messages_append(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
         return frame
 
     def _record(self, *frames):
@@ -318,22 +377,22 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_an_update_to_a_service_that_has_no_context_carries_no_patch(self):
         update = await self._update([_message("Start over.")])
         transform = LLMMessagesTransformFrame(transform=lambda messages: messages[:1])
-        await self.context_sync.handle_messages_transform(transform)
+        await self.context_sync.handle_frame(transform, FrameDirection.DOWNSTREAM)
 
         self.assertIsNone(update.realtime_patch)
         self.assertIsNone(transform.realtime_patch)
         self.assertTrue(update.interruptible)
 
-    async def test_an_update_before_the_session_is_seeded_is_worked_out_from_the_pre_seed_context(
+    async def test_an_update_before_the_session_is_seeded_is_worked_out_from_the_attached_context(
         self,
     ):
-        self._pre_seed()
+        await self._attach_context()
         fresh = _message("Start over.")
         note = _message("The order has shipped.", role="developer")
 
         update = await self._update([fresh])
         transform = LLMMessagesTransformFrame(transform=lambda messages: [*messages, note])
-        await self.context_sync.handle_messages_transform(transform)
+        await self.context_sync.handle_frame(transform, FrameDirection.DOWNSTREAM)
 
         self.assertEqual(update.realtime_patch.removals, [self.first, self.second])
         self.assertFalse(update.interruptible)
@@ -341,7 +400,7 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.context.get_messages(), [fresh, note])
 
     async def test_a_session_is_seeded_from_the_context_plus_the_edits_before_it(self):
-        self._pre_seed()
+        await self._attach_context()
         fresh = _message("Start over.")
         note = _message("The order has shipped.", role="developer")
         await self._update([fresh])
@@ -383,7 +442,9 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         context = LLMContext([self.first], tools=tools, tool_choice="auto")
-        await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
 
         current_context = self.context_sync.current_context
 
@@ -444,7 +505,7 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
             return messages
 
         frame = LLMMessagesTransformFrame(transform=redact)
-        await self.context_sync.handle_messages_transform(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
 
         self.assertFalse(any(message is self.first or message is self.second for message in seen))
         self.assertEqual(self.context.get_messages()[1]["content"], "It's sunny.")
@@ -462,7 +523,9 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
             seen.extend(messages)
             return messages
 
-        await self.context_sync.handle_messages_transform(LLMMessagesTransformFrame(transform=look))
+        await self.context_sync.handle_frame(
+            LLMMessagesTransformFrame(transform=look), FrameDirection.DOWNSTREAM
+        )
 
         self.assertEqual(seen, [fresh])
 
@@ -475,10 +538,12 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
 
         self.context_sync.add_event_handler("on_request_response", record)
         frame = LLMMessagesUpdateFrame(messages=[_message("Start over.")], run_llm=True)
-        await self.context_sync.handle_messages_update(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
         self.assertEqual(requests, [])
 
-        await self.context_sync.handle_context(self.context, FrameDirection.UPSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.UPSTREAM
+        )
 
         self.assertEqual(requests, ["on_request_response"])
 
@@ -495,8 +560,8 @@ class RealtimeContextSyncPatchTests(unittest.IsolatedAsyncioTestCase):
         update = await self._update([_message("Start over.")])
         append_patch, update_patch = append.realtime_patch, update.realtime_patch
 
-        await self.context_sync.handle_messages_append(append)
-        await self.context_sync.handle_messages_update(update)
+        await self.context_sync.handle_frame(append, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(update, FrameDirection.DOWNSTREAM)
 
         self.assertEqual(added, [[note]])
         self.assertIs(append.realtime_patch, append_patch)
@@ -537,14 +602,16 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         """Seed the session and record one item for each of the context's messages."""
         if handle_edits:
             self._handle_edits()
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
         self.context_sync.record_provider_item("item_first", self.first)
         self.context_sync.record_provider_item("item_second", self.second)
         self.context_sync.conversation_set_up()
 
     async def _update(self, messages) -> LLMMessagesUpdateFrame:
         frame = LLMMessagesUpdateFrame(messages=messages)
-        await self.context_sync.handle_messages_update(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
         return frame
 
     async def test_an_update_deletes_the_items_of_the_messages_it_removes(self):
@@ -595,8 +662,9 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
             messages[1]["content"] = "redacted"
             return messages
 
-        await self.context_sync.handle_messages_transform(
-            LLMMessagesTransformFrame(transform=redact)
+        await self.context_sync.handle_frame(
+            LLMMessagesTransformFrame(transform=redact),
+            FrameDirection.DOWNSTREAM,
         )
 
         self.assertEqual(
@@ -605,7 +673,9 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
     async def test_nothing_is_sent_before_the_conversation_is_set_up(self):
         self._handle_edits()
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
 
         frame = await self._update([self.first])
 
@@ -774,7 +844,9 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
     async def _set_up_one_item_for_both_messages(self):
         self._handle_edits()
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
         self.context_sync.record_provider_item("item_both", self.first)
         self.context_sync.record_provider_item("item_both", self.second)
         self.context_sync.conversation_set_up()
@@ -791,8 +863,9 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
     async def test_an_item_stays_while_a_transform_keeps_one_of_its_messages(self):
         await self._set_up_one_item_for_both_messages()
 
-        await self.context_sync.handle_messages_transform(
-            LLMMessagesTransformFrame(transform=lambda messages: messages[:1])
+        await self.context_sync.handle_frame(
+            LLMMessagesTransformFrame(transform=lambda messages: messages[:1]),
+            FrameDirection.DOWNSTREAM,
         )
 
         self.assertEqual(self.sent, [])
@@ -940,20 +1013,21 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
         self.assertEqual(self.sent, [("delete", "item_second")])
 
-    def _write_spoken_message(self, text: str, provider_item_ids: list[str]) -> dict:
+    async def _write_spoken_message(self, text: str, provider_item_ids: list[str]) -> dict:
         """Have an aggregator write a message from text the service pushed."""
         message = _message(text)
         self.context.add_message(message)
-        self.context_sync.handle_message_written(
+        await self.context_sync.handle_frame(
             LLMContextRealtimeMessageWrittenFrame(
                 message=message, provider_item_ids=provider_item_ids
-            )
+            ),
+            FrameDirection.DOWNSTREAM,
         )
         return message
 
     async def test_removing_a_spoken_message_deletes_the_items_it_was_written_from(self):
         await self._set_up()
-        self._write_spoken_message("And tomorrow?", ["item_A", "item_B"])
+        await self._write_spoken_message("And tomorrow?", ["item_A", "item_B"])
 
         await self._update([self.first, self.second])
 
@@ -962,7 +1036,7 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
     async def test_a_message_inserted_after_a_spoken_message_follows_its_last_item(self):
         await self._set_up()
-        spoken = self._write_spoken_message("And tomorrow?", ["item_A", "item_B"])
+        spoken = await self._write_spoken_message("And tomorrow?", ["item_A", "item_B"])
 
         await self._update([self.first, self.second, spoken, _message("C")])
 
@@ -970,8 +1044,8 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
     async def test_an_item_two_spoken_messages_were_written_from_stays_while_one_is_kept(self):
         await self._set_up()
-        earlier = self._write_spoken_message("And", ["item_A"])
-        self._write_spoken_message("tomorrow?", ["item_A", "item_B"])
+        earlier = await self._write_spoken_message("And", ["item_A"])
+        await self._write_spoken_message("tomorrow?", ["item_A", "item_B"])
 
         await self._update([self.first, self.second, earlier])
 
@@ -981,8 +1055,8 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
     async def test_an_item_two_spoken_messages_were_written_from_goes_with_both(self):
         await self._set_up()
-        self._write_spoken_message("And", ["item_A"])
-        self._write_spoken_message("tomorrow?", ["item_A", "item_B"])
+        await self._write_spoken_message("And", ["item_A"])
+        await self._write_spoken_message("tomorrow?", ["item_A", "item_B"])
 
         await self._update([self.first, self.second])
 
@@ -1025,8 +1099,9 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         await self._set_up()
         self.context_sync.record_user_speech_provider_item("item_request")
 
-        await self.context_sync.handle_messages_transform(
-            LLMMessagesTransformFrame(transform=lambda messages: [])
+        await self.context_sync.handle_frame(
+            LLMMessagesTransformFrame(transform=lambda messages: []),
+            FrameDirection.DOWNSTREAM,
         )
 
         self.assertEqual(self.sent, [("delete", "item_first"), ("delete", "item_second")])
@@ -1048,7 +1123,7 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         summary = _message("Summary.", role="developer")
         frame = await self._update([summary])
         self.context.apply_realtime_patch(frame.realtime_patch)
-        self._write_spoken_message("Please start over.", ["item_request"])
+        await self._write_spoken_message("Please start over.", ["item_request"])
         self.sent.clear()
 
         await self._update([summary])
@@ -1059,7 +1134,7 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
     async def test_what_the_user_said_is_removed_with_its_message_once_that_is_written(self):
         await self._set_up()
         self.context_sync.record_user_speech_provider_item("item_request")
-        self._write_spoken_message("And tomorrow?", ["item_request"])
+        await self._write_spoken_message("And tomorrow?", ["item_request"])
 
         await self._update([self.first, self.second])
 
@@ -1121,14 +1196,16 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         self.context_sync.add_event_handler("on_append_messages", append_messages)
         if deletes_items:
             self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
         self.context_sync.record_provider_item("item_first", self.first)
         self.context_sync.record_provider_item("item_second", self.second)
         self.context_sync.conversation_set_up()
 
     async def _update(self, messages, *, run_llm: bool | None = None) -> LLMMessagesUpdateFrame:
         frame = LLMMessagesUpdateFrame(messages=messages, run_llm=run_llm)
-        await self.context_sync.handle_messages_update(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
         return frame
 
     async def test_messages_added_at_the_end_are_appended(self):
@@ -1158,7 +1235,7 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         await self._set_up(deletes_items=True)
         note = _message("C", role="developer")
         append = LLMMessagesAppendFrame(messages=[note])
-        await self.context_sync.handle_messages_append(append)
+        await self.context_sync.handle_frame(append, FrameDirection.DOWNSTREAM)
         self.context.apply_realtime_patch(append.realtime_patch)
         self.sent.clear()
 
@@ -1185,7 +1262,7 @@ class RealtimeContextSyncEndAdditionTests(unittest.IsolatedAsyncioTestCase):
         await self._set_up()
 
         frame = LLMMessagesTransformFrame(transform=lambda messages: [*messages, _message("C")])
-        await self.context_sync.handle_messages_transform(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
 
         self.assertEqual(self.sent, [("append", ["C"], None)])
         self.assertEqual(self.warnings, [])
@@ -1268,7 +1345,9 @@ class RealtimeContextSyncEndRemovalTests(unittest.IsolatedAsyncioTestCase):
 
         self.context_sync.add_event_handler("on_append_messages", append_messages)
         self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
         self.context_sync.record_provider_item("item_first", self.first)
         self.context_sync.record_provider_item("item_second", self.second)
         self.context_sync.record_provider_item("item_third", self.third)
@@ -1276,7 +1355,7 @@ class RealtimeContextSyncEndRemovalTests(unittest.IsolatedAsyncioTestCase):
 
     async def _update(self, messages) -> LLMMessagesUpdateFrame:
         frame = LLMMessagesUpdateFrame(messages=messages)
-        await self.context_sync.handle_messages_update(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
         return frame
 
     async def test_the_last_messages_are_deleted_last_to_first(self):
@@ -1361,7 +1440,9 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
         self.context_sync.add_event_handler("on_append_messages", append_messages)
 
     async def _set_up(self):
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
         self.context_sync.conversation_set_up()
 
     async def test_an_appended_assistant_message_sends_nothing(self):
@@ -1369,7 +1450,7 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
         answer = _message("It's sunny.", role="assistant")
         frame = LLMMessagesAppendFrame(messages=[answer])
 
-        await self.context_sync.handle_messages_append(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
 
         self.assertEqual(frame.realtime_patch.appends, [answer])
         self.assertEqual(self.sent, [])
@@ -1380,10 +1461,11 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
     async def test_an_append_with_an_assistant_message_among_others_sends_none_of_them(self):
         await self._set_up()
 
-        await self.context_sync.handle_messages_append(
+        await self.context_sync.handle_frame(
             LLMMessagesAppendFrame(
                 messages=[_message("It's sunny.", role="assistant"), _message("And tomorrow?")]
-            )
+            ),
+            FrameDirection.DOWNSTREAM,
         )
 
         self.assertEqual(self.sent, [])
@@ -1392,13 +1474,14 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
     async def test_an_appended_user_or_developer_message_goes_through(self):
         await self._set_up()
 
-        await self.context_sync.handle_messages_append(
+        await self.context_sync.handle_frame(
             LLMMessagesAppendFrame(
                 messages=[
                     _message("The user is in Lisbon.", role="developer"),
                     _message("And tomorrow?"),
                 ]
-            )
+            ),
+            FrameDirection.DOWNSTREAM,
         )
 
         self.assertEqual(self.sent, [["The user is in Lisbon.", "And tomorrow?"]])
@@ -1410,7 +1493,7 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
             messages=[self.first, _message("It's sunny.", role="assistant"), _message("Thanks.")]
         )
 
-        await self.context_sync.handle_messages_update(frame)
+        await self.context_sync.handle_frame(frame, FrameDirection.DOWNSTREAM)
 
         self.assertEqual(len(frame.realtime_patch.insertions), 1)
         self.assertEqual(self.sent, [])
@@ -1420,10 +1503,11 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
     async def test_a_transform_that_adds_an_assistant_message_sends_nothing(self):
         await self._set_up()
 
-        await self.context_sync.handle_messages_transform(
+        await self.context_sync.handle_frame(
             LLMMessagesTransformFrame(
                 transform=lambda messages: [*messages, _message("It's sunny.", role="assistant")]
-            )
+            ),
+            FrameDirection.DOWNSTREAM,
         )
 
         self.assertEqual(self.sent, [])
@@ -1432,10 +1516,13 @@ class RealtimeContextSyncUserMessagesOnlyTests(unittest.IsolatedAsyncioTestCase)
     async def test_an_assistant_message_appended_before_the_conversation_is_set_up_is_handed_over(
         self,
     ):
-        await self.context_sync.handle_context(self.context, FrameDirection.DOWNSTREAM)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
 
-        await self.context_sync.handle_messages_append(
-            LLMMessagesAppendFrame(messages=[_message("It's sunny.", role="assistant")])
+        await self.context_sync.handle_frame(
+            LLMMessagesAppendFrame(messages=[_message("It's sunny.", role="assistant")]),
+            FrameDirection.DOWNSTREAM,
         )
 
         self.assertEqual(self.sent, [["It's sunny."]])

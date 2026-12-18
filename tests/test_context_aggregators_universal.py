@@ -33,8 +33,8 @@ from pipecat.frames.frames import (
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
-    LLMContextRealtimePreSeedFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -3971,17 +3971,6 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._pair_announces(pair), (True, False))
 
 
-class _OnTimeTranscriptRealtimeMetadataFrame(LLMServiceMetadataFrame):
-    """A realtime service whose transcript of the user is complete when the turn ends.
-
-    No kind of service implies this combination, so the frame states it itself.
-    """
-
-    @property
-    def user_transcript_can_trail_turn(self) -> bool:
-        return False
-
-
 class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
     """End-to-end tests for the trailing-write realtime mode."""
 
@@ -4253,24 +4242,27 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertIn("carries no patch from the realtime LLM service", warning)
         self.assertIn("RealtimeContextSync", warning)
 
-    async def test_the_assistant_warns_whether_or_not_the_user_transcript_trails_the_turn(self):
-        """The warning follows the service keeping its own conversation, a fact of its own."""
-        context, pair = self._build_pair()
-        warnings = self._capture_context_only_warnings()
+    async def test_the_assistant_warns_for_a_kind_that_keeps_its_own_conversation(self):
+        """The warning follows the kind the service announces in its metadata."""
         note = {"role": "developer", "content": "The order has shipped."}
+        for kind, warnings_expected in (
+            (LLMServiceKind.REALTIME, 1),
+            (LLMServiceKind.AUDIO_INPUT, 0),
+        ):
+            with self.subTest(kind=kind):
+                context, pair = self._build_pair()
+                warnings = self._capture_context_only_warnings()
 
-        await run_test(
-            pair.assistant(),
-            frames_to_send=[
-                _OnTimeTranscriptRealtimeMetadataFrame(
-                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
-                ),
-                LLMMessagesAppendFrame(messages=[note]),
-            ],
-        )
+                await run_test(
+                    pair.assistant(),
+                    frames_to_send=[
+                        LLMServiceMetadataFrame(service_name="FakeLLM", kind=kind),
+                        LLMMessagesAppendFrame(messages=[note]),
+                    ],
+                )
 
-        self.assertEqual(context.get_messages(), [note])
-        self.assertEqual(len(warnings), 1)
+                self.assertEqual(context.get_messages(), [note])
+                self.assertEqual(len(warnings), warnings_expected)
 
     async def test_the_assistant_applies_an_edit_with_no_patch_quietly_with_a_cascade_llm(self):
         context, pair = self._build_pair()
@@ -4359,12 +4351,12 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
                     frames_to_send=[announcement, announcement],
                 )
 
-                pre_seeds = [
-                    f for f in down_frames if isinstance(f, LLMContextRealtimePreSeedFrame)
+                attach_frames = [
+                    f for f in down_frames if isinstance(f, LLMContextRealtimeAttachFrame)
                 ]
-                self.assertEqual(len(pre_seeds), 2)
-                for pre_seed in pre_seeds:
-                    self.assertIs(pre_seed.context, context)
+                self.assertEqual(len(attach_frames), 2)
+                for attach_frame in attach_frames:
+                    self.assertIs(attach_frame.context, context)
                 self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
 
     async def test_only_a_service_that_keeps_its_own_conversation_is_sent_the_context(self):
@@ -4392,7 +4384,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
                 )
 
                 self.assertFalse(
-                    any(isinstance(f, LLMContextRealtimePreSeedFrame) for f in down_frames)
+                    any(isinstance(f, LLMContextRealtimeAttachFrame) for f in down_frames)
                 )
 
     async def test_audio_input_metadata_turns_on_late_transcript_handling_alone(self):
@@ -4421,36 +4413,6 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         # The service reads the context on each run, so the user aggregator applies a
         # context edit itself.
         self.assertIn(note, context.get_messages())
-
-    async def test_own_conversation_metadata_turns_on_context_edit_forwarding_alone(self):
-        context, pair = self._build_pair()
-        recommended = ExternalUserTurnStrategies()
-        note = {"role": "developer", "content": "The order has shipped."}
-
-        down_frames, _ = await run_test(
-            Pipeline([pair.user()]),
-            frames_to_send=[
-                _OnTimeTranscriptRealtimeMetadataFrame(
-                    service_name="FakeRealtimeLLM",
-                    kind=LLMServiceKind.REALTIME,
-                    user_turn_strategies=recommended,
-                ),
-                UserStartedSpeakingFrame(),
-                _transcription("Hello!"),
-                UserStoppedSpeakingFrame(),
-                SleepFrame(),
-                LLMMessagesAppendFrame(messages=[note]),
-            ],
-        )
-
-        # The provider keeps the conversation, so the service is sent the context and
-        # the context edit goes on to it unapplied.
-        self.assertTrue(any(isinstance(f, LLMContextRealtimePreSeedFrame) for f in down_frames))
-        self.assertTrue(any(isinstance(f, LLMMessagesAppendFrame) for f in down_frames))
-        # The transcript is complete when the turn ends, so the stop strategy waits for
-        # it and the user message is written then, ahead of any response.
-        self.assertTrue(recommended.stop[0].wait_for_transcript)
-        self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello!"}])
 
     async def test_an_audio_input_service_gets_the_user_message_when_its_response_starts(self):
         context, pair = self._build_pair()
