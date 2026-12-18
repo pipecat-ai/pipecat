@@ -103,19 +103,22 @@ class RawAudioTrack(AudioStreamTrack):
     supporting queued audio data with proper synchronization.
     """
 
-    def __init__(self, sample_rate: int, auto_silence: bool = True):
+    def __init__(self, sample_rate: int, auto_silence: bool = True, channels: int = 1):
         """Initialize the raw audio track.
 
         Args:
             sample_rate: The audio sample rate in Hz.
             auto_silence: If True, emit silence when the queue is empty. If False,
                 wait until audio data is available.
+            channels: Number of interleaved channels (1 for mono, 2 for stereo).
         """
         super().__init__()
         self._sample_rate = sample_rate
         self._auto_silence = auto_silence
+        self._channels = channels
+        self._layout = "stereo" if channels == 2 else "mono"
         self._samples_per_10ms = sample_rate * 10 // 1000
-        self._bytes_per_10ms = self._samples_per_10ms * 2  # 16-bit (2 bytes per sample)
+        self._bytes_per_10ms = self._samples_per_10ms * 2 * channels  # 16-bit
         self._timestamp = 0
         self._start = time.time()
         # Queue of (bytes, future), broken into 10ms sub chunks as needed
@@ -186,7 +189,7 @@ class RawAudioTrack(AudioStreamTrack):
         samples = np.frombuffer(chunk, dtype=np.int16)
 
         # Create AudioFrame
-        frame = AudioFrame.from_ndarray(samples[None, :], layout="mono")
+        frame = AudioFrame.from_ndarray(samples[None, :], layout=self._layout)
         frame.sample_rate = self._sample_rate
         frame.pts = self._timestamp
         frame.time_base = fractions.Fraction(1, self._sample_rate)
@@ -598,6 +601,7 @@ class SmallWebRTCClient:
             self._audio_output_track = RawAudioTrack(
                 sample_rate=self._out_sample_rate,
                 auto_silence=self._params.audio_out_auto_silence,
+                channels=self._params.audio_out_channels,
             )
             self._webrtc_connection.replace_audio_track(self._audio_output_track)
 

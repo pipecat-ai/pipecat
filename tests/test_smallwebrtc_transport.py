@@ -474,6 +474,27 @@ class TestTrackStatus(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestStereoOutputTrack(unittest.IsolatedAsyncioTestCase):
+    """Stereo output keeps the channel layout and 10 ms duration per chunk."""
+
+    async def test_stereo_output_keeps_layout_and_duration(self):
+        client, connection = await _fake_client(audio_out_enabled=True, audio_out_channels=2)
+        await connection.fire("connected")
+        (track,) = connection.audio_output_tracks
+
+        # 20 ms of 16 kHz, 16-bit interleaved stereo.
+        write = track.add_audio_bytes(bytes(16_000 // 50 * 2 * 2))
+        first = await track.recv()
+        second = await track.recv()
+
+        self.assertEqual(first.layout.name, "stereo")
+        self.assertEqual(second.layout.name, "stereo")
+        self.assertEqual(first.samples_per_channel, 160)
+        self.assertEqual(second.samples_per_channel, 160)
+        self.assertEqual((first.pts, second.pts), (0, 160))
+        self.assertTrue(write.result())
+
+
 class TestDroppedOutputTrack(unittest.IsolatedAsyncioTestCase):
     """A write waiting on an output track ends when the track is dropped, or it would time out."""
 
