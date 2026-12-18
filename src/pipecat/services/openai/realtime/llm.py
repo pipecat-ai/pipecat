@@ -1502,6 +1502,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             ],
         )
 
+        # The API will report the item back as added. Make sure we don't treat
+        # that as something the user said.
+        self._messages_added_manually[item.id] = True
+
         # Send the conversation item
         try:
             await self.send_client_event(events.ConversationItemCreateEvent(item=item))
