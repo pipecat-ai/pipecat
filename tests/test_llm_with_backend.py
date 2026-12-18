@@ -204,7 +204,8 @@ def _bound(
     connector: BackendConnector | None = None, *, realtime: bool = False
 ) -> BackendConnector:
     connector = connector or BackendConnector()
-    connector.bind(ConnectorContext(backend_name="backend", frontend_is_realtime=realtime))
+    kind = LLMServiceKind.REALTIME if realtime else LLMServiceKind.CASCADE
+    connector.bind(ConnectorContext(backend_name="backend", frontend_kind=kind))
     return connector
 
 
@@ -1426,7 +1427,7 @@ async def test_turn_completion_turned_on_after_an_early_delegation_is_left_alone
 
 @pytest.mark.parametrize("frontend_class", [_RealtimeFrontend, _AudioInputFrontend])
 def test_predictive_delegation_needs_a_text_frontend(frontend_class):
-    with pytest.raises(ValueError, match="text frontend"):
+    with pytest.raises(ValueError, match="takes the user's turn as text"):
         LLMWithBackend(
             frontend=frontend_class(),
             backend="backend",
