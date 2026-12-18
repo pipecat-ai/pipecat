@@ -105,6 +105,14 @@ reason.
     from the context as it is then.
   - Why: an opening system message in the context is deprecated in favor of
     `system_instruction` on the service, so sending one on an edit isn't built.
+- **The same message object in the conversation twice.**
+  - What happens: when a conversation holds one message object more than once, as when an app
+    appends the same dict twice, an `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame`
+    that removes one of them, or inserts next to one, can act on the other one in the
+    `LLMContext`, and can delete both items at the provider. Two messages with equal content
+    that are separate objects are unaffected.
+  - Why: a patch and the service's record of provider items identify a message by its object,
+    so they can't tell two occurrences of one object apart. Telling them apart isn't built.
 - **Only a message's text reaches the provider.**
   - What happens: every service sends the text of a message a frame adds, and leaves out its
     image and audio parts. (Rime Prism refuses an `LLMMessagesAppendFrame` whose message holds
