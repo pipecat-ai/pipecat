@@ -708,19 +708,28 @@ def warnings():
     logger.remove(sink)
 
 
-def test_single_setup_selects_the_default_model():
-    service = GradiumTTSService(api_key="key")
+@pytest.mark.asyncio
+async def test_single_setup_selects_the_default_model(server):
+    await _speak(GradiumTTSService(api_key="key"), [TTSSpeakFrame("Hello.")])
 
-    assert service._build_setup_msg("ctx")["model_name"] == "default"
+    [setup] = server.of_type("setup")
+    assert setup["model_name"] == "default"
 
 
 @pytest.mark.asyncio
-async def test_single_model_update_is_not_reported_as_unsupported(warnings):
+async def test_single_model_update_is_not_reported_as_unsupported(server, warnings):
     service = GradiumTTSService(api_key="key")
 
-    await service._update_settings(GradiumTTSService.Settings(model="other-model"))
+    await _speak(
+        service,
+        [
+            TTSUpdateSettingsFrame(delta=service.Settings(model="other-model")),
+            TTSSpeakFrame("Hello."),
+        ],
+    )
 
-    assert service._build_setup_msg("ctx")["model_name"] == "other-model"
+    [setup] = server.of_type("setup")
+    assert setup["model_name"] == "other-model"
     assert not any("not currently supported" in w for w in warnings)
 
 
