@@ -27,6 +27,9 @@ uv run pytest tests/test_name.py::test_function_name
 # Preview changelog
 uv run towncrier build --draft --version Unreleased
 
+# Check changelog fragment names (CI runs this on every PR)
+uv run python scripts/check-changelog-fragments.py
+
 # Run a behavioral eval scenario against a running bot (started with `python bot.py`)
 pipecat eval run scenarios/<name>.yaml --bot-url ws://localhost:7860/ws
 
@@ -77,9 +80,9 @@ All data flows as **Frame** objects through a pipeline of **FrameProcessors**:
 
 - **Services** (`src/pipecat/services/`): 60+ AI provider integrations (STT, TTS, LLM, etc.). Extend base classes: `AIService`, `LLMService`, `STTService`, `TTSService`, `VisionService`.
 
-- **Serializers** (`src/pipecat/serializers/`): Convert frames to/from wire formats for WebSocket transports. `FrameSerializer` base class defines `serialize()` and `deserialize()`. Telephony serializers (Twilio, Plivo, Vonage, Telnyx, Exotel, Genesys) handle provider-specific protocols and audio encoding (e.g., μ-law).
+- **Serializers** (`src/pipecat/serializers/`): Convert frames to/from wire formats for WebSocket transports. `FrameSerializer` base class defines `serialize()` and `deserialize()`. Telephony serializers (Twilio, Plivo, Vonage, Telnyx, Exotel, Genesys, Amazon Connect) handle provider-specific protocols and audio encoding (e.g., μ-law).
 
-- **RTVI** (`src/pipecat/processors/frameworks/rtvi/`): Real-Time Voice Interface protocol bridging clients and the pipeline. `RTVIProcessor` handles incoming client messages (text input, audio, DTMF keypresses, function call results). `RTVIObserver` converts pipeline frames to outgoing messages: user/bot speaking events, transcriptions, LLM/TTS lifecycle, function calls, metrics, and audio levels.
+- **RTVI** (`src/pipecat/processors/frameworks/rtvi/`): Real-Time Voice Interface protocol bridging clients and the pipeline. `RTVIProcessor` handles incoming client messages (text input, audio, DTMF keypresses, function call results). `RTVIObserver` converts pipeline frames to outgoing messages: user/bot speaking events, transcriptions, LLM/TTS lifecycle, function calls, metrics, and audio levels. The protocol's specification lives in `rtvi/spec/`: a change to what the server sends or accepts goes in `MESSAGES` there too, and a released version's wire format never changes — see `rtvi/spec/README.md`.
 
 - **Observers** (`src/pipecat/observers/`): Monitor frame flow without modifying the pipeline. Passed to `PipelineWorker` via the `observers` parameter. Implement `on_process_frame()` and `on_push_frame()` callbacks.
 
@@ -210,6 +213,8 @@ This applies to everything that documents the code — comments, docstrings, com
 
 ## Service Implementation
 
+Before writing a new service, plan it with the `pipecat-architecture` skill (`.claude/skills/pipecat-architecture/SKILL.md`, `new <what to build>`): it picks the base class, lists what the base already handles so the service doesn't rebuild it or keep its own copy of that state, and names the sibling services to follow.
+
 When adding a new service:
 
 1. Extend the appropriate base class (`STTService`, `TTSService`, `LLMService`, etc.)
@@ -220,9 +225,24 @@ When adding a new service:
 6. Add metrics tracking via `MetricsData` if relevant
 7. Follow the pattern of existing services in `src/pipecat/services/`
 
+### Expression adapters
+
+A TTS service performs expressive conversation's tags through an expression adapter, a `BaseExpressionAdapter` (`src/pipecat/adapters/tts/base_expression_adapter.py`); provider adapters live in `src/pipecat/adapters/tts/services/`. When adding one:
+
+- Add an adapter only for a model that performs sounds, deliveries or emphasis; pauses alone don't qualify. Choose it by model or voice in `get_expression_adapter()`, returning `BaseExpressionAdapter()` for a model that performs none.
+- Declare what the service performs in `ExpressionCapabilities`, by the provider's own names. Where the provider takes free text, set `allows_free_text_delivery` or `allows_free_text_sounds` for that kind instead of listing names.
+- Map each universal name (`ExpressionDelivery`, `ExpressionSound`) the provider names differently in `service_vocabulary`, keyed by members.
+- A name the provider performs that has no universal name gets one in the enums: one spelling per word, an adjective for a delivery and a base word for a sound. Synonyms stay distinct, and sounds that aren't a voice get none. Add the adapter to `ADAPTERS` in `tests/test_universal_names.py`, which checks that every declared voice is reached.
+- Set markup apart from the words with spaces, and have the service report provider markup in its word timestamps as one bracketed word, so word tracking lines up.
+- Add an example in `examples/expressive-conversation/` and an entry in `evals/release/manifest.yaml`.
+
 ## Testing
 
 **Unit tests.** Test utilities live in `src/pipecat/tests/utils.py`. Use `run_test()` to send frames through a pipeline and assert expected output frames in each direction. Use `SleepFrame(sleep=N)` to add delays between frames.
+
+**Tests use the public API.** A test that reads private state or patches private methods checks how the code works rather than what it does, and breaks when the internals change. So a test reads and sets state only through public classes, methods, events and frames: no `obj._x`, no private import from `pipecat`, no patching a private method or attribute. A test's own subclass may still use its base class's protected members through `self`. Don't make something public only so a test can reach it; test the behavior it produces instead. `scripts/check-test-private-access.py` enforces this (pre-commit and CI) against `scripts/test-private-access-baseline.txt`, the accesses that predate the rule, which can only shrink: after removing some, run the script with `--update`.
+
+To test code that talks to something outside (an SDK client, a WebSocket, an HTTP session), fake that thing and put the fake in at the public name the module imports, such as `pipecat.transports.daily.transport.CallClient`, or pass it to the constructor. The fake records what it is asked to do and fires the outside's events the way the real one does, from another thread if the real one does. Run the code in a pipeline, with `run_test()` or a `PipelineWorker`, and drive it with frames, public methods and the fake's events. Then check the frames it pushes, the events it emits (`add_event_handler`) and what the fake received. For timing, patch the module's `time` or `asyncio` with a fake clock rather than a private constant, and wait for a condition rather than a fixed sleep. To check that something did not happen, let the pipeline drain first (`flush_pipeline()`).
 
 **Behavioral evals.** `pipecat.evals` (`src/pipecat/evals/`) drives a *real bot* end-to-end and checks its behavior — use it to confirm a feature works (interruptions, function calls, vision, multi-turn, transcription, DTMF) rather than only checking frame plumbing. A **scenario** is one such check: a conversation to hold with the bot and how to decide whether the bot behaved properly. A YAML file lists one or more under `scenarios:`, each with a `name:`, and any scenario key at the file's top level is the default for all of them (a scenario that sets the same key replaces it whole). Each runs on its own, against its own bot, named `<file>/<scenario>`. The harness connects to the bot's **eval transport** as an RTVI client, plays the user's side (synthesizing audio in audio mode), and judges the bot's side.
 
@@ -236,7 +256,7 @@ To confirm a behavior while developing:
 1. Run the bot with the dev runner: `python bot.py --port 7860`
 2. Run a scenario of either kind against it: `pipecat eval run scenarios/<name>.yaml --bot-url ws://localhost:7860/ws -v`
 
-Every simulation run saves its conversation (what each side said and the bot's function calls) to `<stem>.conversation.json`, in the format the `pipecat.evals.conversation` module docstring describes. `pipecat eval judge <scenario.yaml> -s <name> <files...>` judges saved conversations again against the simulation's `success` and judged metrics, with a reason for every verdict and without the bot; from Python, `EvalSimulationJudge(simulation).judge(messages)` (`src/pipecat/evals/simulation_judge.py`) does the same. Use it to tune a criterion's wording on runs you already have. `EvalConversationObserver` (`pipecat.evals.conversation_observer`) records the same file from a bot's own pipeline, so a real call is judged the same way.
+Every simulation run saves its conversation (what each side said and the bot's function calls) to `<stem>.conversation.json`, in the format the `pipecat.evals.conversation` module docstring describes. `pipecat eval judge <scenario.yaml> -s <name> <files...>` judges saved conversations again against a simulation's `success` and judged metrics, or a rubric's (an entry with `success:` and no `persona:` or `turns:`, `EvalRubric`), with a reason for every verdict and without the bot; from Python, `EvalSimulationJudge(simulation).judge(messages)` (`src/pipecat/evals/simulation_judge.py`) does the same. Use it to tune a criterion's wording on runs you already have. `EvalConversationObserver` (`pipecat.evals.conversation_observer`) records the same file from a bot's own pipeline, so a real call is judged the same way.
 
 For many bots at once, `pipecat eval suite <manifest.yaml>` spawns each bot and runs its scenarios in parallel; a manifest lists both kinds under `scenarios:`, and `-k simulation` runs only the simulations. A manifest entry may also carry a `runner_body:` (the `/start` body the bot would normally get, as a `path:` to a file or inline `data:`), a `concurrency:` cap of its own, and a `name:` that labels its runs when several entries share one bot. Reusable scenarios and the pre-release validation manifest live in `evals/release/` — see its `README.md` for the full workflow (prerequisites: `TYPESAFE_API_KEY` exported for the Jev judge, a local Ollama `gemma4:12b` for the judge's explainer and the simulated caller, plus Kokoro/Moonshine for audio mode) and the `pipecat.evals.script` and `pipecat.evals.simulation` module docstrings for the two file formats.
 

@@ -10,7 +10,6 @@ import asyncio
 import base64
 import json
 import unittest
-from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -18,11 +17,11 @@ import pytest
 import websockets
 from aiohttp import web
 from websockets.asyncio.server import serve
-from websockets.protocol import State
 
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     ErrorFrame,
+    InterruptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -34,7 +33,6 @@ from pipecat.services.xai.tts import (
     XAITTSService,
     XAITTSSettings,
     XAIWebsocketTTSSettings,
-    _xai_word_times,
 )
 from pipecat.tests.utils import run_test
 
@@ -184,22 +182,41 @@ async def test_run_xai_websocket_tts_success():
 @pytest.mark.asyncio
 async def test_xai_websocket_interruption_sends_text_clear():
     """On barge-in the WS service cancels via text.clear and keeps the socket open."""
-    tts_service = XAITTSService(api_key="test-key", sample_rate=24000)
+    connections = []
+    messages = []
+    audio_bytes = b"\x00\x01\x02\x03" * 1024
 
-    websocket = AsyncMock()
-    websocket.state = State.OPEN
-    tts_service._websocket = websocket
+    async def handler(ws):
+        connections.append(ws)
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                messages.append(msg)
+                if msg.get("type") == "text.done":
+                    # Audio with no audio.done leaves the utterance in progress.
+                    delta = base64.b64encode(audio_bytes).decode("ascii")
+                    await ws.send(json.dumps({"type": "audio.delta", "delta": delta}))
+        except websockets.ConnectionClosed:
+            pass
 
-    with (
-        patch.object(tts_service, "_connect", new=AsyncMock()) as connect_spy,
-        patch.object(tts_service, "_disconnect", new=AsyncMock()) as disconnect_spy,
-    ):
-        await tts_service.on_audio_context_interrupted("ctx-1")
+    async with serve(handler, "127.0.0.1", 0) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
+        tts_service = XAITTSService(
+            api_key="test-key", base_url=f"ws://{host}:{port}/v1/tts", sample_rate=24000
+        )
 
-    sent = [json.loads(call.args[0]) for call in websocket.send.call_args_list]
-    assert {"type": "text.clear"} in sent
-    assert not connect_spy.called
-    assert not disconnect_spy.called
+        await run_test(
+            tts_service,
+            frames_to_send=[
+                TTSSpeakFrame(text="Hello from xAI."),
+                _SleepAfterSpeak(0.3),
+                InterruptionFrame(),
+                _SleepAfterSpeak(0.3),
+            ],
+        )
+
+    assert {"type": "text.clear"} in messages
+    assert len(connections) == 1
 
 
 @pytest.mark.asyncio
@@ -330,36 +347,85 @@ async def test_xai_websocket_audio_clear_handled():
     assert not any(isinstance(frame, ErrorFrame) for frame in down_frames + up_frames)
 
 
-def test_xai_word_times_splits_and_carries_partials():
+async def _spoken_words(text: str, timestamp_deltas: list[dict]) -> list[TTSTextFrame]:
+    """Speak through a server that sends these timestamp payloads, and return the words."""
+    audio_bytes = b"\x00\x01\x02\x03" * 1024
+
+    async def handler(ws):
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                if msg.get("type") == "text.done":
+                    delta = base64.b64encode(audio_bytes).decode("ascii")
+                    await ws.send(json.dumps({"type": "audio.delta", "delta": delta}))
+                    for timestamps in timestamp_deltas:
+                        await ws.send(
+                            json.dumps(
+                                {"type": "audio.delta", "delta": "", "audio_timestamps": timestamps}
+                            )
+                        )
+                    await ws.send(json.dumps({"type": "audio.done", "trace_id": "t"}))
+        except websockets.ConnectionClosed:
+            pass
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
+        tts_service = XAITTSService(
+            api_key="test-key", base_url=f"ws://{host}:{port}/v1/tts", sample_rate=24000
+        )
+
+        down_frames, _ = await run_test(
+            tts_service,
+            frames_to_send=[TTSSpeakFrame(text=text), _SleepAfterSpeak(0.3)],
+        )
+
+    return [frame for frame in down_frames if isinstance(frame, TTSTextFrame)]
+
+
+def _start_offsets(words: list[TTSTextFrame]) -> list[float]:
+    """Each word's start, in seconds after the first word's."""
+    pts = [frame.pts for frame in words]
+    assert all(p is not None for p in pts)
+    return [(p - pts[0]) / 1e9 for p in pts]  # pyright: ignore[reportOperatorIssue]
+
+
+@pytest.mark.asyncio
+async def test_xai_word_times_splits_and_carries_partials():
     """Character timings convert to absolute word starts, carrying partials across chunks."""
-    # Chunk 1: "Hi there" — "there" has no terminating space, so it is partial.
+    # Chunk 1: "Hi there", where "there" has no terminating space, so it is partial.
     chars = ["H", "i", " ", "t", "h", "e", "r", "e"]
     times = [[i * 0.1, (i + 1) * 0.1] for i in range(len(chars))]
-    word_times, partial, partial_start = _xai_word_times(chars, times)
-    assert word_times == [("Hi", 0.0)]
-    assert partial == "there"
-    assert partial_start == pytest.approx(0.3)
-
-    # Chunk 2: "! ok" — finishes "there!" then starts a new partial "ok". xAI times
-    # are absolute across the utterance, so they are used as-is (no offset).
+    # Chunk 2: "! ok" finishes "there!" then starts "ok", which audio.done ends. xAI
+    # times are absolute across the utterance, so they are used as-is (no offset).
     chars2 = ["!", " ", "o", "k"]
     times2 = [[2.0, 2.05], [2.05, 2.1], [2.1, 2.15], [2.15, 2.2]]
-    word_times2, partial2, partial2_start = _xai_word_times(
-        chars2, times2, partial_word=partial, partial_word_start_time=partial_start
+
+    words = await _spoken_words(
+        "Hi there! ok",
+        [
+            {"graph_chars": chars, "graph_times": times},
+            {"graph_chars": chars2, "graph_times": times2},
+        ],
     )
-    assert word_times2 == [("there!", pytest.approx(0.3))]
-    assert partial2 == "ok"
-    assert partial2_start == pytest.approx(2.1)
+
+    assert [frame.text for frame in words] == ["Hi", "there!", "ok"]
+    assert _start_offsets(words) == pytest.approx([0.0, 0.3, 2.1])
 
 
-def test_xai_word_times_length_mismatch_is_safe():
+@pytest.mark.asyncio
+async def test_xai_word_times_length_mismatch_is_safe():
     """A chars/times length mismatch yields no words and preserves the partial."""
-    word_times, partial, partial_start = _xai_word_times(
-        ["a", "b"], [[0.0, 0.1]], partial_word="x", partial_word_start_time=1.0
+    words = await _spoken_words(
+        "Hi there",
+        [
+            {"graph_chars": list("Hi th"), "graph_times": [[i * 0.1, 0.0] for i in range(5)]},
+            {"graph_chars": ["a", "b"], "graph_times": [[0.0, 0.1]]},
+            {"graph_chars": list("ere"), "graph_times": [[i * 0.1, 0.0] for i in range(5, 8)]},
+        ],
     )
-    assert word_times == []
-    assert partial == "x"
-    assert partial_start == 1.0
+
+    assert [frame.text for frame in words] == ["Hi", "there"]
+    assert _start_offsets(words) == pytest.approx([0.0, 0.3])
 
 
 @pytest.mark.asyncio

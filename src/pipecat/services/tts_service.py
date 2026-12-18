@@ -9,7 +9,7 @@
 import asyncio
 import uuid
 from abc import abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import (
@@ -20,6 +20,7 @@ from loguru import logger
 from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
+from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.expressive.formatter import (
     EXPRESSION_TAG_PATTERN,
@@ -49,6 +50,7 @@ from pipecat.frames.frames import (
     TextFrame,
     TextType,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     TTSAudioRawFrame,
     TTSMetadataFrame,
     TTSSpeakFrame,
@@ -64,7 +66,12 @@ from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.context.aggregated_frame_sequencer import AggregatedFrameSequencer
 from pipecat.utils.context.audio_context_manager import AudioContextFrame, AudioContextManager
-from pipecat.utils.context.word_timestamp_tracker import WordTimestamp, WordTimestampTracker
+from pipecat.utils.context.word_timestamp_tracker import (
+    WordTime,
+    WordTimestamp,
+    WordTimestampTracker,
+    word_time_end,
+)
 from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.string import resolve_sentence_tokenizer_language
@@ -73,6 +80,7 @@ from pipecat.utils.text.base_text_filter import BaseTextFilter
 from pipecat.utils.text.pattern_pair_aggregator import PatternMatch
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 from pipecat.utils.text.skip_tags_aggregator import SkipTagsAggregator
+from pipecat.utils.text.speakers import SPEAKER_TAG, tts_speaker
 from pipecat.utils.text.transforms.pronunciations import (
     PronunciationTransform,
     pronunciation_transform,
@@ -114,12 +122,15 @@ class TTSContext:
         spoken_expression: The delivery and sounds of the words the service
             reports speaking in this context. Part of expressive conversation
             (alpha).
+        speaker: The speaker of the text being spoken in this context, for a
+            service that voices several speakers.
     """
 
     append_to_context: bool = True
     push_assistant_aggregation: bool = False
     interruptible: bool = True
     spoken_expression: SpokenExpression = field(default_factory=SpokenExpression)
+    speaker: TranscriptionSpeaker | None = None
 
 
 @dataclass
@@ -128,6 +139,13 @@ class _AudioContextPlayback:
 
     received_audio: bool = False
     stop_frame_due: bool = False
+    # TTSTextFrames, and any frames queued behind them that arrived before audio,
+    # are held until the audio confirms that the text was actually spoken.
+    held_frames: list[Frame] = field(default_factory=list)
+    # The rate of the context's latest audio, and the resampler converting it
+    # when it isn't the service's rate.
+    audio_rate: int = 0
+    resampler: BaseAudioResampler | None = None
 
 
 # The text types an LLM writes its replies in, where expressive conversation
@@ -397,8 +415,6 @@ class TTSService(AIService):
             name=str(self), streaming=self._is_streaming_tokens
         )
 
-        self._resampler = create_stream_resampler()
-
         self._tts_contexts: dict[str, TTSContext] = {}
         self._streamed_text: str = ""
         self._sent_non_whitespace_in_context: bool = False
@@ -429,6 +445,9 @@ class TTSService(AIService):
 
         # Whether the TTS process is currently yielding audio frames synchronously.
         self._is_yielding_frames_synchronously = False
+        # Contexts with a run_tts generator still running. A context isn't idle
+        # while its audio is still being synthesized, however long that takes.
+        self._synthesizing_context_ids: set[str] = set()
 
         self._expression_adapter = self.expression_adapter_class()
         # Formats the expression tags an LLM writes, when the pipeline has
@@ -512,19 +531,53 @@ class TTSService(AIService):
     def service_metadata_frame(self) -> TTSMetadataFrame | None:
         """Build the TTS metadata frame broadcast at start.
 
-        Overrides :meth:`AIService.service_metadata_frame`. With expressive
-        conversation on, a :class:`~pipecat.frames.frames.TTSMetadataFrame`
-        carries its expression adapter's capabilities; otherwise nothing is
-        broadcast.
+        Overrides :meth:`AIService.service_metadata_frame`. A
+        :class:`~pipecat.frames.frames.TTSMetadataFrame` carries the speakers
+        the service voices, if several, and with expressive conversation on,
+        its expression adapter's capabilities.
 
         Returns:
-            The metadata frame, or None when expressive conversation is off.
+            The metadata frame, or None when there is nothing to broadcast.
         """
-        if not self._expression_formatter:
+        speakers = self.speakers
+        if not self._expression_formatter and not speakers:
             return None
-        return TTSMetadataFrame(
-            service_name=self.name, expression=self.get_expression_adapter().capabilities()
+        expression = (
+            self.get_expression_adapter().capabilities() if self._expression_formatter else None
         )
+        return TTSMetadataFrame(service_name=self.name, expression=expression, speakers=speakers)
+
+    @property
+    def speakers(self) -> list[str] | None:
+        """The names of the speakers the service voices, or None for a single voice.
+
+        A service that voices several speakers returns their names, in order.
+        The LLM is then taught to open each line with the speaker's tag, their
+        place in that order, ``<s0>`` for the first, and the service reads the
+        tag out of the text: it speaks and shows clients the text without it,
+        carries the speaker on its frames, and tells :meth:`current_speaker`
+        while it synthesizes. The speakers can change with the settings, and
+        the LLM is told when they do. Speakers need sentence text aggregation.
+
+        Returns:
+            The speakers' names, in order, or None for a single voice.
+        """
+        return None
+
+    def current_speaker(self, context_id: str) -> TranscriptionSpeaker | None:
+        """The speaker of the text being synthesized in a context.
+
+        For a service that voices several speakers, called from ``run_tts``.
+
+        Args:
+            context_id: The context the text is synthesized in.
+
+        Returns:
+            The speaker, by name and place in :attr:`speakers` (from 1), or
+            None for a service with a single voice.
+        """
+        context = self._tts_contexts.get(context_id)
+        return context.speaker if context else None
 
     async def start_tts_usage_metrics(self, text: str):
         """Record TTS usage metrics.
@@ -599,6 +652,8 @@ class TTSService(AIService):
         """
         await super().setup(setup)
         self._sample_rate = self._init_sample_rate or setup.audio_out_sample_rate
+        source = "service" if self._init_sample_rate else "pipeline"
+        logger.debug(f"{self}: TTS sample rate {self._sample_rate} Hz (from {source})")
         if setup.enable_expressive_conversation:
             self._expression_formatter = ExpressionFormatter(self.get_expression_adapter, self)
             self._aggregated_frame_sequencer.llm_markup = EXPRESSION_TAG_PATTERN
@@ -613,6 +668,13 @@ class TTSService(AIService):
                 [*EXPRESSION_TAGS, *own_tags],
                 aggregation_type=self._text_aggregation_mode,
                 language=self._text_aggregator.language,
+            )
+        # A sentence never ends inside a speaker tag, so sentence aggregation
+        # gives the service each tag whole.
+        if self.speakers and self._text_aggregation_mode == TextAggregationMode.TOKEN:
+            logger.warning(
+                f"{self}: speakers need sentence text aggregation; with token "
+                "aggregation, frames and the context don't carry the speaker"
             )
 
     async def start(self, frame: StartFrame):
@@ -646,6 +708,7 @@ class TTSService(AIService):
         await super().cancel(frame)
         # Prompt stop of audio production. cleanup() repeats this idempotently.
         await self._stop_audio_context_task()
+        await self._report_streamed_text_usage()
 
     async def cleanup(self):
         """Release TTS resources at teardown."""
@@ -812,6 +875,9 @@ class TTSService(AIService):
         The base class logs the synthesized text before invoking this method, so
         implementations should not log it again.
 
+        Audio frames can carry the provider's own sample rate: the base class
+        resamples them to :attr:`sample_rate` as they play.
+
         Args:
             text: The text to synthesize into speech.
             context_id: Unique identifier for this TTS context.
@@ -879,11 +945,17 @@ class TTSService(AIService):
 
         """
         is_yielding_frames = False
-        async for frame in generator:
-            if frame:
-                await self.append_to_audio_context(context_id, frame)
-                if isinstance(frame, TTSAudioRawFrame):
-                    is_yielding_frames = True
+        self._synthesizing_context_ids.add(context_id)
+        try:
+            async for frame in generator:
+                if frame:
+                    await self.append_to_audio_context(context_id, frame)
+                    if isinstance(frame, TTSAudioRawFrame):
+                        is_yielding_frames = True
+        finally:
+            self._synthesizing_context_ids.discard(context_id)
+            # The context's idle timeout starts once its request ends.
+            self._refresh_audio_context(context_id)
 
         self._is_yielding_frames_synchronously = is_yielding_frames
 
@@ -960,7 +1032,7 @@ class TTSService(AIService):
         """Start tracking word timestamps from the current time."""
         for cached in self._word_timestamp_tracker.start(self.get_clock().get_time()):
             await self._add_word_timestamps(
-                [(cached.word, cached.timestamp)],
+                [(cached.word, cached.timestamp, cached.end)],
                 cached.context_id,
                 includes_inter_frame_spaces=cached.includes_inter_frame_spaces,
             )
@@ -971,7 +1043,7 @@ class TTSService(AIService):
 
     async def add_word_timestamps(
         self,
-        word_times: list[tuple[str, float]],
+        word_times: Sequence[WordTime],
         context_id: str | None = None,
         includes_inter_frame_spaces: bool | None = None,
         pre_merge_tokens: bool = False,
@@ -984,7 +1056,10 @@ class TTSService(AIService):
         via _add_word_timestamps.
 
         Args:
-            word_times: List of (word, timestamp) tuples where timestamp is in seconds.
+            word_times: List of (word, timestamp) tuples where timestamp is in seconds,
+                or (word, timestamp, end) tuples when the provider reports where each
+                word ends. Word ends let the next context's words start where this
+                context's words end, rather than where its last word starts.
             context_id: Unique identifier for the TTS context.
             includes_inter_frame_spaces: When True, each emitted TTSTextFrame carries
                 ``includes_inter_frame_spaces=True`` so downstream consumers do not inject
@@ -1002,14 +1077,15 @@ class TTSService(AIService):
 
         ifs = bool(includes_inter_frame_spaces)
         if context_id and self.audio_context_available(context_id):
-            for word, timestamp in word_times:
+            for word_time in word_times:
                 await self.append_to_audio_context(
                     context_id,
                     WordTimestamp(
-                        word=word,
-                        timestamp=timestamp,
+                        word=word_time[0],
+                        timestamp=word_time[1],
                         context_id=context_id,
                         includes_inter_frame_spaces=ifs,
+                        end=word_time_end(word_time),
                     ),
                 )
         elif context_id is not None:
@@ -1314,6 +1390,8 @@ class TTSService(AIService):
             sound = TTSTextFrame(text, text_type=text_type)
             sound.pts = frame.pts
             sound.context_id = frame.context_id
+            if isinstance(frame, TTSTextFrame):
+                sound.speaker = frame.speaker
             sound.will_be_spoken = True
             # The context records the sound's tag with the text around it.
             sound.append_to_context = False
@@ -1327,9 +1405,10 @@ class TTSService(AIService):
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
         """Apply a TTS settings delta.
 
-        Translates language to service-specific value before applying. With
-        expressive conversation on, broadcasts the service's metadata again
-        when the change alters what it can perform.
+        Translates language to service-specific value before applying.
+        Broadcasts the service's metadata again when the change alters the
+        speakers it voices or, with expressive conversation on, what it can
+        perform.
 
         Args:
             delta: A TTS settings delta.
@@ -1345,14 +1424,24 @@ class TTSService(AIService):
         capabilities = (
             self._expression_formatter.capabilities() if self._expression_formatter else None
         )
+        speakers = self.speakers
         changed = await super()._update_settings(delta)
 
         if is_given(language):
             self._text_aggregator.set_language(language)
             self._skipped_text_aggregator.set_language(language)
 
-        # A setting such as the model can change what the service performs.
-        if self._expression_formatter and self._expression_formatter.capabilities() != capabilities:
+        # A setting such as the model can change what the service performs, and
+        # one such as the voices the speakers it voices.
+        if self.speakers != speakers:
+            # With no speakers left, the frame still tells the LLM to stop
+            # writing their tags.
+            await self.broadcast_frame_instance(
+                self.service_metadata_frame() or TTSMetadataFrame(service_name=self.name)
+            )
+        elif (
+            self._expression_formatter and self._expression_formatter.capabilities() != capabilities
+        ):
             await self.broadcast_service_metadata()
 
         return changed
@@ -1414,7 +1503,7 @@ class TTSService(AIService):
         # to complete its text.
         context_id = self._turn_context_id
         if context_id in self._tts_contexts and not self.audio_context_available(context_id):
-            await self._apply_force_complete(context_id)
+            await self._apply_force_complete(context_id, received_audio=False)
             del self._tts_contexts[context_id]
 
         await self._hold_frames_while_audio_contexts_open()
@@ -1422,8 +1511,7 @@ class TTSService(AIService):
         # Log accumulated streamed text and emit aggregated usage metric.
         if self._streamed_text:
             logger.debug(f"{self}: Generating TTS [{self._streamed_text}]")
-            await super().start_tts_usage_metrics(self._streamed_text)
-            self._streamed_text = ""
+        await self._report_streamed_text_usage()
 
         # Reset aggregator state
         self._sent_non_whitespace_in_context = False
@@ -1485,7 +1573,8 @@ class TTSService(AIService):
         if self._expression_formatter and frame.text_type in _EXPRESSIVE_TEXT_TYPES:
             # Text of its own, apart from any response it is spoken in the middle of.
             self._expression_formatter.restate_delivery()
-            await self._speak_expression(text_frame, speak_context_id, whole=True)
+            for part in self._speaker_parts(text_frame, speak_context_id):
+                await self._speak_expression(part, speak_context_id, whole=True)
             self._expression_formatter.restate_delivery()
         else:
             await self._handle_aggregated_text(text_frame, speak_context_id)
@@ -1528,7 +1617,7 @@ class TTSService(AIService):
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         """Reset the turn and drop interruptible audio contexts."""
         self._sent_non_whitespace_in_context = False
-        self._streamed_text = ""
+        await self._report_streamed_text_usage()
         self._text_aggregation_metrics_started = False
 
         await self._text_aggregator.handle_interruption()
@@ -1556,10 +1645,12 @@ class TTSService(AIService):
         if interrupt_playing:
             await self._stop_audio_context_task()
             await self.reset_word_timestamps()
-            # Next words follow the uninterruptible words still to play.
+            # Next words follow the uninterruptible words still to play, not the
+            # end of the words just dropped.
             self._word_timestamp_tracker.last_pts = (
                 self._word_timestamp_tracker.uninterruptible_last_pts
             )
+            self._word_timestamp_tracker.last_end_pts = 0
 
         self._audio_context_manager.reset()
         self._aggregated_frame_sequencer.clear(keep_contexts=preserved)
@@ -1647,7 +1738,7 @@ class TTSService(AIService):
         # sorted immediately before its first progress frame (ties broken by push order).
         # Only on the word-timestamp path (push_text_frames services have no progress frames).
         if frame.will_be_spoken and frame.pts is None and not self._push_text_frames:
-            frame.pts = max(self._word_timestamp_tracker.last_pts, self.get_clock().get_time())
+            frame.pts = self._word_timestamp_tracker.baseline(self.get_clock().get_time())
 
     #
     # Text to speech
@@ -1657,6 +1748,15 @@ class TTSService(AIService):
     def _is_streaming_tokens(self) -> bool:
         """Whether the service is streaming tokens directly without sentence aggregation."""
         return self._text_aggregation_mode == TextAggregationMode.TOKEN
+
+    async def _report_streamed_text_usage(self):
+        """Report the usage of the text streamed since the last report."""
+        # Cleared before the await: an interruption or cancel handled while the
+        # push is suspended must not report the same text again.
+        streamed_text = self._streamed_text
+        self._streamed_text = ""
+        if streamed_text:
+            await super().start_tts_usage_metrics(streamed_text)
 
     async def _handle_text(self, frame: TextFrame):
         """Aggregate LLM text and speak each aggregation."""
@@ -1680,10 +1780,58 @@ class TTSService(AIService):
         context_id = context_id or self.create_context_id()
         if src_frame.text_type in self._skip_text_types:
             await self._push_skipped_text(src_frame, context_id)
-        elif self._expression_formatter and src_frame.text_type in _EXPRESSIVE_TEXT_TYPES:
-            await self._speak_expression(src_frame, context_id)
-        elif (text := self._trim_text(src_frame.text)) is not None:
-            await self._speak_text(src_frame, text, context_id)
+            return
+        for frame in self._speaker_parts(src_frame, context_id):
+            if self._expression_formatter and frame.text_type in _EXPRESSIVE_TEXT_TYPES:
+                await self._speak_expression(frame, context_id)
+            elif (text := self._trim_text(frame.text)) is not None:
+                await self._speak_text(frame, text, context_id)
+
+    def _speaker_parts(
+        self, src_frame: AggregatedTextFrame, context_id: str
+    ) -> Iterator[AggregatedTextFrame]:
+        """Split a unit at its speaker tags into a frame for each speaker's part.
+
+        Each part is spoken and shown without the tag, and carries its speaker,
+        which is the context's current speaker while the part is spoken. A unit
+        with no tag goes on in the speaker before it. A service with a single
+        voice gets the unit as it is.
+        """
+        speakers = self.speakers
+        if not speakers:
+            yield src_frame
+            return
+        context = self._tts_contexts.setdefault(
+            context_id, TTSContext(interruptible=src_frame.interruptible)
+        )
+        speaker = context.speaker or tts_speaker(speakers, 0)
+        text = src_frame.text
+        if not SPEAKER_TAG.search(text):
+            context.speaker = src_frame.speaker = speaker
+            yield src_frame
+            return
+        position = 0
+        for tag in [*SPEAKER_TAG.finditer(text), None]:
+            part = text[position : tag.start() if tag else len(text)]
+            if src_frame.text_type != TextType.TOKEN:
+                part = part.strip()
+            if part.strip():
+                frame = AggregatedTextFrame(part, src_frame.text_type)
+                frame.interruptible = src_frame.interruptible
+                context.speaker = frame.speaker = speaker
+                yield frame
+            if tag:
+                position = tag.end()
+                if not tag.group(1):
+                    speaker = self._tagged_speaker(int(tag.group(2)), speakers)
+        context.speaker = speaker
+
+    def _tagged_speaker(self, index: int, speakers: list[str]) -> TranscriptionSpeaker:
+        """The speaker a tag names, or the first, with a warning, for a place with none."""
+        if index >= len(speakers):
+            logger.warning(f"{self}: no speaker {index}, using {speakers[0]!r}")
+            index = 0
+        return tts_speaker(speakers, index)
 
     async def _speak_expression(
         self, src_frame: AggregatedTextFrame, context_id: str, *, whole: bool = False
@@ -1712,6 +1860,7 @@ class TTSService(AIService):
             raw_text=text,
         )
         frame.interruptible = src_frame.interruptible
+        frame.speaker = src_frame.speaker
         await self._speak_text(frame, self._trim_text(frame.text) or "", context_id, segments)
 
     async def _push_skipped_text(self, frame: AggregatedTextFrame, context_id: str):
@@ -2005,6 +2154,7 @@ class TTSService(AIService):
             text_type=src_frame.text_type,
             raw_text=src_frame.raw_text,
             segment_id=src_frame.id,
+            speaker=src_frame.speaker,
         )
         frame.will_be_spoken = True
         frame.context_id = context_id
@@ -2029,12 +2179,12 @@ class TTSService(AIService):
         in_sample_rate: int | None = None,
         context_id: str | None = None,
     ) -> AsyncGenerator[Frame, None]:
-        """Stream audio frames from an async byte iterator with optional resampling.
+        """Stream audio frames from an async byte iterator.
 
         For WAV data, use `strip_wav_header=True` to strip the header and
         auto-detect the source sample rate. For raw PCM data, pass
-        `in_sample_rate` directly. Audio is resampled to `self.sample_rate` when
-        the source rate differs.
+        `in_sample_rate` directly. Frames carry the source sample rate, and
+        audio at another rate than `self.sample_rate` is resampled as it plays.
 
         Args:
             iterator: Async iterator yielding audio bytes.
@@ -2047,11 +2197,6 @@ class TTSService(AIService):
         buffer = bytearray()
         source_sample_rate = in_sample_rate
         need_to_strip_wav_header = strip_wav_header
-
-        async def maybe_resample(audio: bytes) -> bytes:
-            if source_sample_rate and source_sample_rate != self.sample_rate:
-                return await self._resampler.resample(audio, source_sample_rate, self.sample_rate)
-            return audio
 
         async for chunk in iterator:
             if need_to_strip_wav_header and chunk.startswith(b"RIFF"):
@@ -2067,21 +2212,17 @@ class TTSService(AIService):
             # Round to nearest even number.
             aligned_length = len(buffer) & ~1  # 111111111...11110
             if aligned_length > 0:
-                aligned_chunk = await maybe_resample(bytes(buffer[:aligned_length]))
+                aligned_chunk = bytes(buffer[:aligned_length])
                 buffer = buffer[aligned_length:]  # keep any leftover byte
-
-                if len(aligned_chunk) > 0:
-                    frame = TTSAudioRawFrame(
-                        bytes(aligned_chunk), self.sample_rate, 1, context_id=context_id
-                    )
-                    yield frame
+                sample_rate = source_sample_rate or self.sample_rate
+                yield TTSAudioRawFrame(aligned_chunk, sample_rate, 1, context_id=context_id)
 
         if len(buffer) > 0:
             # Make sure we don't need an extra padding byte.
             if len(buffer) % 2 == 1:
                 buffer.extend(b"\x00")
-            audio = await maybe_resample(bytes(buffer))
-            yield TTSAudioRawFrame(audio, self.sample_rate, 1, context_id=context_id)
+            sample_rate = source_sample_rate or self.sample_rate
+            yield TTSAudioRawFrame(bytes(buffer), sample_rate, 1, context_id=context_id)
 
     #
     # Word frames
@@ -2089,7 +2230,7 @@ class TTSService(AIService):
 
     async def _add_word_timestamps(
         self,
-        word_times: list[tuple[str, float]],
+        word_times: Sequence[WordTime],
         context_id: str | None = None,
         includes_inter_frame_spaces: bool = False,
     ):
@@ -2101,10 +2242,11 @@ class TTSService(AIService):
         before that are cached and timed once it is called (i.e. when the first
         audio chunk is received).
         """
-        for word, timestamp in word_times:
+        for word_time in word_times:
+            word, timestamp, end = word_time[0], word_time[1], word_time_end(word_time)
             if not self._word_timestamp_tracker.started:
                 self._word_timestamp_tracker.cache(
-                    WordTimestamp(word, timestamp, context_id, includes_inter_frame_spaces)
+                    WordTimestamp(word, timestamp, context_id, includes_inter_frame_spaces, end)
                 )
                 continue
             # Build TTSTextFrame(s) for this word token, advancing the active
@@ -2117,6 +2259,8 @@ class TTSService(AIService):
                     includes_inter_frame_spaces,
                 )
             )
+            if end is not None:
+                self._word_timestamp_tracker.end_word(end)
 
     async def _push_word_frames(self, frames: list[Frame]):
         """Push frames built by the sequencer, noting the PTS of the last word."""
@@ -2127,7 +2271,7 @@ class TTSService(AIService):
                 self._word_timestamp_tracker.last_pts = f.pts
             await self.push_frame(f)
 
-    async def _apply_force_complete(self, context_id: str):
+    async def _apply_force_complete(self, context_id: str, received_audio: bool):
         """Force-complete a context's spoken slots and push any unblocked skipped frames.
 
         Called at end-of-context to handle TTS providers that silently drop word-timestamp
@@ -2137,12 +2281,48 @@ class TTSService(AIService):
 
         Args:
             context_id: The audio context that has ended.
+            received_audio: Whether any audio arrived for the context. Without
+                audio nothing was spoken, so the remaining text is dropped.
         """
         await self._push_word_frames(
             self._aggregated_frame_sequencer.force_complete(
-                context_id, self._word_timestamp_tracker.last_pts
+                context_id,
+                self._word_timestamp_tracker.last_pts,
+                emit_remaining=received_audio,
             )
         )
+
+    def _should_hold_frame(self, item: Frame, playback: _AudioContextPlayback) -> bool:
+        """Whether a frame waits for the context's first audio before being pushed."""
+        if playback.received_audio or isinstance(item, (TTSAudioRawFrame, TTSStoppedFrame)):
+            return False
+        # Spoken text is queued as soon as it is sent for synthesis, often
+        # before its audio, and only belongs in the context once audio shows it
+        # was spoken. Frames queued behind it wait too, so they keep their order.
+        return isinstance(item, TTSTextFrame) or bool(playback.held_frames)
+
+    async def _push_held_frames(self, playback: _AudioContextPlayback):
+        """Push the frames held back until the context's first audio."""
+        for frame in playback.held_frames:
+            await self.push_frame(frame)
+        playback.held_frames.clear()
+
+    async def _release_held_frames_without_audio(
+        self, context_id: str, playback: _AudioContextPlayback
+    ):
+        """Drop the held spoken text of a context without audio, and push the rest."""
+        dropped_text = ""
+        for frame in playback.held_frames:
+            if isinstance(frame, TTSTextFrame):
+                dropped_text += frame.text
+            else:
+                await self.push_frame(frame)
+        playback.held_frames.clear()
+        if dropped_text:
+            logger.warning(
+                f"{self} audio context {context_id} produced no audio, "
+                f"not adding [{dropped_text}] to the context"
+            )
 
     #
     # Audio context playback
@@ -2200,15 +2380,20 @@ class TTSService(AIService):
 
     async def _next_audio_context_item(self, context_id: str) -> Frame | WordTimestamp | None:
         """Wait for the context's next item, or None once it ends or goes quiet."""
-        item = None
-        try:
-            item = await self._audio_context_manager.get(
-                context_id, timeout=self._stop_frame_timeout_s
-            )
-        except TimeoutError:
-            # We didn't get audio, so let's consider this context finished.
-            logger.trace(f"{self} time out on audio context {context_id}")
-        return item
+        while True:
+            try:
+                return await self._audio_context_manager.get(
+                    context_id, timeout=self._stop_frame_timeout_s
+                )
+            except TimeoutError:
+                # A slow request (e.g. a local model synthesizing a long
+                # sentence) can take longer than the timeout to produce its
+                # first audio, so a context with a request running never goes
+                # quiet. tts_process_generator restarts this wait when the
+                # request ends.
+                if context_id not in self._synthesizing_context_ids:
+                    logger.trace(f"{self} time out on audio context {context_id}")
+                    return None
 
     async def _push_audio_context_item(
         self, context_id: str, item: Frame | WordTimestamp, playback: _AudioContextPlayback
@@ -2218,18 +2403,22 @@ class TTSService(AIService):
             # Route word timestamps through _add_word_timestamps so they are
             # processed in playback order alongside audio frames.
             await self._add_word_timestamps(
-                [(item.word, item.timestamp)],
+                [(item.word, item.timestamp, item.end)],
                 item.context_id,
                 includes_inter_frame_spaces=item.includes_inter_frame_spaces,
             )
         elif isinstance(item, ErrorFrame):
             await self.push_error_frame(item)
+        elif self._should_hold_frame(item, playback):
+            playback.held_frames.append(item)
         else:
             if isinstance(item, TTSAudioRawFrame):
+                await self._resample_context_audio(context_id, item, playback)
                 # Set the word-timestamp baseline once, on the first audio chunk.
                 if not playback.received_audio:
                     await self.stop_ttfb_metrics()
                     await self.start_word_timestamps()
+                    await self._push_held_frames(playback)
                 playback.received_audio = True
                 await self.process_ttfa_metrics(item)
             elif isinstance(item, TTSStartedFrame):
@@ -2241,18 +2430,60 @@ class TTSService(AIService):
                 if tts_context is not None:
                     item.append_to_context = tts_context.append_to_context
             elif isinstance(item, TTSStoppedFrame):
+                await self._push_resampler_tail(context_id, playback)
                 # Checking if we have any remaining spoken slots before pushing the TTSStoppedFrame
-                await self._apply_force_complete(context_id)
+                await self._release_held_frames_without_audio(context_id, playback)
+                await self._apply_force_complete(context_id, playback.received_audio)
                 playback.stop_frame_due = False
                 # Setting the last word timestamp as the TTSStoppedFrame PTS
                 if not item.pts:
                     item.pts = self._word_timestamp_tracker.last_pts
             await self.push_frame(item)
 
+    async def _resample_context_audio(
+        self, context_id: str, frame: TTSAudioRawFrame, playback: _AudioContextPlayback
+    ):
+        """Convert an audio frame of the playing context to the service's sample rate.
+
+        One resampler converts all of a context's audio at a rate, so the audio
+        stays continuous across frames however far apart the provider sends them.
+        """
+        if frame.sample_rate != playback.audio_rate:
+            # Audio at another rate, the service's included, ends the audio the
+            # resampler was converting.
+            await self._push_resampler_tail(context_id, playback)
+            playback.audio_rate = frame.sample_rate
+            if frame.sample_rate != self.sample_rate:
+                logger.debug(
+                    f"{self}: resampling TTS audio from {frame.sample_rate} Hz "
+                    f"to {self.sample_rate} Hz"
+                )
+                playback.resampler = create_stream_resampler(clear_after_secs=None)
+        if playback.resampler:
+            frame.audio = await playback.resampler.resample(
+                frame.audio, frame.sample_rate, self.sample_rate
+            )
+            frame.sample_rate = self.sample_rate
+            frame.num_frames = len(frame.audio) // (2 * frame.num_channels)
+
+    async def _push_resampler_tail(self, context_id: str, playback: _AudioContextPlayback):
+        """Push the audio the context's resampler still holds, and drop the resampler."""
+        if not playback.resampler:
+            return
+        audio = await playback.resampler.flush()
+        playback.resampler = None
+        playback.audio_rate = 0
+        if audio:
+            await self.push_frame(
+                TTSAudioRawFrame(audio, self.sample_rate, 1, context_id=context_id)
+            )
+
     async def _end_audio_context(self, context_id: str, playback: _AudioContextPlayback):
         """Finish the playing audio context once it ends or goes quiet."""
+        await self._push_resampler_tail(context_id, playback)
         # Words the provider never timed come before the stop frame.
-        await self._apply_force_complete(context_id)
+        await self._release_held_frames_without_audio(context_id, playback)
+        await self._apply_force_complete(context_id, playback.received_audio)
         if playback.stop_frame_due:
             await self.push_frame(TTSStoppedFrame(context_id=context_id))
         await self.reset_word_timestamps()
@@ -2660,7 +2891,7 @@ class AudioContextTTSService(WebsocketTTSService):
     "`AudioContextWordTTSService` is deprecated since 0.0.105 and will be removed in 2.0.0. "
     "Use `WebsocketTTSService` instead."
 )
-class AudioContextWordTTSService(AudioContextTTSService):
+class AudioContextWordTTSService(WebsocketTTSService):
     """Deprecated. Use WebsocketTTSService directly instead.
 
     .. deprecated:: 0.0.105

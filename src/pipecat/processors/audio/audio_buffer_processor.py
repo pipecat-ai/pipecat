@@ -16,7 +16,13 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-from pipecat.audio.utils import create_stream_resampler, interleave_stereo_audio, mix_audio
+from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
+from pipecat.audio.utils import (
+    create_stream_resampler,
+    interleave_stereo_audio,
+    mix_audio,
+    mix_channels,
+)
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
     AudioBufferStopRecordingFrame,
@@ -28,11 +34,16 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     OutputAudioRawFrame,
     StartFrame,
+    UserMuteStoppedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.errors import ErrorCategory
+
+# How often audio is handed to storage when no buffer_size is given.
+_STORAGE_BUFFER_SECS = 30
 
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 _DEPRECATED_TURN_AUDIO_EVENTS = {
@@ -75,7 +86,10 @@ class AudioBufferProcessor(FrameProcessor):
     - on_bot_turn_audio: Triggered when a turn ends, providing a :class:`TurnAudioData` with
       everything the bot said during it
     - on_recording_started: Triggered when recording starts (state transitions to active)
-    - on_recording_stopped: Triggered after recording stops and the final audio has been emitted
+    - on_recording_stopped: Triggered after recording stops and the final audio has been
+      emitted
+    - on_recording_stored: Triggered once a recording is stored, with where it was stored.
+      Only with ``storage``
     - on_user_turn_audio_data: Triggered when the user stops speaking, providing that run of
       speech
 
@@ -87,6 +101,21 @@ class AudioBufferProcessor(FrameProcessor):
 
       .. deprecated:: 1.8.0
           Use ``on_bot_turn_audio`` instead. Will be removed in 2.0.0.
+
+    Storage:
+
+    Given a ``storage``, such as
+    :class:`~pipecat.audio.recording.s3.S3RecordingStorage`, the processor
+    stores each recording while the call runs: from when recording starts
+    until it stops, including when the pipeline ends or is cancelled. Audio
+    is handed to the storage every ``buffer_size`` bytes, or every 30 seconds
+    when ``buffer_size`` is 0, which is also when ``on_audio_data`` and
+    ``on_track_audio_data`` fire. Uploads run in the background, so stopping
+    doesn't wait for them, and ``on_recording_stored`` fires once each
+    recording is stored. Cleanup waits up to the storage's
+    ``cleanup_timeout_secs`` (60 by default) for the last one, then aborts
+    it. If the storage fails, the recording is discarded and a non-fatal
+    error is pushed upstream.
 
     Audio handling:
 
@@ -105,6 +134,7 @@ class AudioBufferProcessor(FrameProcessor):
         buffer_size: int = 0,
         enable_turn_audio: bool = False,
         auto_start_recording: bool = False,
+        storage: BaseRecordingStorage | None = None,
         **kwargs,
     ):
         """Initialize the audio buffer processor.
@@ -112,11 +142,13 @@ class AudioBufferProcessor(FrameProcessor):
         Args:
             sample_rate: Desired output sample rate. If None, uses source rate.
             num_channels: Number of channels (1 for mono, 2 for stereo). Defaults to 1.
-            buffer_size: Size of buffer before triggering events. 0 for no buffering.
+            buffer_size: Size of buffer before triggering events. 0 for no buffering,
+                or 30 seconds of audio when ``storage`` is set.
             enable_turn_audio: Whether turn audio event handlers should be triggered.
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to
                 :meth:`start_recording` or an ``AudioBufferStartRecordingFrame``.
+            storage: Where to store each recording while the call runs.
             **kwargs: Additional arguments passed to parent class.
         """
         super().__init__(**kwargs)
@@ -127,6 +159,10 @@ class AudioBufferProcessor(FrameProcessor):
         self._buffer_size = buffer_size
         self._enable_turn_audio = enable_turn_audio
         self._auto_start_recording = auto_start_recording
+        self._storage = storage
+        if storage:
+            storage.add_event_handler("on_recording_stored", self._on_recording_stored)
+            storage.add_event_handler("on_recording_error", self._on_recording_error)
 
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
@@ -157,6 +193,7 @@ class AudioBufferProcessor(FrameProcessor):
         self._register_event_handler("on_bot_turn_audio")
         self._register_event_handler("on_recording_started")
         self._register_event_handler("on_recording_stopped")
+        self._register_event_handler("on_recording_stored")
 
     def add_event_handler(self, event_name: str, handler):
         """Add an event handler for the specified event.
@@ -229,6 +266,12 @@ class AudioBufferProcessor(FrameProcessor):
         await super().setup(setup)
         self._sample_rate = self._init_sample_rate or setup.audio_out_sample_rate
         self._audio_buffer_size_1s = self._sample_rate * 2
+        if self._storage and self._buffer_size == 0:
+            # Without a buffer size, audio is emitted only when recording
+            # stops, so storage would receive the whole call at once.
+            self._buffer_size = self._audio_buffer_size_1s * _STORAGE_BUFFER_SECS
+        if self._storage:
+            await self._storage.setup(setup.task_manager)
 
     async def start_recording(self):
         """Start recording audio from both user and bot.
@@ -241,6 +284,10 @@ class AudioBufferProcessor(FrameProcessor):
             return
         self._recording = True
         self._reset_recording()
+        await self._input_resampler.reset()
+        await self._output_resampler.reset()
+        if self._storage:
+            await self._storage.start_recording(self._sample_rate, self._num_channels)
         await self._call_event_handler("on_recording_started")
 
     async def stop_recording(self):
@@ -259,7 +306,19 @@ class AudioBufferProcessor(FrameProcessor):
         await self._call_on_audio_data_handler()
         self._reset_recording(clear_turn_audio=False)
         self._recording = False
+        if self._storage:
+            await self._storage.stop_recording()
         await self._call_event_handler("on_recording_stopped")
+
+    async def cleanup(self):
+        """Stop recording, wait for recordings still being stored, and clean up.
+
+        Waits as long as the storage's ``cleanup_timeout_secs``.
+        """
+        await self.stop_recording()
+        if self._storage:
+            await self._storage.cleanup()
+        await super().cleanup()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming audio frames and manage audio buffers.
@@ -299,8 +358,14 @@ class AudioBufferProcessor(FrameProcessor):
             self._user_speaking = False
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
+            # No bot audio arrives between replies, so each reply starts the
+            # resampler clean instead of with the end of the previous one.
+            await self._output_resampler.reset()
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
+        elif isinstance(frame, UserMuteStoppedFrame):
+            # Likewise for user audio, which doesn't arrive while the user is muted.
+            await self._input_resampler.reset()
 
         resampled = None
         if isinstance(frame, InputAudioRawFrame):
@@ -532,6 +597,8 @@ class AudioBufferProcessor(FrameProcessor):
 
         # Call original handler with merged audio
         merged_audio = self.merge_audio_buffers()
+        if self._storage:
+            await self._storage.write_audio(merged_audio)
         await self._call_event_handler(
             "on_audio_data", merged_audio, self._sample_rate, self._num_channels
         )
@@ -543,6 +610,16 @@ class AudioBufferProcessor(FrameProcessor):
             bytes(self._bot_audio_buffer),
             self._sample_rate,
             self._num_channels,
+        )
+
+    async def _on_recording_stored(self, storage: BaseRecordingStorage, location: str):
+        await self._call_event_handler("on_recording_stored", location)
+
+    async def _on_recording_error(self, storage: BaseRecordingStorage, error: Exception):
+        # Only this recording is lost, so the processor stays usable whatever
+        # category the exception would get.
+        await self.push_error(
+            f"Recording storage failed: {error}", error, category=ErrorCategory.UNKNOWN
         )
 
     def _buffer_has_audio(self, buffer: bytearray) -> bool:
@@ -590,13 +667,11 @@ class AudioBufferProcessor(FrameProcessor):
             self._sync_buffer_to_position(self._bot_audio_buffer, target_len)
 
     async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        return await self._input_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._input_resampler.resample(audio, frame.sample_rate, self._sample_rate)
 
     async def _resample_output_audio(self, frame: OutputAudioRawFrame) -> bytes:
-        """Resample audio frame to the target sample rate."""
-        return await self._output_resampler.resample(
-            frame.audio, frame.sample_rate, self._sample_rate
-        )
+        """Mix the frame down to mono and resample it to the target sample rate."""
+        audio = mix_channels(frame.audio, frame.num_channels)
+        return await self._output_resampler.resample(audio, frame.sample_rate, self._sample_rate)

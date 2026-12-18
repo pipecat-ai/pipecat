@@ -119,6 +119,13 @@ class SmallestTTSSettings(TTSSettings):
             synthesis voice: ``"EU"`` reads ``05/03/2024`` day-first ("fifth
             March, twenty twenty four"), ``"US"`` month-first ("May third,
             twenty twenty four"). If None, the API default (``"US"``) applies.
+        number_pronunciation_language: Language used to read numerals, currency,
+            times and dates, independent of the synthesis language. If None, the
+            API reads them in the synthesis language.
+        complete_backoff_ms: How long, in milliseconds (0–10000), the server waits
+            after the last audio chunk before sending the ``complete`` status that
+            ends the generation; the service stops its metrics on that status. If
+            None, the API default (4000ms) applies.
     """
 
     speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -129,6 +136,10 @@ class SmallestTTSSettings(TTSSettings):
     date_format: Literal["EU", "US"] | str | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    number_pronunciation_language: Language | str | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    complete_backoff_ms: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class SmallestTTSService(InterruptibleTTSService):
@@ -209,6 +220,8 @@ class SmallestTTSService(InterruptibleTTSService):
             math_notation=None,
             content_filter=None,
             date_format=None,
+            number_pronunciation_language=None,
+            complete_backoff_ms=None,
         )
 
         if settings is not None:
@@ -241,7 +254,7 @@ class SmallestTTSService(InterruptibleTTSService):
         # are detected by a change in the message ``request_id`` (Smallest emits a
         # single ``complete`` for the whole turn, not one per request). Reset per
         # turn in on_turn_context_created(). This mirrors the cumulative-offset
-        # pattern used by the Rime, Inworld, and Hume TTS services.
+        # pattern used by the Rime and Inworld TTS services.
         self._cumulative_time: float = 0.0  # offset from prior requests in the turn
         self._request_end_time: float = 0.0  # max word end seen in the in-flight request
         self._wt_request_id: str | None = None  # request_id of the in-flight request
@@ -316,6 +329,17 @@ class SmallestTTSService(InterruptibleTTSService):
         if self._settings.date_format is not None:
             msg["date_format"] = self._settings.date_format
 
+        npl = self._settings.number_pronunciation_language
+        if npl is not None:
+            # Unlike `language`, which the base class converts on write, this
+            # field is service-specific and is mapped here.
+            msg["number_pronunciation_language"] = (
+                self.language_to_service_language(npl) if isinstance(npl, Language) else npl
+            )
+
+        if self._settings.complete_backoff_ms is not None:
+            msg["complete_backoff_ms"] = self._settings.complete_backoff_ms
+
         if self._word_timestamps:
             msg["word_timestamps"] = True
 
@@ -360,8 +384,9 @@ class SmallestTTSService(InterruptibleTTSService):
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
         """Apply a settings delta.
 
-        All fields (model, speed, math_notation, content_filter, date_format, voice, language)
-        take effect on the next ``_build_msg`` call without reconnecting.
+        All fields (model, speed, math_notation, content_filter, date_format,
+        number_pronunciation_language, complete_backoff_ms, voice, language) take
+        effect on the next ``_build_msg`` call without reconnecting.
         """
         return await super()._update_settings(delta)
 

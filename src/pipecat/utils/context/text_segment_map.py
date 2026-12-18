@@ -21,6 +21,9 @@ from pipecat.utils.text.alnum_utils import (
     strip_trailing_punctuation,
 )
 from pipecat.utils.text.markup_utils import (
+    LLM_MARKUP_MASK,
+    has_markup,
+    markup_end,
     raw_offset_after_clean_chars,
     split_markup_runs,
     strip_complete_markup,
@@ -245,14 +248,15 @@ class TextSegmentMap:
         self._tts_text = tts_text
         self._original_text = original_text
         self._llm_text = llm_text if llm_text is not None else original_text
-        # The LLM text as its cursor reads it: the extra tags blanked to ``<...>``
-        # of the same length, so positions in it are positions in the LLM text.
+        # The LLM text as its cursor reads it: the extra tags masked out with
+        # LLM_MARKUP_MASK, which the cursor crosses as markup, at the same length,
+        # so positions in it are positions in the LLM text.
         # A tag takes the space after it, as the service's markup for it does, so
         # the cursor never counts a space the spoken words didn't cross.
         self._llm_scan = (
             re.sub(
                 f"(?:{llm_markup.pattern})[ \\t]*",
-                lambda m: "<" + " " * (len(m.group()) - 2) + ">",
+                lambda m: LLM_MARKUP_MASK * len(m.group()),
                 self._llm_text,
                 flags=llm_markup.flags,
             )
@@ -280,6 +284,13 @@ class TextSegmentMap:
 
         def tokenize(text: str) -> list[str]:
             return re.split(r"(\s+)", text)
+
+        def match_key(token: str) -> str:
+            # A word the TTS was sent in other capitals, such as "BACK" for
+            # stress, still lines up with the original. Only where lowercasing
+            # keeps its length, so one position still cuts both sides.
+            lowered = token.lower()
+            return lowered if len(lowered) == len(token) else token
 
         orig_tokens = tokenize(original_text)
         tts_tokens = tokenize(tts_text)
@@ -323,7 +334,12 @@ class TextSegmentMap:
         # the cursors are held while the expanded TTS text is being
         # consumed and jump to original_end only when the entire
         # transformed segment completes.
-        matcher = difflib.SequenceMatcher(None, orig_tokens, tts_tokens, autojunk=False)
+        matcher = difflib.SequenceMatcher(
+            None,
+            [match_key(token) for token in orig_tokens],
+            [match_key(token) for token in tts_tokens],
+            autojunk=False,
+        )
 
         segments: list[TextSegment] = []
         orig_pos = 0
@@ -343,10 +359,11 @@ class TextSegmentMap:
             #     "<spell>1234</spell>."   all-or-nothing, lands as one
             #
             # Only equal pieces can be split this way. Both sides hold the same
-            # text there, so a single position cuts both. Where the sides differ
-            # there is no position that means the same thing on each.
+            # text there, but for capitals, so a single position cuts both. Where
+            # the sides differ there is no position that means the same thing on
+            # each.
             parts = (
-                [(part, part) for part in split_markup_runs(orig_chunk)]
+                _split_alike(split_markup_runs(orig_chunk), tts_chunk)
                 if tag == "equal"
                 else [(orig_chunk, tts_chunk)]
             )
@@ -455,14 +472,14 @@ class TextSegmentMap:
 
         For ``", I can"`` this returns 2 -- the comma and the space.
 
-        With *stop_at_markup*, counting also stops at a ``'<'``, so the count
-        never reaches inside a tag. Without it, ``"<break/>hello"`` would count
+        With *stop_at_markup*, counting also stops where a tag starts, so the
+        count never reaches inside one. Without it, ``"<break/>hello"`` would count
         past the ``'<'``, and a provider that reports the tag's name ``"break"``
         as a word would look like it had spoken it.
         """
         i = 0
         while i < len(text) and not text[i].isalnum():
-            if stop_at_markup and text[i] == "<":
+            if stop_at_markup and markup_end(text, i, fragment=True) is not None:
                 break
             i += 1
         return i
@@ -566,7 +583,7 @@ class TextSegmentMap:
         word start inside one would read as something spoken. That also keeps the
         match from anchoring inside a rewritten span whose words carry tags.
         """
-        if "<" in segment_remaining:
+        if has_markup(segment_remaining):
             return None
 
         word_starts = [
@@ -1041,3 +1058,17 @@ class TextSegmentMap:
     def reset(self) -> None:
         """Put every cursor back to the start of the text."""
         self._reset_state()
+
+
+def _split_alike(orig_parts: list[str], tts_chunk: str) -> list[tuple[str, str]]:
+    """Pair each run of an equal piece with the TTS text at the same offsets.
+
+    The two sides of an equal piece differ at most in capitals, so the runs the
+    original is cut into cut the TTS text at the same places.
+    """
+    pairs = []
+    pos = 0
+    for part in orig_parts:
+        pairs.append((part, tts_chunk[pos : pos + len(part)]))
+        pos += len(part)
+    return pairs

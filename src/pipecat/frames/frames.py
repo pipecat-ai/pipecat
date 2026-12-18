@@ -162,6 +162,20 @@ class ControlFrame(Frame):
 #
 
 
+@dataclass
+class InputFrame:
+    """A marker for frames that came in through an input transport."""
+
+    pass
+
+
+@dataclass
+class OutputFrame:
+    """A marker for frames an output transport writes out."""
+
+    pass
+
+
 @deprecated(
     "`UninterruptibleFrame` is deprecated since 1.11.0 and will be removed in 2.0.0. "
     "Use the `interruptible` field with `default=False` instead."
@@ -244,7 +258,7 @@ class FileRawFrame:
 
 
 @dataclass
-class OutputAudioRawFrame(DataFrame, AudioRawFrame):
+class OutputAudioRawFrame(DataFrame, AudioRawFrame, OutputFrame):
     """Audio data frame for output to transport.
 
     A chunk of raw audio that will be played by the output transport. If the
@@ -262,7 +276,7 @@ class OutputAudioRawFrame(DataFrame, AudioRawFrame):
 
 
 @dataclass
-class OutputImageRawFrame(DataFrame, ImageRawFrame):
+class OutputImageRawFrame(DataFrame, ImageRawFrame, OutputFrame):
     """Image data frame for output to transport.
 
     An image that will be shown by the transport. If the transport supports
@@ -327,7 +341,7 @@ class URLImageRawFrame(OutputImageRawFrame):
 
 
 @dataclass
-class SpriteFrame(DataFrame):
+class SpriteFrame(DataFrame, OutputFrame):
     """Animated sprite frame containing multiple images.
 
     An animated sprite that will be shown by the transport if the transport's
@@ -405,9 +419,9 @@ class LLMMarkerFrame(DataFrame):
     writes the marker to the context so the LLM can self-condition on
     prior markers on subsequent turns.
 
-    The primary use today is the ``filter_incomplete_user_turns``
-    protocol, where ``UserTurnCompletionLLMServiceMixin`` emits the
-    turn-completion markers ● / ◐ / ○ on every response. The frame is
+    The primary use today is turn completion, where
+    ``LLMTurnCompletionLLMExtension`` emits the turn-completion markers
+    ● / ◐ / ○ on every response. The frame is
     intentionally generic so other components — STT services with
     built-in turn signals, end-of-turn classifiers, custom annotations,
     etc. — can use the same mechanism to inject sideband signals into
@@ -435,17 +449,22 @@ class LLMMarkerResponseFrame(DataFrame):
 
     Pushed when the response ends, after the :class:`LLMMarkerFrame` and the
     spoken text: the marker it found, what it meant, and the raw text the LLM
-    produced before anything was held back. A diagnostic, for consumers that
-    check how well the LLM follows the marker protocol; it plays no part in the
-    conversation.
+    produced before anything was held back. A reply dropped as a silent mark
+    is reported as soon as the mark is read, broadcast both ways: the user
+    aggregator starts its idle or waiting timer over on it, and the assistant
+    aggregator records nothing for the reply. A diagnostic otherwise, for
+    consumers that check how well the LLM follows the marker protocol; it
+    plays no part in the conversation.
 
     Parameters:
-        raw: The response text as the LLM produced it, markers included.
+        raw: The response text as the LLM produced it, markers included; for
+            a silent reply, its opening up to the mark.
         marker: The marker found, or ``None`` when the response carried none.
         kind: What the marker meant, in the emitter's own vocabulary, for
             consumers that should not depend on the marker text (which is
-            configurable). The turn-completion mixin uses ``"complete"``,
-            ``"short"`` and ``"long"``.
+            configurable). The turn-completion extension uses ``"complete"``,
+            ``"short"`` and ``"long"``; the wait-reassurance extension uses
+            ``"silent"`` for a reply it dropped as its silent mark.
         markers: Every marker the emitter recognizes, so a consumer can find
             them in ``raw`` without knowing the emitter's configuration.
     """
@@ -478,12 +497,16 @@ class AggregatedTextFrame(TextFrame):
             None for ordinary sentence aggregations.
         will_be_spoken: Whether the TTS service will speak this frame. Set to ``True``
             by the TTS service just before synthesis. Defaults to ``False``.
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers: their name and their place in the service's
+            speakers. None for a single voice.
     """
 
     text_type: TextType | str
     context_id: str | None = None
     raw_text: str | None = None
     will_be_spoken: bool = field(default=False, init=False)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -560,6 +583,8 @@ class AggregatedTextProgressFrame(DataFrame):
         remaining_text: Text not yet spoken in this slot.
         delivery: The delivery of the word just spoken, which changes within the
             text where its delivery does. Part of expressive conversation (alpha).
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers.
     """
 
     segment_id: int
@@ -569,6 +594,7 @@ class AggregatedTextProgressFrame(DataFrame):
     accumulated_text: str
     remaining_text: str
     delivery: list[str] | None = field(default=None, kw_only=True)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -594,6 +620,36 @@ class AggregatedTextProgressFrame(DataFrame):
         self.text_type = value
 
 
+@dataclass(frozen=True)
+class TranscriptionSpeaker:
+    """A speaker: a user an STT service's diarization told apart, or a voice of the bot.
+
+    For a transcription, labels are opaque and provider-specific. Numbers count
+    speakers in the order they first appeared in the STT service's session, so
+    they read the same whatever labels the provider uses. Both only hold within
+    that session: a provider that restarts its labels (e.g. after a reconnect)
+    may give a known label, and so its number, to a different person, and
+    services that diarize each speech segment separately don't keep labels
+    across segments.
+
+    For the bot's speech, from a TTS service that voices several speakers, the
+    label is the speaker's name and the number their place among the service's
+    speakers.
+
+    Parameters:
+        label: The provider's label for a transcribed speaker (e.g. ``"A"``,
+            ``"S1"``, ``"2"``), or the name of one of the bot's speakers.
+        number: The speaker's place, starting at ``1``: in the order transcribed
+            speakers first appeared, or among the bot's speakers.
+    """
+
+    label: str
+    number: int
+
+    def __str__(self):
+        return f"{self.number} ({self.label})"
+
+
 @dataclass
 class TranscriptionFrame(TextFrame):
     """Text frame containing speech transcription data.
@@ -602,12 +658,19 @@ class TranscriptionFrame(TextFrame):
     contains the result from the STT service if available.
 
     Parameters:
-        user_id: Identifier for the user who spoke.
+        user_id: Identifier of the participant whose audio was transcribed, as
+            reported by the input transport (e.g. a Daily or LiveKit participant
+            id). Empty when the transport does not identify participants.
         timestamp: When the transcription occurred.
         language: Detected or specified language of the speech.
         result: Raw result from the STT service.
         finalized: Whether this is the final transcription for an utterance.
             Set by STT services that support commit/finalize signals.
+        speaker: The speaker the STT service's diarization assigned to this
+            text, or ``None`` when diarization is off or the service gave no
+            label. Speakers only distinguish people within one transcription
+            stream and are not participant identities: several speakers can
+            share one ``user_id`` when they share an audio stream.
         perception: How the user said these words, as a perception producer
             read them, or None. Set by an STT service that perceives, or by a
             processor after it. Part of expressive conversation (alpha).
@@ -618,10 +681,11 @@ class TranscriptionFrame(TextFrame):
     language: Language | None = None
     result: Any | None = None
     finalized: bool = False
+    speaker: TranscriptionSpeaker | None = None
     perception: list[PerceptionSignal] | None = field(default=None, kw_only=True)
 
     def __str__(self):
-        return f"{self.name}(user: {self.user_id}, text: [{self.text}], language: {self.language}, timestamp: {self.timestamp})"
+        return f"{self.name}(user: {self.user_id}, speaker: {self.speaker}, text: [{self.text}], language: {self.language}, timestamp: {self.timestamp})"
 
 
 @dataclass
@@ -633,10 +697,17 @@ class InterimTranscriptionFrame(TextFrame):
     contains the result from the STT service if available.
 
     Parameters:
-        user_id: Identifier for the user who spoke.
+        user_id: Identifier of the participant whose audio was transcribed, as
+            reported by the input transport (e.g. a Daily or LiveKit participant
+            id). Empty when the transport does not identify participants.
         timestamp: When the interim transcription occurred.
         language: Detected or specified language of the speech.
         result: Raw result from the STT service.
+        speaker: The speaker the STT service's diarization assigned to this
+            text, or ``None`` when diarization is off or the service gave no
+            label. Speakers only distinguish people within one transcription
+            stream and are not participant identities: several speakers can
+            share one ``user_id`` when they share an audio stream.
         perception: A provisional reading of how the user said these words, or
             None. Part of expressive conversation (alpha).
     """
@@ -645,10 +716,11 @@ class InterimTranscriptionFrame(TextFrame):
     timestamp: str
     language: Language | None = None
     result: Any | None = None
+    speaker: TranscriptionSpeaker | None = None
     perception: list[PerceptionSignal] | None = field(default=None, kw_only=True)
 
     def __str__(self):
-        return f"{self.name}(user: {self.user_id}, text: [{self.text}], language: {self.language}, timestamp: {self.timestamp})"
+        return f"{self.name}(user: {self.user_id}, speaker: {self.speaker}, text: [{self.text}], language: {self.language}, timestamp: {self.timestamp})"
 
 
 @dataclass
@@ -663,10 +735,17 @@ class EagerTranscriptionFrame(TextFrame):
     :class:`~pipecat.turns.user_stop.EagerUserTurnStopStrategy`.
 
     Parameters:
-        user_id: Identifier for the user who spoke.
+        user_id: Identifier of the participant whose audio was transcribed, as
+            reported by the input transport (e.g. a Daily or LiveKit participant
+            id). Empty when the transport does not identify participants.
         timestamp: When the eager end of turn occurred.
         language: Detected or specified language of the speech.
         result: Raw result from the STT service.
+        speaker: The speaker the STT service's diarization assigned to this
+            text, or ``None`` when diarization is off or the service gave no
+            label. Speakers only distinguish people within one transcription
+            stream and are not participant identities: several speakers can
+            share one ``user_id`` when they share an audio stream.
         perception: How the user said the turn, as a perception producer read
             it at the predicted end of turn, or None. A speculative inference
             answers the turn with it. Part of expressive conversation (alpha).
@@ -676,10 +755,38 @@ class EagerTranscriptionFrame(TextFrame):
     timestamp: str
     language: Language | None = None
     result: Any | None = None
+    speaker: TranscriptionSpeaker | None = None
     perception: list[PerceptionSignal] | None = field(default=None, kw_only=True)
 
     def __str__(self):
-        return f"{self.name}(user: {self.user_id}, text: [{self.text}], language: {self.language}, timestamp: {self.timestamp})"
+        return f"{self.name}(user: {self.user_id}, speaker: {self.speaker}, text: [{self.text}], language: {self.language}, timestamp: {self.timestamp})"
+
+
+@dataclass
+class TranscriptionFinalizedFrame(DataFrame):
+    """Confirmation that the transcription of an utterance is complete.
+
+    An STT service asked to finalize may have delivered the last of the text
+    already, before it could tell that nothing more was coming. Its
+    confirmation then has no text to carry, and this frame is how it reaches
+    the pipeline. It means what ``finalized=True`` means on a
+    :class:`TranscriptionFrame`, for the transcripts pushed before it.
+
+    An utterance is finalized by one or the other, never both: by its last
+    :class:`TranscriptionFrame` when the confirmation arrives with text, and by
+    this frame when it arrives without.
+
+    Parameters:
+        user_id: Identifier of the participant whose audio was transcribed, as
+            on the transcripts this confirms.
+        timestamp: When the confirmation arrived.
+    """
+
+    user_id: str = ""
+    timestamp: str = ""
+
+    def __str__(self):
+        return f"{self.name}(user: {self.user_id}, timestamp: {self.timestamp})"
 
 
 @dataclass
@@ -1106,7 +1213,7 @@ class BotBackchannelFrame(TTSSpeakFrame):
 
 
 @dataclass
-class OutputTransportMessageFrame(DataFrame):
+class OutputTransportMessageFrame(DataFrame, OutputFrame):
     """Frame containing transport-specific message data.
 
     Parameters:
@@ -1132,7 +1239,7 @@ class DTMFFrame:
 
 
 @dataclass
-class OutputDTMFFrame(DTMFFrame, DataFrame):
+class OutputDTMFFrame(DTMFFrame, DataFrame, OutputFrame):
     """DTMF keypress output frame for transport queuing.
 
     Parameters:
@@ -1515,6 +1622,22 @@ class UserMuteStoppedFrame(SystemFrame):
 
 
 @dataclass
+class PerceptionFrame(SystemFrame):
+    """A reading of how the user spoke, broadcast as soon as a producer has one.
+
+    A perception producer broadcasts every reading it makes, whether or not a
+    transcription is there to carry it yet, so processors and clients can act
+    on it right away. The LLM is given the reading a transcription carries in
+    its ``perception``. Part of expressive conversation (alpha).
+
+    Parameters:
+        perception: The reading.
+    """
+
+    perception: list[PerceptionSignal]
+
+
+@dataclass
 class UserSpeakingFrame(SystemFrame):
     """Frame indicating the user is speaking.
 
@@ -1708,9 +1831,14 @@ class FunctionCallsStartedFrame(SystemFrame):
 
     Parameters:
         function_calls: Sequence of function calls that will be executed.
+        group_id: Identifier shared by the calls of one LLM response when
+            they run as a group, so the aggregator can tell which calls it
+            must wait for before running inference, even before their
+            in-progress frames arrive.
     """
 
     function_calls: Sequence[FunctionCallFromLLM]
+    group_id: str | None = None
 
 
 @dataclass
@@ -1807,6 +1935,35 @@ class ExternalFunctionCallCancelFrame(SystemFrame):
 
 
 @dataclass
+class BackgroundWorkStartedFrame(SystemFrame):
+    """Background work has started: work the bot runs without blocking the conversation.
+
+    Broadcast by the component that starts the work, e.g. ``LLMService`` for
+    an asynchronous function call (``cancel_on_interruption=False``) and
+    ``BackendConnector`` for a task delegated to an ``LLMWithBackend``
+    backend, with a :class:`BackgroundWorkFinishedFrame` carrying the same
+    ``work_id`` once the work is over. Anything else that dispatches such
+    work, like a job sent to another worker, should broadcast the same pair.
+
+    Parameters:
+        work_id: Identifies the work; the finished frame carries the same one.
+    """
+
+    work_id: str
+
+
+@dataclass
+class BackgroundWorkFinishedFrame(SystemFrame):
+    """Background work is over, whether by result, error or cancellation.
+
+    Parameters:
+        work_id: The work that finished, as its started frame named it.
+    """
+
+    work_id: str
+
+
+@dataclass
 class FunctionCallCancelFrame(SystemFrame):
     """Frame signaling that a function call has been cancelled.
 
@@ -1825,6 +1982,25 @@ class FunctionCallCancelFrame(SystemFrame):
 
 
 @dataclass
+class ClientFunctionCallResultFrame(SystemFrame):
+    """The client's result for a function call it executes.
+
+    Answers a call whose :class:`FunctionCallInProgressFrame` has
+    ``client_function`` set. Pushed toward the LLM service by whatever received
+    the client's answer. The service settles the call with ``result`` only if
+    ``tool_call_id`` is a client function call it is still waiting on; any other
+    result is ignored, so a client can't answer a call the server runs.
+
+    Parameters:
+        tool_call_id: Identifier of the call this result answers.
+        result: The function's result.
+    """
+
+    tool_call_id: str
+    result: Any
+
+
+@dataclass
 class STTMuteFrame(SystemFrame):
     """Frame to mute/unmute the Speech-to-Text service.
 
@@ -1836,7 +2012,7 @@ class STTMuteFrame(SystemFrame):
 
 
 @dataclass
-class InputTransportMessageFrame(SystemFrame):
+class InputTransportMessageFrame(SystemFrame, InputFrame):
     """Frame for transport messages received from external sources.
 
     Parameters:
@@ -1850,7 +2026,7 @@ class InputTransportMessageFrame(SystemFrame):
 
 
 @dataclass
-class OutputTransportMessageUrgentFrame(SystemFrame):
+class OutputTransportMessageUrgentFrame(SystemFrame, OutputFrame):
     """Frame for urgent transport messages that need to be sent immediately.
 
     Parameters:
@@ -1893,7 +2069,7 @@ class UserImageRequestFrame(SystemFrame):
 
 
 @dataclass
-class InputAudioRawFrame(SystemFrame, AudioRawFrame):
+class InputAudioRawFrame(SystemFrame, AudioRawFrame, InputFrame):
     """Raw audio input frame from transport.
 
     A chunk of audio usually coming from an input transport. If the transport
@@ -1911,7 +2087,7 @@ class InputAudioRawFrame(SystemFrame, AudioRawFrame):
 
 
 @dataclass
-class InputImageRawFrame(SystemFrame, ImageRawFrame):
+class InputImageRawFrame(SystemFrame, ImageRawFrame, InputFrame):
     """Raw image input frame from transport.
 
     An image usually coming from an input transport. If the transport
@@ -1925,7 +2101,7 @@ class InputImageRawFrame(SystemFrame, ImageRawFrame):
 
 
 @dataclass
-class InputFileRawFrame(SystemFrame, FileRawFrame):
+class InputFileRawFrame(SystemFrame, FileRawFrame, InputFrame):
     """Raw file input frame.
 
     A file usually coming from RTVI.
@@ -1937,7 +2113,7 @@ class InputFileRawFrame(SystemFrame, FileRawFrame):
 
 
 @dataclass
-class InputTextRawFrame(SystemFrame, TextFrame):
+class InputTextRawFrame(SystemFrame, TextFrame, InputFrame):
     """Raw text input frame from transport.
 
     Text input usually coming from user typing or programmatic text injection
@@ -2040,7 +2216,7 @@ class AssistantImageRawFrame(OutputImageRawFrame):
 
 
 @dataclass
-class InputDTMFFrame(DTMFFrame, SystemFrame):
+class InputDTMFFrame(DTMFFrame, SystemFrame, InputFrame):
     """DTMF keypress input frame from transport.
 
     Parameters:
@@ -2054,7 +2230,7 @@ class InputDTMFFrame(DTMFFrame, SystemFrame):
 
 
 @dataclass
-class OutputDTMFUrgentFrame(DTMFFrame, SystemFrame):
+class OutputDTMFUrgentFrame(DTMFFrame, SystemFrame, OutputFrame):
     """DTMF keypress output frame for immediate sending.
 
     Parameters:
@@ -2177,9 +2353,12 @@ class TTSMetadataFrame(ServiceMetadataFrame):
     Parameters:
         expression: The expression tags the service can perform, or None when
             it performs none. Part of expressive conversation (alpha).
+        speakers: The names of the speakers the service voices, for a service
+            that voices several, or None for a single voice.
     """
 
     expression: ExpressionCapabilities | None = None
+    speakers: list[str] | None = None
 
 
 @dataclass
@@ -2507,7 +2686,10 @@ class PipelineFlushFrame(ControlFrame):
     flush_id: int = field(default_factory=obj_id, compare=False)
 
     def __str__(self):
-        return f"{self.name}(flush_id: {self.flush_id}, returning: {self.returning})"
+        return (
+            f"{self.name}(flush_id: {self.flush_id}, origin: {self.origin}, "
+            f"returning: {self.returning})"
+        )
 
 
 @dataclass
@@ -2526,8 +2708,11 @@ class BotConnectedFrame(SystemFrame):
 class ClientConnectedFrame(SystemFrame):
     """Frame indicating that a client has connected to the transport.
 
-    Pushed downstream by the input transport when a client (participant)
-    connects. Used by observers to measure transport readiness timing.
+    Every transport with a remote or local user pushes it downstream from
+    its input when that user connects, alongside the transport's
+    ``on_client_connected`` event. A transport with several participants
+    pushes it for each one. Local transports push it when their input
+    starts, since the user is present from the beginning.
     """
 
     pass
@@ -2742,6 +2927,12 @@ class FunctionCallInProgressFrame(ControlFrame):
         group_id: Identifier shared by all function calls originating from the
             same LLM response batch. Used to determine when the last call in a
             group completes so the LLM can be triggered exactly once.
+        client_function: Whether the client executes the call: the function
+            was registered with
+            :meth:`~pipecat.services.llm_service.LLMService.register_client_function`.
+            Whatever speaks the client's protocol sends the client the call's
+            name, id and arguments, and returns its answer as a
+            :class:`ClientFunctionCallResultFrame`.
     """
 
     interruptible: bool = field(default=False, init=False)
@@ -2751,6 +2942,7 @@ class FunctionCallInProgressFrame(ControlFrame):
     arguments: Any
     cancel_on_interruption: bool = False
     group_id: str | None = None
+    client_function: bool = False
 
 
 @dataclass
@@ -2869,16 +3061,68 @@ class STTUpdateSettingsFrame(ServiceUpdateSettingsFrame[STTSettings]):
 
 
 @dataclass
+class UserTurnIdleFrame(SystemFrame):
+    """The user has been idle for the idle timeout: it is their turn, and they have said nothing.
+
+    Broadcast by the user aggregator (or a ``UserTurnProcessor``) when its
+    :class:`~pipecat.turns.user_idle_controller.UserIdleController` reports
+    the user idle, together with its ``on_user_turn_idle`` event, so a
+    processor can act on the silence too. The user is idle while no background
+    work is in progress; with background work in progress they are waiting,
+    which a :class:`UserWaitingFrame` reports.
+
+    Parameters:
+        quiet_secs: How long nothing has been said, in seconds.
+    """
+
+    quiet_secs: float
+
+
+@dataclass
+class UserWaitingFrame(SystemFrame):
+    """The user has waited quietly on background work for the waiting timeout.
+
+    Broadcast by the user aggregator (or a ``UserTurnProcessor``) when its
+    :class:`~pipecat.turns.user_idle_controller.UserIdleController` reports
+    the user waiting, together with its ``on_user_waiting`` event. Background
+    work is what a :class:`BackgroundWorkStartedFrame` announced and no
+    :class:`BackgroundWorkFinishedFrame` has ended.
+
+    Parameters:
+        quiet_secs: How long nothing has been said, in seconds.
+    """
+
+    quiet_secs: float
+
+
+@dataclass
 class UserIdleTimeoutUpdateFrame(SystemFrame):
     """Frame for updating the user idle timeout at runtime.
 
     Setting timeout to 0 disables idle detection. Setting a positive value
     enables it. Updates apply immediately: a running idle timer restarts with
-    the new duration, and if the bot is waiting for the user to speak the
-    timer is armed right away.
+    the new duration, and if the bot is waiting for the user to speak, with
+    no background work in progress, the timer is armed right away.
 
     Parameters:
         timeout: The new idle timeout in seconds. 0 disables idle detection.
+    """
+
+    timeout: float
+
+
+@dataclass
+class UserWaitingTimeoutUpdateFrame(SystemFrame):
+    """Frame for updating the user waiting timeout at runtime.
+
+    Setting timeout to 0 disables waiting detection. Setting a positive value
+    enables it. Updates apply immediately: a running waiting timer restarts
+    with the new duration, and if the user is waiting on background work the
+    timer is armed right away.
+
+    Parameters:
+        timeout: The new waiting timeout in seconds. 0 disables waiting
+            detection.
     """
 
     timeout: float
@@ -2900,9 +3144,13 @@ class VADParamsUpdateFrame(ControlFrame):
 
 @dataclass
 class FilterControlFrame(ControlFrame):
-    """Base control frame for audio filter operations."""
+    """Base control frame for audio filter operations.
 
-    pass
+    A filter setting holds until the next one changes it, so an interruption
+    doesn't drop the frame.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass
@@ -2943,9 +3191,13 @@ class AudioBufferStopRecordingFrame(ControlFrame):
 
 @dataclass
 class MixerControlFrame(ControlFrame):
-    """Base control frame for audio mixer operations."""
+    """Base control frame for audio mixer operations.
 
-    pass
+    The frame takes effect in order with the audio before it, and an
+    interruption doesn't drop it.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass

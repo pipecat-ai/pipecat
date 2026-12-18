@@ -11,6 +11,7 @@ model management, settings handling, and frame processing lifecycle methods.
 """
 
 from collections.abc import AsyncGenerator
+from dataclasses import fields
 from typing import Any
 
 from loguru import logger
@@ -45,7 +46,10 @@ class AIService(FrameProcessor):
         Args:
             settings: The runtime-updatable settings for the AI service.
             **kwargs: Additional arguments passed to the parent FrameProcessor.
+                A ``Settings`` field or alias passed here is ignored with a
+                warning; set it through ``settings`` instead.
         """
+        self._warn_settings_passed_as_kwargs(settings, kwargs)
         super().__init__(**kwargs)
         self._settings: ServiceSettings = (
             settings
@@ -74,9 +78,6 @@ class AIService(FrameProcessor):
         We don't store model name here because there's already a single source
         of truth for it in `self._settings.model`. This method is just for
         syncing the model name to the metrics data.
-
-        Args:
-            model: The name of the AI model to use.
         """
         model = self._settings.model
         self.set_core_metrics_data(
@@ -176,6 +177,41 @@ class AIService(FrameProcessor):
             await self.set_usable(True)
 
         return changed
+
+    def _warn_settings_passed_as_kwargs(
+        self, settings: ServiceSettings | None, kwargs: dict[str, Any]
+    ) -> None:
+        """Warn about, and remove, ``Settings`` names passed as constructor kwargs.
+
+        Nothing from ``AIService`` up to ``BaseObject`` takes an argument named
+        like a ``Settings`` field or alias, so one that gets this far would be
+        dropped without a word and the default used instead. A service that
+        still accepts such a name as a deprecated ``__init__`` parameter
+        consumes it before it gets here.
+
+        Args:
+            settings: The settings the subclass passed up, used for its
+                ``Settings`` class when the service declares none.
+            kwargs: The remaining constructor kwargs. Matching entries are
+                removed.
+        """
+        settings_cls = getattr(type(self), "Settings", None) or type(settings or ServiceSettings())
+        field_names = {f.name for f in fields(settings_cls)}
+        aliases: dict[str, str] = settings_cls._aliases
+
+        misplaced = sorted(name for name in kwargs if name in field_names or name in aliases)
+        if not misplaced:
+            return
+
+        service = type(self).__name__
+        canonical = ", ".join(f"{aliases.get(name, name)}=..." for name in misplaced)
+        names = ", ".join(f"`{name}`" for name in misplaced)
+        logger.warning(
+            f"{service}: {names} passed to the constructor will be ignored. "
+            f"Use `settings={service}.Settings({canonical})` instead."
+        )
+        for name in misplaced:
+            kwargs.pop(name)
 
     def _warn_init_param_moved_to_settings(
         self,

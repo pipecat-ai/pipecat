@@ -62,8 +62,10 @@ from pipecat.services.llm_service import (
     WebsocketLLMService,
     WebsocketReconnectedError,
 )
+from pipecat.services.openai._errors import classify_openai_error
 from pipecat.services.openai.base_llm import OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA
 from pipecat.services.settings import LLMSettings
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.http import TIMEOUT_EXCEPTIONS, connection_limits
 from pipecat.utils.tracing.service_decorators import traced_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
@@ -175,13 +177,14 @@ class OpenAIResponsesLLMSettings(LLMSettings):
 
 
 def _is_o_series(model: str) -> bool:
-    """Whether the model is an o-series reasoning model (o1, o3, o4-mini, ...)."""
+    """Whether the model is an o-series reasoning model (o3, o3-pro, ...)."""
     return bool(re.match(r"o\d", model.lower()))
 
 
 # The lowest reasoning effort OpenAI documents for each model, sent when the
 # caller doesn't configure ``reasoning``, keyed by model name. The pro models
-# accept nothing below "medium", and gpt-5-pro only "high".
+# accept nothing below "medium", and gpt-5-pro only "high". A healthcare
+# configuration accepts the same efforts as the model it pairs with.
 _THINKING_DEFAULTS: dict[str, str] = {
     "gpt-5": "minimal",
     "gpt-5-mini": "minimal",
@@ -200,16 +203,18 @@ _THINKING_DEFAULTS: dict[str, str] = {
     "gpt-5.6-sol": "none",
     "gpt-5.6-terra": "none",
     "gpt-6-astra": "low",
+    "gpt-6-astra-healthcare": "low",
     "gpt-6-luna": "none",
     "gpt-6-sol": "none",
     "gpt-6.1-sol": "low",
+    "gpt-6.1-sol-healthcare": "low",
     "gpt-6.1-terra": "none",
-    "o1": "low",
-    "o1-pro": "low",
+    "gpt-6.2-astra": "low",
+    "gpt-6.2-astra-healthcare": "low",
+    "gpt-6.2-sol": "low",
+    "gpt-6.2-sol-healthcare": "low",
     "o3": "low",
-    "o3-mini": "low",
     "o3-pro": "low",
-    "o4-mini": "low",
 }
 
 
@@ -353,6 +358,11 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
         if self._settings.system_instruction:
             logger.debug(f"{self}: Using system instruction: {self._settings.system_instruction}")
 
+    async def cleanup(self):
+        """Release service resources and close the Responses API client."""
+        await super().cleanup()
+        await self._client.close()
+
     def _create_client(
         self,
         api_key=None,
@@ -389,6 +399,17 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics."""
         return True
+
+    def _classify_error(self, exception: Exception) -> ErrorCategory | None:
+        """Classify a content-filter rejection as ``ErrorCategory.CONTENT_FILTERED``.
+
+        Args:
+            exception: The exception to classify.
+
+        Returns:
+            The category, or None to fall back to the status code.
+        """
+        return classify_openai_error(exception)
 
     def _build_response_params(self, invocation_params: OpenAIResponsesLLMInvocationParams) -> dict:
         """Build parameters for a Responses API call.
@@ -1189,9 +1210,9 @@ class OpenAIResponsesLLMService(
         function_calls: dict[str, dict[str, str]] = {}
         current_arguments: dict[str, str] = {}
         reasoning_summary_open = False
+        stream_errored = False
         has_text = False
         lane = self._current_response_lane
-        stream_errored = False
 
         deadline = time.monotonic() + output_timeout_secs if output_timeout_secs else None
 
@@ -1341,12 +1362,7 @@ class OpenAIResponsesLLMService(
                     stream_errored = True
                     break
 
-        # A response that ended in a terminal error may have announced a function
-        # call whose arguments never finished streaming. Those are dropped rather
-        # than run with fabricated empty arguments. `arguments` is only written
-        # by the Done events, so a non-empty string means the call completed
-        # (e.g. parallel tool calls finished before a later item was truncated)
-        # and it still runs.
+        # `arguments` is only written by the Done events, not by the deltas.
         if stream_errored:
             function_calls = {
                 item_id: call for item_id, call in function_calls.items() if call["arguments"]

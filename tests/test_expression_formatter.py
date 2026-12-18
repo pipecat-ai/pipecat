@@ -418,8 +418,23 @@ async def test_emphasis_stays_on_its_words_on_a_sentence_service():
     formatted = await expression.format(segments, TextType.SENTENCE, same, lambda w: w)
     request, spans = formatted.text, formatted.spans
 
-    assert request == "<calm> It's back now."
-    assert {tuple(span.delivery) for span in spans} == {("calm",)}
+    assert request == "<calm> It's <calm,emphasis> back <calm> now."
+    assert [span.delivery for span in spans] == [["calm"], ["calm", "emphasis"], ["calm"]]
+
+
+@pytest.mark.asyncio
+async def test_stressed_first_words_dont_stress_a_whole_sentence_on_a_sentence_service():
+    expression = formatter(delivery=["excited"], delivery_scope=DeliveryScope.SENTENCE)
+    segments = expression.parse("<<excited>> ^^Really^^ good news!")
+
+    formatted = await expression.format(segments, TextType.SENTENCE, same, lambda w: w)
+
+    assert formatted.text == "<excited,emphasis> Really <excited> good news!"
+    assert [span.delivery for span in formatted.spans] == [
+        ["excited"],
+        ["excited", "emphasis"],
+        ["excited"],
+    ]
 
 
 def test_tags_are_stripped_to_the_words_clients_are_shown():
@@ -491,3 +506,42 @@ def test_a_universal_name_keeps_its_kind_in_the_other_brackets():
         words(" Hi. ", ("warm",)),
         ("sound", "laugh"),
     ]
+
+
+class ReactingAdapter(DeclaredAdapter):
+    """A service for several voices, where a listener can react."""
+
+    def capabilities(self):
+        return ExpressionCapabilities(reactions=True)
+
+    def format_reaction(self, words):
+        return f" <react {words}> "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "adapter, sent",
+    [
+        (ReactingAdapter(), "I tried it, <react oh! really?> twice."),
+        # A service that can't voice another speaker leaves the reaction out.
+        (BaseExpressionAdapter(), "I tried it, twice."),
+    ],
+)
+async def test_a_reaction_is_left_out_of_the_shown_text_and_sent_where_performed(adapter, sent):
+    expression = ExpressionFormatter(lambda: adapter, owner="tts")
+    segments = expression.parse("I tried it,[[react: oh! really?]] twice.")
+
+    request = await expression.format(segments, TextType.SENTENCE, same, lambda words: words)
+
+    assert ExpressionFormatter.shown_text(segments, TextType.SENTENCE) == "I tried it, twice."
+    assert request.text == sent
+    # The service reports a reaction as it is said, so it has no span.
+    assert all(span.sound is None for span in request.spans)
+
+
+def test_a_reaction_with_no_words_is_left_out():
+    expression = ExpressionFormatter(lambda: ReactingAdapter(), owner="tts")
+
+    assert ExpressionFormatter.shown_text(expression.parse("Hi [[react:]] there."), "sentence") == (
+        "Hi there."
+    )

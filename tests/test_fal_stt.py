@@ -15,7 +15,7 @@ from pipecat.frames.frames import TranscriptionFrame
 from pipecat.services.fal.stt import FalSTTService
 
 
-class _FakeResponse:
+class FakeResponse:
     status = 200
 
     async def json(self):
@@ -28,46 +28,78 @@ class _FakeResponse:
         return False
 
 
-async def _transcribe(service: FalSTTService) -> list:
-    with patch.object(aiohttp.ClientSession, "post", lambda *args, **kwargs: _FakeResponse()):
-        return [frame async for frame in service.run_stt(b"\x00\x00" * 160)]
+class FakeSession:
+    """Stands in for ``aiohttp.ClientSession``: records requests and closing."""
+
+    def __init__(self):
+        self.closed = False
+        self.requests: list[str] = []
+
+    def post(self, url, **kwargs):
+        self.requests.append(url)
+        return FakeResponse()
+
+    async def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def created_sessions():
+    """The sessions the service creates for itself."""
+    sessions: list[FakeSession] = []
+
+    def create_session():
+        sessions.append(FakeSession())
+        return sessions[-1]
+
+    with patch.object(aiohttp, "ClientSession", create_session):
+        yield sessions
+
+
+async def transcribe(service: FalSTTService) -> list:
+    return [frame async for frame in service.run_stt(b"\x00\x00" * 160)]
 
 
 @pytest.mark.asyncio
-async def test_cleanup_closes_the_session_the_service_created():
+async def test_cleanup_closes_the_session_the_service_created(created_sessions):
     """A session the service opened for itself is closed at teardown."""
     service = FalSTTService(api_key="test-key")
 
-    frames = await _transcribe(service)
-    session = service._session
+    frames = await transcribe(service)
 
     assert any(isinstance(frame, TranscriptionFrame) for frame in frames)
-    assert session is not None and not session.closed
+    [session] = created_sessions
+    assert session.requests and not session.closed
 
     await service.cleanup()
 
     assert session.closed
-    assert service._session is None
+
+    # A later request opens a fresh session rather than reusing the closed one.
+    await transcribe(service)
+    assert len(created_sessions) == 2 and created_sessions[1].requests
 
 
 @pytest.mark.asyncio
-async def test_cleanup_leaves_a_caller_provided_session_open():
+async def test_cleanup_leaves_a_caller_provided_session_open(created_sessions):
     """A session the caller passed in belongs to the caller and stays open."""
-    async with aiohttp.ClientSession() as session:
-        service = FalSTTService(api_key="test-key", aiohttp_session=session)
+    session = FakeSession()
+    service = FalSTTService(api_key="test-key", aiohttp_session=session)  # type: ignore[arg-type]
 
-        await _transcribe(service)
-        await service.cleanup()
+    await transcribe(service)
+    await service.cleanup()
+    await transcribe(service)
 
-        assert not session.closed
-        assert service._session is session
+    assert not session.closed
+    assert len(session.requests) == 2
+    assert created_sessions == []
 
 
 @pytest.mark.asyncio
-async def test_cleanup_without_a_request_is_harmless():
+async def test_cleanup_without_a_request_is_harmless(created_sessions):
     """Tearing down a service that never transcribed has no session to close."""
     service = FalSTTService(api_key="test-key")
 
     await service.cleanup()
 
-    assert service._session is None
+    assert created_sessions == []

@@ -30,13 +30,15 @@ class TestExotelSerializeWireFormat(unittest.IsolatedAsyncioTestCase):
         frame = OutputAudioRawFrame(
             audio=b"\x00\x00" * 160, sample_rate=SAMPLE_RATE, num_channels=1
         )
-        message = json.loads(await self.serializer.serialize(frame))
+        [payload] = await self.serializer.serialize(frame)
+        message = json.loads(payload)
         self.assertEqual(message["event"], "media")
         self.assertEqual(message["stream_sid"], STREAM_SID)
         self.assertIn("payload", message["media"])
 
     async def test_clear_event(self):
-        message = json.loads(await self.serializer.serialize(InterruptionFrame()))
+        [payload] = await self.serializer.serialize(InterruptionFrame())
+        message = json.loads(payload)
         self.assertEqual(message, {"event": "clear", "stream_sid": STREAM_SID})
 
 
@@ -51,20 +53,20 @@ class TestExotelDeserialize(unittest.IsolatedAsyncioTestCase):
 
     async def test_media_round_trip(self):
         audio = b"\x01\x02" * 160
-        outbound = await self.serializer.serialize(
+        [outbound] = await self.serializer.serialize(
             OutputAudioRawFrame(audio=audio, sample_rate=SAMPLE_RATE, num_channels=1)
         )
-        frame = await self.serializer.deserialize(outbound)
+        [frame] = await self.serializer.deserialize(outbound)
         self.assertEqual(frame.audio, audio)
         self.assertEqual(frame.sample_rate, SAMPLE_RATE)
 
     async def test_malformed_json_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize("not json")
-        self.assertIsNone(frame)
+        self.assertEqual(await self.serializer.deserialize("not json"), [])
 
     async def test_media_event_missing_payload_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize(json.dumps({"event": "media", "media": {}}))
-        self.assertIsNone(frame)
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "media", "media": {}})), []
+        )
 
 
 if __name__ == "__main__":

@@ -25,7 +25,6 @@ from pipecat.turns.user_start import (
 )
 from pipecat.turns.user_start.wake_phrase_user_turn_start_strategy import (
     WakePhraseUserTurnStartStrategy,
-    _WakeState,
 )
 from pipecat.turns.user_stop import BaseUserTurnStopStrategy
 from pipecat.turns.user_turn_controller import UserTurnController
@@ -59,7 +58,7 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
 
@@ -72,7 +71,7 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             InterimTranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         await strategy.cleanup()
 
@@ -84,9 +83,23 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="hello world", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         await strategy.cleanup()
+
+    async def test_blank_wake_phrases_do_not_start_a_turn(self):
+        for phrase in ("", " \t", "!!!"):
+            with self.subTest(phrase=phrase):
+                strategy = self._create_strategy(phrases=[phrase])
+                await self._setup_strategy(strategy)
+                self.addAsyncCleanup(strategy.cleanup)
+
+                result = await strategy.process_frame(
+                    TranscriptionFrame(text="hello world", user_id="user1", timestamp="")
+                )
+
+                self.assertEqual(result, ProcessFrameResult.STOP)
+                self.assertEqual(strategy.state.value, "idle")
 
     async def test_non_matching_text_resets_aggregation(self):
         """Non-matching transcription triggers aggregation reset to prevent LLM context pollution."""
@@ -113,7 +126,7 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
 
         result = await strategy.process_frame(VADUserStartedSpeakingFrame())
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         await strategy.cleanup()
 
@@ -125,7 +138,7 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Subsequent frames should return CONTINUE.
         result = await strategy.process_frame(VADUserStartedSpeakingFrame())
@@ -146,13 +159,13 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="hey", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         result = await strategy.process_frame(
             TranscriptionFrame(text="pipecat", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
 
@@ -164,7 +177,7 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="ok computer", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
 
@@ -177,9 +190,29 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="Hey, Pipecat!", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
+
+    async def test_phrase_with_punctuation_matches(self):
+        """A phrase written with punctuation matches the transcript with or without it."""
+        for phrase, text in [
+            ("let's talk", "Let's talk."),
+            ("hey wall-e", "Hey Wall-E"),
+            ("hey, pipecat", "Hey, Pipecat!"),
+            ("hey, pipecat", "hey pipecat"),
+        ]:
+            with self.subTest(phrase=phrase, text=text):
+                strategy = self._create_strategy(phrases=[phrase])
+                await self._setup_strategy(strategy)
+
+                result = await strategy.process_frame(
+                    TranscriptionFrame(text=text, user_id="user1", timestamp="")
+                )
+                self.assertEqual(result, ProcessFrameResult.STOP)
+                self.assertEqual(strategy.state.value, "awake")
+
+                await strategy.cleanup()
 
     async def test_turn_start_preserves_inactive_state(self):
         strategy = self._create_strategy()
@@ -188,10 +221,10 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.handle_user_turn_started()
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
 
@@ -203,12 +236,12 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Wait for timeout to expire.
         await asyncio.sleep(0.3)
 
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         await strategy.cleanup()
 
@@ -220,26 +253,26 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Send activity before timeout.
         await asyncio.sleep(0.1)
         await strategy.process_frame(UserSpeakingFrame())
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Send more activity.
         await asyncio.sleep(0.1)
         await strategy.process_frame(BotSpeakingFrame())
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Wait for timeout to expire after last activity.
         await asyncio.sleep(0.3)
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         await strategy.cleanup()
 
     async def test_wake_phrase_detected_event(self):
-        strategy = self._create_strategy()
+        strategy = self._create_strategy(phrases=["!!!", "Hey, Pipecat!"])
         await self._setup_strategy(strategy)
 
         detected_phrase = None
@@ -255,7 +288,7 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
 
         # Event fires in a background task, give it a moment.
         await asyncio.sleep(0.05)
-        self.assertEqual(detected_phrase, "hey pipecat")
+        self.assertEqual(detected_phrase, "Hey, Pipecat!")
 
         await strategy.cleanup()
 
@@ -290,12 +323,12 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Simulate turn start (the controller notifies all start strategies).
         await strategy.handle_user_turn_started()
         # State remains INACTIVE so frames continue to flow.
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Subsequent frames should pass through (CONTINUE).
         result = await strategy.process_frame(VADUserStartedSpeakingFrame())
@@ -317,11 +350,11 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         # Wait for keepalive timeout to expire.
         await asyncio.sleep(0.3)
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         # Frames should now be blocked again.
         result = await strategy.process_frame(VADUserStartedSpeakingFrame())
@@ -338,9 +371,9 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
         await asyncio.sleep(0.3)
-        self.assertEqual(strategy.state, _WakeState.IDLE)
+        self.assertEqual(strategy.state.value, "idle")
 
         # Without wake phrase, frames are blocked.
         result = await strategy.process_frame(
@@ -353,7 +386,7 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="hey pipecat", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
 
@@ -432,7 +465,7 @@ class TestWakePhraseWithAllStartMode(unittest.IsolatedAsyncioTestCase):
 
         await self._say("what is the weather")
 
-        self.assertEqual(self.wake.state, _WakeState.IDLE)
+        self.assertEqual(self.wake.state.value, "idle")
         self.assertEqual(self.starts, 1)
 
 
