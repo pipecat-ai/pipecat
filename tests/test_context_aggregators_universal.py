@@ -3881,6 +3881,19 @@ class TestToolChangeMessages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn("`b`", msgs[0])
 
+    async def test_assistant_skips_forwarded_tool_frame_already_applied_by_pair(self):
+        """A delayed downstream LLMSetToolsFrame must not undo a newer tool set."""
+        context = LLMContext(tools=_tools("a", "b", "c"))
+        assistant = LLMContextAggregatorPair(context).assistant()
+        await assistant.setup(frame_processor_setup(TaskManager()))
+        self.addAsyncCleanup(assistant.cleanup)
+
+        await assistant.process_frame(
+            LLMSetToolsFrame(tools=_tools("a", "b")), FrameDirection.DOWNSTREAM
+        )
+
+        self.assertEqual({s.name for s in context.tools.standard_tools}, {"a", "b", "c"})
+
     async def _announces(self, aggregator, tools, direction=FrameDirection.DOWNSTREAM) -> bool:
         """Whether the aggregator adds a tool change message for an LLMSetToolsFrame."""
         before = len(_developer_messages(aggregator.context))
