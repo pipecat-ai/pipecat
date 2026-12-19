@@ -189,6 +189,14 @@ class TestFunctionAdapters(unittest.TestCase):
                 "delete": {"type": "boolean", "enum": [True], "description": "Clear the field"},
                 # A string enum is representable and passes through untouched.
                 "mode": {"type": "string", "enum": ["create", "update"]},
+                # Gemini has no per-position array types, so a fixed-length
+                # tuple becomes an items anyOf and keeps its pinned length.
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [{"type": "integer"}, {"type": "string"}],
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
             },
             required=["value"],
         )
@@ -214,6 +222,12 @@ class TestFunctionAdapters(unittest.TestCase):
                                     "description": "Clear the field",
                                 },
                                 "mode": {"type": "string", "enum": ["create", "update"]},
+                                "pair": {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                    "items": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+                                },
                             },
                             "required": ["value"],
                         },
