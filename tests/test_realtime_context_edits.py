@@ -49,6 +49,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
@@ -712,6 +713,21 @@ class ProviderInsertionTests:
         (event,) = self._sent()
         self.assertEqual(event["type"], "conversation.item.delete")
         self.assertEqual(event["item_id"], item_id)
+
+
+class TestInworldRealtimeContextEdits(
+    ProviderRemovalTests,
+    SetUpItemPerMessageTests,
+    ProviderInsertionTests,
+    unittest.IsolatedAsyncioTestCase,
+):
+    module = "pipecat.services.inworld.realtime.llm"
+    refused_change_error_codes = ("item_not_found",)
+    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
+    system_message_item_role = "user"
+
+    def _build_service(self):
+        return InworldRealtimeLLMService(api_key="test")
 
 
 class FakeBedrockStream:

@@ -97,7 +97,6 @@ from pipecat.adapters.llm.services.gemini_adapter import (
 )
 from pipecat.adapters.llm.services.gemini_live_adapter import GeminiLiveLLMAdapter
 from pipecat.adapters.llm.services.grok_realtime_adapter import GrokRealtimeLLMAdapter
-from pipecat.adapters.llm.services.inworld_realtime_adapter import InworldRealtimeLLMAdapter
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMAdapter
 from pipecat.adapters.llm.services.open_ai_realtime_adapter import OpenAIRealtimeLLMAdapter
 from pipecat.adapters.llm.services.open_ai_responses_adapter import OpenAIResponsesLLMAdapter
@@ -3761,10 +3760,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
 class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
     async def test_packed_history_is_not_escaped(self):
         """Multi-message history packed into one text item keeps non-ASCII text readable."""
-        for cls in (
-            InworldRealtimeLLMAdapter,
-            AzureVoiceLiveLLMAdapter,
-        ):
+        for cls in (AzureVoiceLiveLLMAdapter,):
             with self.subTest(adapter=cls.__name__):
                 messages: list[LLMStandardMessage] = [
                     {"role": "user", "content": "मेरा ऑर्डर कहाँ है?"},
