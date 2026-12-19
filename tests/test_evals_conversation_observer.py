@@ -114,6 +114,19 @@ class TestEvalConversationObserver(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_a_cancelled_call_is_found_by_its_id(self):
+        for order in ("A1", "B2"):
+            await self._push(FunctionCallInProgressFrame("refund", order, {"order": order}))
+        await self._push(FunctionCallCancelFrame(function_name="refund", tool_call_id="A1"))
+
+        await self.observer.cleanup()
+
+        [conversation] = self.reported
+        self.assertEqual(
+            [(call["arguments"], call["cancelled"]) for call in conversation],
+            [({"order": "A1"}, True), ({"order": "B2"}, False)],
+        )
+
     async def test_the_aggregators_turns_reach_the_conversation_through_a_pipeline(self):
         context = LLMContext()
         aggregators = LLMContextAggregatorPair(

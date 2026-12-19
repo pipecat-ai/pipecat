@@ -69,6 +69,12 @@ def _call_matches(spec: EvalFunctionCall, call: EvalFunctionCall) -> bool:
     return all(actual.get(key) == value for key, value in (spec.args or {}).items())
 
 
+def _made_as_listed(spec: EvalFunctionCall, made: list[EvalFunctionCall]) -> bool:
+    """Whether the bot made a ``calls:`` entry's call: ``times`` times when it says, else at least once."""
+    count = sum(_call_matches(spec, call) for call in made)
+    return count > 0 if spec.times is None else count == spec.times
+
+
 class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
     """Lets the persona LLM hold the conversation, then judges the whole of it.
 
@@ -381,9 +387,11 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
             elif kind == PERSONA_TURN_EVENT:
                 self._conversation.add_user_message(event.get("text") or "")
             elif kind == "function_call":
-                self._conversation.add_tool_call(name, event.get("args") or {})
+                self._conversation.add_tool_call(
+                    name, event.get("args") or {}, event.get("tool_call_id")
+                )
             elif kind == "function_call_stopped" and (event.get("args") or {}).get("cancelled"):
-                self._conversation.cancel_tool_call(name)
+                self._conversation.cancel_tool_call(name, event["args"].get("tool_call_id"))
 
     async def _judge_conversation(self) -> list[EvalAssertionFailure]:
         """Score the measured metrics, then ask the judge once about the goal and every judged criterion.
@@ -547,14 +555,14 @@ class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):
         return latencies, unanswered
 
     def _calls_outcome(self, metric: EvalSimulationMetric) -> tuple[float, bool, str]:
-        """The ``function_calls`` measure: the count, whether the set matches, and a reason naming the calls made against the list."""
+        """The ``function_calls`` measure: the count, whether the calls match the list, and a reason naming the calls made against it."""
         made = self._calls_made()
         expected = metric.calls or []
-        missing = [spec for spec in expected if not any(_call_matches(spec, c) for c in made)]
+        miscounted = [spec for spec in expected if not _made_as_listed(spec, made)]
         unlisted = [c for c in made if not any(_call_matches(spec, c) for spec in expected)]
         described = ", ".join(c.signature for c in made) or "no calls"
         wanted = ", ".join(spec.signature for spec in expected) or "none"
-        return float(len(made)), not missing and not unlisted, f"{described}, expected {wanted}"
+        return float(len(made)), not miscounted and not unlisted, f"{described}, expected {wanted}"
 
     def _calls_made(self) -> list[EvalFunctionCall]:
         """The bot's function calls in order, less the ones it cancelled."""
