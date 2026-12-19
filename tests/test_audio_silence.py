@@ -11,6 +11,11 @@ from pipecat.audio.utils import is_silence
 
 
 class TestIsSilencePcmRange(unittest.TestCase):
+    def test_no_complete_sample_is_silence(self):
+        for pcm in (b"", b"\x00"):
+            with self.subTest(pcm=pcm):
+                self.assertTrue(is_silence(pcm))
+
     def test_full_negative_scale_is_not_silence(self):
         for samples in ([-32768], [0, -32768, 0], [-20, -32768, 20]):
             with self.subTest(samples=samples):
