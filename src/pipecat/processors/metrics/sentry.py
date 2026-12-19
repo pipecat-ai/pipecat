@@ -7,6 +7,7 @@
 """Sentry integration for frame processor metrics."""
 
 import asyncio
+import time
 
 from loguru import logger
 
@@ -22,32 +23,35 @@ except ModuleNotFoundError as e:
 from pipecat.processors.metrics.frame_processor_metrics import FrameProcessorMetrics
 
 
-def _start_transaction(*, op: str, name: str):
+def _start_transaction(*, op: str, name: str, start_timestamp: float | None = None):
     """Start a Sentry transaction on both sentry-sdk 2.x and 3.x.
 
     sentry-sdk 3.0 removed ``start_transaction``; a span started with
     ``start_span`` carries the operation in its ``sentry.op`` attribute
     instead. ``parent_span=None`` makes the span a root even when another span
     is active, like a 2.x transaction, and ``active=False`` keeps it from
-    becoming the current span.
+    becoming the current span. sentry-sdk 3.0 spans can't be given a start, so
+    there the span starts now.
     """
     if hasattr(sentry_sdk, "start_transaction"):
-        return sentry_sdk.start_transaction(op=op, name=name)
-    return sentry_sdk.start_span(
-        name=name, attributes={"sentry.op": op}, parent_span=None, active=False
-    )
+        return sentry_sdk.start_transaction(op=op, name=name, start_timestamp=start_timestamp)
+    kwargs = {"name": name, "attributes": {"sentry.op": op}, "parent_span": None, "active": False}
+    try:
+        return sentry_sdk.start_span(**kwargs, start_timestamp=start_timestamp)
+    except TypeError:
+        return sentry_sdk.start_span(**kwargs)
 
 
-def _end_transaction(tx):
+def _end_transaction(tx, end_timestamp: float | None):
     """End a transaction started by :func:`_start_transaction`.
 
     sentry-sdk 3.x spans end with ``end()`` (their ``finish()`` is deprecated);
-    2.x transactions only have ``finish()``.
+    2.x transactions only have ``finish()``, whose first parameter is the scope.
     """
     if hasattr(tx, "end"):
-        tx.end()
+        tx.end(end_timestamp=end_timestamp)
     else:
-        tx.finish()
+        tx.finish(end_timestamp=end_timestamp)
 
 
 class SentryMetrics(FrameProcessorMetrics):
@@ -108,13 +112,14 @@ class SentryMetrics(FrameProcessorMetrics):
         # The base class clears this flag once the initial TTFB is measured, so
         # read it first.
         should_report_ttfb = self._should_report_ttfb
+        start_time = start_time or time.time()
         await super().start_ttfb_metrics(
             start_time=start_time, report_only_initial_ttfb=report_only_initial_ttfb
         )
 
         if should_report_ttfb and self._sentry_available:
             self._ttfb_metrics_tx = _start_transaction(
-                op="ttfb", name=f"TTFB for {self._processor_name()}"
+                op="ttfb", name=f"TTFB for {self._processor_name()}", start_timestamp=start_time
             )
             logger.debug(
                 f"{self} Sentry transaction started (ID: {self._ttfb_metrics_tx.span_id} Name: {self._ttfb_metrics_tx.name})"
@@ -131,10 +136,15 @@ class SentryMetrics(FrameProcessorMetrics):
             Returning the frame is required so ``FrameProcessor.stop_ttfb_metrics``
             can push it downstream to observers.
         """
+        end_time = end_time or time.time()
         frame = await super().stop_ttfb_metrics(end_time=end_time)
 
         if self._sentry_available and self._ttfb_metrics_tx:
-            await self._sentry_queue.put(self._ttfb_metrics_tx)
+            # A sampled transaction is sent when it ends, so one whose TTFB the base
+            # class did not report is dropped. An unsampled one is still ended: on
+            # sentry-sdk 3 it stays the scope's current span until it ends.
+            if frame or not self._ttfb_metrics_tx.sampled:
+                await self._sentry_queue.put((self._ttfb_metrics_tx, end_time))
             self._ttfb_metrics_tx = None
 
         return frame
@@ -169,7 +179,7 @@ class SentryMetrics(FrameProcessorMetrics):
         frame = await super().stop_processing_metrics(end_time=end_time)
 
         if self._sentry_available and self._processing_metrics_tx:
-            await self._sentry_queue.put(self._processing_metrics_tx)
+            await self._sentry_queue.put((self._processing_metrics_tx, None))
             self._processing_metrics_tx = None
 
         return frame
@@ -178,8 +188,10 @@ class SentryMetrics(FrameProcessorMetrics):
         """Background task handler for completing Sentry transactions."""
         running = True
         while running:
-            tx = await self._sentry_queue.get()
-            if tx:
-                await self.task_manager.get_event_loop().run_in_executor(None, _end_transaction, tx)
-            running = tx is not None
+            item = await self._sentry_queue.get()
+            if item:
+                await self.task_manager.get_event_loop().run_in_executor(
+                    None, _end_transaction, *item
+                )
+            running = item is not None
             self._sentry_queue.task_done()
