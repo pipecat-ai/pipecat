@@ -185,8 +185,16 @@ class BaseDirectFunctionWrapper:
             if value is None or len(others) != 1:
                 return value
             return self._from_json_value(value, others[0])
-        if origin in (list, tuple, set) and args and isinstance(value, list):
-            return [self._from_json_value(item, args[0]) for item in value]
+        if origin in (list, tuple, set, frozenset) and args and isinstance(value, list):
+            if origin is tuple and len(args) > 1 and args[1] is not Ellipsis:
+                converted = [
+                    self._from_json_value(item, arg) for item, arg in zip(value, args)
+                ]
+            else:
+                converted = [self._from_json_value(item, args[0]) for item in value]
+            # JSON only has arrays, so hand the function the collection type
+            # its parameter declares instead of the list the LLM sent.
+            return converted if origin is list else origin(converted)
         if origin is dict and len(args) == 2 and isinstance(value, dict):
             return {key: self._from_json_value(item, args[1]) for key, item in value.items()}
         if is_typeddict(type_hint) and isinstance(value, dict):
@@ -295,7 +303,7 @@ class BaseDirectFunctionWrapper:
             return {"anyOf": [self._typehint_to_jsonschema(arg) for arg in args]}
 
         # Handle List, Tuple, Set with specific item types
-        if origin in (list, tuple, set) and args:
+        if origin in (list, tuple, set, frozenset) and args:
             return {"type": "array", "items": self._typehint_to_jsonschema(args[0])}
 
         # Handle Dict with specific key/value types

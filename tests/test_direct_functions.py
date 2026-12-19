@@ -263,6 +263,31 @@ class TestDirectFunction(unittest.TestCase):
         self.assertIs(received["literal"], Mode.HEAT)
         self.assertEqual(received["name"], "heat")
 
+    def test_invoke_turns_arrays_into_declared_collection_types(self):
+        received = {}
+
+        async def my_function_collections(
+            params: FunctionCallParams,
+            tags: set[str],
+            pair: tuple[int, str],
+            frozen: frozenset[str],
+        ):
+            received.update(locals())
+
+        func = DirectFunctionWrapper(function=my_function_collections)
+        self.assertEqual(
+            func.properties["frozen"], {"type": "array", "items": {"type": "string"}}
+        )
+        asyncio.run(
+            func.invoke(
+                args={"tags": ["a", "b", "a"], "pair": [1, "x"], "frozen": ["y"]},
+                params=None,  # type: ignore[arg-type]
+            )
+        )
+        self.assertEqual(received["tags"], {"a", "b"})
+        self.assertEqual(received["pair"], (1, "x"))
+        self.assertEqual(received["frozen"], frozenset({"y"}))
+
     def test_invoke_refuses_a_value_outside_the_enum(self):
         class Mode(Enum):
             HEAT = "heat"
