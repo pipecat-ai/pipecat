@@ -166,23 +166,27 @@ reason.
 - **Speech that the `LLMContext` has yet to record.**
   - What happens: a reply the bot is still speaking, or a user turn with no transcript yet, is
     an item at the provider and no message in the `LLMContext`.
-    - An `LLMMessagesUpdateFrame` deletes such a user turn at the provider with the rest of
-      the conversation, on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld
-      Realtime, Rime Prism, Azure Voice Live and Grok Realtime. The turn's message is still
-      written to the `LLMContext` when its transcript arrives, so the context then holds a
-      turn the provider doesn't.
-    - An `LLMMessagesTransformFrame` leaves such a user turn in the provider's conversation.
-    - Both leave a reply the bot is still speaking.
+    - An `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame` that removes the
+      conversation's last message, as a reset does, deletes such a user turn at the provider
+      too, on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Rime
+      Prism, Azure Voice Live and Grok Realtime. The turn's message is still written to the
+      `LLMContext` when its transcript arrives, so the context then holds a turn the provider
+      doesn't.
+    - An edit that keeps the conversation's last message leaves such a user turn in the
+      provider's conversation.
+    - Every edit leaves a reply the bot is still speaking.
     - On Grok Realtime, an item an edit leaves can follow the items the edit deletes "from
       the end", and the xAI API can then merge two items of the same role.
   - Why: an edit is worked out from the messages of the `LLMContext`, and
     `RealtimeContextSync` learns which message a spoken item stands for when an aggregator
-    writes it. A service reports a user's spoken item as soon as the provider creates it,
-    which is all an update needs, since an update removes everything. Without that, a
-    function call's handler that resets the context with an update would leave the user's
-    request for the reset in the conversation when the model made the call without speaking
-    first, and the model would make the same call again. A transform's function decides
-    message by message, and it never saw the turn.
+    writes it. A service reports a user's spoken item as soon as the provider creates it.
+    That turn follows the conversation's last message, so an edit that removes that message
+    removes the turn with it. Without that, a function call's handler that resets the
+    context would leave the user's request for the reset in the conversation when the model
+    made the call without speaking first, and the model would make the same call again. An
+    edit that keeps the last message, such as an update from a function call's handler that
+    adds a note to the conversation, keeps the turn, so the model still has the request when
+    it answers the call's result.
 - **Two additions around a message with no item.**
   - What happens: when one edit adds messages just before and just after a message that has no
     provider item, such as one with no text, both groups go after the same item, and the

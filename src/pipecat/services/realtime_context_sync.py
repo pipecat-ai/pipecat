@@ -169,8 +169,9 @@ class RealtimeContextSync(BaseObject):
 
     The service also reports the item for something the user said as soon as
     the provider creates it (:meth:`record_user_speech_provider_item`),
-    because an ``LLMMessagesUpdateFrame`` can arrive before the turn's message
-    is written, and it replaces the whole conversation, that item included.
+    because an edit can arrive before the turn's message is written. One that
+    removes the conversation's last message, as a reset does, deletes that
+    item too.
 
     The messages of a function call are written to the context by the
     assistant aggregator, so the service can't name them when it records the
@@ -479,17 +480,18 @@ class RealtimeContextSync(BaseObject):
         aggregator writes the turn's message to the context later, once the
         transcript has arrived, and an
         ``LLMContextRealtimeMessageWrittenFrame`` then says which message the
-        item stands for. A service whose provider deletes
-        items calls this when the provider reports the item, so that an
-        ``LLMMessagesUpdateFrame`` that arrives in between deletes it with
-        the rest of the conversation.
+        item stands for. A service whose provider deletes items calls this
+        when the provider reports the item. An ``LLMMessagesUpdateFrame`` or an
+        ``LLMMessagesTransformFrame`` that arrives in between deletes the item
+        when it removes the conversation's last message, which the item
+        follows. An edit that keeps the last message leaves the item.
 
-        The case this is for: a function call's handler resets the context
-        with an ``LLMMessagesUpdateFrame``, and the model made the call the
-        moment the user asked, without speaking first. The user's request is
-        an item at the provider and no message in the context yet. If the
-        update left it there, the model would read the request again after
-        the reset and make the same call again, in a loop.
+        The case this is for: a function call's handler resets the context,
+        and the model made the call the moment the user asked, without
+        speaking first. The user's request is an item at the provider and no
+        message in the context yet. If the reset left it there, the model
+        would read the request again after the reset and make the same call
+        again, in a loop.
 
         Args:
             item_id: The provider's id for the item.
@@ -766,12 +768,15 @@ class RealtimeContextSync(BaseObject):
             )
             item_ids = self._items_to_delete(patch, messages, kept_messages, item_messages)
             user_speech_item_ids: list[str] = []
-            if isinstance(frame, LLMMessagesUpdateFrame):
-                # An update replaces the whole conversation, so it also deletes
-                # what the user said that the context has yet to record: after
-                # a reset from a function call's handler, the model mustn't
-                # find the request that asked for the reset still there. These
-                # are the conversation's newest items, so they go first.
+            if messages and not _holds(kept_messages, messages[-1]):
+                # What the user said that the context has yet to record
+                # follows the conversation's last message. An edit that
+                # removes that message deletes it too: after a reset from a
+                # function call's handler, the model mustn't find the request
+                # that asked for the reset still there. An edit that keeps the
+                # last message, such as one that adds a note after it, keeps
+                # what follows it. These are the conversation's newest items,
+                # so they go first.
                 user_speech_item_ids = [
                     item_id
                     for item_id, stands_for in self._provider_items.items()
