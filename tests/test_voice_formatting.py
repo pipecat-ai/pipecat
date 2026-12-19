@@ -1351,6 +1351,12 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_grouped_numbers_touching_letters_stay_whole(self):
+        transform = expand_numbers()
+        for text in ("330,000명", "6,000kg", "1,000,000kg", "1,00,000명", "12,345.5kg"):
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), text)
+
     async def test_indian_digit_grouping(self):
         # Indian lakh/crore grouping (2-digit groups before the last 3 digits) must
         # be read as a single quantity, matching expand_currency, rather than split

@@ -23,7 +23,8 @@ from pipecat.utils.text.transforms.text_transform import TextTransform
 # and Indian lakh/crore grouping ("1,00,000"). A dotted sequence such as a version
 # ("1.2.3") or an IP address is not a decimal, and a clock time ("9:05") or ratio
 # ("3:1") is not two numbers, so no part of either matches.
-_NUMBER_RE = re.compile(rf"(?<!\d[.:])\b({GROUPED_DIGITS})(?:\.(\d+))?\b(?![.:]\d)")
+# Match an attached word character too, so "6,000kg" can't backtrack to "6".
+_NUMBER_RE = re.compile(rf"(?<!\d[.:])\b({GROUPED_DIGITS})(?:\.(\d+))?(?!\d|[.:]\d)(?P<suffix>\w)?")
 
 _MISSING_ZERO_RE = missing_zero(r"\b(?![.:]\d)")
 
@@ -62,6 +63,9 @@ def expand_numbers(
     """
 
     def _num_to_words(match: re.Match) -> str:
+        if match.group("suffix"):
+            return match.group(0)
+
         whole_str = match.group(1).replace(",", "")
         frac_str = match.group(2)
         whole = int(whole_str)
