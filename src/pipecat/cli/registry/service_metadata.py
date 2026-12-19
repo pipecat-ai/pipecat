@@ -700,6 +700,16 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="modal_llm",
+            label="Modal",
+            package="pipecat-ai[modal]",
+            class_name=["ModalLLMService"],
+            env_prefix="MODAL",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="nebius_llm",
             label="Nebius",
             package="pipecat-ai[nebius]",
@@ -1399,6 +1409,15 @@ MANUAL_SERVICE_CONFIGS = {
         '    aws_region=os.getenv("AWS_REGION"),\n'
         "    settings=AWSBedrockLLMService.Settings(\n"
         '        model=os.getenv("AWS_BEDROCK_MODEL"),\n'
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "modal_llm": (
+        "ModalLLMService(\n"
+        '    api_key=os.getenv("MODAL_PROXY_TOKEN"),\n'
+        "    settings=ModalLLMService.Settings(\n"
+        '        model=os.getenv("MODAL_MODEL"),\n'
         f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "    ),\n"
         ")"
