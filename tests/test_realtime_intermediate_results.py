@@ -271,8 +271,8 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
         self.assertEqual(len(self._items()), 1)
 
     async def test_a_result_for_a_call_the_api_lost_goes_in_as_a_message(self):
-        # A reconnect replays the conversation as text, so the API no longer
-        # knows the id and would reject an output for it.
+        # The API isn't waiting on this call, as after a reconnect, so the
+        # result has no call to answer.
         await self.service.push_frame(_result("call_lost", is_final=True))
 
         (item,) = self._items()
@@ -383,7 +383,6 @@ class TestOpenAIRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
     module = "pipecat.services.openai.realtime.llm"
-    _append_role = "system"
 
     def _build_service(self):
         return OpenAIRealtimeLLMService(api_key="test")
