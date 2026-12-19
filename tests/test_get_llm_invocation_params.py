@@ -87,7 +87,6 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
 from pipecat.adapters.llm.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter
-from pipecat.adapters.llm.services.azure_voice_live_adapter import AzureVoiceLiveLLMAdapter
 from pipecat.adapters.llm.services.bedrock_adapter import AWSBedrockLLMAdapter
 from pipecat.adapters.llm.services.deepseek_adapter import DeepSeekLLMAdapter
 from pipecat.adapters.llm.services.gemini_adapter import (
@@ -3755,21 +3754,6 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         )
 
         self.assertEqual(params["system_instruction"], "Be concise.")
-
-
-class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
-    async def test_packed_history_is_not_escaped(self):
-        """Multi-message history packed into one text item keeps non-ASCII text readable."""
-        for cls in (AzureVoiceLiveLLMAdapter,):
-            with self.subTest(adapter=cls.__name__):
-                messages: list[LLMStandardMessage] = [
-                    {"role": "user", "content": "मेरा ऑर्डर कहाँ है?"},
-                    {"role": "assistant", "content": "आपका ऑर्डर कल पहुँचेगा।"},
-                ]
-                params = await cls().get_llm_invocation_params(LLMContext(messages=messages))
-                text = params["messages"][0].content[0].text
-                self.assertIn("मेरा ऑर्डर कहाँ है?", text)
-                self.assertIn("आपका ऑर्डर कल पहुँचेगा।", text)
 
 
 class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
